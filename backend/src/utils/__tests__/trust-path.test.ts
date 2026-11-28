@@ -530,16 +530,23 @@ describe("assumeAnalysisRoleClient", () => {
     expect(resolved.sessionToken).toBe(CREDS.SessionToken);
   });
 
-  it("omits ExternalId from the AssumeRole call when none is supplied", async () => {
-    const { client, send } = stsStub();
+  it.each([
+    ["undefined", undefined],
+    ["an empty string", ""],
+    ["a whitespace-only string", "   "],
+  ])(
+    "rejects %s ExternalId before sending any AssumeRole",
+    async (_label, externalId) => {
+      const { client, send } = stsStub();
 
-    await assumeAnalysisRoleClient(ANALYSIS_ROLE_ARN, undefined, {
-      stsClient: client,
-    });
-
-    const command = send.mock.calls[0][0] as AssumeRoleCommand;
-    expect("ExternalId" in (command.input as object)).toBe(false);
-  });
+      await expect(
+        assumeAnalysisRoleClient(ANALYSIS_ROLE_ARN, externalId, {
+          stsClient: client,
+        }),
+      ).rejects.toThrow(/Cross-account imports require an externalId/);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
 
   it("never logs the temporary credentials", async () => {
     const { client } = stsStub();
@@ -650,14 +657,21 @@ describe("assumeRoleCredentials", () => {
     expect(command.input.RoleSessionName).toMatch(/^import-tagscan-/);
   });
 
-  it("omits ExternalId from the AssumeRole call when none is supplied", async () => {
-    const { client, send } = stsStub();
+  it.each([
+    ["undefined", undefined],
+    ["an empty string", ""],
+    ["a whitespace-only string", "   "],
+  ])(
+    "rejects %s ExternalId before sending any AssumeRole",
+    async (_label, externalId) => {
+      const { client, send } = stsStub();
 
-    await assumeRoleCredentials(ROLE_ARN, undefined, { stsClient: client });
-
-    const command = send.mock.calls[0][0] as AssumeRoleCommand;
-    expect("ExternalId" in (command.input as object)).toBe(false);
-  });
+      await expect(
+        assumeRoleCredentials(ROLE_ARN, externalId, { stsClient: client }),
+      ).rejects.toThrow(/Cross-account imports require an externalId/);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
 
   it("throws when STS returns no usable credentials", async () => {
     const { client } = stsStub({});

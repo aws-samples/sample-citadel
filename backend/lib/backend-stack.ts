@@ -1374,12 +1374,18 @@ export class BackendStack extends cdk.Stack {
     // control is the externalId threaded into every AssumeRole call (the target
     // role must trust Citadel under sts:ExternalId). No write/assume beyond
     // this; failures are handled best-effort (attestation left 'pending'). The
-    // role/* wildcard is suppressed (AwsSolutions-IAM5) in bin/app.ts.
+    // role/* wildcard is suppressed (AwsSolutions-IAM5) in bin/app.ts. The Null
+    // condition makes the externalId an IAM-enforced requirement: an
+    // AssumeRole without sts:ExternalId is denied at the STS layer, behind
+    // the runtime check in utils/trust-path.ts.
     agentConfigResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["sts:AssumeRole"],
         resources: ["arn:aws:iam::*:role/*"],
+        conditions: {
+          Null: { "sts:ExternalId": "false" },
+        },
       }),
     );
 
@@ -2505,12 +2511,17 @@ export class BackendStack extends cdk.Stack {
     // The runtime confused-deputy control is the externalId threaded into the
     // AssumeRole call — the target role must trust Citadel under sts:ExternalId.
     // Same-account invokes never assume. The role/* wildcard is suppressed
-    // (AwsSolutions-IAM5) in bin/app.ts.
+    // (AwsSolutions-IAM5) in bin/app.ts. The Null condition makes the
+    // externalId an IAM-enforced requirement: an AssumeRole without
+    // sts:ExternalId is denied at the STS layer.
     agentMessageHandlerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["sts:AssumeRole"],
         resources: ["arn:aws:iam::*:role/*"],
+        conditions: {
+          Null: { "sts:ExternalId": "false" },
+        },
       }),
     );
 
