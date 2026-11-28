@@ -6,6 +6,7 @@ import {
   Shield,
   Settings,
   Play,
+  Send,
   Loader2,
   Trash2,
   Pencil,
@@ -213,6 +214,8 @@ interface StatusTransition {
   disabled?: boolean;
   /** Shown as the button's title (tooltip) when disabled. */
   disabledReason?: string;
+  /** Optional data-testid for the header action button. */
+  testId?: string;
 }
 
 interface Precondition {
@@ -259,13 +262,13 @@ function getStatusTransition(status: string): StatusTransition | null {
       // than the validated-transition UpdateRegistryRecordStatus gate.
       // DRAFT -> APPROVED directly is never a legal target
       // (REGISTRY_TRANSITIONS['DRAFT'] === ['DEPRECATED'] only) — the AWS
-      // registry itself rejects it. "Activate" therefore submits for
+      // registry itself rejects it. "Submit for review" therefore submits for
       // approval; the record lands on PENDING_APPROVAL (or APPROVED
       // directly if the registry has autoApproval configured, which this
       // deployment does not enable).
-      return { label: 'Activate', targetStatus: 'PENDING_APPROVAL', icon: Play, className: 'bg-chart-1 hover:bg-chart-1/90' };
+      return { label: 'Submit for review', targetStatus: 'PENDING_APPROVAL', icon: Send, className: 'bg-chart-1 hover:bg-chart-1/90', testId: 'submit-for-review' };
     case 'PENDING_APPROVAL':
-      return { label: 'Awaiting Approval', targetStatus: 'PENDING_APPROVAL', icon: Play, className: 'bg-chart-4 opacity-50 cursor-not-allowed', disabled: true };
+      return { label: 'Awaiting approval', targetStatus: 'PENDING_APPROVAL', icon: Send, className: 'bg-chart-4 opacity-50 cursor-not-allowed', disabled: true };
     case 'APPROVED':
       return { label: 'Archive', targetStatus: 'DEPRECATED', icon: Archive, className: 'bg-chart-3 hover:bg-chart-3/90' };
     case 'DEPRECATED':
@@ -273,7 +276,7 @@ function getStatusTransition(status: string): StatusTransition | null {
       // the validated-transition gate rejects DEPRECATED -> DRAFT, so
       // Reactivate must not be offered here. Deactivating an APPROVED record
       // instead returns it to DRAFT (decision a3fb5542), which keeps its own
-      // 'Activate' transition and is reversible; DEPRECATED (Archive) is the
+      // 'Submit for review' transition and is reversible; DEPRECATED (Archive) is the
       // one-way path.
       return { label: 'Reactivate', targetStatus: 'DRAFT', icon: RotateCcw, className: 'bg-chart-2 opacity-50 cursor-not-allowed', disabled: true, disabledReason: 'Deprecated records cannot be reactivated' };
     case 'REJECTED':
@@ -1239,9 +1242,15 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       });
       setTransitionDialogOpen(false);
       await loadApp();
+      if (pendingTransition.targetStatus === 'PENDING_APPROVAL') {
+        toast.success('Submitted for review');
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Status transition failed';
       setTransitionError(message);
+      if (pendingTransition.targetStatus === 'PENDING_APPROVAL') {
+        toast.error(message || 'Failed to submit for review');
+      }
     } finally {
       setTransitionLoading(false);
     }
@@ -2192,7 +2201,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
         <DialogContent className="bg-card border-border/50">
           <DialogHeader>
             <DialogTitle className="text-foreground">
-              {pendingTransition.label} App
+              {pendingTransition.targetStatus === 'PENDING_APPROVAL' ? 'Submit app for review' : `${pendingTransition.label} App`}
             </DialogTitle>
             <DialogDescription className="text-muted-foreground">
               {pendingTransition.targetStatus === 'PENDING_APPROVAL' && 'Submit this app for approval. All preconditions must pass.'}
@@ -2332,6 +2341,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 onClick={() => !transition.disabled && openTransitionDialog(transition)}
                 disabled={transition.disabled}
                 title={transition.disabled ? transition.disabledReason : undefined}
+                data-testid={transition.testId}
               >
                 <transition.icon className="size-4" />
                 {transition.label}
