@@ -95,6 +95,9 @@ def _run_import(bundle_root, layer_python, import_body):
     env = {
         "PATH": os.environ.get("PATH", ""),
         "PYTHONPATH": os.pathsep.join([bundle_root, layer_python]),
+        # Lambda always sets AWS_REGION before handler code runs; the module
+        # pins its Bedrock region from it at import time.
+        "AWS_REGION": "us-east-1",
     }
     return subprocess.run(
         [sys.executable, "-c", script],

@@ -11,6 +11,7 @@ from tools.kb import s3_get, s3_put
 from tools.converse_utils import extract_text, capture_converse_usage
 from tools.consent import require_consent, consume_consent, ConsentRequired
 from config import bedrock, get_agent_model_id
+from region import deployment_region
 from tools.fence import fence_untrusted
 import request_context
 
@@ -56,7 +57,7 @@ FABRICATION_JOBS_TABLE = os.getenv("FABRICATION_JOBS_TABLE", "")
 # fabricatorQueueService.ts / the CDK comment on FabricationJobsTable), so
 # the session id is looked up directly as the project id.
 PROJECTS_TABLE = os.getenv("PROJECTS_TABLE", "")
-AWS_REGION = os.getenv("AWS_REGION", "ap-southeast-2")
+AWS_REGION = deployment_region()
 
 # ~7 day TTL (epoch seconds) keeps the fabrication-jobs table self-pruning.
 FABRICATION_JOBS_TTL_SECONDS = 7 * 24 * 60 * 60

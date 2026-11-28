@@ -2,11 +2,11 @@ import boto3
 import os
 from strands.models import BedrockModel
 from botocore.config import Config
-from region import cross_region_prefix
+from region import cross_region_prefix, deployment_region
 from model_config_loader import load_intake_model_id
 
 # Force redeploy: model region fix 2026-06-09
-AWS_REGION = os.getenv('AWS_REGION', 'ap-southeast-2')
+AWS_REGION = deployment_region()
 SESSION_BUCKET = os.getenv('SESSION_BUCKET', '')
 KNOWLEDGE_BASE_ID = os.getenv('KNOWLEDGE_BASE_ID', '')
 

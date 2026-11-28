@@ -51,10 +51,11 @@ from tools.fabricate import (
 from tools.kb import s3_get, s3_put
 from tools.state import get_postfab_marker
 from config import SESSION_BUCKET
+from region import deployment_region
 
 logger = logging.getLogger(__name__)
 
-AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
+AWS_REGION = deployment_region()
 FABRICATION_JOBS_TABLE = os.environ.get("FABRICATION_JOBS_TABLE", "")
 
 dynamodb = boto3.resource("dynamodb", region_name=AWS_REGION)

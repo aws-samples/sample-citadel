@@ -5,6 +5,7 @@ import json
 import logging
 import time
 import os
+from region import deployment_region
 from strands.tools import tool
 from datetime import datetime
 from uuid import uuid4
@@ -12,8 +13,8 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 tracing.install_log_filter(logger)
 
-dynamodb = boto3.resource('dynamodb', region_name=os.environ.get('AWS_REGION', 'ap-southeast-2'))
-events_client = boto3.client('events', region_name=os.environ.get('AWS_REGION', 'ap-southeast-2'))
+dynamodb = boto3.resource('dynamodb', region_name=deployment_region())
+events_client = boto3.client('events', region_name=deployment_region())
 
 TABLE_NAME = os.environ.get('SESSION_MEMORY_TABLE', '')
 EVENT_BUS_NAME = os.environ.get('EVENT_BUS_NAME', '')

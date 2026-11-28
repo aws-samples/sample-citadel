@@ -31,11 +31,13 @@ from dataclasses import dataclass
 
 import boto3
 
+from region import deployment_region
+
 logger = logging.getLogger(__name__)
 
 _dynamodb = boto3.resource(
     "dynamodb",
-    region_name=os.environ.get("AWS_REGION", "ap-southeast-2"),
+    region_name=deployment_region(),
 )
 
 _CATALOGUE_PATH = os.path.join(os.path.dirname(__file__), "consent_catalogue.json")
