@@ -287,6 +287,23 @@ class TestCreateResourceCall:
         meta = json.loads(kwargs["descriptors"]["custom"]["data"])
         assert "appId" not in meta
 
+    @given(agent_id=agent_ids, app_id=st.one_of(st.none(), app_ids), schema=tool_schemas)
+    @settings(max_examples=20)
+    def test_citadel_kind_is_agent_regardless_of_app_id(self, agent_id, app_id, schema):
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_agent_config_registry(
+                file_name=f"/tmp/{agent_id}.py",
+                agent_id=agent_id,
+                llm_tool_schema=schema,
+                agent_description="desc",
+                app_id=app_id,
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        meta = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert meta["citadelKind"] == "agent"
+
 
 # ---------------------------------------------------------------------------
 # Requirement 8.3: record is LEFT in its post-create DRAFT (pending-activation)

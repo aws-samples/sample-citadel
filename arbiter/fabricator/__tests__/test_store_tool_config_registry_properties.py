@@ -436,6 +436,24 @@ class TestCreateResourceCall:
         meta = json.loads(kwargs["descriptors"]["custom"]["data"])
         assert "appId" not in meta
 
+    @given(tool_id=tool_ids, app_id=st.one_of(st.none(), app_ids), schema=tool_schemas)
+    @settings(max_examples=20)
+    def test_citadel_kind_is_tool_regardless_of_app_id(self, tool_id, app_id, schema):
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_tool_config_registry(
+                file_name=f"/tmp/{tool_id}.py",
+                tool_id=tool_id,
+                tool_schema=schema,
+                tool_description="desc",
+                app_id=app_id,
+                org_id="test-org",
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        meta = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert meta["citadelKind"] == "tool"
+
 
 # ---------------------------------------------------------------------------
 # Requirement 8.4: initial status is APPROVED (maps to active).
