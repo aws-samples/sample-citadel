@@ -33,6 +33,11 @@ import {
 } from "./registry-sync";
 import { getRegistryService } from "./agent-config-resolver";
 import { resolveKind } from "../utils/citadel-kind";
+import {
+  ensureAgentCacheRowContract,
+  missingAgentConfigParts,
+  parseAgentConfigObject,
+} from "../utils/agent-config-contract";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -108,38 +113,7 @@ async function findExistingRows(agentIds: string[]): Promise<Set<string>> {
 }
 
 /** Row shape this writer creates: the shared cache row plus a config flag. */
-type EnsuredAgentRow = AgentCacheRecord & { configStatus?: "incomplete" };
-
-function isNonBlankString(value: unknown): boolean {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function hasSchemaContent(schema: unknown): boolean {
-  if (typeof schema === "string") return schema.trim().length > 0;
-  return (
-    typeof schema === "object" &&
-    schema !== null &&
-    !Array.isArray(schema) &&
-    Object.keys(schema).length > 0
-  );
-}
-
-/**
- * Names the parts of a projected agent config the supervisor needs to build a
- * tool (name, description, a non-empty schema) that are missing or blank.
- * Empty when the config is complete.
- */
-function missingConfigParts(config: unknown): string[] {
-  if (typeof config !== "object" || config === null || Array.isArray(config)) {
-    return ["config"];
-  }
-  const fields = config as Record<string, unknown>;
-  const missing: string[] = [];
-  if (!isNonBlankString(fields.name)) missing.push("name");
-  if (!isNonBlankString(fields.description)) missing.push("description");
-  if (!hasSchemaContent(fields.schema)) missing.push("schema");
-  return missing;
-}
+type EnsuredAgentRow = AgentCacheRecord;
 
 /**
  * Ensures an AGENT_CONFIG_TABLE row exists for every given registry
@@ -201,7 +175,8 @@ export async function ensureAgentConfigRows(
         continue;
       }
       // SAME row shape registry-sync writes for CREATED/UPDATED events…
-      const item: EnsuredAgentRow = buildAgentCacheRecord(agentId, {
+      let item: EnsuredAgentRow = buildAgentCacheRecord(agentId, {
+        name: record.name,
         description: record.description,
         customDescriptorContent: record.customDescriptorContent ?? null,
         createdAt: record.createdAt
@@ -230,7 +205,9 @@ export async function ensureAgentConfigRows(
       // Project it inactive and flag it so the gap is visible and the row
       // can be repaired; the activator only flips rows that exist, so it
       // stays unchanged.
-      const missing = missingConfigParts(item.config);
+      const missing = missingAgentConfigParts(
+        parseAgentConfigObject(item.config),
+      );
       if (missing.length > 0) {
         item.state = "inactive";
         item.configStatus = "incomplete";
@@ -239,6 +216,10 @@ export async function ensureAgentConfigRows(
           { agentId, registryStatus: record.status, missing },
         );
       }
+
+      // Last step before the write: the row must satisfy the AgentConfig
+      // non-null fields whatever the registry record carried.
+      item = ensureAgentCacheRowContract(item);
 
       await docClient.send(
         new PutCommand({
