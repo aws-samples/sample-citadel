@@ -109,6 +109,37 @@ class TestStoreAgentConfigRegistryStampsPermissions:
         assert inline["requiredPermissions"] == empty_perms
         assert inline["config"]["requiredPermissions"] == empty_perms
 
+    def test_citadel_kind_agent_stamped(self):
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_agent_config_registry(
+                file_name="/tmp/agent.py",
+                agent_id="agent-kind",
+                llm_tool_schema={"type": "object"},
+                agent_description="does things",
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        inline = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert inline["citadelKind"] == "agent"
+
+    def test_citadel_kind_agent_stamped_even_with_app_id(self):
+        """An agent with app_id set must not be misinferred as 'app'."""
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_agent_config_registry(
+                file_name="/tmp/agent.py",
+                agent_id="agent-kind-app",
+                llm_tool_schema={"type": "object"},
+                agent_description="does things",
+                app_id="app-123",
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        inline = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert inline["appId"] == "app-123"
+        assert inline["citadelKind"] == "agent"
+
 
 class TestStoreToolConfigRegistryStampsPermissions:
     def test_required_permissions_stamped_into_config_and_metadata(self):
@@ -144,3 +175,35 @@ class TestStoreToolConfigRegistryStampsPermissions:
         inline = json.loads(kwargs["descriptors"]["custom"]["data"])
         assert "requiredPermissions" not in inline
         assert "requiredPermissions" not in inline["config"]
+
+    def test_citadel_kind_tool_stamped(self):
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_tool_config_registry(
+                file_name="/tmp/tool.py",
+                tool_id="tool-kind",
+                tool_schema={"type": "object"},
+                tool_description="does tool things",
+                org_id="org-1",
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        inline = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert inline["citadelKind"] == "tool"
+
+    def test_citadel_kind_tool_stamped_even_with_app_id(self):
+        client = _make_registry_mock()
+        with patch("index._get_registry_client", return_value=client):
+            store_tool_config_registry(
+                file_name="/tmp/tool.py",
+                tool_id="tool-kind-app",
+                tool_schema={"type": "object"},
+                tool_description="does tool things",
+                org_id="org-1",
+                app_id="app-123",
+            )
+
+        kwargs = client.create_registry_record.call_args.kwargs
+        inline = json.loads(kwargs["descriptors"]["custom"]["data"])
+        assert inline["appId"] == "app-123"
+        assert inline["citadelKind"] == "tool"

@@ -1853,6 +1853,7 @@ def store_agent_config_registry(
             "config": config,
             "createdBy": requested_by,
             "orgId": org_id,
+            "citadelKind": "agent",
         }
         if app_id:
             custom_metadata["appId"] = app_id
@@ -2221,6 +2222,7 @@ def store_tool_config_registry(
             "config": config,
             "createdBy": requested_by,
             "orgId": org_id,
+            "citadelKind": "tool",
         }
         if required_permissions is not None:
             custom_metadata["requiredPermissions"] = required_permissions
