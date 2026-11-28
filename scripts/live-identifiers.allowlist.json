@@ -1,0 +1,24 @@
+{
+  "entries": [
+    { "value": "000000000000", "reason": "all-zero placeholder account id" },
+    { "value": "123456789012", "reason": "AWS documentation example account id, also used as a synthetic id in unit tests" },
+    { "value": "111111111111", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "111122223333", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "222222222222", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "222233334444", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "999988887777", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "100000000000", "reason": "synthetic account id used in unit-test fixtures" },
+    { "value": "999999999999", "reason": "synthetic repeated-digit account id used in unit-test fixtures" },
+    { "value": "999888777666", "reason": "synthetic descending-digit account id used in unit-test fixtures" },
+    { "value": "444455556666", "reason": "synthetic account id used in unit-test and frontend fixtures" },
+    { "value": "111222333444", "reason": "synthetic sequential-digit account id used in frontend test fixtures" },
+    { "value": "AKIAIOSFODNN7EXAMPLE", "reason": "AWS documentation example access key id" },
+    { "value": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "reason": "AWS documentation example secret access key" },
+    { "value": "ASIAIOSFODNN7EXAMPLE", "reason": "AWS documentation-style example temporary key id used in redaction tests" },
+    { "value": "AKIAABCDEFGHIJKLMNOP", "pathGlob": "backend/src/lambda/__tests__/eval-comparison-resolver.artifact-diff.test.ts", "reason": "fabricated key id fixture to prove artifact diffs redact keys" },
+    { "value": "017700000001", "pathGlob": "backend/src/utils/__tests__/url-safety.test.ts", "reason": "false positive: octal-encoded loopback IP literal in an SSRF test, not an account id" },
+    { "value": "499112192323", "pathGlob": "backend/scripts/__tests__/split-gates-account-id-guard.test.ts", "reason": "false positive: comment quoting a 12-digit substring of a SHA-256 hash to explain the guard regex" },
+    { "pathGlob": "arbiter/seedConfig/demo_echo_agent.py", "reason": "known false positive: digest comment containing a 12-digit run, not an account id" },
+    { "pathGlob": ".git-blame-ignore-revs", "reason": "known false positive: commit hashes contain 12-digit runs (file is also skipped by the scanner)" }
+  ]
+}
