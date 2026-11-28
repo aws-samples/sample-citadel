@@ -507,7 +507,11 @@ the Python resolver also reads (see `effective_at` below).
   30 seconds. Each unresolved read logs a WARNING and emits the
   `GovernanceModeUnresolved` metric (namespace `Citadel/Workflows`,
   dimension `Reason` = `environment_unset` | `ssm_error` |
-  `invalid_value`). Alarm on this metric.
+  `invalid_value`). The TypeScript reader (`governance-flag.ts`) follows
+  the same rule and emits the same metric (`ssm_error` | `invalid_value`).
+  The ArbiterStack `GovernanceModeUnresolvedAlarm`
+  (`citadel-governance-mode-unresolved-<env>`) pages on Sum > 0 over 5
+  minutes across all three `Reason` values.
 - **No-SSM-call condition:** if `ENVIRONMENT` is unset, the SSM lookup is
   skipped entirely (there is no well-formed parameter path to query) and
   `strict` is returned immediately (metric emitted once per cold start).

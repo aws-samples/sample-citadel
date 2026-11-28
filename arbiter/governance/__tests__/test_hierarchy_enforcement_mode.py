@@ -235,15 +235,49 @@ def test_valid_value_does_not_emit_the_defaulted_signal(
 # ---------------------------------------------------------------------------
 
 
-def test_default_enforcement_mode_is_shadow_matching_ts_reader() -> None:
+def _ts_reader_source() -> str:
+    path = os.path.join(_PROJECT_ROOT, "backend", "src", "utils", "governance-flag.ts")
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _ts_const(source: str, name: str) -> str:
+    """Return the literal assigned to ``export const <name>`` in the TS reader."""
+    import re
+
+    match = re.search(
+        r"export const " + re.escape(name) + r"(?::[^=]+)?\s*=\s*(\"[^\"]*\"|\d+)\s*;",
+        source,
+    )
+    assert match, f"{name} not found in governance-flag.ts"
+    return match.group(1).strip('"')
+
+
+def test_default_enforcement_mode_is_strict_matching_ts_reader() -> None:
     """Mirrors backend/src/utils/governance-flag.ts's
-    `DEFAULT_ENFORCEMENT_MODE` constant and
-    governance-flag.test.ts's "TS fallback literal matches the shared
-    cross-runtime default" test. Both runtimes must default to the exact
-    same literal — 'shadow' — deliberately, not by coincidence.
+    `DEFAULT_ENFORCEMENT_MODE` constant, read from the TS source itself so
+    the two runtimes cannot drift: both fail closed to 'strict'.
     """
-    assert hierarchy._DEFAULT_ENFORCEMENT_MODE == "shadow"
+    ts = _ts_reader_source()
+    assert hierarchy._DEFAULT_ENFORCEMENT_MODE == "strict"
     assert hierarchy._DEFAULT_ENFORCEMENT_MODE in hierarchy._VALID_ENFORCEMENT_MODES
+    assert _ts_const(ts, "DEFAULT_ENFORCEMENT_MODE") == hierarchy._DEFAULT_ENFORCEMENT_MODE
+
+
+def test_failure_ttl_and_metric_identity_match_ts_reader() -> None:
+    """The 30 s failure TTL, metric name, namespace and unresolved-cutoff
+    sentinel are the same literals on both sides (one alarm covers both)."""
+    from arbiter.governance.grandfathering import EFFECTIVE_AT_UNRESOLVED
+
+    ts = _ts_reader_source()
+    assert int(_ts_const(ts, "FAILURE_RETRY_TTL_SECONDS")) == hierarchy._MODE_FAILURE_RETRY_TTL_SECONDS
+    assert _ts_const(ts, "GOVERNANCE_MODE_UNRESOLVED_METRIC") == hierarchy._METRIC_UNRESOLVED
+    assert _ts_const(ts, "GOVERNANCE_METRIC_NAMESPACE") == hierarchy._METRIC_NAMESPACE
+    with open(
+        os.path.join(_PROJECT_ROOT, "backend", "src", "utils", "is-grandfathered.ts"),
+        encoding="utf-8",
+    ) as fh:
+        assert _ts_const(fh.read(), "EFFECTIVE_AT_UNRESOLVED") == EFFECTIVE_AT_UNRESOLVED
 
 
 # ---------------------------------------------------------------------------

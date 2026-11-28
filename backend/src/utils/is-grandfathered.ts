@@ -19,6 +19,16 @@ export type GrandfatheredBypassedGate =
   "C3_assessment_required" | "C7_adr_required" | "C10_spec_required";
 
 /**
+ * Returned by `getGovernanceEffectiveAt` when the cutoff could not be read
+ * (transport error / invalid value) and no last-known-good value exists.
+ * Distinct from `null` (legitimately "no cutoff yet"): the sentinel is NOT
+ * grandfathered, so an unreadable cutoff never grandfathers everyone.
+ * Same literal as `EFFECTIVE_AT_UNRESOLVED` in
+ * arbiter/governance/grandfathering.py.
+ */
+export const EFFECTIVE_AT_UNRESOLVED = "__EFFECTIVE_AT_UNRESOLVED__";
+
+/**
  * Pure implementation of the grandfathering rule.
  *
  * Rule (QT2B-10):
@@ -27,6 +37,7 @@ export type GrandfatheredBypassedGate =
  *   - project.createdAt === effectiveAt ⇒ false (exact cutoff is NOT grandfathered)
  *   - project.createdAt > effectiveAt ⇒ false
  *   - malformed `createdAt` (missing, non-string, empty) ⇒ true (conservative bypass)
+ *   - `effectiveAt === EFFECTIVE_AT_UNRESOLVED` ⇒ false (unreadable cutoff fails closed)
  *
  * This function is pure — no I/O. Callers wire it with the live SSM value.
  */
@@ -34,6 +45,10 @@ export function isGrandfatheredPure(
   createdAt: string | null | undefined,
   effectiveAt: string | null,
 ): boolean {
+  // Unreadable cutoff: fail closed. Handled before the parity-guarded rule
+  // because the sentinel is a degraded-read signal, not part of the shared
+  // grandfathering rule (Python mirrors this outside its guard region too).
+  if (effectiveAt === EFFECTIVE_AT_UNRESOLVED) return false;
   // PARITY-GUARD:BEGIN — mirrored verbatim in arbiter/governance/grandfathering.py's
   // is_grandfathered_pure. If you change the logic between these markers, you MUST
   // update BOTH implementations AND recompute the sha256 in

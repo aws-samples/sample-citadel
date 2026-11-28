@@ -167,6 +167,14 @@ beforeEach(() => {
   ddbMock.reset();
   jest.restoreAllMocks();
   governanceFlag.__resetGovernanceFlagCacheForTest();
+  // Default mode for tests that do not care about it. These tests never
+  // stub SSM, so the real reader would hit its fail-closed 'strict' default
+  // and the quality gate would refuse every promotion; pinning 'shadow'
+  // preserves this suite's pre-existing non-blocking baseline. Tests that
+  // exercise a specific mode override this with their own mockResolvedValue.
+  jest
+    .spyOn(governanceFlag, "getGovernanceEnforce")
+    .mockResolvedValue("shadow");
   // Default: no promotion-policy config row exists for any org, so
   // resolvePromotionPolicy resolves ok:true/DEFAULT_PROMOTION_POLICY for
   // every test that doesn't explicitly stub/mock policy resolution

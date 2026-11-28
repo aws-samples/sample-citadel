@@ -282,6 +282,15 @@ that discovers every DLQ from the synthesized templates and fails if any is
 unalarmed. Triage and redrive for both alarms:
 [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md).
 
+**Governance mode alarm (ArbiterStack).** When the governance enforcement
+mode cannot be read from SSM, both the Python and TypeScript readers fail
+closed to the last-known-good mode, else `strict`, and emit
+`Citadel/Workflows` `GovernanceModeUnresolved` (dimension `Reason` =
+`environment_unset` | `ssm_error` | `invalid_value`).
+`citadel-governance-mode-unresolved-${env}` sums the three series and alarms
+on Sum > 0 over 5 minutes (`notBreaching` on missing data), routed through
+the same alarm topic as the other ArbiterStack alarms.
+
 Every alarm carries an in-code comment marking its threshold as a
 **dev-calibrated starting point**. The existing `OffFrontierEscalations`
 alarm (arbiter-stack) and the backend-stack Lambda error/throttle alarms are

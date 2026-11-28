@@ -6,7 +6,17 @@ import {
   __resetGovernanceFlagCacheForTest,
   type GovernanceEnforce,
   DEFAULT_ENFORCEMENT_MODE,
+  EFFECTIVE_AT_UNRESOLVED,
+  FAILURE_RETRY_TTL_SECONDS,
 } from "../governance-flag";
+import { isGrandfatheredPure } from "../is-grandfathered";
+
+/** An SSM ParameterNotFound as the SDK raises it (identified by `name`). */
+function parameterNotFound(): Error {
+  return Object.assign(new Error("Parameter not found"), {
+    name: "ParameterNotFound",
+  });
+}
 
 const ssmMock = mockClient(SSMClient);
 
@@ -55,12 +65,12 @@ describe("governance-flag", () => {
     expect(await getGovernanceEnforce(ENV)).toBe("strict");
   });
 
-  test("falls back to shadow on SSM error", async () => {
+  test("falls back to strict (fail closed) on SSM error", async () => {
     ssmMock.on(GetParameterCommand).rejects(new Error("ParameterNotFound"));
-    expect(await getGovernanceEnforce(ENV)).toBe("shadow");
+    expect(await getGovernanceEnforce(ENV)).toBe("strict");
   });
 
-  test("falls back to shadow for unrecognised value", async () => {
+  test("falls back to strict for unrecognised value", async () => {
     ssmMock
       .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
       .resolves({ Parameter: { Value: "anarchy" } });
@@ -69,18 +79,20 @@ describe("governance-flag", () => {
         Name: `/citadel/governance/effective_at/${ENV}`,
       })
       .resolves({ Parameter: { Value: "" } });
-    expect(await getGovernanceEnforce(ENV)).toBe("shadow");
+    expect(await getGovernanceEnforce(ENV)).toBe("strict");
   });
 
-  test("TS fallback literal matches the shared cross-runtime default (shadow)", async () => {
+  test("TS fallback literal matches the shared cross-runtime default (strict)", async () => {
     // Cross-runtime contract: this literal must equal Python's
-    // _DEFAULT_ENFORCEMENT_MODE ('shadow') — see
+    // _DEFAULT_ENFORCEMENT_MODE ('strict') — see
     // arbiter/governance/__tests__/test_hierarchy_enforcement_mode.py's
     // equivalent assertions and hierarchy.py's _DEFAULT_ENFORCEMENT_MODE.
     // A future edit to either side that lets them diverge must fail here.
     ssmMock.on(GetParameterCommand).rejects(new Error("ParameterNotFound"));
-    const DEFAULT_ENFORCEMENT_MODE: GovernanceEnforce = "shadow";
-    expect(await getGovernanceEnforce(ENV)).toBe(DEFAULT_ENFORCEMENT_MODE);
+    const PYTHON_DEFAULT: GovernanceEnforce = "strict";
+    expect(DEFAULT_ENFORCEMENT_MODE).toBe(PYTHON_DEFAULT);
+    expect(FAILURE_RETRY_TTL_SECONDS).toBe(30);
+    expect(await getGovernanceEnforce(ENV)).toBe(PYTHON_DEFAULT);
   });
 
   test("logs a warning on SSM error (visibility parity with Python logger.warning)", async () => {
@@ -115,7 +127,7 @@ describe("governance-flag", () => {
     warnSpy.mockRestore();
   });
 
-  test('emits a "governance flag defaulted" EMF signal on SSM error, distinguishing a defaulted mode from a configured one', async () => {
+  test("emits a GovernanceModeUnresolved EMF signal (Citadel/Workflows, Reason dimension) on SSM error", async () => {
     const logSpy = jest
       .spyOn(console, "log")
       .mockImplementation(() => undefined);
@@ -123,14 +135,18 @@ describe("governance-flag", () => {
     await getGovernanceEnforce(ENV);
     const defaultedLine = logSpy.mock.calls
       .map((call) => String(call[0]))
-      .find((line) => line.includes("GovernanceFlagDefaulted"));
+      .find((line) => line.includes("GovernanceModeUnresolved"));
     expect(defaultedLine).toBeDefined();
     const parsed = JSON.parse(defaultedLine as string);
-    expect(parsed.GovernanceFlagDefaulted).toBe(1);
+    expect(parsed.GovernanceModeUnresolved).toBe(1);
+    expect(parsed.Reason).toBe("ssm_error");
+    const directive = parsed._aws.CloudWatchMetrics[0];
+    expect(directive.Namespace).toBe("Citadel/Workflows");
+    expect(directive.Dimensions).toEqual([["Reason"]]);
     logSpy.mockRestore();
   });
 
-  test('does NOT emit the "governance flag defaulted" signal when a valid value is read', async () => {
+  test("does NOT emit GovernanceModeUnresolved when a valid value is read", async () => {
     const logSpy = jest
       .spyOn(console, "log")
       .mockImplementation(() => undefined);
@@ -145,7 +161,7 @@ describe("governance-flag", () => {
     await getGovernanceEnforce(ENV);
     const defaultedLine = logSpy.mock.calls
       .map((call) => String(call[0]))
-      .find((line) => line.includes("GovernanceFlagDefaulted"));
+      .find((line) => line.includes("GovernanceModeUnresolved"));
     expect(defaultedLine).toBeUndefined();
     logSpy.mockRestore();
   });
@@ -162,7 +178,7 @@ describe("governance-flag", () => {
     expect(await getGovernanceEffectiveAt(ENV)).toBeNull();
   });
 
-  test("effective_at null when absent (SSM error)", async () => {
+  test("effective_at null when the parameter does not exist (ParameterNotFound = no cutoff)", async () => {
     ssmMock
       .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
       .resolves({ Parameter: { Value: "permissive" } });
@@ -170,8 +186,63 @@ describe("governance-flag", () => {
       .on(GetParameterCommand, {
         Name: `/citadel/governance/effective_at/${ENV}`,
       })
-      .rejects(new Error("ParameterNotFound"));
+      .rejects(parameterNotFound());
     expect(await getGovernanceEffectiveAt(ENV)).toBeNull();
+  });
+
+  test('effective_at null for the seeded "__EMPTY__" placeholder', async () => {
+    ssmMock
+      .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+      .resolves({ Parameter: { Value: "shadow" } });
+    ssmMock
+      .on(GetParameterCommand, {
+        Name: `/citadel/governance/effective_at/${ENV}`,
+      })
+      .resolves({ Parameter: { Value: "__EMPTY__" } });
+    expect(await getGovernanceEffectiveAt(ENV)).toBeNull();
+  });
+
+  describe("unresolved effective_at sentinel", () => {
+    const failEffectiveAt = (err: Error) => {
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "strict" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .rejects(err);
+    };
+
+    test("transport error with no last-known-good yields the sentinel", async () => {
+      failEffectiveAt(new Error("Rate exceeded"));
+      expect(await getGovernanceEffectiveAt(ENV)).toBe(EFFECTIVE_AT_UNRESOLVED);
+    });
+
+    test("invalid timestamp with no last-known-good yields the sentinel", async () => {
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "strict" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .resolves({ Parameter: { Value: "not-a-date" } });
+      expect(await getGovernanceEffectiveAt(ENV)).toBe(EFFECTIVE_AT_UNRESOLVED);
+    });
+
+    test("the sentinel is NOT grandfathered, whatever createdAt is", () => {
+      expect(
+        isGrandfatheredPure("2020-01-01T00:00:00Z", EFFECTIVE_AT_UNRESOLVED),
+      ).toBe(false);
+      expect(isGrandfatheredPure(undefined, EFFECTIVE_AT_UNRESOLVED)).toBe(
+        false,
+      );
+    });
+
+    test("negative control: null cutoff still grandfathers everyone", () => {
+      expect(isGrandfatheredPure("2099-01-01T00:00:00Z", null)).toBe(true);
+    });
   });
 
   test("cache hit within TTL produces only one SSM batch", async () => {
@@ -297,9 +368,98 @@ describe("governance-flag", () => {
         .spyOn(console, "warn")
         .mockImplementation(() => undefined);
 
-      // Should keep the last good value ('strict'), not fall back to 'shadow'
+      // Should keep the last good value ('strict')
       expect(await getGovernanceEnforce(ENV)).toBe("strict");
       expect(warnSpy).toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    test("transport error after a good read keeps the last-known-good cutoff, not the sentinel", async () => {
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "strict" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .resolves({ Parameter: { Value: "2026-06-01T00:00:00Z" } });
+      expect(await getGovernanceEffectiveAt(ENV)).toBe("2026-06-01T00:00:00Z");
+
+      jest.advanceTimersByTime(61_000);
+      ssmMock.reset();
+      ssmMock.on(GetParameterCommand).rejects(new Error("Rate exceeded"));
+      const warnSpy = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      expect(await getGovernanceEffectiveAt(ENV)).toBe("2026-06-01T00:00:00Z");
+      expect(await getGovernanceEnforce(ENV)).toBe("strict");
+      warnSpy.mockRestore();
+    });
+
+    test("invalid enforce value after a good 'permissive' read keeps 'permissive' (last-known-good beats the strict default) and emits the metric", async () => {
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "permissive" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .resolves({ Parameter: { Value: "" } });
+      expect(await getGovernanceEnforce(ENV)).toBe("permissive");
+
+      jest.advanceTimersByTime(61_000);
+      ssmMock.reset();
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "anarchy" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .resolves({ Parameter: { Value: "" } });
+      const warnSpy = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      const logSpy = jest
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      expect(await getGovernanceEnforce(ENV)).toBe("permissive");
+      const line = logSpy.mock.calls
+        .map((c) => String(c[0]))
+        .find((l) => l.includes("GovernanceModeUnresolved"));
+      expect(JSON.parse(line as string).Reason).toBe("invalid_value");
+      warnSpy.mockRestore();
+      logSpy.mockRestore();
+    });
+
+    test("a failed read is retried after 30s, not cached for the 60s success TTL", async () => {
+      ssmMock.on(GetParameterCommand).rejects(new Error("Rate exceeded"));
+      const warnSpy = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      expect(await getGovernanceEnforce(ENV)).toBe("strict");
+      expect(ssmMock.calls().length).toBe(2);
+
+      jest.advanceTimersByTime(29_000);
+      await getGovernanceEnforce(ENV);
+      expect(ssmMock.calls().length).toBe(2); // still within the failure TTL
+
+      jest.advanceTimersByTime(2_000); // 31s total, well under 60s
+      await getGovernanceEnforce(ENV);
+      expect(ssmMock.calls().length).toBe(4); // retried
+
+      // Recovery: a good read replaces the fallback.
+      ssmMock.reset();
+      ssmMock
+        .on(GetParameterCommand, { Name: `/citadel/governance/enforce/${ENV}` })
+        .resolves({ Parameter: { Value: "shadow" } });
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: `/citadel/governance/effective_at/${ENV}`,
+        })
+        .resolves({ Parameter: { Value: "" } });
+      jest.advanceTimersByTime(31_000);
+      expect(await getGovernanceEnforce(ENV)).toBe("shadow");
       warnSpy.mockRestore();
     });
 

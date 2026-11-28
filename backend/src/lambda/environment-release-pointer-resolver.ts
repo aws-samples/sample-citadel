@@ -68,26 +68,15 @@
  * agent-import-resolver.ts already consults. No new TS mode reader is
  * introduced here.
  *
- * MODE-LOOKUP FAILURE FALLBACK (design item 6 — investigated; runtimes now
- * match): `getGovernanceEnforce` falls back to 'shadow' on any SSM read
- * error or an out-of-allowlist value (see governance-flag.ts's
- * `DEFAULT_ENFORCEMENT_MODE` / `refresh`/`isValidEnforce`). The Python
- * dispatch path's equivalent resolver,
- * `arbiter/governance/hierarchy.py::_resolve_enforcement_mode`, falls
- * back to the SAME literal, 'shadow' (`_DEFAULT_ENFORCEMENT_MODE`), on
- * the identical failure class, and both `arbiter/stepRunner/executor.py`
- * and `arbiter/supervisor/index.py` consume that value via
- * `getattr(state, 'enforcement_mode', 'shadow')` before gating dispatch.
- * This was previously a documented DIVERGENCE (TS fell back to
- * 'permissive', which is telemetry-and-record-silent per
- * governanceDisposition('permissive')) — that divergence has been fixed
- * by moving the TS default to 'shadow' to match Python, deliberately,
- * per the enforcement-lookup fallback assessment: 'shadow' evaluates and
- * records (a ledger finding IS written, per this file's own gate below)
- * without introducing any new blocking versus the old 'permissive'
- * default (both are `block: false`). See governance-flag.ts's module doc
- * for the full rationale and the cross-runtime contract test pinning
- * both sides to the same literal.
+ * MODE-LOOKUP FAILURE FALLBACK: `getGovernanceEnforce` returns its
+ * last-known-good value on any SSM read error or out-of-allowlist value,
+ * and otherwise fails CLOSED to 'strict' (governance-flag.ts's
+ * `DEFAULT_ENFORCEMENT_MODE`), emitting the `GovernanceModeUnresolved`
+ * metric. The Python dispatch path
+ * (`arbiter/governance/hierarchy.py::_resolve_enforcement_mode`) uses the
+ * same rule and literal; the cross-runtime contract tests pin both sides.
+ * An unreadable mode therefore blocks (and records) a failing promotion
+ * instead of silently weakening the gate; the failure is retried after 30 s.
  *
  * The twin `validateReleaseGate` in `release-resolver.ts:197` (cut-time
  * seam) is a DIFFERENT concern and stays a no-op — this file does not
