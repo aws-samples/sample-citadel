@@ -10,6 +10,7 @@ import {
   SecretsManagerClient,
   CreateSecretCommand,
   GetSecretValueCommand,
+  UpdateSecretCommand,
   DeleteSecretCommand,
 } from "@aws-sdk/client-secrets-manager";
 import {
@@ -48,6 +49,11 @@ import {
   deprovisionCredentialProvider,
 } from "../utils/gateway-target-manager";
 import { PermissionError } from "./adapters/errors";
+import {
+  parseAndEnforceUrl,
+  emitUrlRefused,
+  UrlRejectedError,
+} from "../utils/url-safety";
 
 const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const secretsManager = new SecretsManagerClient({});
@@ -694,6 +700,126 @@ async function createIntegration(
   }
 }
 
+/**
+ * Config fields that decide which host an integration talks to. The stored
+ * secret is sent to that host on test/connect, so changing one of these is a
+ * credential-exfiltration vector unless fresh credentials come with it.
+ * `subdomain` is Zendesk's host label (`https://<subdomain>.zendesk.com`).
+ * Each field is also accepted in its kebab-case SSM form (`base-url`), which
+ * updateIntegration writes to SSM and testIntegration reads back.
+ */
+const ENDPOINT_CONFIG_FIELDS = [
+  "baseUrl",
+  "instanceUrl",
+  "serverUrl",
+  "subdomain",
+] as const;
+
+/**
+ * Credential-borne endpoints (MCP_SERVER OAuth2). Supplying any of these in
+ * an update re-points where the client secret is sent, so it is treated as an
+ * endpoint change and the secret is replaced, not merged.
+ */
+const ENDPOINT_CREDENTIAL_FIELDS = [
+  "discoveryUrl",
+  "authorizationUrl",
+  "tokenUrl",
+] as const;
+
+const DNS_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+function isCredentialEndpointField(field: string): boolean {
+  return (ENDPOINT_CREDENTIAL_FIELDS as readonly string[]).includes(field);
+}
+
+function endpointAliasKey(field: string): string {
+  return field.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+}
+
+function normalizeEndpointValue(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  return typeof value === "string" ? value.trim() : JSON.stringify(value);
+}
+
+/**
+ * Collapse the camelCase and kebab-case spellings of each endpoint field in
+ * an update's config to one value so every downstream consumer (secret, SSM,
+ * DynamoDB row) sees the same endpoint. Conflicting spellings are rejected.
+ */
+function canonicalizeEndpointConfig(
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = { ...config };
+  for (const field of ENDPOINT_CONFIG_FIELDS) {
+    const alias = endpointAliasKey(field);
+    const supplied = [field, alias].filter((key) => config[key] !== undefined);
+    if (supplied.length === 0) continue;
+    const distinct = new Set(
+      supplied.map((key) => normalizeEndpointValue(config[key])),
+    );
+    if (distinct.size > 1) {
+      throw new Error(`Invalid endpoint for ${field}: Invalid endpoint`);
+    }
+    out[field] = config[supplied[0]];
+    if (config[alias] !== undefined) out[alias] = config[supplied[0]];
+  }
+  return out;
+}
+
+/** Endpoint fields whose value in this update differs from the stored row. */
+function findChangedEndpointFields(
+  current: Record<string, unknown> | undefined,
+  config: Record<string, unknown> | undefined,
+  credentials: IntegrationCredentialsInput | undefined,
+): string[] {
+  const changed: string[] = [];
+  for (const field of ENDPOINT_CONFIG_FIELDS) {
+    if (config?.[field] === undefined) continue;
+    if (
+      normalizeEndpointValue(config[field]) !==
+      normalizeEndpointValue(current?.[field])
+    ) {
+      changed.push(field);
+    }
+  }
+  for (const field of ENDPOINT_CREDENTIAL_FIELDS) {
+    if (credentials?.[field] !== undefined) changed.push(field);
+  }
+  return changed;
+}
+
+/**
+ * Run the create-time SSRF / vendor host-pattern check on a new endpoint
+ * value. Fails closed on anything that is not a non-empty string URL (or a
+ * single DNS label for `subdomain`). The rejection detail is not surfaced.
+ */
+function assertValidEndpointValue(
+  integrationType: string,
+  hostPattern: string | undefined,
+  field: string,
+  value: unknown,
+): void {
+  const site = `updateIntegration:${integrationType}`;
+  try {
+    if (typeof value !== "string" || value.trim() === "") {
+      throw new UrlRejectedError();
+    }
+    let url = value.trim();
+    let pattern = hostPattern;
+    if (field === "subdomain") {
+      if (!DNS_LABEL.test(url)) throw new UrlRejectedError();
+      url = `https://${url}.zendesk.com`;
+    } else if (isCredentialEndpointField(field)) {
+      // OAuth endpoints live on the identity provider, not the service host.
+      pattern = undefined;
+    }
+    parseAndEnforceUrl(url, { hostPattern: pattern, site });
+  } catch {
+    emitUrlRefused(site);
+    throw new Error(`Invalid endpoint for ${field}: Invalid endpoint`);
+  }
+}
+
 async function updateIntegration(
   input: UpdateIntegrationInput,
   event: unknown,
@@ -709,6 +835,46 @@ async function updateIntegration(
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
   }
 
+  // Endpoint-change gate. The stored secret is sent to whatever host the
+  // integration points at, so re-pointing it needs fresh credentials in the
+  // same request, a validated URL, and a replaced (never merged) secret.
+  // Everything here runs before any Secrets Manager / SSM / DynamoDB write.
+  const config = input.config
+    ? canonicalizeEndpointConfig(input.config)
+    : undefined;
+  const changedEndpointFields = findChangedEndpointFields(
+    integration.config,
+    config,
+    input.credentials,
+  );
+  const endpointChanged = changedEndpointFields.length > 0;
+  if (endpointChanged) {
+    for (const field of changedEndpointFields) {
+      assertValidEndpointValue(
+        integration.integrationType,
+        spec.hostPattern,
+        field,
+        isCredentialEndpointField(field)
+          ? input.credentials?.[field]
+          : config?.[field],
+      );
+    }
+    if (!input.credentials) {
+      throw new Error(
+        `Invalid credentials: credentials must be supplied in the same request when changing ${changedEndpointFields.join(", ")}`,
+      );
+    }
+    const credValidation = validateCredentials(
+      integration.integrationType,
+      input.credentials,
+    );
+    if (!credValidation.valid) {
+      throw new Error(
+        `Invalid credentials: ${credValidation.errors.join(", ")}`,
+      );
+    }
+  }
+
   if (input.credentials) {
     const secretValue: Record<string, unknown> = {};
 
@@ -720,31 +886,42 @@ async function updateIntegration(
 
     for (const configField of spec.configuration.required) {
       const configVal =
-        input.config?.[configField] || integration.config[configField];
+        config?.[configField] || integration.config[configField];
       if (configVal) {
         secretValue[configField] = configVal;
       }
     }
 
-    const existing = await secretsManager.send(
-      new GetSecretValueCommand({ SecretId: integration.secretArn }),
-    );
+    if (endpointChanged) {
+      // Replace the secret outright: nothing stored for the old endpoint may
+      // ride along to the new one.
+      await secretsManager.send(
+        new UpdateSecretCommand({
+          SecretId: integration.secretArn,
+          SecretString: JSON.stringify(secretValue),
+        }),
+      );
+    } else {
+      const existing = await secretsManager.send(
+        new GetSecretValueCommand({ SecretId: integration.secretArn }),
+      );
 
-    const existingData = existing.SecretString
-      ? JSON.parse(existing.SecretString)
-      : {};
-    const mergedData = { ...existingData, ...secretValue };
+      const existingData = existing.SecretString
+        ? JSON.parse(existing.SecretString)
+        : {};
+      const mergedData = { ...existingData, ...secretValue };
 
-    await secretsManager.send(
-      new CreateSecretCommand({
-        Name: integration.secretArn.split(":").pop()!,
-        SecretString: JSON.stringify(mergedData),
-      }),
-    );
+      await secretsManager.send(
+        new CreateSecretCommand({
+          Name: integration.secretArn.split(":").pop()!,
+          SecretString: JSON.stringify(mergedData),
+        }),
+      );
+    }
   }
 
-  if (input.config) {
-    integration.config = { ...integration.config, ...input.config };
+  if (config) {
+    integration.config = { ...integration.config, ...config };
 
     if (input.credentials?.email) {
       integration.config.email = input.credentials.email;
@@ -754,7 +931,7 @@ async function updateIntegration(
       const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
         g[1].toUpperCase(),
       );
-      const value = input.config[paramName] || input.config[camelCaseKey];
+      const value = config[paramName] || config[camelCaseKey];
 
       if (value !== undefined) {
         await ssm.send(
