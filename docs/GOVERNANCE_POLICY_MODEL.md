@@ -48,7 +48,7 @@ A case-law entry has a `pattern` dict, a `resolution` (an `ArbitrationDecision`)
 
 A pattern matches when every key equals either an attribute of the request or, when the request has no such attribute, an entry in `request.context` (`arbiter/governance/engine.py:672-685`). The first matching entry wins (`arbiter/governance/engine.py:667-670`).
 
-The loader drops revoked rows, rows missing `entryId` or `resolution`, and rows whose `resolution` is not an `ArbitrationDecision` value (`arbiter/governance/hierarchy.py:325-345`). A non-integer `precedence` becomes 0 (`arbiter/governance/hierarchy.py:350-353`). The engine never reads `scope_of_applicability` (`arbiter/governance/models.py:323`).
+The loader drops revoked rows, rows missing `entryId` or `resolution`, and rows whose `resolution` is not an `ArbitrationDecision` value (`arbiter/governance/hierarchy.py:325-345`). `precedence` is coerced with `int()` (`arbiter/governance/hierarchy.py:351`). It truncates a `Decimal` such as 2.5 to 2 and parses a numeric string such as `'7'` as 7. A value `int()` rejects (`None`, or a string such as `'2.5'` or `'high'`) becomes 0 (`arbiter/governance/hierarchy.py:350-353`). The engine never reads `scope_of_applicability` (`arbiter/governance/models.py:323`).
 
 ### 1.4 Composition contracts
 
@@ -155,7 +155,12 @@ Each item below lets a malformed or missing policy input widen what is permitted
 6. **Non-numeric expiry.** A stored `expiryTimestamp` that is not a number becomes `None`, meaning the unit never expires (`arbiter/governance/hierarchy.py:263-267`).
 7. **Missing constitutional layers.** An unset `CONSTITUTIONAL_LAYERS_TABLE` loads an empty list with a warning (`arbiter/governance/hierarchy.py:226-232`, `arbiter/governance/hierarchy.py:429-432`). With no layers the engine skips the review (`arbiter/governance/engine.py:713-714`). A layer row without `layerId` is skipped (`arbiter/governance/hierarchy.py:366-374`).
 8. **Rules with a missing `field`.** The actual value becomes `context.get(None)`, which is `None` (`arbiter/governance/engine.py:718-721`). A `not_exists` rule written that way can never fire.
-9. **`gt` and `lt` with a non-comparable operand.** The comparison raises `TypeError` (`arbiter/governance/engine.py:732-739`). The worker gate refuses on the exception. Other callers see the exception propagate (`arbiter/governance/engine.py:121-124`).
+9. **`gt` and `lt` with string operands.** Two strings compare lexicographically, so `'10'` is less than `'9'` and a numeric-looking threshold stored as a string gives the wrong answer without an error (`arbiter/governance/engine.py:732-739`). Only a mix of types, such as a string against a number, raises `TypeError` (see the note below).
+10. **Layer with missing or corrupt `rules`.** The loader reads `rules` through `_maybe_json` with an empty-list default (`arbiter/governance/hierarchy.py:376`). A missing attribute, a `null`, or an unparsable JSON string loads as `[]` with no log line (`arbiter/governance/hierarchy.py:211-215`). That layer enforces nothing.
+
+### Fail-closed by accident
+
+A non-comparable operand in `gt` or `lt` raises `TypeError` (`arbiter/governance/engine.py:732-739`), and `evaluate` does not catch it (`arbiter/governance/engine.py:121-124`). The worker gate catches the exception and refuses the dispatch (`arbiter/workerWrapper/constitution_gate.py:522-527`). The supervisor calls `evaluate` with no guard (`arbiter/supervisor/index.py:993`), so the exception propagates and the dispatch fails. Both paths deny, but neither is a designed policy decision. The non-numeric limit case in item 4 behaves the same way.
 
 ## 8. Why not Cedar
 

@@ -380,7 +380,15 @@ def full_scenarios(draw):
             case_id=f"case-{i}",
             pattern=draw(
                 st.sampled_from(
-                    [{}, {"domain": request.domain}, {"env": request.context["env"]}]
+                    [
+                        {},
+                        {"domain": request.domain},
+                        {"env": request.context["env"]},
+                        # Cannot match: no request carries this domain, so the
+                        # decision comes from the engine pipeline, not from
+                        # echoing the drawn case-law resolution.
+                        {"domain": "no-such-domain"},
+                    ]
                 )
             ),
             resolution=draw(st.sampled_from(sorted(_CONSTRUCTED, key=str))),
