@@ -31,7 +31,7 @@ describe("BackendStack — Registration Handler Lambda and EventBridge Rule (Tas
   test("Registration handler Lambda function exists with correct runtime and handler", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "app-component-registration-handler.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
     });
   });
 

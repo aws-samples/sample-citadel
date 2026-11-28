@@ -34,9 +34,9 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "@visx/scale"
         update-types: ["version-update:semver-major"]
-      # @types/node major tracks Node LTS; runtime is pinned to Node 24
+      # @types/node major tracks the Lambda runtime (Node 26); skip newer majors
       - dependency-name: "@types/node"
-        update-types: ["version-update:semver-major"]
+        versions: [">=27"]
     labels:
       - dependencies
 
@@ -74,9 +74,9 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "@visx/scale"
         update-types: ["version-update:semver-major"]
-      # @types/node major tracks Node LTS; runtime is pinned to Node 24
+      # @types/node major tracks the Lambda runtime (Node 26); skip newer majors
       - dependency-name: "@types/node"
-        update-types: ["version-update:semver-major"]
+        versions: [">=27"]
     labels:
       - dependencies
 
@@ -129,9 +129,9 @@ updates:
     ignore:
       - dependency-name: typescript
         update-types: ["version-update:semver-major"]
-      # @types/node major tracks Node LTS; runtime is pinned to Node 24
+      # @types/node major tracks the Lambda runtime (Node 26); skip newer majors
       - dependency-name: "@types/node"
-        update-types: ["version-update:semver-major"]
+        versions: [">=27"]
     labels:
       - dependencies
 

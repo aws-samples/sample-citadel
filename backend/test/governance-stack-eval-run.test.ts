@@ -254,10 +254,10 @@ describe("GovernanceStack — eval-run wiring (CIT-102)", () => {
     ({ template } = createTestStack());
   });
 
-  test("EvalRunResolverFunction exists with Node.js 24.x runtime and eval-run table env vars", () => {
+  test("EvalRunResolverFunction exists with Node.js 26.x runtime and eval-run table env vars", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-run-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           EVAL_RUNS_TABLE: Match.anyValue(),
@@ -320,7 +320,7 @@ describe("GovernanceStack — eval-run wiring (CIT-102)", () => {
   test("EvalConversationWorkerFunction exists with a 15-minute timeout and an SQS event source mapping to the dispatch queue", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-conversation-worker.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 900,
     });
     template.hasResourceProperties("AWS::Lambda::EventSourceMapping", {
@@ -349,7 +349,7 @@ describe("GovernanceStack — eval-run wiring (CIT-102)", () => {
   test("EvalRunnerFunction exists with eval-run table + executions table env vars (F3 fix: driver Lambda is provisioned)", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-runner.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           EVAL_RUNS_TABLE: Match.anyValue(),

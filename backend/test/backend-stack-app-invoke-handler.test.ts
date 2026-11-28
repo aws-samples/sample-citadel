@@ -28,10 +28,10 @@ describe("BackendStack — AppInvokeHandler (Agent App invoke-path fix)", () => 
     template = Template.fromStack(stack);
   });
 
-  test("AppInvokeHandler exists with Node.js 24.x runtime, 30s timeout, and correct env vars", () => {
+  test("AppInvokeHandler exists with Node.js 26.x runtime, 30s timeout, and correct env vars", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "app-invoke-handler.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 30,
       Environment: {
         Variables: Match.objectLike({

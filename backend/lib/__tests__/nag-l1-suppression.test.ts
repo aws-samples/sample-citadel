@@ -1,20 +1,19 @@
 /**
- * Guard test for the SuppressNodejsL1Nag Aspect.
+ * Guard test: the project runs the latest Lambda Node.js runtime and carries
+ * no AwsSolutions-L1 suppression for it.
  *
  * Verifies:
- *  1. Every Node.js CfnFunction carries exactly the AwsSolutions-L1
- *     suppression with the canonical reason text.
- *  2. No Python CfnFunction carries an L1 suppression.
- *  3. No stack-level L1 suppression exists.
- *  4. The Aspect is idempotent (applying twice does not duplicate).
+ *  1. NODE_RUNTIME is NODEJS_26_X (nodejs26.x).
+ *  2. The SuppressNodejsL1Nag aspect module is gone and bin/app.ts does not
+ *     reference it.
+ *  3. Synthesized Node.js CfnFunctions (built from NODE_RUNTIME) carry no
+ *     AwsSolutions-L1 suppression, at resource or stack level.
  */
+import * as fs from "fs";
+import * as path from "path";
 import * as cdk from "aws-cdk-lib";
 import * as lambda from "aws-cdk-lib/aws-lambda";
-import {
-  SuppressNodejsL1Nag,
-  L1_SUPPRESSION_REASON,
-} from "../nag-l1-suppression-aspect";
-import { NODE_RUNTIME, PYTHON_RUNTIME } from "../runtime-constants";
+import { NODE_RUNTIME } from "../runtime-constants";
 
 interface NagSuppression {
   id: string;
@@ -31,154 +30,74 @@ interface CfnResource {
   };
 }
 
-function buildTestApp(): {
-  app: cdk.App;
-  stack: cdk.Stack;
+const LIB_DIR = path.resolve(__dirname, "..");
+const APP_TS = path.resolve(LIB_DIR, "..", "bin", "app.ts");
+
+function synthTemplate(): {
+  Resources: Record<string, CfnResource>;
+  Metadata?: { cdk_nag?: { rules_to_suppress?: NagSuppression[] } };
 } {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
   const stack = new cdk.Stack(app, "L1GuardStack", {
     env: { account: "123456789012", region: "us-east-1" },
   });
-
-  // Node.js function — should get the suppression
-  new lambda.Function(stack, "NodejsFn", {
-    runtime: NODE_RUNTIME,
-    handler: "index.handler",
-    code: lambda.Code.fromInline("exports.handler = () => {}"),
-  });
-
-  // Second Node.js function — verify all are covered
-  new lambda.Function(stack, "NodejsFn2", {
-    runtime: NODE_RUNTIME,
-    handler: "index.handler",
-    code: lambda.Code.fromInline("exports.handler = () => {}"),
-  });
-
-  // Python function — must NOT get the suppression
-  new lambda.Function(stack, "PythonFn", {
-    runtime: PYTHON_RUNTIME,
-    handler: "index.handler",
-    code: lambda.Code.fromInline("def handler(event, context): pass"),
-  });
-
-  // Apply the Aspect
-  cdk.Aspects.of(app).add(new SuppressNodejsL1Nag());
-
-  return { app, stack };
-}
-
-function synthesize(
-  app: cdk.App,
-  stack: cdk.Stack,
-): Record<string, CfnResource> {
-  const assembly = app.synth();
-  const template = assembly.getStackByName(stack.stackName).template;
-  return template.Resources as Record<string, CfnResource>;
-}
-
-function getL1Suppressions(resource: CfnResource): NagSuppression[] {
-  const all = resource.Metadata?.cdk_nag?.rules_to_suppress ?? [];
-  return all.filter((s: NagSuppression) => s.id === "AwsSolutions-L1");
-}
-
-describe("SuppressNodejsL1Nag Aspect", () => {
-  it("every Node.js CfnFunction carries the AwsSolutions-L1 suppression with the canonical reason", () => {
-    const { app, stack } = buildTestApp();
-    const resources = synthesize(app, stack);
-
-    const violations: string[] = [];
-    let nodejsCount = 0;
-
-    for (const [logicalId, resource] of Object.entries(resources)) {
-      if (resource.Type !== "AWS::Lambda::Function") continue;
-      const runtime = resource.Properties?.Runtime as string | undefined;
-      if (!runtime || !runtime.startsWith("nodejs")) continue;
-      nodejsCount++;
-
-      const l1Suppressions = getL1Suppressions(resource);
-      if (l1Suppressions.length !== 1) {
-        violations.push(
-          `${logicalId}: expected exactly 1 L1 suppression, found ${l1Suppressions.length}`,
-        );
-        continue;
-      }
-      if (l1Suppressions[0].reason !== L1_SUPPRESSION_REASON) {
-        violations.push(
-          `${logicalId}: wrong reason: "${l1Suppressions[0].reason}"`,
-        );
-      }
-    }
-
-    expect(nodejsCount).toBeGreaterThanOrEqual(2);
-    expect(violations).toEqual([]);
-  });
-
-  it("no Python CfnFunction carries an L1 suppression", () => {
-    const { app, stack } = buildTestApp();
-    const resources = synthesize(app, stack);
-
-    const violations: string[] = [];
-
-    for (const [logicalId, resource] of Object.entries(resources)) {
-      if (resource.Type !== "AWS::Lambda::Function") continue;
-      const runtime = resource.Properties?.Runtime as string | undefined;
-      if (!runtime || !runtime.startsWith("python")) continue;
-
-      const l1Suppressions = getL1Suppressions(resource);
-      if (l1Suppressions.length > 0) {
-        violations.push(
-          `${logicalId}: Python function should NOT have L1 suppression`,
-        );
-      }
-    }
-
-    expect(violations).toEqual([]);
-  });
-
-  it("no stack-level L1 suppression exists", () => {
-    const { app, stack } = buildTestApp();
-    const assembly = app.synth();
-    const template = assembly.getStackByName(stack.stackName).template;
-
-    // Stack-level metadata lives at the template root, not on individual resources
-    const stackMetadata = template.Metadata as
-      { cdk_nag?: { rules_to_suppress?: NagSuppression[] } } | undefined;
-    const stackSuppressions = stackMetadata?.cdk_nag?.rules_to_suppress ?? [];
-    const l1StackLevel = stackSuppressions.filter(
-      (s: NagSuppression) => s.id === "AwsSolutions-L1",
-    );
-    expect(l1StackLevel).toEqual([]);
-  });
-
-  it("applying the Aspect twice does not duplicate suppressions", () => {
-    const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
-    const stack = new cdk.Stack(app, "IdempotentStack", {
-      env: { account: "123456789012", region: "us-east-1" },
-    });
-
-    new lambda.Function(stack, "NodeFn", {
+  for (const id of ["NodejsFn", "NodejsFn2"]) {
+    new lambda.Function(stack, id, {
       runtime: NODE_RUNTIME,
       handler: "index.handler",
       code: lambda.Code.fromInline("exports.handler = () => {}"),
     });
+  }
+  return app.synth().getStackByName(stack.stackName).template;
+}
 
-    // Apply twice
-    cdk.Aspects.of(app).add(new SuppressNodejsL1Nag());
-    cdk.Aspects.of(app).add(new SuppressNodejsL1Nag());
+describe("Node.js runtime adoption guard", () => {
+  it("NODE_RUNTIME is NODEJS_26_X", () => {
+    expect(NODE_RUNTIME).toBe(lambda.Runtime.NODEJS_26_X);
+    expect(NODE_RUNTIME.name).toBe("nodejs26.x");
+  });
 
-    const assembly = app.synth();
-    const template = assembly.getStackByName(stack.stackName).template;
-    const resources = template.Resources as Record<string, CfnResource>;
+  it("synthesized Node.js functions use nodejs26.x and never nodejs24.x", () => {
+    const { Resources } = synthTemplate();
+    const runtimes = Object.values(Resources)
+      .filter((r) => r.Type === "AWS::Lambda::Function")
+      .map((r) => r.Properties?.Runtime);
+    expect(runtimes.length).toBeGreaterThanOrEqual(2);
+    expect(runtimes.every((r) => r === "nodejs26.x")).toBe(true);
+  });
 
-    for (const [, resource] of Object.entries(resources)) {
+  it("the SuppressNodejsL1Nag aspect module no longer exists", () => {
+    expect(
+      fs.existsSync(path.join(LIB_DIR, "nag-l1-suppression-aspect.ts")),
+    ).toBe(false);
+  });
+
+  it("bin/app.ts does not register an L1 suppression aspect", () => {
+    const src = fs.readFileSync(APP_TS, "utf-8");
+    expect(src).not.toMatch(/SuppressNodejsL1Nag/);
+    expect(src).not.toMatch(/nag-l1-suppression-aspect/);
+  });
+
+  it("no Node.js CfnFunction carries an AwsSolutions-L1 suppression", () => {
+    const { Resources } = synthTemplate();
+    const violations: string[] = [];
+    for (const [logicalId, resource] of Object.entries(Resources)) {
       if (resource.Type !== "AWS::Lambda::Function") continue;
-      const runtime = resource.Properties?.Runtime as string | undefined;
-      if (!runtime || !runtime.startsWith("nodejs")) continue;
-
-      const l1Suppressions = getL1Suppressions(resource);
-      // cdk-nag appends, so we accept ≥1 but verify the first has the right reason
-      expect(l1Suppressions.length).toBeGreaterThanOrEqual(1);
-      expect(l1Suppressions[0].reason).toBe(L1_SUPPRESSION_REASON);
+      const l1 = (resource.Metadata?.cdk_nag?.rules_to_suppress ?? []).filter(
+        (s) => s.id === "AwsSolutions-L1",
+      );
+      if (l1.length > 0)
+        violations.push(`${logicalId}: unexpected L1 suppression`);
     }
+    expect(violations).toEqual([]);
+  });
+
+  it("no stack-level AwsSolutions-L1 suppression exists", () => {
+    const template = synthTemplate();
+    const stackSuppressions =
+      template.Metadata?.cdk_nag?.rules_to_suppress ?? [];
+    expect(stackSuppressions.filter((s) => s.id === "AwsSolutions-L1")).toEqual(
+      [],
+    );
   });
 });

@@ -246,10 +246,10 @@ describe("GovernanceStack — eval-comparison wiring (CIT-105)", () => {
     ({ template } = createTestStack());
   });
 
-  test("EvalComparisonResolverFunction exists with Node.js 24.x runtime and all seven table env vars + event bus", () => {
+  test("EvalComparisonResolverFunction exists with Node.js 26.x runtime and all seven table env vars + event bus", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-comparison-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           EVAL_BASELINES_TABLE: Match.anyValue(),

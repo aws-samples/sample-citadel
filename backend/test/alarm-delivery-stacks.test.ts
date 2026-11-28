@@ -70,7 +70,7 @@ function buildArbiter(alarmDelivery: AlarmDeliveryConfig): Template {
     billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
   });
   const fanoutFunction = new lambda.Function(backend, "Fanout", {
-    runtime: lambda.Runtime.NODEJS_24_X,
+    runtime: lambda.Runtime.NODEJS_26_X,
     handler: "workflow-progress-fanout.handler",
     code: lambda.Code.fromAsset("dist/lambda"),
   });

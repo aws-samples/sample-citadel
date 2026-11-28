@@ -280,8 +280,8 @@ describe("Runtime consistency (grep guard)", () => {
     expect(violations).toEqual([]);
   });
 
-  it('no literal "NODEJS_24_X" outside runtime-constants.ts', () => {
-    const violations = scanForLiterals(/NODEJS_24_X/);
+  it('no literal "NODEJS_2x_X" outside runtime-constants.ts', () => {
+    const violations = scanForLiterals(/NODEJS_2\d_X/);
     expect(violations).toEqual([]);
   });
 

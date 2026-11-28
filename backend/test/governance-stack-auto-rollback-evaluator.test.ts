@@ -182,7 +182,7 @@ describe("GovernanceStack — auto-rollback evaluator", () => {
   test("D2/D6: evaluator Lambda exists with the expected handler + env vars", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "agent-release-rollback-evaluator.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           ENVIRONMENT_RELEASE_POINTERS_TABLE: Match.anyValue(),
