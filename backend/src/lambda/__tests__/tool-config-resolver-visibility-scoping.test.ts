@@ -6,7 +6,11 @@
  *  - architect sees own-org PENDING_APPROVAL (and APPROVED)
  *  - admin sees all statuses
  */
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  ScanCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 const dynamoMock = mockClient(DynamoDBDocumentClient);
@@ -184,6 +188,9 @@ describe("CIT-043 tool config visibility scoping", () => {
     _resetRegistryService();
     jest.clearAllMocks();
     dynamoMock.reset();
+    // SDK/IAM errors on the decision side-record read now surface, so an unconfigured
+    // GetItem (undefined response) is a harness gap: default to "no decision record".
+    dynamoMock.on(GetCommand).resolves({});
     mockListResources.mockResolvedValue(ALL_RECORDS);
     mockSearchResources.mockResolvedValue(ALL_RECORDS);
     dynamoMock.on(ScanCommand).resolves({ Items: [] });

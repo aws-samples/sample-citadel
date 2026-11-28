@@ -2,6 +2,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { AppSyncResolverEvent } from "aws-lambda";
 import { extractOrgFromEvent } from "../utils/auth-event";
+import { surfaceUnlessNotFound } from "../utils/sdk-error";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -112,8 +113,9 @@ function mapRow(item: FabricationJobRow): FabricationQueueItem {
  * and so fall out of the org-scoped query; they age out via the table's
  * 7-day TTL (no backfill — see design evidence).
  *
- * On any error (or when the table env var is unset) returns [] to preserve
- * the resolver's existing contract.
+ * When the table env var is unset returns []. SDK/IAM errors on the read
+ * (AccessDenied, Throttling, missing table) are rethrown, not mapped to [],
+ * so "no jobs" always means the query succeeded and found none.
  */
 export const handler = async (
   event: AppSyncResolverEvent<{ projectId?: string }>,
@@ -161,8 +163,15 @@ export const handler = async (
     console.log(`Returning ${queueItems.length} fabrication queue items`);
     return queueItems;
   } catch (error) {
-    console.error("Error reading fabrication-jobs table:", error);
-    // Preserve the existing contract: empty array on failure.
+    // Class 1 (data-correctness): [] reads as "no jobs", so an SDK/IAM
+    // failure must not be mapped to it. DynamoDB has no item-level
+    // not-found error (an empty Items array is the not-found answer), so
+    // the allowlist is empty and every error surfaces to the caller.
+    surfaceUnlessNotFound(
+      error,
+      [],
+      "getFabricatorQueue: fabrication-jobs read failed",
+    );
     return [];
   }
 };

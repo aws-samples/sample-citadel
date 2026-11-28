@@ -24,6 +24,7 @@ import {
   canCallerSeeRow,
 } from "../utils/auth-event";
 import { getUserId } from "../utils/appsync";
+import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
 import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
 import { ALL_ORGS as ALL_ORGS_ORG_ID } from "../utils/org-constants";
@@ -145,6 +146,7 @@ export async function assertDataStoreBindingOwnership(
  * Fetches persisted decision metadata (decidedBy/decidedAt/statusReason)
  * from the DynamoDB side record written by the approval/rejection path.
  * Returns null when no decision record exists (tool was never decided).
+ * SDK/IAM errors are rethrown, never mapped to null.
  */
 async function getToolDecision(toolId: string): Promise<{
   decidedBy?: string;
@@ -164,7 +166,18 @@ async function getToolDecision(toolId: string): Promise<{
       decidedAt: result.Item.decidedAt,
       statusReason: result.Item.statusReason,
     };
-  } catch {
+  } catch (err) {
+    // Class 1: null means "tool was never decided". A missing side-record is
+    // a successful GetItem with no Item (handled above); an SDK/IAM error
+    // must surface instead of making an approved tool look undecided.
+    surfaceUnlessNotFound(
+      err,
+      [],
+      "getToolDecision: decision record read failed",
+      {
+        toolId,
+      },
+    );
     return null;
   }
 }

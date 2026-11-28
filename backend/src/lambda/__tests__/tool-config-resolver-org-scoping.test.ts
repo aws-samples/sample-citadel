@@ -126,6 +126,9 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
   beforeEach(() => {
     process.env = { ...originalEnv, TOOLS_CONFIG_TABLE: "test-tools-config" };
     dynamoMock.reset();
+    // SDK/IAM errors on the decision side-record read now surface, so an unconfigured
+    // GetItem (undefined response) is a harness gap: default to "no decision record".
+    dynamoMock.on(GetCommand).resolves({});
     jest.clearAllMocks();
     _resetRegistryService();
   });

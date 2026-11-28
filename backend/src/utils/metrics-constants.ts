@@ -97,3 +97,14 @@ export const DIMENSION_AGENT_ID = "AgentId";
  * lesson — always import this constant at the emission call site.
  */
 export const METRIC_CHATTER_ORG_ID_MISSING = "ChatterOrgIdMissing";
+
+/**
+ * Backend best-effort read degradation counter (Count). Emitted when a
+ * best-effort aggregation (recent-activity panels, eval sampling config)
+ * swallows an SDK/IAM error and returns a degraded value, so AccessDenied or
+ * Throttling shows up as a measurable signal instead of looking like "no
+ * data". Dimensioned by the (low-cardinality, fixed) read `Source`.
+ */
+export const METRIC_NAMESPACE_BACKEND = "Citadel/Backend";
+export const METRIC_BEST_EFFORT_READ_FAILED = "BestEffortReadFailed";
+export const DIMENSION_SOURCE = "Source";

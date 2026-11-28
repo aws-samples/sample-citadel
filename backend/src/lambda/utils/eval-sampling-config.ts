@@ -29,6 +29,7 @@
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { reportDegradedRead } from "../../utils/sdk-error";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -132,9 +133,13 @@ export async function getEvalSamplingConfig(
     );
     return res.Item as EvalSamplingConfig | undefined;
   } catch (err: unknown) {
-    console.error(
+    // Class 2: keep the privacy-safe degradation, but make it visible
+    // (error.name in the log + BestEffortReadFailed metric).
+    reportDegradedRead(
+      "eval-sampling-config",
+      err,
       "eval-sampling-config: getEvalSamplingConfig failed — treating as not opted in",
-      { orgId, error: err instanceof Error ? err.message : String(err) },
+      { orgId },
     );
     return undefined;
   }

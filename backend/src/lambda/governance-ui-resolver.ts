@@ -56,6 +56,7 @@ import {
 } from "../utils/governance-flag";
 import { isAdminFromEvent, extractOrgFromEvent } from "../utils/auth-event";
 import { emitGovernanceEvent } from "../utils/notifier-base";
+import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import {
   RegistryService,
   TypeMismatchError,
@@ -3124,8 +3125,10 @@ async function setGovernanceMode(
 /**
  * Read the raw effective_at SSM value (preserving the '__EMPTY__' sentinel
  * so the caller can distinguish "never set" from "set to a real ISO").
- * Returns null on read failure so the mode-flip path can continue without
- * rolling back the enforce write.
+ * Returns null ONLY when the parameter does not exist (ParameterNotFound).
+ * Any other SSM error (AccessDenied, Throttling, ...) is rethrown; the
+ * post-write caller already wraps this in its own best-effort try/catch, so
+ * the mode-flip path still does not roll back the enforce write.
  */
 async function getEffectiveAtRaw(env: string): Promise<string | null> {
   const parameterName = `/citadel/governance/effective_at/${env}`;
@@ -3134,7 +3137,13 @@ async function getEffectiveAtRaw(env: string): Promise<string | null> {
       new GetParameterCommand({ Name: parameterName }),
     );
     return resp.Parameter?.Value ?? null;
-  } catch {
+  } catch (err) {
+    surfaceUnlessNotFound(
+      err,
+      ["ParameterNotFound"],
+      "getEffectiveAtRaw: SSM read failed",
+      { parameterName },
+    );
     return null;
   }
 }
@@ -6691,7 +6700,12 @@ async function loadTrustPathResource(
       );
       return (result.Item as Record<string, unknown> | undefined) ?? null;
     } catch (err) {
-      console.warn("getTrustPath: datastore lookup failed", err);
+      // Class 1: null means "Resource not found". A missing datastore row is
+      // a successful GetItem with no Item (handled above); SDK/IAM errors
+      // must surface instead of producing a not-found report.
+      surfaceUnlessNotFound(err, [], "getTrustPath: datastore lookup failed", {
+        resourceId,
+      });
       return null;
     }
   }
