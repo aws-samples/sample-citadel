@@ -9,7 +9,7 @@
  * server-derived org. When a projectId is supplied, results are further
  * filtered (client-side, within the org-scoped set) to that project's
  * orchestrationId. Rows map to FabricationQueueItem, sorted by submittedAt
- * descending. On any error it returns [] to preserve the existing contract.
+ * descending. SDK/IAM errors are rethrown (never mapped to []).
  */
 import {
   DynamoDBDocumentClient,
@@ -194,10 +194,9 @@ describe("fabricator-queue-resolver", () => {
     expect(result[0].submittedAt).toBe("2026-06-05T00:00:00.000Z");
   });
 
-  test("returns [] on a DynamoDB error", async () => {
+  test("rejects on a DynamoDB error instead of returning [] (see fabricator-queue-resolver-sdk-errors.test.ts)", async () => {
     ddbMock.on(QueryCommand).rejects(new Error("ddb down"));
-    const result = await handler(makeEvent());
-    expect(result).toEqual([]);
+    await expect(handler(makeEvent())).rejects.toThrow("ddb down");
   });
 
   test("returns [] when FABRICATION_JOBS_TABLE is unset", async () => {

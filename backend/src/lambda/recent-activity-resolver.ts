@@ -6,6 +6,7 @@
  */
 
 import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import { reportDegradedRead } from "../utils/sdk-error";
 
 export interface ActivityItem {
   entityType: "project" | "agent" | "workflow" | "integration";
@@ -72,7 +73,8 @@ async function fetchRecentProjects(
     return (result.Items || []).map((item) =>
       toActivityItem(item, "project", "id", "name", "status"),
     );
-  } catch {
+  } catch (err) {
+    reportDegradedRead("recent-activity:projects", err, "getRecentActivity");
     return [];
   }
 }
@@ -101,7 +103,8 @@ async function fetchRecentWorkflows(
     return (result.Items || []).map((item) =>
       toActivityItem(item, "workflow", "workflowId", "name", "status"),
     );
-  } catch {
+  } catch (err) {
+    reportDegradedRead("recent-activity:workflows", err, "getRecentActivity");
     return [];
   }
 }
@@ -133,7 +136,12 @@ async function fetchRecentIntegrations(
     return (result.Items || []).map((item) =>
       toActivityItem(item, "integration", "integrationId", "name", "status"),
     );
-  } catch {
+  } catch (err) {
+    reportDegradedRead(
+      "recent-activity:integrations",
+      err,
+      "getRecentActivity",
+    );
     return [];
   }
 }

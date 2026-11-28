@@ -164,6 +164,9 @@ describe("tool-config-resolver handler switch dispatch (task 7.5)", () => {
 
   beforeEach(() => {
     dynamoMock.reset();
+    // SDK/IAM errors on the decision side-record read now surface, so an unconfigured
+    // GetItem (undefined response) is a harness gap: default to "no decision record".
+    dynamoMock.on(GetCommand).resolves({});
     jest.clearAllMocks();
     _resetRegistryService();
     process.env = {

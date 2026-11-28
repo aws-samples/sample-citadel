@@ -58,6 +58,7 @@ import {
   enumerateWindows,
 } from "./utils/cost-drift";
 import { fetchInvocationTokenActuals } from "./utils/cost-invocation-logs";
+import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { resolvePricing } from "./utils/cost-pricing";
 import { computeTokenCost } from "./utils/cost-compute";
 import {
@@ -129,7 +130,7 @@ function isConditionalCheckFailed(err: unknown): boolean {
   return err instanceof Error && err.name === "ConditionalCheckFailedException";
 }
 
-/** Reads the single global watermark row. Absent row => cold start (caller picks the default). */
+/** Reads the single global watermark row. Absent row => cold start (caller picks the default). SDK/IAM errors are rethrown. */
 async function readWatermark(): Promise<number | undefined> {
   try {
     const result = await docClient.send(
@@ -143,9 +144,13 @@ async function readWatermark(): Promise<number | undefined> {
       ? item.watermarkEpochSec
       : undefined;
   } catch (err: unknown) {
-    console.error(
-      "cost-ledger-reconciler: watermark read failed, treating as cold start",
-      { error: err instanceof Error ? err.message : String(err) },
+    // Class 1: only an absent row (handled above via result.Item) is a cold
+    // start. An SDK/IAM failure must fail the run; silently restarting from
+    // the default window hid the 7b800fbb AccessDenied incident.
+    surfaceUnlessNotFound(
+      err,
+      [],
+      "cost-ledger-reconciler: watermark read failed",
     );
     return undefined;
   }

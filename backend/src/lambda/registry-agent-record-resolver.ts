@@ -40,6 +40,7 @@
 import type { AppSyncResolverHandler } from "aws-lambda";
 
 import { getGovernanceEnforce } from "../utils/governance-flag";
+import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { assertRecordApprovedForAction } from "./record-approval-check";
 import {
   REGISTRY_STATUS_FIELD,
@@ -356,9 +357,10 @@ function getDocClient(): DynamoDBDocumentClient {
  * 84ee7227 option (a)). Legacy agents live ONLY in the DynamoDB agents
  * table (env AGENT_CONFIG_TABLE — the same table agent-config-resolver's
  * getAgentConfig reads, keyed by `agentId`, with a `state` column) and
- * therefore never have a Registry record. Returns null (never throws) when
+ * therefore never have a Registry record. Returns null when
  * the table isn't configured or the row doesn't exist, so the caller can
- * distinguish "not found anywhere" from "found but inactive".
+ * distinguish "not found anywhere" from "found but inactive". SDK/IAM errors
+ * (AccessDenied, Throttling, ...) are rethrown, never mapped to null.
  */
 // Exported for reuse by app-publish-handler.ts's publishApp, which needs the
 // SAME resolve-first-then-legacy-fallback shape as updateAgentBinding below
@@ -384,10 +386,18 @@ export async function getLegacyAgentRow(
       registryStatus: result.Item[REGISTRY_STATUS_FIELD],
     };
   } catch (err) {
-    console.warn("getLegacyAgentRow: DynamoDB lookup failed", {
-      agentId,
-      error: err instanceof Error ? err.message : String(err),
-    });
+    // Class 1 (fail-open guard): app-publish-handler skips the approval
+    // check when this returns null, so an SDK/IAM error must NOT read as
+    // "no legacy row". A missing item is a successful GetItem with no Item
+    // (handled above); there is no item-level not-found error to allowlist.
+    surfaceUnlessNotFound(
+      err,
+      [],
+      "getLegacyAgentRow: DynamoDB lookup failed",
+      {
+        agentId,
+      },
+    );
     return null;
   }
 }

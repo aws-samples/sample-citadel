@@ -8717,3 +8717,149 @@ describe("getResourceIamDrift", () => {
     expect(result.groups[1].resourceArnPattern).toBe("arn:b");
   });
 });
+
+// ---------------------------------------------------------------------------
+// SDK/IAM errors are surfaced, not mapped to "not found" (class 1 reads)
+// ---------------------------------------------------------------------------
+
+describe("governance-ui-resolver — SDK errors surface instead of reading as not-found", () => {
+  const ACK_TEXT =
+    "I understand this affects production governance enforcement";
+  const ORIGINAL_ENVIRONMENT = process.env.ENVIRONMENT;
+  let warnSpy: jest.SpyInstance;
+
+  const named = (name: string): Error =>
+    Object.assign(new Error(`${name} from SDK`), { name });
+
+  beforeEach(() => {
+    isAdminFromEventMock.mockReturnValue(true);
+    ebMock.on(PutEventsCommand).resolves({});
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    warnSpy.mockRestore();
+    process.env.ENVIRONMENT = ORIGINAL_ENVIRONMENT;
+  });
+
+  describe("getEffectiveAtRaw (SSM effective_at read, via setGovernanceMode no-op path)", () => {
+    function stubSsmEffectiveAt(effectiveAt: () => Promise<unknown>) {
+      ssmMock
+        .on(GetParameterCommand)
+        .callsFake((input: GetParameterCommandInput) => {
+          const name: string = input?.Name ?? "";
+          if (name.includes("/enforce/")) {
+            return Promise.resolve({ Parameter: { Value: "shadow" } });
+          }
+          return effectiveAt();
+        });
+    }
+
+    const noopEvent = () =>
+      makeEvent({
+        fieldName: "setGovernanceMode",
+        args: {
+          input: { targetMode: "shadow", acknowledgement: ACK_TEXT },
+        },
+        identity: { sub: "actor-admin-1", username: "admin@example.com" },
+      });
+
+    test.each(["AccessDeniedException", "ThrottlingException"])(
+      "%s rejects the call instead of reporting effectiveAt as never set",
+      async (name) => {
+        process.env.ENVIRONMENT = "dev";
+        stubSsmEffectiveAt(() => Promise.reject(named(name)));
+
+        await expect(handler(noopEvent())).rejects.toMatchObject({ name });
+        expect(JSON.stringify(warnSpy.mock.calls)).toContain(name);
+      },
+    );
+
+    test("not-found case: ParameterNotFound still means no value (effectiveAt null)", async () => {
+      process.env.ENVIRONMENT = "dev";
+      stubSsmEffectiveAt(() => Promise.reject(named("ParameterNotFound")));
+
+      const result = (await handler(noopEvent())) as {
+        noop: boolean;
+        effectiveAt: string | null;
+      };
+
+      expect(result.noop).toBe(true);
+      expect(result.effectiveAt).toBeNull();
+    });
+  });
+
+  describe("loadTrustPathResource datastore read (via getTrustPath)", () => {
+    const LAMBDA_ROLE_ARN =
+      "arn:aws:iam::123456789012:role/citadel-governance-ui-resolver-test";
+
+    function armPlatform() {
+      stsMock
+        .on(GetCallerIdentityCommand)
+        .resolves({ Account: "123456789012" });
+      iamMock.on(GetRoleCommand).resolves({
+        Role: {
+          RoleName: "citadel-governance-ui-resolver-test",
+          AssumeRolePolicyDocument: JSON.stringify({
+            Version: "2012-10-17",
+            Statement: [
+              {
+                Effect: "Allow",
+                Principal: { AWS: "arn:aws:iam::123:role/lambda" },
+                Action: "sts:AssumeRole",
+              },
+            ],
+          }),
+          Arn: LAMBDA_ROLE_ARN,
+          Path: "/",
+          RoleId: "AID",
+          CreateDate: new Date(),
+        },
+      });
+      iamMock.on(GetRolePolicyCommand).resolves({
+        RoleName: "citadel-governance-ui-resolver-test",
+        PolicyName: "DataStoreAccess",
+        PolicyDocument: JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [
+            { Effect: "Allow", Action: ["s3:GetObject"], Resource: ["*"] },
+          ],
+        }),
+      });
+    }
+
+    const trustPathEvent = () =>
+      makeEvent({
+        fieldName: "getTrustPath",
+        args: { resourceType: "datastore", resourceId: "ds-1" },
+      });
+
+    test.each(["AccessDeniedException", "ThrottlingException"])(
+      "%s on the datastore GetItem rejects instead of reporting 'Resource not found'",
+      async (name) => {
+        armPlatform();
+        ddbMock
+          .on(GetCommand, { TableName: "citadel-datastores-test" })
+          .rejects(named(name));
+
+        await expect(handler(trustPathEvent())).rejects.toMatchObject({
+          name,
+        });
+        expect(JSON.stringify(warnSpy.mock.calls)).toContain(name);
+      },
+    );
+
+    test("not-found case: a missing datastore row still yields the 'Resource not found' note", async () => {
+      armPlatform();
+      ddbMock
+        .on(GetCommand, { TableName: "citadel-datastores-test" })
+        .resolves({});
+
+      const result = (await handler(trustPathEvent())) as {
+        notes: string[];
+      };
+
+      expect(result.notes).toContain("Resource not found: datastore/ds-1");
+    });
+  });
+});

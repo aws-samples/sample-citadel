@@ -170,6 +170,9 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
     _resetRegistryService();
     jest.clearAllMocks();
     dynamoMock.reset();
+    // SDK/IAM errors on the decision side-record read now surface, so an unconfigured
+    // GetItem (undefined response) is a harness gap: default to "no decision record".
+    dynamoMock.on(GetCommand).resolves({});
   });
 
   afterAll(() => {
