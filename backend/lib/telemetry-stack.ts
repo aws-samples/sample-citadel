@@ -32,6 +32,7 @@ import {
   DIMENSION_ENVIRONMENT_EVAL,
 } from "../src/utils/eval-metrics-constants";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import { describeAlarm } from "./runbook-links";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -1646,12 +1647,14 @@ export class TelemetryStack extends cdk.Stack {
       datapointsToAlarm: 3,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "Production eval drift sustained above threshold for 3 cycles. " +
-        "Runbook: check the eval-drift-detector Lambda logs for the " +
-        "breaching (agentId, dimension) pair, review recent " +
-        "GovernanceFinding rows (category=eval-drift) in the governance " +
-        "UI, and inspect EvalProdSamples for the affected agent.",
+          "Runbook: check the eval-drift-detector Lambda logs for the " +
+          "breaching (agentId, dimension) pair, review recent " +
+          "GovernanceFinding rows (category=eval-drift) in the governance " +
+          "UI, and inspect EvalProdSamples for the affected agent.",
+        "citadel-eval-drift",
+      ),
     });
     evalDriftAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
@@ -2194,10 +2197,12 @@ export class TelemetryStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "Terminal workflow node failure detected. Runbook: open the failing " +
-        "execution in the trace viewer (/traces/by-execution), check " +
-        "citadel-*-dlq-* depth, inspect WorkerAgentWrapper logs.",
+          "execution in the trace viewer (/traces/by-execution), check " +
+          "citadel-*-dlq-* depth, inspect WorkerAgentWrapper logs.",
+        "citadel-workflow-node-failure",
+      ),
     });
     nodeFailureAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
@@ -2215,10 +2220,12 @@ export class TelemetryStack extends cdk.Stack {
       datapointsToAlarm: 3,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "Sustained worker dispatch queue wait. Runbook: check " +
-        "WorkerAgentWrapper Throttles/ConcurrentExecutions + SQS backlog; " +
-        "raise reserved concurrency.",
+          "WorkerAgentWrapper Throttles/ConcurrentExecutions + SQS backlog; " +
+          "raise reserved concurrency.",
+        "citadel-workflow-queue-wait",
+      ),
     });
     queueWaitAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
@@ -2239,9 +2246,11 @@ export class TelemetryStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "AppSync 5XX burst. Runbook: check resolver CloudWatch logs + " +
-        "X-Ray for the failing field; check for a recent deploy.",
+          "X-Ray for the failing field; check for a recent deploy.",
+        "citadel-appsync-5xx",
+      ),
     });
     appSync5xxAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
@@ -2260,9 +2269,11 @@ export class TelemetryStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "A message landed in a citadel-*-dlq-*. Runbook: identify the " +
-        "queue, read the message, fix the handler, redrive.",
+          "queue, read the message, fix the handler, redrive.",
+        "citadel-dlq-not-empty",
+      ),
     });
     dlqNotEmptyAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
@@ -2309,11 +2320,13 @@ export class TelemetryStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "A message landed in a shared per-stack citadel-*-async-dlq-*. " +
-          "Runbook: docs/runbooks/DLQ_REDRIVE.md — identify the owning " +
-          "consumer from the raw event envelope, check the per-consumer " +
-          "SAFE/NEEDS-RECONCILE matrix, then redrive.",
+            "Runbook: docs/runbooks/DLQ_REDRIVE.md — identify the owning " +
+            "consumer from the raw event envelope, check the per-consumer " +
+            "SAFE/NEEDS-RECONCILE matrix, then redrive.",
+          "citadel-dlq-not-empty-shared",
+        ),
       },
     );
     dlqNotEmptySharedAlarm.addAlarmAction(
@@ -2341,10 +2354,12 @@ export class TelemetryStack extends cdk.Stack {
         datapointsToAlarm: 3,
         comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "Cost-ledger reconciler has not run in 3h — absence IS the " +
-          "failure. Runbook: check citadel-cost-ledger-reconciler Lambda " +
-          "errors/logs and confirm the hourly schedule rule is enabled.",
+            "failure. Runbook: check citadel-cost-ledger-reconciler Lambda " +
+            "errors/logs and confirm the hourly schedule rule is enabled.",
+          "citadel-cost-reconciler-stalled",
+        ),
       },
     );
     reconcilerStalledAlarm.addAlarmAction(
@@ -2373,9 +2388,11 @@ export class TelemetryStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "Cost-ledger estimate vs Bedrock actual diverging >25% over 3h. " +
-          "Runbook: verify model-catalog pricing freshness + UnmatchedLedgerModels.",
+            "Runbook: verify model-catalog pricing freshness + UnmatchedLedgerModels.",
+          "citadel-cost-drift-high",
+        ),
       },
     );
     costDriftHighAlarm.addAlarmAction(

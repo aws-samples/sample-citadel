@@ -117,6 +117,7 @@ Prerequisites: AWS CLI, Node.js 24+, Python 3.15, CDK 2.100+, and Finch (or Dock
 - **[docs/QUICK_START.md](docs/QUICK_START.md)** - 5-minute quick start
 - **[docs/EVENTBRIDGE_CATALOG.md](docs/EVENTBRIDGE_CATALOG.md)** - EventBridge event catalog (all event types and schemas)
 - **[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)** - Waterfall trace viewer, platform-health dashboard + SLO alarms, decision↔trace linking
+- **[docs/RUNBOOKS.md](docs/RUNBOOKS.md)** - Alarm runbooks: triage steps for every CloudWatch alarm, linked from each alarm description
 - **[docs/TRACING_RUNBOOK.md](docs/TRACING_RUNBOOK.md)** - Cross-service trace propagation contract, Transaction Search constraint, and cutover procedure
 - **[docs/REPLAY_PACKAGE.md](docs/REPLAY_PACKAGE.md)** - Sanitised execution/conversation replay package envelope and eval-ingestion contract
 - **[docs/COST_QUERY.md](docs/COST_QUERY.md)** - Cost query API and budget alerts

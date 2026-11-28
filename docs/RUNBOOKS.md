@@ -1,0 +1,747 @@
+# Citadel Alarm Runbooks
+
+This document is the triage entry point for every CloudWatch alarm Citadel deploys. Alarm descriptions link here by anchor. During an incident, open the alarm in the CloudWatch console, read its name without the trailing environment suffix, jump to the matching section below, and work through Symptom, First checks, Likely causes, Remediation and Escalation in order. Procedures that already have a dedicated runbook (DLQ redrive, release and rollback, governance mode rollout, trace propagation) are linked, not repeated. All alarms notify the `citadel-alarms` SNS topic unless a section says otherwise; confirm the topic has a subscription before assuming a page went out (see [DLQ_REDRIVE.md section 6](runbooks/DLQ_REDRIVE.md#6-sns-last-mile--the-alarm-may-be-paging-nobody)). Alarm state for the telemetry alarms is also visible on the `citadel-platform-health` dashboard and through the `getPlatformAlarms` GraphQL query.
+
+Unless stated otherwise, every alarm uses a 5 minute period, one evaluation period, and treats missing data as not breaching. Lambda error and throttle metrics are summed per period; SQS depth and DynamoDB throttles use the CDK default statistics (Maximum and Sum respectively).
+
+## Table of contents
+
+Arbiter
+
+- [citadel-step-runner-errors](#citadel-step-runner-errors)
+- [citadel-workflow-timeout-watchdog-errors](#citadel-workflow-timeout-watchdog-errors)
+- [citadel-worker-dlq-depth](#citadel-worker-dlq-depth)
+- [citadel-supervisor-errors](#citadel-supervisor-errors)
+- [citadel-fabricator-errors](#citadel-fabricator-errors)
+- [citadel-eval-judge-errors](#citadel-eval-judge-errors)
+- [citadel-fabricator-stale-pending-claim](#citadel-fabricator-stale-pending-claim)
+- [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved)
+- [citadel-worker-errors](#citadel-worker-errors)
+- [citadel-offfrontier-escalations](#citadel-offfrontier-escalations)
+
+Backend
+
+- [citadel-workflow-fanout-publish-failure](#citadel-workflow-fanout-publish-failure)
+- [citadel-\<Function\>-errors (shared)](#citadel-function-errors)
+- [citadel-\<Function\>-throttles (shared)](#citadel-function-throttles)
+- [citadel-\<Table\>-read-throttles (shared)](#citadel-table-read-throttles)
+- [citadel-appsync-4xx](#citadel-appsync-4xx)
+
+Governance
+
+- [citadel-governance-notifier-outcome-write-failure](#citadel-governance-notifier-outcome-write-failure)
+- [citadel-auto-rollback-finding-write-failure](#citadel-auto-rollback-finding-write-failure)
+
+Projects
+
+- [citadel-ProjectResolver-errors](#citadel-projectresolver-errors)
+- [citadel-ProjectResolver-throttles](#citadel-projectresolver-throttles)
+
+Telemetry
+
+- [citadel-eval-drift](#citadel-eval-drift)
+- [citadel-workflow-node-failure](#citadel-workflow-node-failure)
+- [citadel-workflow-queue-wait](#citadel-workflow-queue-wait)
+- [citadel-appsync-5xx](#citadel-appsync-5xx)
+- [citadel-dlq-not-empty](#citadel-dlq-not-empty)
+- [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)
+- [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
+- [citadel-cost-drift-high](#citadel-cost-drift-high)
+
+## Shared Lambda error triage
+
+Several alarms below watch `AWS/Lambda Errors` for one function. Use this query in CloudWatch Logs Insights against the function's log group (`/aws/lambda/<function name>`; the function name is the `FunctionName` dimension on the alarm) and then return to the alarm's section:
+
+```
+fields @timestamp, @requestId, @message
+| filter @message like /(?i)error|exception|traceback|task timed out/
+| sort @timestamp desc
+| limit 50
+```
+
+To separate timeouts and memory exhaustion from code errors:
+
+```
+filter @type = "REPORT"
+| stats count(*) as invocations, max(@duration) as maxMs, max(@maxMemoryUsed) as maxMem by bin(5m)
+```
+
+Record the first failing `@requestId`, the exception type, and whether a deploy happened in the preceding hour.
+
+<a id="citadel-step-runner-errors"></a>
+## citadel-step-runner-errors
+
+Deployed only when the arbiter stack receives the workflows table, executions table and AppSync endpoint.
+
+**Symptom.** The Step Runner Lambda (the DAG workflow engine) reported 3 or more invocation errors in a 5 minute period. Workflow executions are stalling or finishing in a failed state.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the Step Runner function's log group. Look for the `executionId` and node name in the structured log fields.
+2. In the console, open the executions table and filter for executions whose status is `RUNNING` with a stale `updatedAt`, or `FAILED` in the last 15 minutes.
+3. Open one failing execution in the trace viewer (`/traces/by-execution`) to see which node the engine was scheduling when it failed.
+4. Check whether [citadel-workflow-node-failure](#citadel-workflow-node-failure) or [citadel-worker-dlq-depth](#citadel-worker-dlq-depth) fired at the same time.
+
+**Likely causes.**
+
+- A worker returned a payload the engine cannot parse (schema change between worker and engine).
+- DynamoDB conditional-write failures from optimistic locking under a retry storm.
+- The AppSync progress publish failing and the error propagating instead of being swallowed.
+- A recent deploy of the arbiter stack.
+
+**Remediation.**
+
+1. If the error started at a deploy boundary, roll the arbiter stack back following [RELEASE_RUNBOOK.md section 13](RELEASE_RUNBOOK.md#13-rollback-distinct-operation--not-built-here) and section 14.
+2. If one execution is poisoning retries, mark it failed through the admin UI so the engine stops rescheduling it.
+3. If messages reached the worker DLQ, redrive with [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) after the fix is deployed.
+4. Confirm the alarm returns to OK within two periods after the fix.
+
+**Escalation.** Record the failing `executionId`s, the first failing request id, and the deploy that preceded the failures in the incident channel. The platform on-call engineer owns triage; the arbiter service owner decides whether to roll back or hotfix.
+
+<a id="citadel-workflow-timeout-watchdog-errors"></a>
+## citadel-workflow-timeout-watchdog-errors
+
+Deployed only when the arbiter stack receives the workflows table, executions table and AppSync endpoint.
+
+**Symptom.** The workflow timeout watchdog Lambda, which runs every 5 minutes and times out stuck executions, errored at least once in a period. Because it runs once per period, a single error means the sweep was skipped, and stuck executions will not be reaped.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the watchdog function's log group.
+2. Check the EventBridge schedule rule for the watchdog is enabled and shows a recent successful invocation.
+3. Scan the executions table for `RUNNING` rows older than the configured timeout; those are the executions the watchdog should have closed.
+
+**Likely causes.**
+
+- A scan or query on the executions table was throttled or exceeded the Lambda timeout because of table growth.
+- IAM drift removed the watchdog's write permission on the executions table or its AppSync publish permission.
+- A malformed execution row (missing timestamp) made the sweep throw.
+
+**Remediation.**
+
+1. Fix or quarantine the malformed row if the log identifies one.
+2. If the sweep runs out of time, raise the function timeout or page the query; deploy through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
+3. Manually close any executions that are past their timeout so users see a terminal state.
+
+**Escalation.** Record how many executions were left stuck and for how long. The platform on-call engineer triages; the arbiter service owner approves manual state changes to executions.
+
+<a id="citadel-worker-dlq-depth"></a>
+## citadel-worker-dlq-depth
+
+**Symptom.** The `citadel-worker-agent-dlq` queue holds at least one visible message. A worker agent invocation exhausted its retries and the event was parked.
+
+**First checks.**
+
+1. Open the queue in the SQS console and poll for messages (do not delete). Read the raw event envelope to identify the `executionId`, node and `runId`.
+2. Run the shared Lambda error query against the worker agent wrapper function's log group for the matching `runId`.
+3. Check whether [citadel-worker-errors](#citadel-worker-errors) and [citadel-workflow-node-failure](#citadel-workflow-node-failure) fired together; they usually do.
+
+**Likely causes.**
+
+- A worker tool call failed persistently (downstream API down, bad credentials, Bedrock throttling).
+- The worker payload exceeded a size limit.
+- A code bug in a worker or in the wrapper's result serialization.
+
+**Remediation.** Follow [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md): identify the owning consumer from the envelope (section 2), consult the worker row in the per-consumer redrive matrix (section 3), fix the cause, then redrive (section 4) and verify (section 5). Do not redrive before the cause is fixed; the message will return.
+
+**Escalation.** Record the message count, the affected execution ids, and the redrive decision (redrive, discard, or hold) with the reason. The platform on-call engineer decides on redrive for SAFE consumers; NEEDS-RECONCILE rows require the arbiter service owner's approval.
+
+<a id="citadel-supervisor-errors"></a>
+## citadel-supervisor-errors
+
+**Symptom.** The Supervisor Lambda, which decomposes requests and routes them to workers, reported 3 or more errors in 5 minutes. New requests are not being dispatched.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the Supervisor function's log group.
+2. Check Bedrock throttling: look for `ThrottlingException` in the same log group, and compare with Bedrock invocation metrics for the configured Supervisor model.
+3. Verify the Supervisor's model resolution: look for fallback-to-default log lines, which indicate the model catalog entry is missing or not invokable (see [MODEL_SELECTION.md](MODEL_SELECTION.md)).
+4. Check whether [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved) fired; a strict-mode fallback can make the Supervisor refuse dispatches.
+
+**Likely causes.**
+
+- Bedrock quota exhaustion or an unavailable model.
+- A governance gate blocking dispatch after a mode change.
+- Malformed input events after a schema change in the intake agent.
+- Deploy regression.
+
+**Remediation.**
+
+1. For Bedrock throttling, reduce concurrency or request a quota increase; switch the Supervisor slot to an alternative model in the model-selection admin UI if the configured model is unavailable.
+2. For a governance block, follow [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#rollback-procedure) to move the mode back to the previous value.
+3. For a deploy regression, roll back via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+
+**Escalation.** Record the error class, the model id in use, and the governance mode at the time. The platform on-call engineer triages; the arbiter service owner decides on a model switch or rollback; the governance lead decides on any mode change.
+
+<a id="citadel-fabricator-errors"></a>
+## citadel-fabricator-errors
+
+**Symptom.** The Fabricator Lambda, which generates agents and tools from specifications, reported 3 or more errors in 5 minutes. Fabrication requests are failing or being redelivered.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the Fabricator function's log group and note the fabrication id.
+2. Check the `citadel-fabricator-dlq` queue depth.
+3. Check whether [citadel-fabricator-stale-pending-claim](#citadel-fabricator-stale-pending-claim) also fired, which indicates the same fabrication is being retried while wedged.
+4. Look for registry write failures (conditional check failures on the agent registry table) in the logs.
+
+**Likely causes.**
+
+- Model output that fails the specification schema validation.
+- Registry conflicts when a fabrication retries after a partial commit.
+- Bedrock throttling or a model that is no longer invokable.
+- Missing IAM permissions after a policy change to the fabricator role.
+
+**Remediation.**
+
+1. If a single fabrication is wedged, follow the fabricator section of [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md#3-per-consumer-redrive-matrix) to reconcile its PENDING state before any redrive.
+2. For model issues, change the Fabricator slot model in the admin UI.
+3. For a regression, roll back via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+
+**Escalation.** Record the fabrication ids affected and whether any partially registered agents exist. The platform on-call engineer triages; the arbiter service owner approves cleanup of partial registry records.
+
+<a id="citadel-eval-judge-errors"></a>
+## citadel-eval-judge-errors
+
+**Symptom.** The eval_judge Lambda, which scores agent outputs for the eval pipeline, reported 3 or more errors in 5 minutes. Eval scores stop arriving and drift detection loses its input.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the eval_judge function's log group.
+2. Check the `citadel-eval-dispatch-dlq` queue depth.
+3. Confirm the judge model is still invokable and not throttled.
+
+**Likely causes.**
+
+- Judge model throttling or removal from the catalog.
+- Samples that exceed the judge prompt size limit.
+- Schema changes in the eval sample records.
+
+**Remediation.**
+
+1. Fix the sample or prompt size issue and redeploy through the release path.
+2. If messages reached the DLQ, redrive them with [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) once the handler is fixed. Eval samples are safe to redrive; scoring is idempotent per sample.
+3. Watch [citadel-eval-drift](#citadel-eval-drift) afterwards, because a gap in scores can produce a spurious drift reading.
+
+**Escalation.** Record the time window with no scores so the eval owner can discount it. The platform on-call engineer triages; the eval or governance lead decides whether the gap needs backfilling.
+
+<a id="citadel-fabricator-stale-pending-claim"></a>
+## citadel-fabricator-stale-pending-claim
+
+**Symptom.** The custom metric `CitadelArbiter FabricatorStalePendingClaim` (dimension `Consumer=fabricator`) was greater than 0. The Fabricator received a redelivered message while a prior attempt for the same fabrication was still in `PENDING`. The message was acknowledged, not sent to the DLQ, so nothing will retry it automatically. This is a poisoned or wedged fabrication.
+
+**First checks.**
+
+1. Run the stale-PENDING scan described in the fabricator section of [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md#3-per-consumer-redrive-matrix) to list fabrications stuck in `PENDING`.
+2. In the Fabricator function's log group, search for `stale_pending` (or the fabrication id) to see when the first attempt started and whether it ever completed.
+3. Check [citadel-fabricator-errors](#citadel-fabricator-errors) for the same window.
+
+**Likely causes.**
+
+- The first attempt crashed after claiming the fabrication but before writing a terminal state.
+- The first attempt is still running past the SQS visibility timeout, so SQS redelivered.
+- A prior partial fix left orphaned PENDING rows.
+
+**Remediation.** Follow the fabricator reconciliation steps in [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md): decide per fabrication whether to reset it to a retryable state or mark it failed, then re-submit if the user still needs it. Do not simply resend the message while the row is PENDING; the alarm will fire again.
+
+**Escalation.** Record each stuck fabrication id, the chosen disposition, and who requested the fabrication. The platform on-call engineer performs the scan; the arbiter service owner decides the disposition for each stuck row.
+
+<a id="citadel-governance-mode-unresolved"></a>
+## citadel-governance-mode-unresolved
+
+**Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error` and `invalid_value` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`. Agents may be blocked unexpectedly.
+
+**First checks.**
+
+1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, or the parameter holds an invalid value.
+2. Open the `/citadel/governance/enforce/...` SSM parameter for this deployment and confirm it holds one of `permissive`, `shadow`, `strict`.
+3. In the gate reader's Lambda log group (Supervisor or the governance gate functions), search for `GovernanceModeUnresolved` to see the raw error, typically `AccessDeniedException` or `ParameterNotFound`.
+
+**Likely causes.**
+
+- Someone wrote an unsupported value to the parameter during a rollout.
+- The reader's IAM grant on the parameter or its KMS key was removed.
+- A deploy shipped without the `ENVIRONMENT` variable on the reader.
+- SSM throttling under a burst of gate evaluations.
+
+**Remediation.** Follow [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md), specifically the Supervisor Dispatch Enforcement Mode section for the parameter contract and the Rollback Procedure if the fallback to `strict` is blocking work. Correct the parameter value or restore the IAM grant, then confirm the metric stops incrementing.
+
+**Escalation.** Record the reason dimension, the parameter value found, and what mode gates were effectively enforcing during the window. The platform on-call engineer fixes the plumbing; the governance lead decides whether any blocked or waved-through decisions need review.
+
+<a id="citadel-worker-errors"></a>
+## citadel-worker-errors
+
+**Symptom.** The worker agent wrapper Lambda reported 3 or more errors in 5 minutes. Workflow nodes executed by workers are failing.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the worker agent wrapper function's log group; filter by `runId` or `executionId` if you have one from a user report.
+2. Check `citadel-worker-agent-dlq` depth and [citadel-worker-dlq-depth](#citadel-worker-dlq-depth).
+3. Open a failing execution in the trace viewer and look at the worker span for the fault annotation ([TRACING_RUNBOOK.md](TRACING_RUNBOOK.md#operator-query-show-me-every-trace-for-one-flow)).
+4. Look for scoped credential vending failures (`AssumeRole` denied) in the logs; workers run under per-agent STS sessions.
+
+**Likely causes.**
+
+- A downstream tool, data store or integration is failing (check the integration's own health in the UI).
+- STS credential vending denied because of an IAM trust-path change ([AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md)).
+- Bedrock throttling for the worker's model.
+- Prompt-injection sanitization rejecting an imported agent's output.
+
+**Remediation.**
+
+1. Fix the downstream dependency or credentials.
+2. For a code regression, roll back via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+3. Redrive parked messages using [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) after the fix.
+
+**Escalation.** Record the worker agent ids, the tool or integration involved, and the affected executions. The platform on-call engineer triages; the owning team of the failing integration or data store fixes it; the arbiter service owner approves redrive for NEEDS-RECONCILE consumers.
+
+<a id="citadel-offfrontier-escalations"></a>
+## citadel-offfrontier-escalations
+
+This alarm notifies the `citadel-governance-escalations` SNS topic, not the general alarm topic.
+
+**Symptom.** `CitadelGovernance OffFrontierEscalations` was greater than 0 over a 1 hour period. At least one agent raised a Jagged-Frontier escalation: it judged that the task it was given lies outside what an AI agent should decide, and handed it to a human.
+
+**First checks.**
+
+1. Open the escalation ledger in the governance UI and read the newest entries (see [GOVERNANCE_UI_GUIDE.md](GOVERNANCE_UI_GUIDE.md)).
+2. Search the Supervisor and worker log groups for `OffFrontierEscalation` to find the agent id, task and the reason the agent gave.
+3. Check whether the same task type escalated repeatedly in the last day; a pattern suggests a routing problem rather than a one-off judgement.
+
+**Likely causes.**
+
+- The task genuinely needs a human decision; this is the system working as designed.
+- A composition contract or constitutional rule is scoped too tightly and forces escalation on routine work.
+- A recent prompt or model change made an agent more conservative.
+
+**Remediation.**
+
+1. Resolve the escalated task with the responsible human decision maker.
+2. If escalations are spurious, adjust the rule or contract through the governance change process in [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md); do not silence the alarm.
+
+**Escalation.** Record the escalation ids, the human decision taken, and whether the task should stay off the AI frontier. The governance lead owns the decision; the platform on-call engineer only confirms the pipeline delivered the escalation.
+
+<a id="citadel-workflow-fanout-publish-failure"></a>
+## citadel-workflow-fanout-publish-failure
+
+**Symptom.** `Citadel/Workflows FanoutPublishFailure` reached 1 or more in a period. The workflow progress fan-out failed to publish an update to AppSync, either a transport error or a GraphQL error. Users stop seeing live node progress even though the workflow may still be running.
+
+**First checks.**
+
+1. In the fan-out handler's log group, search for `FanoutPublishFailure` and read the GraphQL error body; it names the mutation and field that failed.
+2. Check AppSync metrics for 5XX in the same window and whether [citadel-appsync-5xx](#citadel-appsync-5xx) fired.
+3. Confirm the handler's IAM role still has the field-scoped `appsync:GraphQL` grant for the progress mutation.
+
+**Likely causes.**
+
+- AppSync outage or throttling.
+- A schema change renamed or retyped the progress mutation.
+- IAM drift on the publisher role.
+- A payload larger than the AppSync mutation size limit.
+
+**Remediation.**
+
+1. Restore the grant or fix the mutation payload and redeploy.
+2. If the schema change is the cause, roll back the offending deploy via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+3. Progress updates are not replayed; tell affected users to refresh the execution view, which reads the persisted state.
+
+**Escalation.** Record the error body and the executions whose progress was lost. The platform on-call engineer triages; the backend service owner decides on rollback.
+
+<a id="citadel-function-errors"></a>
+## citadel-\<Function\>-errors
+
+Shared section for the backend per-function error alarms. Covered functions: `AgentMessageHandler`, `GatewayRegistration`, `IntegrationResolver`. Alarm names follow `citadel-<Function>-errors`. The `ProjectResolver` alarm lives in the projects stack and has [its own section](#citadel-projectresolver-errors) with the same procedure.
+
+**Symptom.** The named Lambda reported 5 or more errors in 5 minutes.
+
+- `AgentMessageHandler`: conversational messages to agents are failing; users see errors in chat.
+- `GatewayRegistration`: tool registration on the AgentCore Gateway is failing; newly configured integrations are not usable by agents.
+- `IntegrationResolver`: integration CRUD and test-connection GraphQL calls are failing.
+
+**First checks.**
+
+1. Run the shared Lambda error query against `/aws/lambda/<function name>` for the function named in the alarm.
+2. Group errors by type to tell validation errors (bad client input) from infrastructure errors:
+
+   ```
+   filter @message like /(?i)error/
+   | parse @message /"errorType":"(?<type>[^"]+)"/
+   | stats count(*) by type
+   ```
+
+3. Check the matching [read-throttle alarm](#citadel-table-read-throttles) for the table the function depends on, and [citadel-appsync-5xx](#citadel-appsync-5xx).
+4. For `GatewayRegistration`, check the gateway target state in the AgentCore console for the failing integration.
+
+**Likely causes.**
+
+- Downstream dependency failure: DynamoDB throttling, Secrets Manager access denied, AgentCore Gateway API errors.
+- A deploy that changed a resolver's input contract.
+- Credential or STS vending errors for integrations.
+- Timeouts caused by a slow external SaaS endpoint.
+
+**Remediation.**
+
+1. If a deploy preceded the errors, roll back via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+2. Fix the downstream dependency (restore the secret, re-grant IAM, raise the table capacity).
+3. If only one integration is involved, disable it from the UI to stop the error flood while you fix it ([INTEGRATION_SETUP.md](INTEGRATION_SETUP.md)).
+
+**Escalation.** Record the function name, error type histogram, and whether the impact is one tenant or all. The platform on-call engineer triages; the backend service owner decides on rollback.
+
+<a id="citadel-function-throttles"></a>
+## citadel-\<Function\>-throttles
+
+Shared section for the backend per-function throttle alarms. Covered functions: `AgentMessageHandler`, `GatewayRegistration`, `IntegrationResolver`. Alarm names follow `citadel-<Function>-throttles`. `ProjectResolver` has [its own section](#citadel-projectresolver-throttles) with the same procedure.
+
+**Symptom.** Lambda throttled 3 or more invocations of the named function in 5 minutes. Requests were rejected before they ran; callers see errors or AppSync timeouts.
+
+**First checks.**
+
+1. In the Lambda console, open the function and compare `ConcurrentExecutions` with its reserved concurrency and with the account concurrency limit.
+2. Check whether other functions in the account were throttled at the same time; if so, the account limit, not this function, is the constraint.
+3. Check `Duration` for the function; a latency increase multiplies concurrency for the same request rate.
+
+**Likely causes.**
+
+- Traffic spike (a new agent app published, a bulk import, a retry storm from a client).
+- A slow downstream call inflating duration.
+- Reserved concurrency set too low, or the account limit consumed by another workload.
+
+**Remediation.**
+
+1. Raise reserved concurrency for the function, or request an account concurrency increase.
+2. Fix the latency cause if duration is the driver.
+3. If a single client is retrying aggressively, rate-limit it at the API Gateway usage plan or disable its API key.
+
+**Escalation.** Record the peak concurrency, the account limit, and the traffic source. The platform on-call engineer can raise reserved concurrency; the backend service owner approves account-level quota requests.
+
+<a id="citadel-table-read-throttles"></a>
+## citadel-\<Table\>-read-throttles
+
+Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `Projects`, `Conversations`, `AgentConfig`, `Integrations`. Alarm names follow `citadel-<Table>-read-throttles`.
+
+**Symptom.** `AWS/DynamoDB ThrottledRequests` for the `GetItem` operation on the named table reached 5 or more in each of 2 consecutive 5 minute periods. Reads are being rejected and the resolvers that depend on the table return errors or fall back.
+
+**First checks.**
+
+1. Open the table in the DynamoDB console, Monitor tab, and compare consumed read capacity against the table's mode (on-demand tables throttle when traffic doubles faster than the adaptive limit).
+2. Check for a hot partition: look at the `ThrottledRequests` metric by operation and at CloudWatch Contributor Insights if it is enabled for the table.
+3. Correlate with the [per-function error alarms](#citadel-function-errors); the function reading the table will show `ProvisionedThroughputExceededException` in its log group.
+
+**Likely causes.**
+
+- A sudden traffic step larger than on-demand scaling can absorb.
+- A hot key, for example one organisation or one agent configuration read in a tight loop.
+- A new access pattern introduced by a deploy that reads per item instead of batching.
+
+**Remediation.**
+
+1. If the table is provisioned, raise read capacity or enable auto scaling.
+2. For a hot key, add caching in the reading resolver or spread the key.
+3. For a regression in access pattern, roll back via [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md) and fix the query.
+
+**Escalation.** Record the table, the hot key if found, and the capacity change made. The platform on-call engineer can change capacity; the backend service owner decides on schema or access pattern changes.
+
+<a id="citadel-appsync-4xx"></a>
+## citadel-appsync-4xx
+
+**Symptom.** AppSync returned 50 or more 4XX errors in each of 2 consecutive 5 minute periods. Clients are sending requests the API rejects: authentication failures, authorization denials, or validation errors.
+
+**First checks.**
+
+1. In the AppSync API's log group, run:
+
+   ```
+   fields @timestamp, errors.0.errorType, errors.0.message, fieldName, parentType
+   | filter ispresent(errors.0.errorType)
+   | stats count(*) by errors.0.errorType, fieldName
+   | sort count desc
+   ```
+
+2. Check whether `Unauthorized` dominates; if so, confirm Cognito token validity and whether the Cognito user pool or app client changed.
+3. Check whether the frontend was deployed recently; a client out of step with the schema produces validation errors.
+
+**Likely causes.**
+
+- Expired or misconfigured Cognito tokens after an auth change.
+- A frontend release that queries removed fields.
+- A single misbehaving client or script.
+- Tenant isolation guards rejecting cross-organisation access ([TENANCY.md](TENANCY.md), [ORG_SCOPING.md](ORG_SCOPING.md)); this is correct behaviour but can spike the metric.
+
+**Remediation.**
+
+1. If the frontend caused it, roll back the frontend stack.
+2. If a client is abusing the API, revoke its credentials.
+3. If the errors are legitimate guard rejections, tune the threshold only after confirming no real users are affected.
+
+**Escalation.** Record the top error types, the fields, and the caller identity if identifiable. The platform on-call engineer triages; the backend service owner decides on rollback; the security architect reviews any cross-tenant access attempts.
+
+<a id="citadel-governance-notifier-outcome-write-failure"></a>
+## citadel-governance-notifier-outcome-write-failure
+
+**Symptom.** `Citadel/Governance NotifierOutcomeWriteFailure` reached 1 or more. The governance notifier delivered a governance event (over WebSocket and, for CRITICAL tier, the SNS backstop) but failed to write its durable outcome-audit row. The event was delivered; the audit record is missing. This is an audit-completeness problem, not a missed notification.
+
+**First checks.**
+
+1. In the governance notifier's log group, search for `NotifierOutcomeWriteFailure` and read the DynamoDB error (conditional check, throttling, access denied) and the event id.
+2. Check the governance outcome table's write throttle metrics in the DynamoDB console.
+3. Check `citadel-governance-notifier-dlq` depth; a DLQ message means the delivery itself also failed and [citadel-dlq-not-empty](#citadel-dlq-not-empty) applies instead.
+
+**Likely causes.**
+
+- Write throttling on the outcome table during a burst of findings.
+- IAM drift removing the notifier's write grant.
+- A schema or key change making the outcome write fail validation.
+
+**Remediation.**
+
+1. Restore the grant or capacity.
+2. Reconstruct the missing audit rows from the notifier logs (each failure log line carries the event id and delivery outcome) and insert them with the governance admin tooling, so the audit trail stays complete.
+3. Redeploy if a code change caused the failure.
+
+**Escalation.** Record the event ids with missing audit rows and whether they were backfilled. The platform on-call engineer fixes the write path; the governance lead decides whether the audit gap needs to be disclosed in the program review.
+
+<a id="citadel-auto-rollback-finding-write-failure"></a>
+## citadel-auto-rollback-finding-write-failure
+
+**Symptom.** `Citadel/Governance AutoRollbackFindingWriteFailure` reached 1 or more. The auto-rollback evaluator moved a release pointer back, and the move is recorded in the release history row, but writing the analyst-facing GovernanceFinding failed. The rollback happened; the finding that explains it to analysts is missing.
+
+**First checks.**
+
+1. Read the release history for the pointer that moved (see [RELEASE_RUNBOOK.md section 8](RELEASE_RUNBOOK.md#8-reading-history--what-ran-in-prod-on-date-d-g6)) to confirm the move and the metric that triggered it.
+2. In the auto-rollback evaluator's log group, search for `AutoRollbackFindingWriteFailure` for the DynamoDB error and the release ids.
+3. Check the governance findings table for write throttling.
+
+**Likely causes.**
+
+- Write throttling or IAM drift on the findings table.
+- A finding payload exceeding the item size limit (large metric snapshots).
+
+**Remediation.** Follow [RELEASE_RUNBOOK.md section 17](RELEASE_RUNBOOK.md#17-automated-metric-driven-rollback-auto-rollback-evaluator) for the auto-rollback contract, then create the missing finding manually from the history row and the log line so analysts can see why the rollback happened. Fix the underlying write failure and redeploy.
+
+**Escalation.** Record the release ids involved, the metric that triggered the rollback, and the backfilled finding id. The platform on-call engineer backfills; the release owner reviews the rollback itself.
+
+<a id="citadel-projectresolver-errors"></a>
+## citadel-ProjectResolver-errors
+
+**Symptom.** The ProjectResolver Lambda reported 5 or more errors in 5 minutes. Project CRUD and listing GraphQL operations fail.
+
+**First checks.** Run the shared Lambda error query against the ProjectResolver function's log group, then follow the steps in [citadel-\<Function\>-errors](#citadel-function-errors). Check [citadel-Projects-read-throttles](#citadel-table-read-throttles) in the same window.
+
+**Likely causes, Remediation, Escalation.** Same as [citadel-\<Function\>-errors](#citadel-function-errors); the projects service owner decides on rollback of the projects stack.
+
+<a id="citadel-projectresolver-throttles"></a>
+## citadel-ProjectResolver-throttles
+
+**Symptom.** Lambda throttled 3 or more ProjectResolver invocations in 5 minutes.
+
+**First checks, Likely causes, Remediation, Escalation.** Same as [citadel-\<Function\>-throttles](#citadel-function-throttles); the projects service owner approves quota changes for the projects stack.
+
+<a id="citadel-eval-drift"></a>
+## citadel-eval-drift
+
+**Symptom.** `Citadel/EvalDrift DriftDelta` (maximum per hour) stayed above 0.15 for 3 consecutive hours. Live agent output quality, as scored by the eval judge, has moved away from the baseline for at least one agent and dimension.
+
+**First checks.**
+
+1. In the eval-drift-detector Lambda's log group, find the breaching `(agentId, dimension)` pair:
+
+   ```
+   fields @timestamp, agentId, dimension, driftDelta
+   | filter driftDelta > 0.15
+   | sort @timestamp desc
+   ```
+
+2. Open the governance UI and review recent GovernanceFinding rows with `category = eval-drift`.
+3. Inspect the EvalProdSamples for the affected agent to see concrete outputs that scored low.
+4. Check for a release pointer move or a model change for that agent in the preceding day ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md), [MODEL_SELECTION.md](MODEL_SELECTION.md)).
+5. Check whether [citadel-eval-judge-errors](#citadel-eval-judge-errors) fired; missing scores can distort the delta.
+
+**Likely causes.**
+
+- A new agent release or prompt change degraded quality.
+- The underlying Bedrock model changed behaviour or was swapped by the model resolver fallback.
+- Input distribution shift (new customer, new document types).
+- A judge problem rather than an agent problem.
+
+**Remediation.**
+
+1. If a release caused it, roll the agent's pointer back per [RELEASE_RUNBOOK.md section 13](RELEASE_RUNBOOK.md#13-rollback-distinct-operation--not-built-here); if auto-rollback is enabled, confirm whether it already acted (section 17).
+2. If the model changed, pin the previous model in the model-selection UI.
+3. If the judge is at fault, fix the judge and re-score before taking action on the agent.
+
+**Escalation.** Record the agent id, dimension, delta, and the suspected cause. The eval owner confirms the drift is real; the release owner decides on rollback.
+
+<a id="citadel-workflow-node-failure"></a>
+## citadel-workflow-node-failure
+
+**Symptom.** The Metrics Insights expression `SELECT SUM("NodeFailure") FROM SCHEMA("Citadel/Workflows", WorkflowId, AgentId)` returned 1 or more in at least one of 3 periods. A workflow node reached a terminal failure after exhausting its retries.
+
+**First checks.**
+
+1. In the CloudWatch metrics console, run the same Metrics Insights query grouped by `WorkflowId` and `AgentId` to identify the failing workflow and agent.
+2. Open the failing execution in the trace viewer (`/traces/by-execution`) and read the fault annotation on the failing node span ([OBSERVABILITY.md](OBSERVABILITY.md), [TRACING_RUNBOOK.md](TRACING_RUNBOOK.md)).
+3. Check depth on all `citadel-*-dlq-*` queues, starting with `citadel-worker-agent-dlq`.
+4. Run the shared Lambda error query against the worker agent wrapper's log group for the execution's `runId`.
+
+**Likely causes.**
+
+- The worker for that node is failing (see [citadel-worker-errors](#citadel-worker-errors)).
+- A node's retry budget is too small for a flaky downstream.
+- The node's input from an upstream node does not match its contract after a blueprint edit.
+
+**Remediation.**
+
+1. Fix the worker or the blueprint; the execution detail sheet shows the node's inputs and outputs for comparison ([WORKFLOW_USER_GUIDE.md](WORKFLOW_USER_GUIDE.md)).
+2. Redrive any parked messages per [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) once fixed.
+3. Re-run the workflow from the app's Workflows tab.
+
+**Escalation.** Record the `WorkflowId`, `AgentId`, `executionId` and the fault message. The platform on-call engineer triages; the app owner decides whether to re-run.
+
+<a id="citadel-workflow-queue-wait"></a>
+## citadel-workflow-queue-wait
+
+**Symptom.** `SELECT MAX("NodeQueueWaitMs") FROM SCHEMA("Citadel/Workflows", WorkflowId, AgentId)` exceeded 30000 ms (30 seconds) for 3 consecutive 5 minute periods. Nodes are waiting too long between being scheduled and starting on a worker. Workflows are slow but not failing.
+
+**First checks.**
+
+1. In the Lambda console, check the worker agent wrapper's `Throttles` and `ConcurrentExecutions` against its reserved concurrency.
+2. Check the worker dispatch SQS queue's `ApproximateNumberOfMessagesVisible` and `ApproximateAgeOfOldestMessage`.
+3. Check worker `Duration`; long-running nodes hold concurrency and starve the queue.
+4. Group the Metrics Insights query by `WorkflowId` to see whether one workflow is monopolising workers.
+
+**Likely causes.**
+
+- Reserved concurrency on the worker wrapper is too low for current load.
+- A burst of workflow runs (bulk publish or a scheduled fan-out).
+- Slow downstream tools stretching node duration.
+- Bedrock throttling making each node slower.
+
+**Remediation.**
+
+1. Raise reserved concurrency on the worker agent wrapper.
+2. If one workflow is the hog, pause it from its app until load subsides.
+3. Address the slow downstream dependency.
+
+**Escalation.** Record the peak queue age, worker concurrency, and the workflows involved. The platform on-call engineer can raise concurrency; the arbiter service owner approves account-level quota requests.
+
+<a id="citadel-appsync-5xx"></a>
+## citadel-appsync-5xx
+
+**Symptom.** AppSync returned 5 or more 5XX errors in a 5 minute period. Resolvers are failing server-side; users see generic errors across the UI.
+
+**First checks.**
+
+1. In the AppSync API's log group, find the failing fields:
+
+   ```
+   fields @timestamp, fieldName, parentType, errors.0.message
+   | filter ispresent(errors.0.message)
+   | stats count(*) by fieldName
+   | sort count desc
+   ```
+
+2. Open X-Ray for the failing field's resolver to see which Lambda or data source threw ([TRACING_RUNBOOK.md](TRACING_RUNBOOK.md)).
+3. Check the corresponding per-function error alarm ([citadel-\<Function\>-errors](#citadel-function-errors), [citadel-ProjectResolver-errors](#citadel-projectresolver-errors)).
+4. Check for a backend deploy in the last hour.
+
+**Likely causes.**
+
+- A resolver Lambda is erroring or timing out.
+- A DynamoDB table is throttling ([citadel-\<Table\>-read-throttles](#citadel-table-read-throttles)).
+- A deploy introduced a resolver mapping or schema mismatch.
+
+**Remediation.**
+
+1. If a deploy caused it, roll back per [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md).
+2. Otherwise fix the failing resolver using [RESOLVER_GUIDE.md](RESOLVER_GUIDE.md) and the underlying alarm's section.
+
+**Escalation.** Record the failing fields and the resolver's first failing request id. The platform on-call engineer triages; the backend service owner decides on rollback.
+
+<a id="citadel-dlq-not-empty"></a>
+## citadel-dlq-not-empty
+
+**Symptom.** The summed visible message count across the dedicated consumer DLQs reached 1 or more. Queues covered: `citadel-worker-agent-dlq`, `citadel-fabricator-dlq`, `citadel-governance-graph-snapshot-on-change-dlq`, `citadel-governance-finding-fanout-dlq`, `citadel-governance-notifier-dlq`, `citadel-registry-sync-dlq`, `citadel-eval-dispatch-dlq`. A consumer exhausted retries on at least one event.
+
+**First checks.**
+
+1. In the SQS console, filter queues by `citadel-` and `-dlq-` and find the one with a non-zero visible count.
+2. Poll (do not delete) one message and read its envelope to identify the event type, `runId` and source.
+3. Run the shared Lambda error query against the owning consumer's log group for the same `runId`.
+
+**Likely causes.** Consumer code error, downstream dependency failure, permission drift, or a malformed event from a producer.
+
+**Remediation.** Follow [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) end to end: alarm triage entry point (section 1), queue inventory to owning consumer (section 2), the per-consumer redrive matrix (section 3), redrive mechanics (section 4), verification (section 5). Fix the handler before redriving.
+
+**Escalation.** Record the queue, message count, event types, and the redrive decision. The platform on-call engineer redrives SAFE consumers; NEEDS-RECONCILE consumers need the owning service owner's approval, as listed in the matrix.
+
+<a id="citadel-dlq-not-empty-shared"></a>
+## citadel-dlq-not-empty-shared
+
+**Symptom.** The summed visible message count across the per-stack shared async DLQs reached 1 or more. Queues covered: `citadel-arbiter-async-dlq`, `citadel-backend-async-dlq`, `citadel-telemetry-async-dlq`, `citadel-governance-async-dlq`, `citadel-registry-async-dlq`, `citadel-projects-async-dlq`, `citadel-services-async-dlq`. These queues are shared by several EventBridge consumers in a stack, so the queue name alone does not identify the failing handler.
+
+**First checks.**
+
+1. Find the non-zero queue in the SQS console and poll one message.
+2. Read the raw EventBridge event envelope (`detail-type`, `source`) to identify the owning consumer using the inventory in [runbooks/DLQ_REDRIVE.md section 2](runbooks/DLQ_REDRIVE.md#2-queue-inventory--owning-consumer) and the event catalog in [EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md).
+3. Run the shared Lambda error query against that consumer's log group.
+
+**Likely causes.** Same as [citadel-dlq-not-empty](#citadel-dlq-not-empty), plus EventBridge target invocation failures (target Lambda throttled or missing permission for the rule).
+
+**Remediation.** Follow [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md): identify the owning consumer from the envelope, check its SAFE or NEEDS-RECONCILE classification in the matrix (section 3), fix the cause, then redrive (section 4) and verify (section 5).
+
+**Escalation.** Record the queue, the `detail-type`s found, the owning consumer, and the redrive decision. The platform on-call engineer redrives SAFE consumers; the owning service owner approves NEEDS-RECONCILE redrives.
+
+<a id="citadel-cost-reconciler-stalled"></a>
+## citadel-cost-reconciler-stalled
+
+This is the only alarm that treats missing data as breaching. Absence of the metric is the failure.
+
+**Symptom.** `Citadel/CostReconciler WindowsReconciled` (sum per hour) was below 1 for 3 consecutive hours. The cost-ledger reconciler, which runs hourly and matches estimated Bedrock spend against actuals, has not completed in 3 hours. Cost figures in the UI and budget alerts are stale.
+
+**First checks.**
+
+1. Check the `citadel-cost-ledger-reconciler` Lambda's log group with the shared Lambda error query; also check whether it was invoked at all (`filter @type = "START"`).
+2. In EventBridge, confirm the reconciler's hourly schedule rule is enabled and shows recent successful invocations.
+3. Check the function's `Throttles` and `Duration` metrics; a reconciler that times out does not emit the metric.
+4. Check whether CloudWatch metric publishing itself failed (`PutMetricData` access denied in the logs).
+
+**Likely causes.**
+
+- The schedule rule was disabled or removed by a deploy.
+- The reconciler times out on a large ledger window.
+- Cost Explorer or Bedrock usage API access denied or throttled.
+- The function errored on a malformed ledger row.
+
+**Remediation.**
+
+1. Re-enable the schedule rule if it is disabled.
+2. Fix the error or raise the timeout, deploy via the release path, and invoke the function manually once to catch up the backlog.
+3. Confirm `WindowsReconciled` returns within the next hour. See [COST_QUERY.md](COST_QUERY.md) for how the ledger is consumed.
+
+**Escalation.** Record the gap duration and the number of windows reconciled on catch-up. The platform on-call engineer fixes the schedule or function; the finance or cost owner decides whether reports for the gap need re-publication.
+
+<a id="citadel-cost-drift-high"></a>
+## citadel-cost-drift-high
+
+**Symptom.** `Citadel/CostReconciler AbsEstimateDriftPct` (maximum per hour) exceeded 25 percent for 3 consecutive hours. The ledger's estimated Bedrock cost and the actual billed cost disagree by more than a quarter. Budget alerts and per-app cost figures are unreliable.
+
+**First checks.**
+
+1. In the `citadel-cost-ledger-reconciler` log group, find the reconciliation summary lines and read the per-model drift breakdown and the `UnmatchedLedgerModels` list.
+2. Check the model catalog for pricing freshness: when did the daily catalog sync last run, and does every model in the ledger have a price ([MODEL_SELECTION.md](MODEL_SELECTION.md))?
+3. Check whether a new model id appeared in ledger rows (a new cross-region inference profile, or a model added via the admin UI) that the catalog does not price.
+
+**Likely causes.**
+
+- Model catalog pricing is stale or missing for a model in use.
+- Token counting in the ledger undercounts (for example, cached or batch pricing not modelled).
+- Bedrock billing reports lag, which inflates drift at the start of a billing window.
+- Usage outside the ledger's view (direct Bedrock calls not attributed to a `runId`).
+
+**Remediation.**
+
+1. Run the catalog sync or add the missing price, then let the next reconciliation window recompute.
+2. If a model is unmatched, map it in the catalog so ledger rows attribute correctly.
+3. If drift is a billing lag artefact, wait one more window before changing anything; note it in the incident record.
+
+**Escalation.** Record the drift percentage, the unmatched models, and the catalog fix applied. The platform on-call engineer fixes the catalog; the cost owner decides whether published cost figures need correction.
