@@ -353,6 +353,82 @@ logical resource then fails **loudly** with `… already exists`
    deploy to create the fresh resource, then migrate/backfill data from the
    orphan and decommission it.
 
+## CDK feature flags
+
+CDK changes some default behaviours behind feature flags. A flag that is not set in `backend/cdk.json` follows the legacy default of the installed `aws-cdk-lib`, and a new CDK release can add flags without anyone noticing. To keep the state explicit, every flag that was unset when this section was written is pinned in the `context` block of `backend/cdk.json` at the value it already had. Pinning does not change behaviour: synthesized templates are byte-identical before and after.
+
+Every flag below is pinned to its legacy value (`false`, or `"strong"` for the cross-stack flag), not to the value CDK recommends for new projects. The recommended value would change generated resources and needs its own reviewed deploy. To adopt one, change its value in `backend/cdk.json`, run `cdk synth` for the target environment, diff the templates against the previous synth, and read the stateful-resource diff before deploying.
+
+To list flags that are not yet pinned (for example after upgrading `aws-cdk-lib`), run from `backend/`:
+
+```bash
+npx cdk flags --unstable=flags
+```
+
+Add each new flag to `backend/cdk.json` at its Effective value as shown in that table. Re-synth and confirm the templates do not change.
+
+- `@aws-cdk-containers/ecs-service-extensions:enableDefaultLogDriver` = `false`. Not used by Citadel today. Turning it on would make ECS service extensions add an `awslogs` log driver when none is set.
+- `@aws-cdk/aws-apigateway:logGroupDestinationArnWithoutWildcard` = `false`. Not used by Citadel today. Turning it on would drop the trailing `:*` from the API Gateway access-log destination ARN.
+- `@aws-cdk/aws-appsync:appSyncGraphQLAPIScopeLambdaPermission` = `false`. Turning it on would add a `SourceArn` to the Lambda permission that CDK creates for a GraphQL API Lambda authorizer, so only that API can invoke it.
+- `@aws-cdk/aws-appsync:useArnForSourceApiAssociationIdentifier` = `false`. Turning it on would use the ARN instead of the id to identify merged-API source associations. Citadel does not use merged APIs.
+- `@aws-cdk/aws-batch:defaultToAL2023` = `false`. Not used by Citadel today. Turning it on would make EC2 Batch compute environments default to Amazon Linux 2023 instead of Amazon Linux 2.
+- `@aws-cdk/aws-cloudfront:defaultFunctionRuntimeV2_0` = `false`. Turning it on would make CloudFront Functions default to the `cloudfront-js-2.0` runtime. Citadel defines no CloudFront Functions.
+- `@aws-cdk/aws-cloudfront:defaultViewerProtocolPolicyRedirectToHttps` = `false`. Turning it on would make a Distribution behavior redirect HTTP to HTTPS when no viewer protocol policy is given. Citadel's frontend distribution is a `CfnDistribution` that sets `redirect-to-https` explicitly, so templates would not change.
+- `@aws-cdk/aws-cloudwatch-actions:changeLambdaPermissionLogicalIdForLambdaAction` = `false`. Turning it on would put the alarm id into the logical id of the Lambda permission created for a CloudWatch alarm Lambda action. That renames the permission resource, so CloudFormation would replace it on the next deploy. Citadel's alarms use SNS actions, not Lambda actions, so templates would not change today.
+- `@aws-cdk/aws-codepipeline-actions:useNewDefaultBranchForCodeCommitSource` = `false`. Not used by Citadel today. Turning it on would make the CodeCommit source action default to the branch `main`.
+- `@aws-cdk/aws-codepipeline:crossAccountKeysDefaultValueToFalse` = `false`. Not used by Citadel today. Turning it on would stop pipelines from creating a cross-account KMS key by default.
+- `@aws-cdk/aws-codepipeline:defaultPipelineTypeToV2` = `false`. Not used by Citadel today. Turning it on would make new pipelines default to type V2.
+- `@aws-cdk/aws-dynamodb:resourcePolicyPerReplica` = `false`. Turning it on would let a global table (`TableV2`) carry a separate resource policy per replica instead of copying the source policy to all replicas. Citadel does not use replicas.
+- `@aws-cdk/aws-dynamodb:retainTableReplica` = `false`. Turning it on would make a table replica follow the removal policy of its source table. Citadel does not use replicas.
+- `@aws-cdk/aws-ec2:bastionHostUseAmazonLinux2023ByDefault` = `false`. Not used by Citadel today. Turning it on would make `BastionHostLinux` use Amazon Linux 2023 instead of Amazon Linux 2.
+- `@aws-cdk/aws-ec2:ec2SumTImeoutEnabled` = `false`. Not used by Citadel today. Turning it on would add `initOptions.timeout` and `resourceSignalTimeout` together instead of using only one of them.
+- `@aws-cdk/aws-ec2:requirePrivateSubnetsForEgressOnlyInternetGateway` = `false`. Not used by Citadel today. Turning it on would create an egress-only internet gateway in a dual-stack VPC only when private subnets exist.
+- `@aws-cdk/aws-ecs-patterns:secGroupsDisablesImplicitOpenListener` = `false`. Not used by Citadel today. Turning it on would stop ECS patterns from opening the load balancer listener to the world when custom security groups are given.
+- `@aws-cdk/aws-ecs-patterns:uniqueTargetGroupId` = `false`. Not used by Citadel today. Turning it on would give ECS pattern target groups unique ids so a load balancer can be replaced without a name clash.
+- `@aws-cdk/aws-ecs:reduceEc2FargateCloudWatchPermissions` = `false`. Not used by Citadel today. Turning it on would grant ECS tasks CloudWatch Logs permissions only when a log group is configured.
+- `@aws-cdk/aws-ecs:removeDefaultDeploymentAlarm` = `false`. Not used by Citadel today. Turning it on would remove the default deployment alarm settings from ECS services.
+- `@aws-cdk/aws-ecs:removeEmptyLoadBalancers` = `false`. Not used by Citadel today. Turning it on would render an empty `LoadBalancers` array on an ECS service that has no target groups.
+- `@aws-cdk/aws-efs:mountTargetOrderInsensitiveLogicalId` = `false`. Not used by Citadel today. Turning it on would tie EFS mount-target logical ids to their subnet, so subnet order stops mattering.
+- `@aws-cdk/aws-eks:defaultToAL2023` = `false`. Not used by Citadel today. Turning it on would make EKS managed node groups default to Amazon Linux 2023.
+- `@aws-cdk/aws-eks:nodegroupNameAttribute` = `false`. Not used by Citadel today. Turning it on would drop the cluster-name prefix from the EKS node group `nodegroupName` attribute.
+- `@aws-cdk/aws-eks:useNativeOidcProvider` = `false`. Not used by Citadel today. Turning it on would make EKS v2 clusters use the native `AWS::IAM::OIDCProvider` resource instead of a custom resource.
+- `@aws-cdk/aws-elasticloadbalancingV2:albDualstackWithoutPublicIpv4SecurityGroupRulesDefault` = `false`. Not used by Citadel today. Turning it on would make the default load-balancer security group allow IPv6 ingress from anywhere.
+- `@aws-cdk/aws-elasticloadbalancingv2:networkLoadBalancerWithSecurityGroupByDefault` = `false`. Not used by Citadel today. Turning it on would create Network Load Balancers with a security group by default.
+- `@aws-cdk/aws-elasticloadbalancingv2:usePostQuantumTlsPolicy` = `false`. Not used by Citadel today. Turning it on would make HTTPS/TLS listeners default to a post-quantum TLS policy.
+- `@aws-cdk/aws-events:requireEventBusPolicySid` = `false`. Turning it on would make `EventBus.grantPutEventsTo()` write a resource-policy statement with a Statement ID when the grantee is a service principal. Citadel calls it with Lambda functions, which use identity policies.
+- `@aws-cdk/aws-iam:importedUserAndGroupStackSafeDefaultPolicyName` = `false`. Not used by Citadel today. Turning it on would put the stack name into the default policy name of an imported IAM user or group.
+- `@aws-cdk/aws-iam:oidcRejectUnauthorizedConnections` = `false`. Not used by Citadel today. Turning it on would make the CDK OIDC provider custom resource reject unauthorized TLS connections.
+- `@aws-cdk/aws-kms:applyImportedAliasPermissionsToPrincipal` = `false`. Turning it on would make grants on a KMS alias imported by name use a `kms:ResourceAliases` condition on the principal. Citadel does not import KMS aliases.
+- `@aws-cdk/aws-kms:reduceCrossAccountRegionPolicyScope` = `false`. Turning it on would narrow the IAM policy created by a KMS key grant to that one key instead of all keys in the account and region. This would change IAM policies only for cross-account or cross-region grants.
+- `@aws-cdk/aws-lambda-nodejs:sdkV3ExcludeSmithyPackages` = `false`. Not used by Citadel today. Citadel uses no `NodejsFunction`. Turning it on would exclude `@smithy` packages together with `@aws-sdk` from bundles.
+- `@aws-cdk/aws-lambda-nodejs:useLatestRuntimeVersion` = `false`. Not used by Citadel today. Citadel uses no `NodejsFunction`; the Node.js runtime is set in `backend/lib/runtime-constants.ts`.
+- `@aws-cdk/aws-lambda:useCdkManagedLogGroup` = `false`. Turning it on would make CDK create and own a CloudWatch log group for each Lambda function that does not set one. Functions without an explicit log group would gain a new log-group resource, so templates would change.
+- `@aws-cdk/aws-opensearchservice:enableOpensearchMultiAzWithStandby` = `false`. Not used by Citadel today. Turning it on would let OpenSearch domains use Multi-AZ with Standby.
+- `@aws-cdk/aws-rds:auroraClusterChangeScopeOfInstanceParameterGroupWithEachParameters` = `false`. Not used by Citadel today. Turning it on would change the construct scope of Aurora instance parameter groups.
+- `@aws-cdk/aws-rds:setCorrectValueForDatabaseInstanceReadReplicaInstanceResourceId` = `false`. Not used by Citadel today. Turning it on would make a read replica report `DbiResourceId` instead of `DbInstanceArn` as its `instanceResourceId`.
+- `@aws-cdk/aws-route53-patterns:useDistribution` = `false`. Not used by Citadel today. Turning it on would make Route 53 patterns use `Distribution` instead of `CloudFrontWebDistribution`.
+- `@aws-cdk/aws-route53-targets:userPoolDomainNameMethodWithoutCustomResource` = `false`. Not used by Citadel today. Turning it on would resolve a Cognito user pool domain DNS name without a custom resource.
+- `@aws-cdk/aws-s3:publicAccessBlockedByDefault` = `false`. Turning it on would set every `BlockPublicAccess` option that is not given explicitly to `true`. Only a bucket that sets a partial combination would end up with more options enabled; Citadel's buckets that set `BLOCK_ALL` are unaffected.
+- `@aws-cdk/aws-s3:setUniqueReplicationRoleName` = `false`. Not used by Citadel today. Turning it on would generate a unique role name for S3 object replication.
+- `@aws-cdk/aws-signer:signingProfileNamePassedToCfn` = `false`. Not used by Citadel today. Turning it on would pass `signingProfileName` to `CfnSigningProfile`.
+- `@aws-cdk/aws-stepfunctions-tasks:enableEmrServicePolicyV2` = `false`. Not used by Citadel today. Turning it on would use the `AmazonEMRServicePolicy_v2` managed policy for EMR tasks.
+- `@aws-cdk/aws-stepfunctions-tasks:fixRunEcsTaskPolicy` = `false`. Not used by Citadel today. Turning it on would make the Step Functions ECS run-task policy reference the task definition instead of building the ARN by hand.
+- `@aws-cdk/aws-stepfunctions:useDistributedMapResultWriterV2` = `false`. Not used by Citadel today. Turning it on would make a `DistributedMap` use the `resultWriterV2` property.
+- `@aws-cdk/core:annotationsInValidationReport` = `false`. Turning it on would include construct warnings and errors in the policy-validation report. Only the report output changes, not the templates.
+- `@aws-cdk/core:aspectPrioritiesMutating` = `false`. Turning it on would run the Aspects that the CDK library adds on its own at the `MUTATING` priority instead of the default. That can change the order in which aspects modify resources, so it needs a template diff before adoption.
+- `@aws-cdk/core:cfnIncludeRejectComplexResourceUpdateCreatePolicyIntrinsics` = `false`. Not used by Citadel today. Turning it on would make `cfn-include` fail on templates with non-primitive intrinsics in Update or Create policies.
+- `@aws-cdk/core:defaultCrossStackReferences` = `"strong"`. Controls how a stack reads a value from another stack. `strong` (pinned here, and the effective value today) uses ExportWriter/ExportReader custom resources that publish values through SSM parameters, and it stops the producing stack from being deleted while another stack still reads it. Setting `weak` would read stack outputs directly with `Fn::GetStackOutput`, so a producing stack could be deleted independently. `both` is a transitional mode for moving from strong to weak (set `both`, deploy, then set `weak`). Changing it rewrites every cross-stack reference in all nine stacks and must be rolled out as its own deploy.
+- `@aws-cdk/core:enableAdditionalMetadataCollection` = `false`. Turning it on would let the CDK CLI collect a wider set of usage data. It does not change templates.
+- `@aws-cdk/core:explicitStackTags` = `false`. Turning it on would require stack tags to be set explicitly on a `Stack` instead of being inherited from the `Tags.of(app)` calls in `backend/bin/app.ts`. It would need a tagging review before adoption.
+- `@aws-cdk/core:validateAgainstDefaultRules` = `false`. Turning it on would treat CloudFormation validate findings as synth errors instead of warnings.
+- `@aws-cdk/s3-notifications:addS3TrustKeyPolicyForSnsSubscriptions` = `false`. Turning it on would add an S3 trust statement to the KMS key policy used for SNS subscriptions on S3 notifications. It would change KMS key policies where that pattern is used.
+
+### Bundling image pip warning (poetry / urllib3)
+
+While bundling Python Lambda assets, `pip install` inside the build image can print a dependency-conflict warning that names `poetry` and `urllib3`. The warning is about packages preinstalled in the bundling base image (`public.ecr.aws/lambda/python`, see `backend/lib/python-build-image/Dockerfile`), not about Citadel's code: no Citadel requirements file lists `poetry`, and `urllib3` is only a transitive dependency. Neither package is part of the Lambda assets that get deployed. The warning is harmless: bundling completes and the deployed code is unaffected. It depends on the contents of the base image at pull time, so it may not appear on every build (`pip check` was clean in the `lambda/python:3.15` image on 2026-11-28).
+
+To silence it, pin the bundling image so the preinstalled packages stop changing under you. The tag is derived from `PYTHON_RUNTIME` in `backend/lib/runtime-constants.ts`, so pin the `FROM` line in the Dockerfile to a digest of the image you have validated (`public.ecr.aws/lambda/python@sha256:...`). After any change, re-run the layer import smoke test, because the bundled layer must still import cleanly under the target runtime and architecture. A digest pin also stops the image from picking up upstream security updates until someone bumps it, so record the digest and review it on a schedule.
+
 ## What Gets Deployed
 
 ### Backend Stack
