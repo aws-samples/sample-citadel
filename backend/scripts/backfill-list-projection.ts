@@ -36,6 +36,7 @@ import {
 import { resolveKind } from "../src/utils/citadel-kind";
 import { readRegistrySequentially } from "./lib/registry-sequential-reader";
 import { buildFullToolConfig } from "../src/lambda/registry-sync";
+import { ensureAgentCacheRowContract } from "../src/utils/agent-config-contract";
 import {
   isSeederOwnedRow,
   mergeOnlySeederRow,
@@ -180,7 +181,9 @@ function buildProjectionItem(
     } else {
       item.orgId = sourceOrgId;
     }
-    return item;
+    // Same row contract as every other agent-cache writer: config/name/state
+    // always present, configStatus "incomplete" for an unusable config.
+    return ensureAgentCacheRowContract(item);
   }
 
   // tool — use the shared buildFullToolConfig to produce the same full

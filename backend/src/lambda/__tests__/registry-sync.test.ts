@@ -394,7 +394,9 @@ describe("buildAgentCacheRecord", () => {
     const record = buildAgentCacheRecord("agent-2", resource);
 
     expect(record.agentId).toBe("agent-2");
-    expect(record.config).toBeUndefined();
+    // GraphQL AgentConfig.config is non-null: absent config is written as "{}".
+    expect(record.config).toBe("{}");
+    expect(record.configStatus).toBe("incomplete");
     expect(record.description).toBe("desc");
     expect(record.state).toBe("active");
     expect(record.categories).toEqual([]);
@@ -419,9 +421,9 @@ describe("buildAgentCacheRecord", () => {
     expect(record.name).toBe("Support Agent");
   });
 
-  test("defaults name to empty string when resource.name is absent", () => {
+  test("falls back to the agentId when resource.name is absent", () => {
     const record = buildAgentCacheRecord("agent-2", { description: "desc" });
-    expect(record.name).toBe("");
+    expect(record.name).toBe("agent-2");
   });
 
   test('denormalizes an explicit empty-string manifest orgId (system-shared) as ""', () => {
@@ -519,7 +521,7 @@ describe("buildAgentCacheRecord", () => {
     expect(record.config).toEqual(inlineConfig);
   });
 
-  test("finding c2538f86: missing meta.config leaves config undefined and warns with the recordId, never falling back to description", () => {
+  test("finding c2538f86: missing meta.config writes an empty config and warns with the recordId, never falling back to description", () => {
     const resource = makeAgentResource({
       description: "Some prose description",
       customDescriptorContent: JSON.stringify({
@@ -530,14 +532,14 @@ describe("buildAgentCacheRecord", () => {
     });
 
     const record = buildAgentCacheRecord("agent-fab-3", resource);
-    expect(record.config).toBeUndefined();
+    expect(record.config).toBe("{}");
     expect(record.config).not.toBe(resource.description);
     expect(console.warn).toHaveBeenCalledWith(
       expect.stringContaining("agent-fab-3"),
     );
   });
 
-  test("finding c2538f86: a prose string in meta.config leaves config undefined and warns, never writing prose into config", () => {
+  test("finding c2538f86: a prose string in meta.config writes an empty config and warns, never writing prose into config", () => {
     const resource = makeAgentResource({
       description: "The canonical description",
       customDescriptorContent: JSON.stringify({
@@ -549,7 +551,7 @@ describe("buildAgentCacheRecord", () => {
     });
 
     const record = buildAgentCacheRecord("agent-fab-4", resource);
-    expect(record.config).toBeUndefined();
+    expect(record.config).toBe("{}");
     expect(record.config).not.toBe(resource.description);
     expect(console.warn).toHaveBeenCalledWith(
       expect.stringContaining("agent-fab-4"),

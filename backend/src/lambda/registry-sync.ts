@@ -29,6 +29,11 @@ import {
 } from "../services/registry-service";
 import type { RegistryRecord } from "../services/registry-service";
 import { ALL_ORGS } from "../utils/org-constants";
+import {
+  ensureAgentCacheRowContract,
+  missingAgentConfigParts,
+  parseAgentConfigObject,
+} from "../utils/agent-config-contract";
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -522,7 +527,14 @@ export function getKeyForResource(
  */
 export type AgentCacheRecord = {
   agentId: string;
-  config: Record<string, unknown> | undefined;
+  /**
+   * Parsed config object, or the JSON text of one. Never undefined: an
+   * absent or unusable config is written as "{}" (see
+   * ensureAgentCacheRowContract) because GraphQL declares `config: AWSJSON!`.
+   */
+  config: Record<string, unknown> | string;
+  /** Set to "incomplete" when the config cannot become a supervisor tool. */
+  configStatus?: "complete" | "incomplete";
   description: string;
   state: string;
   categories: string[];
@@ -593,7 +605,10 @@ export function buildAgentCacheRecord(
   );
   const rawStatus = extractRawStatus(resource.customDescriptorContent);
 
-  return {
+  // Every agent-cache writer must satisfy the GraphQL AgentConfig non-null
+  // fields (config, state) and a non-blank name; the shared contract fills
+  // the gaps and flags an unusable config as incomplete.
+  return ensureAgentCacheRowContract({
     agentId: resourceId,
     config: coerceAgentConfig(resourceId, meta.config),
     description: resource.description ?? "",
@@ -620,7 +635,7 @@ export function buildAgentCacheRecord(
     statusUpdatedAt:
       rawStatus !== undefined ? new Date().toISOString() : undefined,
     tags: meta.tags,
-  };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -730,7 +745,9 @@ export function buildAgentProjectionRow(
     row.orgUnknown = true;
   }
 
-  return row;
+  // The state override above can only produce a known state, but re-apply the
+  // contract on the final row so no later edit can emit a blank field.
+  return ensureAgentCacheRowContract(row);
 }
 
 // ---------------------------------------------------------------------------
@@ -1128,6 +1145,64 @@ export function buildGaMergeFields(
   return fields;
 }
 
+/**
+ * Defaults the GA merge applies so a cache row always satisfies the GraphQL
+ * AgentConfig non-null fields (see utils/agent-config-contract.ts).
+ *
+ * `buildGaMergeFields` only emits what the record carries, so a record
+ * without a usable descriptor config, name or state would leave the row
+ * without them. This returns the fallbacks for exactly the fields the merge
+ * leaves unset AND the existing row does not already hold a usable value for:
+ * config `{}` + `configStatus: "incomplete"`, name = recordId, state
+ * "inactive".
+ *
+ * `existing` is the current row: `null` when it does not exist, `undefined`
+ * when it could not be read. With an unreadable row the values are returned
+ * for if_not_exists use only and `configStatus` is withheld, since the row may
+ * already hold a good config. `overwrite` names defaults that must replace a
+ * present-but-unusable existing value rather than fill an absent one.
+ */
+export function buildGaMergeDefaults(
+  resourceType: ResourceType,
+  record: RegistryRecord,
+  fields: Record<string, unknown>,
+  existing: Record<string, unknown> | null | undefined,
+): { values: Record<string, unknown>; overwrite: Set<string> } {
+  const values: Record<string, unknown> = {};
+  const overwrite = new Set<string>();
+  if (resourceType !== "agent") return { values, overwrite };
+
+  const known = existing !== undefined;
+  const current = existing ?? {};
+  const usableString = (v: unknown): boolean =>
+    typeof v === "string" && v.trim() !== "";
+
+  if (fields.config === undefined) {
+    if (parseAgentConfigObject(current.config) === undefined) {
+      // Empty map, matching the existing new-row default for agent configs.
+      values.config = {};
+      if (known) {
+        values.configStatus = "incomplete";
+        if (current.config !== undefined) overwrite.add("config");
+      }
+    }
+  } else if (
+    missingAgentConfigParts(fields.config, record.recordId).length > 0
+  ) {
+    values.configStatus = "incomplete";
+  }
+
+  if (fields.name === undefined && !usableString(current.name)) {
+    values.name = record.recordId;
+    if (known && current.name !== undefined) overwrite.add("name");
+  }
+  if (fields.state === undefined && !usableString(current.state)) {
+    values.state = "inactive";
+    if (known && current.state !== undefined) overwrite.add("state");
+  }
+  return { values, overwrite };
+}
+
 // ---------------------------------------------------------------------------
 // Name-keyed row sync (approval-cache dual-key fix)
 // ---------------------------------------------------------------------------
@@ -1475,6 +1550,9 @@ export async function handleGaUpsert(
   // -----------------------------------------------------------------------
   // Track existing sourceProjectId for the divergence warning below.
   let existingSourceProjectId: string | undefined;
+  // The current row (null = absent, undefined = could not be read), used to
+  // decide which contract defaults the merge must fill (buildGaMergeDefaults).
+  let existingRow: Record<string, unknown> | null | undefined;
 
   if (resourceType === "agent") {
     try {
@@ -1482,9 +1560,17 @@ export async function handleGaUpsert(
         new GetCommand({
           TableName: tableName,
           Key: { agentId: resourceId },
-          ProjectionExpression: "createdBy, projectionVersion, sourceProjectId",
+          ProjectionExpression:
+            "createdBy, projectionVersion, sourceProjectId, #cfg, #nm, #st",
+          ExpressionAttributeNames: {
+            "#cfg": "config",
+            "#nm": "name",
+            "#st": "state",
+          },
         }),
       );
+      existingRow =
+        (existing.Item as Record<string, unknown> | undefined) ?? null;
       let isSeederOwned =
         existing.Item?.createdBy === "seedConfig" &&
         existing.Item?.projectionVersion != null;
@@ -1585,10 +1671,32 @@ export async function handleGaUpsert(
   // items keep their values untouched. When the merge fields already carry
   // config (Citadel descriptor), skip the if_not_exists fallback — the
   // direct SET from the fields loop takes precedence.
+  const defaults = buildGaMergeDefaults(
+    resourceType,
+    record,
+    fields,
+    existingRow,
+  );
   if (!("config" in fields)) {
     names["#config"] = "config";
     values[":emptyConfig"] = resourceType === "tool" ? "" : {};
-    setClauses.push("#config = if_not_exists(#config, :emptyConfig)");
+    setClauses.push(
+      defaults.overwrite.has("config")
+        ? "#config = :emptyConfig"
+        : "#config = if_not_exists(#config, :emptyConfig)",
+    );
+  }
+  // Fill name/state/configStatus the merge fields left unset, so the row
+  // always satisfies the AgentConfig contract (never clobbering a usable value).
+  for (const key of ["name", "state", "configStatus"] as const) {
+    if (!(key in defaults.values)) continue;
+    names[`#${key}`] = key;
+    values[`:default_${key}`] = defaults.values[key];
+    setClauses.push(
+      defaults.overwrite.has(key) || key === "configStatus"
+        ? `#${key} = :default_${key}`
+        : `#${key} = if_not_exists(#${key}, :default_${key})`,
+    );
   }
 
   names["#createdAt"] = "createdAt";
