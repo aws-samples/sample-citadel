@@ -40,6 +40,7 @@ import type {
 } from "../adapters/agent-source/base";
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { ALL_ORGS } from "../utils/org-constants";
 import {
   vendImportCredentials,
   toInvokeCredentials,
@@ -707,6 +708,37 @@ async function dispatchImportedInvocation(
 
   // No invocation block => legacy agent. Fall back unchanged.
   if (!invocation) return false;
+
+  // ── Tenancy: the record's organisation must match the project's ─────────
+  // The agentId arrives from a client-chosen message, so an imported record
+  // belonging to another tenant could otherwise be invoked (and its
+  // cross-account role assumed) on behalf of this project. The project's org
+  // is read server-side; only an exact match or the explicit system-shared
+  // sentinel (ALL_ORGS) is allowed. A blank/absent org on either side fails
+  // closed. This runs BEFORE any credential vending, adapter resolution or
+  // progress/response event, so nothing is emitted for the other tenant.
+  const projectOrg = await lookupProjectOrganization(projectId);
+  const recordOrgPermitted =
+    !!projectOrg &&
+    !!recordOrgId &&
+    (recordOrgId === projectOrg || recordOrgId === ALL_ORGS);
+  if (!recordOrgPermitted) {
+    console.error(
+      JSON.stringify({
+        level: "error",
+        msg: "import-dispatch: refusing to invoke imported agent from a different organisation than the project",
+        projectId,
+        agentId,
+        recordOrgId: recordOrgId ?? null,
+        projectOrg: projectOrg ?? null,
+      }),
+    );
+    emitMetrics({
+      metrics: [{ name: "ImportedAgentOrgMismatch", value: 1, unit: "Count" }],
+      properties: { projectId, agentId },
+    });
+    throw new Error("Agent is not available to this project's organisation");
+  }
 
   // ── Cross-account invoke selection (Phase 2, agent-import) ────────────────
   // CROSS-ACCOUNT (invocation.roleArn account != ACCOUNT_ID) => assume the
