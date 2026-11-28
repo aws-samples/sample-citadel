@@ -152,18 +152,21 @@ export async function processHealthChecks(
           try {
             const policyManager = new PolicyManager(undefined, stsClient);
             const { accountId } = await policyManager.getAccountContext();
+            // assumeScopedRole accepts no session policy, so the probe session gets the full scoped-role permissions.
             scopedCreds = await policyManager.assumeScopedRole(
               store.dataStoreId,
               accountId,
               "datastore",
             );
           } catch (roleError: unknown) {
-            // Role may not exist (e.g. CONNECT_EXISTING without scoped role) — fall through to default creds
+            // Role may not exist (e.g. CONNECT_EXISTING without scoped role) — fall through to default creds.
+            // WARN so a missing grant or trust (AccessDenied) is visible in logs.
             console.log(
               JSON.stringify({
-                level: "DEBUG",
+                level: "WARN",
                 component: "HealthMonitor",
                 message: `No scoped role for ${store.dataStoreId}, using default creds`,
+                roleId: store.dataStoreId,
                 error:
                   roleError instanceof Error
                     ? roleError.name

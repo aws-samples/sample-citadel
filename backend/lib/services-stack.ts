@@ -1017,12 +1017,14 @@ def handler(event, context):
       }),
     );
 
-    // Grant IAM assume role for scoped credentials
+    // Grant IAM assume role for scoped credentials. The monitor only probes
+    // data stores: PolicyManager.assumeScopedRole(id, acct, "datastore")
+    // assumes role/citadel-ds-{id}.
     healthMonitorFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["sts:AssumeRole"],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-agent-*`],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`],
       }),
     );
     healthMonitorFunction.addToRolePolicy(
