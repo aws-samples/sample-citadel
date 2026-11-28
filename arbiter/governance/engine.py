@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import logging
 
+from .policy_validation import FAIL_CLOSED_KEY, RULE_OPERATORS, validate_rule
 from .models import (
     ArbitrationDecision,
     AuthorityUnit,
@@ -721,7 +722,14 @@ class GovernanceEngine:
                 actual = request.context.get(field)
 
                 violated = False
-                if operator == "eq" and actual != expected:
+                # One source of truth for "is this rule well-formed": the
+                # shared validator. The loader flags defective rules in
+                # strict mode; a flagged rule that still fails validation
+                # is a violation (fail closed).
+                problems = validate_rule(rule)
+                if problems and rule.get(FAIL_CLOSED_KEY):
+                    violated = True
+                elif operator == "eq" and actual != expected:
                     violated = True
                 elif operator == "neq" and actual == expected:
                     violated = True
@@ -737,18 +745,17 @@ class GovernanceEngine:
                     actual is None or actual >= expected
                 ):
                     violated = True
-                elif operator not in (
-                    "eq", "neq", "exists", "not_exists", "gt", "lt"
-                ):
-                    # Unknown operator → safe default: treat as non-violation
-                    # and warn so ops can tighten the layer spec rather than
-                    # allow silent pass-through.
+                elif operator not in RULE_OPERATORS:
+                    # Unknown operator → non-violation outside strict mode
+                    # (strict-mode loading flags the rule, handled above).
+                    # Warn with the validator's findings so ops can tighten
+                    # the layer spec rather than allow silent pass-through.
                     violated = False
                     logger.warning(
                         "Unknown constitutional operator %r in layer %s "
-                        "rule %r; treating as non-violation. Tighten the "
-                        "layer spec to avoid silent pass-through.",
-                        operator, layer.layer_id, rule,
+                        "rule %r (%s); treating as non-violation. Tighten "
+                        "the layer spec to avoid silent pass-through.",
+                        operator, layer.layer_id, rule, "; ".join(problems),
                     )
 
                 if violated:

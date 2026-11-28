@@ -233,6 +233,12 @@ def test_app_filter_none_returns_all(monkeypatch: pytest.MonkeyPatch) -> None:
         _authority_unit_row("u-none", registry_id=None),
     ]
     _install_fake_ddb(monkeypatch, authority_items=authority_items)
+    # Pin the non-strict path: this test is about the (absent) registry
+    # filter. In strict mode a unit with no registryId is skipped as a
+    # defective row (see test_policy_validation.py).
+    monkeypatch.setattr(
+        hierarchy, "_resolve_enforcement_mode", lambda force_reload=False: "shadow"
+    )
 
     state = load_governance_state(registry_id=None)
 
