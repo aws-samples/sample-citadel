@@ -43,7 +43,9 @@ import {
   extractOrgFromEvent,
   isAdminFromEvent,
   assertRowOrg,
+  deriveRoles,
 } from "../utils/auth-event";
+import { hasPermission } from "../utils/auth";
 import {
   provisionCredentialProvider,
   deprovisionCredentialProvider,
@@ -398,6 +400,37 @@ async function requireEffectiveOrgId(event: AppSyncEvent): Promise<string> {
   return callerOrgId;
 }
 
+/**
+ * Write-role gate for integration mutations. Creating or editing an
+ * integration stores credentials and chooses the host they are sent to, so
+ * it needs the same registry write grants as the other registry mutations:
+ * registry:create for createIntegration, registry:update for
+ * updateIntegration (architect, plus admin via the hasPermission bypass).
+ * Roles come from verified `cognito:groups` only. Runs before any org
+ * lookup, Secrets Manager, SSM, or DynamoDB access.
+ */
+function requireRegistryWritePermission(
+  event: unknown,
+  permission: "registry:create" | "registry:update",
+  action: string,
+): void {
+  const identity =
+    (event as { identity?: { sub?: string; username?: string } } | undefined)
+      ?.identity ?? {};
+  const roles = deriveRoles(event);
+  const authContext = {
+    userId: identity.sub || identity.username || "anonymous",
+    username: identity.username,
+    groups: roles,
+    roles,
+  };
+  if (!hasPermission(authContext, permission)) {
+    throw new Error(
+      `UnauthorizedError: ${permission} permission required to ${action}`,
+    );
+  }
+}
+
 export async function handler(event: AppSyncEvent) {
   const sanitizedEvent = sanitizeEventForLogging(event);
   console.log(
@@ -482,6 +515,12 @@ async function createIntegration(
   createdBy: string,
   event: unknown,
 ) {
+  requireRegistryWritePermission(
+    event,
+    "registry:create",
+    "create integration",
+  );
+
   // Org scoping (finding ca76d041, integration half; CRE item 3):
   // createIntegration trusted a client-supplied input.orgId outright.
   // Mutation convention is reject-not-coerce (mirrors createDataStore in
@@ -824,6 +863,12 @@ async function updateIntegration(
   input: UpdateIntegrationInput,
   event: unknown,
 ) {
+  requireRegistryWritePermission(
+    event,
+    "registry:update",
+    "update integration",
+  );
+
   const integration = await getIntegration(input.integrationId);
 
   // Org scoping (finding ca76d041): reconcile BEFORE any Secrets Manager

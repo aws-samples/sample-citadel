@@ -142,7 +142,11 @@ const ZENDESK_ROW = {
   version: 1,
 };
 
-const IDENTITY = { sub: "user-1", "custom:organization": "org-a" };
+const IDENTITY = {
+  sub: "user-1",
+  "custom:organization": "org-a",
+  "cognito:groups": ["architect"],
+};
 
 let currentRow: Record<string, unknown>;
 
