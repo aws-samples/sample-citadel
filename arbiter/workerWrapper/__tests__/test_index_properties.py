@@ -5,6 +5,8 @@ Tests lambda_handler batch failure reporting, credential isolation in
 run_agent_in_subprocess, and post_task_complete event structure.
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import sys
 import os
 import json
@@ -147,7 +149,7 @@ class TestRunAgentCredentialIsolation:
             "sessionToken": session_token,
         }
 
-        with patch("index.subprocess") as mock_subprocess:
+        with patch_index_subprocess() as mock_subprocess:
             mock_result = MagicMock()
             mock_result.returncode = 0
             mock_result.stdout = json.dumps({"response": "ok"})
@@ -178,7 +180,7 @@ class TestRunAgentCredentialIsolation:
             "AWS_SECRET_ACCESS_KEY": "ambient-secret",
             "AWS_SESSION_TOKEN": "ambient-token",
         }):
-            with patch("index.subprocess") as mock_subprocess:
+            with patch_index_subprocess() as mock_subprocess:
                 mock_result = MagicMock()
                 mock_result.returncode = 0
                 mock_result.stdout = json.dumps({"response": "ok"})
@@ -198,14 +200,14 @@ class TestRunAgentCredentialIsolation:
         """credential_mode='scoped' with no vended credentials raises
         CredentialRefusal and NEVER calls subprocess.run."""
         import credential_guard as cg
-        with patch("index.subprocess") as mock_subprocess:
+        with patch_index_subprocess() as mock_subprocess:
             with pytest.raises(cg.CredentialRefusal):
                 run_agent_in_subprocess({}, None, credential_mode='scoped')
             mock_subprocess.run.assert_not_called()
 
     def test_subprocess_timeout_is_840_seconds(self):
         """Subprocess timeout is set to 840s (14 min, under Lambda 15 min)."""
-        with patch("index.subprocess") as mock_subprocess:
+        with patch_index_subprocess() as mock_subprocess:
             mock_result = MagicMock()
             mock_result.returncode = 0
             mock_result.stdout = json.dumps({"response": "ok"})
@@ -219,7 +221,7 @@ class TestRunAgentCredentialIsolation:
 
     def test_nonzero_exit_returns_error_message(self):
         """Non-zero exit code returns a graceful error message."""
-        with patch("index.subprocess") as mock_subprocess:
+        with patch_index_subprocess() as mock_subprocess:
             mock_result = MagicMock()
             mock_result.returncode = 1
             mock_result.stdout = ""

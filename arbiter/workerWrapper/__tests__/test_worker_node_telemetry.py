@@ -9,6 +9,8 @@ to the step runner's coordinator-side view of the same execution.
 All AWS (boto3, subprocess) is mocked; no real network or credentials.
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import sys
 
@@ -72,7 +74,7 @@ class TestWorkerNodeCorrelationLogging:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         assert _has_correlation(_json_logs(capsys)), \
@@ -91,7 +93,7 @@ class TestWorkerNodeCorrelationLogging:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         matches = _has_correlation(_json_logs(capsys))
@@ -133,7 +135,7 @@ class TestWorkerColdStartMetric:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         calls = _cw_calls(mock_cw, 'NodeColdStart')
@@ -161,7 +163,7 @@ class TestWorkerColdStartMetric:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     # Two invocations in the same (never-reset) module state,
                     # simulating a warm container serving a second node.
                     index.process_event(dict(NODE_MESSAGE), {})
@@ -187,7 +189,7 @@ class TestWorkerColdStartMetric:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     # Must not raise despite the metric backend failing.
                     index.process_event(dict(NODE_MESSAGE), {})
 
@@ -216,7 +218,7 @@ class TestWorkerQueueWaitTimestampForwarding:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(message, {})
 
         call_args = mock_events.put_events.call_args
@@ -240,7 +242,7 @@ class TestWorkerQueueWaitTimestampForwarding:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(message, {})
 
         call_args = mock_events.put_events.call_args
@@ -265,7 +267,7 @@ class TestWorkerQueueWaitTimestampForwarding:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         call_args = mock_events.put_events.call_args
@@ -356,7 +358,7 @@ class TestUsageCaptureAdditive:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         call_args = mock_events.put_events.call_args
@@ -381,7 +383,7 @@ class TestUsageCaptureAdditive:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         call_args = mock_events.put_events.call_args

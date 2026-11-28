@@ -17,6 +17,8 @@ path (``process_event`` with no ``message_type`` discriminator):
 All AWS (boto3, subprocess) is mocked; no real network or credentials.
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import sys
 from unittest.mock import patch, MagicMock
@@ -78,7 +80,7 @@ class TestWorkflowNodePathSecondLayer:
                                   }), \
                      patch.object(index, 'get_scoped_credentials') as mock_creds, \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run') as mock_run:
+                     patch_subprocess_run() as mock_run:
                     index.process_event(dict(NODE_MESSAGE), {})
 
         mock_creds.assert_not_called()
@@ -105,7 +107,7 @@ class TestWorkflowNodePathSecondLayer:
                                   }), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         entry = mock_events.put_events.call_args.kwargs['Entries'][0]
@@ -128,7 +130,7 @@ class TestWorkflowNodePathSecondLayer:
                                   }), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         entry = mock_events.put_events.call_args.kwargs['Entries'][0]
@@ -153,7 +155,7 @@ class TestWorkflowNodePathSecondLayer:
                                   }), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     index.process_event(dict(NODE_MESSAGE), {})
 
         entry = mock_events.put_events.call_args.kwargs['Entries'][0]

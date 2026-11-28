@@ -32,6 +32,9 @@ lifecycle event fan-out — is the real production code.
 No real network or credentials are touched.
 """
 
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(__file__), '..', '..', 'workerWrapper', '__tests__'))
+import _popen_compat  # noqa: E402
 import copy
 import importlib.util
 import json
@@ -569,7 +572,7 @@ def _harness(workflow_item, execution_item, *, fail=False, fail_node_ids=None, w
         stack.enter_context(patch.object(
             _WORKER, '_process_workflow_node', side_effect=_process_workflow_node_selective_fail,
         ))
-        stack.enter_context(patch('subprocess.run', side_effect=fake_run))
+        stack.enter_context(_popen_compat.patch_subprocess_run(side_effect=fake_run))
         stack.enter_context(patch.dict(os.environ, env_overrides))
         _CURRENT_FENCE_MIRROR[0] = fence_mirror
         try:
@@ -797,7 +800,7 @@ class TestWorkflowEndToEndPerNodeConfiguration:
 
         with _harness(workflow_item, execution_item) as (executor_mod, worker_mod, sqs, ex_table, event_log):
             with patch.object(worker_mod, 'load_config_from_dynamodb', return_value=agent_cfg), \
-                 patch('subprocess.run', side_effect=recording_run):
+                 _popen_compat.patch_subprocess_run(side_effect=recording_run):
                 executor_mod.start_execution('exec-cfg', 'wf-cfg')
                 _drive_to_terminal(executor_mod, worker_mod, sqs, event_log, 'exec-cfg')
 

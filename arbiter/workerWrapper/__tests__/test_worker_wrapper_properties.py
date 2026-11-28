@@ -8,6 +8,8 @@ Tests cover:
 - process_event: config string/dict handling
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import os
 import subprocess
@@ -72,7 +74,7 @@ class TestRunAgentSubprocessProperties:
                 sys.modules.pop('index', None)
                 import index
 
-                with patch('subprocess.run', return_value=mock_result) as mock_run:
+                with patch_subprocess_run(return_value=mock_result) as mock_run:
                     index.run_agent_in_subprocess(request, creds, credential_mode='scoped' if creds else 'none')
 
                     call_kwargs = mock_run.call_args[1]
@@ -117,7 +119,7 @@ class TestRunAgentSubprocessProperties:
                 sys.modules.pop('index', None)
                 import index
 
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     index.run_agent_in_subprocess(request, creds, credential_mode='scoped')
 
                 # Verify parent env wasn't polluted with scoped creds
@@ -141,7 +143,7 @@ class TestRunAgentSubprocessProperties:
                 sys.modules.pop('index', None)
                 import index
 
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     result = index.run_agent_in_subprocess({}, None, credential_mode='none')
                     assert "could not be completed" in result
 
@@ -162,7 +164,7 @@ class TestRunAgentSubprocessProperties:
                 sys.modules.pop('index', None)
                 import index
 
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     result = index.run_agent_in_subprocess({}, None, credential_mode='none')
                     assert result == "not json output"
 
@@ -183,7 +185,7 @@ class TestRunAgentSubprocessProperties:
                 sys.modules.pop('index', None)
                 import index
 
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     result = index.run_agent_in_subprocess({}, None, credential_mode='none')
                     assert result == "Agent produced no output"
 
@@ -227,7 +229,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     sink = []
                     result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
                     assert result == "ok"
@@ -247,7 +249,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     result = index.run_agent_in_subprocess({}, None, credential_mode='none')
                     assert result == "ok"
 
@@ -266,7 +268,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     sink = []
                     result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
                     assert result == "legacy-ok"
@@ -286,7 +288,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     sink = []
                     result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
                     assert result == "plain text output"
@@ -307,7 +309,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     sink = []
                     result = index.run_agent_in_subprocess({}, None, usage_sink=sink, credential_mode='none')
                     assert result == "ok"
@@ -326,7 +328,7 @@ class TestRunAgentUsageSinkEnvelope:
         }):
             with patch('boto3.resource'), patch('boto3.client'):
                 index = self._fresh_index()
-                with patch('subprocess.run', return_value=mock_result):
+                with patch_subprocess_run(return_value=mock_result):
                     result = index.run_agent_in_subprocess({}, None, usage_sink=None, credential_mode='none')
                     assert result == "ok"
 
