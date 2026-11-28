@@ -44,6 +44,14 @@ from .models import (
     ConflictResolution,
     ConstitutionalLayer,
 )
+from .policy_validation import (
+    FAIL_CLOSED_KEY,
+    problem_code,
+    validate_case_law,
+    validate_layer_rules,
+    validate_rule,
+    validate_unit_row,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +87,10 @@ _mode_retry_after: dict[str, float] = {}
 # ssm_error | invalid_value.
 _METRIC_NAMESPACE = "Citadel/Workflows"
 _METRIC_UNRESOLVED = "GovernanceModeUnresolved"
+# Emitted once per (Kind, Reason) per state load when a policy row fails
+# ``policy_validation``. Dimensions: ``Kind`` = rule | unit | case_law and
+# ``Reason`` = the stable problem code (e.g. ``unknown_operator``).
+_METRIC_POLICY_INVALID = "GovernancePolicyInvalid"
 
 # Once-per-cold-start guard so the "ENVIRONMENT not set" warning fires only once.
 _env_unset_warned: bool = False
@@ -235,6 +247,48 @@ def _scan_table_by_env(env_var: str) -> list[dict] | None:
 
 
 # ---------------------------------------------------------------------------
+# Policy-row validation (strict: fail closed; otherwise warn + metric)
+# ---------------------------------------------------------------------------
+
+# Maps (Kind, Reason) to the number of rows that failed in one table load.
+PolicyTally = dict[tuple[str, str], int]
+
+
+def _note_policy_defect(
+    kind: str,
+    ident: Any,
+    problems: list[str],
+    enforcement_mode: str | None,
+    tally: PolicyTally | None,
+) -> bool:
+    """Log a WARNING and tally the defect. Returns True when the mode is strict.
+
+    ``enforcement_mode`` is the mode resolved by ``load_governance_state``;
+    ``None`` (a loader called directly) behaves like a non-strict mode.
+    """
+    strict = enforcement_mode == "strict"
+    logger.warning(
+        "Governance policy row invalid (kind=%s id=%s mode=%s action=%s): %s",
+        kind,
+        ident,
+        enforcement_mode,
+        "fail_closed" if strict else "kept",
+        "; ".join(problems),
+    )
+    if tally is not None:
+        key = (kind, problem_code(problems[0]))
+        tally[key] = tally.get(key, 0) + 1
+    return strict
+
+
+def _flush_policy_tally(tally: PolicyTally) -> None:
+    for (kind, reason), count in tally.items():
+        _emit_metric(
+            _METRIC_POLICY_INVALID, {"Kind": kind, "Reason": reason}, count
+        )
+
+
+# ---------------------------------------------------------------------------
 # Row deserialisers — each tolerates missing / extra fields for forward compat
 # ---------------------------------------------------------------------------
 
@@ -249,7 +303,11 @@ def _scope_from_item(item: dict) -> AuthorityScope:
     )
 
 
-def _authority_unit_from_item(item: dict) -> AuthorityUnit | None:
+def _authority_unit_from_item(
+    item: dict,
+    enforcement_mode: str | None = None,
+    tally: PolicyTally | None = None,
+) -> AuthorityUnit | None:
     try:
         unit_id = item["unitId"]
         agent_id = item["agentId"]
@@ -259,6 +317,13 @@ def _authority_unit_from_item(item: dict) -> AuthorityUnit | None:
             exc,
             list(item.keys()),
         )
+        return None
+    problems = validate_unit_row(item)
+    if problems and _note_policy_defect(
+        "unit", unit_id, problems, enforcement_mode, tally
+    ):
+        # Strict: a defective unit grants nothing. (An unparsable or
+        # key-less scope would otherwise default to the '*' wildcard.)
         return None
     expiry = item.get("expiryTimestamp")
     try:
@@ -311,7 +376,11 @@ def _composition_contract_from_item(item: dict) -> CompositionContract | None:
     )
 
 
-def _case_law_from_item(item: dict) -> CaseLawEntry | None:
+def _case_law_from_item(
+    item: dict,
+    enforcement_mode: str | None = None,
+    tally: PolicyTally | None = None,
+) -> CaseLawEntry | None:
     # US-ARB-013: skip revoked rows at load time so they never reach the
     # engine. Schema is reconciled with the CDK ``CaseLawTable``:
     #   entryId    (PK, string) -> CaseLawEntry.case_id
@@ -343,6 +412,12 @@ def _case_law_from_item(item: dict) -> CaseLawEntry | None:
             case_id,
         )
         return None
+    problems = validate_case_law(item)
+    if problems and _note_policy_defect(
+        "case_law", case_id, problems, enforcement_mode, tally
+    ):
+        # Strict: an empty/unparsable pattern would match every request.
+        return None
     pattern = _maybe_json(item.get("pattern"), {}) or {}
     scope_of_applicability = _maybe_json(item.get("scopeOfApplicability"), {}) or {}
     # createdAt is an ISO-8601 string in the CDK schema; coerce to str defensively.
@@ -363,7 +438,22 @@ def _case_law_from_item(item: dict) -> CaseLawEntry | None:
     )
 
 
-def _constitutional_layer_from_item(item: dict) -> ConstitutionalLayer | None:
+def _fail_closed_rule(rule: Any) -> dict:
+    """Mark a defective rule so the engine treats it as a violation (deny)."""
+    if isinstance(rule, dict):
+        return {**rule, FAIL_CLOSED_KEY: True}
+    return {
+        "field": "policy_rule_invalid",
+        "operator": "invalid",
+        FAIL_CLOSED_KEY: True,
+    }
+
+
+def _constitutional_layer_from_item(
+    item: dict,
+    enforcement_mode: str | None = None,
+    tally: PolicyTally | None = None,
+) -> ConstitutionalLayer | None:
     try:
         layer_id = item["layerId"]
     except KeyError:
@@ -373,7 +463,24 @@ def _constitutional_layer_from_item(item: dict) -> ConstitutionalLayer | None:
         )
         return None
     applies_to = _maybe_json(item.get("appliesTo"), []) or []
-    rules = _maybe_json(item.get("rules"), []) or []
+    rules = list(_maybe_json(item.get("rules"), []) or [])
+    blob_problems = validate_layer_rules(item.get("rules"))
+    if blob_problems:
+        # Unparsable/non-list rules silently load as "no rules" (a pass).
+        if _note_policy_defect(
+            "rule", layer_id, blob_problems, enforcement_mode, tally
+        ):
+            rules = [_fail_closed_rule(None)]
+    else:
+        checked: list[Any] = []
+        for index, rule in enumerate(rules):
+            problems = validate_rule(rule)
+            if problems and _note_policy_defect(
+                "rule", f"{layer_id}[{index}]", problems, enforcement_mode, tally
+            ):
+                rule = _fail_closed_rule(rule)
+            checked.append(rule)
+        rules = checked
     return ConstitutionalLayer(
         layer_id=layer_id,
         layer_type=item.get("layerType", "global"),
@@ -388,15 +495,17 @@ def _constitutional_layer_from_item(item: dict) -> ConstitutionalLayer | None:
 # ---------------------------------------------------------------------------
 
 
-def _load_authority_units() -> list[AuthorityUnit]:
+def _load_authority_units(enforcement_mode: str | None = None) -> list[AuthorityUnit]:
     items = _scan_table_by_env("AUTHORITY_UNITS_TABLE")
     if items is None:
         return []
     result: list[AuthorityUnit] = []
+    tally: PolicyTally = {}
     for item in items:
-        unit = _authority_unit_from_item(item)
+        unit = _authority_unit_from_item(item, enforcement_mode, tally)
         if unit is not None:
             result.append(unit)
+    _flush_policy_tally(tally)
     return result
 
 
@@ -412,29 +521,35 @@ def _load_composition_contracts() -> list[CompositionContract]:
     return result
 
 
-def _load_case_law() -> list[CaseLawEntry]:
+def _load_case_law(enforcement_mode: str | None = None) -> list[CaseLawEntry]:
     items = _scan_table_by_env("CASE_LAW_TABLE")
     if items is None:
         return []
     result: list[CaseLawEntry] = []
+    tally: PolicyTally = {}
     for item in items:
-        entry = _case_law_from_item(item)
+        entry = _case_law_from_item(item, enforcement_mode, tally)
         if entry is not None:
             result.append(entry)
+    _flush_policy_tally(tally)
     # Highest precedence first — stable ordering across reloads.
     result.sort(key=lambda e: -e.precedence)
     return result
 
 
-def _load_constitutional_layers() -> list[ConstitutionalLayer]:
+def _load_constitutional_layers(
+    enforcement_mode: str | None = None,
+) -> list[ConstitutionalLayer]:
     items = _scan_table_by_env("CONSTITUTIONAL_LAYERS_TABLE")
     if items is None:
         return []
     result: list[ConstitutionalLayer] = []
+    tally: PolicyTally = {}
     for item in items:
-        layer = _constitutional_layer_from_item(item)
+        layer = _constitutional_layer_from_item(item, enforcement_mode, tally)
         if layer is not None:
             result.append(layer)
+    _flush_policy_tally(tally)
     return result
 
 
@@ -469,23 +584,30 @@ def _get_ssm_client() -> Any:
     return boto3.client("ssm")
 
 
-def _emit_unresolved_metric(reason: str) -> None:
-    """Best-effort ``GovernanceModeUnresolved`` metric with a Reason dimension."""
+def _emit_metric(metric_name: str, dimensions: dict[str, str], value: float = 1) -> None:
+    """Best-effort CloudWatch Count metric; never raises."""
     try:
         boto3.client("cloudwatch").put_metric_data(
             Namespace=_METRIC_NAMESPACE,
             MetricData=[
                 {
-                    "MetricName": _METRIC_UNRESOLVED,
-                    "Dimensions": [{"Name": "Reason", "Value": reason}],
-                    "Value": 1,
+                    "MetricName": metric_name,
+                    "Dimensions": [
+                        {"Name": k, "Value": v} for k, v in dimensions.items()
+                    ],
+                    "Value": value,
                     "Unit": "Count",
                 }
             ],
         )
     except Exception:
-        # Best-effort; metric emission must never block the fallback.
-        logger.debug("GovernanceModeUnresolved metric emission failed", exc_info=True)
+        # Best-effort; metric emission must never block loading or fallback.
+        logger.debug("%s metric emission failed", metric_name, exc_info=True)
+
+
+def _emit_unresolved_metric(reason: str) -> None:
+    """Best-effort ``GovernanceModeUnresolved`` metric with a Reason dimension."""
+    _emit_metric(_METRIC_UNRESOLVED, {"Reason": reason})
 
 
 def _is_parameter_not_found(exc: BaseException) -> bool:
@@ -757,11 +879,15 @@ def load_governance_state(
     # Cache miss (or forced): drop the single entry and re-scan.
     _cache.pop(cache_key, None)
 
-    authority_units = _apply_registry_filter(_load_authority_units(), registry_id)
-    composition_contracts = _load_composition_contracts()
-    case_law = _load_case_law()
-    constitutional_layers = _load_constitutional_layers()
+    # Resolve the mode first: the loaders fail closed on defective policy
+    # rows only when this resolved mode is 'strict'.
     enforcement_mode = _resolve_enforcement_mode(force_reload=force_reload)
+    authority_units = _apply_registry_filter(
+        _load_authority_units(enforcement_mode), registry_id
+    )
+    composition_contracts = _load_composition_contracts()
+    case_law = _load_case_law(enforcement_mode)
+    constitutional_layers = _load_constitutional_layers(enforcement_mode)
     effective_at = _resolve_effective_at(force_reload=force_reload)
 
     loaded_at = time.time()

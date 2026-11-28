@@ -1,0 +1,138 @@
+"""Pure validators for governance policy rows.
+
+No I/O, no logging, no AWS. The hierarchy loader decides what to do with a
+defect (skip / deny in strict mode, warn + metric otherwise) and the engine
+shares ``RULE_OPERATORS`` so the two cannot disagree on what a valid rule is.
+
+Every validator returns a list of problem strings of the form ``code`` or
+``code: detail``. The part before the first ``:`` is the stable machine code
+(used as the ``Reason`` metric dimension); an empty list means the row is
+valid. Explicit wildcard values (``'*'``) are valid everywhere: only a
+*missing* or malformed value is a defect.
+"""
+
+from __future__ import annotations
+
+import json
+from numbers import Number
+from typing import Any
+
+# Operators the constitutional review (engine.py ``_constitutional_review``)
+# evaluates. Anything else is an unknown operator.
+RULE_OPERATORS: tuple[str, ...] = ("eq", "neq", "exists", "not_exists", "gt", "lt")
+NUMERIC_OPERATORS: tuple[str, ...] = ("gt", "lt")
+
+# Key the loader sets on a defective rule in strict mode; the engine treats a
+# flagged rule that still fails validation as a violation (deny).
+FAIL_CLOSED_KEY = "_fail_closed"
+
+
+def problem_code(problem: str) -> str:
+    """Return the stable ``code`` part of a problem string."""
+    return problem.split(":", 1)[0].strip()
+
+
+def _is_number(value: Any) -> bool:
+    # bool is an int subclass but is never a meaningful numeric bound.
+    return isinstance(value, Number) and not isinstance(value, bool)
+
+
+def _parse_json_object(raw: Any) -> tuple[Any, str | None]:
+    """Return ``(value, error_code)``; a JSON string is decoded, else as-is."""
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw), None
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None, "unparsable"
+    return raw, None
+
+
+def validate_rule(rule: Any) -> list[str]:
+    """Problems with one constitutional-layer rule (empty list when valid)."""
+    if not isinstance(rule, dict):
+        return ["rule_not_object"]
+    problems: list[str] = []
+    field = rule.get("field")
+    if not isinstance(field, str) or not field:
+        problems.append("missing_field")
+    operator = rule.get("operator", "eq")
+    if not isinstance(operator, str) or operator not in RULE_OPERATORS:
+        problems.append(f"unknown_operator: {operator!r}")
+    elif operator in NUMERIC_OPERATORS and not _is_number(rule.get("value")):
+        problems.append(f"non_numeric_operand: {operator}")
+    return problems
+
+
+def validate_layer_rules(raw_rules: Any) -> list[str]:
+    """Problems with a layer's raw ``rules`` attribute (JSON string or list)."""
+    if raw_rules is None:
+        return []
+    value, err = _parse_json_object(raw_rules)
+    if err is not None:
+        return ["rules_unparsable"]
+    if not isinstance(value, list):
+        return ["rules_not_list"]
+    return []
+
+
+def validate_unit_scope(raw_scope: Any) -> list[str]:
+    """Problems with an authority unit's raw ``scope`` attribute.
+
+    ``decision_type`` and ``domain`` must be present with a non-empty string
+    value (an explicit ``'*'`` is fine; an absent key is not, because the
+    loader would otherwise default it to the wildcard and grant everything).
+    ``conditions`` / ``limits`` are optional objects; every limit must be
+    numeric.
+    """
+    if raw_scope is None:
+        return ["scope_missing"]
+    scope, err = _parse_json_object(raw_scope)
+    if err is not None:
+        return ["scope_unparsable"]
+    if not isinstance(scope, dict):
+        return ["scope_not_object"]
+    problems: list[str] = []
+    for key in ("decision_type", "domain"):
+        if key not in scope:
+            problems.append(f"missing_{key}")
+        elif not isinstance(scope[key], str) or not scope[key]:
+            problems.append(f"invalid_{key}")
+    conditions = scope.get("conditions")
+    if conditions is not None and not isinstance(conditions, dict):
+        problems.append("conditions_not_object")
+    limits = scope.get("limits")
+    if limits is not None:
+        if not isinstance(limits, dict):
+            problems.append("limits_not_object")
+        else:
+            for name, bound in limits.items():
+                if not _is_number(bound):
+                    problems.append(f"non_numeric_limit: {name}")
+    return problems
+
+
+def validate_unit_row(item: Any) -> list[str]:
+    """Problems with a whole authority-unit row: agent, registry and scope."""
+    if not isinstance(item, dict):
+        return ["unit_not_object"]
+    problems: list[str] = []
+    for attr, code in (("agentId", "missing_agent"), ("registryId", "missing_registry")):
+        value = item.get(attr)
+        if not isinstance(value, str) or not value:
+            problems.append(code)
+    problems.extend(validate_unit_scope(item.get("scope")))
+    return problems
+
+
+def validate_case_law(row: Any) -> list[str]:
+    """Problems with a raw case-law row. An empty pattern matches every request."""
+    if not isinstance(row, dict):
+        return ["case_law_not_object"]
+    pattern, err = _parse_json_object(row.get("pattern"))
+    if err is not None:
+        return ["pattern_unparsable"]
+    if pattern is None or pattern == {}:
+        return ["empty_pattern"]
+    if not isinstance(pattern, dict):
+        return ["pattern_not_object"]
+    return []

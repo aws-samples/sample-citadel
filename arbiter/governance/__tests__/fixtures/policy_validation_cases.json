@@ -1,0 +1,58 @@
+{
+  "description": "Accept/reject cases for arbiter/governance/policy_validation.py. 'problems' lists the stable codes (the part before ':') a validator must return, in order; an empty list means valid. Intended to also drive a TypeScript parity test.",
+  "rules": [
+    {"name": "live eq rule with bool value", "input": {"field": "audit_enabled", "operator": "eq", "value": true}, "problems": []},
+    {"name": "live eq rule with bool false", "input": {"field": "allow_external", "operator": "eq", "value": false}, "problems": []},
+    {"name": "operator defaults to eq", "input": {"field": "x", "value": 1}, "problems": []},
+    {"name": "exists needs no value", "input": {"field": "x", "operator": "exists"}, "problems": []},
+    {"name": "not_exists needs no value", "input": {"field": "x", "operator": "not_exists"}, "problems": []},
+    {"name": "neq string", "input": {"field": "x", "operator": "neq", "value": "a"}, "problems": []},
+    {"name": "gt int", "input": {"field": "x", "operator": "gt", "value": 3}, "problems": []},
+    {"name": "lt float", "input": {"field": "x", "operator": "lt", "value": 2.5}, "problems": []},
+    {"name": "unknown operator", "input": {"field": "x", "operator": "regex", "value": "a"}, "problems": ["unknown_operator"]},
+    {"name": "operator wrong case", "input": {"field": "x", "operator": "EQ", "value": 1}, "problems": ["unknown_operator"]},
+    {"name": "operator not a string", "input": {"field": "x", "operator": ["eq"], "value": 1}, "problems": ["unknown_operator"]},
+    {"name": "missing field", "input": {"operator": "eq", "value": 1}, "problems": ["missing_field"]},
+    {"name": "empty field", "input": {"field": "", "operator": "eq", "value": 1}, "problems": ["missing_field"]},
+    {"name": "gt with string operand", "input": {"field": "x", "operator": "gt", "value": "10"}, "problems": ["non_numeric_operand"]},
+    {"name": "lt with missing operand", "input": {"field": "x", "operator": "lt"}, "problems": ["non_numeric_operand"]},
+    {"name": "gt with bool operand", "input": {"field": "x", "operator": "gt", "value": true}, "problems": ["non_numeric_operand"]},
+    {"name": "missing field and unknown operator", "input": {"operator": "bogus"}, "problems": ["missing_field", "unknown_operator"]},
+    {"name": "rule is not an object", "input": "audit_enabled == true", "problems": ["rule_not_object"]}
+  ],
+  "unit_scopes": [
+    {"name": "explicit wildcard domain (live app units)", "input": {"decision_type": "invoke_agent", "domain": "*", "conditions": {}, "limits": {}}, "problems": []},
+    {"name": "explicit wildcard decision_type and domain", "input": {"decision_type": "*", "domain": "*"}, "problems": []},
+    {"name": "scope as JSON string", "input": "{\"decision_type\": \"invoke_tool\", \"domain\": \"*\", \"conditions\": {}, \"limits\": {}}", "problems": []},
+    {"name": "empty limits and conditions", "input": {"decision_type": "invoke_tool", "domain": "escalate", "conditions": {}, "limits": {}}, "problems": []},
+    {"name": "null limits and conditions", "input": {"decision_type": "invoke_tool", "domain": "x", "conditions": null, "limits": null}, "problems": []},
+    {"name": "numeric limits", "input": {"decision_type": "invoke_tool", "domain": "x", "limits": {"amount": 100, "rate": 0.5}}, "problems": []},
+    {"name": "unparsable JSON", "input": "{not json", "problems": ["scope_unparsable"]},
+    {"name": "scope missing", "input": null, "problems": ["scope_missing"]},
+    {"name": "scope is a list", "input": [1, 2], "problems": ["scope_not_object"]},
+    {"name": "scope JSON is a list", "input": "[1, 2]", "problems": ["scope_not_object"]},
+    {"name": "missing domain key (not explicit wildcard)", "input": {"decision_type": "invoke_agent"}, "problems": ["missing_domain"]},
+    {"name": "missing decision_type key", "input": {"domain": "*"}, "problems": ["missing_decision_type"]},
+    {"name": "empty object misses both keys", "input": {}, "problems": ["missing_decision_type", "missing_domain"]},
+    {"name": "null domain", "input": {"decision_type": "x", "domain": null}, "problems": ["invalid_domain"]},
+    {"name": "limit with string value", "input": {"decision_type": "x", "domain": "*", "limits": {"amount": "100"}}, "problems": ["non_numeric_limit"]},
+    {"name": "limit with bool value", "input": {"decision_type": "x", "domain": "*", "limits": {"amount": true}}, "problems": ["non_numeric_limit"]},
+    {"name": "limits not an object", "input": {"decision_type": "x", "domain": "*", "limits": [1]}, "problems": ["limits_not_object"]},
+    {"name": "conditions not an object", "input": {"decision_type": "x", "domain": "*", "conditions": "a=b"}, "problems": ["conditions_not_object"]}
+  ],
+  "unit_rows": [
+    {"name": "seed worker-invoke-tool-all (agentId wildcard)", "input": {"unitId": "worker-invoke-tool-all", "agentId": "*", "registryId": "*GLOBAL*", "scope": {"decision_type": "invoke_tool", "domain": "*", "conditions": {}, "limits": {}}}, "problems": []},
+    {"name": "app unit with explicit domain wildcard", "input": {"unitId": "u1", "agentId": "agent-1", "registryId": "app-1", "scope": {"decision_type": "invoke_agent", "domain": "*", "conditions": {}, "limits": {}}}, "problems": []},
+    {"name": "missing agent", "input": {"unitId": "u1", "registryId": "app-1", "scope": {"decision_type": "x", "domain": "*"}}, "problems": ["missing_agent"]},
+    {"name": "missing registry", "input": {"unitId": "u1", "agentId": "a", "scope": {"decision_type": "x", "domain": "*"}}, "problems": ["missing_registry"]},
+    {"name": "unparsable scope string", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": "{oops"}, "problems": ["scope_unparsable"]}
+  ],
+  "case_law": [
+    {"name": "non-empty pattern", "input": {"entryId": "c1", "pattern": {"action_type": "invoke_agent"}, "resolution": "DENY"}, "problems": []},
+    {"name": "pattern as JSON string", "input": {"entryId": "c1", "pattern": "{\"action_type\": \"invoke_agent\"}", "resolution": "DENY"}, "problems": []},
+    {"name": "empty pattern matches every request", "input": {"entryId": "c1", "pattern": {}, "resolution": "PERMIT"}, "problems": ["empty_pattern"]},
+    {"name": "missing pattern", "input": {"entryId": "c1", "resolution": "PERMIT"}, "problems": ["empty_pattern"]},
+    {"name": "unparsable pattern string", "input": {"entryId": "c1", "pattern": "{nope", "resolution": "PERMIT"}, "problems": ["pattern_unparsable"]},
+    {"name": "pattern is a list", "input": {"entryId": "c1", "pattern": [1], "resolution": "PERMIT"}, "problems": ["pattern_not_object"]}
+  ]
+}
