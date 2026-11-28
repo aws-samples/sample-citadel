@@ -455,6 +455,34 @@ describe("tagScanDiscover cross-account", () => {
     expect(candidates[0].reference).toBe(LAMBDA_ARN);
   });
 
+  it.each([
+    ["undefined", undefined],
+    ["an empty string", ""],
+    ["a whitespace-only string", "   "],
+  ])(
+    "rejects a cross-account scan with %s discoveryExternalId before any AssumeRole",
+    async (_label, externalId) => {
+      const { client, send } = stsStub();
+
+      await expect(
+        tagScanDiscover(
+          {
+            region: "us-east-1",
+            discoveryRoleArn: DISCOVERY_ROLE_ARN,
+            discoveryExternalId: externalId,
+          },
+          {
+            stsClient: client,
+            senderFactory: () => {
+              throw new Error("sender factory must not be reached");
+            },
+          },
+        ),
+      ).rejects.toThrow(/Cross-account imports require an externalId/);
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+
   it("returns an empty result and warns (no crash) when the cross-account assume fails", async () => {
     const send = jest.fn(async () => {
       throw new Error("AccessDenied: not authorized to perform sts:AssumeRole");

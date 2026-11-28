@@ -948,7 +948,9 @@ if (app.node.tryGetContext("nag") !== "false") {
         id: "AwsSolutions-IAM5",
         reason:
           "cross-account read-only analysis-role assume for trust-path; " +
-          "externalId-gated; target role is operator-supplied and must trust Citadel",
+          "wildcard account is required (operator-supplied target role may live in any account); " +
+          "IAM-enforced: the grant carries a Null sts:ExternalId=false condition, so an assume " +
+          "without an ExternalId is denied; target role must trust Citadel under that ExternalId",
         appliesTo: [{ regex: "/^Resource::arn:aws:iam::\\*:role\\/\\*$/g" }],
       },
     ],
@@ -970,8 +972,10 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-IAM5",
         reason:
-          "cross-account invoke-role assume for imported agents; externalId-gated; " +
-          "operator-supplied target role must trust Citadel",
+          "cross-account invoke-role assume for imported agents; " +
+          "wildcard account is required (operator-supplied target role may live in any account); " +
+          "IAM-enforced: the grant carries a Null sts:ExternalId=false condition, so an assume " +
+          "without an ExternalId is denied; target role must trust Citadel under that ExternalId",
         appliesTo: [{ regex: "/^Resource::arn:aws:iam::\\*:role\\/\\*$/g" }],
       },
     ],

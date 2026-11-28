@@ -488,6 +488,22 @@ export interface AssumeRoleCredentialsDeps {
 }
 
 /**
+ * Confused-deputy guard shared by every cross-account assume path. Throws the
+ * same validation error the import resolver raises when a cross-account role
+ * is supplied without an ExternalId (undefined, empty and whitespace-only all
+ * count as missing). Narrows `externalId` to a non-blank string.
+ */
+export function assertCrossAccountExternalId(
+  externalId: string | undefined,
+): asserts externalId is string {
+  if (typeof externalId !== "string" || externalId.trim() === "") {
+    throw new Error(
+      "Cross-account imports require an externalId: supply an externalId when the role to assume is in a different account",
+    );
+  }
+}
+
+/**
  * Assume an operator-supplied role (cross-account, externalId-gated) via STS
  * and return the RAW temporary credentials. Sibling of
  * {@link assumeAnalysisRoleClient}: that helper wraps the result in an
@@ -495,8 +511,9 @@ export interface AssumeRoleCredentialsDeps {
  * cross-account SDK client — e.g. a `ResourceGroupsTaggingAPIClient` for a
  * cross-account tag scan — with the assumed identity.
  *
- * The `externalId` is threaded into the `AssumeRoleCommand` only when present
- * (the cross-account confused-deputy control). The STS client is injectable for
+ * The `externalId` is REQUIRED and threaded into the `AssumeRoleCommand` (the
+ * cross-account confused-deputy control); a missing or blank value throws
+ * before any STS call. The STS client is injectable for
  * testing; production callers omit `deps`.
  *
  * Security: the returned credentials are NEVER logged here. They are intended
@@ -511,6 +528,9 @@ export async function assumeRoleCredentials(
   externalId: string | undefined,
   deps: AssumeRoleCredentialsDeps = {},
 ): Promise<AssumedRoleCredentials> {
+  // Reject BEFORE any STS call: a cross-account assume without an ExternalId
+  // is the confused-deputy gap (the IAM grant also denies it).
+  assertCrossAccountExternalId(externalId);
   const stsClient = deps.stsClient ?? new STSClient({});
   const prefix = deps.sessionNamePrefix ?? "import-assume";
 
@@ -522,7 +542,7 @@ export async function assumeRoleCredentials(
     new AssumeRoleCommand({
       RoleArn: roleArn,
       RoleSessionName: `${prefix}-${sessionSuffix}`,
-      ...(externalId ? { ExternalId: externalId } : {}),
+      ExternalId: externalId,
     }),
   );
 
@@ -564,8 +584,8 @@ export interface AssumeAnalysisRoleDeps {
  * `iam:GetRole`/`GetRolePolicy` reads run in the target account.
  *
  * The cross-account confused-deputy control is the caller-supplied
- * `externalId`, threaded into the `AssumeRoleCommand` only when present
- * (mirroring PolicyManager.assumeScopedRole). The session name is prefixed
+ * `externalId`, which is REQUIRED and threaded into the `AssumeRoleCommand`; a
+ * missing or blank value throws before any STS call. The session name is prefixed
  * `import-trustpath-` for CloudTrail attribution.
  *
  * Security:

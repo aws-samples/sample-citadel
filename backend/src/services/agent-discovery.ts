@@ -37,6 +37,7 @@ import { Ec2SourceAdapter } from "../adapters/agent-source/ec2-source-adapter";
 import type { AdapterCredentialProvider } from "../adapters/agent-source/invoke-support";
 import { validateImportDescriptor } from "../lambda/agent-config-resolver";
 import {
+  assertCrossAccountExternalId,
   assumeRoleCredentials,
   type AssumedRoleCredentials,
 } from "../utils/trust-path";
@@ -292,9 +293,10 @@ export interface TagScanDeps {
  * (externalId-gated via {@link assumeRoleCredentials}) and the tagging-API
  * client is built WITH those temporary credentials, so the scan runs in the
  * target account. When absent the behaviour is EXACTLY as before: the default
- * client under the caller's (Lambda) identity. A failed assume yields an empty
- * result with a credential-free warning rather than crashing the caller; the
- * assumed credentials are never logged.
+ * client under the caller's (Lambda) identity. A missing or blank
+ * `discoveryExternalId` is rejected (throws) before any AssumeRole. A failed
+ * assume yields an empty result with a credential-free warning rather than
+ * crashing the caller; the assumed credentials are never logged.
  */
 export async function tagScanDiscover(
   scope: TagScanScope,
@@ -309,6 +311,10 @@ export async function tagScanDiscover(
   // account: no assume, no credentials — byte-identical to the prior behaviour.
   let credentials: AssumedRoleCredentials | undefined;
   if (scope.discoveryRoleArn) {
+    // A cross-account scan MUST carry an ExternalId (confused-deputy guard).
+    // Reject BEFORE any AssumeRole; this is a validation error that propagates
+    // to the caller, unlike a failed assume (empty scan + warning) below.
+    assertCrossAccountExternalId(scope.discoveryExternalId);
     try {
       credentials = await assumeRoleCredentials(
         scope.discoveryRoleArn,
