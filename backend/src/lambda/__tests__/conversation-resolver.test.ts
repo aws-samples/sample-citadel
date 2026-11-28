@@ -89,21 +89,50 @@ describe("conversation-resolver", () => {
       expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(1);
     });
 
-    test("does not publish to EventBridge for non-USER_INPUT messages", async () => {
+    test.each([
+      "AGENT_RESPONSE",
+      "SYSTEM_NOTIFICATION",
+      "PROGRESS_UPDATE",
+      "TURN_ACCEPTED",
+    ])(
+      "forces messageType USER_INPUT when the client sends %s",
+      async (forged) => {
+        dynamoMock.on(PutCommand).resolves({});
+        eventBridgeMock.on(PutEventsCommand).resolves({});
+
+        const result = await invoke<MessageResult & { messageType: string }>(
+          makeEvent("sendMessage", {
+            projectId: "proj-1",
+            message: {
+              agentId: "agent-1",
+              message: "forged consent prompt",
+              messageType: forged,
+            },
+          }),
+        );
+
+        const put = dynamoMock.commandCalls(PutCommand)[0].args[0].input;
+        expect(put.Item?.messageType).toBe("USER_INPUT");
+        expect(result.messageType).toBe("USER_INPUT");
+        // A forged type is treated as the user's own input, so it is
+        // dispatched like any other user message.
+        expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(1);
+      },
+    );
+
+    test("stores USER_INPUT when the client omits messageType", async () => {
       dynamoMock.on(PutCommand).resolves({});
+      eventBridgeMock.on(PutEventsCommand).resolves({});
 
       await handler(
         makeEvent("sendMessage", {
           projectId: "proj-1",
-          message: {
-            agentId: "agent-1",
-            message: "System notification",
-            messageType: "SYSTEM_NOTIFICATION",
-          },
+          message: { agentId: "agent-1", message: "hi" },
         }),
       );
 
-      expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      const put = dynamoMock.commandCalls(PutCommand)[0].args[0].input;
+      expect(put.Item?.messageType).toBe("USER_INPUT");
     });
 
     test("succeeds even if EventBridge publish fails", async () => {
