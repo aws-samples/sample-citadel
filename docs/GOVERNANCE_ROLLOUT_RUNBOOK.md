@@ -495,19 +495,27 @@ The mode is resolved by `arbiter/governance/hierarchy.py`
 where `{ENVIRONMENT}` is the value of the Lambda's `ENVIRONMENT` env var
 (e.g. `dev`, `staging`, `prod`). The same path convention is shared by the
 TypeScript reader in `backend/src/utils/governance-flag.ts`, which also
-reads a companion `/citadel/governance/effective_at/{env}` timestamp — the
-Python resolver does not consume that second parameter.
+reads a companion `/citadel/governance/effective_at/{env}` timestamp, which
+the Python resolver also reads (see `effective_at` below).
 
 - **Allowed values:** `permissive`, `shadow`, `strict`.
-- **Default:** `shadow`. Applied whenever `ENVIRONMENT` is unset, the
-  parameter is missing, the value is outside the three literals, or the
-  SSM call raises for any reason (permissions, throttling, network). Note
-  this differs from the TypeScript reader, which defaults to `permissive`
-  on the same failure classes — treat the Python-side supervisor's
-  fallback as `shadow`, not `permissive`.
+- **Fail-closed default:** `strict`. The Python resolver never falls back
+  to a weaker mode. If the SSM call raises (permissions, throttling,
+  network) or the value is outside the three literals, it returns the
+  container's last-known-good value when one exists, otherwise `strict`.
+  The failure is not cached for the full TTL: the read is retried after
+  30 seconds. Each unresolved read logs a WARNING and emits the
+  `GovernanceModeUnresolved` metric (namespace `Citadel/Workflows`,
+  dimension `Reason` = `environment_unset` | `ssm_error` |
+  `invalid_value`). Alarm on this metric.
 - **No-SSM-call condition:** if `ENVIRONMENT` is unset, the SSM lookup is
   skipped entirely (there is no well-formed parameter path to query) and
-  `shadow` is returned immediately.
+  `strict` is returned immediately (metric emitted once per cold start).
+- **`effective_at`:** a missing parameter (`ParameterNotFound`) or the
+  seeded `__EMPTY__` value means no cutoff (everyone grandfathered). A
+  transport error or invalid timestamp returns the last-known-good
+  cutoff, or, with none, an "unresolved" sentinel that is treated as not
+  grandfathered.
 - **Cache TTL:** 300 seconds, cached in-process per environment name.
   **Operational implication:** after a `put-parameter` flip, an
   already-warm Lambda container can take up to 5 minutes to observe the

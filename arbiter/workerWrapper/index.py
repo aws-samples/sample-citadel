@@ -269,7 +269,7 @@ def _check_approval_gate(agent_record: dict, agent_id: str) -> None:
 
     try:
         state = load_governance_state()
-        enforcement_mode = getattr(state, 'enforcement_mode', 'shadow')
+        enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
         effective_at = getattr(state, 'effective_at', None)
         resolution = resolve_record_approval(agent_record)
         decision = approval_decide(resolution, enforcement_mode, effective_at)

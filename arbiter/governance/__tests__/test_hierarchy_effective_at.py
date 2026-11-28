@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import ClientError
 
 _PROJECT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..")
@@ -57,7 +58,10 @@ def _install_fake_ssm(
             return {"Parameter": {"Value": enforce_value}}
         if Name.startswith("/citadel/governance/effective_at/"):
             if effective_at_raises:
-                raise Exception("ParameterNotFound (simulated)")
+                raise ClientError(
+                    {"Error": {"Code": "ParameterNotFound", "Message": "simulated"}},
+                    "GetParameter",
+                )
             return {"Parameter": {"Value": effective_at_value}}
         raise AssertionError(f"unexpected parameter name: {Name}")
 

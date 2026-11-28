@@ -875,8 +875,9 @@ def governed_process_agent_call(
        * ``strict`` — enforce: PERMIT dispatches, DENY/ESCALATE/HALT block
          (the ESCALATE/HALT branch also publishes to SNS per D7).
        * If no mode is resolvable, ``load_governance_state`` itself already
-         defaults to ``'shadow'`` (see hierarchy.py), so this function
-         always receives a concrete literal.
+         fails closed to ``'strict'`` (see hierarchy.py; a last-known-good
+         value is preferred when one exists), so this function always
+         receives a concrete literal.
 
     ``ARBITER_GOVERNANCE_BYPASS`` (default unset / falsy) is kept ONLY as an
     explicit emergency override: when set to ``'true'``, it forces
@@ -938,7 +939,7 @@ def governed_process_agent_call(
     # 1. Load governance state (with app-scoped filter per D2). Carries the
     #    persisted enforcement mode alongside the four authority tables.
     state = load_governance_state(registry_id=app_id)
-    enforcement_mode = getattr(state, 'enforcement_mode', 'shadow')
+    enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
 
     # 2. Build DispatchRequest. The orchestration dict uses
     #    ``orchestrationId`` as its workflow identifier.
