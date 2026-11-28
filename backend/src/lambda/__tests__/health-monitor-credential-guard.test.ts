@@ -18,6 +18,7 @@ import {
 } from "@aws-sdk/client-sts";
 import { mockClient } from "aws-sdk-client-mock";
 import { processHealthChecks } from "../health-monitor";
+import { PolicyManager } from "../../utils/policy-manager";
 import {
   isScopedCredentials,
   requireScopedCredentials,
@@ -87,6 +88,65 @@ describe("health-monitor credential provenance", () => {
 
     expect(receivedCreds).toBeDefined();
     expect(isScopedCredentials(receivedCreds)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1b. AssumeRole failure is logged at WARN with the error name and role id
+// ---------------------------------------------------------------------------
+describe("health-monitor AssumeRole failure logging", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("logs a WARN entry with error name and role id, then probes with default creds", async () => {
+    const accessDenied = Object.assign(new Error("not authorized"), {
+      name: "AccessDenied",
+    });
+    jest
+      .spyOn(PolicyManager.prototype, "assumeScopedRole")
+      .mockRejectedValue(accessDenied);
+    const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+
+    let receivedCreds: unknown = "unset";
+    const store = {
+      dataStoreId: "ds-warn-001",
+      orgId: "org-test",
+      type: "S3",
+      status: "CONNECTED" as const,
+      config: JSON.stringify({ bucketName: "test-bucket" }),
+    };
+    const getAdapterFn = () => ({
+      testConnection: async (
+        _config: Record<string, unknown>,
+        credentials?: Record<string, unknown>,
+      ) => {
+        receivedCreds = credentials;
+        return { success: true, message: "OK" };
+      },
+    });
+
+    await processHealthChecks([store], getAdapterFn, async () => {});
+
+    const entries = logSpy.mock.calls
+      .map((c) => {
+        try {
+          return JSON.parse(String(c[0]));
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((e) => e && e.component === "HealthMonitor");
+    const warn = entries.find((e) => e.level === "WARN");
+    expect(warn).toBeDefined();
+    expect(warn.error).toBe("AccessDenied");
+    expect(warn.roleId).toBe("ds-warn-001");
+    expect(
+      entries.some(
+        (e) => e.level === "DEBUG" && String(e.message).includes("scoped role"),
+      ),
+    ).toBe(false);
+    expect(receivedCreds).toBeUndefined();
   });
 });
 
