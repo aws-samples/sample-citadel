@@ -823,19 +823,32 @@ export async function createAgentConfigRegistry(
     // path for activation is SubmitRegistryRecordForApproval, which
     // auto-advances to APPROVED when the registry has autoApproval, else
     // lands on PENDING_APPROVAL (finding adde5b79).
+    //
+    // Every call from here on uses record.recordId, NOT input.agentId: the
+    // registry assigns the recordId (createResource parses it from the ARN),
+    // so input.agentId is only a client hint. Using it would let a caller who
+    // supplies another tenant's recordId submit, deprecate or read THAT
+    // record instead of the one just created.
     if (registryStatus === RegistryRecordStatusValues.APPROVED) {
-      await registryService.submitForApproval(input.agentId);
+      await registryService.submitForApproval(record.recordId);
     } else {
+      // record.status (DRAFT for a fresh record) routes this through the
+      // validated-transition gate, as the update path does.
       await registryService.updateResourceStatus(
         "agent",
-        input.agentId,
+        record.recordId,
         registryStatus,
+        undefined,
+        record.status,
       );
     }
     // Re-fetch after status transition so the returned state reflects the
     // post-SubmitForApproval record (PENDING_APPROVAL or APPROVED) rather
     // than the stale DRAFT snapshot from createResource above.
-    const refreshed = await registryService.getResource("agent", input.agentId);
+    const refreshed = await registryService.getResource(
+      "agent",
+      record.recordId,
+    );
     return registryService.mapToAgentConfig(refreshed ?? record);
   }
 
@@ -930,9 +943,9 @@ async function enforceImportActivationGate(
  * If state is being changed, also updates the Registry status via toRegistryStatus.
  * Returns the mapped AgentConfig.
  *
- * orgId is never changed by an update: we preserve existingMeta.orgId when
- * present, and fall back to the caller's JWT org for legacy records that
- * predate Phase-2a. Input payloads never carry orgId.
+ * orgId is never changed by an update: we preserve existingMeta.orgId and
+ * never stamp the caller's org onto a record that has none (such a record is
+ * only reachable by a platform admin). Input payloads never carry orgId.
  */
 export async function updateAgentConfigRegistry(
   input: AgentConfigMutationInput,
@@ -984,24 +997,19 @@ export async function updateAgentConfigRegistry(
 
   // Tenancy reconciliation BEFORE any mutation (finding 1fcfd11e): compare the
   // caller's org against the EXISTING record's orgId via assertRowOrg (admin
-  // bypass). A record with NO orgId is a legacy record predating Phase-2a —
-  // assertRowOrg's row shape only carries `orgId` when present, so we pass
-  // `existingMeta.orgId` verbatim and let a missing orgId fall through to the
-  // caller-org fallback below (see "falls back to caller JWT org when legacy
-  // record is missing orgId"), rather than fail-closed on it: fail-closing on
-  // every org-less legacy record would newly block the documented fallback
-  // behaviour this function already relies on. A record that DOES carry an
-  // orgId differing from the caller's IS rejected, fail-closed, same as every
-  // other assertRowOrg call site in this file.
-  if (typeof existingMeta.orgId === "string" && existingMeta.orgId.length > 0) {
-    await assertRowOrg({ orgId: existingMeta.orgId }, event);
-  } else if (!isAdminFromEvent(event)) {
-    const callerOrgId = await extractOrgFromEvent(event);
-    if (!callerOrgId) {
-      throw new Error(
-        `Access denied: cannot determine caller organization for agent ${input.agentId}`,
-      );
-    }
+  // bypass), unconditionally. assertRowOrg fails closed on a row WITHOUT an
+  // orgId, so a non-admin cannot update an unowned record (and so cannot
+  // claim it by having this function stamp their org onto it); only a
+  // platform admin may touch one. A record whose orgId differs from the
+  // caller's is rejected the same way.
+  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+
+  // Kind guard: apps and tools share the registry and its recordId namespace
+  // with agents, so a caller must not be able to mutate a non-agent record
+  // through the agent mutator. Checked after the org gate so a cross-org
+  // caller learns nothing about the record's kind. Reported as not-found.
+  if (resolveKind(existing) !== "agent") {
+    throw new Error(`Agent config not found: ${input.agentId}`);
   }
 
   // CIT-042 tag-policy enforcement: validate tags ONLY when input.tags is
@@ -1059,13 +1067,11 @@ export async function updateAgentConfigRegistry(
     );
   }
 
-  // Preserve existing orgId; fall back to caller for legacy records.
-  // Never derive orgId from input — that field is backend-owned.
-  const preservedOrgId =
-    existingMeta.orgId ??
-    (event !== undefined
-      ? ((await extractOrgFromEvent(event)) ?? undefined)
-      : undefined);
+  // Preserve the existing orgId verbatim. Never derive it from input (that
+  // field is backend-owned) and never stamp the caller's org onto a record
+  // that has none: the org gate above only lets an admin reach an unowned
+  // record, and an admin's org must not become that record's tenant.
+  const preservedOrgId = existingMeta.orgId;
 
   // Desired Registry status computed up-front: the lazy trust-path attestation
   // below only fires on the APPROVED (activation) transition, and the gate
@@ -1414,6 +1420,12 @@ export async function deleteAgentConfigRegistry(
     const mapped = registryService.mapToAgentConfig(existing);
     await assertRowOrg(mapped, event);
 
+    // Kind guard (after the org gate): apps and tools share the registry's
+    // recordId namespace, so the agent mutator must not delete them.
+    if (resolveKind(existing) !== "agent") {
+      throw new Error(`Agent config not found: ${agentId}`);
+    }
+
     if (
       !isAdminFromEvent(event) &&
       !hasRoleFromEvent(event, REQUIRED_WRITE_ROLE)
@@ -1481,6 +1493,13 @@ export async function publishAgentManifestRegistry(
   // Tenancy + role gate BEFORE any mutation (finding 1fcfd11e).
   const mapped = registryService.mapToAgentConfig(existing);
   await assertRowOrg(mapped, event);
+
+  // Kind guard (after the org gate): apps and tools share the registry's
+  // recordId namespace, so the agent mutator must not rewrite their manifest.
+  if (resolveKind(existing) !== "agent") {
+    throw new Error(`Agent config not found: ${agentId}`);
+  }
+
   if (
     !isAdminFromEvent(event) &&
     !hasRoleFromEvent(event, REQUIRED_WRITE_ROLE)

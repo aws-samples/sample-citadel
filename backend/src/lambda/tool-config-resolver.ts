@@ -1090,26 +1090,39 @@ export async function createToolConfigRegistry(
     // DRAFT -> APPROVED is rejected by the registry directly; the sanctioned
     // path for activation is SubmitRegistryRecordForApproval (finding
     // adde5b79).
+    //
+    // Every call from here on uses record.recordId, NOT input.toolId: the
+    // registry assigns the recordId (createResource parses it from the ARN),
+    // so input.toolId is only a client hint. Using it would let a caller who
+    // supplies another tenant's recordId submit, deprecate, read or
+    // re-project THAT record instead of the one just created.
     if (registryStatus === RegistryRecordStatusValues.APPROVED) {
-      await registryService.submitForApproval(input.toolId);
+      await registryService.submitForApproval(record.recordId);
     } else {
+      // record.status (DRAFT for a fresh record) routes this through the
+      // validated-transition gate, as the update path does.
       await registryService.updateResourceStatus(
         "tool",
-        input.toolId,
+        record.recordId,
         registryStatus,
+        undefined,
+        record.status,
       );
     }
     // Re-fetch so the returned state reflects the post-transition record
     // rather than the stale DRAFT snapshot from createResource above. Matches
     // the fix in agent-config-resolver (0715f73).
-    const refreshed = await registryService.getResource("tool", input.toolId);
+    const refreshed = await registryService.getResource(
+      "tool",
+      record.recordId,
+    );
     // Write projection row (CIT-244)
-    await writeToolProjectionRow(registryService, input.toolId);
+    await writeToolProjectionRow(registryService, record.recordId);
     return registryService.mapToToolConfig(refreshed ?? record);
   }
 
   // Write projection row (CIT-244)
-  await writeToolProjectionRow(registryService, input.toolId);
+  await writeToolProjectionRow(registryService, record.recordId);
   return registryService.mapToToolConfig(record);
 }
 

@@ -547,6 +547,110 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
     });
   });
 
+  // ─── createToolConfigRegistry: registry-assigned recordId binding ───
+  //
+  // The registry assigns the recordId; input.toolId is only a client hint.
+  // Every post-create call (status transition, refetch, projection write) must
+  // use record.recordId, or a caller supplying another tenant's recordId
+  // would act on that record instead of the one just created.
+
+  describe("createToolConfigRegistry — post-create calls use the registry recordId", () => {
+    const REGISTRY_RECORD_ID = "toolrec01234";
+    const createdRecord = {
+      recordId: REGISTRY_RECORD_ID,
+      name: "TestTool",
+      description: "A tool",
+      status: "DRAFT",
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "tool",
+        orgId: "test-org-a",
+      }),
+      createdAt: new Date("2025-01-01"),
+      updatedAt: new Date("2025-01-01"),
+    };
+
+    test("activation submits the registry recordId, refetches it and writes its projection", async () => {
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "PENDING_APPROVAL",
+      });
+
+      const result = await createToolConfigRegistry(
+        {
+          toolId: "client-chosen-id",
+          config: '{"name":"TestTool","description":"A tool"}',
+          state: "active",
+        },
+        "unknown",
+        eventWithOrg,
+      );
+
+      expect(mockSubmitForApproval).toHaveBeenCalledWith(REGISTRY_RECORD_ID);
+      expect(mockSubmitForApproval).not.toHaveBeenCalledWith(
+        "client-chosen-id",
+      );
+      // Refetch + projection write both read the created record.
+      expect(mockGetResource).toHaveBeenCalledWith("tool", REGISTRY_RECORD_ID);
+      for (const call of mockGetResource.mock.calls) {
+        expect(call[1]).toBe(REGISTRY_RECORD_ID);
+      }
+      expect(result.toolId).toBe(REGISTRY_RECORD_ID);
+    });
+
+    test("deprecate intent passes the registry recordId and the created record status as currentStatus", async () => {
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "DEPRECATED",
+      });
+
+      await createToolConfigRegistry(
+        {
+          toolId: "client-chosen-id",
+          config: '{"name":"TestTool"}',
+          state: "maintenance",
+        },
+        "unknown",
+        eventWithOrg,
+      );
+
+      expect(mockUpdateResourceStatus).toHaveBeenCalledWith(
+        "tool",
+        REGISTRY_RECORD_ID,
+        "DEPRECATED",
+        undefined,
+        "DRAFT",
+      );
+    });
+
+    test("a client toolId that collides with another tenant's recordId never reaches submit, status update, read or projection write", async () => {
+      const victimRecordId = "victimtool01";
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "PENDING_APPROVAL",
+      });
+
+      await createToolConfigRegistry(
+        {
+          toolId: victimRecordId,
+          config: '{"name":"TestTool"}',
+          state: "active",
+        },
+        "unknown",
+        eventWithOrg,
+      );
+
+      expect(mockSubmitForApproval).toHaveBeenCalledTimes(1);
+      expect(mockSubmitForApproval).toHaveBeenCalledWith(REGISTRY_RECORD_ID);
+      for (const call of mockGetResource.mock.calls) {
+        expect(call[1]).not.toBe(victimRecordId);
+      }
+      expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+    });
+  });
+
   // ─── updateToolConfigRegistry (task 7.4) ────────────────────
 
   describe("updateToolConfigRegistry", () => {

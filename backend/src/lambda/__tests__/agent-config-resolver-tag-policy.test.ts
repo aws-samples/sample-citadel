@@ -144,6 +144,7 @@ function makeRecord(id: string, meta: Record<string, unknown> = {}) {
     description: JSON.stringify({ name: id }),
     status: "DRAFT",
     customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
       categories: [],
       icon: "",
       state: "active",

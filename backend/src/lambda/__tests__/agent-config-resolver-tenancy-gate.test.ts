@@ -190,9 +190,25 @@ const recordWithOrg = (agentId: string, orgId: string) => ({
   description: '{"name":"TestAgent"}',
   status: "APPROVED",
   customDescriptorContent: JSON.stringify({
+    citadelKind: "agent",
     categories: [],
     icon: "",
     state: "active",
+    orgId,
+  }),
+});
+
+// Same org, but an app record (apps share the registry and the recordId
+// namespace with agents). The agent mutators must treat it as not-an-agent.
+const appRecordWithOrg = (recordId: string, orgId: string) => ({
+  recordId,
+  name: "TestApp",
+  description: '{"name":"TestApp"}',
+  status: "APPROVED",
+  customDescriptorContent: JSON.stringify({
+    citadelKind: "app",
+    appId: "app-1",
+    manifest: { agentBindings: [] },
     orgId,
   }),
 });
@@ -254,6 +270,20 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
 
       expect(mockDeleteResource).toHaveBeenCalledWith("agent", "agent-1");
       expect(result.success).toBe(true);
+    });
+
+    test("same-org architect cannot delete an app record through the agent mutator", async () => {
+      mockGetResource.mockResolvedValue(
+        appRecordWithOrg("agent-1", "test-org-a"),
+      );
+
+      const result = await deleteAgentConfigRegistry(
+        "agent-1",
+        architectSameOrgEvent,
+      );
+
+      expect(mockDeleteResource).not.toHaveBeenCalled();
+      expect(result.success).toBe(false);
     });
 
     test("admin bypasses org AND role gate", async () => {
@@ -332,6 +362,21 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
 
       expect(mockUpdateResource).toHaveBeenCalled();
       expect(result.agentId).toBe("agent-1");
+    });
+
+    test("same-org architect cannot publish a manifest onto an app record through the agent mutator", async () => {
+      mockGetResource.mockResolvedValue(
+        appRecordWithOrg("agent-1", "test-org-a"),
+      );
+
+      await expect(
+        publishAgentManifestRegistry(
+          "agent-1",
+          validManifest,
+          architectSameOrgEvent,
+        ),
+      ).rejects.toThrow("Agent config not found: agent-1");
+      expect(mockUpdateResource).not.toHaveBeenCalled();
     });
 
     test("no-org non-admin caller is rejected", async () => {
@@ -433,13 +478,19 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(result.agentId).toBe("agent-1");
     });
 
-    test("legacy record with NO orgId is not blocked by the org gate (fallback path preserved)", async () => {
+    // INVERTED: this test used to assert that a legacy record with NO orgId
+    // was NOT blocked (the "fallback path preserved"), which let any caller
+    // with some org mutate an unowned row and stamp their own org onto it.
+    // assertRowOrg's contract is fail-closed on a row without orgId, so a
+    // non-admin is now denied.
+    test("legacy record with NO orgId is denied to a non-admin caller and never written", async () => {
       const legacyRecord = {
         recordId: "agent-1",
         name: "ExistingAgent",
         description: '{"name":"ExistingAgent"}',
         status: "APPROVED",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           categories: [],
           icon: "",
           state: "active",
@@ -448,13 +499,29 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       mockGetResource.mockResolvedValue(legacyRecord);
       mockUpdateResource.mockResolvedValue(legacyRecord);
 
-      const result = await updateAgentConfigRegistry(
-        { agentId: "agent-1", categories: ["x"] },
-        sameOrgEvent,
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          sameOrgEvent,
+        ),
+      ).rejects.toThrow();
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(mockSerializeCustomMetadata).not.toHaveBeenCalled();
+    });
+
+    test("same-org caller cannot update an app record through the agent mutator", async () => {
+      mockGetResource.mockResolvedValue(
+        appRecordWithOrg("agent-1", "test-org-a"),
       );
 
-      expect(mockUpdateResource).toHaveBeenCalled();
-      expect(result.agentId).toBe("agent-1");
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          sameOrgEvent,
+        ),
+      ).rejects.toThrow("Agent config not found: agent-1");
+      expect(mockUpdateResource).not.toHaveBeenCalled();
     });
 
     test("no-org non-admin caller is rejected when the EXISTING record has an orgId", async () => {
