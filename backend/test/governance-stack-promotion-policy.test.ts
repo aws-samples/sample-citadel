@@ -11,7 +11,7 @@
  * Invariants under test:
  *  - PromotionPolicyConfigTable exists, PAY_PER_REQUEST, PK=orgId.
  *  - PromotionPolicyResolverFunction has the PROMOTION_POLICY_CONFIG_TABLE
- *    env var and Node.js 24.x runtime.
+ *    env var and Node.js 26.x runtime.
  *  - Its execution role is the EXISTING promotionPolicyConfigWriterRole
  *    (assumed), not a fresh grantReadWriteData role.
  *  - IAM floor is narrow: GetItem+PutItem only for the writer role, no
@@ -349,10 +349,10 @@ describe("GovernanceStack — PromotionPolicyResolverFunction wiring", () => {
     ({ template } = createTestStack());
   });
 
-  test("exists with Node.js 24.x runtime and the PROMOTION_POLICY_CONFIG_TABLE env var", () => {
+  test("exists with Node.js 26.x runtime and the PROMOTION_POLICY_CONFIG_TABLE env var", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "promotion-policy-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           PROMOTION_POLICY_CONFIG_TABLE: Match.anyValue(),

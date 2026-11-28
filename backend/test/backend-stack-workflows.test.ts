@@ -36,10 +36,10 @@ describe("BackendStack — Workflow/App/Execution Lambda functions and AppSync w
 
   // --- WorkflowResolverFunction ---
   describe("WorkflowResolverFunction", () => {
-    test("exists with Node.js 24.x runtime, 30s timeout, and correct env vars", () => {
+    test("exists with Node.js 26.x runtime, 30s timeout, and correct env vars", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "workflow-resolver.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
         Timeout: 30,
         Environment: {
           Variables: Match.objectLike({
@@ -72,10 +72,10 @@ describe("BackendStack — Workflow/App/Execution Lambda functions and AppSync w
 
   // --- ExecutionResolverFunction ---
   describe("ExecutionResolverFunction", () => {
-    test("exists with Node.js 24.x runtime, 30s timeout, and correct env vars", () => {
+    test("exists with Node.js 26.x runtime, 30s timeout, and correct env vars", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "execution-resolver.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
         Timeout: 30,
         Environment: {
           Variables: Match.objectLike({
@@ -102,10 +102,10 @@ describe("BackendStack — Workflow/App/Execution Lambda functions and AppSync w
 
   // --- WorkflowProgressFanoutFunction ---
   describe("WorkflowProgressFanoutFunction", () => {
-    test("exists with Node.js 24.x runtime, 30s timeout, and APPSYNC_ENDPOINT env var", () => {
+    test("exists with Node.js 26.x runtime, 30s timeout, and APPSYNC_ENDPOINT env var", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "workflow-progress-fanout.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
         Timeout: 30,
         Environment: {
           Variables: Match.objectLike({

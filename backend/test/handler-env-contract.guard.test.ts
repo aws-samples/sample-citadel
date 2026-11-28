@@ -1003,7 +1003,7 @@ describe("Arbiter Python handler contract — governance table vars on load_gove
       backendStack,
       "FanoutFunction",
       {
-        runtime: lambdaArbiter.Runtime.NODEJS_24_X,
+        runtime: lambdaArbiter.Runtime.NODEJS_26_X,
         handler: "workflow-progress-fanout.handler",
         code: lambdaArbiter.Code.fromAsset("dist/lambda"),
         timeout: cdkArbiter.Duration.seconds(30),

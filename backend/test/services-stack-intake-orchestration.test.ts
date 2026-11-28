@@ -131,7 +131,7 @@ describe("ServicesStack — intake post-fabrication orchestration wiring", () =>
   test("defines the intake-orchestration resolver Lambda with server-side derivation env", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "intake-orchestration-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: cdk.assertions.Match.objectLike({
           PROJECTS_TABLE: "citadel-projects-test",

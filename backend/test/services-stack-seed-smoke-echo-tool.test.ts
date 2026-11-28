@@ -65,14 +65,14 @@ describe("SeedSmokeEchoTool", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         FunctionName: "citadel-smoke-echo-test",
         Handler: "smoke-echo-lambda.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
       });
     });
 
     it("creates the SeedSmokeEchoToolFunction Lambda", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "seed-smoke-echo-tool/index.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
       });
     });
 

@@ -203,14 +203,14 @@ describe("ServicesStack", () => {
     test("creates the ingest-start Lambda", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "document-ingestion-start.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
       });
     });
 
     test("creates the poller Lambda", () => {
       template.hasResourceProperties("AWS::Lambda::Function", {
         Handler: "document-ingestion-poller.handler",
-        Runtime: "nodejs24.x",
+        Runtime: "nodejs26.x",
       });
     });
 

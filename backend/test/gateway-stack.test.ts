@@ -86,9 +86,9 @@ describe("GatewayStack — Shared Lambda Functions (Task 1.1)", () => {
   });
 
   // --- AppApiAuthorizer Lambda ---
-  test("creates AppApiAuthorizer Lambda with Node.js 24.x runtime", () => {
+  test("creates AppApiAuthorizer Lambda with Node.js 26.x runtime", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Handler: "app-api-authorizer.handler",
       Timeout: 10,
     });
@@ -106,9 +106,9 @@ describe("GatewayStack — Shared Lambda Functions (Task 1.1)", () => {
   });
 
   // --- AppPublishHandler Lambda ---
-  test("creates AppPublishHandler Lambda with Node.js 24.x runtime and 120s timeout", () => {
+  test("creates AppPublishHandler Lambda with Node.js 26.x runtime and 120s timeout", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Handler: "app-publish-handler.handler",
       Timeout: 120,
     });
@@ -307,9 +307,9 @@ describe("GatewayStack — Shared Lambda Functions (Task 1.1)", () => {
   });
 
   // --- AppMetricsHandler Lambda ---
-  test("creates AppMetricsHandler Lambda with Node.js 24.x runtime and 60s timeout", () => {
+  test("creates AppMetricsHandler Lambda with Node.js 26.x runtime and 60s timeout", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Handler: "app-metrics-handler.handler",
       Timeout: 60,
     });

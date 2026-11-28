@@ -26,7 +26,7 @@ import { Platform } from "aws-cdk-lib/aws-ecr-assets";
 export const PYTHON_RUNTIME = lambda.Runtime.PYTHON_3_15;
 
 /** The Node.js Lambda runtime used by every Node.js function in Citadel. */
-export const NODE_RUNTIME = lambda.Runtime.NODEJS_24_X;
+export const NODE_RUNTIME = lambda.Runtime.NODEJS_26_X;
 
 // ---------------------------------------------------------------------------
 // Architecture (decision 5f7754e4: everything arm64)

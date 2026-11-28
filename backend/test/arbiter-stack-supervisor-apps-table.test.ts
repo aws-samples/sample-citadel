@@ -98,7 +98,7 @@ function createFixture(app: cdk.App) {
   });
 
   const fanoutFunction = new lambda.Function(backendStack, "FanoutFunction", {
-    runtime: lambda.Runtime.NODEJS_24_X,
+    runtime: lambda.Runtime.NODEJS_26_X,
     handler: "workflow-progress-fanout.handler",
     code: lambda.Code.fromAsset("dist/lambda"),
     timeout: cdk.Duration.seconds(30),

@@ -464,10 +464,10 @@ describe("TelemetryStack — cost ledger (pass 1)", () => {
     ]);
   });
 
-  test("cost-ledger-writer Lambda: nodejs24.x, 30s timeout, own LogGroup", () => {
+  test("cost-ledger-writer Lambda: nodejs26.x, 30s timeout, own LogGroup", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "cost-ledger-writer.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 30,
       Environment: {
         Variables: Match.objectLike({
@@ -590,10 +590,10 @@ describe("TelemetryStack — cost ledger reconciler (Tier A + Tier B skeleton)",
     ({ template } = createTestStack());
   });
 
-  test("reconciler Lambda: nodejs24.x, 5min timeout, expected env vars incl. Tier B off by default", () => {
+  test("reconciler Lambda: nodejs26.x, 5min timeout, expected env vars incl. Tier B off by default", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "cost-ledger-reconciler.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 300,
       Environment: {
         Variables: Match.objectLike({
@@ -786,10 +786,10 @@ describe("TelemetryStack — execution replay package (CIT-026, pass 1)", () => 
     expect(Object.keys(buckets).length).toBeGreaterThanOrEqual(1);
   });
 
-  test("replay-package-handler Lambda: nodejs24.x, 30s timeout, all source table env vars + bucket + TTL", () => {
+  test("replay-package-handler Lambda: nodejs26.x, 30s timeout, all source table env vars + bucket + TTL", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "replay-package-handler.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 30,
       Environment: {
         Variables: Match.objectLike({
@@ -914,11 +914,11 @@ describe("TelemetryStack — execution replay package (CIT-026, pass 1)", () => 
 });
 
 describe("TelemetryStack — CIT-103 Pass A eval-case-scorer + eval-run-aggregator", () => {
-  test("eval-case-scorer Lambda: nodejs24.x, 60s timeout, expected env vars", () => {
+  test("eval-case-scorer Lambda: nodejs26.x, 60s timeout, expected env vars", () => {
     const { template } = createTestStack();
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-case-scorer.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 60,
       Environment: {
         Variables: Match.objectLike({
@@ -932,11 +932,11 @@ describe("TelemetryStack — CIT-103 Pass A eval-case-scorer + eval-run-aggregat
     });
   });
 
-  test("eval-run-aggregator Lambda: nodejs24.x, 2min timeout, expected env vars", () => {
+  test("eval-run-aggregator Lambda: nodejs26.x, 2min timeout, expected env vars", () => {
     const { template } = createTestStack();
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-run-aggregator.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 120,
       Environment: {
         Variables: Match.objectLike({

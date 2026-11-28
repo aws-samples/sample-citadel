@@ -275,10 +275,10 @@ describe("GovernanceStack — eval-resolver AppSync wiring (CIT-101)", () => {
     ({ template } = createTestStack());
   });
 
-  test("EvalResolverFunction exists with Node.js 24.x runtime, 30s timeout, and eval table env vars", () => {
+  test("EvalResolverFunction exists with Node.js 26.x runtime, 30s timeout, and eval table env vars", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "eval-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Timeout: 30,
       Environment: {
         Variables: Match.objectLike({

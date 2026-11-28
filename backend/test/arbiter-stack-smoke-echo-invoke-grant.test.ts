@@ -78,7 +78,7 @@ function buildTemplate(includeSmokeEcho: boolean): Template {
   const smokeEchoLambdaFunction = includeSmokeEcho
     ? new lambda.Function(backendStack, "SmokeEchoLambdaFunctionStandIn", {
         functionName: "citadel-smoke-echo-test-seg",
-        runtime: lambda.Runtime.NODEJS_24_X,
+        runtime: lambda.Runtime.NODEJS_26_X,
         handler: "smoke-echo-lambda.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
       })

@@ -308,10 +308,10 @@ describe("GovernanceStack — agent-release wiring (cutAgentRelease reachability
     ({ template, backendTemplate } = createTestStack());
   });
 
-  test("AgentReleaseResolverFunction exists with Node.js 24.x runtime and the expected table/registry env vars", () => {
+  test("AgentReleaseResolverFunction exists with Node.js 26.x runtime and the expected table/registry env vars", () => {
     template.hasResourceProperties("AWS::Lambda::Function", {
       Handler: "release-resolver.handler",
-      Runtime: "nodejs24.x",
+      Runtime: "nodejs26.x",
       Environment: {
         Variables: Match.objectLike({
           AGENT_RELEASES_TABLE: Match.anyValue(),
