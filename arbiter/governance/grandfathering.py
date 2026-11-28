@@ -34,6 +34,12 @@ from __future__ import annotations
 
 from typing import Any
 
+# Returned by ``hierarchy._resolve_effective_at`` when the cutoff could not
+# be read (transport error / invalid value) and no last-known-good value
+# exists. Distinct from ``None`` (legitimately "no cutoff yet"): the sentinel
+# is NOT grandfathered, so an unreadable cutoff never grandfathers everyone.
+EFFECTIVE_AT_UNRESOLVED = "__EFFECTIVE_AT_UNRESOLVED__"
+
 
 def is_grandfathered_pure(
     created_at: Any,
@@ -53,6 +59,11 @@ def is_grandfathered_pure(
         grandfathered).
       - ``created_at > effective_at`` -> False.
     """
+    # Unreadable cutoff: fail closed. Handled before the parity-guarded rule
+    # because the sentinel is a Python-side degraded-read signal with no TS
+    # equivalent (the TS rule only ever sees a real cutoff or null).
+    if effective_at == EFFECTIVE_AT_UNRESOLVED:
+        return False
     # PARITY-GUARD:BEGIN — mirrored verbatim in
     # backend/src/utils/is-grandfathered.ts's isGrandfatheredPure. If you
     # change the logic between these markers, you MUST update BOTH

@@ -174,8 +174,8 @@ Each environment's Supervisor and Step Runner Lambdas read
 set per-env stack via CDK (`arbiter-stack.ts`). `resolve_release`
 (Python, unchanged) resolves that env's own pointer set at dispatch time,
 returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure is
-**not** the same as no pointer). Grandfathering and shadow-fallback are
-inherited from the governance path. When the env vars are unset the gate
+**not** the same as no pointer). Grandfathering and the fail-closed mode fallback (last-known-good, else
+`strict`) are inherited from the governance path. When the env vars are unset the gate
 is a forward-compatible no-op (every lookup → `NO_POINTER`).
 
 > **Known constraint (follow-up, not this story):** the arbiter resolves

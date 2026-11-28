@@ -1727,7 +1727,7 @@ export class ArbiterStack extends cdk.Stack {
     //   - Citadel/Workflows: release-dispatch, canary-assignment and
     //     approval-dispatch metrics (arbiter/supervisor/index.py via
     //     common.metrics_constants.METRIC_NAMESPACE) and
-    //     GovernanceModeDefaulted (arbiter/governance/hierarchy.py).
+    //     GovernanceModeUnresolved (arbiter/governance/hierarchy.py).
     //   - Citadel/Arbiter: SupervisorOrgSourceMismatch
     //     (arbiter/supervisor/index.py) and the tenant-guard metric
     //     (arbiter/common/tenant_guard.py, reached through agent_config).
@@ -2672,6 +2672,56 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    // Governance enforcement mode could not be resolved. Both readers fail
+    // closed to 'strict' (last-known-good first) when the SSM parameter is
+    // unreadable or invalid, and emit one
+    // Citadel/Workflows GovernanceModeUnresolved (Count, Dimensions:
+    // [{Name: Reason}]) metric per failed read:
+    //   - arbiter/governance/hierarchy.py: Reason = environment_unset |
+    //     ssm_error | invalid_value (PutMetricData, granted to the
+    //     supervisor/worker/step-runner roles).
+    //   - backend/src/utils/governance-flag.ts: Reason = ssm_error |
+    //     invalid_value (EMF log line, no grant needed).
+    // CloudWatch alarms cannot SEARCH(), and a metric only matches on its
+    // exact dimension set, so the three Reason values are summed with
+    // FILL(.., 0) in one metric-math alarm. Same threshold shape as
+    // FabricatorStalePendingClaimAlarm: Sum > 0 over 5 minutes, missing data
+    // NOT_BREACHING, same shared `operationalAlarms` action wiring.
+    const governanceModeUnresolvedMetric = (reason: string) =>
+      new cloudwatch.Metric({
+        namespace: "Citadel/Workflows",
+        metricName: "GovernanceModeUnresolved",
+        dimensionsMap: { Reason: reason },
+        statistic: "Sum",
+        period: cdk.Duration.minutes(5),
+      });
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "GovernanceModeUnresolvedAlarm", {
+        alarmName: `citadel-governance-mode-unresolved-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression:
+            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0)",
+          usingMetrics: {
+            env_unset: governanceModeUnresolvedMetric("environment_unset"),
+            ssm_err: governanceModeUnresolvedMetric("ssm_error"),
+            invalid: governanceModeUnresolvedMetric("invalid_value"),
+          },
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 0,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription:
+          "A governance enforcement mode (SSM enforce parameter) could " +
+          "not be resolved and the gate fell back to last-known-good or " +
+          "'strict'. Check /citadel/governance/enforce/<env>, the reader's " +
+          "IAM grant, and ENVIRONMENT; see docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+      }),
+    );
+
     // Worker agent Lambda error-rate alarm (workflow dispatch path). Mirrors
     // the Supervisor/Fabricator pattern: Errors metric, 5-minute period,
     // NOT_BREACHING, threshold 3. The worker's SQS DLQ depth is covered
@@ -3163,10 +3213,11 @@ export class ArbiterStack extends cdk.Stack {
     // Enforcement-mode default: hierarchy.py's _resolve_enforcement_mode()
     // reads ENVIRONMENT (already wired on all three functions above) to
     // build the SSM parameter path /citadel/governance/enforce/{ENVIRONMENT}
-    // and falls back to _DEFAULT_ENFORCEMENT_MODE = 'shadow' whenever that
-    // parameter is unset or unresolvable — so these three functions run in
-    // shadow mode by default until an operator explicitly promotes the SSM
-    // parameter to 'strict' (or relaxes it to 'permissive').
+    // and falls back to its last-known-good value, else
+    // _DEFAULT_ENFORCEMENT_MODE = 'strict', whenever that parameter is unset
+    // or unresolvable (GovernanceModeUnresolvedAlarm pages on it) — so these
+    // three functions fail closed until an operator sets the SSM parameter
+    // explicitly.
     const governanceTableReaders: lambda.Function[] = [
       workerAgentWrapperLambda,
       supervisorLambda,

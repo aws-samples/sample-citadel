@@ -89,11 +89,11 @@ def _stub_ddb_empty(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# ENVIRONMENT unset -> no SSM call at all, default 'shadow'
+# ENVIRONMENT unset -> no SSM call at all, fail closed to 'strict'
 # ---------------------------------------------------------------------------
 
 
-def test_no_environment_var_skips_ssm_and_defaults_shadow(
+def test_no_environment_var_skips_ssm_and_fails_closed_to_strict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("ENVIRONMENT", raising=False)
@@ -110,7 +110,7 @@ def test_no_environment_var_skips_ssm_and_defaults_shadow(
 
     state = load_governance_state()
 
-    assert state.enforcement_mode == "shadow"
+    assert state.enforcement_mode == "strict"
 
 
 # ---------------------------------------------------------------------------
@@ -133,11 +133,11 @@ def test_valid_ssm_value_is_used_directly(
 
 
 # ---------------------------------------------------------------------------
-# Invalid / unresolvable values default to shadow, with a warning logged
+# Invalid / unresolvable values with no last-known-good fail closed to strict
 # ---------------------------------------------------------------------------
 
 
-def test_invalid_ssm_value_defaults_to_shadow_with_warning(
+def test_invalid_ssm_value_without_last_known_good_fails_closed_to_strict(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "test-env")
@@ -147,13 +147,13 @@ def test_invalid_ssm_value_defaults_to_shadow_with_warning(
     with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
         state = load_governance_state()
 
-    assert state.enforcement_mode == "shadow"
+    assert state.enforcement_mode == "strict"
     assert any(
         "unresolvable" in r.getMessage().lower() for r in caplog.records
     )
 
 
-def test_ssm_failure_defaults_to_shadow_with_warning(
+def test_ssm_failure_without_last_known_good_fails_closed_to_strict(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setenv("ENVIRONMENT", "test-env")
@@ -163,7 +163,7 @@ def test_ssm_failure_defaults_to_shadow_with_warning(
     with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
         state = load_governance_state()
 
-    assert state.enforcement_mode == "shadow"
+    assert state.enforcement_mode == "strict"
     assert any(
         "failed to resolve" in r.getMessage().lower() for r in caplog.records
     )
@@ -235,15 +235,49 @@ def test_valid_value_does_not_emit_the_defaulted_signal(
 # ---------------------------------------------------------------------------
 
 
-def test_default_enforcement_mode_is_shadow_matching_ts_reader() -> None:
+def _ts_reader_source() -> str:
+    path = os.path.join(_PROJECT_ROOT, "backend", "src", "utils", "governance-flag.ts")
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _ts_const(source: str, name: str) -> str:
+    """Return the literal assigned to ``export const <name>`` in the TS reader."""
+    import re
+
+    match = re.search(
+        r"export const " + re.escape(name) + r"(?::[^=]+)?\s*=\s*(\"[^\"]*\"|\d+)\s*;",
+        source,
+    )
+    assert match, f"{name} not found in governance-flag.ts"
+    return match.group(1).strip('"')
+
+
+def test_default_enforcement_mode_is_strict_matching_ts_reader() -> None:
     """Mirrors backend/src/utils/governance-flag.ts's
-    `DEFAULT_ENFORCEMENT_MODE` constant and
-    governance-flag.test.ts's "TS fallback literal matches the shared
-    cross-runtime default" test. Both runtimes must default to the exact
-    same literal — 'shadow' — deliberately, not by coincidence.
+    `DEFAULT_ENFORCEMENT_MODE` constant, read from the TS source itself so
+    the two runtimes cannot drift: both fail closed to 'strict'.
     """
-    assert hierarchy._DEFAULT_ENFORCEMENT_MODE == "shadow"
+    ts = _ts_reader_source()
+    assert hierarchy._DEFAULT_ENFORCEMENT_MODE == "strict"
     assert hierarchy._DEFAULT_ENFORCEMENT_MODE in hierarchy._VALID_ENFORCEMENT_MODES
+    assert _ts_const(ts, "DEFAULT_ENFORCEMENT_MODE") == hierarchy._DEFAULT_ENFORCEMENT_MODE
+
+
+def test_failure_ttl_and_metric_identity_match_ts_reader() -> None:
+    """The 30 s failure TTL, metric name, namespace and unresolved-cutoff
+    sentinel are the same literals on both sides (one alarm covers both)."""
+    from arbiter.governance.grandfathering import EFFECTIVE_AT_UNRESOLVED
+
+    ts = _ts_reader_source()
+    assert int(_ts_const(ts, "FAILURE_RETRY_TTL_SECONDS")) == hierarchy._MODE_FAILURE_RETRY_TTL_SECONDS
+    assert _ts_const(ts, "GOVERNANCE_MODE_UNRESOLVED_METRIC") == hierarchy._METRIC_UNRESOLVED
+    assert _ts_const(ts, "GOVERNANCE_METRIC_NAMESPACE") == hierarchy._METRIC_NAMESPACE
+    with open(
+        os.path.join(_PROJECT_ROOT, "backend", "src", "utils", "is-grandfathered.ts"),
+        encoding="utf-8",
+    ) as fh:
+        assert _ts_const(fh.read(), "EFFECTIVE_AT_UNRESOLVED") == EFFECTIVE_AT_UNRESOLVED
 
 
 # ---------------------------------------------------------------------------
@@ -296,10 +330,10 @@ def test_force_reload_refreshes_mode_after_ttl(monkeypatch: pytest.MonkeyPatch) 
 # ---------------------------------------------------------------------------
 
 
-def test_unset_environment_logs_warning_and_returns_shadow(
+def test_unset_environment_logs_warning_and_returns_strict(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """When ENVIRONMENT is not set the resolver must return 'shadow' AND log
+    """When ENVIRONMENT is not set the resolver must return 'strict' AND log
     a WARNING containing the exact message prescribed by the ticket."""
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     _stub_ddb_empty(monkeypatch)
@@ -315,9 +349,9 @@ def test_unset_environment_logs_warning_and_returns_shadow(
     with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
         state = load_governance_state()
 
-    assert state.enforcement_mode == "shadow"
+    assert state.enforcement_mode == "strict"
     assert any(
-        "governance enforcement mode defaulted to shadow: ENVIRONMENT not set"
+        "governance enforcement mode resolved fail-closed to strict: ENVIRONMENT not set"
         in r.getMessage()
         for r in caplog.records
     )
@@ -326,8 +360,8 @@ def test_unset_environment_logs_warning_and_returns_shadow(
 def test_unset_environment_emits_cloudwatch_metric(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The resolver must emit GovernanceModeDefaulted=1 to Citadel/Workflows
-    when ENVIRONMENT is unset."""
+    """The resolver must emit GovernanceModeUnresolved=1 (Reason=
+    environment_unset) to Citadel/Workflows when ENVIRONMENT is unset."""
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     _stub_ddb_empty(monkeypatch)
 
@@ -342,8 +376,11 @@ def test_unset_environment_emits_cloudwatch_metric(
     cw_mock.put_metric_data.assert_called_once()
     call_kwargs = cw_mock.put_metric_data.call_args.kwargs
     assert call_kwargs["Namespace"] == "Citadel/Workflows"
-    assert call_kwargs["MetricData"][0]["MetricName"] == "GovernanceModeDefaulted"
+    assert call_kwargs["MetricData"][0]["MetricName"] == "GovernanceModeUnresolved"
     assert call_kwargs["MetricData"][0]["Value"] == 1
+    assert call_kwargs["MetricData"][0]["Dimensions"] == [
+        {"Name": "Reason", "Value": "environment_unset"}
+    ]
 
 
 def test_unset_environment_warning_fires_only_once(
@@ -375,7 +412,7 @@ def test_unset_environment_metric_failure_does_not_block_fallback(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """If CloudWatch put_metric_data raises, the resolver must still return
-    shadow without propagating the exception."""
+    strict without propagating the exception."""
     monkeypatch.delenv("ENVIRONMENT", raising=False)
     _stub_ddb_empty(monkeypatch)
 
@@ -389,7 +426,281 @@ def test_unset_environment_metric_failure_does_not_block_fallback(
     with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
         state = load_governance_state()
 
-    assert state.enforcement_mode == "shadow"
+    assert state.enforcement_mode == "strict"
     assert any(
         "ENVIRONMENT not set" in r.getMessage() for r in caplog.records
     )
+
+# ---------------------------------------------------------------------------
+# Fail-closed resolution: unresolvable mode -> last-known-good, else 'strict'
+# ---------------------------------------------------------------------------
+
+from botocore.exceptions import ClientError  # noqa: E402
+
+from arbiter.governance import grandfathering  # noqa: E402
+
+
+class _Ssm:
+    """Switchable fake SSM + CloudWatch pair.
+
+    ``enforce`` / ``effective_at`` hold the value to return, or an
+    Exception instance to raise.
+    """
+
+    def __init__(self, enforce: Any = "strict", effective_at: Any = "") -> None:
+        self.enforce = enforce
+        self.effective_at = effective_at
+        self.ssm = MagicMock()
+        self.cw = MagicMock()
+        self.ssm.get_parameter.side_effect = self._get_parameter
+
+    def _get_parameter(self, Name: str, **_kw: Any) -> Any:
+        v = self.enforce if "/enforce/" in Name else self.effective_at
+        if isinstance(v, Exception):
+            raise v
+        return {"Parameter": {"Value": v}}
+
+    def enforce_calls(self) -> int:
+        return len(_enforce_calls(self.ssm))
+
+    def effective_at_calls(self) -> int:
+        return len(
+            [
+                c
+                for c in self.ssm.get_parameter.call_args_list
+                if "/effective_at/" in c.kwargs.get("Name", "")
+            ]
+        )
+
+    def unresolved_reasons(self) -> list[str]:
+        out = []
+        for call in self.cw.put_metric_data.call_args_list:
+            for md in call.kwargs["MetricData"]:
+                if md["MetricName"] == "GovernanceModeUnresolved":
+                    assert call.kwargs["Namespace"] == "Citadel/Workflows"
+                    out.append(md["Dimensions"][0]["Value"])
+        return out
+
+
+def _wire(monkeypatch: pytest.MonkeyPatch, fake: _Ssm, now: list[float]) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test-env")
+    _stub_ddb_empty(monkeypatch)
+    monkeypatch.setattr(
+        hierarchy.boto3, "client",
+        lambda svc, *a, **kw: fake.ssm if svc == "ssm" else fake.cw,
+    )
+    monkeypatch.setattr(hierarchy.time, "time", lambda: now[0])
+
+
+def _param_not_found() -> ClientError:
+    return ClientError(
+        {"Error": {"Code": "ParameterNotFound", "Message": "nope"}}, "GetParameter"
+    )
+
+
+def _throttled() -> ClientError:
+    return ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": "slow down"}},
+        "GetParameter",
+    )
+
+
+def test_failure_retry_ttl_is_thirty_seconds() -> None:
+    assert hierarchy._MODE_FAILURE_RETRY_TTL_SECONDS == 30
+
+
+def test_default_enforcement_mode_fails_closed_to_strict() -> None:
+    assert hierarchy._DEFAULT_ENFORCEMENT_MODE == "strict"
+    assert hierarchy.GovernanceState().enforcement_mode == "strict"
+
+
+def test_ssm_error_with_last_known_good_keeps_good_value_and_emits_metric(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake, now = _Ssm(enforce="permissive"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_enforcement_mode() == "permissive"
+
+    fake.enforce = _throttled()
+    now[0] += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        assert hierarchy._resolve_enforcement_mode() == "permissive"
+
+    assert fake.unresolved_reasons() == ["ssm_error"]
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_ssm_error_with_last_known_good_retries_after_failure_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(enforce="permissive"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    hierarchy._resolve_enforcement_mode()
+    fake.enforce = _throttled()
+    now[0] += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+    assert hierarchy._resolve_enforcement_mode() == "permissive"
+    calls_after_failure = fake.enforce_calls()
+
+    now[0] += 29  # inside the 30 s failure TTL: no new SSM call
+    assert hierarchy._resolve_enforcement_mode() == "permissive"
+    assert fake.enforce_calls() == calls_after_failure
+
+    fake.enforce = "strict"  # SSM recovered
+    now[0] += 2  # 31 s after the failure: retry, and pick up the new value
+    assert hierarchy._resolve_enforcement_mode() == "strict"
+    assert fake.enforce_calls() == calls_after_failure + 1
+
+
+def test_failure_is_not_cached_for_the_full_success_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through load_governance_state: the state cache must not pin a
+    degraded resolution for 300 s either."""
+    fake, now = _Ssm(enforce="shadow"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert load_governance_state().enforcement_mode == "shadow"
+    fake.enforce = _throttled()
+    now[0] += hierarchy.CACHE_TTL_SECONDS + 1
+    assert load_governance_state().enforcement_mode == "shadow"  # last-known-good
+
+    fake.enforce = "permissive"
+    now[0] += 31
+    assert load_governance_state().enforcement_mode == "permissive"
+
+
+def test_invalid_value_with_last_known_good_keeps_good_value(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake, now = _Ssm(enforce="permissive"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    hierarchy._resolve_enforcement_mode()
+    fake.enforce = "garbage"
+    now[0] += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        assert hierarchy._resolve_enforcement_mode() == "permissive"
+    assert fake.unresolved_reasons() == ["invalid_value"]
+
+
+def test_ssm_error_without_last_known_good_returns_strict_and_retries_after_30s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(enforce=_throttled()), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_enforcement_mode() == "strict"
+    assert fake.unresolved_reasons() == ["ssm_error"]
+    assert fake.enforce_calls() == 1
+
+    now[0] += 10
+    assert hierarchy._resolve_enforcement_mode() == "strict"
+    assert fake.enforce_calls() == 1  # inside the failure TTL
+
+    fake.enforce = "permissive"
+    now[0] += 21
+    assert hierarchy._resolve_enforcement_mode() == "permissive"
+    assert fake.enforce_calls() == 2
+
+
+def test_invalid_value_without_last_known_good_returns_strict_with_metric(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(enforce="nonsense"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_enforcement_mode() == "strict"
+    assert fake.unresolved_reasons() == ["invalid_value"]
+
+
+def test_successful_read_is_cached_for_the_full_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(enforce="permissive"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    hierarchy._resolve_enforcement_mode()
+    now[0] += hierarchy._MODE_CACHE_TTL_SECONDS - 1
+    hierarchy._resolve_enforcement_mode()
+    assert fake.enforce_calls() == 1
+    assert fake.unresolved_reasons() == []
+
+
+# -- effective_at ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["__EMPTY__", ""])
+def test_effective_at_seeded_empty_resolves_to_none(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    fake, now = _Ssm(effective_at=value), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() is None
+    assert fake.unresolved_reasons() == []
+
+
+def test_effective_at_parameter_not_found_resolves_to_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(effective_at=_param_not_found()), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() is None
+    assert fake.unresolved_reasons() == []
+
+
+def test_effective_at_transport_error_without_last_known_good_is_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(effective_at=_throttled()), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() == hierarchy.EFFECTIVE_AT_UNRESOLVED
+    assert hierarchy.EFFECTIVE_AT_UNRESOLVED is grandfathering.EFFECTIVE_AT_UNRESOLVED
+    assert fake.unresolved_reasons() == ["ssm_error"]
+
+
+def test_effective_at_invalid_value_without_last_known_good_is_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(effective_at="not-a-date"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() == hierarchy.EFFECTIVE_AT_UNRESOLVED
+    assert fake.unresolved_reasons() == ["invalid_value"]
+
+
+def test_effective_at_transport_error_with_last_known_good_keeps_it_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(effective_at="2026-05-15T00:00:00Z"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() == "2026-05-15T00:00:00Z"
+    fake.effective_at = _throttled()
+    now[0] += hierarchy._EFFECTIVE_AT_CACHE_TTL_SECONDS + 1
+    assert hierarchy._resolve_effective_at() == "2026-05-15T00:00:00Z"
+    calls = fake.effective_at_calls()
+
+    now[0] += 10
+    assert hierarchy._resolve_effective_at() == "2026-05-15T00:00:00Z"
+    assert fake.effective_at_calls() == calls
+
+    fake.effective_at = "2026-06-01T00:00:00Z"
+    now[0] += 21
+    assert hierarchy._resolve_effective_at() == "2026-06-01T00:00:00Z"
+
+
+def test_effective_at_last_known_good_none_is_preserved_on_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake, now = _Ssm(effective_at="__EMPTY__"), [1000.0]
+    _wire(monkeypatch, fake, now)
+    assert hierarchy._resolve_effective_at() is None
+    fake.effective_at = _throttled()
+    now[0] += hierarchy._EFFECTIVE_AT_CACHE_TTL_SECONDS + 1
+    assert hierarchy._resolve_effective_at() is None
+
+
+# -- grandfathering --------------------------------------------------------
+
+
+def test_grandfathering_with_unresolved_sentinel_is_not_grandfathered() -> None:
+    sentinel = grandfathering.EFFECTIVE_AT_UNRESOLVED
+    assert grandfathering.is_grandfathered_pure("2020-01-01T00:00:00Z", sentinel) is False
+    assert grandfathering.is_grandfathered_pure(None, sentinel) is False
+
+
+def test_grandfathering_with_none_cutoff_keeps_grandfathering_everyone() -> None:
+    assert grandfathering.is_grandfathered_pure("2030-01-01T00:00:00Z", None) is True

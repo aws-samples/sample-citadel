@@ -493,7 +493,7 @@ class ConstitutionGate:
         try:
             from governance.engine import GovernanceEngine
             state = self._load_state_fn(registry_id=self._registry_id)
-            enforcement_mode = getattr(state, 'enforcement_mode', 'shadow')
+            enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
             engine = GovernanceEngine(
                 authority_units=state.authority_units,
                 composition_contracts=state.composition_contracts,

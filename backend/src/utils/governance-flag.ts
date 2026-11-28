@@ -6,73 +6,62 @@
  *   /citadel/governance/effective_at/{env}  → ISO-8601 string or '' (empty)
  *
  * Strict allowlist on enforce values per QT2A-6; any value outside the three
- * literals falls back to 'shadow', NOT 'permissive'.
+ * literals is treated as unresolved.
  *
- * FALLBACK MODE ('shadow', not 'permissive' or 'strict') — this default was
- * changed from 'permissive'. Rationale (see the enforcement-lookup fallback
- * assessment this change implements):
- *   - 'permissive' was the ORIGINAL default, chosen because
- *     `fetchOne()` swallowed every SSM error in an empty `catch {}` — a
- *     resolution failure silently became "no enforcement, no record".
- *     That is the defect: outages produce zero durable evidence they
- *     ever happened (permissive never writes a governance-ledger
- *     finding — see governance-disposition.ts), which is precisely why
- *     it stayed unnoticed.
- *   - 'strict' would be OVER-enforcing: the two consumers that actually
- *     gate on this value (agent-config-resolver's
- *     enforceImportActivationGate, environment-release-pointer-resolver's
- *     promotion gate) only block in strict mode. A transient SSM blip
- *     would escalate to the MOST restrictive mode and block imported-agent
- *     activations and release promotions that the operator never
- *     configured to be blocking — a surprising, self-inflicted outage.
- *   - 'shadow' is the correct middle ground: every consumer still
- *     evaluates and records (a ledger finding is written — see
- *     governanceDisposition('shadow') === { recordFinding: true, block:
- *     false }), so a degraded read is now a durable, queryable event
- *     instead of a silent one, while introducing no new VERDICT-blocking
- *     behavior versus the old 'permissive' default (permissive and
- *     shadow are both `block: false` for the verdict itself). CORRECTED
- *     (finding 23971f32): this does NOT mean shadow mode is blocking-free
- *     end to end. Per the USER DECISION that ledger recording is
- *     fail-closed in BOTH modes, the recording write in shadow mode is a
- *     bare, unguarded `await` — if GOVERNANCE_LEDGER_TABLE write fails
- *     (e.g. an infrastructure fault such as a missing IAM grant), that
- *     failure propagates and blocks the promotion, even though the
- *     underlying gate VERDICT never asked for a block. Shadow is also
- *     the fallback mode this file resolves to on any SSM read failure or
- *     out-of-allowlist value, so a ledger outage co-occurring with an
- *     SSM outage is a real, non-hypothetical failure mode to consider,
- *     not just a theoretical edge case.
- * This mirrors `arbiter/governance/hierarchy.py`'s
- * `_DEFAULT_ENFORCEMENT_MODE = "shadow"`, which already used this value —
- * see the cross-runtime contract test in this file's test suite
- * ("TS fallback literal matches the shared cross-runtime default") and in
- * `test_hierarchy_enforcement_mode.py`. The two readers are deliberately
- * THE SAME here, not differentiated — see the module doc in hierarchy.py's
- * `_resolve_enforcement_mode` for the mirrored rationale on that side.
+ * FAIL-CLOSED DEFAULT ('strict'). When the enforcement mode cannot be
+ * resolved (SSM error, missing parameter, out-of-allowlist value) the reader
+ * returns the LAST-KNOWN-GOOD value from this container's cache if there is
+ * one, and otherwise DEFAULT_ENFORCEMENT_MODE = 'strict'. A weaker fallback
+ * ('shadow' or 'permissive') would turn an SSM outage into an unnoticed
+ * bypass of the gate verdict. Every unresolved read emits the
+ * `GovernanceModeUnresolved` metric (namespace `Citadel/Workflows`,
+ * dimension `Reason` = ssm_error | invalid_value) and logs a warning; the
+ * ArbiterStack `GovernanceModeUnresolvedAlarm` pages on it. The failure is
+ * cached for only FAILURE_RETRY_TTL_SECONDS (30 s), not the success TTL.
  *
- * Per QT3-8, effective_at is auto-written on the first permissive → shadow
+ * This mirrors `arbiter/governance/hierarchy.py` (`_DEFAULT_ENFORCEMENT_MODE
+ * = "strict"`, `_MODE_FAILURE_RETRY_TTL_SECONDS = 30`, same metric name,
+ * namespace and Reason values). The cross-runtime contract tests in this
+ * file's suite and in `test_hierarchy_enforcement_mode.py` pin both sides to
+ * the same literals.
+ *
+ * effective_at (grandfathering cutoff):
+ *   - ParameterNotFound, '' or '__EMPTY__' -> null (no cutoff yet; everyone
+ *     is grandfathered, legitimate pre-flip state).
+ *   - transport error / invalid timestamp -> last-known-good value if any,
+ *     otherwise EFFECTIVE_AT_UNRESOLVED, which `isGrandfatheredPure` treats
+ *     as NOT grandfathered, so an unreadable cutoff never grandfathers
+ *     everyone.
+ *
+ * Per QT3-8, effective_at is auto-written on the first permissive -> shadow
  * flip by a CDK custom resource (defined in backend/lib/).
  *
  * Cache TTL defaults to 60 seconds (process-local, per-Lambda-container),
  * overridable via the GOVERNANCE_FLAG_CACHE_TTL_SECONDS env variable.
- * On SSM error the cache keeps the last good value and logs; a cold-start
- * error (no prior value) still falls back to DEFAULT_ENFORCEMENT_MODE.
  */
 
 import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
 import { emitMetrics } from "./emf";
+import { EFFECTIVE_AT_UNRESOLVED } from "./is-grandfathered";
+
+export { EFFECTIVE_AT_UNRESOLVED };
 
 export type GovernanceEnforce = "permissive" | "shadow" | "strict";
 
 /**
- * Fallback value used when the SSM parameter cannot be read or holds a
- * value outside the three-literal contract. Kept as a single named
- * constant (rather than inlined 'shadow' literals) so the cross-runtime
- * contract test can assert this exact binding equals Python's
+ * Fail-closed fallback used when the enforcement mode cannot be resolved and
+ * no last-known-good value exists. Kept as a single named constant so the
+ * cross-runtime contract test can assert this exact binding equals Python's
  * `_DEFAULT_ENFORCEMENT_MODE`.
  */
-export const DEFAULT_ENFORCEMENT_MODE: GovernanceEnforce = "shadow";
+export const DEFAULT_ENFORCEMENT_MODE: GovernanceEnforce = "strict";
+
+/** Mirrors Python's `_MODE_FAILURE_RETRY_TTL_SECONDS`. */
+export const FAILURE_RETRY_TTL_SECONDS = 30;
+
+/** Metric identity, shared with arbiter/governance/hierarchy.py. */
+export const GOVERNANCE_MODE_UNRESOLVED_METRIC = "GovernanceModeUnresolved";
+export const GOVERNANCE_METRIC_NAMESPACE = "Citadel/Workflows";
 
 const DEFAULT_CACHE_TTL_SECONDS = 60;
 
@@ -89,6 +78,12 @@ interface CacheEntry {
   enforce: GovernanceEnforce;
   effectiveAt: string | null;
   loadedAt: number;
+  /** True when at least one parameter could not be resolved on this read. */
+  degraded: boolean;
+  /** Last value from a SUCCESSFUL read (never a fallback). */
+  goodEnforce?: GovernanceEnforce;
+  /** Last cutoff from a SUCCESSFUL read; `null` is a valid good value. */
+  goodEffectiveAt?: string | null;
 }
 
 const cache: Map<string, CacheEntry> = new Map();
@@ -99,17 +94,24 @@ function ssm(): SSMClient {
   return _client;
 }
 
-async function fetchOne(name: string): Promise<string | null> {
+type Fetched =
+  | { status: "ok"; value: string | null }
+  | { status: "not_found" }
+  | { status: "error" };
+
+async function fetchOne(name: string): Promise<Fetched> {
   try {
     const resp = await ssm().send(new GetParameterCommand({ Name: name }));
-    return resp.Parameter?.Value ?? null;
+    return { status: "ok", value: resp.Parameter?.Value ?? null };
   } catch (err) {
-    // Visibility fix: this catch used to be empty, which is exactly how
-    // a config read failure stayed silent. Mirrors Python's
-    // `logger.warning` on the identical SSM-failure branch in
+    if ((err as { name?: string } | null)?.name === "ParameterNotFound") {
+      console.warn(`governance-flag: SSM parameter "${name}" not found.`);
+      return { status: "not_found" };
+    }
+    // Mirrors Python's `logger.warning` on the SSM-failure branch in
     // `hierarchy.py::_resolve_enforcement_mode`.
     console.warn(`governance-flag: SSM read failed for "${name}":`, err);
-    return null;
+    return { status: "error" };
   }
 }
 
@@ -117,100 +119,111 @@ function isValidEnforce(v: string | null): v is GovernanceEnforce {
   return v === "permissive" || v === "shadow" || v === "strict";
 }
 
+function isValidEffectiveAt(v: string): boolean {
+  return v.length > 0 && !Number.isNaN(Date.parse(v));
+}
+
 /**
- * Emits a distinct "governance flag defaulted" signal so a defaulted mode
- * is observably different from a mode that was actually read from SSM. A
- * gate that defaults must never be indistinguishable from a gate that
- * read its configured mode. Reuses the existing dependency-free EMF
- * emitter (`./emf`) — the same structured-log/CloudWatch surface already
- * used elsewhere in this codebase (e.g. `eval-drift-detector.ts`,
- * `agent-message-handler.ts`) — rather than introducing a new AWS client
- * into this hot, frequently-invoked shared reader. `emitMetrics` never
- * throws, so this call cannot destabilize a caller of `getGovernanceEnforce`.
+ * Emits `GovernanceModeUnresolved` so a degraded read is observably
+ * different from a configured one. Namespace, metric name and the sole
+ * `Reason` dimension match the Python emitter so one alarm covers both
+ * runtimes. Uses the dependency-free EMF emitter; `emitMetrics` never
+ * throws, so this cannot destabilize a caller of `getGovernanceEnforce`.
  */
-function emitGovernanceFlagDefaulted(
+function emitGovernanceModeUnresolved(
   env: string,
   reason: "ssm_error" | "invalid_value",
+  param: "enforce" | "effective_at",
 ): void {
   emitMetrics({
-    namespace: "Citadel/Governance",
-    metrics: [{ name: "GovernanceFlagDefaulted", value: 1, unit: "Count" }],
-    dimensions: { Environment: env },
-    properties: { reason, defaultedTo: DEFAULT_ENFORCEMENT_MODE },
+    namespace: GOVERNANCE_METRIC_NAMESPACE,
+    metrics: [
+      { name: GOVERNANCE_MODE_UNRESOLVED_METRIC, value: 1, unit: "Count" },
+    ],
+    dimensions: { Reason: reason },
+    properties: { environment: env, parameter: param },
   });
 }
 
 async function refresh(env: string): Promise<CacheEntry> {
   const previous = cache.get(env);
 
-  let enforceRaw: string | null;
-  let effectiveAtRaw: string | null;
-  try {
-    [enforceRaw, effectiveAtRaw] = await Promise.all([
-      fetchOne(`/citadel/governance/enforce/${env}`),
-      fetchOne(`/citadel/governance/effective_at/${env}`),
-    ]);
-  } catch (err) {
-    // Unexpected error from Promise.all itself — keep last good value.
-    console.warn("governance-flag: refresh failed unexpectedly:", err);
-    if (previous) return previous;
-    const fallback: CacheEntry = {
-      enforce: DEFAULT_ENFORCEMENT_MODE,
-      effectiveAt: null,
-      loadedAt: Date.now(),
-    };
-    cache.set(env, fallback);
-    return fallback;
-  }
+  const [enforceRes, effectiveAtRes] = await Promise.all([
+    fetchOne(`/citadel/governance/enforce/${env}`),
+    fetchOne(`/citadel/governance/effective_at/${env}`),
+  ]);
 
-  // If both SSM reads returned null (fetchOne catches per-call errors and
-  // returns null), keep the last good cached entry instead of overwriting
-  // with the default — this preserves the last successfully-read mode
-  // through transient SSM outages.
-  if (enforceRaw === null && effectiveAtRaw === null && previous) {
-    console.warn(
-      `governance-flag: both SSM reads failed for env="${env}"; keeping last good cached value ("${previous.enforce}").`,
-    );
-    emitGovernanceFlagDefaulted(env, "ssm_error");
-    return previous;
-  }
+  let degraded = false;
 
+  // --- enforcement mode: last-known-good, else fail closed to 'strict'.
   let enforce: GovernanceEnforce;
-  if (isValidEnforce(enforceRaw)) {
-    enforce = enforceRaw;
+  let goodEnforce = previous?.goodEnforce;
+  if (enforceRes.status === "ok" && isValidEnforce(enforceRes.value)) {
+    enforce = enforceRes.value;
+    goodEnforce = enforceRes.value;
   } else {
-    // Single-parameter failure with a prior good value: keep it.
-    if (enforceRaw === null && previous) {
-      console.warn(
-        `governance-flag: enforce SSM read failed for env="${env}"; keeping last good cached value ("${previous.enforce}").`,
-      );
-      emitGovernanceFlagDefaulted(env, "ssm_error");
-      enforce = previous.enforce;
-    } else {
-      enforce = DEFAULT_ENFORCEMENT_MODE;
-      if (enforceRaw === null) {
-        emitGovernanceFlagDefaulted(env, "ssm_error");
-      } else {
-        console.warn(
-          `governance-flag: unresolvable enforcement mode value "${enforceRaw}" for env="${env}"; defaulting to "${DEFAULT_ENFORCEMENT_MODE}".`,
-        );
-        emitGovernanceFlagDefaulted(env, "invalid_value");
-      }
-    }
+    degraded = true;
+    const reason = enforceRes.status === "ok" ? "invalid_value" : "ssm_error";
+    enforce = goodEnforce ?? DEFAULT_ENFORCEMENT_MODE;
+    console.warn(
+      `governance-flag: enforcement mode unresolved (${reason}) for env="${env}"; using "${enforce}" (${goodEnforce ? "last-known-good" : "fail-closed default"}); retrying in ${FAILURE_RETRY_TTL_SECONDS}s.`,
+    );
+    emitGovernanceModeUnresolved(env, reason, "enforce");
   }
 
-  const effectiveAt: string | null =
-    effectiveAtRaw && effectiveAtRaw.length > 0 ? effectiveAtRaw : null;
+  // --- effective_at: absent means "no cutoff"; unreadable means "unresolved".
+  let effectiveAt: string | null;
+  let goodEffectiveAt = previous?.goodEffectiveAt;
+  let effectiveAtFailure: "ssm_error" | "invalid_value" | null = null;
+  if (effectiveAtRes.status === "not_found") {
+    effectiveAt = null;
+    goodEffectiveAt = null;
+  } else if (effectiveAtRes.status === "ok") {
+    const raw = effectiveAtRes.value;
+    if (raw === null || raw === "" || raw === "__EMPTY__") {
+      effectiveAt = null;
+      goodEffectiveAt = null;
+    } else if (isValidEffectiveAt(raw)) {
+      effectiveAt = raw;
+      goodEffectiveAt = raw;
+    } else {
+      effectiveAtFailure = "invalid_value";
+      effectiveAt = null;
+    }
+  } else {
+    effectiveAtFailure = "ssm_error";
+    effectiveAt = null;
+  }
+  if (effectiveAtFailure) {
+    degraded = true;
+    effectiveAt =
+      goodEffectiveAt !== undefined ? goodEffectiveAt : EFFECTIVE_AT_UNRESOLVED;
+    console.warn(
+      `governance-flag: effective_at unresolved (${effectiveAtFailure}) for env="${env}"; using ${goodEffectiveAt !== undefined ? "last-known-good" : "the unresolved sentinel (not grandfathered)"}; retrying in ${FAILURE_RETRY_TTL_SECONDS}s.`,
+    );
+    emitGovernanceModeUnresolved(env, effectiveAtFailure, "effective_at");
+  }
 
-  const entry: CacheEntry = { enforce, effectiveAt, loadedAt: Date.now() };
+  const entry: CacheEntry = {
+    enforce,
+    effectiveAt,
+    loadedAt: Date.now(),
+    degraded,
+    goodEnforce,
+    goodEffectiveAt,
+  };
   cache.set(env, entry);
   return entry;
 }
 
 async function getOrRefresh(env: string): Promise<CacheEntry> {
   const existing = cache.get(env);
-  if (existing && Date.now() - existing.loadedAt < cacheTtlMs())
-    return existing;
+  if (existing) {
+    const ttl = existing.degraded
+      ? Math.min(cacheTtlMs(), FAILURE_RETRY_TTL_SECONDS * 1000)
+      : cacheTtlMs();
+    if (Date.now() - existing.loadedAt < ttl) return existing;
+  }
   return refresh(env);
 }
 

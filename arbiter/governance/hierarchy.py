@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +34,7 @@ import boto3
 
 from common.dynamo_pagination import collect_items
 
+from .grandfathering import EFFECTIVE_AT_UNRESOLVED
 from .models import (
     ArbitrationDecision,
     AuthorityScope,
@@ -55,10 +57,28 @@ _CACHE_KEY_ALL = "__ALL__"
 # through the same ``GovernanceState`` snapshot for a single call site.
 _MODE_CACHE_TTL_SECONDS = 300
 _VALID_ENFORCEMENT_MODES = ("permissive", "shadow", "strict")
-_DEFAULT_ENFORCEMENT_MODE = "shadow"
+# Fail closed: when the mode cannot be resolved (and no last-known-good value
+# exists) the resolver returns 'strict', never a weaker mode.
+_DEFAULT_ENFORCEMENT_MODE = "strict"
 
-# Maps env name to (mode, loaded_at).
+# After a failed SSM read, do not cache the failure for the success TTL:
+# retry after this many seconds, serving the last-known-good value (or
+# 'strict' when there is none) in the meantime.
+_MODE_FAILURE_RETRY_TTL_SECONDS = 30
+
+# Maps env name to (mode, loaded_at). Holds ONLY successfully read values,
+# so an entry is always a last-known-good value, even once it has expired.
 _mode_cache: dict[str, tuple[str, float]] = {}
+
+# Maps env name to the time before which a failed read is not retried.
+_mode_retry_after: dict[str, float] = {}
+
+# CloudWatch namespace/metric for "the governance mode (or effective_at)
+# could not be resolved and the resolver failed closed or served a
+# last-known-good value". Dimension ``Reason``: environment_unset |
+# ssm_error | invalid_value.
+_METRIC_NAMESPACE = "Citadel/Workflows"
+_METRIC_UNRESOLVED = "GovernanceModeUnresolved"
 
 # Once-per-cold-start guard so the "ENVIRONMENT not set" warning fires only once.
 _env_unset_warned: bool = False
@@ -73,8 +93,18 @@ _env_unset_warned: bool = False
 # null``.
 _EFFECTIVE_AT_CACHE_TTL_SECONDS = 300
 
-# Maps env name to (effective_at, loaded_at).
+# Maps env name to (effective_at, loaded_at). Holds only successful reads
+# (``None`` is a legitimate successful value), so an entry is always a
+# last-known-good value even once expired.
 _effective_at_cache: dict[str, tuple[str | None, float]] = {}
+
+# Maps env name to the time before which a failed read is not retried.
+_effective_at_retry_after: dict[str, float] = {}
+
+# Per-cache-key TTL override for the four-table state cache: a state built
+# from a degraded (failed) mode/effective_at read must be re-resolved after
+# the failure retry TTL, not the 300 s success TTL.
+_cache_ttl_override: dict[str, float] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +127,8 @@ class GovernanceState:
     (``'permissive'`` | ``'shadow'`` | ``'strict'``) resolved from the same
     SSM-backed control surface the platform's other governance-aware
     components read (``/citadel/governance/enforce/{env}``). Defaults to
-    ``'shadow'`` when unset or unresolvable — see ``_resolve_enforcement_mode``.
+    ``'strict'`` (fail closed) when unresolvable — see
+    ``_resolve_enforcement_mode``.
     """
 
     authority_units: list[AuthorityUnit] = field(default_factory=list)
@@ -438,63 +469,61 @@ def _get_ssm_client() -> Any:
     return boto3.client("ssm")
 
 
+def _emit_unresolved_metric(reason: str) -> None:
+    """Best-effort ``GovernanceModeUnresolved`` metric with a Reason dimension."""
+    try:
+        boto3.client("cloudwatch").put_metric_data(
+            Namespace=_METRIC_NAMESPACE,
+            MetricData=[
+                {
+                    "MetricName": _METRIC_UNRESOLVED,
+                    "Dimensions": [{"Name": "Reason", "Value": reason}],
+                    "Value": 1,
+                    "Unit": "Count",
+                }
+            ],
+        )
+    except Exception:
+        # Best-effort; metric emission must never block the fallback.
+        logger.debug("GovernanceModeUnresolved metric emission failed", exc_info=True)
+
+
+def _is_parameter_not_found(exc: BaseException) -> bool:
+    """True when ``exc`` is SSM's ParameterNotFound (a missing parameter)."""
+    if type(exc).__name__ == "ParameterNotFound":
+        return True
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        return response.get("Error", {}).get("Code") == "ParameterNotFound"
+    return False
+
+
 def _resolve_enforcement_mode(force_reload: bool = False) -> str:
-    """Resolve the persisted governance enforcement mode.
+    """Resolve the persisted governance enforcement mode, failing closed.
 
     Reads the SSM parameter ``/citadel/governance/enforce/{ENVIRONMENT}`` —
     the same control-surface parameter the TypeScript governance-flag reader
-    (``backend/src/utils/governance-flag.ts``) consults — so Python and
-    TypeScript components observe a single source of truth for rollout
-    state. ``ENVIRONMENT`` is read from the Lambda environment; if it is
-    unset the parameter path collapses to a plainly-invalid name, which is
-    handled the same as any other resolution failure below.
+    (``backend/src/utils/governance-flag.ts``) consults.
 
-    Falls back to ``_DEFAULT_ENFORCEMENT_MODE`` ('shadow') whenever the
-    parameter is missing, the value is outside the allowed literal set, or
-    the SSM call raises for any reason (permissions, throttling, network).
-    Shadow is the safe middle ground for the GATE VERDICT: findings are
-    still evaluated and recorded, but nothing is blocked on the verdict
-    itself, so an unresolvable mode never silently degrades into either
-    an accidental hard-block or an accidental bypass of the ARBITRATION
-    decision.
+    Resolution order:
 
-    CORRECTED (finding 23971f32, cross-referenced from the TypeScript
-    module doc's identical correction): "nothing is blocked" above refers
-    only to the verdict/arbitration outcome, NOT to promotion as a whole.
-    Per the USER DECISION that ledger-finding recording is fail-closed in
-    BOTH shadow and strict mode, shadow's recording write is an
-    unguarded write whose failure propagates — an infrastructure fault
-    while writing the finding (e.g. a missing IAM grant on the ledger
-    table) blocks the promotion even though shadow's arbitration verdict
-    never asked for a block. Shadow is also the fallback mode this
-    resolver returns to on any SSM failure, so this is not a purely
-    theoretical interaction.
+    1. ``ENVIRONMENT`` unset: return ``'strict'`` without an AWS read, log a
+       WARNING and emit ``GovernanceModeUnresolved`` (Reason=
+       ``environment_unset``) once per cold start.
+    2. SSM error or a value outside the allowed literal set: return the
+       last-known-good value from the container cache if one exists,
+       otherwise ``'strict'``. Emit ``GovernanceModeUnresolved`` (Reason=
+       ``ssm_error`` | ``invalid_value``) and log a WARNING. The failure is
+       NOT cached for the success TTL: the read is retried after
+       ``_MODE_FAILURE_RETRY_TTL_SECONDS`` (30 s).
+    3. Success: cached for ``_MODE_CACHE_TTL_SECONDS`` (300 s).
 
-    WHY THIS MUST MATCH THE TS READER, DELIBERATELY (not incidentally):
-    ``backend/src/utils/governance-flag.ts``'s ``getGovernanceEnforce``
-    defaults to this SAME literal, 'shadow', on the identical failure
-    class (SSM throw or an out-of-allowlist value). This is a deliberate
-    non-divergence, not a coincidence: 'permissive' would silently drop
-    the only durable record of a degraded read (permissive never writes a
-    governance-ledger finding), and 'strict' would newly BLOCK promotions
-    and activations that were previously passing during what is likely a
-    transient SSM outage — a surprising, self-inflicted escalation nobody
-    configured. 'shadow' is the one literal that is simultaneously
-    non-blocking (matches the historical, safe non-enforcing behavior)
-    and observable (a ledger finding + a `governance_flag_defaulted` log
-    field are written, unlike permissive's silence). See the
-    cross-runtime contract test
-    ``test_default_enforcement_mode_is_shadow_matching_ts_reader`` and its
-    TS-side twin in ``governance-flag.test.ts`` — if a future change ever
-    needs the two runtimes to differ, that decision must be re-justified
-    here and in the TS module doc, not made by one side drifting alone.
-
-    When ``ENVIRONMENT`` is unset (local dev, unit tests, or any process
-    not running as a deployed Lambda) the SSM lookup is skipped entirely —
-    there is no well-formed parameter path to query — and the default is
-    returned immediately without an AWS call.
-
-    Cached in-process for ``_MODE_CACHE_TTL_SECONDS`` per environment name.
+    Why strict: an unresolvable mode must never silently weaken enforcement.
+    A weaker fallback ('shadow' or 'permissive') would turn an SSM outage or
+    a missing ``ENVIRONMENT`` into an unnoticed bypass of the gate verdict.
+    The last-known-good value is preferred over 'strict' on a transient
+    failure so a throttled read does not suddenly block traffic that an
+    operator deliberately configured as permissive or shadow.
     """
     env_name = os.environ.get("ENVIRONMENT")
     if not env_name:
@@ -502,148 +531,194 @@ def _resolve_enforcement_mode(force_reload: bool = False) -> str:
         if not _env_unset_warned:
             _env_unset_warned = True
             logger.warning(
-                "governance enforcement mode defaulted to shadow: ENVIRONMENT not set",
+                "governance enforcement mode resolved fail-closed to strict: "
+                "ENVIRONMENT not set",
             )
-            try:
-                boto3.client("cloudwatch").put_metric_data(
-                    Namespace="Citadel/Workflows",
-                    MetricData=[
-                        {
-                            "MetricName": "GovernanceModeDefaulted",
-                            "Value": 1,
-                            "Unit": "Count",
-                        }
-                    ],
-                )
-            except Exception:
-                pass  # best-effort; do not let metric emission block fallback
+            _emit_unresolved_metric("environment_unset")
         return _DEFAULT_ENFORCEMENT_MODE
 
     now = time.time()
+    last_known_good = _mode_cache.get(env_name)
 
     if not force_reload:
-        cached = _mode_cache.get(env_name)
-        if cached is not None:
-            mode, loaded_at = cached
+        if last_known_good is not None:
+            mode, loaded_at = last_known_good
             if now - loaded_at < _MODE_CACHE_TTL_SECONDS:
                 return mode
+        retry_after = _mode_retry_after.get(env_name)
+        if retry_after is not None and now < retry_after:
+            # A recent read failed: serve the fallback until the retry time.
+            return last_known_good[0] if last_known_good else _DEFAULT_ENFORCEMENT_MODE
 
-    resolved = _DEFAULT_ENFORCEMENT_MODE
+    reason: str | None = None
+    error: BaseException | None = None
+    raw_value: Any = None
     try:
         response = _get_ssm_client().get_parameter(
             Name=f"/citadel/governance/enforce/{env_name}"
         )
         raw_value = response.get("Parameter", {}).get("Value")
-        if raw_value in _VALID_ENFORCEMENT_MODES:
-            resolved = raw_value
-        else:
-            logger.warning(
-                "Governance enforcement mode parameter has unresolvable "
-                "value %r for env=%s; defaulting to %r.",
-                raw_value, env_name, _DEFAULT_ENFORCEMENT_MODE,
-                extra={
-                    # VISIBILITY: a distinct, filterable field so a
-                    # defaulted mode is never indistinguishable from a
-                    # configured one in log queries — mirrors the
-                    # "GovernanceFlagDefaulted" EMF metric emitted by the
-                    # TS reader (backend/src/utils/governance-flag.ts)
-                    # on the identical branch.
-                    "governance_flag_defaulted": True,
-                    "governance_flag_defaulted_reason": "invalid_value",
-                },
-            )
-    except Exception as e:
-        # Any SSM failure (missing param, permissions, throttling, network)
-        # is a resolution failure, not a fatal error — default to shadow
-        # and log so operators can see the degraded state.
+        if raw_value not in _VALID_ENFORCEMENT_MODES:
+            reason = "invalid_value"
+    except Exception as e:  # any SSM failure: missing param, IAM, throttling, network
+        reason = "ssm_error"
+        error = e
+
+    if reason is None:
+        _mode_cache[env_name] = (raw_value, now)
+        _mode_retry_after.pop(env_name, None)
+        return raw_value
+
+    fallback = last_known_good[0] if last_known_good else _DEFAULT_ENFORCEMENT_MODE
+    _mode_retry_after[env_name] = now + _MODE_FAILURE_RETRY_TTL_SECONDS
+    extra = {
+        # VISIBILITY: a distinct, filterable field so a degraded mode is
+        # never indistinguishable from a configured one in log queries.
+        "governance_flag_defaulted": True,
+        "governance_flag_defaulted_reason": reason,
+    }
+    if reason == "invalid_value":
+        logger.warning(
+            "Governance enforcement mode parameter has unresolvable "
+            "value %r for env=%s; using %r (%s); retrying in %ds.",
+            raw_value, env_name, fallback,
+            "last-known-good" if last_known_good else "fail-closed default",
+            _MODE_FAILURE_RETRY_TTL_SECONDS,
+            extra=extra,
+        )
+    else:
         logger.warning(
             "Failed to resolve governance enforcement mode from SSM for "
-            "env=%s; defaulting to %r. Error: %s",
-            env_name, _DEFAULT_ENFORCEMENT_MODE, e,
-            extra={
-                # VISIBILITY: see the matching `extra` on the
-                # invalid-value branch above — same distinguishing
-                # fields, different reason.
-                "governance_flag_defaulted": True,
-                "governance_flag_defaulted_reason": "ssm_error",
-            },
+            "env=%s; using %r (%s); retrying in %ds. Error: %s",
+            env_name, fallback,
+            "last-known-good" if last_known_good else "fail-closed default",
+            _MODE_FAILURE_RETRY_TTL_SECONDS, error,
+            extra=extra,
         )
-
-    _mode_cache[env_name] = (resolved, now)
-    return resolved
+    _emit_unresolved_metric(reason)
+    return fallback
 
 
 def __reset_mode_cache_for_test() -> None:
     """Clear the process-local enforcement-mode cache. Test-only helper."""
     global _env_unset_warned  # noqa: PLW0603
     _mode_cache.clear()
+    _mode_retry_after.clear()
     _env_unset_warned = False
+
+
+def _is_valid_effective_at(value: Any) -> bool:
+    """True when ``value`` is a non-empty ISO-8601 timestamp string."""
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _resolve_effective_at(force_reload: bool = False) -> str | None:
     """Resolve the persisted grandfathering cutoff.
 
-    Reads the SSM parameter ``/citadel/governance/effective_at/{ENVIRONMENT}``
-    — the second parameter the TypeScript governance-flag reader
-    (``getGovernanceEffectiveAt`` in ``backend/src/utils/
-    governance-flag.ts``) consults, alongside ``enforce`` (see
-    ``_resolve_enforcement_mode`` above, which this function mirrors
-    structurally: same cache shape, same env-unset short-circuit, same
-    fail-soft posture on any SSM error).
+    Reads ``/citadel/governance/effective_at/{ENVIRONMENT}`` (the second
+    parameter ``getGovernanceEffectiveAt`` in ``backend/src/utils/
+    governance-flag.ts`` consults).
 
-    Returns ``None`` when: ``ENVIRONMENT`` is unset, the parameter does not
-    exist, the value is empty, or the SSM call raises for any reason
-    (permissions, throttling, network). ``None`` is itself a meaningful,
-    valid value here (not a degraded fallback like
-    ``_DEFAULT_ENFORCEMENT_MODE``) — it means "no cutoff has been written
-    yet", which the grandfathering rule (``grandfathering.py``) already
-    treats as "grandfather everyone". There is deliberately no
-    default-to-a-literal-string fallback the way enforcement mode falls
-    back to ``'shadow'``: an unresolvable cutoff must never manufacture a
-    real-looking date that could accidentally un-grandfather a subject.
+    * ``None`` — no cutoff set (pre-flip, legitimate "grandfather
+      everyone"): ``ENVIRONMENT`` unset, ``ParameterNotFound``, an empty
+      value, or the seeded ``'__EMPTY__'`` placeholder.
+    * an ISO-8601 string — the cutoff.
+    * ``EFFECTIVE_AT_UNRESOLVED`` — the read failed (transport error) or
+      returned an invalid value AND there is no last-known-good value.
+      ``is_grandfathered_pure`` treats it as NOT grandfathered, so an
+      unreadable cutoff never silently grandfathers every subject.
 
-    Cached in-process for ``_EFFECTIVE_AT_CACHE_TTL_SECONDS`` per
-    environment name, independently of the enforcement-mode cache.
+    On a transport error or invalid value with a last-known-good value in
+    the container cache (``None`` counts), that value is returned. Failures
+    are retried after ``_MODE_FAILURE_RETRY_TTL_SECONDS`` instead of being
+    cached for the success TTL, and emit ``GovernanceModeUnresolved`` with
+    Reason ``ssm_error`` | ``invalid_value``. Successful reads are cached
+    for ``_EFFECTIVE_AT_CACHE_TTL_SECONDS``.
     """
     env_name = os.environ.get("ENVIRONMENT")
     if not env_name:
         return None
 
     now = time.time()
+    last_known_good = _effective_at_cache.get(env_name)
 
     if not force_reload:
-        cached = _effective_at_cache.get(env_name)
-        if cached is not None:
-            effective_at, loaded_at = cached
+        if last_known_good is not None:
+            effective_at, loaded_at = last_known_good
             if now - loaded_at < _EFFECTIVE_AT_CACHE_TTL_SECONDS:
                 return effective_at
+        retry_after = _effective_at_retry_after.get(env_name)
+        if retry_after is not None and now < retry_after:
+            return last_known_good[0] if last_known_good else EFFECTIVE_AT_UNRESOLVED
 
     resolved: str | None = None
+    reason: str | None = None
+    error: BaseException | None = None
     try:
         response = _get_ssm_client().get_parameter(
             Name=f"/citadel/governance/effective_at/{env_name}"
         )
         raw_value = response.get("Parameter", {}).get("Value")
-        if raw_value:
+        if raw_value is None or raw_value in ("", "__EMPTY__"):
+            resolved = None
+        elif _is_valid_effective_at(raw_value):
             resolved = raw_value
+        else:
+            reason = "invalid_value"
+            error = ValueError(f"invalid effective_at value {raw_value!r}")
     except Exception as e:
-        # Any SSM failure (missing param, permissions, throttling, network)
-        # resolves to None (no cutoff), same fail-soft posture as
-        # _resolve_enforcement_mode's SSM-failure branch, logged the same
-        # way for operator visibility.
-        logger.warning(
-            "Failed to resolve governance effective_at from SSM for "
-            "env=%s; defaulting to no cutoff (None). Error: %s",
-            env_name, e,
-        )
+        if _is_parameter_not_found(e):
+            resolved = None  # pre-flip: no cutoff has been written
+        else:
+            reason = "ssm_error"
+            error = e
 
-    _effective_at_cache[env_name] = (resolved, now)
-    return resolved
+    if reason is None:
+        _effective_at_cache[env_name] = (resolved, now)
+        _effective_at_retry_after.pop(env_name, None)
+        return resolved
+
+    fallback = last_known_good[0] if last_known_good else EFFECTIVE_AT_UNRESOLVED
+    _effective_at_retry_after[env_name] = now + _MODE_FAILURE_RETRY_TTL_SECONDS
+    logger.warning(
+        "Failed to resolve governance effective_at for env=%s (%s); using %r "
+        "(%s); retrying in %ds. Error: %s",
+        env_name, reason, fallback,
+        "last-known-good" if last_known_good else "unresolved sentinel: not grandfathered",
+        _MODE_FAILURE_RETRY_TTL_SECONDS, error,
+        extra={
+            "governance_flag_defaulted": True,
+            "governance_flag_defaulted_reason": reason,
+        },
+    )
+    _emit_unresolved_metric(reason)
+    return fallback
+
+
+def _resolution_degraded(now: float) -> bool:
+    """True while a failed mode/effective_at read is waiting to be retried."""
+    env_name = os.environ.get("ENVIRONMENT")
+    if not env_name:
+        return False
+    return any(
+        retry_after is not None and now < retry_after
+        for retry_after in (
+            _mode_retry_after.get(env_name),
+            _effective_at_retry_after.get(env_name),
+        )
+    )
 
 
 def __reset_effective_at_cache_for_test() -> None:
     """Clear the process-local effective_at cache. Test-only helper."""
     _effective_at_cache.clear()
+    _effective_at_retry_after.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +751,7 @@ def load_governance_state(
         cached = _cache.get(cache_key)
         if cached is not None:
             state, loaded_at = cached
-            if now - loaded_at < CACHE_TTL_SECONDS:
+            if now - loaded_at < _cache_ttl_override.get(cache_key, CACHE_TTL_SECONDS):
                 return state
 
     # Cache miss (or forced): drop the single entry and re-scan.
@@ -701,6 +776,11 @@ def load_governance_state(
         effective_at=effective_at,
     )
     _cache[cache_key] = (state, loaded_at)
+    if _resolution_degraded(loaded_at):
+        # Do not pin a degraded mode/effective_at for the full state TTL.
+        _cache_ttl_override[cache_key] = _MODE_FAILURE_RETRY_TTL_SECONDS
+    else:
+        _cache_ttl_override.pop(cache_key, None)
 
     logger.info(
         "Governance state loaded (registry_id=%s, enforcement_mode=%s): "
@@ -722,5 +802,8 @@ def __reset_hierarchy_cache_for_test() -> None:
     will simply re-scan the tables.
     """
     _cache.clear()
+    _cache_ttl_override.clear()
     _mode_cache.clear()
+    _mode_retry_after.clear()
     _effective_at_cache.clear()
+    _effective_at_retry_after.clear()

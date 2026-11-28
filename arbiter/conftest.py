@@ -316,6 +316,56 @@ def pytest_runtest_setup(item):  # noqa: D401 — pytest hook name
         _reprioritise_sys_path(subdir)
 
 
+# Subdirs whose tests exercise the real ``hierarchy.load_governance_state``
+# without caring how the enforcement mode is resolved.
+_LEGACY_SHADOW_SUBDIRS = {"stepRunner", "workerWrapper"}
+
+
+@pytest.fixture(autouse=True)
+def _pin_governance_mode_for_legacy_tests(request, monkeypatch):  # noqa: ANN001
+    """Give stepRunner/workerWrapper tests a resolvable governance mode.
+
+    The governance resolver fails closed to ``'strict'`` when
+    ``ENVIRONMENT`` is unset or SSM is unreadable. These suites were written
+    against the old unresolved-means-shadow behaviour and never configure a
+    mode, so under the root boto3 stub they would resolve to strict and the
+    approval gate would refuse their unapproved fixture agents. Pin them to
+    an explicit, resolvable ``shadow`` mode instead. Resolver behaviour
+    itself is tested in ``governance/__tests__`` with its own wiring (this
+    fixture does not apply there); a test that sets or deletes
+    ``ENVIRONMENT`` or patches ``boto3.client`` itself still wins.
+    """
+    path = getattr(request.node, "path", None) or getattr(request.node, "fspath", None)
+    if path is None or _subdir_for_path(os.path.abspath(str(path))) not in _LEGACY_SHADOW_SUBDIRS:
+        yield
+        return
+
+    import boto3 as _b3  # type: ignore
+
+    ssm = MagicMock(name="ssm.governance.stub")
+
+    def _get_parameter(Name, **_kw):  # noqa: ANN001, N803
+        if Name.startswith("/citadel/governance/enforce/"):
+            return {"Parameter": {"Value": "shadow"}}
+        if Name.startswith("/citadel/governance/effective_at/"):
+            return {"Parameter": {"Value": "__EMPTY__"}}
+        from unittest.mock import DEFAULT
+        return DEFAULT
+
+    ssm.get_parameter.side_effect = _get_parameter
+    previous_client = _b3.client
+
+    def _client(service_name, *a, **kw):  # noqa: ANN001
+        if service_name == "ssm":
+            return ssm
+        return previous_client(service_name, *a, **kw)
+
+    if "ENVIRONMENT" not in os.environ:
+        monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setattr(_b3, "client", _client)
+    yield
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _isolate_module_environment(request):  # noqa: ANN001
     """Reset ``os.environ`` to pristine + this module's own import diff.
