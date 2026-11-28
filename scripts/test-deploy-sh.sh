@@ -628,6 +628,98 @@ else
   fail "expected 'may be replaced' diff to proceed; rc=$maybe_rc output=$maybe_out"
 fi
 
+# --- replacement gate: Lambda LayerVersion / Version replacements are benign ---
+section "replacement_gate: immutable-version replacements (LayerVersion / Version) are benign"
+LAYER_DIFF="Stack citadel-arbiter-dev
+Resources
+[~] AWS::Lambda::LayerVersion ArbiterLayer ArbiterLayer1234 replace
+ └─ [~] Content (requires replacement)
+      └─ [~] .S3Key:
+[~] AWS::Lambda::Function WorkerFn WorkerFn12AB modified"
+set +e
+layer_out=$(replacement_gate "$LAYER_DIFF" "false" 2>&1); layer_rc=$?
+set -e 2>/dev/null || true
+layer_plain=$(echo "$layer_out" | sed 's/\x1b\[[0-9;]*m//g')
+if [ $layer_rc -eq 0 ] \
+  && echo "$layer_plain" | grep -q "NOTE (benign immutable-version replace) → .*(requires replacement)" \
+  && echo "$layer_plain" | grep -q "NOTE (benign immutable-version replace) → \[~\] AWS::Lambda::LayerVersion" \
+  && ! echo "$layer_plain" | grep -q "Hard replacement detected"; then
+  pass "LayerVersion replace + child line proceeds (rc=$layer_rc) and prints NOTE for both lines"
+else
+  fail "expected LayerVersion diff to proceed with NOTEs; rc=$layer_rc output=$layer_plain"
+fi
+
+VERSION_DIFF="Stack citadel-arbiter-dev
+Resources
+[~] AWS::Lambda::Version WorkerFnCurrentVersion WorkerFnCurrentVersionAB12 replace
+ └─ [~] Description (requires replacement)"
+set +e
+ver_out=$(replacement_gate "$VERSION_DIFF" "false" 2>&1); ver_rc=$?
+set -e 2>/dev/null || true
+if [ $ver_rc -eq 0 ] && echo "$ver_out" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "NOTE (benign immutable-version replace)"; then
+  pass "Lambda::Version replace + child line proceeds (rc=$ver_rc)"
+else
+  fail "expected Lambda::Version diff to proceed; rc=$ver_rc output=$ver_out"
+fi
+
+MIXED_DIFF="Stack citadel-services-dev
+Resources
+[~] AWS::Lambda::LayerVersion ArbiterLayer ArbiterLayer1234 replace
+ └─ [~] Content (requires replacement)
+[~] AWS::OpenSearchServerless::Collection KbCollection KbCollection1234 replace
+ └─ [~] Name (requires replacement)"
+set +e
+mixed_out=$(replacement_gate "$MIXED_DIFF" "false" 2>&1); mixed_rc=$?
+set -e 2>/dev/null || true
+mixed_plain=$(echo "$mixed_out" | sed 's/\x1b\[[0-9;]*m//g')
+if [ $mixed_rc -ne 0 ] \
+  && echo "$mixed_plain" | grep -q "REPLACE → \[~\] AWS::OpenSearchServerless::Collection" \
+  && echo "$mixed_plain" | grep -q "REPLACE → .*Name (requires replacement)" \
+  && ! echo "$mixed_plain" | grep -q "REPLACE → .*LayerVersion" \
+  && ! echo "$mixed_plain" | grep -q "REPLACE → .*Content (requires replacement)"; then
+  pass "mixed LayerVersion + KbCollection diff refuses (rc=$mixed_rc), counting only the KbCollection lines"
+else
+  fail "expected mixed diff refusal listing only KbCollection; rc=$mixed_rc output=$mixed_plain"
+fi
+
+FN_DIFF="Stack citadel-backend-dev
+Resources
+[~] AWS::Lambda::Function WorkerFn WorkerFn12AB replace
+ └─ [~] FunctionName (requires replacement)"
+set +e
+fn_out=$(replacement_gate "$FN_DIFF" "false" 2>&1); fn_rc=$?
+set -e 2>/dev/null || true
+if [ $fn_rc -ne 0 ] && echo "$fn_out" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "REPLACE → \[~\] AWS::Lambda::Function"; then
+  pass "Lambda::Function replace still refuses (rc=$fn_rc)"
+else
+  fail "expected Lambda::Function replace to refuse; rc=$fn_rc output=$fn_out"
+fi
+
+# A hard replacement that follows a benign block must not inherit its type
+ORDER_DIFF="Resources
+[~] AWS::Lambda::LayerVersion ArbiterLayer ArbiterLayer1234 replace
+ └─ [~] Content (requires replacement)
+[~] AWS::DynamoDB::Table Tbl Tbl123 replace
+ └─ [~] TableName (requires replacement)"
+set +e
+order_out=$(replacement_gate "$ORDER_DIFF" "false" 2>&1); order_rc=$?
+set -e 2>/dev/null || true
+if [ $order_rc -ne 0 ] && echo "$order_out" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "REPLACE → .*TableName (requires replacement)"; then
+  pass "resource type resets at each column-1 header: a table child after a layer block is still gated (rc=$order_rc)"
+else
+  fail "expected DynamoDB child to be gated after a layer block; rc=$order_rc output=$order_out"
+fi
+
+ANSI_LAYER_DIFF=$'Resources\n\x1b[33m[~] AWS::Lambda::LayerVersion ArbiterLayer ArbiterLayer1234 replace\x1b[0m\n \x1b[33m└─ [~] Content (requires replacement)\x1b[0m'
+set +e
+ansil_out=$(replacement_gate "$ANSI_LAYER_DIFF" "false" 2>&1); ansil_rc=$?
+set -e 2>/dev/null || true
+if [ $ansil_rc -eq 0 ] && echo "$ansil_out" | sed 's/\x1b\[[0-9;]*m//g' | grep -q "NOTE (benign immutable-version replace)"; then
+  pass "ANSI-coloured LayerVersion diff proceeds (rc=$ansil_rc)"
+else
+  fail "expected ANSI LayerVersion diff to proceed; rc=$ansil_rc output=$ansil_out"
+fi
+
 ########################################
 # REGRESSION: finding — extract_cdk_deletions() previously matched INDENTED
 # [-] lines inside [~] modified-resource property diffs (leading
