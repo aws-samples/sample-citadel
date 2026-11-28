@@ -7,6 +7,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import '@testing-library/jest-dom';
 import { appApiService } from '../../services/appApiService';
 import { workflowApiService } from '../../services/workflowApiService';
+import { toast } from 'sonner';
 
 // --- Mock prop types ---
 type P = React.PropsWithChildren<Record<string, unknown>>;
@@ -56,6 +57,10 @@ jest.mock('@/components/ui/textarea', () => ({
 
 jest.mock('@/components/ui/input', () => ({
   Input: (props: Record<string, unknown>) => React.createElement('input', props as React.InputHTMLAttributes<HTMLInputElement>),
+}));
+
+jest.mock('sonner', () => ({
+  toast: { error: jest.fn(), success: jest.fn() },
 }));
 
 jest.mock('@/components/ModelOverrideSelect', () => ({
@@ -292,15 +297,34 @@ describe('AppDetailView', () => {
     });
   });
 
-  // Req 11.9: Status transition actions — DRAFT shows the "Activate" transition button
-  // (DRAFT -> PENDING_APPROVAL, submit-for-approval). The "Publish" button only
+  // Req 11.9: Status transition actions — DRAFT shows the "Submit for review" transition
+  // button (DRAFT -> PENDING_APPROVAL, submit-for-approval). The "Publish" button only
   // renders for APPROVED status.
-  it('shows Activate button when app is in DRAFT status', async () => {
+  it('shows Submit for review button when app is in DRAFT status', async () => {
     render(<AppDetailView {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Activate')).toBeInTheDocument();
+      expect(screen.getByTestId('submit-for-review')).toHaveTextContent('Submit for review');
     });
+  });
+
+  it('does not show Activate text when app is in DRAFT status', async () => {
+    render(<AppDetailView {...defaultProps} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('submit-for-review')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Activate')).not.toBeInTheDocument();
+  });
+
+  it('renders a disabled Awaiting approval button when app is PENDING_APPROVAL', async () => {
+    (appApiService.getApp as jest.Mock).mockResolvedValue({ ...mockApp, status: 'PENDING_APPROVAL' });
+
+    render(<AppDetailView {...defaultProps} />);
+
+    const button = await screen.findByText('Awaiting approval');
+    expect(button.closest('button')).toBeDisabled();
+    expect(screen.queryByText('Awaiting Approval')).not.toBeInTheDocument();
   });
 
   // Req 11.9: Status transition actions — Archive button for APPROVED
@@ -393,9 +417,9 @@ describe('AppDetailView', () => {
     expect(screen.queryByText('Retry')).not.toBeInTheDocument();
   });
 
-  // Activate (submit-for-approval) sends status: 'PENDING_APPROVAL', never
+  // Submit for review sends status: 'PENDING_APPROVAL', never
   // 'APPROVED' directly — the AWS registry rejects DRAFT -> APPROVED.
-  it('calls updateApp with status PENDING_APPROVAL when Activate is confirmed', async () => {
+  it('calls updateApp with status PENDING_APPROVAL when Submit for review is confirmed', async () => {
     (appApiService.updateApp as jest.Mock).mockResolvedValue({ ...mockApp, status: 'PENDING_APPROVAL' });
     // All-READY app so preconditions pass and the confirm button is enabled.
     (appApiService.getApp as jest.Mock).mockResolvedValue({
@@ -406,15 +430,15 @@ describe('AppDetailView', () => {
     render(<AppDetailView {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Activate')).toBeInTheDocument();
+      expect(screen.getByTestId('submit-for-review')).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText('Activate'));
+    fireEvent.click(screen.getByTestId('submit-for-review'));
 
     await waitFor(() => {
-      expect(screen.getByText('Activate App')).toBeInTheDocument();
+      expect(screen.getByText('Submit app for review')).toBeInTheDocument();
     });
 
-    const dialogs = screen.queryAllByText('Activate');
+    const dialogs = screen.queryAllByText('Submit for review');
     const confirmButton = dialogs[dialogs.length - 1];
     fireEvent.click(confirmButton);
 
@@ -423,22 +447,52 @@ describe('AppDetailView', () => {
         expect.objectContaining({ status: 'PENDING_APPROVAL' }),
       );
     });
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('Submitted for review');
+    });
   });
 
-  // Req 11.10: Confirmation dialog with preconditions — Activate now submits
-  // for approval (targetStatus PENDING_APPROVAL) rather than targeting
-  // APPROVED directly (backend's isSubmit special-case).
-  it('opens confirmation dialog with preconditions when Activate is clicked on a DRAFT app', async () => {
+  it('shows an error toast when submitting for review fails', async () => {
+    (appApiService.updateApp as jest.Mock).mockRejectedValue(new Error('Registry unavailable'));
+    (appApiService.getApp as jest.Mock).mockResolvedValue({
+      ...mockApp,
+      agentBindings: [mockApp.agentBindings[0]],
+    });
+
     render(<AppDetailView {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Activate')).toBeInTheDocument();
+      expect(screen.getByTestId('submit-for-review')).toBeInTheDocument();
     });
-
-    fireEvent.click(screen.getByText('Activate'));
+    fireEvent.click(screen.getByTestId('submit-for-review'));
 
     await waitFor(() => {
-      expect(screen.getByText('Activate App')).toBeInTheDocument();
+      expect(screen.getByText('Submit app for review')).toBeInTheDocument();
+    });
+
+    const dialogs = screen.queryAllByText('Submit for review');
+    fireEvent.click(dialogs[dialogs.length - 1]);
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('Registry unavailable');
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  // Req 11.10: Confirmation dialog with preconditions — Submit for review submits
+  // for approval (targetStatus PENDING_APPROVAL) rather than targeting
+  // APPROVED directly (backend's isSubmit special-case).
+  it('opens confirmation dialog with preconditions when Submit for review is clicked on a DRAFT app', async () => {
+    render(<AppDetailView {...defaultProps} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('submit-for-review')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('submit-for-review'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Submit app for review')).toBeInTheDocument();
     });
 
     expect(screen.getByText('All agents are READY')).toBeInTheDocument();
@@ -446,7 +500,7 @@ describe('AppDetailView', () => {
   });
 
   // Publish button/dialog only appears for APPROVED apps and calls
-  // publishApp (separate flow from the DRAFT Activate submit-for-approval
+  // publishApp (separate flow from the DRAFT Submit for review submit-for-approval
   // transition tested above).
   it('opens the publish dialog with preconditions when Publish is clicked on an APPROVED app', async () => {
     (appApiService.getApp as jest.Mock).mockResolvedValue({ ...mockApp, status: 'APPROVED' });
@@ -466,16 +520,16 @@ describe('AppDetailView', () => {
     expect(screen.getByText('Configuration values provided')).toBeInTheDocument();
   });
 
-  // Req 11.11: Error display with failing preconditions — Activate (submit-for-approval)
-  it('shows failing preconditions when DESIGN agents exist and Activate is clicked', async () => {
+  // Req 11.11: Error display with failing preconditions — Submit for review (submit-for-approval)
+  it('shows failing preconditions when DESIGN agents exist and Submit for review is clicked', async () => {
     // mockApp is DRAFT by default and already includes a DESIGN agent
     render(<AppDetailView {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText('Activate')).toBeInTheDocument();
+      expect(screen.getByTestId('submit-for-review')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByText('Activate'));
+    fireEvent.click(screen.getByTestId('submit-for-review'));
 
     await waitFor(() => {
       expect(screen.getByText('1 agent(s) still in DESIGN status')).toBeInTheDocument();
