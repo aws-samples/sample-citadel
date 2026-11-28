@@ -43,6 +43,7 @@ import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
+import { describeAlarm } from "./runbook-links";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 
 export interface GovernanceStackProps extends cdk.StackProps {
@@ -686,12 +687,14 @@ exports.handler = async (event) => {
       "NotifierOutcomeWriteFailureAlarm",
       {
         alarmName: `citadel-governance-notifier-outcome-write-failure-${props.environment}`,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "The governance-notifier successfully delivered a governance event " +
-          "(WebSocket and/or the CRITICAL-tier SNS backstop) but failed to " +
-          "write its durable outcome-audit row. Delivery already succeeded — " +
-          "this alarm is for a missing audit record, not a missed event. See " +
-          "docs/RUNBOOK (governance notifier).",
+            "(WebSocket and/or the CRITICAL-tier SNS backstop) but failed to " +
+            "write its durable outcome-audit row. Delivery already succeeded — " +
+            "this alarm is for a missing audit record, not a missed event. See " +
+            "docs/RUNBOOK (governance notifier).",
+          "citadel-governance-notifier-outcome-write-failure",
+        ),
         metric: new cloudwatch.Metric({
           namespace: "Citadel/Governance",
           metricName: "NotifierOutcomeWriteFailure",
@@ -1813,8 +1816,10 @@ exports.handler = async (event) => {
       "AutoRollbackFindingWriteFailureAlarm",
       {
         alarmName: `citadel-auto-rollback-finding-write-failure-${props.environment}`,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "An auto-rollback pointer move committed but its GovernanceFinding write failed — the move is audited via the history row, but the analyst-facing finding is missing. See docs/RELEASE_RUNBOOK.md (auto-rollback).",
+          "citadel-auto-rollback-finding-write-failure",
+        ),
         metric: new cloudwatch.Metric({
           namespace: "Citadel/Governance",
           metricName: "AutoRollbackFindingWriteFailure",

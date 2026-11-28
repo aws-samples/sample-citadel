@@ -43,6 +43,7 @@ import {
   isSkipBundling,
 } from "./runtime-constants";
 import { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
+import { describeAlarm } from "./runbook-links";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 
 // ---------------------------------------------------------------------------
@@ -2522,7 +2523,10 @@ export class ArbiterStack extends cdk.Stack {
           comparisonOperator:
             cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
           treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-          alarmDescription: "Step Runner Lambda error rate exceeded threshold",
+          alarmDescription: describeAlarm(
+            "Step Runner Lambda error rate exceeded threshold",
+            "citadel-step-runner-errors",
+          ),
         },
       );
       operationalAlarms.push(stepRunnerErrorAlarm);
@@ -2546,8 +2550,10 @@ export class ArbiterStack extends cdk.Stack {
           comparisonOperator:
             cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
           treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-          alarmDescription:
+          alarmDescription: describeAlarm(
             "Workflow timeout watchdog Lambda error rate exceeded threshold",
+            "citadel-workflow-timeout-watchdog-errors",
+          ),
         },
       );
       operationalAlarms.push(workflowTimeoutWatchdogErrorAlarm);
@@ -2579,8 +2585,10 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "Worker agent DLQ has messages — indicates failed processing",
+          "citadel-worker-dlq-depth",
+        ),
       }),
     );
 
@@ -2595,7 +2603,10 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: "Supervisor Lambda error rate exceeded threshold",
+        alarmDescription: describeAlarm(
+          "Supervisor Lambda error rate exceeded threshold",
+          "citadel-supervisor-errors",
+        ),
       }),
     );
 
@@ -2610,7 +2621,10 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: "Fabricator Lambda error rate exceeded threshold",
+        alarmDescription: describeAlarm(
+          "Fabricator Lambda error rate exceeded threshold",
+          "citadel-fabricator-errors",
+        ),
       }),
     );
 
@@ -2625,7 +2639,10 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: "eval_judge Lambda error rate exceeded threshold",
+        alarmDescription: describeAlarm(
+          "eval_judge Lambda error rate exceeded threshold",
+          "citadel-eval-judge-errors",
+        ),
       }),
     );
 
@@ -2664,11 +2681,13 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "Fabricator redelivered a message while a prior fabrication " +
-          "attempt was still PENDING (poisoned/wedged fabrication). The " +
-          "message was acked, not DLQ'd — triage via the stale-PENDING " +
-          "scan in docs/runbooks/DLQ_REDRIVE.md's fabricator section.",
+            "attempt was still PENDING (poisoned/wedged fabrication). The " +
+            "message was acked, not DLQ'd — triage via the stale-PENDING " +
+            "scan in docs/runbooks/DLQ_REDRIVE.md's fabricator section.",
+          "citadel-fabricator-stale-pending-claim",
+        ),
       }),
     );
 
@@ -2714,11 +2733,13 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "A governance enforcement mode (SSM enforce parameter) could " +
-          "not be resolved and the gate fell back to last-known-good or " +
-          "'strict'. Check /citadel/governance/enforce/<env>, the reader's " +
-          "IAM grant, and ENVIRONMENT; see docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+            "not be resolved and the gate fell back to last-known-good or " +
+            "'strict'. Check /citadel/governance/enforce/<env>, the reader's " +
+            "IAM grant, and ENVIRONMENT; see docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+          "citadel-governance-mode-unresolved",
+        ),
       }),
     );
 
@@ -2739,7 +2760,10 @@ export class ArbiterStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: "Worker agent Lambda error rate exceeded threshold",
+        alarmDescription: describeAlarm(
+          "Worker agent Lambda error rate exceeded threshold",
+          "citadel-worker-errors",
+        ),
       }),
     );
 
@@ -2804,11 +2828,13 @@ export class ArbiterStack extends cdk.Stack {
       datapointsToAlarm: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "Any Jagged-Frontier escalation within the last hour. " +
-        "Routes to citadel-governance-escalations-<env> SNS topic — operators " +
-        "should investigate why an agent escalated and whether the underlying " +
-        "task belongs on the AI-analytical frontier.",
+          "Routes to citadel-governance-escalations-<env> SNS topic — operators " +
+          "should investigate why an agent escalated and whether the underlying " +
+          "task belongs on the AI-analytical frontier.",
+        "citadel-offfrontier-escalations",
+      ),
     }).addAlarmAction(new cw_actions.SnsAction(escalationTopic));
 
     // CloudWatch itself must be able to publish to this CMK-encrypted

@@ -31,6 +31,7 @@ import {
   NODE_RUNTIME,
   resolveBackendSrcDir,
 } from "./runtime-constants";
+import { describeAlarm } from "./runbook-links";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
   computeSeedBlueprintFingerprint,
@@ -2421,8 +2422,10 @@ export class BackendStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription:
+        alarmDescription: describeAlarm(
           "Workflow progress fan-out failed to publish to AppSync (transport or GraphQL error).",
+          "citadel-workflow-fanout-publish-failure",
+        ),
       },
     );
 
@@ -3763,7 +3766,10 @@ export class BackendStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: `${name} Lambda error rate exceeded threshold`,
+        alarmDescription: describeAlarm(
+          `${name} Lambda error rate exceeded threshold`,
+          "citadel-function-errors",
+        ),
       }).addAlarmAction(new cw_actions.SnsAction(this.alarmTopic));
 
       new cloudwatch.Alarm(this, `${name}ThrottleAlarm`, {
@@ -3774,7 +3780,10 @@ export class BackendStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: `${name} Lambda throttle rate exceeded threshold`,
+        alarmDescription: describeAlarm(
+          `${name} Lambda throttle rate exceeded threshold`,
+          "citadel-function-throttles",
+        ),
       }).addAlarmAction(new cw_actions.SnsAction(this.alarmTopic));
     }
 
@@ -3797,7 +3806,10 @@ export class BackendStack extends cdk.Stack {
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        alarmDescription: `${name} DynamoDB read throttles exceeded threshold`,
+        alarmDescription: describeAlarm(
+          `${name} DynamoDB read throttles exceeded threshold`,
+          "citadel-table-read-throttles",
+        ),
       }).addAlarmAction(new cw_actions.SnsAction(this.alarmTopic));
     }
 
@@ -3816,7 +3828,10 @@ export class BackendStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription: "AppSync 4xx error rate exceeded threshold",
+      alarmDescription: describeAlarm(
+        "AppSync 4xx error rate exceeded threshold",
+        "citadel-appsync-4xx",
+      ),
     }).addAlarmAction(new cw_actions.SnsAction(this.alarmTopic));
 
     // Wire the earlier-declared fan-out publish-failure alarm to the topic

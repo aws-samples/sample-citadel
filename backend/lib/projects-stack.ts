@@ -54,6 +54,7 @@ import { Bucket } from "aws-cdk-lib/aws-s3";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import { describeAlarm } from "./runbook-links";
 
 export interface ProjectsStackProps extends cdk.StackProps {
   environment: string;
@@ -1225,7 +1226,10 @@ export class ProjectsStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription: "ProjectResolver Lambda error rate exceeded threshold",
+      alarmDescription: describeAlarm(
+        "ProjectResolver Lambda error rate exceeded threshold",
+        "citadel-ProjectResolver-errors",
+      ),
     }).addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
     new cloudwatch.Alarm(this, "ProjectResolverThrottleAlarm", {
@@ -1238,8 +1242,10 @@ export class ProjectsStack extends cdk.Stack {
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      alarmDescription:
+      alarmDescription: describeAlarm(
         "ProjectResolver Lambda throttle rate exceeded threshold",
+        "citadel-ProjectResolver-throttles",
+      ),
     }).addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
     // cdk-nag suppressions for this stack's IAM4/IAM5 findings are applied
