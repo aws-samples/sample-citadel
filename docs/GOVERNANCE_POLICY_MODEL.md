@@ -1,0 +1,172 @@
+# Governance Policy Model
+
+This document describes what the governance engine does today, read from the code. Every claim carries a `file:line` citation, and paths are relative to the repository root. Where the code and a docstring disagree, the code is described and the disagreement is stated.
+
+The engine is a pure function of four collections: authority units, composition contracts, case law, and constitutional layers (`arbiter/governance/engine.py:81-113`). It performs no I/O. Loading, caching, and enforcement happen around it (`arbiter/governance/engine.py:2-7`).
+
+## 1. Entities
+
+### 1.1 Authority units and scopes
+
+An authority unit binds an `agent_id` to an `AuthorityScope` (`arbiter/governance/models.py:89-107`). An `agent_id` of `*` makes the unit platform-wide (`arbiter/governance/engine.py:93-97`). A unit is in force unless it is revoked or its `expiry_timestamp` is in the past (`arbiter/governance/models.py:109-120`).
+
+A scope has four parts: `decision_type`, `domain`, `conditions`, and `limits` (`arbiter/governance/models.py:51-62`). `covers(request)` is true when all of these hold:
+
+- `decision_type` equals `request.action_type` or is `*` (`arbiter/governance/models.py:66-67`).
+- `domain` equals `request.domain` or is `*` (`arbiter/governance/models.py:68-69`).
+- Every `conditions` entry equals the same key in `request.context`. A missing key reads as `None` and so fails any non-`None` expectation (`arbiter/governance/models.py:70-73`).
+- Every `limits` entry is not exceeded. A limit is only checked when the context value exists and is an `int` or `float` (`arbiter/governance/models.py:74-77`).
+
+Specificity is `len(conditions) + len(limits)` (`arbiter/governance/models.py:80-83`). The wildcards `*` do not count. A fully pinned `decision_type` and `domain` with no conditions has specificity 0, the same as a scope with two wildcards.
+
+Scope rows are parsed in `_scope_from_item`. The `scope` attribute may be a dict or a JSON string, and a missing key defaults to `*` for `decision_type` and `domain` and to `{}` for `conditions` and `limits` (`arbiter/governance/hierarchy.py:242-249`, `arbiter/governance/hierarchy.py:202-216`). A unit row without `unitId` or `agentId` is skipped (`arbiter/governance/hierarchy.py:252-262`). A non-numeric `expiryTimestamp` becomes "no expiry" (`arbiter/governance/hierarchy.py:263-267`).
+
+When the loader is given a `registry_id`, it keeps only units whose `registryId` equals that id or `*GLOBAL*`. Units with no `registryId` are dropped (`arbiter/governance/hierarchy.py:446-459`).
+
+### 1.2 Constitutional layers and rules
+
+A layer has a `layer_id`, `layer_type`, `applies_to`, a `rules` list, and a `parent_layer_id` (`arbiter/governance/models.py:165-177`). The engine reads only `layer_id` and `rules` (`arbiter/governance/engine.py:716-717`, `arbiter/governance/engine.py:761`). It never reads `layer_type`, `applies_to`, or `parent_layer_id`, so every layer applies to every request. The docstring at `arbiter/governance/models.py:169-171` says layers are evaluated "pairwise first, then domain, then global". The engine does not sort them, and the loader does not either (`arbiter/governance/hierarchy.py:429-438`). Layers run in table-scan order.
+
+A rule is a dict with `field`, `operator` (default `eq`), and `value` (`arbiter/governance/engine.py:718-720`). The actual value is `request.context.get(field)` (`arbiter/governance/engine.py:721`). The six operators and the condition that marks a rule violated:
+
+| Operator | Violated when | Citation |
+| --- | --- | --- |
+| `eq` | `actual != expected` | `arbiter/governance/engine.py:724-725` |
+| `neq` | `actual == expected` | `arbiter/governance/engine.py:726-727` |
+| `exists` | `actual is None` | `arbiter/governance/engine.py:728-729` |
+| `not_exists` | `actual is not None` | `arbiter/governance/engine.py:730-731` |
+| `gt` | `actual is None` or `actual <= expected` | `arbiter/governance/engine.py:732-735` |
+| `lt` | `actual is None` or `actual >= expected` | `arbiter/governance/engine.py:736-739` |
+
+The first violated rule in the first violating layer produces a DENY with reason `constitutional_review:<layer_id>:invariant_violated:<field>`. The DENY keeps `scope_evaluated` and `contract_evaluated` from the permit it overrides (`arbiter/governance/engine.py:754-766`). With no layers loaded, the review returns `None` and nothing is overridden (`arbiter/governance/engine.py:713-714`).
+
+The seed data ships one global layer with two rules: `audit.record_produced eq True` and `scope.expansion_under_unconfirmed_state eq False` (`arbiter/seedConfig/index.py:949-967`).
+
+### 1.3 Case law
+
+A case-law entry has a `pattern` dict, a `resolution` (an `ArbitrationDecision`), and an integer `precedence` (`arbiter/governance/models.py:300-325`). The engine sorts entries by descending precedence at construction. The sort is stable, so ties keep insertion order (`arbiter/governance/engine.py:105-109`). The loader also sorts by descending precedence (`arbiter/governance/hierarchy.py:415-426`).
+
+A pattern matches when every key equals either an attribute of the request or, when the request has no such attribute, an entry in `request.context` (`arbiter/governance/engine.py:672-685`). The first matching entry wins (`arbiter/governance/engine.py:667-670`).
+
+The loader drops revoked rows, rows missing `entryId` or `resolution`, and rows whose `resolution` is not an `ArbitrationDecision` value (`arbiter/governance/hierarchy.py:325-345`). A non-integer `precedence` becomes 0 (`arbiter/governance/hierarchy.py:350-353`). The engine never reads `scope_of_applicability` (`arbiter/governance/models.py:323`).
+
+### 1.4 Composition contracts
+
+A contract names `party_a`, `party_b`, an `authority_precedence`, a `conflict_resolution`, and an optional `escalation_path` (`arbiter/governance/models.py:144-159`). The engine indexes each contract under both party orders (`arbiter/governance/engine.py:99-103`). It never reads `invariants` or `stop_rights`.
+
+Lookup tries the exact `(requesting_agent_id, target_agent_id)` pair first. If none exists, it derives a domain for each agent from that agent's most specific valid non-wildcard unit that covers the request, and looks up the `(requester_domain, target_domain)` pair when the two domains differ (`arbiter/governance/engine.py:229-258`, `arbiter/governance/engine.py:260-292`).
+
+`conflict_resolution` selects the arbitration pattern (`arbiter/governance/engine.py:323-367`):
+
+| Value | Pattern | Result | Citation |
+| --- | --- | --- | --- |
+| `HALT_AND_ESCALATE` | Deferred Authority | DENY if state unconfirmed; PERMIT if both parties have covering units; otherwise ESCALATE to `escalation_path` | `arbiter/governance/engine.py:371-422` |
+| `DEFAULT_DENY` | Unilateral Sovereignty | DENY if state unconfirmed; otherwise the party named in `authority_precedence` decides alone; a sovereign that is neither party yields DENY | `arbiter/governance/engine.py:426-487` |
+| `PRECEDENCE_RESOLUTION` | Rivalrous Claim | DENY if state unconfirmed; otherwise the named winner decides; no named winner yields DENY | `arbiter/governance/engine.py:491-565` |
+| any other value | Collaborative Composition | DENY if state unconfirmed; PERMIT if both parties permit; otherwise DENY | `arbiter/governance/engine.py:357-367`, `arbiter/governance/engine.py:569-617` |
+
+The enum has three members (`arbiter/governance/models.py:28-31`), and the loader maps an unknown stored value to `DEFAULT_DENY` (`arbiter/governance/hierarchy.py:295-300`). Collaborative Composition is therefore unreachable from loaded data.
+
+State counts as unconfirmed when the request context has a key `unconfirmed_<k>` and `<k>` names a condition or limit key on the best unit's scope or the contract's scope. Other `unconfirmed_*` keys are ignored (`arbiter/governance/engine.py:636-653`).
+
+## 2. Evaluation order
+
+`GovernanceEngine.evaluate` is at `arbiter/governance/engine.py:119-185`. The comments in the code label its steps 1, 3, 4, 5, 6, 7, and 8. There is no block labelled step 2, although the module docstring lists one (`arbiter/governance/engine.py:12-19`). The code runs them in this order, using its own numbers:
+
+- **Step 1, case law** (`arbiter/governance/engine.py:126-141`). If an entry matches, the finding takes its `resolution` and the reason `case_law:<case_id>`. If that resolution is PERMIT, constitutional review runs and may override it to DENY. A case-law PERMIT skips covering-unit discovery entirely. Any other case-law resolution is returned as is.
+- **Step 3, covering units** (`arbiter/governance/engine.py:143-144`). Candidates are units for the requesting agent plus units for agent `*`. Each must be valid and cover the request (`arbiter/governance/engine.py:191-204`).
+- **Step 4, residual-authority deny** (`arbiter/governance/engine.py:146-155`). No covering unit yields DENY with reason `residual_authority_denial:no_scope_covers_action` and `residual_authority_denial=True`. No constitutional review runs on this path.
+- **Step 5, tightest-scope selection** (`arbiter/governance/engine.py:157-158`). See section 3.
+- **Step 6, composition** (`arbiter/governance/engine.py:160-171`). If a contract governs the pair, its finding is returned, and a PERMIT from it goes through constitutional review.
+- **Step 7, single-domain permit** (`arbiter/governance/engine.py:173-181`). With no contract, the finding is PERMIT with reason `scope_match:<unit_id>` and `scope_evaluated` set to the selected unit.
+- **Step 8, constitutional review** (`arbiter/governance/engine.py:183-185`). A violated rule replaces the permit with a DENY.
+
+Every path returns a `GovernanceFinding` (`arbiter/governance/models.py:203-221`). The engine does not raise on governance outcomes (`arbiter/governance/engine.py:121-124`).
+
+## 3. Covering-unit selection and the tie-break
+
+Selection is `min(units, key=lambda u: (-u.scope.specificity, u.unit_id))` (`arbiter/governance/engine.py:223`). Higher specificity wins. On equal specificity the lexicographically smaller `unit_id` wins (`arbiter/governance/engine.py:215-221`). The key is a total order over units with distinct ids, so the result does not depend on the order of the input list. The domain derivation for contract lookup uses the same key (`arbiter/governance/engine.py:289-291`).
+
+The order-independence holds for the selection itself. It does not hold for the unit recorded when a contract's sovereign or winner is the target agent: that finding takes `target_units[0]`, the first covering target unit in list order, with no tie-break (`arbiter/governance/engine.py:470-472`, `arbiter/governance/engine.py:538-540`). The decision is unaffected, but `scope_evaluated` can differ between two orderings of the same units.
+
+Otherwise only the selected unit is recorded as `scope_evaluated`. Under a contract, the "requester permits" flag is true when any covering unit exists, not only the selected one (`arbiter/governance/engine.py:317-318`).
+
+## 4. Decision values
+
+`ArbitrationDecision` has five members: `ArbitrationDecision.PERMIT`, `ArbitrationDecision.DENY`, `ArbitrationDecision.ESCALATE`, `ArbitrationDecision.HALT`, and `ArbitrationDecision.REQUIRE_APPROVAL` (`arbiter/governance/models.py:34-39`). The TypeScript port defines four. It has no `REQUIRE_APPROVAL` (`frontend/src/lib/governance-engine/models.ts:24-29`).
+
+The engine constructs only three:
+
+- PERMIT as a literal at `arbiter/governance/engine.py:174-181`, `arbiter/governance/engine.py:402-410`, and `arbiter/governance/engine.py:599-607`. Unilateral Sovereignty and Rivalrous Claim choose PERMIT or DENY through a computed `decision` variable (`arbiter/governance/engine.py:457-487`, `arbiter/governance/engine.py:522-565`).
+- DENY at `arbiter/governance/engine.py:148-155`, in each unconfirmed-state branch, and in `_constitutional_review` (`arbiter/governance/engine.py:755-766`).
+- ESCALATE only at `arbiter/governance/engine.py:413-422`, in Deferred Authority.
+
+`ArbitrationDecision.HALT` and `ArbitrationDecision.REQUIRE_APPROVAL` are not constructed anywhere in `arbiter/governance/engine.py`. They reach a finding only through a case-law `resolution`, which the loader accepts for any enum value (`arbiter/governance/hierarchy.py:337-345`). Consumers handle them: the supervisor treats ESCALATE and `ArbitrationDecision.HALT` alike (`arbiter/supervisor/index.py:1322-1324`), and the worker tool hook handles `REQUIRE_APPROVAL` (`arbiter/workerWrapper/governance_tool_hook.py:325-337`).
+
+## 5. Enforcement modes and grandfathering
+
+### 5.1 Modes
+
+The valid modes are `permissive`, `shadow`, and `strict` (`arbiter/governance/hierarchy.py:59`). The mode is read from the SSM parameter `/citadel/governance/enforce/{ENVIRONMENT}` (`arbiter/governance/hierarchy.py:557-559`) and cached for 300 seconds (`arbiter/governance/hierarchy.py:58`).
+
+Resolution fails closed (`arbiter/governance/hierarchy.py:501-599`):
+
+- `ENVIRONMENT` unset returns `strict` (`arbiter/governance/hierarchy.py:528-538`).
+- An SSM error or an invalid value returns the last known good value, or `strict` when there is none. The read is retried after 30 seconds (`arbiter/governance/hierarchy.py:572-573`, `arbiter/governance/hierarchy.py:67`).
+
+Both enforcement points treat `permissive` and `shadow` the same. They evaluate, write the finding, and proceed. Under `strict`, a non-PERMIT decision blocks (`arbiter/supervisor/index.py:1304-1324`, `arbiter/workerWrapper/constitution_gate.py:572-593`). The `ARBITER_GOVERNANCE_BYPASS` variable forces the shadow behaviour in both places (`arbiter/supervisor/index.py:882-888`, `arbiter/workerWrapper/constitution_gate.py:573`).
+
+### 5.2 Grandfathering
+
+The cutoff is read from `/citadel/governance/effective_at/{ENVIRONMENT}` (`arbiter/governance/hierarchy.py:664-666`). `is_grandfathered_pure(created_at, effective_at)` follows these rules (`arbiter/governance/grandfathering.py:44-83`):
+
+- The unresolved sentinel returns False, so an unreadable cutoff never grandfathers anyone (`arbiter/governance/grandfathering.py:65-66`).
+- A `None` or empty cutoff returns True: before the cutoff exists, everyone is grandfathered (`arbiter/governance/grandfathering.py:74-75`).
+- A `created_at` that is not a non-empty string returns True (`arbiter/governance/grandfathering.py:78-79`).
+- Otherwise the result is `created_at < effective_at` as a string comparison, so a subject created exactly at the cutoff is not grandfathered (`arbiter/governance/grandfathering.py:82`, `arbiter/governance/grandfathering.py:58-59`).
+
+The resolver returns `None` for an unset environment, a missing parameter, an empty value, or `__EMPTY__` (`arbiter/governance/hierarchy.py:644-646`, `arbiter/governance/hierarchy.py:668-669`, `arbiter/governance/hierarchy.py:676-677`). It returns the sentinel when the read fails or the value is invalid and no last known good value exists (`arbiter/governance/hierarchy.py:687`). The rule is mirrored in the TypeScript helper, and the shared region is hash-guarded (`arbiter/governance/grandfathering.py:67-72`).
+
+## 6. Ledger evidence contract
+
+The worker constitution gate runs the same engine and state loader as the supervisor, on each tool dispatch (`arbiter/workerWrapper/constitution_gate.py:1-8`). It builds a request with `action_type='invoke_tool'` and target `tool:<name>` (`arbiter/workerWrapper/constitution_gate.py:510-519`). It supplies two evidence fields (`arbiter/workerWrapper/constitution_gate.py:464-471`):
+
+- `audit.record_produced` is True only when the execution record for the execution id exists (`arbiter/workerWrapper/constitution_gate.py:466-467`, `arbiter/workerWrapper/constitution_gate.py:363-377`).
+- `scope.expansion_under_unconfirmed_state` is True when the tool is not in the declared tool set or the execution or node status is `awaiting_approval` (`arbiter/workerWrapper/constitution_gate.py:468-471`, `arbiter/workerWrapper/constitution_gate.py:77-78`, `arbiter/workerWrapper/constitution_gate.py:452-462`).
+
+An unknown declared-tool list (`None`) puts every tool out of scope. An empty list puts every tool in scope (`arbiter/workerWrapper/constitution_gate.py:123-130`). The environment reader returns `None` only when `CITADEL_DECLARED_TOOLS` is unset (`arbiter/workerWrapper/constitution_gate.py:596-600`). An unreadable execution record withholds the audit evidence (`arbiter/workerWrapper/constitution_gate.py:440-447`), and the seeded layer then denies (`arbiter/seedConfig/index.py:955-958`).
+
+Fail-closed behaviour in the gate, in every mode:
+
+- A state or engine failure refuses (`arbiter/workerWrapper/constitution_gate.py:503-508`, `arbiter/workerWrapper/constitution_gate.py:522-527`).
+- A finding that cannot be written or queued refuses (`arbiter/workerWrapper/constitution_gate.py:557-570`).
+
+The agent subprocess has its AWS credentials scrubbed. The parent therefore loads the state and execution record before spawning and passes them through a private file (`arbiter/workerWrapper/constitution_gate.py:22-29`, `arbiter/workerWrapper/constitution_gate.py:133-166`). The subprocess appends findings to an outbox file, and the parent writes them to the ledger (`arbiter/workerWrapper/constitution_gate.py:31-38`, `arbiter/workerWrapper/constitution_gate.py:233-301`).
+
+## 7. Known fail-open behaviours
+
+Each item below lets a malformed or missing policy input widen what is permitted. The validator story in the planning backlog (CIT-407, `plan/BACKLOG.md` outside this repository, line 1568) covers unknown operators, missing or non-numeric limit operands, unparsable or wildcard-defaulted scope JSON, empty case-law patterns, and skipped layers. The loader and engine do not implement that validator yet, and the lines below are the current behaviour.
+
+1. **Unknown constitutional operator.** The rule is treated as not violated and a warning is logged (`arbiter/governance/engine.py:740-752`). A typo in an operator disables that rule.
+2. **Scope keys default to `*`.** A scope row missing `decision_type` or `domain` becomes a wildcard (`arbiter/governance/hierarchy.py:244-246`). A missing `scope` attribute yields a fully wildcard scope with no conditions (`arbiter/governance/hierarchy.py:243`). This applies to contracts too (`arbiter/governance/hierarchy.py:309`).
+3. **Corrupt scope JSON.** `_maybe_json` returns the default `{}` on a parse error (`arbiter/governance/hierarchy.py:211-215`), so an unparsable `scope` becomes the same fully wildcard scope as item 2. No log line is written on that path.
+4. **Limits with non-numeric values.** A limit is skipped when the request's value is missing or is not an `int` or `float` (`arbiter/governance/models.py:76`). The loader does not check the type of the stored limit (`arbiter/governance/hierarchy.py:247-248`). A non-numeric limit compared against a numeric request value raises `TypeError` at `arbiter/governance/models.py:76`. The worker gate catches this and refuses (`arbiter/workerWrapper/constitution_gate.py:522-527`).
+5. **Empty case-law patterns.** `_matches_pattern` iterates the pattern's keys and returns True when there are none (`arbiter/governance/engine.py:681-685`). The loader substitutes `{}` for a missing or corrupt `pattern` (`arbiter/governance/hierarchy.py:346`). An entry with an empty pattern matches every request, so a PERMIT resolution skips covering-unit discovery (`arbiter/governance/engine.py:127-141`).
+6. **Non-numeric expiry.** A stored `expiryTimestamp` that is not a number becomes `None`, meaning the unit never expires (`arbiter/governance/hierarchy.py:263-267`).
+7. **Missing constitutional layers.** An unset `CONSTITUTIONAL_LAYERS_TABLE` loads an empty list with a warning (`arbiter/governance/hierarchy.py:226-232`, `arbiter/governance/hierarchy.py:429-432`). With no layers the engine skips the review (`arbiter/governance/engine.py:713-714`). A layer row without `layerId` is skipped (`arbiter/governance/hierarchy.py:366-374`).
+8. **Rules with a missing `field`.** The actual value becomes `context.get(None)`, which is `None` (`arbiter/governance/engine.py:718-721`). A `not_exists` rule written that way can never fire.
+9. **`gt` and `lt` with a non-comparable operand.** The comparison raises `TypeError` (`arbiter/governance/engine.py:732-739`). The worker gate refuses on the exception. Other callers see the exception propagate (`arbiter/governance/engine.py:121-124`).
+
+## 8. Why not Cedar
+
+Decision 1c535c96 rejected Cedar as the policy language. This section gives the reasons and the code each one rests on.
+
+Cedar fits two parts of the model: `covers()` (`arbiter/governance/models.py:64-78`) and constitutional review (`arbiter/governance/engine.py:691-766`). Both are stateless predicates over a request. The rest of the engine is not a permit/forbid decision over a single request:
+
+- **Selection.** The engine chooses one covering unit by `(-specificity, unit_id)` (`arbiter/governance/engine.py:223`). Cedar evaluates all policies and combines them, and it has no notion of a selected winner.
+- **Five decision values.** The engine's vocabulary has five values (`arbiter/governance/models.py:34-39`) and uses three of them (section 4). Cedar returns allow or deny.
+- **Composition.** The arbitration patterns depend on the contract's `conflict_resolution`, the sovereign party, state confirmation, and an escalation target (`arbiter/governance/engine.py:294-617`).
+- **Case law.** Entries are ordered by precedence and the first match short-circuits the pipeline (`arbiter/governance/engine.py:105-109`, `arbiter/governance/engine.py:126-141`).
+- **Enforcement modes.** The mode changes what the caller does with the same decision (`arbiter/supervisor/index.py:1304-1324`), and it is resolved from SSM with a fail-closed fallback (`arbiter/governance/hierarchy.py:501-599`).
+- **Reason strings.** The ledger records reason strings such as `scope_match:<unit_id>` and `constitutional_review:<layer>:invariant_violated:<field>` (`arbiter/governance/engine.py:179`, `arbiter/governance/engine.py:760-763`). Cedar diagnostics report policy ids, not these strings.
+- **Credential-scrubbed subprocess.** The gate runs in a subprocess without AWS credentials and reads a snapshot file the parent wrote (`arbiter/workerWrapper/constitution_gate.py:22-29`). A Cedar evaluator would need the same snapshot plumbing and a second runtime in the worker bundle.
