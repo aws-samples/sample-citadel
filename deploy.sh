@@ -1018,28 +1018,65 @@ deletion_gate() {
   return 1
 }
 
-# Extract HARD replacement lines from `cdk diff` output. A hard replacement is
+# Classify HARD replacement lines in `cdk diff` output. A hard replacement is
 # a column-1 "[~] ..." resource line ending in the word "replace", or any line
 # carrying cdk's "(requires replacement)" property annotation. The softer
 # "may be replaced" annotation (conditional replacement) is deliberately NOT
 # matched — it fires on ordinary property edits and would make the gate noisy.
-extract_cdk_replacements() {
-  local diff_text="$1"
+#
+# The diff is parsed as blocks: every column-1 line resets the current resource
+# type, and a "[..] AWS::X::Y ..." header sets it from its second field.
+# Indented child lines belong to the most recent header. Replacements of
+# AWS::Lambda::LayerVersion and AWS::Lambda::Version (the header line AND its
+# child "(requires replacement)" lines) are BENIGN: both types are immutable
+# and versioned, so a content change publishes a new version and CloudFormation
+# retires the old one without losing state. Everything else stays HARD.
+# Args: <hard|benign> <diff_text>
+_classify_cdk_replacements() {
+  local want="$1" diff_text="$2"
   printf '%s\n' "$diff_text" \
     | sed -E 's/\x1b\[[0-9;]*[mK]//g' \
-    | grep -E '^\[~\].* replace$|\(requires replacement\)'
+    | awk -v want="$want" '
+        /^\[/ { rtype = ""; if ($2 ~ /^AWS::/) rtype = $2 }
+        !/^\[/ && /^[^ \t]/ { rtype = "" }
+        {
+          is_repl = ($0 ~ /^\[~\].* replace$/) || ($0 ~ /\(requires replacement\)/)
+          if (!is_repl) next
+          benign = (rtype == "AWS::Lambda::LayerVersion" || rtype == "AWS::Lambda::Version")
+          if ((want == "benign") == benign) print
+        }'
+}
+
+# HARD replacement lines (gated). Output is empty when there are none.
+extract_cdk_replacements() {
+  _classify_cdk_replacements hard "$1"
+}
+
+# BENIGN immutable-version replacement lines (reported, never gated).
+extract_cdk_benign_replacements() {
+  _classify_cdk_replacements benign "$1"
 }
 
 # --- Replacement gate — sibling of deletion_gate ---
 # Args: <diff_text> <allow_replacements:true|false>
 # REFUSES (return 1) when the diff shows a HARD resource replacement and
-# --allow-replacements was not passed. A replacement deletes the old physical
+# --allow-replacements was not passed. Replacements of immutable-version types
+# (AWS::Lambda::LayerVersion, AWS::Lambda::Version) are printed as NOTE lines
+# and not counted. A replacement deletes the old physical
 # resource (the custom-named KbCollection replacement rolled back
 # citadel-services-dev on 2026-10-02), so it is gated like a deletion. Empty /
 # failed diffs are already refused by deletion_gate, which runs first.
 replacement_gate() {
   local diff_text="$1"
   local allow_replacements="${2:-false}"
+
+  local benign line
+  benign=$(extract_cdk_benign_replacements "$diff_text")
+  if [ -n "$benign" ]; then
+    while IFS= read -r line; do
+      [ -n "$line" ] && echo "NOTE (benign immutable-version replace) → ${line}" | tee -a "$DEPLOY_LOG"
+    done <<< "$benign"
+  fi
 
   local replacements
   replacements=$(extract_cdk_replacements "$diff_text")
@@ -1049,7 +1086,6 @@ replacement_gate() {
   fi
 
   err "✗ Hard replacement detected"
-  local line
   while IFS= read -r line; do
     [ -n "$line" ] && err "  REPLACE → ${line}"
   done <<< "$replacements"
@@ -1139,7 +1175,7 @@ print_usage() {
   echo "  --no-verify          Skip post-deploy health checks"
   echo "  --expect-ref <ref>   Abort unless HEAD resolves to <ref> (branch name, full or short sha)"
   echo "  --allow-deletions    Proceed even if cdk diff shows resource DELETIONS (default: refuse)"
-  echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse)"
+  echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse; Lambda layer/version replacements are not gated)"
   echo "  --allow-dirty        Proceed even if the working tree is dirty (default: refuse)"
   echo "  --allow-untracked    Proceed even if non-ignored untracked files exist (default: refuse)"
   echo "  --admin-email <addr> Admin email for initial user (overrides ADMIN_EMAIL env var)"
