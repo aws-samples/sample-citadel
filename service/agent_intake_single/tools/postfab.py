@@ -26,6 +26,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 from strands.tools import tool
 
+from region import deployment_region
 from tools import appsync_client
 from tools.appsync_client import AppSyncError
 from tools.fabricate import PLAN_KEY, SECTION_KEY, _get_existing_agents, _is_stale_active, _llm
@@ -40,7 +41,7 @@ from tools.consent import require_consent, consume_consent, ConsentRequired
 
 logger = logging.getLogger(__name__)
 
-AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
+AWS_REGION = deployment_region()
 FABRICATION_JOBS_TABLE = os.environ.get("FABRICATION_JOBS_TABLE", "")
 PROJECTS_TABLE = os.environ.get("PROJECTS_TABLE", "")
 CONVERSATIONS_TABLE = os.environ.get("CONVERSATIONS_TABLE", "")

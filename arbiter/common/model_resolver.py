@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Mapping, Optional
 
-from common.region import cross_region_prefix
+from common.region import cross_region_prefix, known_region_prefix
 from common.model_types import (
     CatalogEntry,
     InvocationMode,
@@ -68,11 +68,19 @@ def resolve_profile(
 ) -> tuple[Optional[str], ProfileScope, tuple[str, ...]]:
     """Map an entry to an inference-profile id, its scope, and any warnings.
 
-    Under strict locality only a known regional profile is acceptable;
-    otherwise a regional profile is preferred, a global profile is the next
+    Under strict locality only a known regional profile is acceptable, and a
+    region whose prefix is not recognised is rejected rather than mapped to
+    'us'; otherwise a regional profile is preferred, a global profile is the next
     fallback, and finally an id is constructed from the region prefix and the
     entry's base model id.
     """
+    if locality_mode == LocalityMode.STRICT and known_region_prefix(region) is None:
+        return (
+            None,
+            ProfileScope.NONE,
+            (f"unrecognised region '{region}' has no known regional profile prefix under strict data locality",),
+        )
+
     prefix = cross_region_prefix(region)
     regional = entry.region_profiles.get(prefix)
     global_profile = entry.region_profiles.get('global')

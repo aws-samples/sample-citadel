@@ -48,7 +48,7 @@ from typing import Any
 from common.model_resolver import resolve_model
 from common.model_types import Modality, SlotRequirements
 from common.model_mapping import model_config_from_item, catalog_from_items
-from common.region import cross_region_prefix
+from common.region import cross_region_prefix, deployment_region
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ _JUDGEABLE_DIMENSIONS = {"task_success", "groundedness_faithfulness"}
 def _bedrock_client():
     import boto3
 
-    region = os.environ.get("AWS_REGION", "us-west-2")
+    region = deployment_region()
     return boto3.client("bedrock-runtime", region_name=region)
 
 
@@ -101,7 +101,7 @@ def _ddb_resource():
 def _ssm_client():
     import boto3
 
-    region = os.environ.get("AWS_REGION", "us-west-2")
+    region = deployment_region()
     return boto3.client("ssm", region_name=region)
 
 
@@ -114,7 +114,7 @@ def _s3_client():
 def _events_client():
     import boto3
 
-    region = os.environ.get("AWS_REGION", "us-west-2")
+    region = deployment_region()
     return boto3.client("events", region_name=region)
 
 
@@ -131,7 +131,7 @@ def _resolve_judge_model():
     vars, missing/malformed DDB items) degrades to the bootstrap default,
     exactly like every other arbiter slot loader.
     """
-    region = os.environ.get("AWS_REGION", "us-west-2")
+    region = deployment_region()
     bootstrap_default = f"{cross_region_prefix(region)}.anthropic.claude-sonnet-4-6"
     try:
         config_table_name = os.environ.get("MODEL_CONFIG_TABLE")

@@ -79,7 +79,7 @@ _arbiter_dir = os.path.dirname(_supervisor_dir)
 if _arbiter_dir not in sys.path:
     sys.path.insert(0, _arbiter_dir)
 
-from common.region import cross_region_prefix
+from common.region import cross_region_prefix, deployment_region
 from model_config_loader import load_model_id
 
 # Shared usage-record schema/helpers (arbiter/common/usage.py). arbiter/ is
@@ -221,7 +221,7 @@ except ImportError as e:
         e,
     )
 
-_REGION = os.environ.get('AWS_REGION', 'us-west-2')
+_REGION = deployment_region()
 MODEL_ID = load_model_id(
     region=_REGION,
     fallback_model_id=f"{cross_region_prefix(_REGION)}.anthropic.claude-sonnet-4-6",
@@ -246,7 +246,7 @@ IDEMPOTENCY_TTL_SECONDS = 7 * 24 * 60 * 60
 
 sqs = boto3.client('sqs')
 dynamodb = boto3.resource('dynamodb')
-bedrock = boto3.client('bedrock-runtime', region_name='us-west-2')
+bedrock = boto3.client('bedrock-runtime', region_name=_REGION)
 events_client = boto3.client('events')
 
 # Circuit breaker for Bedrock API calls — shared across invocations within the same Lambda container

@@ -52,11 +52,11 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from common.agent_config_contract import agent_config_problem
-from common.region import cross_region_prefix
+from common.region import cross_region_prefix, deployment_region
 from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS
 from model_config_loader import load_model_id
 
-_REGION = os.environ.get('AWS_REGION', 'us-west-2')
+_REGION = deployment_region()
 _MODEL_PREFIX = cross_region_prefix(_REGION)
 # Configurable model selection: resolve the fabricator's model from the
 # platform model-config + catalog tables via the shared pure resolver,
@@ -776,13 +776,14 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     if you call the main entry point anything other than "handler" it will not execute.
 
     <code_template>
+    import os
     from strands import Agent, models
 
     def handler(input_param):
         \"""Clear docstring: purpose, inputs, outputs, constraints\"""
         bedrock_model = models.BedrockModel(
             model_id=FABRICATOR_MODEL_ID,
-            region_name="us-west-2"
+            region_name=os.environ["AWS_REGION"]
         )
         agent = Agent(bedrock_model, tools=[...])
         result = agent("task prompt")
@@ -874,7 +875,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
         \"""Agent that validates email addresses using custom tool\"""
         bedrock_model = models.BedrockModel(
             model_id=FABRICATOR_MODEL_ID,
-            region_name="us-west-2"
+            region_name=os.environ["AWS_REGION"]
         )
         agent = Agent(bedrock_model, tools=[validate_email])
         result = agent(f"Is this a valid email: {{email_address}}?")
@@ -978,6 +979,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
 
     <examples>
     <example_1 name="Agent Using Strands Built-in Tool">
+    import os
     from strands import Agent, models
     from strands_tools import calculator
 
@@ -991,7 +993,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
         \"""
         bedrock_model = models.BedrockModel(
             model_id=FABRICATOR_MODEL_ID,
-            region_name="us-west-2"
+            region_name=os.environ["AWS_REGION"]
         )
         agent = Agent(bedrock_model, tools=[calculator])
         result = agent(f"What is the square root of {{x}}?")
@@ -1022,7 +1024,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
         \"""
         bedrock_model = models.BedrockModel(
             model_id=FABRICATOR_MODEL_ID,
-            region_name="us-west-2"
+            region_name=os.environ["AWS_REGION"]
         )
         agent = Agent(bedrock_model, tools=[word_count])
         result = agent(f"How many words are in this text: '{{text}}'")
@@ -2413,7 +2415,7 @@ def store_tool_config_registry(
 
             # DRAFT (or any other submittable status) → submit for approval.
             # Live-oracle-verified transition (2026-08-02 scratch-record probe
-            # on bedrock-agentcore-control, us-west-2): the two-step
+            # on bedrock-agentcore-control, in the oracle's region): the two-step
             # UpdateRegistryRecordStatus(DRAFT->PENDING_APPROVAL->APPROVED)
             # sequence is REJECTED by the live service. The proven legal path
             # is SubmitRegistryRecordForApproval, which returns
@@ -2628,7 +2630,7 @@ def create_tool_fabricator(store_tool_tool=None):
     bedrock_model = models.BedrockModel(
         model_id=FABRICATOR_MODEL_ID,
         max_tokens=32768,
-        region_name="us-west-2",
+        region_name=deployment_region(),
         boto_client_config=BEDROCK_RETRY_CONFIG,
         # The fabricator is headless: per-token chunks are consumed only
         # internally by the Strands loop (user-visible progress is per-agent
@@ -2814,7 +2816,7 @@ def create_agent_fabricator(complete_task, store_agent_tool=None, *, org_id: str
     bedrock_model = models.BedrockModel(
             model_id=FABRICATOR_MODEL_ID,
             max_tokens=32768,
-            region_name="us-west-2",
+            region_name=deployment_region(),
             boto_client_config=BEDROCK_RETRY_CONFIG,
             # Headless fabricator — see create_tool_fabricator: streaming=False
             # converts unretryable mid-stream faults into pre-response faults

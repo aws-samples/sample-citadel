@@ -31,6 +31,8 @@ import logging
 import re
 from typing import Any, Callable
 
+from common.region import deployment_region
+
 logger = logging.getLogger(__name__)
 
 # Minimal required keys for a usable capability descriptor. Kept intentionally
@@ -257,7 +259,7 @@ def _invoke_model(prompt: str) -> str:
     bedrock_model = models.BedrockModel(
         model_id=FABRICATOR_MODEL_ID,
         max_tokens=8192,
-        region_name="us-west-2",
+        region_name=deployment_region(),
         boto_client_config=BEDROCK_RETRY_CONFIG,
         # Headless (no per-token consumer): streaming=False makes transient
         # model faults surface pre-response, inside BEDROCK_RETRY_CONFIG's

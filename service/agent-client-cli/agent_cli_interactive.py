@@ -12,9 +12,20 @@ import sys
 import os
 
 
+def region_from_arn(agent_arn: str) -> str:
+    """Return the region encoded in an AgentCore runtime ARN (4th field)."""
+    parts = agent_arn.split(':')
+    if len(parts) < 6 or not parts[3]:
+        raise ValueError(f"Cannot read a region from ARN {agent_arn!r}; pass --region")
+    return parts[3]
+
+
 class AgentChatSession:
-    def __init__(self, agent_arn: str, region: str = 'ap-southeast-2', session_id: str = None):
+    def __init__(self, agent_arn: str, region: str = None, session_id: str = None):
         self.agent_arn = agent_arn
+        # The runtime ARN names the region it was deployed in; use that unless
+        # the caller overrides it explicitly.
+        region = region or region_from_arn(agent_arn)
         self.region = region
         
         # Handle session ID
@@ -192,7 +203,7 @@ def main():
         epilog="""
 Example:
   python agent_cli_interactive.py \\
-    --agent-arn arn:aws:bedrock-agentcore:ap-southeast-2:123456789012:runtime/agent1_assessment-XXXXX
+    --agent-arn arn:aws:bedrock-agentcore:<region>:123456789012:runtime/agent1_assessment-XXXXX
         """
     )
     
@@ -204,8 +215,8 @@ Example:
     
     parser.add_argument(
         '--region',
-        default='ap-southeast-2',
-        help='AWS region (default: ap-southeast-2)'
+        default=None,
+        help='AWS region (default: the region in the agent ARN)'
     )
     
     args = parser.parse_args()

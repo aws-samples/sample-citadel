@@ -30,10 +30,12 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from requests import exceptions as requests_exceptions
 
+from region import deployment_region
+
 logger = logging.getLogger(__name__)
 
 APPSYNC_GRAPHQL_URL = os.environ.get("APPSYNC_GRAPHQL_URL", "")
-AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-2")
+AWS_REGION = deployment_region()
 
 # Bounded retry per the design's failure-mode table (#13): initial attempt
 # plus at most MAX_RETRIES retries, linear backoff.

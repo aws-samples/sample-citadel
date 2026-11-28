@@ -174,7 +174,9 @@ Cross-region prefixes (`arbiter/common/region.py`):
 | `ca-*` | `ca` |
 | `sa-*` | `sa` |
 | `af-*` | `af` |
-| anything else | `us` (default) |
+| anything else | `us` (default; rejected under `strict`) |
+
+**Deployment region.** The deployment region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, read by `deployment_region()` in `region.py`) is the only region Citadel calls Bedrock in. Every Bedrock and boto3 client is built from it, no code carries a literal region or a literal default, and a runtime with neither variable set fails with `RegionUnresolvedError` instead of guessing. Under `strict` a region whose prefix is not in the table above is rejected (it is not treated as `us`). `strict` is a geography-level guarantee: `eu.` and `apac.` inference profiles can route to any region in that geography, so strict keeps data inside the geography, not inside the single deployment region. A tenant that needs a different region gets its own deployment in that region.
 
 ## GraphQL API
 

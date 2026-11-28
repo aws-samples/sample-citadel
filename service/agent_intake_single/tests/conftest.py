@@ -4,6 +4,10 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+# The deployment region comes from the environment (Lambda/AgentCore always set
+# it); modules pin it at import time, so it must exist before collection.
+os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
+
 import pytest
 import request_context
 
