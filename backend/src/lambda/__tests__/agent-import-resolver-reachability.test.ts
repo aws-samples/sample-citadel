@@ -19,8 +19,8 @@
  * Mirrors agent-import-resolver-test-invoke.test.ts mocking: RegistryService,
  * auth-event, agent-discovery, events, authority-lifecycle, governance-flag and
  * the ADR resolver are mocked so the module imports cleanly and never touches
- * AWS. The probe uses global.fetch (stubbed per-test); the REAL reachability
- * probe runs (it is not mocked).
+ * AWS. The probe's SSRF-safe network calls (safeFetch / resolveAndPin) are
+ * stubbed per-test; the REAL reachability probe runs (it is not mocked).
  */
 
 // ── Mock RegistryService ────────────────────────────────────────────────
@@ -94,6 +94,15 @@ jest.mock("../adr-resolver", () => ({
   createADR: jest.fn(),
 }));
 
+// ── Mock the SSRF-safe network calls used by the reachability probe ──────
+const mockSafeFetch = jest.fn();
+const mockResolveAndPin = jest.fn();
+jest.mock("../../utils/url-safety", () => ({
+  ...jest.requireActual("../../utils/url-safety"),
+  safeFetch: (...args: unknown[]) => mockSafeFetch(...args),
+  resolveAndPin: (...args: unknown[]) => mockResolveAndPin(...args),
+}));
+
 import {
   probeImportReachability,
   handler,
@@ -156,11 +165,6 @@ function importRecord(
   };
 }
 
-const realFetch = global.fetch;
-afterAll(() => {
-  global.fetch = realFetch;
-});
-
 beforeEach(() => {
   process.env.REGISTRY_ENABLED = "true";
   process.env.REGISTRY_ID = "test-registry";
@@ -173,9 +177,13 @@ beforeEach(() => {
   mockGetResource.mockResolvedValue(importRecord());
   mockUpdateResource.mockResolvedValue(importRecord());
   // Default: a responding public endpoint.
-  global.fetch = jest
-    .fn()
-    .mockResolvedValue({ status: 200 }) as unknown as typeof fetch;
+  mockResolveAndPin.mockResolvedValue({
+    ip: "93.184.216.34",
+    servername: "agent.example.com",
+    host: "agent.example.com",
+  });
+  mockSafeFetch.mockReset();
+  mockSafeFetch.mockResolvedValue({ status: 200 });
 });
 
 // ── authorization (admin | architect only; non-privileged THROWS) ────────
@@ -252,13 +260,10 @@ describe("probeImportReachability — persists reachability to customMetadata ON
         }),
       ),
     );
-    const fetchSpy = jest.fn();
-    global.fetch = fetchSpy as unknown as typeof fetch;
-
     const result = await probeImportReachability("imp-1", adminEvent);
     expect(result.classification).toBe("unverifiable_private");
     expect(result.reachable).toBe(false);
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(mockSafeFetch).not.toHaveBeenCalled();
     const [, , update] = mockUpdateResource.mock.calls[0] as [
       string,
       string,
@@ -284,9 +289,7 @@ describe("probeImportReachability — best-effort", () => {
   beforeEach(() => mockIsAdminFromEvent.mockReturnValue(true));
 
   it("a thrown fetch yields an unreachable result (no handler throw) and still persists", async () => {
-    global.fetch = jest
-      .fn()
-      .mockRejectedValue(new Error("ECONNRESET")) as unknown as typeof fetch;
+    mockSafeFetch.mockRejectedValue(new Error("ECONNRESET"));
     const result = await probeImportReachability("imp-1", adminEvent);
     expect(result.reachable).toBe(false);
     expect(result.classification).toBe("unreachable");

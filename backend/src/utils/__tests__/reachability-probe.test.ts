@@ -15,11 +15,34 @@
  *     hanging endpoint cannot stall the Lambda.
  */
 import { classifyEndpointHost, probeReachability } from "../reachability-probe";
+import { UrlRejectedError } from "../url-safety";
+import type { SafeFetchTransport, SafeResponse } from "../url-safety";
+
+const publicLookup = jest.fn(async () => ["93.184.216.34"]);
+
+function okTransport(status = 200): jest.Mock {
+  return jest.fn(async (): Promise<SafeResponse> => ({
+    status,
+    headers: {},
+    body: Buffer.from("SECRET-BODY"),
+  }));
+}
+
+beforeEach(() => {
+  publicLookup.mockClear();
+});
 
 describe("classifyEndpointHost", () => {
   it.each([
     "https://10.0.0.5/x", // 10.0.0.0/8
     "https://10.255.255.255",
+    "https://0.0.0.0", // 0/8 "this network"
+    "https://100.64.0.1", // 100.64/10 carrier-grade NAT
+    "https://224.0.0.1", // multicast
+    "https://[fd00::1]/", // IPv6 ULA fc00::/7
+    "https://[fe80::1]/", // IPv6 link-local
+    "https://[::ffff:127.0.0.1]/", // IPv4-mapped loopback
+    "https://[::]/", // unspecified
     "https://172.16.0.1/y", // 172.16.0.0/12 lower bound
     "https://172.31.255.254",
     "https://192.168.1.1", // 192.168.0.0/16
@@ -49,104 +72,172 @@ describe("classifyEndpointHost", () => {
 
 describe("probeReachability — classification rules", () => {
   it("public + any HTTP response (even non-2xx) -> reachable", async () => {
-    const fetchFn = jest.fn().mockResolvedValue({ status: 503 });
+    const transport = okTransport(503);
     const result = await probeReachability("https://public.example.com", {
-      fetchFn,
+      lookup: publicLookup,
+      transport,
     });
     expect(result.reachable).toBe(true);
     expect(result.classification).toBe("reachable");
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(result.detail).toBe("HTTP 503");
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  it("issues a bounded GET (method GET + an AbortSignal)", async () => {
-    const fetchFn = jest.fn().mockResolvedValue({ status: 204 });
-    await probeReachability("https://public.example.com", { fetchFn });
-    const [, init] = fetchFn.mock.calls[0] as [
-      unknown,
-      { method?: string; signal?: AbortSignal },
+  it("issues a plain GET through the injected transport with a bounded timeout", async () => {
+    const transport = okTransport(204);
+    await probeReachability("https://public.example.com", {
+      lookup: publicLookup,
+      transport,
+      timeoutMs: 1234,
+    });
+    const [url, init, deps] = transport.mock.calls[0] as unknown as [
+      string,
+      { method?: string },
+      { timeoutMs?: number },
     ];
+    expect(url).toBe("https://public.example.com/");
     expect(init.method).toBe("GET");
-    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(deps.timeoutMs).toBe(1234);
   });
 
-  it("does NOT read the response body (no body/secret exfiltration)", async () => {
-    const textSpy = jest.fn();
-    const fetchFn = jest.fn().mockResolvedValue({ status: 200, text: textSpy });
-    await probeReachability("https://public.example.com", { fetchFn });
-    expect(textSpy).not.toHaveBeenCalled();
+  it("never returns response body content", async () => {
+    const result = await probeReachability("https://public.example.com", {
+      lookup: publicLookup,
+      transport: okTransport(200),
+    });
+    expect(JSON.stringify(result)).not.toContain("SECRET-BODY");
   });
 
   it("public + network error -> unreachable (never throws)", async () => {
-    const fetchFn = jest.fn().mockRejectedValue(new Error("ECONNREFUSED"));
+    const transport = jest
+      .fn()
+      .mockRejectedValue(new Error("ECONNREFUSED")) as jest.Mock &
+      SafeFetchTransport;
     const result = await probeReachability("https://public.example.com", {
-      fetchFn,
+      lookup: publicLookup,
+      transport,
     });
     expect(result.reachable).toBe(false);
     expect(result.classification).toBe("unreachable");
-    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(result.detail).toBe("ECONNREFUSED");
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
-  it("public + hanging endpoint -> AbortController fires -> unreachable (does not hang)", async () => {
-    // A fetch that NEVER settles on its own; it only rejects when its signal
-    // aborts. With an unbounded implementation this test would hit the Jest
-    // timeout and FAIL — proving the AbortController bound.
-    const hangingFetch = jest.fn(
-      (_input: unknown, init?: { signal?: AbortSignal }) =>
-        new Promise<{ status: number }>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
-            const e = new Error("The operation was aborted");
-            e.name = "AbortError";
-            reject(e);
-          });
-        }),
-    );
-    const result = await probeReachability("https://public.example.com/slow", {
-      timeoutMs: 10,
-      fetchFn: hangingFetch as unknown as typeof fetch,
+  it("a refused redirect -> unreachable with the rejection message", async () => {
+    const transport = jest
+      .fn()
+      .mockRejectedValue(new UrlRejectedError("redirect refused"));
+    const result = await probeReachability("https://public.example.com", {
+      lookup: publicLookup,
+      transport,
     });
     expect(result.reachable).toBe(false);
     expect(result.classification).toBe("unreachable");
-    const [, init] = hangingFetch.mock.calls[0] as [
-      unknown,
-      { signal?: AbortSignal },
-    ];
-    expect(init.signal).toBeInstanceOf(AbortSignal);
-    expect(init.signal!.aborted).toBe(true);
   });
 
-  it("private host -> unverifiable_private WITHOUT calling fetch", async () => {
-    const fetchFn = jest.fn();
+  it("a response whose body exceeds the cap is still reachable (a response was received)", async () => {
+    const transport = jest
+      .fn()
+      .mockRejectedValue(
+        new UrlRejectedError("response body exceeds max size"),
+      );
+    const result = await probeReachability("https://public.example.com", {
+      lookup: publicLookup,
+      transport,
+    });
+    expect(result.reachable).toBe(true);
+    expect(result.classification).toBe("reachable");
+  });
+
+  it("private host -> unverifiable_private WITHOUT calling the transport", async () => {
+    const transport = okTransport();
     const result = await probeReachability("https://10.1.2.3/invoke", {
-      fetchFn: fetchFn as unknown as typeof fetch,
+      lookup: publicLookup,
+      transport,
     });
     expect(result.reachable).toBe(false);
     expect(result.classification).toBe("unverifiable_private");
     expect(result.detail).toMatch(/VPC|PrivateLink|out of scope/i);
-    expect(fetchFn).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "https://[fd00::1]/",
+    "https://100.64.0.1/",
+    "https://0.0.0.0/",
+    "https://[::ffff:127.0.0.1]/",
+  ])(
+    "non-RFC1918 internal literal %s -> unverifiable_private WITHOUT a request",
+    async (url) => {
+      const transport = okTransport();
+      const result = await probeReachability(url, {
+        lookup: publicLookup,
+        transport,
+      });
+      expect(result.classification).toBe("unverifiable_private");
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a public hostname that resolves to a loopback address -> unverifiable_private, transport never called", async () => {
+    const transport = okTransport();
+    const lookup = jest.fn(async () => ["127.0.0.1"]);
+    const result = await probeReachability("https://rebind.example.com", {
+      lookup,
+      transport,
+    });
+    expect(result.classification).toBe("unverifiable_private");
+    expect(lookup).toHaveBeenCalledWith("rebind.example.com");
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("a hostname with any private address among several -> unverifiable_private", async () => {
+    const transport = okTransport();
+    const lookup = jest.fn(async () => ["93.184.216.34", "10.0.0.7"]);
+    const result = await probeReachability("https://mixed.example.com", {
+      lookup,
+      transport,
+    });
+    expect(result.classification).toBe("unverifiable_private");
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("plain http:// endpoint is not probed -> unverifiable_private", async () => {
+    const transport = okTransport();
+    const result = await probeReachability("http://public.example.com", {
+      lookup: publicLookup,
+      transport,
+    });
+    expect(result.reachable).toBe(false);
+    expect(result.classification).toBe("unverifiable_private");
+    expect(result.detail).toMatch(/plain-HTTP/);
+    expect(transport).not.toHaveBeenCalled();
   });
 
   it.each([undefined, "", "   "])(
-    "missing endpoint (%p) -> no_endpoint WITHOUT calling fetch",
+    "missing endpoint (%p) -> no_endpoint WITHOUT a request",
     async (bad) => {
-      const fetchFn = jest.fn();
+      const transport = okTransport();
       const result = await probeReachability(bad as unknown as string, {
-        fetchFn: fetchFn as unknown as typeof fetch,
+        lookup: publicLookup,
+        transport,
       });
       expect(result.reachable).toBe(false);
       expect(result.classification).toBe("no_endpoint");
-      expect(fetchFn).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
     },
   );
 
   it.each(["not a url", "ftp://x", "arn:aws:lambda:us-east-1:1:function:f"])(
-    "invalid / non-http endpoint (%s) -> no_endpoint WITHOUT calling fetch",
+    "invalid / non-http endpoint (%s) -> no_endpoint WITHOUT a request",
     async (bad) => {
-      const fetchFn = jest.fn();
+      const transport = okTransport();
       const result = await probeReachability(bad, {
-        fetchFn: fetchFn as unknown as typeof fetch,
+        lookup: publicLookup,
+        transport,
       });
       expect(result.classification).toBe("no_endpoint");
-      expect(fetchFn).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
     },
   );
 });
