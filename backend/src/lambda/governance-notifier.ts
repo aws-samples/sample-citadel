@@ -380,6 +380,48 @@ async function emitOutcomeWriteFailureMetric(
   }
 }
 
+/**
+ * Count a denied event that was deliberately not delivered
+ * (`NotifierDeniedEventSkipped`). Best-effort like the sibling metric above:
+ * a failure to emit is logged, never thrown, so it cannot make EventBridge
+ * retry an event that is correctly dropped.
+ */
+async function emitDeniedEventSkippedMetric(
+  detailType: string,
+  eventId: string,
+): Promise<void> {
+  try {
+    await cwClient().send(
+      new PutMetricDataCommand({
+        Namespace: "Citadel/Governance",
+        MetricData: [
+          {
+            MetricName: "NotifierDeniedEventSkipped",
+            Value: 1,
+            Unit: "Count",
+            Dimensions: [
+              {
+                Name: "Environment",
+                Value: process.env.ENVIRONMENT || "unknown",
+              },
+            ],
+          },
+        ],
+      }),
+    );
+  } catch (metricErr) {
+    console.error(
+      "governance-notifier: failed to emit NotifierDeniedEventSkipped metric",
+      {
+        detailType,
+        eventId,
+        error:
+          metricErr instanceof Error ? metricErr.message : String(metricErr),
+      },
+    );
+  }
+}
+
 export const handler = async (
   event: EventBridgeEvent<string, unknown>,
 ): Promise<{ statusCode: number; body: string }> => {
@@ -416,6 +458,36 @@ export const handler = async (
   }
 
   const detailObj = (event.detail ?? {}) as Record<string, unknown>;
+
+  // A refused attempt (authResult DENIED, e.g. specification.rejected from a
+  // caller without spec:approve) is not a governance change: relaying it would
+  // announce a rejection that never happened, over the WS fanout and, for a
+  // CRITICAL type, as an SNS page. Log and count it instead. Absent or any
+  // other authResult is delivered unchanged (in-flight pre-fix events carry
+  // none). No outcome row: nothing was delivered.
+  if (detailObj.authResult === "DENIED") {
+    console.log(
+      JSON.stringify({
+        level: "info",
+        message:
+          "governance-notifier: skipping delivery of denied governance event",
+        detailType,
+        eventId: event.id,
+        authResult: "DENIED",
+        ...logFields(carried),
+      }),
+    );
+    await emitDeniedEventSkippedMetric(detailType, event.id);
+    return {
+      statusCode: 200,
+      body: JSON.stringify({
+        skipped: true,
+        reason: "authResult DENIED",
+        detailType,
+      }),
+    };
+  }
+
   const input: GovernanceEventInput = {
     detailType,
     source: event.source,

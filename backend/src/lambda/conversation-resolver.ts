@@ -187,9 +187,15 @@ async function findByClientMessageId(
  * rule independently, so this is the resolver-side half and runs before the
  * message is stored or any event is published.
  *
- * Inert when REGISTRY_ID is unset. A record that is absent or has no
- * invocation block is a legacy agent and is left to the consumer, and a
- * Registry read failure does not block chat (the consumer re-checks).
+ * Inert when REGISTRY_ID is unset (the stack always supplies it). A record
+ * that is absent or has no invocation block is a legacy agent and is left to
+ * the consumer. The read FAILS CLOSED: when the Registry cannot be read
+ * (throttling, access denied, 5xx, network) the message is refused, because
+ * the agent's organization is unknown and allowing it would let a client reach
+ * another tenant's imported agent. Only answers that show the id is not an
+ * imported registry agent are let through: a record that is not an agent
+ * (TypeMismatchError) and an id that is not a valid record id
+ * (ValidationException).
  */
 async function assertAgentOrgAccess(
   projectId: string,
@@ -213,11 +219,13 @@ async function assertAgentOrgAccess(
     if (!meta.invocation) return;
     recordOrgId = meta.orgId;
   } catch (error) {
-    console.error("agent org check: registry read failed; not blocking", {
+    if (isNotARegistryAgentError(error)) return;
+    console.error("agent org check: registry read failed; refusing message", {
+      projectId,
       agentId,
       error: error instanceof Error ? error.message : String(error),
     });
-    return;
+    throw new Error("Agent is not available to this project's organization");
   }
 
   const projectOrg = await lookupProjectOrganization(projectId);
@@ -232,6 +240,18 @@ async function assertAgentOrgAccess(
     });
     throw new Error("Agent is not available to this project's organization");
   }
+}
+
+/**
+ * True when a Registry read error means "this id is not an imported registry
+ * agent" rather than "the Registry could not be read". getResource throws
+ * TypeMismatchError for a record that is not an agent, and the service
+ * rejects an id that is not a valid record id with ValidationException; both
+ * are legacy agents the consumer handles.
+ */
+function isNotARegistryAgentError(error: unknown): boolean {
+  const name = (error as { name?: string } | null | undefined)?.name;
+  return name === "TypeMismatchError" || name === "ValidationException";
 }
 
 /** The project's organization, read server-side (undefined when unknown). */
