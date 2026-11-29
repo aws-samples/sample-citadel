@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -251,7 +252,7 @@ function requireArchitectOrAdmin(
 }
 
 export const handler = async (event: FabricatorRequestResolverEvent) => {
-  console.log("Event:", JSON.stringify(event, null, 2));
+  console.log("Event:", JSON.stringify(summarizeAppSyncEvent(event)));
 
   const fieldName = event.info.fieldName;
   const requestedBy = extractRequestedBy(event);

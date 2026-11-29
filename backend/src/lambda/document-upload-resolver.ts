@@ -9,6 +9,7 @@
  * unavailable (or not yet wired in this env).
  */
 
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { AppSyncResolverHandler } from "aws-lambda";
 import {
   S3Client,
@@ -361,7 +362,7 @@ export const handler: AppSyncResolverHandler<
 > = async (event) => {
   console.log(
     "Document upload resolver event:",
-    JSON.stringify(event, null, 2),
+    JSON.stringify(summarizeAppSyncEvent(event)),
   );
 
   const { info, arguments: args, identity } = event;

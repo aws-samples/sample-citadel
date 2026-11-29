@@ -46,6 +46,7 @@ import {
   deriveRoles,
 } from "../utils/auth-event";
 import { hasPermission } from "../utils/auth";
+import { redactAuth } from "../utils/redact-auth";
 import {
   provisionCredentialProvider,
   deprovisionCredentialProvider,
@@ -323,7 +324,10 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
     return sanitized;
   };
 
-  return sanitizeObject(event);
+  // Field-name redaction above covers integration credentials; redactAuth
+  // additionally masks the caller's bearer token (request.headers.authorization)
+  // and any JWT/Bearer-shaped value.
+  return redactAuth(sanitizeObject(event));
 }
 
 /**

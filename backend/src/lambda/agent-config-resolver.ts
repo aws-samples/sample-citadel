@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -285,7 +286,7 @@ export const handler = async (
   event: AgentConfigResolverEvent,
   context?: LambdaContextLike,
 ) => {
-  console.log("Event:", JSON.stringify(event, null, 2));
+  console.log("Event:", JSON.stringify(summarizeAppSyncEvent(event)));
 
   const fieldName = event.info.fieldName;
 
