@@ -1227,6 +1227,42 @@ def _validate_basename(basename: str) -> str:
     return basename
 
 
+def _resolve_job_file(file_path, job_dir):
+    """Return the real path of a regular, non-symlink file inside *job_dir*.
+
+    The upload tools take a model-chosen ``file_path``. Only files the job
+    itself wrote under its job directory (see ``write_job_file``) may be read
+    and uploaded; anything else (traversal, absolute paths elsewhere,
+    ``/proc/self/environ``, symlinks, directories, devices) raises
+    ``ValueError``. Relative paths are taken relative to *job_dir*, matching
+    ``write_job_file``. Messages never include file contents.
+    """
+    import stat as _stat
+
+    if not isinstance(file_path, str) or not file_path:
+        raise ValueError("file_path must be a non-empty string")
+    if "\x00" in file_path:
+        raise ValueError("file_path must not contain NUL bytes")
+
+    job_root = os.path.realpath(job_dir)
+    candidate = os.path.join(job_root, file_path)  # absolute file_path wins
+    real = os.path.realpath(candidate)
+    if os.path.commonpath([job_root, real]) != job_root or real == job_root:
+        raise ValueError(
+            f"Upload refused: {file_path!r} is not inside the job directory"
+        )
+    try:
+        # lstat on the unresolved path: a symlink at the final component is
+        # refused even when it points at another file inside the job dir.
+        if _stat.S_ISLNK(os.lstat(os.path.normpath(candidate)).st_mode):
+            raise ValueError(f"Upload refused: {file_path!r} is a symlink")
+        if not _stat.S_ISREG(os.lstat(real).st_mode):
+            raise ValueError(f"Upload refused: {file_path!r} is not a regular file")
+    except OSError:
+        raise ValueError(f"Upload refused: {file_path!r} is not readable") from None
+    return real
+
+
 def upload_to_s3(file_path, folder, record_id=None):
     """Upload a file to S3 under a tenant-scoped key.
 
@@ -1259,18 +1295,25 @@ def upload_to_s3(file_path, folder, record_id=None):
         raise ValueError("AGENT_BUCKET_NAME environment variable is not set")
 
     s3 = boto3.client('s3')
-    print(f"storing {file_path}")
+    print(f"storing {file_path!r}")
 
-    filename = os.path.basename(file_path)
-    basename = _validate_basename(filename)
+    # Confine to a regular file the job wrote under its own job directory.
+    real_path = _resolve_job_file(file_path, _JOB_DIR)
+    basename = _validate_basename(os.path.basename(real_path))
 
-    # Compute SHA-256 digest of the file content.
+    # Read once so the hash, the validation and the upload see the same bytes.
+    with open(real_path, "rb") as fh:
+        body = fh.read()
+
+    # Re-validate the content: the file may have changed since write_job_file.
+    try:
+        source = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("Upload refused: file is not valid UTF-8 source") from None
+    validate_generated_code(source)
+
     import hashlib
-    sha256 = hashlib.sha256()
-    with open(file_path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(8192), b""):
-            sha256.update(chunk)
-    code_sha256 = sha256.hexdigest()
+    code_sha256 = hashlib.sha256(body).hexdigest()
 
     # Key layout: prefer tenant-scoped from ContextVars, then record-scoped,
     # then legacy flat.
@@ -1282,10 +1325,6 @@ def upload_to_s3(file_path, folder, record_id=None):
         s3_key = f"{folder}/{record_id}/{basename}"
     else:
         s3_key = f"{folder}/{basename}"
-
-    # Read the file content for put_object.
-    with open(file_path, "rb") as fh:
-        body = fh.read()
 
     s3.put_object(
         Bucket=bucket_name,
