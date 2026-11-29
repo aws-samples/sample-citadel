@@ -127,6 +127,30 @@ The cutoff is read from `/citadel/governance/effective_at/{ENVIRONMENT}` (`arbit
 
 The resolver returns `None` for an unset environment, a missing parameter, an empty value, or `__EMPTY__` (`arbiter/governance/hierarchy.py:644-646`, `arbiter/governance/hierarchy.py:668-669`, `arbiter/governance/hierarchy.py:676-677`). It returns the sentinel when the read fails or the value is invalid and no last known good value exists (`arbiter/governance/hierarchy.py:687`). The rule is mirrored in the TypeScript helper, and the shared region is hash-guarded (`arbiter/governance/grandfathering.py:67-72`).
 
+### 5.3 Per-organisation mode
+
+An organisation can carry its own enforcement mode, which can only tighten the deployment mode. The admin-only mutation `setOrganizationEnforcementMode(orgId, mode)` (`backend/src/lambda/organization-resolver.ts:198`, `backend/src/lambda/organization-resolver.ts:799`) writes two optional attributes on the organisation row, exposed as `Organization.enforcementMode` and `Organization.enforcementEffectiveAt`.
+
+Rules:
+
+- The effective mode is the stricter of the deployment mode and the org override, ordered `permissive` < `shadow` < `strict`. An unset, unknown or weaker override changes nothing (`backend/src/utils/governance-flag.ts:278`, `arbiter/governance/hierarchy.py:732`).
+- The org cutoff `enforcementEffectiveAt` is written with `if_not_exists` the first time the mode becomes `shadow` or `strict`. It is never moved afterwards. Setting `permissive`, or passing a null mode to clear the override, leaves the cutoff in place.
+- The effective grandfathering cutoff is the earliest non-null of the deployment and org cutoffs. An earlier cutoff grandfathers fewer subjects, so the org can only tighten. An unresolved deployment cutoff stays unresolved (`backend/src/utils/governance-flag.ts:307`, `arbiter/governance/hierarchy.py:761`).
+- Any failure reading the org row (unset table, DynamoDB error, missing or non-org row, invalid stored value) yields the deployment value. Reads go through a per-org cache of 60 seconds, and a failed read is retried after 30 seconds (`backend/src/utils/governance-flag.ts:431`, `backend/src/utils/governance-flag.ts:447`, `backend/src/utils/governance-flag.ts:463`).
+- Both runtimes are pinned to one table, `backend/test/fixtures/governance-org-mode-parity.json`, read by `backend/test/governance-org-mode-parity.test.ts` and `arbiter/governance/__tests__/test_hierarchy_org_mode.py`.
+
+TypeScript consumers that hold the caller's org name use the override: tag-policy enforcement (`backend/src/lambda/tag-policy-check.ts:229`), the import-time attestation stamp (`backend/src/lambda/agent-import-resolver.ts:1357`) and the import activation gate (`backend/src/lambda/agent-config-resolver.ts:978`). These stay on the deployment mode:
+
+- The trust-path attestation mismatch check in `agent-config-resolver.ts`: no org is in scope on that call path.
+- `app-publish-handler.ts`: the approval gate reads the mode before the app's `orgId` is threaded to it.
+- `registry-agent-record-resolver.ts`: its Lambda has no `ORGANIZATIONS_TABLE` variable or read grant.
+- `environment-release-pointer-resolver.ts` and `governance-ui-resolver.ts`: the mode is a property of the environment there, and the UI reports the deployment mode.
+- Grandfathering reads (`is-grandfathered.ts`, the `project-resolver.ts` bypass telemetry): `resolveEffectiveAtForOrg` exists but no consumer calls it yet.
+
+The arbiter has the pure functions and an optional supplier on `_resolve_enforcement_mode` and `_resolve_effective_at`. It does not read the organisation row: nothing supplies the override, so arbiter enforcement is unchanged. Wiring the parent or snapshot is slice 2.
+
+The mutation does not write a ledger row yet. A TODO in `setOrganizationEnforcementMode` points at the ledger writer in `feat/ledger-audit-rows-for-approvals-and-intake`.
+
 ## 6. Ledger evidence contract
 
 The worker constitution gate runs the same engine and state loader as the supervisor, on each tool dispatch (`arbiter/workerWrapper/constitution_gate.py:1-8`). It builds a request with `action_type='invoke_tool'` and target `tool:<name>` (`arbiter/workerWrapper/constitution_gate.py:510-519`). It supplies two evidence fields (`arbiter/workerWrapper/constitution_gate.py:464-471`):

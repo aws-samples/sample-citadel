@@ -50,7 +50,7 @@ import { probeReachability } from "../utils/reachability-probe";
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventTypes } from "../utils/events";
 import { grantFabricatorAuthority } from "./registry-agent-authority-lifecycle";
-import { getGovernanceEnforce } from "../utils/governance-flag";
+import { resolveEnforcementModeForOrgName } from "../utils/governance-flag";
 import {
   storeAgentInvocationSecret,
   getAgentInvocationSecret,
@@ -1351,7 +1351,11 @@ export async function importAgent(
   const buildStampedCustomMetadata = async (
     adrId?: string,
   ): Promise<string> => {
-    const enforcementMode = await getGovernanceEnforce(
+    // Deployment mode tightened by the importing org's override (`orgId`
+    // is the caller's org name); an org read failure yields the deployment
+    // mode.
+    const enforcementMode = await resolveEnforcementModeForOrgName(
+      orgId,
       process.env.ENVIRONMENT || "unknown",
     );
     const governanceAttestation: NonNullable<

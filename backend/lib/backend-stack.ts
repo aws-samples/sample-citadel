@@ -3081,6 +3081,17 @@ export class BackendStack extends cdk.Stack {
       responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
     });
 
+    // Admin-only per-organisation governance enforcement mode override.
+    organizationLambdaDataSource.createResolver(
+      "SetOrganizationEnforcementModeResolver",
+      {
+        typeName: "Mutation",
+        fieldName: "setOrganizationEnforcementMode",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
     // NOTE: GetPlatformAlarmsResolver moved to CitadelTelemetryStack (wired
     // cross-stack via addPlatformHealthResolver() below).
 

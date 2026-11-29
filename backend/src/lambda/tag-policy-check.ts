@@ -21,7 +21,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { emitMetrics } from "../utils/emf";
 import {
-  getGovernanceEnforce,
+  resolveEnforcementModeForOrgName,
   type GovernanceEnforce,
 } from "../utils/governance-flag";
 import {
@@ -223,7 +223,13 @@ export async function enforceTagPolicy(
   const { orgId, tags, action, subjectId } = input;
   const env = input.event?.env ?? process.env.ENVIRONMENT ?? "dev";
 
-  const mode: GovernanceEnforce = await getGovernanceEnforce(env);
+  // Deployment mode, tightened by the caller's organisation override (the
+  // `orgId` here is the org NAME). An org read failure yields the
+  // deployment mode.
+  const mode: GovernanceEnforce = await resolveEnforcementModeForOrgName(
+    orgId,
+    env,
+  );
 
   // If mode is permissive, skip enforcement entirely (no DynamoDB read)
   if (mode === "permissive") {

@@ -1888,6 +1888,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "gate). See ADDITION_ALLOWLIST entry " +
       "AgenticAIApiOnAppStatusChangeSubscriptionAuthorizerResolver27AF0234.",
   },
+  {
+    logicalId: "Mutation.setOrganizationEnforcementMode",
+    justification:
+      "Decision 5e1498bc: see ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1.",
+  },
 ];
 
 /**
@@ -2316,6 +2322,13 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
     justification:
       "CIT-253: Subscription.onAppStatusChange resolver in " +
       "citadel-backend-dev.",
+  },
+  {
+    logicalId: "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1",
+    justification:
+      "Decision 5e1498bc: per-organisation governance enforcement mode — " +
+      "Mutation.setOrganizationEnforcementMode resolver on the existing " +
+      "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
   },
 ];
 

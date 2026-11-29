@@ -43,6 +43,7 @@ const ADMIN_GATED_OPS: Record<string, { fn: string }> = {
   createOrganization: { fn: "createOrganization" },
   deleteOrganization: { fn: "deleteOrganization" },
   updateTagPolicy: { fn: "updateTagPolicy" },
+  setOrganizationEnforcementMode: { fn: "setOrganizationEnforcementMode" },
 };
 
 /**
