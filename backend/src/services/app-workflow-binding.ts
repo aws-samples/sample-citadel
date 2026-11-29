@@ -29,6 +29,16 @@
  * - The failure is NOT thrown to the caller — the bind/unbind mutation
  *   succeeds from the caller's perspective.
  *
+ * ## Tenancy
+ *
+ * A workflow can only be bound to an app in the SAME organisation:
+ * the workflow row must exist and its orgId must equal the app's #META
+ * orgId. The pre-check denies with CrossOrgAccessError (the same error for
+ * a missing and a foreign workflow, so the id space is not an existence
+ * oracle) and the TransactWrite condition re-asserts both
+ * (attribute_exists + org equality) so a skipped pre-check or a race can
+ * neither bind across orgs nor upsert a stub workflow row.
+ *
  * ## 1:1 binding
  *
  * A workflow can be bound to at most one app. The TransactWrite's condition
@@ -46,6 +56,7 @@ import {
   CloudWatchClient,
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
+import { CrossOrgAccessError } from "../utils/auth-event";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -239,8 +250,12 @@ export async function bind(
   //    case where the caller forgot the workflow is already bound elsewhere.
   //    If the GetCommand fails (e.g. DDB not fully mocked), fall through
   //    and let the TransactWrite condition enforce the 1:1 rule.
+  let workflow: Record<string, unknown> | undefined;
+  // True only when the workflow read succeeded, so a missing row can be
+  // told apart from a failed read (the latter defers to the TransactWrite
+  // condition, which also enforces existence and org equality).
+  let workflowRead = false;
   if (!opts?.skipWorkflowPreCheck) {
-    let workflow: Record<string, unknown> | undefined;
     try {
       const wfResult = await deps.docClient.send(
         new GetCommand({
@@ -249,21 +264,9 @@ export async function bind(
         }),
       );
       workflow = wfResult.Item as Record<string, unknown> | undefined;
+      workflowRead = true;
     } catch {
       // Fall through — the TransactWrite condition will enforce 1:1.
-    }
-    if (workflow) {
-      if (
-        workflow.appId &&
-        workflow.appId !== appId &&
-        workflow.appId !== "" &&
-        workflow.appId !== "undefined"
-      ) {
-        await emitMetric(deps.cloudwatch, "BindingConflict", [
-          { Name: "AppId", Value: appId },
-        ]);
-        throw new Error("Workflow is already bound to another app");
-      }
     }
   }
 
@@ -284,6 +287,46 @@ export async function bind(
     throw new Error("App not found");
   }
 
+  // Tenancy: the app's organisation is the only org a workflow may be bound
+  // within. An app row without an orgId fails closed.
+  const appOrgId =
+    typeof appMeta.orgId === "string" && appMeta.orgId !== ""
+      ? appMeta.orgId
+      : undefined;
+  const refusal = (reason: string): CrossOrgAccessError => {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        msg: "bind: refusing cross-organisation or unknown workflow binding",
+        reason,
+        appId,
+        workflowId,
+        userId: ctx.userId,
+      }),
+    );
+    return new CrossOrgAccessError();
+  };
+  if (!appOrgId) throw refusal("app-without-org");
+  if (workflowRead) {
+    if (!workflow) throw refusal("workflow-not-found");
+    if (workflow.orgId !== appOrgId) throw refusal("workflow-org-mismatch");
+  }
+
+  // 1:1 pre-check. Runs AFTER the tenancy gate so the "already bound"
+  // answer is never given for a workflow outside the app's organisation.
+  if (
+    workflow &&
+    workflow.appId &&
+    workflow.appId !== appId &&
+    workflow.appId !== "" &&
+    workflow.appId !== "undefined"
+  ) {
+    await emitMetric(deps.cloudwatch, "BindingConflict", [
+      { Name: "AppId", Value: appId },
+    ]);
+    throw new Error("Workflow is already bound to another app");
+  }
+
   const existingIds: string[] = (appMeta.workflowIds as string[]) || [];
   if (existingIds.includes(workflowId)) {
     // Already bound to THIS app — idempotent no-op.
@@ -302,13 +345,19 @@ export async function bind(
               TableName: deps.workflowsTable,
               Key: { workflowId },
               UpdateExpression: "SET #appId = :appId, #updatedAt = :now",
+              // attribute_exists stops UpdateItem from upserting a stub row
+              // for an unknown workflowId; the org term keeps the bind inside
+              // the app's organisation even if the pre-check was skipped.
               ConditionExpression:
-                "attribute_not_exists(#appId) OR #appId = :appId OR #appId = :empty OR #appId = :undef",
+                "attribute_exists(#wfId) AND #orgId = :appOrg AND (attribute_not_exists(#appId) OR #appId = :appId OR #appId = :empty OR #appId = :undef)",
               ExpressionAttributeNames: {
+                "#wfId": "workflowId",
+                "#orgId": "orgId",
                 "#appId": "appId",
                 "#updatedAt": "updatedAt",
               },
               ExpressionAttributeValues: {
+                ":appOrg": appOrgId,
                 ":appId": appId,
                 ":empty": "",
                 ":undef": "undefined",

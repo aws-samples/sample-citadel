@@ -134,6 +134,8 @@ function recordWithInvocation(invocation: Record<string, unknown> | undefined) {
     categories: [],
     icon: "",
     state: "active",
+    // Same org as the project row served by the Dynamo mock below.
+    orgId: "test-org",
   };
   if (invocation) meta.invocation = invocation;
   return {

@@ -2633,5 +2633,64 @@ describe("workflow-resolver", () => {
       ).rejects.toThrow(/Access denied/i);
       expect(ddbMock.commandCalls(BatchGetCommand)).toHaveLength(0);
     });
+
+    test("non-admin caller never receives a workflow row from another org or without an orgId", async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          appId: "app-1",
+          orgId: "org-1",
+          name: "My App",
+          workflowIds: ["wf-own", "wf-foreign", "wf-unstamped"],
+          version: 1,
+        },
+      });
+      ddbMock.on(BatchGetCommand).resolves({
+        Responses: {
+          "citadel-workflows-test": [
+            { workflowId: "wf-own", orgId: "org-1", name: "Own" },
+            { workflowId: "wf-foreign", orgId: "org-2", name: "Foreign" },
+            { workflowId: "wf-unstamped", name: "Unstamped" },
+          ],
+        },
+      });
+
+      const result = await invoke<Record<string, unknown>[]>(
+        makeEvent("listAppWorkflows", { appId: "app-1" }),
+      );
+
+      expect(result.map((w) => w.workflowId)).toEqual(["wf-own"]);
+    });
+
+    test("admin caller still receives every listed workflow row", async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          appId: "app-1",
+          orgId: "org-1",
+          name: "My App",
+          workflowIds: ["wf-own", "wf-foreign"],
+          version: 1,
+        },
+      });
+      ddbMock.on(BatchGetCommand).resolves({
+        Responses: {
+          "citadel-workflows-test": [
+            { workflowId: "wf-own", orgId: "org-1", name: "Own" },
+            { workflowId: "wf-foreign", orgId: "org-2", name: "Foreign" },
+          ],
+        },
+      });
+      const adminEvent = {
+        info: { fieldName: "listAppWorkflows" },
+        arguments: { appId: "app-1" },
+        identity: {
+          sub: "admin-1",
+          claims: { sub: "admin-1", "cognito:groups": ["admin"] },
+        },
+      } as unknown as HandlerEvent;
+
+      const result = await invoke<Record<string, unknown>[]>(adminEvent);
+
+      expect(result).toHaveLength(2);
+    });
   });
 });

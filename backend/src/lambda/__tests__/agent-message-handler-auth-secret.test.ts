@@ -50,6 +50,7 @@ jest.mock("@aws-sdk/client-dynamodb", () => ({
 jest.mock("@aws-sdk/lib-dynamodb", () => ({
   DynamoDBDocumentClient: { from: jest.fn(() => ({ send: mockDynamoSend })) },
   PutCommand: jest.fn((input: unknown) => ({ __cmd: "Put", input })),
+  GetCommand: jest.fn((input: unknown) => ({ __cmd: "Get", input })),
 }));
 
 // ── SigV4 + Sha256 + credentials (AppSync trigger) ──────────────────────────
@@ -184,6 +185,7 @@ beforeAll(async () => {
   process.env.APPSYNC_ENDPOINT =
     "https://example.appsync-api.us-east-1.amazonaws.com/graphql";
   process.env.IDEMPOTENCY_TABLE = "idem-table";
+  process.env.PROJECTS_TABLE = "projects-table";
   process.env.AWS_REGION = "us-east-1";
   process.env.ENVIRONMENT = "dev";
   const mod = await import("../agent-message-handler");
@@ -205,7 +207,17 @@ beforeEach(() => {
     text: async () => JSON.stringify({ output: "http-out" }),
   }));
 
-  mockDynamoSend.mockResolvedValue({});
+  // The imported record (orgId "org-1") must belong to the project's org.
+  mockDynamoSend.mockImplementation(async (cmd: unknown) => {
+    const c = cmd as {
+      __cmd?: string;
+      input?: { ProjectionExpression?: string };
+    };
+    if (c.__cmd === "Get" && c.input?.ProjectionExpression === "organization") {
+      return { Item: { organization: "org-1" } };
+    }
+    return {};
+  });
   mockSecretsSend.mockResolvedValue({ SecretString: SECRET_VALUE });
 });
 
