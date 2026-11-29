@@ -1618,6 +1618,15 @@ exports.handler = async (event) => {
           // side's score vector from EvalRunsTable). GetItem-only grant
           // below — the diff path never writes to this table.
           EVAL_RUNS_TABLE: props.evalRunsTable.tableName,
+          // Promotion-gate evidence (utils/release-gate-evidence.ts) also
+          // reads the suite row and the run's case results; both reads were
+          // missing their table names and grants, so the evidence read
+          // failed and the gate reported an unreadable record.
+          EVAL_SUITES_TABLE: props.evalSuitesTable.tableName,
+          EVAL_RUN_CASE_RESULTS_TABLE: props.evalRunCaseResultsTable.tableName,
+          // Governance-mode and grandfathering reads (utils/is-grandfathered.ts)
+          // and utils/emf.ts take the environment from here.
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1658,6 +1667,24 @@ exports.handler = async (event) => {
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:GetItem"],
         resources: [props.evalRunsTable.tableArn],
+      }),
+    );
+
+    // Promotion-gate evidence (resolveReleaseGateEvidence): GetItem on the
+    // suite row, Query on the run's case results. Narrow statements, same
+    // convention as the grants above.
+    environmentReleasePointerResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.evalSuitesTable.tableArn],
+      }),
+    );
+    environmentReleasePointerResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Query"],
+        resources: [props.evalRunCaseResultsTable.tableArn],
       }),
     );
 
