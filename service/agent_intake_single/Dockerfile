@@ -5,13 +5,12 @@
 # the `uv`/`uvx` binaries in from astral-sh's dedicated uv-only image
 # instead. uv version resolved from `curl -s
 # https://api.github.com/repos/astral-sh/uv/releases/latest` (tag_name
-# "0.13.9") on 2026-11-22, and cross-checked that
-# `ghcr.io/astral-sh/uv:0.13.9` and `ghcr.io/astral-sh/uv:latest` resolve to
-# the identical linux/amd64 manifest digest via `docker manifest inspect`,
-# so pinning the tag below is equivalent to pinning the digest at the time
-# this was written.
+# "0.13.9") on 2026-11-22. The uv stage is pinned to the multi-platform
+# image INDEX digest (Docker-Content-Digest of the 0.13.9 manifest on ghcr.io),
+# not a single-platform child manifest, so the build resolves the uv binary
+# that matches the build platform (linux/arm64 in production and CI).
 FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
-COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:49fe3c925d4b7a84ba2ef19883307bba2bbcf929a22040afb46f2dd092d13aeb /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /uvx /bin/
 
 WORKDIR /app
 
