@@ -15,6 +15,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   PutCommand,
   QueryCommand,
 } from "@aws-sdk/lib-dynamodb";
@@ -30,6 +31,8 @@ import { v4 as uuidv4 } from "uuid";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import { assertProjectAccess } from "../utils/project-access";
 import { extractOrgFromEvent } from "../utils/auth-event";
+import { RegistryService } from "../services/registry-service";
+import { ALL_ORGS } from "../utils/org-constants";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -173,6 +176,81 @@ async function findByClientMessageId(
 }
 
 /**
+ * Refuses an imported agent that belongs to another organization.
+ *
+ * agentId is client-supplied. When its Registry record is an imported agent
+ * (it carries an `invocation` block), the record's organization must equal the
+ * project's organization or be the system-shared ALL_ORGS sentinel; a blank
+ * organization on either side fails closed. The project's org is read
+ * server-side. The dispatch consumer (agent-message-handler) applies the same
+ * rule independently, so this is the resolver-side half and runs before the
+ * message is stored or any event is published.
+ *
+ * Inert when REGISTRY_ID is unset. A record that is absent or has no
+ * invocation block is a legacy agent and is left to the consumer, and a
+ * Registry read failure does not block chat (the consumer re-checks).
+ */
+async function assertAgentOrgAccess(
+  projectId: string,
+  agentId: string,
+): Promise<void> {
+  const registryId = process.env.REGISTRY_ID;
+  if (!registryId || !agentId) return;
+
+  let recordOrgId: string | undefined;
+  try {
+    const registryService = new RegistryService({
+      registryId,
+      region: process.env.AWS_REGION || "ap-southeast-2",
+    });
+    const record = await registryService.getResource("agent", agentId);
+    if (!record) return;
+    const meta = registryService.deserializeCustomMetadata<{
+      orgId?: string;
+      invocation?: unknown;
+    }>(record.customDescriptorContent ?? null, {});
+    if (!meta.invocation) return;
+    recordOrgId = meta.orgId;
+  } catch (error) {
+    console.error("agent org check: registry read failed; not blocking", {
+      agentId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+
+  const projectOrg = await lookupProjectOrganization(projectId);
+  const permitted =
+    !!projectOrg &&
+    !!recordOrgId &&
+    (recordOrgId === projectOrg || recordOrgId === ALL_ORGS);
+  if (!permitted) {
+    console.error("Refusing imported agent from a different organization", {
+      projectId,
+      agentId,
+    });
+    throw new Error("Agent is not available to this project's organization");
+  }
+}
+
+/** The project's organization, read server-side (undefined when unknown). */
+async function lookupProjectOrganization(
+  projectId: string,
+): Promise<string | undefined> {
+  const projectsTable = process.env.PROJECTS_TABLE;
+  if (!projectsTable) return undefined;
+  const result = await docClient.send(
+    new GetCommand({
+      TableName: projectsTable,
+      Key: { id: projectId },
+      ProjectionExpression: "organization",
+    }),
+  );
+  const org = result.Item?.organization;
+  return typeof org === "string" && org ? org : undefined;
+}
+
+/**
  * Send message mutation handler
  */
 async function sendMessage(event: AppSyncEvent) {
@@ -186,6 +264,7 @@ async function sendMessage(event: AppSyncEvent) {
   // project-resolver.ts's getProject enforces. Fail closed on any
   // identity/lookup failure.
   await assertProjectAccess(projectId, userId, event);
+  await assertAgentOrgAccess(projectId, message.agentId);
 
   console.log("Sending message:", {
     projectId,

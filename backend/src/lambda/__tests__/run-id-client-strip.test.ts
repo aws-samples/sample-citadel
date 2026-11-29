@@ -158,9 +158,11 @@ describe("runId client-strip — chat message (conversation-resolver sendMessage
     process.env.CONVERSATIONS_TABLE = "test-conversations";
     process.env.EVENT_BUS_NAME = "test-event-bus";
     process.env.PROJECTS_TABLE = "test-projects";
+    // The caller must share the project's organization.
+    mockExtractOrgFromEvent.mockResolvedValue("org-1");
     // sendMessage now reconciles projectId against the caller (finding
     // 60a5a6ae, CRE item 1) — this test is about runId stripping, not
-    // access control, so satisfy the gate with an owner match.
+    // access control, so satisfy the gate with a same-org caller.
     ddbMock.on(GetCommand).resolves({
       Item: { owner: "user-123", organization: "org-1" },
     });

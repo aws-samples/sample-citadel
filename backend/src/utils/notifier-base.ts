@@ -183,6 +183,10 @@ export interface GovernancePayloadMap {
     specId: string;
     reason: string;
     rejectedBy: string;
+    /** Correlates the audit log lines with this event. */
+    attemptId?: string;
+    /** Whether the attempt was permitted; a DENIED attempt changed nothing. */
+    authResult?: "ALLOWED" | "DENIED";
   };
   "governance.round.started": { projectId: string; roundN: number };
   "governance.round.completed": { projectId: string; roundN: number };

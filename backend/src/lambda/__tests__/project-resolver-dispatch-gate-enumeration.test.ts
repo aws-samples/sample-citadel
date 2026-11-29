@@ -106,7 +106,7 @@ describe("project-resolver — dispatch enumeration completeness", () => {
     }
   });
 
-  describe("READ_GATED_OPS['getProject'] (ORG-RECONCILED: admin bypass, else owner-or-same-org)", () => {
+  describe("READ_GATED_OPS['getProject'] (ORG-RECONCILED: admin bypass, else same-org; owner only for org-less legacy rows)", () => {
     const body = functionBody(findTopLevelFunction(sf, "getProject"));
     const calls = collectCalls(body, sf);
 
@@ -133,13 +133,16 @@ describe("project-resolver — dispatch enumeration completeness", () => {
       expect(failClosed).toBe(true);
     });
 
-    test("the hasAccess decision covers both legs: owner match OR same organization", () => {
+    test("the hasAccess decision is the shared org-first predicate over project, caller id and caller org", () => {
       const text = body.getText(sf);
       const idx = text.indexOf("const hasAccess");
       expect(idx).toBeGreaterThan(-1);
       const slice = text.slice(idx, idx + 200);
-      expect(slice).toContain("project.owner === userId");
-      expect(slice).toContain("project.organization === userOrganization");
+      expect(slice).toContain(
+        "projectAccessAllowed(project, userId, userOrganization)",
+      );
+      // The owner is no longer a standalone grant that bypasses the org check.
+      expect(slice).not.toContain("project.owner === userId ||");
     });
   });
 

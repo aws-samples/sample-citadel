@@ -394,6 +394,53 @@ describe("project-resolver — organization scoping", () => {
     ).rejects.toThrow(/Access denied/);
   });
 
+  test("getProject denies a stale owner whose current org differs from the project's org", async () => {
+    dynamoMock.on(GetCommand).resolves({
+      Item: {
+        id: "proj-org-b",
+        name: "Org B project",
+        status: "CREATED",
+        owner: "user-123",
+        organization: "org-b",
+        createdAt: "2025-01-02T00:00:00Z",
+        updatedAt: "2025-01-02T00:00:00Z",
+      },
+    });
+
+    await expect(
+      invokeHandler(
+        makeEventWithIdentity(
+          "getProject",
+          { id: "proj-org-b" },
+          { sub: "user-123", "custom:organization": "org-a" },
+        ),
+      ),
+    ).rejects.toThrow(/Access denied/);
+  });
+
+  test("getProject allows the owner of a legacy org-less project", async () => {
+    dynamoMock.on(GetCommand).resolves({
+      Item: {
+        id: "proj-legacy",
+        name: "Legacy project",
+        status: "CREATED",
+        owner: "user-123",
+        createdAt: "2025-01-02T00:00:00Z",
+        updatedAt: "2025-01-02T00:00:00Z",
+      },
+    });
+
+    const result = (await invokeHandler(
+      makeEventWithIdentity(
+        "getProject",
+        { id: "proj-legacy" },
+        { sub: "user-123", "custom:organization": "org-a" },
+      ),
+    )) as unknown as { id: string };
+
+    expect(result.id).toBe("proj-legacy");
+  });
+
   test("admin listProjects passes nextToken through as ExclusiveStartKey and returns LastEvaluatedKey", async () => {
     const priorKey = { id: "proj-page-boundary" };
     dynamoMock.on(ScanCommand).resolves({

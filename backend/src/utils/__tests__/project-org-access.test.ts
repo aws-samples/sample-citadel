@@ -42,9 +42,19 @@ describe("assertProjectOrgAccess", () => {
     ).resolves.toBeUndefined();
   });
 
-  test("resolves when caller is the project owner, even if org claim differs", async () => {
+  test("throws when the project owner's current org differs from the project's org", async () => {
     ddbMock.on(GetCommand).resolves({
       Item: { id: "proj-1", owner: "u1", organization: "org-a" },
+    });
+    const event = { identity: { sub: "u1", "custom:organization": "org-b" } };
+    await expect(assertProjectOrgAccess("proj-1", event)).rejects.toThrow(
+      ProjectOrgAccessError,
+    );
+  });
+
+  test("resolves for the owner of a legacy org-less project", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: { id: "proj-1", owner: "u1" },
     });
     const event = { identity: { sub: "u1", "custom:organization": "org-b" } };
     await expect(

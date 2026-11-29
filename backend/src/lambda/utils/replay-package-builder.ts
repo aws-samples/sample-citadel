@@ -62,6 +62,7 @@ import {
   ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { sanitizeBundle, assertBundleSecretFree } from "./replay-sanitize";
+import { emitMetrics } from "../../utils/emf";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -102,6 +103,35 @@ function assertRowOrg(
   if (rowOrgId !== undefined && rowOrgId !== expectedOrgId) {
     throw new CrossOrgRowError(table, rowOrgId, expectedOrgId);
   }
+}
+
+/**
+ * Org-scoped section guard for rows that must be attributable to the caller's
+ * org (agentConfig, workflow, execSpec). A row from another org throws; a row
+ * whose orgId is missing or non-string cannot be attributed to any org, so it
+ * is withheld (null section) rather than exposed to a non-admin caller.
+ */
+function orgScopedSection(
+  table: string,
+  item: Record<string, unknown> | undefined,
+  expectedOrgId: string,
+): Record<string, unknown> | null {
+  if (!item) return null;
+  const rowOrgId = typeof item.orgId === "string" ? item.orgId : undefined;
+  if (rowOrgId === undefined) {
+    console.warn("replay package: related row has no orgId, section withheld", {
+      table,
+    });
+    emitMetrics({
+      metrics: [{ name: "ReplayRowOrgUnverifiable", value: 1, unit: "Count" }],
+      properties: { table },
+    });
+    return null;
+  }
+  if (rowOrgId !== expectedOrgId) {
+    throw new CrossOrgRowError(table, rowOrgId, expectedOrgId);
+  }
+  return item;
 }
 
 /**
@@ -480,8 +510,12 @@ export async function assembleReplayPackage(
       readCostLedgerUsage(id),
     ]);
 
-  if (workflow) assertRowOrg(workflow.tableName, workflow.item, orgId);
-  if (execSpec) assertRowOrg(execSpec.tableName, execSpec.item, orgId);
+  const workflowSection = workflow
+    ? orgScopedSection(workflow.tableName, workflow.item, orgId)
+    : null;
+  const execSpecSection = execSpec
+    ? orgScopedSection(execSpec.tableName, execSpec.item, orgId)
+    : null;
   if (modelConfig) assertRowOrg(modelConfig.tableName, modelConfig.item, orgId);
   for (const finding of governance.items) {
     assertGovernanceRowOrg(governance.tableName, finding, orgId);
@@ -517,7 +551,9 @@ export async function assembleReplayPackage(
   const agentConfig = firstAgentId
     ? await readAgentConfig(firstAgentId)
     : undefined;
-  if (agentConfig) assertRowOrg(agentConfig.tableName, agentConfig.item, orgId);
+  const agentConfigSection = agentConfig
+    ? orgScopedSection(agentConfig.tableName, agentConfig.item, orgId)
+    : null;
 
   const envelope: ReplayPackageEnvelope = {
     schemaVersion: REPLAY_SCHEMA_VERSION,
@@ -532,9 +568,9 @@ export async function assembleReplayPackage(
       gate: "passed",
     },
     sections: {
-      agentConfig: agentConfig?.item ?? null,
-      workflow: workflow?.item ?? null,
-      execSpec: execSpec?.item ?? null,
+      agentConfig: agentConfigSection,
+      workflow: workflowSection,
+      execSpec: execSpecSection,
       modelConfig: modelConfig?.item ?? null,
       governanceMode: execution.governanceMode ?? null,
       nodes,

@@ -63,14 +63,55 @@ describe("assertProjectAccess", () => {
     ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
-  test("allows the project owner", async () => {
+  test("allows the project owner who still belongs to the project's org", async () => {
     ddbMock
       .on(GetCommand)
       .resolves({ Item: { owner: "user-1", organization: "org-a" } });
+    extractOrgFromEventMock.mockResolvedValue("org-a");
 
     await expect(
       assertProjectAccess("proj-1", "user-1", {}),
     ).resolves.toBeUndefined();
+  });
+
+  test("denies an owner whose current org differs from the project's org", async () => {
+    ddbMock
+      .on(GetCommand)
+      .resolves({ Item: { owner: "user-1", organization: "org-a" } });
+    extractOrgFromEventMock.mockResolvedValue("org-b");
+
+    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
+      ProjectAccessDeniedError,
+    );
+  });
+
+  test("denies an owner with no resolvable org on an org-scoped project", async () => {
+    ddbMock
+      .on(GetCommand)
+      .resolves({ Item: { owner: "user-1", organization: "org-a" } });
+    extractOrgFromEventMock.mockResolvedValue(null);
+
+    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
+      ProjectAccessDeniedError,
+    );
+  });
+
+  test("allows the owner of a legacy org-less project", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: { owner: "user-1" } });
+    extractOrgFromEventMock.mockResolvedValue("org-b");
+
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}),
+    ).resolves.toBeUndefined();
+  });
+
+  test("denies a non-owner on a legacy org-less project", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: { owner: "someone-else" } });
+    extractOrgFromEventMock.mockResolvedValue("org-b");
+
+    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
+      ProjectAccessDeniedError,
+    );
   });
 
   test("allows a caller in the same organization", async () => {

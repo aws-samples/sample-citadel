@@ -62,8 +62,12 @@ async function generateUploadUrl(
 ): Promise<UploadUrlResponse> {
   const { projectId, fileName, fileType, fileSize } = input;
 
-  // Validate file size (max 10MB)
+  // Validate file size (max 10MB). The size is signed into the URL below, so
+  // it must be a positive integer byte count.
   const maxSize = 10 * 1024 * 1024; // 10MB
+  if (!Number.isInteger(fileSize) || fileSize <= 0) {
+    throw new Error("fileSize must be a positive integer number of bytes");
+  }
   if (fileSize > maxSize) {
     throw new Error(
       `File size ${fileSize} exceeds maximum allowed size of ${maxSize} bytes (10MB)`,
@@ -104,6 +108,9 @@ async function generateUploadUrl(
     Bucket: DOCUMENT_BUCKET,
     Key: documentKey,
     ContentType: fileType,
+    // Signed into the URL (content-length is a signed header), so S3 rejects
+    // an upload whose body length differs from the validated declared size.
+    ContentLength: fileSize,
     Metadata: {
       projectId,
       userId,

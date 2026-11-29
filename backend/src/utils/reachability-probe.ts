@@ -7,11 +7,20 @@
  * classified 'unverifiable_private' with an honest note (NOT falsely
  * 'unreachable') — a peered-VPC prober is a deferred add-on. The probe:
  *   - is BEST-EFFORT: it NEVER throws and always returns a classified result;
- *   - is BOUNDED by an AbortController timeout so a hanging endpoint cannot
- *     stall the Lambda;
- *   - issues a plain unauthenticated GET and NEVER reads the response body, so
- *     no body/secret is ever exfiltrated, logged, or returned.
+ *   - is BOUNDED by a request timeout so a hanging endpoint cannot stall the
+ *     Lambda;
+ *   - issues a plain unauthenticated GET through the SSRF-safe fetch (HTTPS
+ *     only, every resolved address must be public, connection pinned to the
+ *     validated address, redirects refused) and NEVER returns or logs the
+ *     response body, so no body/secret is ever exfiltrated.
  */
+import {
+  classifyIp,
+  resolveAndPin,
+  safeFetch,
+  UrlRejectedError,
+} from "./url-safety";
+import type { DnsLookupFn, SafeFetchTransport } from "./url-safety";
 
 /** How a probed endpoint was classified. */
 export type ReachabilityClassification =
@@ -27,15 +36,22 @@ export interface ReachabilityResult {
   detail?: string;
 }
 
-/** Options for {@link probeReachability}. `fetchFn` is injectable for tests. */
+/** Options for {@link probeReachability}. `lookup`/`transport` are test seams. */
 export interface ProbeReachabilityOptions {
-  /** AbortController bound in ms (default 5000). */
+  /** Request timeout in ms (default 5000). */
   timeoutMs?: number;
-  /** Injected fetch (defaults to the late-bound global fetch). */
-  fetchFn?: typeof fetch;
+  /** Injectable DNS lookup used to validate the resolved addresses. */
+  lookup?: DnsLookupFn;
+  /** Injectable transport for the SSRF-safe fetch. */
+  transport?: SafeFetchTransport;
 }
 
 const DEFAULT_TIMEOUT_MS = 5000;
+/** The probe never reads the body; a small cap bounds buffering. */
+const MAX_BODY_BYTES = 65_536;
+
+const PLAIN_HTTP_DETAIL = "plain-HTTP endpoint not probed";
+const BODY_CAP_DETAIL = "response body exceeds max size";
 
 const PRIVATE_DETAIL =
   "endpoint resolves to a private/internal host; not reachable from the " +
@@ -44,9 +60,10 @@ const PRIVATE_DETAIL =
 /**
  * Classifies an endpoint's host as 'private' (unreachable-and-unverifiable from
  * this non-VPC Lambda) or 'public'. Private covers:
- *   - RFC1918 IPv4: 10/8, 172.16/12, 192.168/16
- *   - loopback 127/8 (and the `localhost`/`::1` names)
- *   - link-local 169.254/16 (incl. the EC2 IMDS address)
+ *   - every non-public IP literal (IPv4 and IPv6): RFC1918, loopback,
+ *     link-local (incl. the EC2 IMDS address), 0/8, 100.64/10, multicast and
+ *     reserved ranges, IPv6 ULA / link-local / unspecified / IPv4-mapped
+ *   - the `localhost`/`::1` names
  *   - internal DNS suffixes: `.internal`, `.local`, `.localhost`
  *   - AWS internal ALB/NLB DNS: `internal-*.<...>.elb.amazonaws.com`
  *
@@ -76,8 +93,9 @@ export function classifyEndpointHost(url: string): EndpointHostClass {
     return "private";
   }
 
-  // RFC1918 / loopback / link-local IPv4 literals.
-  if (isPrivateIpv4(h)) return "private";
+  // Any non-public IP literal (IPv4 or IPv6). Non-IP hostnames classify as
+  // public here; their resolved addresses are checked by resolveAndPin().
+  if (classifyIp(h) !== "public") return "private";
 
   return "public";
 }
@@ -85,12 +103,14 @@ export function classifyEndpointHost(url: string): EndpointHostClass {
 /**
  * Best-effort reachability probe. Classification rules:
  *   - no / invalid / non-http(s) endpoint → 'no_endpoint' (no fetch);
- *   - private/internal host → 'unverifiable_private' (no fetch — honest, not a
+ *   - private/internal host, plain http://, or a hostname resolving to any
+ *     non-public address → 'unverifiable_private' (no request — honest, not a
  *     false 'unreachable');
- *   - public host → bounded GET: ANY HTTP response (even non-2xx) → 'reachable';
- *     a network error or the AbortController timeout → 'unreachable'.
+ *   - public host → bounded GET via safeFetch: ANY HTTP response (even non-2xx)
+ *     → 'reachable'; a network error, a refused redirect or the timeout →
+ *     'unreachable'.
  *
- * NEVER throws (a fetch rejection/timeout is caught and classified). NEVER reads
+ * NEVER throws (a rejection/timeout is caught and classified). NEVER returns
  * the response body.
  */
 export async function probeReachability(
@@ -98,8 +118,6 @@ export async function probeReachability(
   options: ProbeReachabilityOptions = {},
 ): Promise<ReachabilityResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const fetchFn =
-    options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
 
   // 1. No / invalid / non-http(s) endpoint → nothing to probe.
   const parsed = parseHttpUrl(url);
@@ -121,30 +139,67 @@ export async function probeReachability(
     };
   }
 
-  // 3. Public host → bounded GET. Any HTTP response means the host is reachable;
-  //    a network error or the AbortController timeout means it is not.
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // 3. Plain HTTP is never probed: the SSRF-safe fetch is HTTPS-only.
+  if (parsed.protocol === "http:") {
+    return {
+      reachable: false,
+      classification: "unverifiable_private",
+      detail: PLAIN_HTTP_DETAIL,
+    };
+  }
+
+  // 4. Every resolved address must be public. A hostname that resolves to a
+  //    private/loopback/link-local address cannot be verified from here.
   try {
-    const res = await fetchFn(parsed.href, {
-      method: "GET",
-      signal: controller.signal,
-    });
-    // Only the status line is inspected — the body is never read (no secret/
-    // payload exfiltration).
+    await resolveAndPin(parsed, { lookup: options.lookup });
+  } catch (err) {
+    if (err instanceof UrlRejectedError) {
+      return {
+        reachable: false,
+        classification: "unverifiable_private",
+        detail: PRIVATE_DETAIL,
+      };
+    }
+    return {
+      reachable: false,
+      classification: "unreachable",
+      detail: errMessage(err),
+    };
+  }
+
+  // 5. Public host → bounded GET. Any HTTP response means the host is
+  //    reachable; a network error, refused redirect or timeout means it is not.
+  try {
+    const res = await safeFetch(
+      parsed.href,
+      { method: "GET" },
+      {
+        lookup: options.lookup,
+        transport: options.transport,
+        timeoutMs,
+        maxBodyBytes: MAX_BODY_BYTES,
+      },
+    );
+    // Only the status line is inspected — the body is never returned.
     return {
       reachable: true,
       classification: "reachable",
       detail: `HTTP ${res.status}`,
     };
   } catch (err) {
+    // A body larger than the cap still proves a response arrived.
+    if (rejectionDetail(err) === BODY_CAP_DETAIL) {
+      return {
+        reachable: true,
+        classification: "reachable",
+        detail: "HTTP response received (body not read)",
+      };
+    }
     return {
       reachable: false,
       classification: "unreachable",
       detail: errMessage(err),
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -182,19 +237,11 @@ function extractHostname(url: string): string | undefined {
   }
 }
 
-/** True for an RFC1918 / loopback / link-local IPv4 literal. */
-function isPrivateIpv4(host: string): boolean {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!m) return false;
-  const octets = m.slice(1, 5).map(Number);
-  if (octets.some((o) => o > 255)) return false;
-  const [a, b] = octets;
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local (incl. IMDS)
-  return false;
+/** Internal detail carried by a {@link UrlRejectedError}, if any. */
+function rejectionDetail(err: unknown): string | undefined {
+  if (!(err instanceof UrlRejectedError)) return undefined;
+  const detail = (err as unknown as Record<string, unknown>)["_detail"];
+  return typeof detail === "string" ? detail : undefined;
 }
 
 /** Network/timeout error → a short, secret-free detail string. */
