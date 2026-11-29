@@ -275,6 +275,22 @@ export class LifecycleManager {
     }
   }
 
+  /**
+   * Like validateTransition, but a same-state transition is rejected.
+   *
+   * Use for one-shot transitions whose side effects (events, approver
+   * fields) must not repeat, e.g. approving an already-approved record.
+   */
+  validateStrictTransition(current: string, next: string): void {
+    const valid = this.map.transitions[current] || [];
+    if (current === next || !valid.includes(next)) {
+      throw new Error(
+        `Invalid status transition: ${current} → ${next}. ` +
+          `Valid transitions from ${current}: ${valid.join(", ") || "none"}`,
+      );
+    }
+  }
+
   canPerform(action: string, currentStatus: string): boolean {
     const allowed = this.map.actions[action];
     if (!allowed) return false;

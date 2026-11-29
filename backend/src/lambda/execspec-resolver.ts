@@ -261,6 +261,7 @@ export async function listExecutionSpecifications(
 async function updateStatus(
   specId: string,
   currentVersion: number,
+  currentStatus: SpecStatusLiteral,
   nextStatus: SpecStatusLiteral,
   extraSet: Record<string, unknown> = {},
 ): Promise<ExecutionSpecification> {
@@ -276,6 +277,7 @@ async function updateStatus(
     ":newStatus": nextStatus,
     ":newVersion": currentVersion + 1,
     ":currentVersion": currentVersion,
+    ":currentStatus": currentStatus,
   };
   for (const [k, v] of Object.entries(extraSet)) {
     const nameKey = `#${k}`;
@@ -289,7 +291,8 @@ async function updateStatus(
       TableName: EXECUTION_SPECS_TABLE,
       Key: { specId },
       UpdateExpression: "SET " + setParts.join(", "),
-      ConditionExpression: "#version = :currentVersion",
+      ConditionExpression:
+        "#version = :currentVersion AND #status = :currentStatus",
       ExpressionAttributeNames: exprNames,
       ExpressionAttributeValues: exprValues,
       ReturnValues: "ALL_NEW",
@@ -310,7 +313,7 @@ export async function submitExecutionSpecification(
     await assertProjectOrgAccess(spec.projectId, event);
   }
   execSpecLifecycle.validateTransition(spec.status, "PENDING_REVIEW");
-  return updateStatus(specId, spec.version, "PENDING_REVIEW", {
+  return updateStatus(specId, spec.version, spec.status, "PENDING_REVIEW", {
     submittedAt: new Date().toISOString(),
   });
 }
@@ -332,12 +335,20 @@ export async function approveExecutionSpecification(
   if (event !== undefined) {
     await assertProjectOrgAccess(spec.projectId, event);
   }
-  execSpecLifecycle.validateTransition(spec.status, "APPROVED");
+  // Strict: an APPROVED spec must not be approved again (that would rewrite
+  // approvedAt/approvedBy and re-emit the approval event).
+  execSpecLifecycle.validateStrictTransition(spec.status, "APPROVED");
   const now = new Date().toISOString();
-  const updated = await updateStatus(specId, spec.version, "APPROVED", {
-    approvedAt: now,
-    approvedBy: authContext.userId,
-  });
+  const updated = await updateStatus(
+    specId,
+    spec.version,
+    spec.status,
+    "APPROVED",
+    {
+      approvedAt: now,
+      approvedBy: authContext.userId,
+    },
+  );
   await emitGovernanceEvent("governance.specification.approved", {
     projectId: updated.projectId,
     specId: updated.specId,
@@ -466,7 +477,7 @@ export async function rejectExecutionSpecification(
 
   execSpecLifecycle.validateTransition(spec.status, "REJECTED");
 
-  return updateStatus(specId, spec.version, "REJECTED", {
+  return updateStatus(specId, spec.version, spec.status, "REJECTED", {
     rejectedAt: attemptedAt,
     rejectedBy: authContext.userId,
     rejectionReason: reason,
@@ -492,7 +503,7 @@ export async function reviseExecutionSpecification(
   }
   execSpecLifecycle.validateTransition(spec.status, "DRAFT");
 
-  return updateStatus(specId, spec.version, "DRAFT", {
+  return updateStatus(specId, spec.version, spec.status, "DRAFT", {
     structuredPayload: input.structuredPayload,
     narrativeS3Uri: input.narrativeS3Uri,
   });
