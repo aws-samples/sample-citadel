@@ -1140,6 +1140,10 @@ export class RegistryStack extends cdk.Stack {
           AUTHORITY_UNITS_TABLE: `citadel-authority-units-${props.environment}`,
           MODEL_CATALOG_TABLE: props.modelCatalogTable.tableName,
           ENVIRONMENT: props.environment,
+          // utils/appsync-publish.ts reads this for updateApp's
+          // publishAppStatusEvent (drives onAppStatusChange); unset, it
+          // logs a warning and skips the push.
+          APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
         },
         timeout: cdk.Duration.seconds(30),
         // 128MB default was a contributing factor in the retry-storm
@@ -1239,6 +1243,17 @@ export class RegistryStack extends cdk.Stack {
           "agent-registry:ListRegistryRecords",
         ],
         resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
+    // SigV4 call to the @aws_iam publishAppStatusEvent mutation, scoped to
+    // that one field (same shape as the fabrication event handler's grant).
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["appsync:GraphQL"],
+        resources: [
+          `${props.appSyncApi.arn}/types/Mutation/fields/publishAppStatusEvent`,
+        ],
       }),
     );
     // ApprovalCacheWriteFailed metric emission from the decideRecord
