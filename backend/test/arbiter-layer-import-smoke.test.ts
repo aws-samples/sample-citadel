@@ -55,10 +55,18 @@ function findSoFiles(dir: string): string[] {
  */
 function requireDocker(): void {
   try {
-    execSync("docker info", { stdio: "ignore", timeout: 10_000 });
-  } catch {
+    // `docker info` takes 5-7 s normally and was observed at 11 s on a CI
+    // runner, so allow a generous 60 s before declaring the daemon unusable.
+    execSync("docker info", { stdio: "ignore", timeout: 60_000 });
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { status?: number | null };
+    const reason =
+      e.code === "ETIMEDOUT"
+        ? "`docker info` timed out after 60 s"
+        : `\`docker info\` failed (exit status ${e.status ?? "unknown"})`;
     throw new Error(
-      "Docker is not available.  The layer import smoke test REQUIRES Docker " +
+      `Docker is not available: ${reason}.  ` +
+        "The layer import smoke test REQUIRES Docker " +
         "and must run only in the bundling CI job (npm run test:bundling).  " +
         "Do not run this test without Docker — it must fail, not skip.",
     );
