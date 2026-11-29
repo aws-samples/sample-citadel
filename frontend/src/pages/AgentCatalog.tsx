@@ -122,53 +122,97 @@ export function AgentCatalog() {
     loadAgents(); // Refresh the list
   };
 
+  // The list can return the same agentId twice; keep the first occurrence so
+  // cards, keys and category counts agree.
+  const uniqueAgents = useMemo(() => {
+    const byId = new Map<string, AgentConfig>();
+    agents.forEach((agent) => {
+      if (!byId.has(agent.agentId)) {
+        byId.set(agent.agentId, agent);
+      }
+    });
+    return Array.from(byId.values());
+  }, [agents]);
+
   // Generate categories from agents (must be before early returns)
   const categories = useMemo(() => {
     const categoryMap = new Map<string, number>();
+    const categoryNames = new Map<string, string>();
     
-    agents.forEach((agent) => {
-      if (agent.categories && agent.categories.length > 0) {
-        agent.categories.forEach((cat) => {
-          categoryMap.set(cat, (categoryMap.get(cat) || 0) + 1);
-        });
-      }
+    uniqueAgents.forEach((agent) => {
+      const agentCategories = new Set<string>();
+      (agent.categories ?? []).forEach((cat) => {
+        const key = cat.toLowerCase();
+        agentCategories.add(key);
+        if (!categoryNames.has(key)) {
+          categoryNames.set(key, cat);
+        }
+      });
+      agentCategories.forEach((key) => {
+        categoryMap.set(key, (categoryMap.get(key) || 0) + 1);
+      });
     });
 
     const categoryList = [
-      { id: 'all', label: 'All Agents', icon: FileText, count: agents.length },
+      {
+        id: 'all',
+        label: 'All Agents',
+        icon: FileText,
+        count: uniqueAgents.length,
+      },
     ];
 
     Array.from(categoryMap.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .forEach(([category, count]) => {
+        const name = categoryNames.get(category) ?? category;
         categoryList.push({
           id: category,
-          label: category.charAt(0).toUpperCase() + category.slice(1),
-          icon: categoryIcons[category.toLowerCase()] || categoryIcons.default,
+          label: name.charAt(0).toUpperCase() + name.slice(1),
+          icon: categoryIcons[category] || categoryIcons.default,
           count,
         });
       });
 
     return categoryList;
-  }, [agents]);
+  }, [uniqueAgents]);
+
+  // A category that disappeared after a reload falls back to 'all'.
+  const activeCategory = categories.some(
+    (category) => category.id === selectedCategory,
+  )
+    ? selectedCategory
+    : 'all';
 
   // Filter agents based on search and category (must be before early returns)
   const filteredAgents = useMemo(() => {
-    return agents.filter((agent) => {
+    const query = searchQuery.trim().toLowerCase();
+
+    return uniqueAgents.filter((agent) => {
       // Parse config if it's a string
       const config = typeof agent.config === 'string' ? (() => { try { return JSON.parse(agent.config); } catch { return {}; } })() : (agent.config ?? {});
       
-      const matchesSearch = searchQuery === '' || 
-        agent.agentId?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        config?.name?.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        config?.description?.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesSearch =
+        query === '' ||
+        [
+          agent.agentId,
+          agent.name,
+          agent.description,
+          config?.name,
+          config?.description,
+        ].some(
+          (value) =>
+            typeof value === 'string' && value.toLowerCase().includes(query),
+        );
     
-    const matchesCategory = selectedCategory === 'all' ||
-      (agent.categories && agent.categories.includes(selectedCategory));
+    const matchesCategory = activeCategory === 'all' ||
+      (agent.categories ?? []).some(
+        (cat) => cat.toLowerCase() === activeCategory,
+      );
     
       return matchesSearch && matchesCategory;
     });
-  }, [agents, searchQuery, selectedCategory]);
+  }, [uniqueAgents, searchQuery, activeCategory]);
 
   // Render sub-pages (after all hooks)
   if (subView === 'details' && selectedAgentId) {
@@ -296,7 +340,8 @@ export function AgentCatalog() {
         {/* Category Filters */}
         <div className="flex flex-wrap gap-2 mt-5">
           {categories.map((category) => {
-            const isActive = selectedCategory === category.id;
+            const isActive = activeCategory === category.id;
+            const CategoryIcon = category.icon;
 
             return (
               <Button
@@ -310,7 +355,7 @@ export function AgentCatalog() {
                                 )}
                 onClick={() => setSelectedCategory(category.id)}
               >
-                <Bot className="size-4" />
+                <CategoryIcon className="size-4" />
                 <span>{category.label}</span>
                 <Badge 
                   variant="secondary" 
