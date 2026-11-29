@@ -6,6 +6,7 @@
  *
  * Requirements: 1.1-1.11, 2.1-2.10
  */
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
 import { randomBytes } from "crypto";
@@ -1054,7 +1055,10 @@ interface AppPublishResolverEvent {
 export const handler = async (
   event: AppPublishResolverEvent,
 ): Promise<unknown> => {
-  console.log("Publish handler event:", JSON.stringify(event, null, 2));
+  console.log(
+    "Publish handler event:",
+    JSON.stringify(summarizeAppSyncEvent(event)),
+  );
 
   const { info, arguments: args, identity } = event;
   const fieldName = info?.fieldName;

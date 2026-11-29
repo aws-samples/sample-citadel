@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { AppSyncResolverHandler, AppSyncResolverEvent } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -273,7 +274,10 @@ export const handler: AppSyncResolverHandler<
   ExecutionResolverArguments,
   unknown
 > = async (event) => {
-  console.log("Execution resolver event:", JSON.stringify(event, null, 2));
+  console.log(
+    "Execution resolver event:",
+    JSON.stringify(summarizeAppSyncEvent(event)),
+  );
   // Best-effort: awaited (not fire-and-forget) so the metric call completes
   // before the Lambda execution environment is frozen post-return. Wrapped
   // internally so a CloudWatch failure can never fail the resolver.

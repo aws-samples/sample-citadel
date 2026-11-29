@@ -12,6 +12,7 @@
  *   not stored) BEFORE the EventBridge dispatch.
  */
 
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -502,7 +503,7 @@ async function sendMessageToAgent(event: AppSyncEvent) {
  * Lambda handler
  */
 export const handler = async (event: AppSyncEvent) => {
-  console.log("Received event:", JSON.stringify(event, null, 2));
+  console.log("Received event:", JSON.stringify(summarizeAppSyncEvent(event)));
 
   try {
     switch (event.info.fieldName) {

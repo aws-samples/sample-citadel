@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import {
   deriveRoles,
   isAdminFromEvent,
@@ -145,7 +146,10 @@ function authContextFromEvent(event: OrganizationResolverEvent): AuthContext {
 export const handler = async (
   event: OrganizationResolverEvent,
 ): Promise<unknown> => {
-  console.log("Organization resolver event:", JSON.stringify(event, null, 2));
+  console.log(
+    "Organization resolver event:",
+    JSON.stringify(summarizeAppSyncEvent(event)),
+  );
 
   // AppSync delivers the operation name under event.info.fieldName (not
   // event.fieldName). Reading the wrong path left fieldName undefined, so every
