@@ -42,8 +42,13 @@ EXPOSE 9000
 EXPOSE 8000
 EXPOSE 8080
 
-# Copy entire project (respecting .dockerignore)
-COPY . .
+# Copy entire project (respecting .dockerignore), owned by the non-root user
+COPY --chown=bedrock_agentcore:bedrock_agentcore . .
+
+# AgentCore Runtime serves GET /ping on port 8080 (bedrock_agentcore SDK default;
+# binds 0.0.0.0 because DOCKER_CONTAINER is set). urlopen raises on non-2xx or refused connections.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/ping', timeout=3)"]
 
 # Run the agent entrypoint directly
 CMD ["opentelemetry-instrument", "python", "agent.py"]

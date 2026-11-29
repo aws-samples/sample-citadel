@@ -8,12 +8,12 @@
 # correct native packages automatically.
 # --------------------------------------------------------------------------
 ARG TARGETARCH
-FROM public.ecr.aws/lambda/python:3.15
+# Tag kept for readability; the digest (multi-arch index: amd64 + arm64) is what is pulled.
+FROM public.ecr.aws/lambda/python:3.15@sha256:ff118eaa5fb0e4a322ae28c5b8a7337f5396eaca5f34d613b904b444f8a32dc0
 
 # Install system dependencies (arch-independent package names; dnf handles
 # the underlying RPM arch automatically).
-RUN dnf update -y && \
-    dnf install -y \
+RUN dnf install -y --setopt=install_weak_deps=False \
         wget tar gzip \
         texlive texlive-xetex texlive-collection-fontsrecommended \
         texlive-collection-latexextra \
@@ -30,6 +30,8 @@ ARG TARGETARCH
 # from the GitHub release asset URLs below (verified 2026-11-22):
 #   https://github.com/jgm/pandoc/releases/download/3.1.11/pandoc-3.1.11-linux-amd64.tar.gz
 #   https://github.com/jgm/pandoc/releases/download/3.1.11/pandoc-3.1.11-linux-arm64.tar.gz
+# pipefail so a failed checksum (sha256sum -c in a pipe) fails the build.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) PANDOC_SHA256="c573fc25bc0880879bfff9a929a2a9c6834a6c5e4d7d1669fb23eddeaef37937" ;; \

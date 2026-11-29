@@ -1,0 +1,3 @@
+# Build-time-only context: the Dockerfile copies nothing from it, so keep it empty.
+*
+!Dockerfile
