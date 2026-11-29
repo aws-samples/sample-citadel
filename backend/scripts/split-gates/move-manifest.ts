@@ -2838,6 +2838,28 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
     },
   ],
+  // fix(projects): grantReadData on the projects table so the project-access
+  // gate in the assessment-progress resolver can read the project row.
+  AssessmentProgressResolverFunctionC05492C6: [
+    {
+      effect: "Allow",
+      actions: [
+        "dynamodb:BatchGetItem",
+        "dynamodb:ConditionCheckItem",
+        "dynamodb:DescribeTable",
+        "dynamodb:GetItem",
+        "dynamodb:GetRecords",
+        "dynamodb:GetShardIterator",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+      ],
+      resources: [
+        "GETATT:ProjectsTableAA0A2089:Arn",
+        "JOIN::GETATT:ProjectsTableAA0A2089:Arn/index/*",
+      ],
+      conditionKeys: [],
+    },
+  ],
 
   // CIT-268: conversation-resolver publishes TURN_ACCEPTED via the
   // publishConversationMessage IAM-only AppSync mutation to fire the

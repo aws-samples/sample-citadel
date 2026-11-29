@@ -528,3 +528,43 @@ describe("ProjectsStack — chatter publisher ENVIRONMENT for metric emission", 
     });
   });
 });
+
+// getAssessmentProgress gates on assertProjectAccess, which reads the project
+// row: the function needs PROJECTS_TABLE and read access to that table.
+describe("ProjectsStack — assessment-progress resolver project-access wiring", () => {
+  let template: Template;
+  beforeAll(() => {
+    ({ template } = createTestStack());
+  });
+
+  test("has PROJECTS_TABLE set and read access to the projects table", () => {
+    const fns = template.findResources("AWS::Lambda::Function", {
+      Properties: { Handler: "assessment-progress-resolver.handler" },
+    });
+    const [fnId] = Object.keys(fns);
+    expect(fnId).toBeDefined();
+    const props = fns[fnId].Properties as {
+      Environment: { Variables: Record<string, unknown> };
+      Role: { "Fn::GetAtt": string[] };
+    };
+    expect(props.Environment.Variables.PROJECTS_TABLE).toBeDefined();
+
+    const roleId = props.Role["Fn::GetAtt"][0];
+    const policies = template.findResources("AWS::IAM::Policy");
+    const statements = Object.values(policies)
+      .filter((p) =>
+        JSON.stringify(
+          (p.Properties as { Roles?: unknown }).Roles ?? [],
+        ).includes(roleId),
+      )
+      .flatMap(
+        (p) => (p as CfnPolicyLike).Properties?.PolicyDocument?.Statement ?? [],
+      );
+    const readsProjects = statements.some(
+      (s) =>
+        JSON.stringify(s.Action).includes("dynamodb:GetItem") &&
+        JSON.stringify(s.Resource).includes("ProjectsTable"),
+    );
+    expect(readsProjects).toBe(true);
+  });
+});

@@ -30,6 +30,8 @@ import {
   vendImportCredentials,
 } from "./invoke-support";
 import type { AuthHeader } from "./invoke-support";
+import { safeFetch } from "../../utils/url-safety";
+import type { DnsLookupFn, SafeFetchTransport } from "../../utils/url-safety";
 
 /** MCP protocol version advertised during the describe() handshake. */
 const MCP_PROTOCOL_VERSION = "2024-11-05";
@@ -37,8 +39,22 @@ const MCP_PROTOCOL_VERSION = "2024-11-05";
 /** The auth sub-block of an invocation descriptor. */
 type AuthBlock = AgentInvocationBlock["auth"];
 
+/** Minimal request/response surface the adapter needs from its fetch. */
+export type McpFetchFn = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string },
+) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+
 export interface McpAdapterDeps {
-  fetchFn?: typeof fetch;
+  /**
+   * Test seam replacing the HTTP call. When omitted, requests go through
+   * safeFetch (HTTPS only, public addresses only, DNS-pinned, no redirects).
+   */
+  fetchFn?: McpFetchFn;
+  /** Injectable DNS lookup for the default SSRF-safe fetch (test seam). */
+  dnsLookup?: DnsLookupFn;
+  /** Transport injected into the default safeFetch (test seam). */
+  transport?: SafeFetchTransport;
   /** Auth applied to the describe() invocation block (from the import scope). */
   auth?: AuthBlock;
   /**
@@ -51,12 +67,17 @@ export interface McpAdapterDeps {
 
 export class McpAdapter implements AgentSourceAdapter {
   public readonly protocol: AgentInvocationProtocol = "MCP";
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchFn: McpFetchFn;
   private readonly resolveSecret?: (secretRef: string) => Promise<string>;
 
   constructor(private readonly deps: McpAdapterDeps = {}) {
     this.fetchFn =
-      deps.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
+      deps.fetchFn ??
+      ((url, init) =>
+        safeFetch(url, init, {
+          lookup: deps.dnsLookup,
+          transport: deps.transport,
+        }));
     this.resolveSecret = deps.resolveSecret;
   }
 

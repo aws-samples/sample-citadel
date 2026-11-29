@@ -242,18 +242,23 @@ describe("execspec-resolver — dispatch enumeration completeness", () => {
       expect(gateIdx).toBeLessThan(updateIdx);
     });
 
-    test("rejectExecutionSpecification's gate call precedes its updateStatus call, but follows the pre-existing audit-before-auth emit", () => {
+    test("rejectExecutionSpecification evaluates the gate before the audit emit (so the event carries the decision), emits before it re-throws, and throws before the terminal write", () => {
       const body = extractFunctionBody(source, "rejectExecutionSpecification");
       const gateIdx = body.search(GATE_CALL_RE);
       const updateIdx = body.indexOf("updateStatus(");
       const emitIdx = body.indexOf("emitGovernanceEvent(");
+      const rethrowIdx = body.indexOf("throw orgAccessError");
       expect(gateIdx).toBeGreaterThan(-1);
       expect(updateIdx).toBeGreaterThan(-1);
       expect(emitIdx).toBeGreaterThan(-1);
-      // Gate must come AFTER the audit emit (preserving audit-before-auth)
-      // and BEFORE the terminal write.
-      expect(emitIdx).toBeLessThan(gateIdx);
-      expect(gateIdx).toBeLessThan(updateIdx);
+      expect(rethrowIdx).toBeGreaterThan(-1);
+      // The gate result is computed first so the emitted event can carry
+      // authResult; the audit emit still fires for every attempt, before the
+      // denial is thrown, and the denial is thrown before the terminal write.
+      expect(gateIdx).toBeLessThan(emitIdx);
+      expect(emitIdx).toBeLessThan(rethrowIdx);
+      expect(rethrowIdx).toBeLessThan(updateIdx);
+      expect(body).toContain("authResult");
     });
   });
 

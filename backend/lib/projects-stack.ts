@@ -888,6 +888,7 @@ export class ProjectsStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           SESSION_MEMORY_TABLE: sessionMemoryTableName,
+          PROJECTS_TABLE: props.projectsTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -908,6 +909,8 @@ export class ProjectsStack extends cdk.Stack {
         resources: [sessionMemoryTableArn],
       }),
     );
+    // Project-access gate (assertProjectAccess) reads the project row.
+    props.projectsTable.grantReadData(assessmentProgressResolverFunction);
 
     const assessmentProgressLambdaDataSource = makeLambdaDataSource(
       "AssessmentProgress",

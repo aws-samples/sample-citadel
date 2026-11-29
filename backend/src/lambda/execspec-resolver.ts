@@ -362,12 +362,12 @@ export async function approveExecutionSpecification(
  *      'ALLOWED' | 'DENIED' } AFTER the check.
  *   6. Emit governance.specification.rejected regardless of outcome so
  *      downstream monitoring on denied attempts works.
- *   6b. Org-reconciliation gate (finding 2c262386): runs AFTER the audit
- *      lines and emit above (preserving audit-before-auth — every attempt,
- *      cross-org or not, is still audited and the event still emitted) but
- *      BEFORE the terminal UpdateCommand in step 8 that flips the spec to
- *      REJECTED. A cross-org caller is audited and denied, but the spec's
- *      state is never mutated.
+ *   6b. Org-reconciliation gate (finding 2c262386): evaluated before the
+ *      audit-outcome line and the emit so both carry the real decision
+ *      (authResult DENIED for a cross-org caller), but any denial is thrown
+ *      only after the emit and BEFORE the terminal UpdateCommand in step 8.
+ *      A cross-org caller is audited and denied, but the spec's state is
+ *      never mutated.
  *   7. If DENIED → throw UnauthorizedError (audit trail already durable).
  *   8. If ALLOWED → LifecycleManager.validateTransition then DDB update.
  *      A lifecycle-validation failure at this point leaves the audit lines
@@ -407,21 +407,39 @@ export async function rejectExecutionSpecification(
   // Step 4: permission check.
   const authorised = hasPermission(authContext, "spec:approve");
 
+  // Step 4b: org-reconciliation check (finding 2c262386), evaluated BEFORE the
+  // audit-outcome line and the event so both record the real decision: a
+  // caller who holds spec:approve but belongs to another org is DENIED. The
+  // failure is held and re-thrown at step 8b, so the throw order is unchanged.
+  let orgAccessError: unknown;
+  if (spec && event !== undefined) {
+    try {
+      await assertProjectOrgAccess(spec.projectId, event);
+    } catch (err) {
+      orgAccessError = err;
+    }
+  }
+  const allowed = authorised && !!spec && orgAccessError === undefined;
+  const authResult = allowed ? "ALLOWED" : "DENIED";
+
   // Step 5: post-auth audit-outcome line.
   console.log({
     phase: "audit-outcome",
     attemptId,
     specId,
     attemptedBy: authContext.userId,
-    authResult: authorised ? "ALLOWED" : "DENIED",
+    authResult,
   });
 
-  // Step 6: emit rejection event regardless of outcome.
+  // Step 6: emit rejection event regardless of outcome, carrying the decision
+  // so consumers can tell a refused attempt from a completed rejection.
   await emitGovernanceEvent("governance.specification.rejected", {
     projectId,
     specId,
     reason,
     rejectedBy: authContext.userId,
+    attemptId,
+    authResult,
   });
 
   // Step 7: deny-path throws AFTER audit + emit.
@@ -442,8 +460,8 @@ export async function rejectExecutionSpecification(
   // matching the existing invariant — but BEFORE the terminal
   // UpdateCommand below, so a cross-org caller's REJECTED write never
   // lands even if they somehow pass the spec:approve permission check.
-  if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+  if (orgAccessError !== undefined) {
+    throw orgAccessError;
   }
 
   execSpecLifecycle.validateTransition(spec.status, "REJECTED");

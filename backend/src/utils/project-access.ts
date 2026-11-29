@@ -16,6 +16,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import { projectAccessAllowed } from "./project-access-policy";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -42,8 +43,9 @@ export class ProjectAccessDeniedError extends Error {
  * Reconciles a client-supplied `projectId` against the caller, mirroring
  * project-resolver.ts's `getProject` gate exactly:
  *   1. Admins bypass (isAdminFromEvent) — same as getProject.
- *   2. Otherwise the caller must be the project owner OR share the
- *      project's organization (extractOrgFromEvent).
+ *   2. Otherwise the caller must share the project's organization
+ *      (extractOrgFromEvent); the owner is trusted only for a legacy project
+ *      that carries no organization (see projectAccessAllowed).
  *   3. Any failure to determine identity/org, or a missing project row,
  *      is treated as denial (fail closed) — never warn-and-proceed.
  *
@@ -101,11 +103,7 @@ export async function assertProjectAccess(
     throw new ProjectAccessDeniedError("Access denied");
   }
 
-  const hasAccess =
-    project.owner === userId ||
-    (!!userOrganization && project.organization === userOrganization);
-
-  if (!hasAccess) {
+  if (!projectAccessAllowed(project, userId, userOrganization)) {
     throw new ProjectAccessDeniedError("Access denied");
   }
 }

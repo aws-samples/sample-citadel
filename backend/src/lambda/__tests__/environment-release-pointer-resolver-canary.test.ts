@@ -213,6 +213,27 @@ describe("startCanary", () => {
     expect(result.transitionType).toBe("CANARY_START");
   });
 
+  it("refuses a candidate release cut for a different agent, with zero writes", async () => {
+    stubCurrentPointer("DEV", pointer());
+    ddbMock
+      .on(GetCommand, { TableName: AGENT_RELEASES_TABLE })
+      .resolves({ Item: release({ agentTargetId: "agent-OTHER" }) });
+    await expect(
+      startCanary(
+        {
+          agentTargetId: "agent-1",
+          environment: "DEV",
+          candidateReleaseId: "release-candidate",
+          percentBasisPoints: 1000,
+          stickiness: "conversation",
+        },
+        authContextFor("architect"),
+        "org-1",
+      ),
+    ).rejects.toThrow(/ValidationError.*different agent/);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
   it("refuses without release:canary permission (D6)", async () => {
     jest.spyOn(auth, "hasPermission").mockReturnValue(false);
     await expect(
@@ -426,6 +447,21 @@ describe("promoteCanary", () => {
         "org-1",
       ),
     ).rejects.toThrow(PromotionLadderError);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  it("refuses to cut over when the canary candidate belongs to a different agent, with zero writes", async () => {
+    stubCurrentPointer("DEV", activeCanaryPointer());
+    ddbMock
+      .on(GetCommand, { TableName: AGENT_RELEASES_TABLE })
+      .resolves({ Item: release({ agentTargetId: "agent-OTHER" }) });
+    await expect(
+      promoteCanary(
+        { agentTargetId: "agent-1", environment: "DEV" },
+        authContextFor("architect"),
+        "org-1",
+      ),
+    ).rejects.toThrow(/ValidationError.*different agent/);
     expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
   });
 

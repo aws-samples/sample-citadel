@@ -715,6 +715,23 @@ export async function validatePromotionApproval(
 }
 
 /**
+ * A release is cut for exactly one agent target. The pointer ladder and the
+ * quality gate are keyed by the agent in the request, so a release cut for a
+ * different agent must never be accepted: it would put agent B's code behind
+ * agent A's pointer and run the gate on B's evidence.
+ */
+function assertReleaseBelongsToAgent(
+  release: AgentRelease,
+  agentTargetId: string,
+): void {
+  if (release.agentTargetId !== agentTargetId) {
+    throw new Error(
+      `ValidationError: release ${release.releaseId} was cut for a different agent (${release.agentTargetId}), not ${agentTargetId}`,
+    );
+  }
+}
+
+/**
  * promoteEnvironmentReleasePointer — validates the target release EXISTS
  * and belongs to the caller's org, runs the quality gate
  * (validateReleaseGate), then moves the (org, agentTargetId,
@@ -747,6 +764,7 @@ export async function promoteEnvironmentReleasePointer(
       `SecurityError: release ${input.releaseId} belongs to a different org — an environment pointer must never point at another org's release`,
     );
   }
+  assertReleaseBelongsToAgent(targetRelease, input.agentTargetId);
 
   // G1 — ladder adjacency (consensus decision 1). Positioned AFTER
   // permission/existence/org checks and BEFORE the quality gate — a
@@ -870,6 +888,7 @@ export async function startCanary(
       `SecurityError: release ${input.candidateReleaseId} belongs to a different org — a canary must never point at another org's release`,
     );
   }
+  assertReleaseBelongsToAgent(candidate, input.agentTargetId);
 
   // The env must already have a current STABLE pointer to canary against
   // — a canary splits traffic between the running stable release and the
@@ -1031,6 +1050,7 @@ export async function promoteCanary(
       `SecurityError: candidate release ${candidateReleaseId} belongs to a different org`,
     );
   }
+  assertReleaseBelongsToAgent(candidate, input.agentTargetId);
 
   // D4 — re-run the full promotion gate at the moment of full cutover.
   await assertLadderAdjacency(

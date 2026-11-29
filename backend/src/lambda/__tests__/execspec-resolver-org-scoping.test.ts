@@ -365,6 +365,47 @@ describe("execspec-resolver — project-org scoping (finding 2c262386)", () => {
       expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
     });
 
+    test("cross-org caller with spec:approve: rejected event carries authResult DENIED and no UpdateCommand", async () => {
+      stubSpec("PENDING_REVIEW");
+      stubProject("org-a");
+      const auth = mockAuthContextFor("architect");
+      const event = crossOrgEvent("rejectExecutionSpecification", {
+        specId: "spec-1",
+        reason: "not viable",
+      });
+
+      await expect(
+        rejectExecutionSpecification("spec-1", "not viable", auth, event),
+      ).rejects.toBeInstanceOf(ProjectOrgAccessError);
+
+      const calls = ebMock.commandCalls(PutEventsCommand);
+      expect(calls).toHaveLength(1);
+      const detail = JSON.parse(calls[0].args[0].input.Entries![0].Detail!);
+      expect(detail.authResult).toBe("DENIED");
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    });
+
+    test("same-org permitted caller: rejected event carries authResult ALLOWED", async () => {
+      stubSpec("PENDING_REVIEW");
+      stubProject("org-a");
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: { ...existingSpec, status: "REJECTED", version: 2 },
+      });
+      const auth = mockAuthContextFor("architect");
+      const event = sameOrgEvent("rejectExecutionSpecification", {
+        specId: "spec-1",
+        reason: "not viable",
+      });
+
+      await rejectExecutionSpecification("spec-1", "not viable", auth, event);
+
+      const detail = JSON.parse(
+        ebMock.commandCalls(PutEventsCommand)[0].args[0].input.Entries![0]
+          .Detail!,
+      );
+      expect(detail.authResult).toBe("ALLOWED");
+    });
+
     test("audit-before-auth ordering preserved: governance.specification.rejected still emits on DENIED same-org attempts", async () => {
       stubSpec("PENDING_REVIEW");
       stubProject("org-a");

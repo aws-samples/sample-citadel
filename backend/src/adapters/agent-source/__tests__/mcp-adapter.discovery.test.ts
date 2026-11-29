@@ -4,7 +4,8 @@
  * tools/list. Global fetch is injected as a fake — no live network.
  */
 import { McpAdapter } from "../mcp-adapter";
-import type { AgentInvocationBlock } from "../base";
+import type { AgentCapabilityDescriptor, AgentInvocationBlock } from "../base";
+import { UrlRejectedError } from "../../../utils/url-safety";
 
 const URL_ = "https://mcp.example.com/rpc";
 
@@ -195,5 +196,83 @@ describe("McpAdapter.vendCredentials", () => {
       mode: "sync",
     };
     await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
+  });
+});
+
+describe("McpAdapter default transport is SSRF-safe", () => {
+  const publicLookup = jest.fn(async () => ["93.184.216.34"]);
+  const privateLookup = jest.fn(async () => ["10.0.0.5"]);
+
+  function descriptorFor(target: string): AgentCapabilityDescriptor {
+    return {
+      name: "tool",
+      description: "",
+      version: "1.0.0",
+      skills: [],
+      categories: [],
+      inputSchema: {},
+      outputSchema: {},
+      invocation: {
+        protocol: "MCP",
+        target,
+        auth: { mode: "NONE" },
+        mode: "sync",
+      },
+      origin: {
+        substrate: "mcp",
+        discoveredAt: "2026-06-28T00:00:00.000Z",
+        ownership: "external",
+      },
+    };
+  }
+
+  const req = { prompt: "hi", sessionId: "s1", attributes: {} };
+
+  beforeEach(() => {
+    publicLookup.mockClear();
+    privateLookup.mockClear();
+  });
+
+  it("healthCheck is unreachable when the host resolves to a private address", async () => {
+    const adapter = new McpAdapter({ dnsLookup: privateLookup });
+    const res = await adapter.healthCheck(URL_);
+    expect(res.reachable).toBe(false);
+    expect(res.detail).not.toContain("ETIMEDOUT");
+    expect(privateLookup).toHaveBeenCalled();
+  });
+
+  it("healthCheck is unreachable for a plain http:// target", async () => {
+    const adapter = new McpAdapter({ dnsLookup: publicLookup });
+    const res = await adapter.healthCheck("http://mcp.example.com/rpc");
+    expect(res.reachable).toBe(false);
+    expect(publicLookup).not.toHaveBeenCalled();
+  });
+
+  it("invoke rejects a loopback IPv4 literal target", async () => {
+    const adapter = new McpAdapter({ dnsLookup: publicLookup });
+    await expect(
+      adapter.invoke(req, descriptorFor("https://127.0.0.1/rpc")),
+    ).rejects.toBeInstanceOf(UrlRejectedError);
+  });
+
+  it("invoke rejects an IPv4-mapped IPv6 loopback literal target", async () => {
+    const adapter = new McpAdapter({ dnsLookup: publicLookup });
+    await expect(
+      adapter.invoke(req, descriptorFor("https://[::ffff:127.0.0.1]/rpc")),
+    ).rejects.toBeInstanceOf(UrlRejectedError);
+  });
+
+  it("invoke rejects a hostname that resolves to a private address", async () => {
+    const adapter = new McpAdapter({ dnsLookup: privateLookup });
+    await expect(
+      adapter.invoke(req, descriptorFor(URL_)),
+    ).rejects.toBeInstanceOf(UrlRejectedError);
+  });
+
+  it("describe fails closed (empty handshake) when the host resolves to a private address", async () => {
+    const adapter = new McpAdapter({ dnsLookup: privateLookup });
+    await expect(adapter.describe(URL_)).rejects.toBeInstanceOf(
+      UrlRejectedError,
+    );
   });
 });

@@ -590,6 +590,76 @@ describe("listGovernanceFindings", () => {
     expect(result.items[0].findingId).toBe("f1");
   });
 
+  describe("workflowId path cursor never derives from rows the caller cannot see", () => {
+    const decodeCursor = (c: string | null) =>
+      c === null ? null : JSON.parse(Buffer.from(c, "base64").toString("utf8"));
+
+    const run = async (
+      items: ReturnType<typeof makeDdbRow>[],
+      lastKey: Record<string, unknown> | undefined,
+    ) => {
+      isAdminFromEventMock.mockReturnValue(false);
+      extractOrgFromEventMock.mockResolvedValue("org-a");
+      ddbMock.on(QueryCommand).resolves({
+        Items: items,
+        LastEvaluatedKey: lastKey,
+      });
+      return (await handler(
+        makeEvent({
+          fieldName: "listGovernanceFindings",
+          args: { workflowId: "wf-42" },
+        }),
+      )) as { items: unknown[]; nextCursor: string | null };
+    };
+
+    test("foreign workflow (every row filtered out): no items and no nextCursor", async () => {
+      const result = await run(
+        [makeDdbRow({ findingId: "f-b1", orgId: "org-b", timestamp: 1 })],
+        { findingId: "f-b1", workflowId: "wf-42", timestamp: 1 },
+      );
+
+      expect(result.items).toEqual([]);
+      expect(result.nextCursor).toBeNull();
+    });
+
+    test("last evaluated row is foreign: cursor is rebuilt from the last visible row, not the foreign key", async () => {
+      const result = await run(
+        [
+          makeDdbRow({ findingId: "f-a1", orgId: "org-a", timestamp: 1 }),
+          makeDdbRow({ findingId: "f-b9", orgId: "org-b", timestamp: 2 }),
+        ],
+        { findingId: "f-b9", workflowId: "wf-42", timestamp: 2 },
+      );
+
+      expect(result.items).toHaveLength(1);
+      const cursor = decodeCursor(result.nextCursor);
+      expect(cursor.findingId).toBe("f-a1");
+      expect(JSON.stringify(cursor)).not.toContain("f-b9");
+    });
+
+    test("last evaluated row is the caller's own: cursor is unchanged", async () => {
+      const lastKey = { findingId: "f-a2", workflowId: "wf-42", timestamp: 2 };
+      const result = await run(
+        [
+          makeDdbRow({ findingId: "f-a1", orgId: "org-a", timestamp: 1 }),
+          makeDdbRow({ findingId: "f-a2", orgId: "org-a", timestamp: 2 }),
+        ],
+        lastKey,
+      );
+
+      expect(decodeCursor(result.nextCursor)).toEqual(lastKey);
+    });
+
+    test("no more pages: nextCursor stays null", async () => {
+      const result = await run(
+        [makeDdbRow({ findingId: "f-a1", orgId: "org-a", timestamp: 1 })],
+        undefined,
+      );
+
+      expect(result.nextCursor).toBeNull();
+    });
+  });
+
   test("workflowId path adds sinceTs as SK comparator with #ts placeholder", async () => {
     isAdminFromEventMock.mockReturnValue(true);
     ddbMock.on(QueryCommand).resolves({ Items: [] });

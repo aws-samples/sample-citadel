@@ -984,3 +984,88 @@ describe("defensive read-result handling", () => {
     expect(messages.map((m) => m.message)).toEqual(["num-a", "num-b"]);
   });
 });
+
+describe("assembleReplayPackage — org-less related rows are not exposed (execution kind)", () => {
+  const sectionCases: Array<[string, string, string]> = [
+    ["workflows-test", "workflow", "workflowId"],
+    ["execspec-test", "execSpec", "specId"],
+    ["agent-config-test", "agentConfig", "agentId"],
+  ];
+
+  function rowsWith(tableName: string, row: Record<string, unknown>) {
+    const rows: Record<string, Record<string, unknown>> = {
+      "executions-test": fullyLinkedExecutionItem("org-1"),
+      "workflows-test": { workflowId: "wf-1", orgId: "org-1" },
+      "execspec-test": { specId: "spec-1", orgId: "org-1" },
+      "model-config-test": { scope: "scope-1", orgId: "org-1" },
+      "agent-config-test": { agentId: "agent-1", orgId: "org-1" },
+    };
+    rows[tableName] = row;
+    return rows;
+  }
+
+  test.each(sectionCases)(
+    "%s row without orgId -> sections.%s is null and the package still builds",
+    async (tableName, section, idKey) => {
+      mockLinkedGets(rowsWith(tableName, { [idKey]: "x-1", secret: "s" }));
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+      const result = await assembleReplayPackage(
+        "org-1",
+        "execution",
+        "exec-1",
+      );
+      expect(
+        (result.sections as unknown as Record<string, unknown>)[section],
+      ).toBeNull();
+    },
+  );
+
+  test.each(sectionCases)(
+    "%s row with a non-string orgId -> sections.%s is null",
+    async (tableName, section, idKey) => {
+      mockLinkedGets(rowsWith(tableName, { [idKey]: "x-1", orgId: 42 }));
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+      const result = await assembleReplayPackage(
+        "org-1",
+        "execution",
+        "exec-1",
+      );
+      expect(
+        (result.sections as unknown as Record<string, unknown>)[section],
+      ).toBeNull();
+    },
+  );
+
+  test("same-org agentConfig row is still included", async () => {
+    mockLinkedGets(
+      rowsWith("agent-config-test", { agentId: "agent-1", orgId: "org-1" }),
+    );
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await assembleReplayPackage("org-1", "execution", "exec-1");
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
+  });
+
+  test("modelConfig row without orgId is kept (global-scope rows may lack an orgId)", async () => {
+    mockLinkedGets(
+      rowsWith("model-config-test", { scope: "scope-1", model: "m" }),
+    );
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await assembleReplayPackage("org-1", "execution", "exec-1");
+    expect(result.sections.modelConfig).toMatchObject({ scope: "scope-1" });
+  });
+
+  test("foreign-org agentConfig row still throws CrossOrgRowError", async () => {
+    mockLinkedGets(
+      rowsWith("agent-config-test", { agentId: "agent-1", orgId: "org-OTHER" }),
+    );
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    await expect(
+      assembleReplayPackage("org-1", "execution", "exec-1"),
+    ).rejects.toThrow(CrossOrgRowError);
+  });
+});
