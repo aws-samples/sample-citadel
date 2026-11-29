@@ -100,6 +100,14 @@ jest.mock("../../adapters/agent-source/invoke-support", () => {
   return { ...actual, vendImportCredentials: mockVend };
 });
 
+// Stored external ids are resolved from Secrets Manager via credential-manager.
+const mockGetAgentInvocationSecret = jest.fn();
+jest.mock("../../utils/credential-manager", () => ({
+  __esModule: true,
+  getAgentInvocationSecret: (...a: unknown[]) =>
+    mockGetAgentInvocationSecret(...a),
+}));
+
 const DEPLOY_ACCOUNT = "111122223333";
 const FOREIGN_ACCOUNT = "999988887777";
 const CROSS_ROLE = `arn:aws:iam::${FOREIGN_ACCOUNT}:role/CitadelInvoke`;
@@ -271,6 +279,52 @@ describe("cross-account imported invoke", () => {
     expect(mockAgentCoreSend).not.toHaveBeenCalled();
     // Response stored + published exactly as today.
     expect(mockDynamoSend).toHaveBeenCalled();
+  });
+
+  it("reads the stored external id first: hydrates it from Secrets Manager before assuming the role", async () => {
+    const REF =
+      "arn:aws:secretsmanager:us-east-1:111122223333:secret:/citadel/agents/test-org/abc-AbCdEf";
+    mockGetAgentInvocationSecret.mockResolvedValue("ext-from-secret");
+    mockVend.mockResolvedValue({
+      roleArn: CROSS_ROLE,
+      accessKeyId: "ASIA-ASSUMED",
+      secretAccessKey: ASSUMED_SECRET,
+      sessionToken: "assumed-token",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    });
+    const { externalId: _legacy, ...withoutInline } = crossInvocation;
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation({ ...withoutInline, externalIdRef: REF }),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockGetAgentInvocationSecret).toHaveBeenCalledWith(REF, "test-org");
+    expect(mockVend).toHaveBeenCalledTimes(1);
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      externalId: "ext-from-secret",
+    });
+  });
+
+  it("FAILS the invoke (no fall back to handler identity) when the stored external id cannot be read", async () => {
+    const REF =
+      "arn:aws:secretsmanager:us-east-1:111122223333:secret:/citadel/agents/test-org/abc-AbCdEf";
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockGetAgentInvocationSecret.mockRejectedValue(new Error("denied"));
+    const { externalId: _legacy, ...withoutInline } = crossInvocation;
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation({ ...withoutInline, externalIdRef: REF }),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockVend).not.toHaveBeenCalled();
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+    expect(mockSsmSend).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 
   it("NEVER logs the assumed secret", async () => {

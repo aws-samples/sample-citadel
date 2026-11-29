@@ -1148,17 +1148,24 @@ export async function importAgent(
   // invocation.roleArn (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and
   // assume it (externalId-gated). Omitted ⇒ left unset (back-compat: existing
   // same-account imports unchanged). Not secrets — the role must trust Citadel
-  // and is externalId-gated — so both are persisted verbatim alongside the
-  // other invocation fields. (testImportedAgent/probe map these via
-  // buildTestInvocationDescriptor; this is the record-persisting counterpart.)
+  // and is externalId-gated — so the role ARN is persisted verbatim alongside
+  // the other invocation fields; the external id is NOT (see below).
+  // (testImportedAgent/probe map these via buildTestInvocationDescriptor; this
+  // is the record-persisting counterpart.)
   const invokeRoleArn = asNonEmptyString(root.invocationRoleArn);
   if (invokeRoleArn) {
     invocation.roleArn = invokeRoleArn;
   }
-  const invokeExternalId = asNonEmptyString(root.invocationExternalId);
-  if (invokeExternalId) {
-    invocation.externalId = invokeExternalId;
-  }
+  // The external id is a confused-deputy control: it is kept OUT of the record.
+  // The raw value (flat field, or one smuggled into the nested invocation
+  // block) is held here, moved to Secrets Manager by
+  // ensureInvocationSecretStored, and only the secret reference is persisted
+  // as invocation.externalIdRef.
+  const invokeExternalId =
+    asNonEmptyString(root.invocationExternalId) ??
+    asNonEmptyString(invocation.externalId);
+  delete invocation.externalId;
+  delete invocation.externalIdRef;
   // Cross-account imports MUST carry an ExternalId (confused-deputy guard).
   // The IAM policy condition (Null sts:ExternalId false) enforces this at
   // the STS layer; this runtime check gives a clear validation error before
@@ -1408,6 +1415,33 @@ export async function importAgent(
     // TODO(agent-import): invoke-side secretRef resolution is a follow-up
   };
 
+  // Move the cross-account external id into Secrets Manager and attach ONLY
+  // the returned reference to invocation.externalIdRef. Same contract as the
+  // invocation secret above: memoised, runs before any record write, a store
+  // failure is a hard error, and the raw value is never logged or persisted.
+  let externalIdStored = false;
+  const ensureExternalIdStored = async (): Promise<void> => {
+    if (externalIdStored || !invokeExternalId) return;
+    let stored: StoreAgentInvocationSecretResult;
+    try {
+      stored = await storeAgentInvocationSecret(
+        orgId,
+        uuidv4(),
+        invokeExternalId,
+      );
+    } catch (err) {
+      console.error(
+        "agent-import-resolver: failed to store imported-agent external id (raw value not logged):",
+        err,
+      );
+      throw new Error(
+        "Failed to persist invocation secret to Secrets Manager for imported agent",
+      );
+    }
+    invocation.externalIdRef = stored.secretArn;
+    externalIdStored = true;
+  };
+
   if (match && reason) {
     // Conflict detected but no resolution chosen → ask the caller to pick.
     if (!onConflict) {
@@ -1425,6 +1459,7 @@ export async function importAgent(
     // replace → overwrite the existing record in place (preserve its recordId).
     if (onConflict === "replace") {
       await ensureInvocationSecretStored();
+      await ensureExternalIdStored();
       const adrId = await createImportAdrBestEffort();
       const replaced = await registryService.updateResource(
         "agent",
@@ -1448,6 +1483,7 @@ export async function importAgent(
     // copy → create a new record under a non-colliding suffixed name.
     if (onConflict === "copy") {
       await ensureInvocationSecretStored();
+      await ensureExternalIdStored();
       const taken = new Set(orgRecords.map((r) => r.name));
       const copyName = buildImportCopyName(name, taken);
       const adrId = await createImportAdrBestEffort();
@@ -1471,6 +1507,7 @@ export async function importAgent(
   // 4. No conflict (or no match for a supplied onConflict) → create a fresh
   //    DRAFT/inactive record. Never auto-activate.
   await ensureInvocationSecretStored();
+  await ensureExternalIdStored();
   const adrId = await createImportAdrBestEffort();
   const created = await registryService.createResource("agent", name, {
     name,
