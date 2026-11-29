@@ -89,6 +89,18 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // username→sub identity mapping fallback path (resolveSubFromUsername),
   // which returns null when the var is unset — a documented, safe no-op.
   "intake-consent-resolver": new Set(["USER_POOL_ID"]),
+
+  // conversation-resolver's agent organization check (assertAgentOrgAccess)
+  // returns immediately when REGISTRY_ID is unset, so the function runs
+  // unchanged without it. Additive hardening, inert until the stack supplies
+  // REGISTRY_ID and a GetRegistryRecord grant (same optional treatment as
+  // agent-message-handler's REGISTRY_ID in the BackendStack guard below).
+  //
+  // ENVIRONMENT is the same types/index.ts type-only-import false positive
+  // documented for organization-resolver in the BackendStack guard below:
+  // registry-service -> record-visibility -> auth -> "../types" re-exports
+  // types only, so no ENVIRONMENT read is reachable at runtime.
+  "conversation-resolver": new Set(["REGISTRY_ID", "ENVIRONMENT"]),
 };
 
 // ---------------------------------------------------------------------------
