@@ -2554,6 +2554,24 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // Explicit Deny on Project=Citadel-tagged functions and runtimes so the
+    // import test/probe/describe calls cannot reach platform resources.
+    // Deny statements only narrow the role's existing wildcard Allows.
+    {
+      effect: "Deny",
+      actions: ["lambda:InvokeFunction"],
+      resources: ["arn:aws:lambda:*:000000000000:function:*"],
+      conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
+    },
+    {
+      effect: "Deny",
+      actions: ["bedrock-agentcore:InvokeAgentRuntime", "bedrock:InvokeAgent"],
+      resources: [
+        "arn:aws:bedrock-agentcore:*:000000000000:runtime/*",
+        "arn:aws:bedrock:*:000000000000:agent-alias/*",
+      ],
+      conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
+    },
   ],
   // AgentImportManifestResultHandlerAC7A0B8E is merged into its existing
   // key above (sqs:SendMessage DLQ grant + the renamed agent-registry

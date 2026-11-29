@@ -462,7 +462,8 @@ interface AgentInvocationBlock {
   region?: string;
   account?: string;
   roleArn?: string;                     // cross-account INVOKE role (externalId-gated)
-  externalId?: string;                  // STS ExternalId (confused-deputy guard)
+  externalIdRef?: string;               // Secrets Manager ARN of the STS ExternalId (confused-deputy guard)
+  externalId?: string;                  // LEGACY inline ExternalId (pre-existing records only; never written, redacted from responses)
   analysisRoleArn?: string;             // cross-account read-only role for activation trust-path
 }
 
@@ -654,7 +655,8 @@ Identity and credentials:
 
 - Discovery role: read-only describe/list, the minimum to enumerate and introspect. Never write, never invoke.
 - Per-agent invoke role: vended by PolicyManager, scoped to exactly one target ARN. Imported agents do not share an invoke role.
-- Cross-account: `AssumeRole` plus an external ID to defeat the confused-deputy problem.
+- Cross-account: `AssumeRole` plus an external ID to defeat the confused-deputy problem. `PolicyManager.assumeScopedRole` refuses any hop whose target role is in a different account than the calling identity unless a non-blank external ID is supplied; in-account hops are unchanged.
+- External ID storage: the external ID of an invoke role is stored in Secrets Manager (`/citadel/agents/{orgId}/{id}`) and the record keeps only `invocation.externalIdRef`. It is never written to the record description or customMetadata and is stripped from the `config` returned to clients. Compatibility: records imported before this change keep the value inline in `invocation.externalId`; the invoke and activation paths read the stored secret first and fall back to the inline value, so those records keep working. Their inline copy is removed from responses immediately and from the description on the next update; re-importing the agent moves the value into Secrets Manager.
 - Secrets: API keys, OAuth client secrets, and bearer tokens live in Secrets Manager and are referenced by `secretRef`. They never enter the descriptor record.
 
 Governance (as-built). Every import is recorded and gated through the existing governance engine:

@@ -21,6 +21,9 @@ jest.mock("@aws-sdk/client-dynamodb", () => {
     DescribeTableCommand: jest
       .fn()
       .mockImplementation((input) => ({ _type: "DescribeTable", input })),
+    ListTagsOfResourceCommand: jest
+      .fn()
+      .mockImplementation((input) => ({ _type: "ListTagsOfResource", input })),
     KeyType: { HASH: "HASH", RANGE: "RANGE" },
     ScalarAttributeType: { S: "S" },
     BillingMode: { PAY_PER_REQUEST: "PAY_PER_REQUEST" },
@@ -41,7 +44,7 @@ describe("DynamoDBAdapter", () => {
   });
 
   describe("requiredPolicies", () => {
-    it("returns provision policies (documentation-only; never minted onto citadel-ds-<id>) for CreateTable, DeleteTable, DescribeTable, TagResource", () => {
+    it("returns provision policies (documentation-only; never minted onto citadel-ds-<id>) for CreateTable, DeleteTable, DescribeTable, ListTagsOfResource", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -52,7 +55,7 @@ describe("DynamoDBAdapter", () => {
         "dynamodb:CreateTable",
         "dynamodb:DeleteTable",
         "dynamodb:DescribeTable",
-        "dynamodb:TagResource",
+        "dynamodb:ListTagsOfResource",
       ]);
       expect(policies.provision[0].resources).toEqual(["*"]);
     });
@@ -127,12 +130,38 @@ describe("DynamoDBAdapter", () => {
       );
     });
 
-    it("handles ResourceInUseException as idempotent success", async () => {
+    it("treats ResourceInUseException on a table already tagged for this datastore as idempotent success", async () => {
       const sdkError = new Error("Table already exists");
       sdkError.name = "ResourceInUseException";
-      mockSend.mockRejectedValueOnce(sdkError);
+      mockSend
+        .mockRejectedValueOnce(sdkError)
+        .mockResolvedValueOnce({
+          Table: {
+            TableArn:
+              "arn:aws:dynamodb:us-east-1:123456789012:table/my-test-table",
+          },
+        })
+        .mockResolvedValueOnce({
+          Tags: [
+            { Key: "citadel:dataStoreId", Value: "ds-1" },
+            { Key: "citadel:orgId", Value: "org-1" },
+          ],
+        });
       const result = await adapter.provision(config, MOCK_SCOPED_CREDENTIALS);
       expect(result.resourceArn).toContain("my-test-table");
+    });
+
+    it("refuses ResourceInUseException on a table it cannot prove it owns", async () => {
+      const sdkError = new Error("Table already exists");
+      sdkError.name = "ResourceInUseException";
+      mockSend
+        .mockRejectedValueOnce(sdkError)
+        .mockRejectedValue(
+          Object.assign(new Error("denied"), { name: "AccessDeniedException" }),
+        );
+      await expect(
+        adapter.provision(config, MOCK_SCOPED_CREDENTIALS),
+      ).rejects.toThrow(ProvisioningError);
     });
 
     it("wraps AccessDeniedException in PermissionError", async () => {

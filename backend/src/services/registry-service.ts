@@ -29,6 +29,7 @@ import type { Viewer } from "../utils/record-visibility";
 import { isRecordVisible } from "../utils/record-visibility";
 import { resolveKind, inferKindFromParsed } from "../utils/citadel-kind";
 import type { CitadelKind } from "../utils/citadel-kind";
+import { redactInvocationExternalIdFromConfig } from "../utils/invocation-redact";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -202,7 +203,18 @@ export interface AgentInvocationBlock {
   region?: string;
   account?: string;
   roleArn?: string;
+  /**
+   * STS ExternalId for {@link roleArn}. Legacy records only: new imports keep
+   * the value in Secrets Manager ({@link externalIdRef}) and never persist it
+   * here. Redacted from every client response.
+   */
   externalId?: string;
+  /**
+   * Secrets Manager ARN holding the STS ExternalId for {@link roleArn}. This is
+   * where the external id lives for records created after it stopped being
+   * stored inline; read it with `hydrateInvocationExternalId`.
+   */
+  externalIdRef?: string;
   /**
    * Operator-supplied READ-ONLY analysis role in the TARGET account of a
    * cross-account `roleArn` (US-IMP Phase-2). When present, the activation
@@ -2398,9 +2410,11 @@ export class RegistryService {
 
     // Inject description into the config JSON so the frontend picker
     // (which reads config.description) displays it without a frontend change.
-    const enrichedConfig = RegistryService.ensureConfigDescription(
-      configJson,
-      description,
+    // The external id of an imported agent's cross-account role is never
+    // returned to clients (records imported before it moved to Secrets Manager
+    // still carry it inline in the description).
+    const enrichedConfig = redactInvocationExternalIdFromConfig(
+      RegistryService.ensureConfigDescription(configJson, description),
     );
 
     return {

@@ -40,6 +40,10 @@ import {
   SEED_VERSION as SEED_EVAL_SUITES_VERSION,
   computeSeedEvalSuitesFingerprint,
 } from "../src/lambda/seed-eval-suites/definitions";
+import {
+  RDS_ALLOWED_INSTANCE_CLASSES,
+  RDS_MAX_ALLOCATED_STORAGE_GIB,
+} from "../src/lambda/adapters/rds-limits";
 
 // Resolve backend/src/lambda/registry-provisioner.ts regardless of whether
 // this module is loaded from source (backend/lib/) via ts-jest or from the
@@ -3343,9 +3347,19 @@ export class BackendStack extends cdk.Stack {
     // region + a mandatory citadel:dataStoreId request tag — the adapter
     // (DynamoDBAdapter.provision) always tags at create, so an untagged
     // CreateTable call is refused by the condition before it ever reaches
-    // AWS. Delete/Describe/Tag are bounded to account+region and gated by
-    // a mandatory citadel:dataStoreId RESOURCE tag, so the platform role
-    // can only delete/describe/tag tables that are already citadel-managed.
+    // AWS. Delete/Describe are bounded to account+region and gated by a
+    // mandatory citadel:dataStoreId RESOURCE tag, so the platform role can
+    // only delete/describe tables that are already citadel-managed.
+    //
+    // IMPORTANT: that condition only proves a citadel:dataStoreId tag EXISTS
+    // on the table. IAM cannot compare its VALUE to the datastore being
+    // deleted (the platform role is not session-tagged per call), so another
+    // tenant's Citadel table also satisfies it. The binding control is the
+    // code in DynamoDBAdapter.deprovision: it reads the table's tags and
+    // deletes only when citadel:dataStoreId and citadel:orgId equal the
+    // datastore record's and the name equals the name recorded at creation.
+    // TagResource is deliberately NOT granted: the adapter never re-tags a
+    // pre-existing table, so a name conflict cannot be turned into ownership.
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -3360,11 +3374,7 @@ export class BackendStack extends cdk.Stack {
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "dynamodb:DeleteTable",
-          "dynamodb:DescribeTable",
-          "dynamodb:TagResource",
-        ],
+        actions: ["dynamodb:DeleteTable", "dynamodb:DescribeTable"],
         resources: [
           `arn:${cdk.Aws.PARTITION}:dynamodb:${this.region}:${this.account}:table/*`,
         ],
@@ -3373,18 +3383,60 @@ export class BackendStack extends cdk.Stack {
         },
       }),
     );
+    // Ownership reads for the CONNECT_EXISTING preflight
+    // (DynamoDBAdapter.preflight): describe a table that an operator opted in
+    // by tagging it citadel:orgId. Read-only; an untagged table is
+    // AccessDenied, which the adapter treats as a refusal.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:DescribeTable"],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:dynamodb:${this.region}:${this.account}:table/*`,
+        ],
+        conditions: {
+          Null: { "aws:ResourceTag/citadel:orgId": "false" },
+        },
+      }),
+    );
+    // Tag reads. Deliberately unconditioned: the adapters must be able to
+    // READ the tags of a table that carries the wrong tags (or none) in order
+    // to refuse it, and tag reads expose no table data. Writes to tags are not
+    // granted anywhere.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:ListTagsOfResource"],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:dynamodb:${this.region}:${this.account}:table/*`,
+        ],
+      }),
+    );
 
     // Continuum C3 (PR-2): RDS control-plane provisioning. Same shape as
     // DynamoDB above — CreateDBInstance is "*" + region/tag-gated;
-    // Delete/Describe/AddTags are account+region bounded + gated by a
-    // mandatory citadel:dataStoreId resource tag.
+    // Delete/Describe are account+region bounded + gated by a mandatory
+    // citadel:dataStoreId resource tag. As with DynamoDB, the tag-exists
+    // condition cannot bind the call to the datastore being deleted: the
+    // binding control is RdsAdapter.deprovision, which compares the
+    // instance's tags (DescribeDBInstances TagList) and identifier to the
+    // datastore record before DeleteDBInstance. AddTagsToResource is
+    // deliberately NOT granted (no re-tagging of pre-existing instances).
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["rds:CreateDBInstance"],
         resources: ["*"],
         conditions: {
-          StringEquals: { "aws:RequestedRegion": this.region },
+          StringEquals: {
+            "aws:RequestedRegion": this.region,
+            // Same bounds RdsAdapter.provision enforces in code
+            // (rds-limits.ts): a tenant cannot request an oversized instance.
+            "rds:DatabaseClass": [...RDS_ALLOWED_INSTANCE_CLASSES],
+          },
+          NumericLessThanEquals: {
+            "rds:StorageSize": String(RDS_MAX_ALLOCATED_STORAGE_GIB),
+          },
           Null: { "aws:RequestTag/citadel:dataStoreId": "false" },
         },
       }),
@@ -3392,16 +3444,28 @@ export class BackendStack extends cdk.Stack {
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "rds:DeleteDBInstance",
-          "rds:DescribeDBInstances",
-          "rds:AddTagsToResource",
-        ],
+        actions: ["rds:DeleteDBInstance", "rds:DescribeDBInstances"],
         resources: [
           `arn:${cdk.Aws.PARTITION}:rds:${this.region}:${this.account}:db:*`,
         ],
         conditions: {
           Null: { "aws:ResourceTag/citadel:dataStoreId": "false" },
+        },
+      }),
+    );
+    // Ownership read for the CONNECT_EXISTING preflight
+    // (RdsAdapter.preflight): describe an instance that an operator opted in
+    // by tagging it citadel:orgId. Read-only; DescribeDBInstances returns the
+    // TagList inline, so no ListTagsForResource grant is needed.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["rds:DescribeDBInstances"],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:rds:${this.region}:${this.account}:db:*`,
+        ],
+        conditions: {
+          Null: { "aws:ResourceTag/citadel:orgId": "false" },
         },
       }),
     );
@@ -3419,7 +3483,7 @@ export class BackendStack extends cdk.Stack {
             "condition, and the corresponding adapter always sets that tag at create " +
             "(DynamoDBAdapter.provision, RdsAdapter.provision, " +
             "KnowledgeBaseAdapter.provision), so an untagged create call is refused " +
-            "by the condition. DynamoDB/RDS Delete/Describe/Tag statements use a " +
+            "by the condition. DynamoDB/RDS Delete/Describe statements use a " +
             "table/*  and db:*  wildcard because the concrete identifier is only " +
             "known at runtime, but are bounded to this account+region and gated by " +
             "a mandatory aws:ResourceTag/citadel:dataStoreId condition, so the " +

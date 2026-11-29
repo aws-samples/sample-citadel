@@ -1541,6 +1541,10 @@ export class ArbiterStack extends cdk.Stack {
         // AppsTable.OrgIndex, so without this env var fabricated agents
         // would only become visible after the reconciler runs.
         ...(props.appsTable && { APPS_TABLE: props.appsTable.tableName }),
+        // fabricator/fence.py tags its injection-pattern metric with
+        // Environment=os.getenv("ENVIRONMENT", "dev"); without this the metric
+        // is mislabelled "dev" in every other environment.
+        ENVIRONMENT: props.environment,
         REGISTRY_ID: registryId,
 
         REGISTRY_GENERATION,

@@ -421,6 +421,34 @@ jobs:
       - name: Run tests
         run: pytest service/ -v --tb=short
 
+  # ── Container lint: hadolint + digest/USER/HEALTHCHECK invariants ──
+  container-lint:
+    name: Container Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Dockerfile invariants (digest pins, USER, HEALTHCHECK)
+        run: bash scripts/test-dockerfiles.sh
+
+      - name: hadolint (agent intake)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: service/agent_intake_single/Dockerfile
+          config: .hadolint.yaml
+
+      - name: hadolint (PDF generator)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: service/hld_pdf_generator/Dockerfile
+          config: .hadolint.yaml
+
+      - name: hadolint (python build image)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: backend/lib/python-build-image/Dockerfile
+          config: .hadolint.yaml
+
   # ── Security scanning ──
   security:
     name: Security Scan

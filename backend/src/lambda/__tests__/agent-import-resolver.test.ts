@@ -1090,13 +1090,28 @@ describe("importAgent — invocation roleArn / externalId", () => {
 
   /** The invocation block within the metadata handed to serializeCustomMetadata. */
   const stampedInvocation = ():
-    { roleArn?: string; externalId?: string } | undefined => {
+    | { roleArn?: string; externalId?: string; externalIdRef?: string }
+    | undefined => {
     const call = mockSerializeCustomMetadata.mock.calls[0];
     return call
-      ? (call[0] as { invocation?: { roleArn?: string; externalId?: string } })
-          .invocation
+      ? (
+          call[0] as {
+            invocation?: {
+              roleArn?: string;
+              externalId?: string;
+              externalIdRef?: string;
+            };
+          }
+        ).invocation
       : undefined;
   };
+
+  /** Everything handed to the Registry on the create path, as one string. */
+  const persistedPayload = (): string =>
+    JSON.stringify([
+      mockCreateResource.mock.calls,
+      mockSerializeCustomMetadata.mock.calls,
+    ]);
 
   it("stamps invocation.roleArn + externalId into the persisted customMetadata when provided", async () => {
     mockCreateResource.mockResolvedValue(
@@ -1116,7 +1131,89 @@ describe("importAgent — invocation roleArn / externalId", () => {
     );
 
     expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    // The external id is NEVER persisted in the record: it moves to Secrets
+    // Manager and the record carries only the reference.
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
+    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
+      ORG,
+      expect.any(String),
+      INVOKE_EXTERNAL_ID,
+    );
+  });
+
+  it("never writes the external id into the record description or customMetadata", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+
+    await importAgent(
+      validInput({
+        invocationRoleArn: INVOKE_ROLE_ARN,
+        invocationExternalId: INVOKE_EXTERNAL_ID,
+      }),
+      eventWithOrg,
+    );
+
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
+  });
+
+  it("drops an external id smuggled inside the nested invocation block", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+    const input = validInput({ invocationRoleArn: INVOKE_ROLE_ARN });
+    (input.invocation as Record<string, unknown>).externalId = "nested-ext-9";
+
+    await importAgent(input, eventWithOrg);
+
+    expect(persistedPayload()).not.toContain("nested-ext-9");
+    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
+      ORG,
+      expect.any(String),
+      "nested-ext-9",
+    );
+  });
+
+  it("does not touch Secrets Manager when no external id is supplied", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+
+    await importAgent(validInput(), eventWithOrg);
+
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+  });
+
+  it("fails the import (and writes no record) when the external id cannot be stored", async () => {
+    mockStoreAgentInvocationSecret.mockRejectedValueOnce(
+      new Error("secretsmanager down"),
+    );
+
+    await expect(
+      importAgent(
+        validInput({
+          invocationRoleArn: INVOKE_ROLE_ARN,
+          invocationExternalId: INVOKE_EXTERNAL_ID,
+        }),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/Failed to persist/);
+    expect(mockCreateResource).not.toHaveBeenCalled();
   });
 
   it("leaves invocation.roleArn + externalId unset when not provided", async () => {
@@ -1158,7 +1255,9 @@ describe("importAgent — invocation roleArn / externalId", () => {
     });
 
     expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
   });
 
   it("END-TO-END cross-account: a CROSS-ACCOUNT invocationRoleArn is persisted on invocation.roleArn (activation can now detect it)", async () => {
@@ -1182,7 +1281,8 @@ describe("importAgent — invocation roleArn / externalId", () => {
     // activation trust-path + invoke paths (isCrossAccountRoleArn vs ACCOUNT_ID)
     // can now detect the cross-account target and assume it.
     expect(stampedInvocation()?.roleArn).toBe(CROSS_ACCOUNT_INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
   });
 
   it("rejects cross-account invocationRoleArn when invocationExternalId is missing", async () => {
@@ -2250,17 +2350,71 @@ describe("handler — discoverAgents authorization", () => {
     expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
   });
 
-  it("allows a caller with role architect (reaches discovery logic)", async () => {
+  it("denies an architect a same-account SCAN (it runs under the platform identity)", async () => {
     mockIsAdminFromEvent.mockReturnValue(false);
     mockHasRoleFromEvent.mockReturnValue(true);
 
-    await expect(handler(scanEvent())).resolves.toEqual([]);
-    expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
-    // The gate must check specifically for the architect role.
-    expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
-      expect.anything(),
-      "architect",
+    await expect(handler(scanEvent())).rejects.toThrow(
+      /requires the admin role/i,
     );
+    expect(mockTagScanDiscover).not.toHaveBeenCalled();
+  });
+
+  it("denies an architect a SCAN whose discovery role is in the platform account", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      mockIsAdminFromEvent.mockReturnValue(false);
+      mockHasRoleFromEvent.mockReturnValue(true);
+      const event = scanEvent();
+      event.arguments.input = {
+        source: "SCAN",
+        discoveryRoleArn: "arn:aws:iam::111122223333:role/Same",
+        discoveryExternalId: "e",
+      } as never;
+      await expect(handler(event)).rejects.toThrow(/requires the admin role/i);
+      expect(mockTagScanDiscover).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("allows an architect a SCAN through a cross-account discovery role", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      mockIsAdminFromEvent.mockReturnValue(false);
+      mockHasRoleFromEvent.mockReturnValue(true);
+      const event = scanEvent();
+      event.arguments.input = {
+        source: "SCAN",
+        discoveryRoleArn: "arn:aws:iam::999988887777:role/Discovery",
+        discoveryExternalId: "ext-1",
+      } as never;
+      await expect(handler(event)).resolves.toEqual([]);
+      expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
+      expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
+        expect.anything(),
+        "architect",
+      );
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("allows an architect a PASTE discovery (pure parsing, no AWS call)", async () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    const event = scanEvent();
+    event.arguments.input = {
+      source: "PASTE",
+      ref: "https://agent.example.com/invoke",
+    } as never;
+    mockResolveSourceRef.mockReturnValue({
+      protocol: "HTTP_ENDPOINT",
+      substrate: "http",
+      target: "https://agent.example.com/invoke",
+    });
+    await expect(handler(event)).resolves.toHaveLength(1);
+    expect(mockTagScanDiscover).not.toHaveBeenCalled();
   });
 
   it("denies a caller with role developer (authenticated but neither admin nor architect)", async () => {
@@ -2303,14 +2457,31 @@ describe("handler — describeAgentCandidate authorization", () => {
     expect(mockDescribe).toHaveBeenCalledTimes(1);
   });
 
-  it("allows a caller with role architect (reaches the protocol adapter)", async () => {
+  it("denies an architect a same-account describe of an ARN (platform identity)", async () => {
     mockIsAdminFromEvent.mockReturnValue(false);
     mockHasRoleFromEvent.mockReturnValue(true);
 
-    await expect(handler(describeEvent())).resolves.toBe(
-      JSON.stringify({ name: "pay" }),
+    await expect(handler(describeEvent())).rejects.toThrow(
+      /requires the admin role/i,
     );
-    expect(mockDescribe).toHaveBeenCalledTimes(1);
+    expect(mockDescribe).not.toHaveBeenCalled();
+  });
+
+  it("allows an architect to describe a plain URL ref (no AWS API call)", async () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    mockResolveSourceRef.mockReturnValue({
+      protocol: "HTTP_ENDPOINT",
+      substrate: "http",
+      target: "https://agent.example.com/invoke",
+    });
+
+    await expect(
+      handler({
+        ...describeEvent(),
+        arguments: { ref: "https://agent.example.com/invoke" },
+      }),
+    ).resolves.toBe(JSON.stringify({ name: "pay" }));
     expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
       expect.anything(),
       "architect",

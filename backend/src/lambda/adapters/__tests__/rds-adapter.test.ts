@@ -53,7 +53,7 @@ describe("RdsAdapter", () => {
   });
 
   describe("requiredPolicies", () => {
-    it("returns provision policies for CreateDBInstance, DescribeDBInstances, AddTagsToResource", () => {
+    it("returns provision policies for CreateDBInstance, DeleteDBInstance, DescribeDBInstances", () => {
       const policies = postgresAdapter.requiredPolicies(
         config,
         "123456789012",
@@ -64,7 +64,6 @@ describe("RdsAdapter", () => {
         "rds:CreateDBInstance",
         "rds:DeleteDBInstance",
         "rds:DescribeDBInstances",
-        "rds:AddTagsToResource",
       ]);
       expect(policies.provision[0].resources).toEqual(["*"]);
     });
@@ -121,12 +120,35 @@ describe("RdsAdapter", () => {
       );
     });
 
-    it("handles DBInstanceAlreadyExistsFault as idempotent success", async () => {
+    it("treats DBInstanceAlreadyExistsFault on an instance already tagged for this datastore as idempotent success", async () => {
       const sdkError = new Error("Already exists");
       sdkError.name = "DBInstanceAlreadyExistsFault";
-      mockSend.mockRejectedValueOnce(sdkError);
+      mockSend.mockRejectedValueOnce(sdkError).mockResolvedValueOnce({
+        DBInstances: [
+          {
+            DBInstanceIdentifier: "my-test-db",
+            TagList: [
+              { Key: "citadel:dataStoreId", Value: "ds-1" },
+              { Key: "citadel:orgId", Value: "org-1" },
+            ],
+          },
+        ],
+      });
       const result = await postgresAdapter.provision(config, creds);
       expect(result.resourceArn).toContain("my-test-db");
+    });
+
+    it("refuses DBInstanceAlreadyExistsFault on an instance it cannot prove it owns", async () => {
+      const sdkError = new Error("Already exists");
+      sdkError.name = "DBInstanceAlreadyExistsFault";
+      mockSend
+        .mockRejectedValueOnce(sdkError)
+        .mockRejectedValue(
+          Object.assign(new Error("denied"), { name: "AccessDenied" }),
+        );
+      await expect(postgresAdapter.provision(config, creds)).rejects.toThrow(
+        ProvisioningError,
+      );
     });
 
     it("wraps AccessDeniedException in PermissionError", async () => {

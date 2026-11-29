@@ -92,3 +92,47 @@ export const redactingLogger: { info: LogFn; warn: LogFn; error: LogFn } = {
   warn: (message, ...args) => emit(console.warn, message, args),
   error: (message, ...args) => emit(console.error, message, args),
 };
+
+export interface AppSyncEventSummary {
+  fieldName: string | undefined;
+  typeName: string | undefined;
+  userId: string | undefined;
+  org: string | undefined;
+  argumentKeys: string[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object"
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * Minimal, log-safe view of an AppSync resolver event: the field, the caller's
+ * sub and organisation, and the NAMES of the arguments. Headers (the bearer
+ * token), claims and argument values (which may hold credentials or user
+ * content) are never included. Resolvers log this instead of the raw event.
+ */
+export function summarizeAppSyncEvent(event: unknown): AppSyncEventSummary {
+  const e = asRecord(event);
+  const info = asRecord(e.info);
+  const identity = asRecord(e.identity);
+  const claims = asRecord(identity.claims);
+  return {
+    fieldName: str(info.fieldName),
+    typeName: str(info.parentTypeName),
+    userId:
+      str(identity.sub) ??
+      str(claims.sub) ??
+      str(identity.username) ??
+      undefined,
+    org:
+      str(identity["custom:organization"]) ??
+      str(claims["custom:organization"]),
+    argumentKeys: Object.keys(asRecord(e.arguments)),
+  };
+}

@@ -20,7 +20,13 @@
 # Apple-silicon (aarch64) host.
 ARG LAMBDA_BASE_TAG=3.15
 ARG TARGETPLATFORM=linux/amd64
-FROM --platform=${TARGETPLATFORM} public.ecr.aws/lambda/python:${LAMBDA_BASE_TAG}
+# The digest (multi-arch index) is what is pulled; the tag is kept for readability.
+# When LAMBDA_BASE_TAG is bumped (backend/lib/runtime-constants.ts), refresh the
+# digest too: `docker buildx imagetools inspect public.ecr.aws/lambda/python:<tag>`.
+# CDK passes the function architecture as TARGETPLATFORM so an Apple-silicon host still pulls the
+# target arch; backend/lib/__tests__/runtime-constants.test.ts asserts this explicit form.
+# hadolint ignore=DL3065
+FROM --platform=${TARGETPLATFORM} public.ecr.aws/lambda/python:${LAMBDA_BASE_TAG}@sha256:ff118eaa5fb0e4a322ae28c5b8a7337f5396eaca5f34d613b904b444f8a32dc0
 # Clear the Lambda bootstrap entrypoint so CDK's `bash -c "…"` CMD runs
 # directly as the container process.
 ENTRYPOINT []

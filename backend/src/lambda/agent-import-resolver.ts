@@ -687,7 +687,7 @@ export const handler = async (
         requireAuthenticated(event);
         requireDiscoveryRole(event);
         const input = event.arguments?.input;
-        const candidates = await discoverAgents(input);
+        const candidates = await discoverAgents(input, event);
         // Best-effort discovery summary — exactly one event per discovery call.
         const source = isRecord(input)
           ? (asNonEmptyString(input.source) ?? null)
@@ -715,9 +715,18 @@ export const handler = async (
         // Optional CROSS-ACCOUNT describe (US-IMP Phase-2): when a discovery
         // role is supplied, the describe runs in the TARGET account under that
         // assumed READ-ONLY role (externalId-gated); absent ⇒ same-account.
+        const discoveryRoleArn = asNonEmptyString(
+          event.arguments?.discoveryRoleArn,
+        );
+        // An ARN ref is described through AWS APIs; without a cross-account
+        // role that is the platform identity, so admin only. A URL ref makes
+        // no AWS call.
+        if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
+          requireAdminForPlatformIdentity(event, "describeAgentCandidate");
+        }
         return await describeAgentCandidate(
           ref,
-          asNonEmptyString(event.arguments?.discoveryRoleArn),
+          discoveryRoleArn,
           asNonEmptyString(event.arguments?.discoveryExternalId),
         );
       }
@@ -820,6 +829,53 @@ function requireDiscoveryRole(event: ImportAgentEvent): void {
   );
 }
 
+/**
+ * Same-account import test/probe/describe/scan run with THIS Lambda's own
+ * identity (the platform account), which can invoke Citadel's own functions and
+ * runtimes and enumerate its resources. Only the admin tier may use that
+ * identity. An architect must supply a cross-account role (assumed with an
+ * externalId), whose reach is limited to the customer's account.
+ *
+ * A role ARN counts as cross-account only when `ACCOUNT_ID` is known and
+ * differs from the role's account; an unset `ACCOUNT_ID` therefore fails
+ * closed to "same-account".
+ */
+function isSameAccountRole(roleArn: string | undefined): boolean {
+  return !roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID);
+}
+
+/** Protocols that reach the target without any AWS identity (HTTP-style). */
+const NON_AWS_IDENTITY_PROTOCOLS: ReadonlySet<string> = new Set([
+  "HTTP_ENDPOINT",
+  "MCP",
+  "A2A",
+]);
+
+/**
+ * True when invoking `protocol` signs or authorises with the platform's AWS
+ * identity: every AWS-API protocol, SigV4-authenticated HTTP, and any
+ * protocol this check does not recognise (fail closed).
+ */
+function invokeUsesPlatformIdentity(
+  protocol: string | undefined,
+  authMode: string | undefined,
+): boolean {
+  if (!protocol) return false; // nothing is invoked; the caller reports it
+  if (!NON_AWS_IDENTITY_PROTOCOLS.has(protocol)) return true;
+  return authMode === "SIGV4";
+}
+
+/** Throws unless the caller is admin. Used for same-account platform-identity paths. */
+function requireAdminForPlatformIdentity(
+  event: ImportAgentEvent,
+  action: string,
+): void {
+  if (isAdminFromEvent(event)) return;
+  throw new Error(
+    `Unauthorized: ${action} in same-account mode runs under the platform identity and requires the admin role; supply a cross-account role (roleArn and externalId) instead`,
+  );
+}
+
 /** Maps an internal (origin-nested) {@link AgentCandidate} to the flat GraphQL shape. */
 function toFlatCandidate(candidate: AgentCandidate): FlatAgentCandidate {
   const { origin } = candidate;
@@ -888,12 +944,21 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
  * `InvalidSourceRefError` for a missing/unrecognised source or PASTE ref (the
  * handler surfaces it as a clean GraphQL error).
  */
-async function discoverAgents(input: unknown): Promise<FlatAgentCandidate[]> {
+async function discoverAgents(
+  input: unknown,
+  event: ImportAgentEvent,
+): Promise<FlatAgentCandidate[]> {
   const flat = isRecord(input) ? input : {};
   const source = asNonEmptyString(flat.source);
 
   switch (source) {
     case "SCAN": {
+      // A same-account scan lists the PLATFORM account's resources under this
+      // Lambda's identity: admin only. Architects scan through a cross-account
+      // discovery role.
+      if (isSameAccountRole(asNonEmptyString(flat.discoveryRoleArn))) {
+        requireAdminForPlatformIdentity(event, "discoverAgents SCAN");
+      }
       // Cross-account discovery: when discoveryRoleArn is supplied,
       // tagScanDiscover assumes that READ-ONLY role in the TARGET account
       // (externalId-gated) and scans THERE; absent ⇒ same-account scan under
@@ -1148,17 +1213,24 @@ export async function importAgent(
   // invocation.roleArn (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and
   // assume it (externalId-gated). Omitted ⇒ left unset (back-compat: existing
   // same-account imports unchanged). Not secrets — the role must trust Citadel
-  // and is externalId-gated — so both are persisted verbatim alongside the
-  // other invocation fields. (testImportedAgent/probe map these via
-  // buildTestInvocationDescriptor; this is the record-persisting counterpart.)
+  // and is externalId-gated — so the role ARN is persisted verbatim alongside
+  // the other invocation fields; the external id is NOT (see below).
+  // (testImportedAgent/probe map these via buildTestInvocationDescriptor; this
+  // is the record-persisting counterpart.)
   const invokeRoleArn = asNonEmptyString(root.invocationRoleArn);
   if (invokeRoleArn) {
     invocation.roleArn = invokeRoleArn;
   }
-  const invokeExternalId = asNonEmptyString(root.invocationExternalId);
-  if (invokeExternalId) {
-    invocation.externalId = invokeExternalId;
-  }
+  // The external id is a confused-deputy control: it is kept OUT of the record.
+  // The raw value (flat field, or one smuggled into the nested invocation
+  // block) is held here, moved to Secrets Manager by
+  // ensureInvocationSecretStored, and only the secret reference is persisted
+  // as invocation.externalIdRef.
+  const invokeExternalId =
+    asNonEmptyString(root.invocationExternalId) ??
+    asNonEmptyString(invocation.externalId);
+  delete invocation.externalId;
+  delete invocation.externalIdRef;
   // Cross-account imports MUST carry an ExternalId (confused-deputy guard).
   // The IAM policy condition (Null sts:ExternalId false) enforces this at
   // the STS layer; this runtime check gives a clear validation error before
@@ -1408,6 +1480,33 @@ export async function importAgent(
     // TODO(agent-import): invoke-side secretRef resolution is a follow-up
   };
 
+  // Move the cross-account external id into Secrets Manager and attach ONLY
+  // the returned reference to invocation.externalIdRef. Same contract as the
+  // invocation secret above: memoised, runs before any record write, a store
+  // failure is a hard error, and the raw value is never logged or persisted.
+  let externalIdStored = false;
+  const ensureExternalIdStored = async (): Promise<void> => {
+    if (externalIdStored || !invokeExternalId) return;
+    let stored: StoreAgentInvocationSecretResult;
+    try {
+      stored = await storeAgentInvocationSecret(
+        orgId,
+        uuidv4(),
+        invokeExternalId,
+      );
+    } catch (err) {
+      console.error(
+        "agent-import-resolver: failed to store imported-agent external id (raw value not logged):",
+        err,
+      );
+      throw new Error(
+        "Failed to persist invocation secret to Secrets Manager for imported agent",
+      );
+    }
+    invocation.externalIdRef = stored.secretArn;
+    externalIdStored = true;
+  };
+
   if (match && reason) {
     // Conflict detected but no resolution chosen → ask the caller to pick.
     if (!onConflict) {
@@ -1425,6 +1524,7 @@ export async function importAgent(
     // replace → overwrite the existing record in place (preserve its recordId).
     if (onConflict === "replace") {
       await ensureInvocationSecretStored();
+      await ensureExternalIdStored();
       const adrId = await createImportAdrBestEffort();
       const replaced = await registryService.updateResource(
         "agent",
@@ -1448,6 +1548,7 @@ export async function importAgent(
     // copy → create a new record under a non-colliding suffixed name.
     if (onConflict === "copy") {
       await ensureInvocationSecretStored();
+      await ensureExternalIdStored();
       const taken = new Set(orgRecords.map((r) => r.name));
       const copyName = buildImportCopyName(name, taken);
       const adrId = await createImportAdrBestEffort();
@@ -1471,6 +1572,7 @@ export async function importAgent(
   // 4. No conflict (or no match for a supplied onConflict) → create a fresh
   //    DRAFT/inactive record. Never auto-activate.
   await ensureInvocationSecretStored();
+  await ensureExternalIdStored();
   const adrId = await createImportAdrBestEffort();
   const created = await registryService.createResource("agent", name, {
     name,
@@ -2247,6 +2349,17 @@ export async function testImportedAgent(
   }
 
   const flat = isRecord(input) ? input : {};
+  // Platform-identity gate (authorization, so it THROWS like the gate above):
+  // without a cross-account invoke role the call would run as this Lambda.
+  if (
+    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    invokeUsesPlatformIdentity(
+      asNonEmptyString(flat.invocationProtocol),
+      asNonEmptyString(flat.invocationAuthMode),
+    )
+  ) {
+    requireAdminForPlatformIdentity(event, "testImportedAgent");
+  }
   const rawSecret = asNonEmptyString(flat.invocationSecret);
   const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
@@ -2418,6 +2531,18 @@ export async function probeAgentCandidate(
     throw new Error("probeAgentCandidate: invocationProtocol is required");
   if (!target)
     throw new Error("probeAgentCandidate: invocationTarget is required");
+
+  // Platform-identity gate: both the static describe and the dry-run invoke
+  // run as this Lambda unless a cross-account invoke role is supplied.
+  if (
+    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    invokeUsesPlatformIdentity(
+      protocol,
+      asNonEmptyString(flat.invocationAuthMode),
+    )
+  ) {
+    requireAdminForPlatformIdentity(event, "probeAgentCandidate");
+  }
 
   const rawSecret = asNonEmptyString(flat.invocationSecret);
   const secretRef = asNonEmptyString(flat.invocationSecretRef);
