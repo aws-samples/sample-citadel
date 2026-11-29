@@ -8,9 +8,16 @@ import {
   GetCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
+import {
+  EventBridgeClient,
+  PutEventsCommand,
+} from "@aws-sdk/client-eventbridge";
 import { mockClient } from "aws-sdk-client-mock";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
+// updateWorkflow emits workflow.updated; without this mock the real client
+// needs an AWS region, which CI runners do not have ("Region is missing").
+const ebMock = mockClient(EventBridgeClient);
 
 const gateMock = jest.fn();
 jest.mock("../../utils/write-gate", () => ({
@@ -50,6 +57,8 @@ const row = (extra: Record<string, unknown> = {}) => ({
 describe("workflow-resolver role gate", () => {
   beforeEach(() => {
     ddbMock.reset();
+    ebMock.reset();
+    ebMock.on(PutEventsCommand).resolves({ FailedEntryCount: 0, Entries: [] });
     gateMock.mockReset().mockResolvedValue(undefined);
     process.env.WORKFLOWS_TABLE = "citadel-workflows-test";
     jest.spyOn(console, "log").mockImplementation(() => undefined);
@@ -89,6 +98,7 @@ describe("workflow-resolver role gate", () => {
         }),
       ),
     ).resolves.toMatchObject({ version: 2 });
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
     expect(gateMock).toHaveBeenCalledWith("workflow", expect.anything(), {
       action: "update",
       appId: null,

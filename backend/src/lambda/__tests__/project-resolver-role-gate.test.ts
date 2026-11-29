@@ -4,9 +4,16 @@
  * call it, with what arguments, and that a denial stops the write.
  */
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  EventBridgeClient,
+  PutEventsCommand,
+} from "@aws-sdk/client-eventbridge";
 import { mockClient } from "aws-sdk-client-mock";
 
 const dynamoMock = mockClient(DynamoDBDocumentClient);
+// uploadDocument emits an event; without this mock the real client needs an
+// AWS region, which CI runners do not have ("Region is missing").
+const ebMock = mockClient(EventBridgeClient);
 
 const gateMock = jest.fn();
 jest.mock("../../utils/write-gate", () => ({
@@ -32,6 +39,8 @@ const makeEvent = (fieldName: string, args: Record<string, unknown>) =>
 describe("project-resolver role gate", () => {
   beforeEach(() => {
     dynamoMock.reset();
+    ebMock.reset();
+    ebMock.on(PutEventsCommand).resolves({ FailedEntryCount: 0, Entries: [] });
     gateMock.mockReset().mockResolvedValue(undefined);
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     jest.spyOn(console, "error").mockImplementation(() => undefined);
@@ -77,6 +86,7 @@ describe("project-resolver role gate", () => {
         }),
       ),
     ).resolves.toBeDefined();
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
     expect(gateMock).toHaveBeenCalledWith("project", expect.anything(), {
       action: "upload",
       projectId: "p1",
