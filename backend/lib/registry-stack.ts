@@ -927,6 +927,9 @@ export class RegistryStack extends cdk.Stack {
         environment: {
           FABRICATOR_QUEUE_URL: `https://sqs.${this.region}.amazonaws.com/${this.account}/citadel-fabricator-queue-${props.environment}`,
           FABRICATION_JOBS_TABLE: `citadel-fabrication-jobs-${props.environment}`,
+          // utils/emf.ts labels its metric dimension from ENVIRONMENT and
+          // defaults to "dev", which would mislabel metrics in other envs.
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
