@@ -333,6 +333,116 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
     );
   });
 
+  // ─── createAgentConfigRegistry: registry-assigned recordId binding ───
+  //
+  // The registry assigns the recordId (parsed from the ARN in
+  // RegistryService.createResource); the client-supplied input.agentId is only
+  // a hint. Every post-create call must therefore use record.recordId. Using
+  // input.agentId lets a caller who supplies another tenant's recordId submit,
+  // deprecate or read THAT record instead of the one just created.
+
+  describe("createAgentConfigRegistry — post-create calls use the registry recordId", () => {
+    const REGISTRY_RECORD_ID = "regrec012345";
+    const createdRecord = {
+      recordId: REGISTRY_RECORD_ID,
+      name: "TestAgent",
+      description: '{"name":"TestAgent"}',
+      status: "DRAFT",
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
+        orgId: "test-org-a",
+        manifest: {},
+      }),
+      createdAt: new Date("2025-01-01"),
+      updatedAt: new Date("2025-01-01"),
+    };
+
+    test("activation submits the registry recordId, not the client-supplied agentId", async () => {
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "PENDING_APPROVAL",
+      });
+
+      const result = await createAgentConfigRegistry(
+        {
+          agentId: "client-chosen-id",
+          config: '{"name":"TestAgent"}',
+          state: "active",
+        },
+        eventWithOrg,
+      );
+
+      expect(mockSubmitForApproval).toHaveBeenCalledWith(REGISTRY_RECORD_ID);
+      expect(mockSubmitForApproval).not.toHaveBeenCalledWith(
+        "client-chosen-id",
+      );
+      expect(mockGetResource).toHaveBeenCalledWith("agent", REGISTRY_RECORD_ID);
+      expect(mockGetResource).not.toHaveBeenCalledWith(
+        "agent",
+        "client-chosen-id",
+      );
+      expect(result.agentId).toBe(REGISTRY_RECORD_ID);
+    });
+
+    test("deprecate intent passes the registry recordId and the created record status as currentStatus", async () => {
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "DEPRECATED",
+      });
+
+      await createAgentConfigRegistry(
+        {
+          agentId: "client-chosen-id",
+          config: '{"name":"TestAgent"}',
+          state: "maintenance",
+        },
+        eventWithOrg,
+      );
+
+      expect(mockUpdateResourceStatus).toHaveBeenCalledWith(
+        "agent",
+        REGISTRY_RECORD_ID,
+        "DEPRECATED",
+        undefined,
+        "DRAFT",
+      );
+      expect(mockUpdateResourceStatus).not.toHaveBeenCalledWith(
+        "agent",
+        "client-chosen-id",
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    test("a client agentId that collides with another tenant's recordId never reaches submit, status update or read", async () => {
+      const victimRecordId = "victimrec012";
+      mockCreateResource.mockResolvedValue(createdRecord);
+      mockGetResource.mockResolvedValue({
+        ...createdRecord,
+        status: "PENDING_APPROVAL",
+      });
+
+      await createAgentConfigRegistry(
+        {
+          agentId: victimRecordId,
+          config: '{"name":"TestAgent"}',
+          state: "active",
+        },
+        eventWithOrg,
+      );
+
+      expect(mockSubmitForApproval).toHaveBeenCalledTimes(1);
+      expect(mockSubmitForApproval).toHaveBeenCalledWith(REGISTRY_RECORD_ID);
+      for (const call of mockGetResource.mock.calls) {
+        expect(call[1]).not.toBe(victimRecordId);
+      }
+      expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+    });
+  });
+
   // ─── updateAgentConfigRegistry ──────────────────────────────
 
   describe("updateAgentConfigRegistry", () => {
@@ -342,9 +452,11 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       description: '{"name":"ExistingAgent"}',
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
         categories: ["old-cat"],
         icon: "old-icon.png",
         state: "active",
+        orgId: "test-org-a",
       }),
       createdAt: new Date("2025-01-01"),
       updatedAt: new Date("2025-01-01"),
@@ -353,6 +465,18 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
     const updatedRecord = {
       ...existingRecord,
       updatedAt: new Date("2025-01-02"),
+    };
+
+    // Legacy / unowned row: a valid agent record whose descriptor carries no
+    // orgId.
+    const orgLessRecord = {
+      ...existingRecord,
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
+        categories: ["old-cat"],
+        icon: "old-icon.png",
+        state: "active",
+      }),
     };
 
     test("throws when agent not found in Registry", async () => {
@@ -525,6 +649,7 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       const recordWithOrg = {
         ...existingRecord,
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           categories: ["c"],
           icon: "",
           state: "active",
@@ -551,6 +676,7 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       const recordWithOrg = {
         ...existingRecord,
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           categories: ["c"],
           icon: "",
           state: "active",
@@ -572,19 +698,69 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       );
     });
 
-    test("falls back to caller JWT org when legacy record is missing orgId", async () => {
-      // existingRecord has no orgId in customDescriptorContent → legacy path.
-      mockGetResource.mockResolvedValue(existingRecord);
-      mockUpdateResource.mockResolvedValue(updatedRecord);
+    // INVERTED: this test used to assert that a record with NO orgId was
+    // updated and silently stamped with the caller's org (fail-open: any
+    // org-bearing non-admin could take over an unowned row). A row without an
+    // orgId must now be denied for a non-admin, exactly like assertRowOrg.
+    test("denies a non-admin update of a record with no orgId and never stamps the caller's org", async () => {
+      mockGetResource.mockResolvedValue(orgLessRecord);
+
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["new-cat"] },
+          eventWithOrg,
+        ),
+      ).rejects.toThrow();
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+      expect(mockSerializeCustomMetadata).not.toHaveBeenCalled();
+    });
+
+    test("platform admin may update a record with no orgId, and the admin's org is NOT stamped onto it", async () => {
+      mockGetResource.mockResolvedValue(orgLessRecord);
+      mockUpdateResource.mockResolvedValue(orgLessRecord);
 
       await updateAgentConfigRegistry(
         { agentId: "agent-1", categories: ["new-cat"] },
-        eventWithOrg,
+        {
+          identity: {
+            claims: {
+              "custom:organization": "admin-home-org",
+              "cognito:groups": ["admin"],
+            },
+          },
+        },
       );
 
-      expect(mockSerializeCustomMetadata).toHaveBeenCalledWith(
-        expect.objectContaining({ orgId: "test-org-a" }),
-      );
+      expect(mockUpdateResource).toHaveBeenCalled();
+      const serialized = mockSerializeCustomMetadata.mock.calls[0][0] as {
+        orgId?: string;
+      };
+      expect(serialized.orgId).toBeUndefined();
+    });
+
+    test("rejects an update that targets a non-agent (app) record by id, with no write", async () => {
+      mockGetResource.mockResolvedValue({
+        ...existingRecord,
+        customDescriptorContent: JSON.stringify({
+          citadelKind: "app",
+          orgId: "test-org-a",
+          appId: "app-1",
+          manifest: { agentBindings: [] },
+        }),
+      });
+
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          eventWithOrg,
+        ),
+      ).rejects.toThrow("Agent config not found: agent-1");
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+      expect(mockSubmitForApproval).not.toHaveBeenCalled();
     });
 
     test("when input.state changes, re-fetches the record after updateResourceStatus and returns the post-transition state", async () => {
@@ -594,6 +770,8 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
         description: '{"name":"ExistingAgent"}',
         status: "DRAFT",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
+          orgId: "test-org-a",
           state: "inactive",
           manifest: {},
         }),
@@ -604,6 +782,8 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
         description: '{"name":"ExistingAgent"}',
         status: "PENDING_APPROVAL",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
+          orgId: "test-org-a",
           state: "active",
           manifest: {},
         }),
@@ -830,6 +1010,7 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       description: '{"name":"TestAgent"}',
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
         categories: [],
         icon: "",
         state: "active",
@@ -911,6 +1092,7 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       description: '{"name":"TestAgent"}',
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
         categories: ["cat1"],
         icon: "icon.png",
         state: "active",

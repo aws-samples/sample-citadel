@@ -741,6 +741,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
     } = {},
   ) {
     const meta: Record<string, unknown> = {
+      citadelKind: "agent",
       orgId: "org-1",
       categories: [],
       icon: "",
@@ -893,6 +894,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
         name: "Plain",
         status: "DRAFT",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           orgId: "org-1",
           categories: [],
           state: "inactive",
