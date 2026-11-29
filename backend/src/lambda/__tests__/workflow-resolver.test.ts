@@ -31,6 +31,17 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+import { LedgerWriteError } from "../../utils/governance-ledger-writer";
+
+// Governance-ledger audit row (scope 'workflow-publish-approval'): mocked so
+// the publishWorkflow call-site contract is asserted without a DynamoDB
+// round trip and the pre-existing publish tests stay focused on publishing.
+const mockWriteAuditRow = jest.fn();
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: (...args: unknown[]) => mockWriteAuditRow(...args),
+}));
+
 import { handler } from "../workflow-resolver";
 
 type HandlerEvent = Parameters<typeof handler>[0];
@@ -120,6 +131,8 @@ describe("workflow-resolver", () => {
     cognitoMock.reset();
     callerOrg = undefined;
     mockCognitoOrg("org-1");
+    mockWriteAuditRow.mockReset();
+    mockWriteAuditRow.mockResolvedValue("finding-1");
     ebMock.on(PutEventsCommand).resolves({});
     ddbMock.on(TransactWriteCommand).resolves({});
     // CIT-286: binding service does additional GetCommand reads. Set a
@@ -1034,6 +1047,105 @@ describe("workflow-resolver", () => {
       await expect(
         invoke(makeEvent("deleteWorkflow", { workflowId: "wf-1" })),
       ).rejects.toThrow(/published/i);
+    });
+  });
+
+  // ─── publishWorkflow ledger audit row ──────────────────────────
+
+  describe("publishWorkflow ledger audit row (workflow-publish-approval)", () => {
+    const definition = JSON.stringify({
+      nodes: [
+        { id: "n1", agentId: "agent-1", type: "agent" },
+        { id: "n2", agentId: "agent-2", type: "agent" },
+      ],
+      edges: [{ id: "e1", source: "n1", target: "n2" }],
+    });
+
+    function seedPublishable() {
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "DRAFT",
+          definition,
+          version: 1,
+        },
+      });
+      ddbMock.on(BatchGetCommand).resolves({
+        Responses: {
+          "citadel-agents-test": [
+            { agentId: "agent-1", orgId: "org-1" },
+            { agentId: "agent-2", orgId: "org-1" },
+          ],
+        },
+      });
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "PUBLISHED",
+          version: 2,
+        },
+      });
+    }
+
+    test("a successful publish writes a permit row for the workflow's org, decided by the caller", async () => {
+      seedPublishable();
+
+      await invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" }));
+
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      expect(mockWriteAuditRow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: "workflow-publish-approval",
+          decision: "permit",
+          targetAgent: "wf-1",
+          orgId: "org-1",
+          decidedBy: "user-123",
+          workflowId: "wf-1",
+        }),
+      );
+    });
+
+    test("the row is written after the PUBLISHED status update", async () => {
+      seedPublishable();
+      mockWriteAuditRow.mockImplementation(async () => {
+        expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(1);
+        return "finding-1";
+      });
+
+      await invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" }));
+
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    });
+
+    test("fails the mutation, with the ledger error, when the ledger write fails (fail-closed)", async () => {
+      seedPublishable();
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(
+        invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/ledger down/);
+    });
+
+    test("a publish refused by validation writes no row", async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "DRAFT",
+          definition: JSON.stringify({
+            nodes: [{ id: "n1", type: "agent" }],
+            edges: [],
+          }),
+          version: 1,
+        },
+      });
+
+      await expect(
+        invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/validation/i);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
     });
   });
 

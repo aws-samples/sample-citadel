@@ -2596,6 +2596,22 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // Governance-ledger audit row for app approve/reject decisions
+    // (updateApp -> writeAuditRow, scope 'registry-approval'). Deliberately
+    // NEW privilege on this role, not a move: a single conditional PutItem
+    // on the append-only citadel-governance-ledger-<env> table, referenced
+    // by deterministic ARN because ArbiterStack (table owner) is
+    // instantiated after RegistryStack. No read, update or delete on the
+    // ledger. 000000000000/us-west-2 are rail 6's normalized sandbox
+    // account/region; confirmed via the actual rail 6 diff, not hand-typed.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:PutItem"],
+      resources: [
+        "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-governance-ledger-dev",
+      ],
+      conditionKeys: [],
+    },
     // updateApp pushes publishAppStatusEvent over SigV4 (utils/appsync-publish.ts)
     // to drive the onAppStatusChange subscription. Single-field appsync:GraphQL
     // grant on the BackendStack API, same shape as the fabrication event

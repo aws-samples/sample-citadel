@@ -104,6 +104,13 @@ const IAM_IDENTITY = {
   sourceIp: ["10.0.0.1"],
 };
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("name sanitization end-to-end (live-constraint registry mock)", () => {
   beforeEach(() => {
     registryMock.reset();

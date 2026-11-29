@@ -28,6 +28,7 @@ import {
 } from "../utils/auth-event";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
   bind as bindingServiceBind,
   unbind as bindingServiceUnbind,
@@ -1005,6 +1006,21 @@ export async function publishWorkflow(
     workflowId,
     orgId: workflow.orgId,
     userId,
+  });
+
+  // Governance-ledger audit row (scope 'workflow-publish-approval'). Written
+  // after the workflow is PUBLISHED, before the response. FAIL-CLOSED: a
+  // LedgerWriteError fails the mutation. The tenant is the workflow row's own
+  // org (never client input); a blank org is refused by the writer.
+  await writeAuditRow({
+    scope: "workflow-publish-approval",
+    decision: "permit",
+    requestingAgent: "workflow-publish-approval",
+    targetAgent: workflowId,
+    reason: `Workflow ${workflowId} published by ${userId}`,
+    orgId: workflow.orgId ?? "",
+    decidedBy: userId,
+    workflowId,
   });
 
   return result.Attributes;
