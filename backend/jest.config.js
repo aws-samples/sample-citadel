@@ -52,6 +52,10 @@ module.exports = {
   ],
   coverageDirectory: "coverage",
   coverageReporters: ["text", "lcov", "html"],
+  // Run-scoped TMPDIR so cdk.out<random> dirs from `new App()` are removed
+  // when the run ends (keep with CITADEL_KEEP_TEST_TMP=1).
+  globalSetup: "<rootDir>/jest-global-setup.js",
+  globalTeardown: "<rootDir>/jest-global-teardown.js",
   setupFiles: ["<rootDir>/test/jest-env-setup.ts"],
   setupFilesAfterEnv: ["<rootDir>/test/setup.ts"],
   testTimeout: 30000,
