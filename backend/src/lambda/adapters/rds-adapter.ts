@@ -23,6 +23,13 @@ import {
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
 import {
+  RDS_ALLOWED_INSTANCE_CLASSES,
+  RDS_DEFAULT_ALLOCATED_STORAGE_GIB,
+  RDS_DEFAULT_INSTANCE_CLASS,
+  RDS_MAX_ALLOCATED_STORAGE_GIB,
+  RDS_MIN_ALLOCATED_STORAGE_GIB,
+} from "./rds-limits";
+import {
   OwnershipTag,
   ResourceOwnershipError,
   emitOwnershipRefused,
@@ -214,15 +221,39 @@ export class RdsAdapter implements ConnectorAdapter {
       );
     }
 
+    // Sizing is tenant-controlled config. Refuse anything outside the
+    // allowlist/cap before any AWS call (the platform role's CreateDBInstance
+    // grant carries the same bounds as rds:DatabaseClass / rds:StorageSize
+    // conditions in backend-stack.ts, both sourced from rds-limits.ts).
+    const instanceClass = config.dbInstanceClass ?? RDS_DEFAULT_INSTANCE_CLASS;
+    if (
+      typeof instanceClass !== "string" ||
+      !RDS_ALLOWED_INSTANCE_CLASSES.includes(instanceClass)
+    ) {
+      throw new ProvisioningError(
+        `Unsupported dbInstanceClass. Allowed: ${RDS_ALLOWED_INSTANCE_CLASSES.join(", ")}`,
+      );
+    }
+    const allocatedStorage =
+      config.allocatedStorage ?? RDS_DEFAULT_ALLOCATED_STORAGE_GIB;
+    if (
+      typeof allocatedStorage !== "number" ||
+      !Number.isInteger(allocatedStorage) ||
+      allocatedStorage < RDS_MIN_ALLOCATED_STORAGE_GIB ||
+      allocatedStorage > RDS_MAX_ALLOCATED_STORAGE_GIB
+    ) {
+      throw new ProvisioningError(
+        `allocatedStorage must be a whole number of GiB between ${RDS_MIN_ALLOCATED_STORAGE_GIB} and ${RDS_MAX_ALLOCATED_STORAGE_GIB}`,
+      );
+    }
+
     try {
       const result = await client.send(
         new CreateDBInstanceCommand({
           DBInstanceIdentifier: identifier,
           Engine: engineName,
-          DBInstanceClass:
-            (config.dbInstanceClass as string | undefined) ?? "db.t3.micro",
-          AllocatedStorage:
-            (config.allocatedStorage as number | undefined) ?? 20,
+          DBInstanceClass: instanceClass,
+          AllocatedStorage: allocatedStorage,
           MasterUsername: masterUsername,
           MasterUserPassword: masterPassword,
           Tags: [

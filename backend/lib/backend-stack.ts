@@ -40,6 +40,10 @@ import {
   SEED_VERSION as SEED_EVAL_SUITES_VERSION,
   computeSeedEvalSuitesFingerprint,
 } from "../src/lambda/seed-eval-suites/definitions";
+import {
+  RDS_ALLOWED_INSTANCE_CLASSES,
+  RDS_MAX_ALLOCATED_STORAGE_GIB,
+} from "../src/lambda/adapters/rds-limits";
 
 // Resolve backend/src/lambda/registry-provisioner.ts regardless of whether
 // this module is loaded from source (backend/lib/) via ts-jest or from the
@@ -3377,7 +3381,15 @@ export class BackendStack extends cdk.Stack {
         actions: ["rds:CreateDBInstance"],
         resources: ["*"],
         conditions: {
-          StringEquals: { "aws:RequestedRegion": this.region },
+          StringEquals: {
+            "aws:RequestedRegion": this.region,
+            // Same bounds RdsAdapter.provision enforces in code
+            // (rds-limits.ts): a tenant cannot request an oversized instance.
+            "rds:DatabaseClass": [...RDS_ALLOWED_INSTANCE_CLASSES],
+          },
+          NumericLessThanEquals: {
+            "rds:StorageSize": String(RDS_MAX_ALLOCATED_STORAGE_GIB),
+          },
           Null: { "aws:RequestTag/citadel:dataStoreId": "false" },
         },
       }),
