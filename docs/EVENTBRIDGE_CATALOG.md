@@ -347,7 +347,7 @@ Each invocation also emits exactly one `CitadelGovernance/OffFrontierEscalations
 
 ### Authorisation signal events
 
-`governance.adr.reopen.attempted` and `governance.specification.rejected` follow the **audit-before-auth** ordering (QT3-3). The EventBridge emission happens regardless of auth outcome. The `detail.authResult` field carries `"ALLOWED"` or `"DENIED"` so auditors can reconstruct rejected attempts.
+`governance.adr.reopen.attempted` and `governance.specification.rejected` follow the **audit-before-auth** ordering (QT3-3). The EventBridge emission happens regardless of auth outcome. The `detail.authResult` field carries `"ALLOWED"` or `"DENIED"` so auditors can reconstruct rejected attempts. For `governance.specification.rejected`, `DENIED` covers both a missing `spec:approve` permission and a caller outside the project's organization; in both cases the specification is left unchanged. `detail.attemptId` matches the `attemptId` on the resolver's audit log lines.
 
 ## Agent Import Events (source: `citadel.backend`)
 

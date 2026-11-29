@@ -410,6 +410,8 @@ describe("execspec-resolver", () => {
       expect(detail.specId).toBe("spec-1");
       expect(detail.reason).toBe("missing ADR citation");
       expect(detail.rejectedBy).toBe("user-architect");
+      expect(detail.authResult).toBe("ALLOWED");
+      expect(typeof detail.attemptId).toBe("string");
     });
 
     test("10. developer denied: UnauthorizedError BUT event IS still emitted + audit-DENIED log line observable", async () => {
@@ -440,6 +442,8 @@ describe("execspec-resolver", () => {
       const detail = JSON.parse(entry.Detail!);
       expect(detail.reason).toBe("not convincing");
       expect(detail.rejectedBy).toBe("user-developer");
+      expect(detail.authResult).toBe("DENIED");
+      expect(typeof detail.attemptId).toBe("string");
 
       // Audit log lines present and ordered.
       const logPayloads = logSpy.mock.calls.map(
