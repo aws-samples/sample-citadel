@@ -21,6 +21,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
 import { assertOrgNameExists } from "../utils/org-name";
+import { redactingLogger } from "../utils/redact-auth";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -120,7 +121,7 @@ async function requireCallerOrg(
 }
 
 export const handler = async (event: UserManagementResolverEvent) => {
-  console.log("Event:", JSON.stringify(event, null, 2));
+  redactingLogger.info("Event:", event);
 
   const fieldName = event.info.fieldName;
 
@@ -154,7 +155,7 @@ export const handler = async (event: UserManagementResolverEvent) => {
         throw new Error(`Unknown field: ${fieldName}`);
     }
   } catch (error) {
-    console.error("Error:", error);
+    redactingLogger.error("Error:", error);
     throw error;
   }
 };
@@ -346,7 +347,7 @@ async function assignUserRole(
     throw new Error("Only administrators can assign user roles");
   }
 
-  console.log(
+  redactingLogger.info(
     `Assigning role ${role} and organization ${organization} to user ${userId}`,
   );
 
@@ -479,7 +480,7 @@ async function assignUserRole(
     }),
   );
 
-  console.log(
+  redactingLogger.info(
     `Successfully assigned role ${role} and organization ${organization} to user ${userId}`,
   );
 
@@ -577,11 +578,16 @@ async function listOrganizations(event: UserManagementResolverEvent) {
   return (response.Items || [])
     .filter((item) => callerIsAdmin || item.name === callerOrg)
     .map((item) => {
-      console.log("Raw item from DynamoDB:", JSON.stringify(item));
+      redactingLogger.info("Raw item from DynamoDB:", JSON.stringify(item));
 
       // Ensure createdAt is in proper ISO 8601 format for AppSync
       let createdAt = item.createdAt;
-      console.log("Original createdAt:", createdAt, "Type:", typeof createdAt);
+      redactingLogger.info(
+        "Original createdAt:",
+        createdAt,
+        "Type:",
+        typeof createdAt,
+      );
 
       if (createdAt && typeof createdAt === "string") {
         // Remove microseconds if present
@@ -589,18 +595,18 @@ async function listOrganizations(event: UserManagementResolverEvent) {
         if (parts.length > 1) {
           // Has microseconds, take only the date/time part
           createdAt = parts[0];
-          console.log("After removing microseconds:", createdAt);
+          redactingLogger.info("After removing microseconds:", createdAt);
         }
         // Ensure it ends with 'Z' (but don't add if already present)
         if (!createdAt.endsWith("Z")) {
           createdAt = createdAt + "Z";
-          console.log("Added Z:", createdAt);
+          redactingLogger.info("Added Z:", createdAt);
         } else {
-          console.log("Already has Z, not adding");
+          redactingLogger.info("Already has Z, not adding");
         }
       }
 
-      console.log("Final createdAt:", createdAt);
+      redactingLogger.info("Final createdAt:", createdAt);
 
       return {
         orgId: item.orgId,
@@ -658,7 +664,7 @@ async function adminResetUserPassword(
         "Password reset successfully. All existing sessions have been revoked.",
     };
   } catch (error: unknown) {
-    console.error("Error resetting password:", error);
+    redactingLogger.error("Error resetting password:", error);
     return {
       success: false,
       message:
@@ -737,7 +743,7 @@ async function adminCreateUser(
       }),
     );
 
-    console.log(`Successfully created user ${email}`);
+    redactingLogger.info(`Successfully created user ${email}`);
 
     // decision 00d40a31 (option A): the UserOrgMembership table is the
     // AUTHORITATIVE source of the user's organization — the
@@ -761,7 +767,7 @@ async function adminCreateUser(
         // Cannot write membership without a sub. Compensate: delete the
         // Cognito user so we don't leave a half-created user whose first
         // token will have no org claim (finding H20).
-        console.error(
+        redactingLogger.error(
           "adminCreateUser: created user but could not retrieve sub — compensating",
         );
         await cognitoClient.send(
@@ -793,7 +799,7 @@ async function adminCreateUser(
       } catch (membershipError: unknown) {
         // Membership write failed. Compensate: delete the Cognito user so
         // we don't leave a user whose first token will carry no org claim.
-        console.error(
+        redactingLogger.error(
           "adminCreateUser: membership write failed — compensating by deleting Cognito user",
           membershipError,
         );
@@ -805,7 +811,7 @@ async function adminCreateUser(
             }),
           );
         } catch (deleteError: unknown) {
-          console.error(
+          redactingLogger.error(
             "adminCreateUser: compensation AdminDeleteUser also failed",
             deleteError,
           );
@@ -832,7 +838,7 @@ async function adminCreateUser(
       message: `User ${email} created successfully. An invitation email with temporary password has been sent to their email address.`,
     };
   } catch (error: unknown) {
-    console.error("Error creating user:", error);
+    redactingLogger.error("Error creating user:", error);
 
     if (error instanceof Error && error.name === "UsernameExistsException") {
       return {
@@ -887,7 +893,7 @@ async function adminResendInvitation(
       message: "Invitation resent.",
     };
   } catch (error: unknown) {
-    console.error("Error resending invitation:", error);
+    redactingLogger.error("Error resending invitation:", error);
     return {
       success: false,
       message:

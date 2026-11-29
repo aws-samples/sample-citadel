@@ -424,6 +424,33 @@ function encodeCursor(key: Record<string, unknown> | undefined): string | null {
   return Buffer.from(JSON.stringify(key), "utf8").toString("base64");
 }
 
+/**
+ * Narrow a DynamoDB LastEvaluatedKey to a row the caller is allowed to see.
+ * Returns undefined (no further pages) when the page had no visible rows, so
+ * a foreign key is never exposed. When the last evaluated row is itself
+ * visible the key is returned unchanged; otherwise it is rebuilt from the last
+ * visible row, which resumes at that row and re-filters whatever follows it.
+ * The partition key (`workflowId`) is kept from the original key: it is the
+ * caller-supplied value, not row data.
+ */
+function visibleCursorKey(
+  lastEvaluatedKey: Record<string, unknown> | undefined,
+  lastVisibleRow: DdbRow | undefined,
+): Record<string, unknown> | undefined {
+  if (!lastEvaluatedKey || !lastVisibleRow) return undefined;
+  if (lastEvaluatedKey.findingId === lastVisibleRow.findingId) {
+    return lastEvaluatedKey;
+  }
+  const rebuilt: Record<string, unknown> = {};
+  for (const name of Object.keys(lastEvaluatedKey)) {
+    const value =
+      name === "workflowId" ? lastEvaluatedKey[name] : lastVisibleRow[name];
+    if (value === undefined) return undefined; // fail closed
+    rebuilt[name] = value;
+  }
+  return rebuilt;
+}
+
 function clampLimit(raw: number | null | undefined): number {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
     return DEFAULT_LIMIT;
@@ -482,6 +509,9 @@ async function listGovernanceFindings(
   }
 
   let result: { Items?: DdbRow[]; LastEvaluatedKey?: Record<string, unknown> };
+  // Cursor key to hand back to the caller. Defaults to what DynamoDB reports;
+  // the non-admin workflowId path narrows it to a row the caller can see.
+  let cursorKey: Record<string, unknown> | undefined;
 
   if (args.workflowId) {
     // GSI Query path — significantly cheaper than a Scan. Unchanged
@@ -526,12 +556,18 @@ async function listGovernanceFindings(
 
     if (!isAdmin) {
       const rows = result.Items ?? [];
-      result = {
-        ...result,
-        Items: rows.filter(
-          (row) => readLedgerAttr(row, "orgId", "org_id") === callerOrgId,
-        ),
-      };
+      const visible = rows.filter(
+        (row) => readLedgerAttr(row, "orgId", "org_id") === callerOrgId,
+      );
+      result = { ...result, Items: visible };
+      // This GSI has no org in its key, so DynamoDB's LastEvaluatedKey is the
+      // key of the last row it evaluated, which may belong to another org.
+      // Returning it would hand the caller that row's key. Only ever return
+      // a cursor built from a row the caller can see.
+      cursorKey = visibleCursorKey(
+        result.LastEvaluatedKey,
+        visible[visible.length - 1],
+      );
     }
   } else if (isAdmin) {
     // Admin Scan path — cross-org visibility retained by design (admin
@@ -608,8 +644,12 @@ async function listGovernanceFindings(
     result = await dynamodb.send(cmd);
   }
 
+  if (!(args.workflowId && !isAdmin)) {
+    cursorKey = result.LastEvaluatedKey;
+  }
+
   const items = (result.Items ?? []).map(projectFinding);
-  return { items, nextCursor: encodeCursor(result.LastEvaluatedKey) };
+  return { items, nextCursor: encodeCursor(cursorKey) };
 }
 
 async function getGovernanceFinding(

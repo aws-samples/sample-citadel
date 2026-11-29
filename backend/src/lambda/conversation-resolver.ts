@@ -208,6 +208,13 @@ async function sendMessage(event: AppSyncEvent) {
     }
   }
 
+  // The client chooses the message text, never its type. sendMessage is the
+  // end-user entry point, so every message it stores is USER_INPUT; the other
+  // types are written by server-side paths (publishConversationMessage, agent
+  // handlers). Honouring a client-supplied type would let one project member
+  // forge an AGENT_RESPONSE (e.g. a consent prompt) that others then act on.
+  const messageType = "USER_INPUT" as const;
+
   // Create message record
   const messageId = uuidv4();
   const timestamp = new Date().toISOString();
@@ -222,7 +229,7 @@ async function sendMessage(event: AppSyncEvent) {
     id: messageId,
     agentId: message.agentId,
     message: message.message,
-    messageType: message.messageType,
+    messageType,
     userId,
     runId,
     ...(message.metadata && { metadata: message.metadata }),
@@ -243,7 +250,7 @@ async function sendMessage(event: AppSyncEvent) {
   console.log("Message stored in DynamoDB:", messageRecord.id);
 
   // ── CIT-268: publish TURN_ACCEPTED before EventBridge dispatch ──────
-  if (message.messageType === "USER_INPUT") {
+  if (messageType === "USER_INPUT") {
     try {
       await publishTurnAccepted(projectId, message.agentId, messageId);
       console.log("TURN_ACCEPTED published for message:", messageId);
@@ -254,7 +261,7 @@ async function sendMessage(event: AppSyncEvent) {
   }
 
   // Publish to EventBridge (async - don't wait for agent)
-  if (message.messageType === "USER_INPUT") {
+  if (messageType === "USER_INPUT") {
     try {
       // Check if metadata is already an object or a string
       let parsedMetadata;
