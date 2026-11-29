@@ -113,6 +113,7 @@ import {
   type ApiKeyDeps,
 } from "./app-api-key-management";
 import { getAppMetrics as getAppMetricsImpl } from "./app-metrics-handler";
+import { callerMeetsAppRole } from "../utils/app-manifest-access";
 import {
   upsertAppMeta,
   updateAppMetaFields,
@@ -2998,20 +2999,6 @@ async function setAppAuthConfig(
 }
 
 /**
- * Role hierarchy for assertManifestAccess (owner > editor > viewer).
- * Historically mirrored the same-named `ROLE_LEVEL` map in
- * `app-access-control.ts`; that module (and its separate, writer-less
- * DynamoDB ACCESS# store) was deleted by finding 603e732f — the manifest's
- * `access` map is now the sole access-control store, so this map has no
- * sibling to stay in sync with.
- */
-const MANIFEST_ROLE_LEVEL: Record<string, number> = {
-  viewer: 1,
-  editor: 2,
-  owner: 3,
-};
-
-/**
  * Shared manifest-access gate (finding 8b0e32a7 / CRE item 4, generalized
  * for finding 8f8fd119). Originally `assertManifestOwnerAccess` — hardcoded
  * to 'owner' for grantAppAccess/revokeAppAccess. Parameterised on
@@ -3077,35 +3064,11 @@ export async function assertManifestAccess(
     );
   }
 
-  const callerEntry = manifest.access?.[callerId];
-  const callerRole = callerEntry?.role;
-  const meetsExplicitRole =
-    !!callerRole &&
-    (MANIFEST_ROLE_LEVEL[callerRole] ?? 0) >=
-      (MANIFEST_ROLE_LEVEL[requiredRole] ?? 0);
-
-  // Backward-compat fallback: apps created BEFORE the owner-gate fix have
-  // `access: {}` in their manifest (the field existed but nothing ever
-  // populated an owner entry into it) — with no fallback, existing app
-  // creators would be locked out of managing their own apps. `createdBy`
-  // has always been stamped server-side at createApp time from the
-  // caller's verified identity, never client-suppliable, so treating the
-  // creator as an implicit OWNER when NO owner entry exists yet is safe
-  // and does not reopen the vulnerability: it only recognizes the one
-  // identity the system itself recorded as having created the app (the
-  // highest role), and stops applying the instant a real owner entry
-  // exists (including the one seeded by createApp going forward). An
-  // implicit creator-owner satisfies any requiredRole, since owner is the
-  // top of the hierarchy.
-  const hasAnyOwnerEntry = Object.values(manifest.access ?? {}).some(
-    (entry) => entry?.role === "owner",
-  );
-  const isImplicitCreatorOwner =
-    !hasAnyOwnerEntry &&
-    !!manifest.createdBy &&
-    manifest.createdBy === callerId;
-
-  if (!meetsExplicitRole && !isImplicitCreatorOwner) {
+  // Role hierarchy, the same-org requirement and the backward-compat
+  // implicit-creator-owner fallback (apps created before owner entries were
+  // populated) live in utils/app-manifest-access.ts so the write gate applies
+  // the identical rule.
+  if (!callerMeetsAppRole(manifest, callerId, callerOrgId, requiredRole)) {
     throw new Error(
       `Access denied: requires ${requiredRole} role for app ${appId}`,
     );

@@ -1171,6 +1171,21 @@ export class BackendStack extends cdk.Stack {
     // and fabricatorQueueResolverFunction moved to CitadelRegistryStack
     // (backend-stack-split phase 2, decision 30e6d067).
 
+    // Role-gate enforcement mode for project / workflow / tool writes
+    // (utils/write-gate.ts). Seeded at 'shadow': denials are logged and
+    // counted but the write proceeds. An operator moves it to 'strict' once
+    // the RoleGateDenied metric shows no legitimate callers being denied.
+    // Consumers (this stack's workflow and tool-config resolvers, and the
+    // projects stack's project resolver) reference it by deterministic name.
+    const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
+    new ssm.StringParameter(this, "RoleGateModeParam", {
+      parameterName: roleGateParameterName,
+      stringValue: "shadow",
+      description:
+        "Role-gate enforcement mode for project, workflow and tool writes: permissive | shadow | strict",
+    });
+    const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
+
     const toolConfigResolverFunction = new lambda.Function(
       this,
       "ToolConfigResolverFunction",
@@ -1192,6 +1207,7 @@ export class BackendStack extends cdk.Stack {
           // CIT-295/H17: ownership validation of integration/datastore bindings.
           INTEGRATIONS_TABLE: integrationsTable.tableName,
           DATASTORES_TABLE: `citadel-datastores-${props.environment}`,
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1468,6 +1484,15 @@ export class BackendStack extends cdk.Stack {
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
         ],
+      }),
+    );
+
+    // Role gate: read the enforcement-mode parameter only.
+    toolConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
       }),
     );
 
@@ -2148,6 +2173,12 @@ export class BackendStack extends cdk.Stack {
           AGENT_CONFIG_TABLE: this.agentConfigTable.tableName,
           EVENT_BUS_NAME: this.agentEventBus.eventBusName,
           USER_POOL_ID: this.userPool.userPoolId,
+          ENVIRONMENT: props.environment,
+          // Role gate (utils/write-gate.ts): enforcement mode, and the
+          // registry the app ACL is read from for app-bound workflows.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
+          REGISTRY_ID: registryId,
+          REGISTRY_GENERATION,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "WorkflowResolverFunctionLogs", {
@@ -2162,6 +2193,22 @@ export class BackendStack extends cdk.Stack {
     this.appsTable.grantReadWriteData(workflowResolverFunction);
     this.agentConfigTable.grantReadData(workflowResolverFunction);
     this.agentEventBus.grantPutEventsTo(workflowResolverFunction);
+    // Role gate: enforcement-mode parameter, plus a registry record read for
+    // the app ACL (assertWriteAllowed workflow rule). Read-only.
+    workflowResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
+    workflowResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["agent-registry:GetRegistryRecord"],
+        resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
     workflowResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

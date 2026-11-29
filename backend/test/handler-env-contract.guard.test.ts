@@ -82,7 +82,12 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // ADR_REOPEN_ATTEMPTS_TABLE is only used by handleReopenAdr (a separate
   // export in the same file that project-resolver never calls). File-level
   // import scanning cannot distinguish used vs unused exports.
-  "project-resolver": new Set(["ADR_REOPEN_ATTEMPTS_TABLE"]),
+  //
+  // project-resolver also reaches REGISTRY_ID through utils/write-gate.ts,
+  // whose workflow branch reads the app ACL from the registry. The project
+  // resolver only ever calls assertWriteAllowed("project", ...), which never
+  // enters that branch (same unused-sibling attribution).
+  "project-resolver": new Set(["ADR_REOPEN_ATTEMPTS_TABLE", "REGISTRY_ID"]),
 
   // intake-consent-resolver imports lookupOwnerOrganization from
   // utils/org-membership.ts. That module reads USER_POOL_ID for a Cognito
@@ -663,6 +668,12 @@ describe("Handler TABLE env → DynamoDB grant guard (BackendStack)", () => {
  * runtime from a different source before use). Each entry has a reason.
  */
 const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
+  // utils/write-gate.ts imports assertProjectAccess (utils/project-access.ts),
+  // which reads PROJECTS_TABLE. The workflow and tool-config resolvers only
+  // call assertWriteAllowed with kind "workflow" / "tool", which never enter
+  // the project branch (unused-sibling attribution, as for
+  // integration-resolver below).
+  "workflow-resolver": new Set(["PROJECTS_TABLE"]),
   // logger.ts: `process.env.LOG_LEVEL || "INFO"` — defaults when unset.
   // Every handler transitively imports the shared logger; listing the ones
   // observed here keeps the allowlist precise rather than global.
@@ -712,6 +723,9 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   "tool-config-resolver": new Set([
     "AWS_REGION",
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
+    // utils/write-gate.ts -> project-access.ts (see the workflow-resolver
+    // entry at the top of this map).
+    "PROJECTS_TABLE",
   ]),
   // registry-provisioner.ts interpolates the ambient Lambda-runtime log
   // stream name into an error message only — never a required config value.

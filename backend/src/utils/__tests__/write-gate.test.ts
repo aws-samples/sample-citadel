@@ -1,0 +1,329 @@
+import { mockClient } from "aws-sdk-client-mock";
+import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
+
+const emitMetricsMock = jest.fn();
+jest.mock("../emf", () => ({
+  emitMetrics: (...args: unknown[]) => emitMetricsMock(...args),
+}));
+
+const assertProjectAccessMock = jest.fn();
+jest.mock("../project-access", () => ({
+  assertProjectAccess: (...args: unknown[]) => assertProjectAccessMock(...args),
+}));
+
+const extractOrgMock = jest.fn();
+jest.mock("../auth-event", () => {
+  const actual = jest.requireActual("../auth-event");
+  return {
+    ...actual,
+    extractOrgFromEvent: (...args: unknown[]) => extractOrgMock(...args),
+  };
+});
+
+const getResourceMock = jest.fn();
+jest.mock("../../services/registry-service", () => ({
+  RegistryService: jest.fn().mockImplementation(() => ({
+    getResource: (...args: unknown[]) => getResourceMock(...args),
+  })),
+}));
+
+import { assertWriteAllowed, __resetWriteGateForTest } from "../write-gate";
+import { __resetRoleGateModeForTest } from "../role-gate-mode";
+
+const ssmMock = mockClient(SSMClient);
+const PARAM = "/citadel/authz/role-gate/test";
+
+function ev(groups: string[], fieldName = "someField", sub = "user-1") {
+  return {
+    info: { fieldName },
+    identity: { sub, claims: { "cognito:groups": groups } },
+  };
+}
+
+function setMode(value: string) {
+  ssmMock.on(GetParameterCommand).resolves({ Parameter: { Value: value } });
+}
+
+function manifestRecord(manifest: Record<string, unknown>) {
+  return {
+    recordId: "app-1",
+    customDescriptorContent: JSON.stringify({ manifest }),
+  };
+}
+
+function deniedLogs(warn: jest.SpyInstance): Array<Record<string, unknown>> {
+  return warn.mock.calls
+    .map((c) => c[0])
+    .filter((s) => typeof s === "string" && s.includes("role_gate_denied"))
+    .map((s) => JSON.parse(s as string));
+}
+
+function deniedMetrics() {
+  return emitMetricsMock.mock.calls
+    .map((c) => c[0])
+    .filter((o) =>
+      o.metrics.some((m: { name: string }) => m.name === "RoleGateDenied"),
+    );
+}
+
+describe("assertWriteAllowed", () => {
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    ssmMock.reset();
+    emitMetricsMock.mockReset();
+    assertProjectAccessMock.mockReset().mockResolvedValue(undefined);
+    extractOrgMock.mockReset().mockResolvedValue("org-1");
+    getResourceMock.mockReset();
+    __resetRoleGateModeForTest();
+    __resetWriteGateForTest();
+    process.env.ROLE_GATE_PARAMETER = PARAM;
+    process.env.REGISTRY_ID = "reg-1";
+    warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    setMode("strict");
+  });
+
+  afterEach(() => {
+    delete process.env.ROLE_GATE_PARAMETER;
+    delete process.env.REGISTRY_ID;
+    jest.restoreAllMocks();
+  });
+
+  describe("project", () => {
+    test("project_manager may create", async () => {
+      await expect(
+        assertWriteAllowed("project", ev(["project_manager"]), {
+          action: "create",
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toEqual([]);
+    });
+
+    test("developer is denied create in strict", async () => {
+      await expect(
+        assertWriteAllowed("project", ev(["developer"], "createProject"), {
+          action: "create",
+        }),
+      ).rejects.toThrow(
+        "UnauthorizedError: project:create permission required to create a project",
+      );
+    });
+
+    test("architect may update when tenant access holds", async () => {
+      await expect(
+        assertWriteAllowed("project", ev(["architect"]), {
+          action: "update",
+          projectId: "p1",
+        }),
+      ).resolves.toBeUndefined();
+      expect(assertProjectAccessMock).toHaveBeenCalledWith(
+        "p1",
+        "user-1",
+        expect.anything(),
+      );
+    });
+
+    test("role AND tenant: a permitted role is still denied without tenant access", async () => {
+      assertProjectAccessMock.mockRejectedValue(new Error("Access denied"));
+      await expect(
+        assertWriteAllowed("project", ev(["architect"], "updateProject"), {
+          action: "update",
+          projectId: "p-foreign",
+        }),
+      ).rejects.toThrow("Access denied");
+    });
+
+    test("a caller with no groups is denied update", async () => {
+      await expect(
+        assertWriteAllowed("project", ev([], "uploadDocument"), {
+          action: "upload",
+          projectId: "p1",
+        }),
+      ).rejects.toThrow("project:update permission required");
+    });
+
+    test("admin passes", async () => {
+      await expect(
+        assertWriteAllowed("project", ev(["admin"]), {
+          action: "update",
+          projectId: "p1",
+        }),
+      ).resolves.toBeUndefined();
+    });
+  });
+
+  describe("workflow", () => {
+    test("app-bound: app editor is allowed", async () => {
+      getResourceMock.mockResolvedValue(
+        manifestRecord({
+          orgId: "org-1",
+          access: { "user-1": { role: "editor" } },
+        }),
+      );
+      await expect(
+        assertWriteAllowed("workflow", ev(["developer"]), {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).resolves.toBeUndefined();
+      expect(getResourceMock).toHaveBeenCalledWith("agent", "app-1");
+    });
+
+    test("app-bound: a viewer is denied in strict", async () => {
+      getResourceMock.mockResolvedValue(
+        manifestRecord({
+          orgId: "org-1",
+          access: { "user-1": { role: "viewer" } },
+        }),
+      );
+      await expect(
+        assertWriteAllowed("workflow", ev(["architect"], "updateWorkflow"), {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).rejects.toThrow("requires editor role for app app-1");
+    });
+
+    test("app-bound: admin bypasses without a registry read", async () => {
+      await expect(
+        assertWriteAllowed("workflow", ev(["admin"]), {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).resolves.toBeUndefined();
+      expect(getResourceMock).not.toHaveBeenCalled();
+    });
+
+    test("app-bound: a registry lookup failure is a denial", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => undefined);
+      getResourceMock.mockRejectedValue(new Error("registry down"));
+      await expect(
+        assertWriteAllowed("workflow", ev(["architect"]), {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).rejects.toThrow("Access denied");
+      setMode("shadow");
+      __resetRoleGateModeForTest();
+      await expect(
+        assertWriteAllowed("workflow", ev(["architect"]), {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)[0].reason).toBe("app_acl_lookup_failed");
+    });
+
+    test("no app: architect may create (registry:create)", async () => {
+      await expect(
+        assertWriteAllowed("workflow", ev(["architect"]), {
+          action: "create",
+          appId: null,
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    test("no app: developer is denied update (registry:update)", async () => {
+      await expect(
+        assertWriteAllowed("workflow", ev(["developer"]), {
+          action: "publish",
+          appId: null,
+        }),
+      ).rejects.toThrow("registry:update permission required");
+    });
+  });
+
+  describe("tool", () => {
+    test("architect may create and update", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["architect"]), { action: "create" }),
+      ).resolves.toBeUndefined();
+      await expect(
+        assertWriteAllowed("tool", ev(["architect"]), { action: "update" }),
+      ).resolves.toBeUndefined();
+    });
+
+    test("developer is denied create (registry:create)", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "create" }),
+      ).rejects.toThrow(
+        "UnauthorizedError: registry:create permission required to create a tool config",
+      );
+    });
+
+    test("delete needs registry:update", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "delete" }),
+      ).rejects.toThrow("registry:update permission required");
+    });
+  });
+
+  describe("modes", () => {
+    test("shadow: logs a structured denial, emits RoleGateDenied, and proceeds", async () => {
+      setMode("shadow");
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"], "createToolConfig"), {
+          action: "create",
+        }),
+      ).resolves.toBeUndefined();
+      const logs = deniedLogs(warn);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatchObject({
+        event: "role_gate_denied",
+        kind: "tool",
+        field: "createToolConfig",
+        userId: "user-1",
+        roles: ["developer"],
+        reason: "missing_permission:registry:create",
+      });
+      const metrics = deniedMetrics();
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].dimensions).toEqual({
+        Kind: "tool",
+        Field: "createToolConfig",
+      });
+    });
+
+    test("permissive: logs and proceeds", async () => {
+      setMode("permissive");
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "create" }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toHaveLength(1);
+    });
+
+    test("strict: throws and still records the denial", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"], "deleteToolConfig"), {
+          action: "delete",
+        }),
+      ).rejects.toThrow("UnauthorizedError");
+      expect(deniedMetrics()).toHaveLength(1);
+    });
+
+    test("an allowed write emits no denial log or metric", async () => {
+      await assertWriteAllowed("tool", ev(["architect"]), {
+        action: "create",
+      });
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(deniedMetrics()).toEqual([]);
+    });
+
+    test("unresolved mode behaves as shadow and emits RoleGateModeUnresolved", async () => {
+      ssmMock.reset();
+      ssmMock.on(GetParameterCommand).rejects(new Error("ssm down"));
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "create" }),
+      ).resolves.toBeUndefined();
+      const unresolved = emitMetricsMock.mock.calls
+        .map((c) => c[0])
+        .filter((o) =>
+          o.metrics.some(
+            (m: { name: string }) => m.name === "RoleGateModeUnresolved",
+          ),
+        );
+      expect(unresolved).toHaveLength(1);
+      expect(deniedLogs(warn)).toHaveLength(1);
+    });
+  });
+});

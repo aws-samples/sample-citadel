@@ -158,6 +158,9 @@ export class ProjectsStack extends cdk.Stack {
           AGENT_STATUS_TABLE: props.agentStatusTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           USER_POOL_ID: props.userPool.userPoolId,
+          // Role gate (utils/write-gate.ts): the parameter is owned by
+          // BackendStack and referenced here by deterministic name.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ProjectResolverFunctionLogs", {
@@ -180,6 +183,17 @@ export class ProjectsStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ["cognito-idp:AdminGetUser"],
         resources: [props.userPool.userPoolArn],
+      }),
+    );
+
+    // Role gate: read the enforcement-mode parameter only.
+    projectResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
       }),
     );
 

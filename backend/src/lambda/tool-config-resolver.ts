@@ -24,6 +24,7 @@ import {
   canCallerSeeRow,
 } from "../utils/auth-event";
 import { getUserId } from "../utils/appsync";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
 import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
@@ -508,6 +509,16 @@ export const handler = async (
 
   try {
     const registryEnabled = isRegistryEnabled();
+
+    // Role gate (staged enforcement: see utils/write-gate.ts). Runs before
+    // the registry/legacy branch so both paths are covered.
+    if (fieldName === "createToolConfig") {
+      await assertWriteAllowed("tool", event, { action: "create" });
+    } else if (fieldName === "updateToolConfig") {
+      await assertWriteAllowed("tool", event, { action: "update" });
+    } else if (fieldName === "deleteToolConfig") {
+      await assertWriteAllowed("tool", event, { action: "delete" });
+    }
 
     switch (fieldName) {
       case "listToolConfigs":
