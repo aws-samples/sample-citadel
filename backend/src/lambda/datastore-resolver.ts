@@ -100,6 +100,39 @@ interface UpdateDataStoreInput {
   usage?: string;
 }
 
+/**
+ * Config keys that name the AWS resource a datastore owns. They are fixed
+ * when the datastore is created: deleteDataStore deprovisions the resource
+ * these keys name, so letting a tenant rewrite them would let them point a
+ * delete at someone else's resource.
+ */
+const IMMUTABLE_RESOURCE_CONFIG_KEYS = [
+  "tableName",
+  "dbInstanceIdentifier",
+] as const;
+
+/**
+ * Pin the immutable resource keys of an updated config to the recorded
+ * values: a key omitted from the new config keeps its recorded value, a key
+ * present with a different value is rejected.
+ */
+function pinImmutableResourceKeys(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+): void {
+  for (const key of IMMUTABLE_RESOURCE_CONFIG_KEYS) {
+    const recordedValue = recorded[key];
+    if (recordedValue === undefined) continue;
+    if (updated[key] === undefined) {
+      updated[key] = recordedValue;
+    } else if (updated[key] !== recordedValue) {
+      throw new ValidationError(
+        `Config field "${key}" cannot be changed after the data store is created`,
+      );
+    }
+  }
+}
+
 /** Merged view of every argument this resolver's fields receive. */
 interface DataStoreResolverArguments {
   orgId: string;
@@ -1112,10 +1145,12 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ? JSON.parse(input.config)
         : input.config;
     rejectSecretsInConfig(parsedConfig, "updateDataStore");
-    updates.config =
-      typeof input.config === "string"
-        ? input.config
-        : JSON.stringify(input.config);
+    const recordedConfig =
+      typeof existing.config === "string"
+        ? JSON.parse(existing.config)
+        : (existing.config ?? {});
+    pinImmutableResourceKeys(recordedConfig, parsedConfig);
+    updates.config = JSON.stringify(parsedConfig);
   }
   if (input.usage !== undefined) {
     // Validate usage field (defense in depth — Req 10.2)
@@ -1220,16 +1255,39 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
     console.warn("Failed to disconnect:", error);
   }
 
-  // Continuum C3 (PR-2): deprovision (Delete*) runs on the PLATFORM path,
-  // scoped to the recorded identifiers persisted in `config` — NEVER under
-  // the tenant-assumable citadel-ds-<id> role, which (post-PR-2) no longer
-  // even carries a Delete* grant. Adapters build their own ambient/named
-  // platform clients internally for deprovision.
+  // Continuum C3 (PR-2): deprovision (Delete*) runs on the PLATFORM path —
+  // NEVER under the tenant-assumable citadel-ds-<id> role, which (post-PR-2)
+  // no longer even carries a Delete* grant. Adapters build their own
+  // ambient/named platform clients internally for deprovision.
+  //
+  // The stored `config` is tenant-editable JSON, so it must not decide what
+  // gets deleted. The platform role's IAM grant only requires that a
+  // citadel:dataStoreId tag EXISTS on the target, so the adapter compares the
+  // target's tags and name to the values injected here, which come from the
+  // datastore record, not from `config`: the record key, the record's org,
+  // and the resource ARN stored when the resource was created. These
+  // assignments override anything the tenant put under the same keys.
   if (existing.provisionMode === "CREATE_NEW" && adapter.deprovision) {
+    const trustedConfig = {
+      ...config,
+      dataStoreId,
+      orgId: existing.orgId,
+      recordedResourceArn:
+        typeof existing.resourceArn === "string"
+          ? existing.resourceArn
+          : undefined,
+    };
     try {
-      await adapter.deprovision(config, undefined);
+      await adapter.deprovision(trustedConfig, undefined);
     } catch (error) {
-      console.warn("Failed to deprovision infrastructure:", error);
+      if (error instanceof Error && error.name === "ResourceOwnershipError") {
+        console.error(
+          "Datastore deprovision refused: resource ownership verification failed",
+          { dataStoreId },
+        );
+      } else {
+        console.warn("Failed to deprovision infrastructure:", error);
+      }
     }
   }
 

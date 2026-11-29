@@ -3,7 +3,6 @@ import {
   CreateDBInstanceCommand,
   DeleteDBInstanceCommand,
   DescribeDBInstancesCommand,
-  AddTagsToResourceCommand,
 } from "@aws-sdk/client-rds";
 import {
   ConnectorAdapter,
@@ -23,6 +22,16 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  OwnershipTag,
+  ResourceOwnershipError,
+  emitOwnershipRefused,
+  isPlatformResourceName,
+  isSafeResourceName,
+  resourceNameFromArn,
+  tagsMatchDatastore,
+  tagsMatchOrg,
+} from "./resource-ownership";
 
 export class RdsAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -59,7 +68,7 @@ export class RdsAdapter implements ConnectorAdapter {
 
   /**
    * Continuum C3 (PR-2): control-plane provisioning (CreateDBInstance/
-   * DeleteDBInstance/DescribeDBInstances/AddTagsToResource) runs under the
+   * DeleteDBInstance/DescribeDBInstances) runs under the
    * datastore-resolver Lambda's directly-granted, tag/region-constrained
    * permissions — NOT under the scoped citadel-ds-<id> role, which is
    * minted connect-only post-provision. Named so the ambient-client guard
@@ -67,6 +76,67 @@ export class RdsAdapter implements ConnectorAdapter {
    */
   private platformProvisionClient(): RDSClient {
     return new RDSClient({});
+  }
+
+  private refuse(operation: string): never {
+    emitOwnershipRefused("RDS", operation);
+    throw new ResourceOwnershipError("instance");
+  }
+
+  /**
+   * Read an instance's tags with the platform client. DescribeDBInstances
+   * returns the TagList inline, so no ListTagsForResource grant is needed.
+   * Any failure (AccessDenied on an untagged or foreign instance,
+   * throttling, ...) propagates so callers fail closed.
+   */
+  private async readInstanceTags(
+    client: RDSClient,
+    identifier: string,
+  ): Promise<OwnershipTag[]> {
+    const response = await client.send(
+      new DescribeDBInstancesCommand({ DBInstanceIdentifier: identifier }),
+    );
+    const instance = response.DBInstances?.[0];
+    if (!instance || instance.DBInstanceIdentifier !== identifier) {
+      throw new ResourceOwnershipError("instance");
+    }
+    return instance.TagList ?? [];
+  }
+
+  /**
+   * Ownership preflight, run with the platform role BEFORE any IAM role is
+   * minted. Mirrors DynamoDBAdapter.preflight: plain names only (no
+   * wildcards/ARNs, and a missing identifier is refused because the connect
+   * policy would otherwise widen to `db:*`), never the platform namespace
+   * `citadel-*`, and for CONNECT_EXISTING the instance must carry the
+   * caller organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: { dataStoreId: string; orgId: string; provisionMode?: string },
+  ): Promise<void> {
+    const identifier = config.dbInstanceIdentifier;
+    const isCreate = ctx.provisionMode === "CREATE_NEW";
+
+    // CREATE_NEW may omit the identifier: provision() generates one.
+    if (identifier === undefined && isCreate) return;
+    if (!isSafeResourceName(identifier) || isPlatformResourceName(identifier)) {
+      this.refuse("preflight");
+    }
+    if (isCreate) return;
+
+    let tags: OwnershipTag[];
+    try {
+      tags = await this.readInstanceTags(
+        this.platformProvisionClient(),
+        identifier,
+      );
+    } catch {
+      this.refuse("preflight");
+    }
+    if (!tagsMatchOrg(tags, ctx.orgId)) {
+      this.refuse("preflight");
+    }
   }
 
   requiredPolicies(
@@ -87,7 +157,6 @@ export class RdsAdapter implements ConnectorAdapter {
             "rds:CreateDBInstance",
             "rds:DeleteDBInstance",
             "rds:DescribeDBInstances",
-            "rds:AddTagsToResource",
           ],
           resources: ["*"],
         },
@@ -110,6 +179,9 @@ export class RdsAdapter implements ConnectorAdapter {
       (config.dbInstanceIdentifier as string | undefined) ??
       `citadel-${this.engine}-${Date.now()}`;
     const engineName = this.engine === "postgres" ? "postgres" : "mysql";
+    // Persist the identifier actually used (it may have been generated) so
+    // deprovision can verify it against the recorded resource later.
+    config.dbInstanceIdentifier = identifier;
 
     const masterUsername = credentials?.masterUsername as string | undefined;
     const masterPassword = credentials?.masterPassword as string | undefined;
@@ -169,21 +241,29 @@ export class RdsAdapter implements ConnectorAdapter {
     } catch (error) {
       const err = error as SdkError;
       if (err.name === "DBInstanceAlreadyExistsFault") {
-        // Idempotent success — ensure ownership tags are present (best-effort).
+        // An instance with this identifier already exists. Never write tags
+        // to it: that would let a tenant adopt (and later delete) someone
+        // else's instance. Accept only an instance that ALREADY carries this
+        // datastore's tags (an idempotent retry of our own create).
+        let ownedByThisDatastore = false;
         try {
-          const existingArn = `arn:aws:rds:${config.region ?? "us-east-1"}:${config.accountId ?? "000000000000"}:db:${identifier}`;
-          await client.send(
-            new AddTagsToResourceCommand({
-              ResourceName: existingArn,
-              Tags: [
-                { Key: "citadel:orgId", Value: orgId },
-                { Key: "citadel:dataStoreId", Value: dataStoreId },
-                { Key: "ManagedBy", Value: "citadel" },
-              ],
-            }),
+          ownedByThisDatastore = tagsMatchDatastore(
+            await this.readInstanceTags(client, identifier),
+            dataStoreId,
+            orgId,
           );
-        } catch {
-          // best-effort — idempotent re-provision must not fail on tagging
+        } catch (readError) {
+          console.warn(
+            "RdsAdapter.provision: could not read tags of existing instance",
+            (readError as SdkError).name,
+          );
+        }
+        if (!ownedByThisDatastore) {
+          emitOwnershipRefused("RDS", "provision-conflict");
+          throw new ProvisioningError(
+            `Failed to create RDS instance ${identifier}: the identifier is not available`,
+            err,
+          );
         }
         return {
           resourceArn: `arn:aws:rds:${config.region ?? "us-east-1"}:${config.accountId ?? "000000000000"}:db:${identifier}`,
@@ -254,12 +334,60 @@ export class RdsAdapter implements ConnectorAdapter {
     // No-op: disconnecting from RDS doesn't require cleanup
   }
 
+  /**
+   * Deletes the instance backing a CREATE_NEW datastore.
+   *
+   * `config` is tenant-editable JSON, so it is NOT trusted to name the
+   * victim. The resolver overwrites `dataStoreId` and `orgId` from the
+   * datastore record and passes the ARN recorded when the instance was
+   * created as `recordedResourceArn`. Before deleting, this requires:
+   *   1. config.dbInstanceIdentifier equals the identifier recorded at
+   *      creation, and
+   *   2. the instance's tags name this datastore (citadel:dataStoreId) and
+   *      this organisation (citadel:orgId).
+   * Anything else (including unreadable tags) is refused and nothing is
+   * deleted (the delete skips the final snapshot, so it is unrecoverable).
+   * IAM only requires that a citadel:dataStoreId tag exists, so this
+   * comparison is the control that stops cross-tenant deletes.
+   */
   async deprovision(
     config: Record<string, unknown>,
     _credentials?: Record<string, unknown>,
   ): Promise<void> {
+    const identifier = config.dbInstanceIdentifier;
+    const dataStoreId = config.dataStoreId;
+    const orgId = config.orgId;
+    const recordedIdentifier = resourceNameFromArn(
+      config.recordedResourceArn,
+      ":db:",
+    );
+
+    if (
+      !isSafeResourceName(identifier) ||
+      typeof dataStoreId !== "string" ||
+      typeof orgId !== "string" ||
+      !dataStoreId ||
+      !orgId ||
+      recordedIdentifier === undefined ||
+      recordedIdentifier !== identifier
+    ) {
+      this.refuse("deprovision");
+    }
+
     const client = this.platformProvisionClient();
-    const identifier = config.dbInstanceIdentifier as string | undefined;
+
+    let tags: OwnershipTag[];
+    try {
+      tags = await this.readInstanceTags(client, identifier);
+    } catch (error) {
+      if ((error as SdkError).name === "DBInstanceNotFoundFault") {
+        return; // Already gone
+      }
+      this.refuse("deprovision");
+    }
+    if (!tagsMatchDatastore(tags, dataStoreId, orgId)) {
+      this.refuse("deprovision");
+    }
 
     try {
       await client.send(

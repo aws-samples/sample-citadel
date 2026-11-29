@@ -4,7 +4,11 @@
  * When an RDS data store is deleted and was provisioned (CREATE_NEW mode),
  * the underlying RDS instance should be deleted.
  */
-import { RDSClient, DeleteDBInstanceCommand } from "@aws-sdk/client-rds";
+import {
+  RDSClient,
+  DeleteDBInstanceCommand,
+  DescribeDBInstancesCommand,
+} from "@aws-sdk/client-rds";
 import { mockClient } from "aws-sdk-client-mock";
 import { MOCK_SCOPED_CREDENTIALS } from "./helpers/mock-credentials";
 
@@ -16,8 +20,27 @@ import { markScopedCredentials } from "../credential-guard";
 describe("RdsAdapter.deprovision", () => {
   const adapter = new RdsAdapter("postgres");
 
+  const OWNED_CONFIG = {
+    dbInstanceIdentifier: "my-rds-instance",
+    dataStoreId: "ds-1",
+    orgId: "org-1",
+    recordedResourceArn:
+      "arn:aws:rds:us-east-1:123456789012:db:my-rds-instance",
+  };
+
   beforeEach(() => {
     rdsMock.reset();
+    rdsMock.on(DescribeDBInstancesCommand).resolves({
+      DBInstances: [
+        {
+          DBInstanceIdentifier: "my-rds-instance",
+          TagList: [
+            { Key: "citadel:dataStoreId", Value: "ds-1" },
+            { Key: "citadel:orgId", Value: "org-1" },
+          ],
+        },
+      ],
+    });
   });
 
   test("deprovision method exists", () => {
@@ -28,10 +51,7 @@ describe("RdsAdapter.deprovision", () => {
   test("calls DeleteDBInstanceCommand with the instance identifier", async () => {
     rdsMock.on(DeleteDBInstanceCommand).resolves({});
 
-    await adapter.deprovision!(
-      { dbInstanceIdentifier: "my-rds-instance" },
-      MOCK_SCOPED_CREDENTIALS,
-    );
+    await adapter.deprovision!(OWNED_CONFIG, MOCK_SCOPED_CREDENTIALS);
 
     const calls = rdsMock.commandCalls(DeleteDBInstanceCommand);
     expect(calls).toHaveLength(1);
@@ -45,10 +65,7 @@ describe("RdsAdapter.deprovision", () => {
     rdsMock.on(DeleteDBInstanceCommand).rejects(notFoundError);
 
     await expect(
-      adapter.deprovision!(
-        { dbInstanceIdentifier: "gone-instance" },
-        MOCK_SCOPED_CREDENTIALS,
-      ),
+      adapter.deprovision!(OWNED_CONFIG, MOCK_SCOPED_CREDENTIALS),
     ).resolves.toBeUndefined();
   });
 
@@ -56,7 +73,7 @@ describe("RdsAdapter.deprovision", () => {
     rdsMock.on(DeleteDBInstanceCommand).resolves({});
 
     await adapter.deprovision!(
-      { dbInstanceIdentifier: "my-rds-instance" },
+      OWNED_CONFIG,
       markScopedCredentials({
         accessKeyId: "AKIA...",
         secretAccessKey: "secret",
@@ -74,10 +91,7 @@ describe("RdsAdapter.deprovision", () => {
     rdsMock.on(DeleteDBInstanceCommand).rejects(internalError);
 
     await expect(
-      adapter.deprovision!(
-        { dbInstanceIdentifier: "my-rds-instance" },
-        MOCK_SCOPED_CREDENTIALS,
-      ),
+      adapter.deprovision!(OWNED_CONFIG, MOCK_SCOPED_CREDENTIALS),
     ).rejects.toThrow("Internal failure");
   });
 });
