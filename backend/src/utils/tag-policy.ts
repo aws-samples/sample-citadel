@@ -188,6 +188,36 @@ export function normaliseTags(input: unknown): Record<string, string> {
   return result;
 }
 
+/**
+ * Parses the optional `tags` of a datastore/integration create input.
+ *
+ * `tags` is AWSJSON, so a direct Lambda resolver receives a JSON string;
+ * an already-parsed object is accepted too. Returns `undefined` when tags
+ * were omitted or null (enforcement is skipped, as for registry records);
+ * otherwise the result of {@link normaliseTags}, so the same format limits
+ * apply. An unparseable string is a {@link TagFormatError} (INVALID_TYPE).
+ */
+export function parseProvisioningTags(
+  raw: unknown,
+): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new TagFormatError(
+        "INVALID_TYPE",
+        "Tags must be a JSON object (Record<string, string>)",
+      );
+    }
+    return normaliseTags(parsed);
+  }
+  return normaliseTags(raw);
+}
+
 // ─── Policy enforcement validation (pure, no I/O) ──────────────────────
 
 export type TagViolationType = "MISSING_KEY" | "INVALID_VALUE";

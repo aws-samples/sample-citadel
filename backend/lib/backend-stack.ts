@@ -1632,6 +1632,8 @@ export class BackendStack extends cdk.Stack {
           // a redeploy if a future runtime SSM read is wired in P3.A.
           OAUTH_DEFAULT_RETURN_URL: oauthReturnUrlValue,
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
+          // Tag-policy enforcement at create time (CIT-216).
+          ORGANIZATIONS_TABLE: organisationTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "IntegrationResolverFunctionLogs", {
@@ -1676,6 +1678,20 @@ export class BackendStack extends cdk.Stack {
 
     // Grant permissions to integration resolver
     integrationsTable.grantReadWriteData(integrationResolverFunction);
+
+    // CIT-216: createIntegration loads the org tag policy (read-only) and the
+    // governance enforcement mode before it writes anything.
+    organisationTable.grantReadData(integrationResolverFunction);
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -3215,6 +3231,8 @@ export class BackendStack extends cdk.Stack {
           DATASTORES_TABLE: dataStoresTable.tableName,
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
+          // Tag-policy enforcement at create time (CIT-216).
+          ORGANIZATIONS_TABLE: organisationTable.tableName,
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3227,6 +3245,20 @@ export class BackendStack extends cdk.Stack {
 
     // Grant DynamoDB permissions
     dataStoresTable.grantReadWriteData(dataStoreResolverFunction);
+
+    // CIT-216: createDataStore loads the org tag policy (read-only) and the
+    // governance enforcement mode before it writes anything.
+    organisationTable.grantReadData(dataStoreResolverFunction);
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
 
     // Grant Secrets Manager permissions
     dataStoreResolverFunction.addToRolePolicy(

@@ -1221,6 +1221,10 @@ type Integration {
   # credential provider is in CREATE_PENDING_AUTH. Cleared once the user
   # completes the OAuth dance and the target moves past CREATE_PENDING_AUTH.
   authorizationUrl: String
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 type IntegrationMetadata {
@@ -1455,6 +1459,10 @@ input CreateIntegrationInput {
   orgId: String!
   config: AWSJSON!
   credentials: AWSJSON!
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 input IntegrationConfigInput {
@@ -1703,6 +1711,10 @@ type DataStore {
   resourceArn: String
   secretArn: String
   version: Int!
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 type DataStoreStats {
@@ -1754,6 +1766,10 @@ input CreateDataStoreInput {
   credentials: AWSJSON
   clientRequestToken: String!
   usage: DataStoreUsage
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 input UpdateDataStoreInput {

@@ -47,6 +47,8 @@ import {
 } from "../utils/auth-event";
 import { hasPermission } from "../utils/auth";
 import { redactAuth } from "../utils/redact-auth";
+import { parseProvisioningTags } from "../utils/tag-policy";
+import { enforceTagPolicy } from "./tag-policy-check";
 import {
   provisionCredentialProvider,
   deprovisionCredentialProvider,
@@ -254,6 +256,8 @@ interface CreateIntegrationInput {
   orgId: string;
   credentials: IntegrationCredentialsInput;
   config: Record<string, unknown>;
+  /** User-supplied resource tags (CIT-042), AWSJSON. */
+  tags?: unknown;
 }
 
 /** Update-mutation input; only provided fields are written. */
@@ -545,20 +549,19 @@ async function createIntegration(
   const integrationId = uuidv4();
   const timestamp = new Date().toISOString();
 
-  // CIT-042 PR2: tag-policy enforcement at provisioning time. Integrations
-  // are org-scoped with no bound owning agent, and CreateIntegrationInput
-  // carries no tags field — skip enforcement with a debug log. When
-  // owning-agent binding is added in a future iteration, this block should
-  // look up the agent's tags and call enforceTagPolicy.
-  console.debug(
-    JSON.stringify({
-      level: "debug",
-      message: "tag-policy-check: skipped_no_owning_agent",
-      action: "createIntegration",
+  // CIT-042 / CIT-216: tag-policy enforcement at provisioning time. Same
+  // contract as registry records: format limits always apply to supplied
+  // tags, the org policy is enforced BEFORE any write (secret, SSM, row),
+  // and omitted tags skip enforcement.
+  const tags = parseProvisioningTags(input.tags);
+  if (tags !== undefined) {
+    await enforceTagPolicy({
       orgId: input.orgId,
-      integrationId,
-    }),
-  );
+      tags,
+      action: "createIntegration",
+      subjectId: integrationId,
+    });
+  }
 
   const spec = getConnectorSpec(input.integrationType);
   if (!spec) {
@@ -678,6 +681,9 @@ async function createIntegration(
       },
     };
 
+    if (tags !== undefined) {
+      integration.tags = tags;
+    }
     if (credentialProviderArn) {
       integration.credentialProviderArn = credentialProviderArn;
     }
