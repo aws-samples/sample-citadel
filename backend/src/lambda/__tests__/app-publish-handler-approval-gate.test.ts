@@ -159,6 +159,13 @@ function setupDefaultMocks() {
   iamMock.on(PutRolePolicyCommand).resolves({});
 }
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("publishApp: record-approval dispatch gate", () => {
   const mockPolicyManager = {
     getAccountContext: jest

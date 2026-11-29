@@ -53,6 +53,7 @@ import { getGovernanceEnforce } from "../utils/governance-flag";
 import { assertRecordApprovedForAction } from "./record-approval-check";
 import { REGISTRY_STATUS_FIELD } from "./approval-cache-fields";
 import { enforceTagPolicy } from "./tag-policy-check";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -829,6 +830,25 @@ export async function publishApp(
       });
     }
   }
+
+  // 8c. Governance-ledger audit row (scope 'app-publish-approval'). Written
+  // after the publish fully succeeded, before the response. FAIL-CLOSED: a
+  // LedgerWriteError fails the mutation (the app is already PUBLISHED, so a
+  // retry takes the idempotent path above and cannot return the one-time
+  // key). The tenant is the app's own org (manifest, then metadata), never
+  // the caller's: an admin publishing across orgs still audits the owner org.
+  await writeAuditRow({
+    scope: "app-publish-approval",
+    decision: "permit",
+    requestingAgent: "app-publish-approval",
+    targetAgent: appId,
+    reason: `App ${appId} published by ${userId} at ${endpointUrl}`,
+    orgId:
+      typeof manifest.orgId === "string" && manifest.orgId.length > 0
+        ? manifest.orgId
+        : (metadata.orgId ?? ""),
+    decidedBy: userId,
+  });
 
   // 9. Return PublishResult
   const updatedApp: AppMetadata = {

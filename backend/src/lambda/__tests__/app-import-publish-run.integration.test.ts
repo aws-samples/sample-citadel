@@ -473,6 +473,13 @@ async function createAppAndImport(): Promise<{
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("cross-resolver integration — createApp → importBlueprint → publishWorkflow → startExecution", () => {
   beforeEach(() => {
     stores.clear();

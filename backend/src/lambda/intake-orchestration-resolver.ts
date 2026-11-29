@@ -45,6 +45,7 @@ import {
 import { getUserId } from "../utils/appsync";
 import { CrossOrgAccessError, OrgUnresolvedError } from "../utils/auth-event";
 import { lookupOwnerOrganization } from "../utils/org-membership";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { ValidationError, sanitizeString } from "../utils/validation";
 import {
   activateProjectAgents,
@@ -351,6 +352,37 @@ function log(
   );
 }
 
+/**
+ * Governance-ledger audit row (scope 'intake-privileged-mutation') for one
+ * consent-gated mutation. Written AFTER the mutation succeeded and before the
+ * response. FAIL-CLOSED: a LedgerWriteError propagates and fails the
+ * mutation. The session id is the row's workflowId; the tenant is the
+ * server-derived session org; decidedBy is the IAM caller (the intake
+ * runtime role) because the consenting human is not visible at this
+ * boundary. Idempotent re-returns of an already-completed mutation are
+ * recorded too, so a retry after a failed ledger write cannot leave the
+ * mutation unaudited.
+ */
+async function recordIntakeMutation(
+  fieldName: string,
+  ctx: SessionContext,
+  orgId: string,
+  userId: string,
+  detail: string,
+): Promise<void> {
+  await writeAuditRow({
+    scope: "intake-privileged-mutation",
+    decision: "permit",
+    requestingAgent: "intake",
+    targetAgent: fieldName,
+    reason: `Intake ${fieldName} for session ${ctx.sessionId}: ${detail}`,
+    orgId,
+    decidedBy: userId,
+    workflowId: ctx.sessionId,
+    ...(ctx.runId ? { runId: ctx.runId } : {}),
+  });
+}
+
 function isEmptyActivation(result: ActivateAgentsResult): boolean {
   return (
     result.activated.length === 0 &&
@@ -378,6 +410,7 @@ function isEmptyActivation(result: ActivateAgentsResult): boolean {
  */
 async function intakeActivateProjectAgents(
   sessionId: string,
+  userId: string,
 ): Promise<IntakeActivateAgentsResult> {
   const ctx = await deriveSessionContext(sessionId);
   let orgId: string;
@@ -401,6 +434,13 @@ async function intakeActivateProjectAgents(
   }
 
   if (!isEmptyActivation(bySession)) {
+    await recordIntakeMutation(
+      "intakeActivateProjectAgents",
+      ctx,
+      orgId,
+      userId,
+      `activated=${bySession.activated.length} alreadyActive=${bySession.alreadyActive.length} failed=${bySession.failed.length}`,
+    );
     return { ...bySession, matchedBy: "sessionId" };
   }
 
@@ -410,6 +450,13 @@ async function intakeActivateProjectAgents(
       return { ...byProject, matchedBy: null };
     }
     if (!isEmptyActivation(byProject)) {
+      await recordIntakeMutation(
+        "intakeActivateProjectAgents",
+        ctx,
+        orgId,
+        userId,
+        `activated=${byProject.activated.length} alreadyActive=${byProject.alreadyActive.length} failed=${byProject.failed.length} matchedBy=projectId`,
+      );
       return { ...byProject, matchedBy: "projectId" };
     }
   }
@@ -457,6 +504,13 @@ async function intakeCreateApp(
       alreadyCreated: true,
       appId: (existing as { appId?: unknown }).appId,
     });
+    await recordIntakeMutation(
+      "intakeCreateApp",
+      ctx,
+      orgId,
+      userId,
+      `app ${String((existing as { appId?: unknown }).appId)} already existed`,
+    );
     return existing;
   }
 
@@ -471,7 +525,7 @@ async function intakeCreateApp(
   // minutes later, conversationally — instead of at creation; the inline
   // binding pass previously burned the remaining ~28s of the Lambda's 30s
   // budget, which is what produced the timeout-and-retry duplicates.
-  return createApp(
+  const created = await createApp(
     {
       orgId,
       name,
@@ -480,6 +534,14 @@ async function intakeCreateApp(
     },
     userId,
   );
+  await recordIntakeMutation(
+    "intakeCreateApp",
+    ctx,
+    orgId,
+    userId,
+    `created app ${String((created as { appId?: unknown } | null)?.appId)}`,
+  );
+  return created;
 }
 
 /** Parses the agentIds out of publishWorkflow's missing-agents message. */
@@ -760,6 +822,14 @@ async function intakeCreateBlueprint(
     };
   }
 
+  await recordIntakeMutation(
+    "intakeCreateBlueprint",
+    ctx,
+    orgId,
+    userId,
+    `published blueprint ${workflowId}`,
+  );
+
   return {
     ok: true,
     blueprintId: workflowId,
@@ -947,6 +1017,13 @@ async function intakeImportBlueprintToApp(
       definitionString(existing),
       userId,
     );
+    await recordIntakeMutation(
+      "intakeImportBlueprintToApp",
+      ctx,
+      orgId,
+      userId,
+      `blueprint ${blueprintId} already imported into app ${appId}`,
+    );
     return existing;
   }
 
@@ -969,6 +1046,14 @@ async function intakeImportBlueprintToApp(
     appId,
     bpDefinition,
     userId,
+  );
+
+  await recordIntakeMutation(
+    "intakeImportBlueprintToApp",
+    ctx,
+    orgId,
+    userId,
+    `imported blueprint ${blueprintId} into app ${appId}`,
   );
 
   return imported;
@@ -1001,7 +1086,7 @@ export const handler = async (
   try {
     switch (fieldName) {
       case "intakeActivateProjectAgents":
-        return await intakeActivateProjectAgents(sessionId);
+        return await intakeActivateProjectAgents(sessionId, userId);
       case "intakeCreateApp":
         return await intakeCreateApp(
           sessionId,

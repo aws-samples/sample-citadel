@@ -128,6 +128,13 @@ function seedApp(
   });
 }
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("registry-agent-record-resolver — AppsTable #META mirror writes", () => {
   beforeEach(() => {
     resetMockRegistry();

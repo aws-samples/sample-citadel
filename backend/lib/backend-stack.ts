@@ -1190,6 +1190,23 @@ export class BackendStack extends cdk.Stack {
     });
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
 
+    // Governance-ledger audit rows (utils/governance-ledger-writer.ts).
+    // The ledger table is owned by ArbiterStack, instantiated AFTER this
+    // stack, so a construct reference would be a cyclic stack dependency:
+    // reference it by deterministic name/ARN string (same convention as
+    // environmentReleasePointerWriterRole below). Explicit PutItem-only
+    // statement, deliberately NOT grantWriteData: the table is append-only
+    // and the writer only ever issues a conditional PutItem.
+    const auditLedgerTableName = `citadel-governance-ledger-${props.environment}`;
+    const auditLedgerPutItemStatement = (): iam.PolicyStatement =>
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [
+          `arn:aws:dynamodb:${this.region}:${this.account}:table/${auditLedgerTableName}`,
+        ],
+      });
+
     const toolConfigResolverFunction = new lambda.Function(
       this,
       "ToolConfigResolverFunction",
@@ -1212,6 +1229,8 @@ export class BackendStack extends cdk.Stack {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
           DATASTORES_TABLE: `citadel-datastores-${props.environment}`,
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Approve/reject decisions write a 'registry-approval' ledger row.
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1447,6 +1466,9 @@ export class BackendStack extends cdk.Stack {
         resources: [registryArn, `${registryArn}/*`],
       }),
     );
+
+    // Ledger audit row for approve/reject decisions (PutItem-only).
+    toolConfigResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
 
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(toolConfigResolverFunction);
@@ -2183,6 +2205,8 @@ export class BackendStack extends cdk.Stack {
           ROLE_GATE_PARAMETER: roleGateParameterName,
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
+          // publishWorkflow writes a 'workflow-publish-approval' ledger row.
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "WorkflowResolverFunctionLogs", {
@@ -2193,6 +2217,7 @@ export class BackendStack extends cdk.Stack {
     );
 
     // Workflow Resolver IAM — least-privilege per design 8.2
+    workflowResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
     this.workflowsTable.grantReadWriteData(workflowResolverFunction);
     this.appsTable.grantReadWriteData(workflowResolverFunction);
     this.agentConfigTable.grantReadData(workflowResolverFunction);

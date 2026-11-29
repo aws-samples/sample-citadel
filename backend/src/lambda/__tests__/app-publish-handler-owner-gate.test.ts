@@ -256,6 +256,13 @@ function expectZeroSideEffects() {
   expect(deleteRoleSpy).not.toHaveBeenCalled();
 }
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("app-publish-handler — owner gate (finding 13a58234)", () => {
   beforeEach(() => {
     resetMockRegistry();

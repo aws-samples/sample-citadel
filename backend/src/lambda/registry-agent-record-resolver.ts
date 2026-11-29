@@ -123,6 +123,7 @@ import {
   type AppMetaRow,
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 
 // ---------------------------------------------------------------------------
 // AgentApp-shape projection helpers (inlined from the deleted
@@ -2033,6 +2034,25 @@ async function updateApp(
         await emitCacheWriteFailedMetric();
       }
     }
+
+    // Governance-ledger audit row (scope 'registry-approval'). Written after
+    // the registry transition AND the decision metadata/approval cache above,
+    // so a ledger failure cannot leave the stores half-updated, and before
+    // the response. FAIL-CLOSED: a LedgerWriteError fails the mutation. The
+    // tenant is the app manifest's own org (never client input); a blank org
+    // is refused by the writer.
+    await writeAuditRow({
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.appId,
+      reason:
+        `App ${input.appId} ${input.status} by ${callerUserId}` +
+        (result.statusReason ? `: ${result.statusReason}` : ""),
+      orgId: existingManifest.orgId ?? "",
+      decidedBy: callerUserId,
+      workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
+    });
 
     // Re-fetch so the returned projection carries the post-transition status.
     const refreshed = await getRegistryService().getResource(

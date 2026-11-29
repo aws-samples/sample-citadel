@@ -143,6 +143,15 @@ Fail-closed behaviour in the gate, in every mode:
 
 The agent subprocess has its AWS credentials scrubbed. The parent therefore loads the state and execution record before spawning and passes them through a private file (`arbiter/workerWrapper/constitution_gate.py:22-29`, `arbiter/workerWrapper/constitution_gate.py:133-166`). The subprocess appends findings to an outbox file, and the parent writes them to the ledger (`arbiter/workerWrapper/constitution_gate.py:31-38`, `arbiter/workerWrapper/constitution_gate.py:233-301`).
 
+### Human approval and intake audit rows
+
+Four resolver paths write a write-once ledger row with `backend/src/utils/governance-ledger-writer.ts` (`writeAuditRow`). The row uses the same attribute names as the Python finding (`findingId`, `workflowId`, `timestamp`, `decision` of `permit` or `deny`, `requesting_agent`, `target_agent`, `reason`, `scope_evaluated`, `orgId`). A failed write raises `LedgerWriteError` and fails the mutation, after the mutation itself has succeeded. The `scope_evaluated` values are:
+
+- `registry-approval`: an admin approved or rejected an app (`registry-agent-record-resolver.ts`) or a tool (`tool-config-resolver.ts`). `permit` is APPROVED and `deny` is REJECTED.
+- `app-publish-approval`: `publishApp` published an app (`app-publish-handler.ts`). The row is always `permit`.
+- `workflow-publish-approval`: `publishWorkflow` published a workflow (`workflow-resolver.ts`). The row is always `permit`.
+- `intake-privileged-mutation`: one of `intakeActivateProjectAgents`, `intakeCreateApp`, `intakeCreateBlueprint` or `intakeImportBlueprintToApp` completed (`intake-orchestration-resolver.ts`). `requesting_agent` is `intake` and `workflowId` is the intake session id.
+
 ## 7. Known fail-open behaviours
 
 Each item below lets a malformed or missing policy input widen what is permitted. The validator story in the planning backlog (CIT-407, `plan/BACKLOG.md` outside this repository, line 1568) covers unknown operators, missing or non-numeric limit operands, unparsable or wildcard-defaulted scope JSON, empty case-law patterns, and skipped layers. The loader and engine do not implement that validator yet, and the lines below are the current behaviour.

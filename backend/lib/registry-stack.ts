@@ -1137,6 +1137,11 @@ export class RegistryStack extends cdk.Stack {
           AUTHORITY_UNITS_TABLE: `citadel-authority-units-${props.environment}`,
           MODEL_CATALOG_TABLE: props.modelCatalogTable.tableName,
           ENVIRONMENT: props.environment,
+          // updateApp approve/reject writes a 'registry-approval' ledger
+          // row. Deterministic name: the table is ArbiterStack-owned, which
+          // is instantiated after this stack (a construct reference would
+          // be a cyclic stack dependency).
+          GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
         },
         timeout: cdk.Duration.seconds(30),
         // 128MB default was a contributing factor in the retry-storm
@@ -1170,6 +1175,18 @@ export class RegistryStack extends cdk.Stack {
     );
     props.modelCatalogTable.grantReadData(registryAgentRecordResolverFunction);
     props.agentEventBus.grantPutEventsTo(registryAgentRecordResolverFunction);
+    // Ledger audit row for app approve/reject decisions. Explicit
+    // PutItem-only statement by deterministic ARN, deliberately NOT
+    // grantWriteData (the table is append-only).
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [
+          `arn:aws:dynamodb:${this.region}:${this.account}:table/citadel-governance-ledger-${props.environment}`,
+        ],
+      }),
+    );
     registryAgentRecordResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
