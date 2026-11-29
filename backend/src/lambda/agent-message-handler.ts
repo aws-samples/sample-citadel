@@ -40,6 +40,7 @@ import type {
 } from "../adapters/agent-source/base";
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { hydrateInvocationExternalId } from "../utils/invocation-external-id";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
   vendImportCredentials,
@@ -135,7 +136,11 @@ async function resolveImportRegistry(
 
   let credentialProvider: InvokeCredentials | undefined;
   try {
-    const vended = await vendImportCredentials(invocation);
+    // Resolve the stored external id (Secrets Manager first, legacy inline
+    // value second); the hydrated copy lives only for this assume.
+    const vended = await vendImportCredentials(
+      await hydrateInvocationExternalId(invocation, recordOrgId),
+    );
     credentialProvider = toInvokeCredentials(vended);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

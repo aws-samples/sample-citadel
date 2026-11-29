@@ -27,6 +27,7 @@ import {
   emitArnRefused,
 } from "./arn-safety";
 import { markScopedCredentials } from "../lambda/adapters/credential-guard";
+import { assertCrossAccountExternalId } from "./trust-path";
 
 export type PolicyScope = "datastore" | "integration" | "agent" | "eval";
 
@@ -113,6 +114,51 @@ export class PolicyManager {
       accountId,
       region: typeof region === "string" ? region : "us-east-1",
     };
+  }
+
+  /** Account the platform runs in. Looked up once per instance. */
+  private callerAccountId?: Promise<string | undefined>;
+
+  private getCallerAccountId(): Promise<string | undefined> {
+    if (!this.callerAccountId) {
+      this.callerAccountId = this.stsClient
+        .send(new GetCallerIdentityCommand({}))
+        .then((identity) => identity?.Account)
+        .catch((error: unknown) => {
+          // Do not cache a failed lookup: the next call retries.
+          this.callerAccountId = undefined;
+          throw error;
+        });
+    }
+    return this.callerAccountId;
+  }
+
+  /** 12-digit account id of an IAM role ARN, or undefined when unparseable. */
+  private static accountOfRoleArn(arn: string): string | undefined {
+    const account = arn.split(":")[4];
+    return account !== undefined && /^\d{12}$/.test(account)
+      ? account
+      : undefined;
+  }
+
+  /**
+   * Confused-deputy guard: an AssumeRole whose target role lives in a
+   * different account than the identity making the call MUST carry a
+   * non-blank ExternalId. An unknown or unparseable account on either side is
+   * treated as a different account (fail closed). In-account hops are not
+   * affected.
+   */
+  private static requireExternalIdIfCrossAccount(
+    callerAccount: string | undefined,
+    targetRoleArn: string,
+    externalId: string | undefined,
+  ): void {
+    const targetAccount = PolicyManager.accountOfRoleArn(targetRoleArn);
+    const sameAccount =
+      callerAccount !== undefined &&
+      targetAccount !== undefined &&
+      callerAccount === targetAccount;
+    if (!sameAccount) assertCrossAccountExternalId(externalId);
   }
 
   private static isScope(value: unknown): value is PolicyScope {
@@ -415,6 +461,23 @@ export class PolicyManager {
     const roleArn = `arn:aws:iam::${accountId}:role/${roleName}`;
 
     let stsClient = this.stsClient;
+
+    // Reject before any STS call. Hop 1 is made by the platform identity; hop 2
+    // by whichever identity hop 1 produced (the customer account's role when
+    // crossArn is set, otherwise the platform identity).
+    const platformAccount = await this.getCallerAccountId();
+    if (crossArn) {
+      PolicyManager.requireExternalIdIfCrossAccount(
+        platformAccount,
+        crossArn,
+        externalId,
+      );
+    }
+    PolicyManager.requireExternalIdIfCrossAccount(
+      crossArn ? PolicyManager.accountOfRoleArn(crossArn) : platformAccount,
+      roleArn,
+      externalId,
+    );
 
     if (crossArn) {
       const crossAccountCreds = await this.retryWithBackoff(

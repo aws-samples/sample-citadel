@@ -32,6 +32,10 @@ import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
 import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
 import { isSystemOrg } from "../utils/org-constants";
+import {
+  hydrateInvocationExternalId,
+  redactInvocationExternalIdFromConfig,
+} from "../utils/invocation-external-id";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { publishEvent } from "../utils/events";
 import { normaliseTags } from "../utils/tag-policy";
@@ -1040,11 +1044,17 @@ export async function updateAgentConfigRegistry(
   if (input.config !== undefined) {
     parseConfigOrThrow(input.config);
   }
-  const newConfig = input.config
-    ? typeof input.config === "string"
-      ? input.config
-      : JSON.stringify(input.config)
-    : existing.description;
+  // The external id of an imported agent's cross-account role is never
+  // persisted in the description, whether a client echoes it back or a legacy
+  // record still carries it (the stored copy is read from customMetadata or
+  // Secrets Manager instead).
+  const newConfig = redactInvocationExternalIdFromConfig(
+    input.config
+      ? typeof input.config === "string"
+        ? input.config
+        : JSON.stringify(input.config)
+      : existing.description,
+  );
 
   // Parse the merged config to extract the agent's display name. Some legacy
   // records carry a free-text description rather than a JSON blob in the
@@ -1136,9 +1146,16 @@ export async function updateAgentConfigRegistry(
       const analysisRoleArn = importView.invocation?.analysisRoleArn;
       if (typeof analysisRoleArn === "string" && analysisRoleArn.length > 0) {
         try {
+          // Stored external id first (Secrets Manager), legacy inline second.
+          const analysisInvocation = importView.invocation
+            ? await hydrateInvocationExternalId(
+                importView.invocation,
+                existingMeta.orgId,
+              )
+            : undefined;
           const crossAccountIamClient = await assumeAnalysisRoleClient(
             analysisRoleArn,
-            importView.invocation?.externalId,
+            analysisInvocation?.externalId,
           );
           const tp = await computeTrustPath(invocationRoleArn, {
             iamClient: crossAccountIamClient,

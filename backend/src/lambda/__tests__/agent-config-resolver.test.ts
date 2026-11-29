@@ -123,6 +123,14 @@ jest.mock("../../utils/trust-path", () => ({
   assumeAnalysisRoleClient: mockAssumeAnalysisRoleClient,
 }));
 
+// Stored external ids are read from Secrets Manager via credential-manager.
+const mockGetAgentInvocationSecret = jest.fn();
+jest.mock("../../utils/credential-manager", () => ({
+  ...jest.requireActual("../../utils/credential-manager"),
+  getAgentInvocationSecret: (...a: unknown[]) =>
+    mockGetAgentInvocationSecret(...a),
+}));
+
 // Governance rollout flag + event emitter used by the activation gate.
 const mockGetGovernanceEnforce = jest.fn();
 jest.mock("../../utils/governance-flag", () => ({
@@ -738,6 +746,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       recordStatus?: string;
       analysisRoleArn?: string;
       externalId?: string;
+      externalIdRef?: string;
     } = {},
   ) {
     const meta: Record<string, unknown> = {
@@ -765,6 +774,9 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
           : {}),
         ...(opts.externalId !== undefined
           ? { externalId: opts.externalId }
+          : {}),
+        ...(opts.externalIdRef !== undefined
+          ? { externalIdRef: opts.externalIdRef }
           : {}),
       };
     }
@@ -1036,6 +1048,68 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       AGENT_ID,
       "APPROVED",
     );
+  });
+
+  test("CROSS-ACCOUNT + analysisRoleArn + stored external id → reads the secret first and assumes the analysis role with it", async () => {
+    process.env.ACCOUNT_ID = CROSS_ACCOUNT_DEPLOYMENT;
+    const REF =
+      "arn:aws:secretsmanager:us-east-1:111122223333:secret:/citadel/agents/org-1/abc-AbCdEf";
+    mockGetAgentInvocationSecret.mockResolvedValue("ext-from-secret");
+    mockAssumeAnalysisRoleClient.mockResolvedValue({ __brand: "x-acct" });
+    mockComputeTrustPath.mockResolvedValue({
+      hops: [],
+      notes: [],
+      findings: [],
+      clean: true,
+    });
+    mockGetResource
+      .mockResolvedValueOnce(
+        importedRecord({
+          roleArn: ROLE_ARN,
+          analysisRoleArn: ANALYSIS_ROLE_ARN,
+          // A legacy inline value must lose to the stored secret.
+          externalId: "legacy-inline",
+          externalIdRef: REF,
+        }),
+      )
+      .mockResolvedValueOnce(approvedRecord());
+
+    await handler(activateEvent());
+
+    expect(mockGetAgentInvocationSecret).toHaveBeenCalledWith(REF, "org-1");
+    expect(mockAssumeAnalysisRoleClient).toHaveBeenCalledWith(
+      ANALYSIS_ROLE_ARN,
+      "ext-from-secret",
+    );
+  });
+
+  test("an update never persists an external id in the description, even when the client echoes one back", async () => {
+    mockGetResource
+      .mockResolvedValueOnce(importedRecord())
+      .mockResolvedValueOnce(approvedRecord());
+
+    await handler({
+      info: { fieldName: "updateAgentConfig" },
+      arguments: {
+        input: {
+          agentId: AGENT_ID,
+          config: JSON.stringify({
+            name: "Imported Agent",
+            invocation: {
+              protocol: "LAMBDA_INVOKE",
+              target: "t",
+              roleArn: ROLE_ARN,
+              externalId: "client-echoed-ext",
+            },
+          }),
+        },
+      },
+      identity: activateEvent().identity,
+    });
+
+    expect(mockUpdateResource).toHaveBeenCalled();
+    const written = JSON.stringify(mockUpdateResource.mock.calls);
+    expect(written).not.toContain("client-echoed-ext");
   });
 
   test("CROSS-ACCOUNT + analysisRoleArn + findings → stays pending, strict gate blocks before any write", async () => {

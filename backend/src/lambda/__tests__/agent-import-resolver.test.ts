@@ -1090,13 +1090,28 @@ describe("importAgent — invocation roleArn / externalId", () => {
 
   /** The invocation block within the metadata handed to serializeCustomMetadata. */
   const stampedInvocation = ():
-    { roleArn?: string; externalId?: string } | undefined => {
+    | { roleArn?: string; externalId?: string; externalIdRef?: string }
+    | undefined => {
     const call = mockSerializeCustomMetadata.mock.calls[0];
     return call
-      ? (call[0] as { invocation?: { roleArn?: string; externalId?: string } })
-          .invocation
+      ? (
+          call[0] as {
+            invocation?: {
+              roleArn?: string;
+              externalId?: string;
+              externalIdRef?: string;
+            };
+          }
+        ).invocation
       : undefined;
   };
+
+  /** Everything handed to the Registry on the create path, as one string. */
+  const persistedPayload = (): string =>
+    JSON.stringify([
+      mockCreateResource.mock.calls,
+      mockSerializeCustomMetadata.mock.calls,
+    ]);
 
   it("stamps invocation.roleArn + externalId into the persisted customMetadata when provided", async () => {
     mockCreateResource.mockResolvedValue(
@@ -1116,7 +1131,89 @@ describe("importAgent — invocation roleArn / externalId", () => {
     );
 
     expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    // The external id is NEVER persisted in the record: it moves to Secrets
+    // Manager and the record carries only the reference.
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
+    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
+      ORG,
+      expect.any(String),
+      INVOKE_EXTERNAL_ID,
+    );
+  });
+
+  it("never writes the external id into the record description or customMetadata", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+
+    await importAgent(
+      validInput({
+        invocationRoleArn: INVOKE_ROLE_ARN,
+        invocationExternalId: INVOKE_EXTERNAL_ID,
+      }),
+      eventWithOrg,
+    );
+
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
+  });
+
+  it("drops an external id smuggled inside the nested invocation block", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+    const input = validInput({ invocationRoleArn: INVOKE_ROLE_ARN });
+    (input.invocation as Record<string, unknown>).externalId = "nested-ext-9";
+
+    await importAgent(input, eventWithOrg);
+
+    expect(persistedPayload()).not.toContain("nested-ext-9");
+    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
+      ORG,
+      expect.any(String),
+      "nested-ext-9",
+    );
+  });
+
+  it("does not touch Secrets Manager when no external id is supplied", async () => {
+    mockCreateResource.mockResolvedValue(
+      existingRecord({
+        recordId: "rec-1",
+        name: "PaymentsAgent",
+        sourceArn: SOURCE_ARN,
+      }),
+    );
+
+    await importAgent(validInput(), eventWithOrg);
+
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+  });
+
+  it("fails the import (and writes no record) when the external id cannot be stored", async () => {
+    mockStoreAgentInvocationSecret.mockRejectedValueOnce(
+      new Error("secretsmanager down"),
+    );
+
+    await expect(
+      importAgent(
+        validInput({
+          invocationRoleArn: INVOKE_ROLE_ARN,
+          invocationExternalId: INVOKE_EXTERNAL_ID,
+        }),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/Failed to persist/);
+    expect(mockCreateResource).not.toHaveBeenCalled();
   });
 
   it("leaves invocation.roleArn + externalId unset when not provided", async () => {
@@ -1158,7 +1255,9 @@ describe("importAgent — invocation roleArn / externalId", () => {
     });
 
     expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
   });
 
   it("END-TO-END cross-account: a CROSS-ACCOUNT invocationRoleArn is persisted on invocation.roleArn (activation can now detect it)", async () => {
@@ -1182,7 +1281,8 @@ describe("importAgent — invocation roleArn / externalId", () => {
     // activation trust-path + invoke paths (isCrossAccountRoleArn vs ACCOUNT_ID)
     // can now detect the cross-account target and assume it.
     expect(stampedInvocation()?.roleArn).toBe(CROSS_ACCOUNT_INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBe(INVOKE_EXTERNAL_ID);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
   });
 
   it("rejects cross-account invocationRoleArn when invocationExternalId is missing", async () => {
