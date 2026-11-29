@@ -48,6 +48,8 @@ Bundle-sibling module (top-level importable, no ``arbiter.`` prefix); the
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -68,6 +70,7 @@ logger = logging.getLogger(__name__)
 SCOPE_WORKER_TOOL_DISPATCH = 'worker-tool-dispatch'
 
 FINDINGS_OUTBOX_ENV = 'CITADEL_GOVERNANCE_FINDINGS_OUTBOX'
+SNAPSHOT_SHA256_ENV = 'CITADEL_GOVERNANCE_STATE_SHA256'
 
 # Upper bounds on what the parent will read back from a file the agent
 # subprocess could also write to.
@@ -157,18 +160,38 @@ def prepare_governance_snapshot(
         prefix='citadel-governance-', suffix='.pkl', dir=directory,
     )
     try:
+        payload = pickle.dumps({'state': state, 'execution': item})
         with os.fdopen(fd, 'wb') as fh:
-            pickle.dump({'state': state, 'execution': item}, fh)
+            fh.write(payload)
     except Exception:  # noqa: BLE001
         logger.error('governance snapshot write failed', exc_info=True)
         remove_governance_snapshot(path)
         return None
+    # Digest of the exact bytes written, kept in the parent. The child
+    # refuses any file that does not hash to it (see ``_load_snapshot``).
+    _SNAPSHOT_META[path] = _SnapshotMeta(sha256=hashlib.sha256(payload).hexdigest())
     return path
+
+
+@dataclass(frozen=True)
+class _SnapshotMeta:
+    sha256: str
+
+
+# Parent-process only: path -> what the parent knew when it wrote the file.
+_SNAPSHOT_META: dict[str, _SnapshotMeta] = {}
+
+
+def snapshot_sha256(path: str | None) -> str | None:
+    """SHA-256 of the snapshot bytes the parent wrote (None if unknown)."""
+    meta = _SNAPSHOT_META.get(path or '')
+    return meta.sha256 if meta else None
 
 
 def remove_governance_snapshot(path: str | None) -> None:
     if not path:
         return
+    _SNAPSHOT_META.pop(path, None)
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -341,9 +364,20 @@ def deliver_finding(
         raise LedgerWriteError(f'findings outbox write failed: {exc}') from exc
 
 
-def _load_snapshot(path: str) -> dict:
+class SnapshotIntegrityError(ValueError):
+    """The snapshot file does not hash to the digest the parent computed."""
+
+
+def _load_snapshot(path: str, expected_sha256: str | None = None) -> dict:
+    # The digest is mandatory: unpickling a file the digest does not vouch
+    # for would run whatever a same-uid process wrote there.
+    if not expected_sha256:
+        raise SnapshotIntegrityError('governance snapshot digest missing')
     with open(path, 'rb') as fh:
-        data = pickle.load(fh)
+        raw = fh.read()
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256.lower()):
+        raise SnapshotIntegrityError('governance snapshot digest mismatch')
+    data = pickle.loads(raw)
     if not isinstance(data, dict) or 'state' not in data:
         raise ValueError('malformed governance snapshot')
     return data
@@ -613,11 +647,13 @@ def build_constitution_gate_from_env(agent_id: str) -> ConstitutionGate | None:
     execution_lookup_fn = None
     snapshot_path = os.environ.get('CITADEL_GOVERNANCE_STATE_FILE')
     if snapshot_path:
-        def load_state_fn(registry_id=None, _p=snapshot_path):  # noqa: F811
-            return _load_snapshot(_p)['state']
+        snapshot_digest = os.environ.get(SNAPSHOT_SHA256_ENV)
 
-        def execution_lookup_fn(_eid, _p=snapshot_path):  # noqa: F811
-            return _load_snapshot(_p).get('execution')
+        def load_state_fn(registry_id=None, _p=snapshot_path, _d=snapshot_digest):  # noqa: F811
+            return _load_snapshot(_p, _d)['state']
+
+        def execution_lookup_fn(_eid, _p=snapshot_path, _d=snapshot_digest):  # noqa: F811
+            return _load_snapshot(_p, _d).get('execution')
     return ConstitutionGate(
         load_state_fn=load_state_fn,
         execution_lookup_fn=execution_lookup_fn,

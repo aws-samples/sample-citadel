@@ -40,6 +40,7 @@ from constitution_gate import (  # noqa: E402
     ConstitutionGate,
     build_constitution_gate_from_env,
     prepare_governance_snapshot,
+    snapshot_sha256,
 )
 from worker_governance import (  # noqa: E402
     build_subprocess_env,
@@ -197,6 +198,7 @@ class TestGovernanceSnapshot:
         monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
 
         gate = build_constitution_gate_from_env('agent-1')
         gate._write_finding_fn = MagicMock()
@@ -225,6 +227,7 @@ class TestGovernanceSnapshot:
         monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
 
         gate = build_constitution_gate_from_env('agent-1')
 

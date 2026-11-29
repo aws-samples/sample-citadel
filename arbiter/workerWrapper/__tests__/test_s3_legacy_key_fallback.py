@@ -35,6 +35,15 @@ def _make_client_error(code="NoSuchKey"):
     )
 
 
+@pytest.fixture(autouse=True)
+def _remove_invocation_dir():
+    """Each load writes into a per-invocation directory; do not leak it."""
+    yield
+    idx = sys.modules.get('index')
+    if idx is not None and hasattr(idx, '_end_invocation_dir'):
+        idx._end_invocation_dir()
+
+
 class TestS3LegacyKeyFallback:
     """PR-396 regression fix: scoped key -> legacy fallback -> clear error."""
 
@@ -48,7 +57,7 @@ class TestS3LegacyKeyFallback:
                 "bucket", "agent.py", record_id="rec-42"
             )
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/rec-42/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/rec-42/agent.py", index.loaded_module_path()
         )
 
     def test_scoped_key_miss_legacy_hit(self, capsys):
@@ -71,10 +80,10 @@ class TestS3LegacyKeyFallback:
 
         assert mock_s3.download_file.call_count == 2
         mock_s3.download_file.assert_any_call(
-            "bucket", "agents/rec-42/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/rec-42/agent.py", index.loaded_module_path()
         )
         mock_s3.download_file.assert_any_call(
-            "bucket", "agents/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/agent.py", index.loaded_module_path()
         )
 
         # Verify structured INFO log for legacy_code_key
@@ -129,7 +138,7 @@ class TestS3LegacyKeyFallback:
             mock_boto3.client.return_value = mock_s3
             index.load_file_from_s3_into_tmp("bucket", "agent.py")
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/agent.py", index.loaded_module_path()
         )
 
     def test_empty_string_record_id_uses_legacy_directly(self):
@@ -142,7 +151,7 @@ class TestS3LegacyKeyFallback:
                 "bucket", "agent.py", record_id=""
             )
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/agent.py", index.loaded_module_path()
         )
 
     def test_non_404_error_not_caught(self):

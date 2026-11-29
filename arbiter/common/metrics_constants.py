@@ -61,6 +61,16 @@ METRIC_UNSTAMPED_DISPATCH = 'UnstampedDispatch'
 # the string at the emission site.
 METRIC_RETRY_GOVERNANCE_SMELL = 'RetryGovernanceSmell'
 
+# Worker isolation (Count): same-uid processes that survived an agent child's
+# process-group kill and were SIGKILLed by the stray-process sweep. Any
+# non-zero value means agent code tried to outlive its invocation.
+METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'
+
+# Governance outbox (Count): lines the worker dropped because the agent
+# subprocess wrote identity fields that disagree with the dispatch, or an
+# unknown scope. Any non-zero value means a forged or corrupt outbox line.
+METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'
+
 # --- Units ---------------------------------------------------------------
 
 UNIT_MILLISECONDS = 'Milliseconds'

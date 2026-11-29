@@ -1,9 +1,13 @@
 
+import atexit
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 import boto3
 from botocore.exceptions import ClientError
@@ -63,6 +67,8 @@ from credential_guard import (
 # ptrace it). Fails closed (ParentHardeningError aborts module init). It is
 # re-applied immediately before every spawn in ``_spawn_agent_child``.
 harden_parent_process()
+
+import emf_metrics
 
 # Governed single-tool-run request path (board task 10c3bf48, Slice 1):
 # bundle-sibling module, always co-deployed with index.py (same convention
@@ -557,6 +563,208 @@ def assert_tool_spec_binding(tool_config: dict, spec_id: str | None) -> None:
             "and requires a bound spec_id referencing an APPROVED ExecutionSpecification."
         )
 
+# ---------------------------------------------------------------------------
+# Per-invocation isolation (warm worker).
+#
+# The agent child and anything it forks run as the same uid as this process
+# and share /tmp, and the execution environment is reused. Two controls:
+# every agent artefact lives in a fresh private directory that is removed when
+# the dispatch ends, and ``sweep_stray_processes`` kills whatever outlived the
+# child's process group (a grandchild that called ``setsid()`` escapes the
+# group kill).
+# ---------------------------------------------------------------------------
+INVOCATION_DIR_PREFIX = 'citadel-inv-'
+LOADED_MODULE_NAME = 'loaded_module.py'
+_invocation_dir: str | None = None
+
+
+def _begin_invocation_dir() -> str:
+    """Return this dispatch's private directory, creating it (0700) on first use."""
+    global _invocation_dir
+    if _invocation_dir is None or not os.path.isdir(_invocation_dir):
+        path = tempfile.mkdtemp(prefix=INVOCATION_DIR_PREFIX, dir='/tmp')
+        os.chmod(path, 0o700)
+        _invocation_dir = path
+    return _invocation_dir
+
+
+def _end_invocation_dir() -> None:
+    """Remove the per-invocation directory. Never raises."""
+    global _invocation_dir
+    path, _invocation_dir = _invocation_dir, None
+    if path:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def loaded_module_path() -> str:
+    """Where this dispatch's agent module is written and run from."""
+    return os.path.join(_begin_invocation_dir(), LOADED_MODULE_NAME)
+
+
+_PR_SET_CHILD_SUBREAPER = 36
+_stray_baseline: frozenset = frozenset()
+
+
+def _proc_stat(pid: int, proc_root: str = '/proc'):
+    """(uid, ppid, starttime, state) for a pid from /proc, or None when unreadable."""
+    try:
+        uid = ppid = None
+        state = ''
+        with open(os.path.join(proc_root, str(pid), 'status')) as fh:
+            for line in fh:
+                if line.startswith('Uid:'):
+                    uid = int(line.split()[1])
+                elif line.startswith('PPid:'):
+                    ppid = int(line.split()[1])
+                elif line.startswith('State:'):
+                    state = line.split()[1]
+        if uid is None or ppid is None:
+            return None
+        start = ''
+        try:
+            with open(os.path.join(proc_root, str(pid), 'stat')) as fh:
+                start = fh.read().rsplit(')', 1)[-1].split()[19]
+        except (OSError, IndexError):
+            start = ''  # intentional-empty-catch: start time is only a pid-reuse guard
+        return uid, ppid, start, state
+    except (OSError, ValueError):
+        return None
+
+
+def _list_pids(proc_root: str = '/proc') -> list:
+    try:
+        return [int(n) for n in os.listdir(proc_root) if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _capture_stray_baseline(proc_root: str = '/proc') -> None:
+    """Remember who was running at init (runtime, extensions) so the sweep spares them."""
+    global _stray_baseline
+    uid = os.getuid()
+    found = set()
+    for pid in _list_pids(proc_root):
+        st = _proc_stat(pid, proc_root)
+        if st and st[0] == uid:
+            found.add((pid, st[2]))
+    _stray_baseline = frozenset(found)
+
+
+def _adopt_orphans() -> None:
+    """Make this process the reaper of orphaned descendants (best effort).
+
+    A grandchild whose parent exits is re-parented here instead of to init, so
+    it stays reachable by the sweep.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    except Exception:  # noqa: BLE001 — sweep still works by uid inside Lambda
+        print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                          'action': 'subreaper_unavailable'}))
+
+
+def _reap(pid: int) -> None:
+    """Collect an exit status if ``pid`` is our child; wait briefly for a killed one."""
+    for _ in range(20):
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return  # intentional-empty-catch: not our child, nothing to reap
+        if done:
+            return
+        time.sleep(0.01)
+
+
+def sweep_stray_processes(
+    *, proc_root: str = '/proc', uid: int | None = None,
+    self_pid: int | None = None, baseline: frozenset | None = None,
+    lambda_mode: bool | None = None, kill_fn=None,
+) -> int:
+    """SIGKILL processes that must not survive into the next invocation.
+
+    Candidates are processes owned by this uid other than this process, its
+    ancestors and pid 1, and not present at init (``_stray_baseline``). In the
+    Lambda sandbox (``AWS_LAMBDA_FUNCTION_NAME``) every such process is ours to
+    kill. Elsewhere other same-uid processes belong to a person, so only this
+    process's descendants are touched. Returns the number killed; never raises.
+    """
+    try:
+        uid = os.getuid() if uid is None else uid
+        self_pid = os.getpid() if self_pid is None else self_pid
+        baseline = _stray_baseline if baseline is None else baseline
+        if lambda_mode is None:
+            lambda_mode = bool(os.environ.get('AWS_LAMBDA_FUNCTION_NAME'))
+        kill = kill_fn or (lambda pid: os.kill(pid, signal.SIGKILL))
+
+        table = {}
+        for pid in _list_pids(proc_root):
+            st = _proc_stat(pid, proc_root)
+            if st:
+                table[pid] = st
+        protected = {1, self_pid}
+        cur, seen = self_pid, set()
+        while cur in table and cur not in seen:
+            seen.add(cur)
+            parent = table[cur][1]
+            if parent <= 0:
+                break
+            protected.add(parent)
+            cur = parent
+
+        def _descends_from_self(pid: int) -> bool:
+            seen_ids = set()
+            while pid in table and pid not in seen_ids:
+                seen_ids.add(pid)
+                pid = table[pid][1]
+                if pid == self_pid:
+                    return True
+            return False
+
+        victims = []
+        for pid, (p_uid, _ppid, start, state) in table.items():
+            if p_uid != uid or pid in protected or (pid, start) in baseline:
+                continue
+            if not lambda_mode and not _descends_from_self(pid):
+                continue
+            if state == 'Z':
+                _reap(pid)  # already dead; only the exit status is left to collect
+                continue
+            victims.append(pid)
+
+        killed = 0
+        for pid in victims:
+            try:
+                kill(pid)
+                killed += 1
+            except ProcessLookupError:
+                pass  # intentional-empty-catch: exited on its own
+            except OSError as exc:
+                print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                                  'action': 'stray_process_kill_failed',
+                                  'pid': pid, 'error': str(exc)}))
+        for pid in victims:
+            _reap(pid)
+        if killed:
+            print(json.dumps({
+                'level': 'WARNING', 'component': 'WorkerWrapper',
+                'action': 'stray_processes_killed', 'count': killed,
+                'metric': emf_metrics.METRIC_WORKER_STRAY_PROCESSES_KILLED,
+            }))
+            emf_metrics.emit_count(emf_metrics.METRIC_WORKER_STRAY_PROCESSES_KILLED, killed)
+        return killed
+    except Exception as exc:  # noqa: BLE001 — the sweep must never break dispatch
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'stray_sweep_failed', 'error': str(exc)}))
+        return 0
+
+
+_capture_stray_baseline()
+_adopt_orphans()
+atexit.register(_end_invocation_dir)  # nothing private outlives the process
+
+
 def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None):
     """Download agent code, validating key derivation and optional digest.
 
@@ -572,12 +780,13 @@ def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_
     import hashlib
     s3 = boto3.client('s3')
     basename = os.path.basename(file_name)  # strip traversal
+    module_path = loaded_module_path()
 
     if record_id:
         scoped_key = f"agents/{record_id}/{basename}"
         legacy_key = f"agents/{basename}"
         try:
-            s3.download_file(bucket_name, scoped_key, "/tmp/loaded_module.py")
+            s3.download_file(bucket_name, scoped_key, module_path)
             s3_key = scoped_key
         except ClientError as exc:
             error_code = exc.response.get('Error', {}).get('Code', '')
@@ -589,19 +798,19 @@ def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_
                     'scoped_key': scoped_key,
                     'legacy_key': legacy_key,
                 }))
-                s3.download_file(bucket_name, legacy_key, "/tmp/loaded_module.py")
+                s3.download_file(bucket_name, legacy_key, module_path)
                 s3_key = legacy_key
             else:
                 raise
     else:
         s3_key = f"agents/{basename}"  # legacy fallback
-        s3.download_file(bucket_name, s3_key, "/tmp/loaded_module.py")
+        s3.download_file(bucket_name, s3_key, module_path)
 
     if expected_sha256:
-        with open("/tmp/loaded_module.py", "rb") as f:
+        with open(module_path, "rb") as f:
             actual = hashlib.sha256(f.read()).hexdigest()
         if actual != expected_sha256:
-            os.remove("/tmp/loaded_module.py")
+            os.remove(module_path)
             raise ValueError(
                 f"S3 artifact digest mismatch: expected={expected_sha256}, "
                 f"actual={actual}, key={s3_key}"
@@ -1098,13 +1307,22 @@ def _prepare_governance_snapshot(execution_id: str) -> str | None:
     """
     try:
         from constitution_gate import prepare_governance_snapshot
-        return prepare_governance_snapshot(execution_id=execution_id)
+        return prepare_governance_snapshot(
+            execution_id=execution_id, directory=_begin_invocation_dir(),
+        )
     except Exception:  # noqa: BLE001 — subprocess falls back to a fail-closed live read
         print(json.dumps({
             'level': 'ERROR', 'component': 'WorkerWrapper',
             'action': 'governance_snapshot_unavailable', 'executionId': execution_id,
         }))
         return None
+
+
+def _governance_snapshot_sha256(path: str | None) -> str | None:
+    if not path:
+        return None
+    from constitution_gate import snapshot_sha256
+    return snapshot_sha256(path)
 
 
 def _remove_governance_snapshot(path: str | None) -> None:
@@ -1121,7 +1339,7 @@ def _prepare_governance_outbox() -> str | None:
     """
     try:
         from constitution_gate import prepare_findings_outbox
-        return prepare_findings_outbox()
+        return prepare_findings_outbox(directory=_begin_invocation_dir())
     except Exception:  # noqa: BLE001 — subprocess falls back to a fail-closed direct write
         print(json.dumps({
             'level': 'ERROR', 'component': 'WorkerWrapper',
@@ -1212,6 +1430,7 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
       ``subprocess.TimeoutExpired``, as ``subprocess.run`` did.
     """
     harden_parent_process()
+    sweep_stray_processes()  # nothing from an earlier dispatch survives into this one
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -1231,6 +1450,7 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     finally:
         _kill_process_group(proc.pid)
+        sweep_stray_processes()  # setsid() escapees are outside the group kill
 
 
 def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, credential_mode: str) -> str:
@@ -1311,7 +1531,7 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
 
     # Prepare the payload for the runner script
     runner_input = json.dumps({
-        'modulePath': '/tmp/loaded_module.py',
+        'modulePath': loaded_module_path(),
         'request': request,
     })
 
@@ -2123,9 +2343,11 @@ def _process_workflow_node(event, message_attributes=None):
             # with the worker's own role and handed over as a private file.
             governance_snapshot_path = None
             governance_outbox_path = None
+            node_org_id = ''
             try:
                 governance_snapshot_path = _prepare_governance_snapshot(msg.execution_id)
                 governance_outbox_path = _prepare_governance_outbox()
+                node_org_id = _resolve_execution_org_id(msg.execution_id)
                 extra_env = build_subprocess_env(
                     {},
                     model_override=model_override,
@@ -2133,6 +2355,9 @@ def _process_workflow_node(event, message_attributes=None):
                     workflow_id=msg.execution_id,
                     governance_snapshot_path=governance_snapshot_path,
                     governance_findings_outbox_path=governance_outbox_path,
+                    governance_snapshot_sha256=_governance_snapshot_sha256(
+                        governance_snapshot_path,
+                    ),
                     # Tool-call idempotency (PR1) context. orgId is resolved
                     # SERVER-SIDE from the execution row (never trusted from the
                     # dispatch payload); executionId/nodeId come from the validated
@@ -2140,7 +2365,7 @@ def _process_workflow_node(event, message_attributes=None):
                     # installs the idempotency hook in the subprocess.
                     execution_id=msg.execution_id,
                     node_id=msg.node_id,
-                    org_id=_resolve_execution_org_id(msg.execution_id),
+                    org_id=node_org_id,
                     # PR2 dispatch-generation fence: carried on the validated
                     # node-dispatch message (server-minted by the step runner's
                     # dispatch guard). When present, agent_runner fences the tool-call
@@ -2174,6 +2399,7 @@ def _process_workflow_node(event, message_attributes=None):
                 outbox_error = _drain_governance_outbox(
                     governance_outbox_path, msg.execution_id,
                 )
+                _end_invocation_dir()
             if outbox_error is not None:
                 raise outbox_error
         except Exception as exc:  # noqa: BLE001 — any failure becomes node.failed
@@ -2604,6 +2830,11 @@ def lambda_handler(event, context):
     if "Records" not in event and tool_run_handler.is_tool_run_message(event):
         return process_event(event, context)
 
+    # Warm environment: nothing from an earlier invocation may still be
+    # running or lying around when this one starts.
+    sweep_stray_processes()
+    _end_invocation_dir()
+
     batch_item_failures = []
 
     for record in event['Records']:
@@ -2646,6 +2877,8 @@ def lambda_handler(event, context):
         except Exception as e:
             print(f"Error processing message {record['messageId']}: {e}")
             batch_item_failures.append({"itemIdentifier": record['messageId']})
+        finally:
+            _end_invocation_dir()
 
     return {"batchItemFailures": batch_item_failures}
 
