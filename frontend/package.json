@@ -71,7 +71,7 @@
             "@types/diff": "^8.0.0",
             "@types/istanbul-reports": "^3.0.4",
             "@types/jest": "^30.0.0",
-            "@types/node": "^24.19.2",
+            "@types/node": "^26.6.11",
             "@types/react": "^18.3.31",
             "@types/react-dom": "^18.3.7",
             "@vitejs/plugin-react-swc": "^4.3.3",
