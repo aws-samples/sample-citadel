@@ -18,7 +18,7 @@ That's it! The Gateway ID is automatically configured from the Services Stack.
 
 ## Prerequisites
 
-- **Node.js** 24+ installed
+- **Node.js** 26+ installed
 - **Python** 3.15 installed
 - **AWS CLI** configured with credentials
 - **AWS CDK** CLI installed: `npm install -g aws-cdk`

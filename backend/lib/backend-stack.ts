@@ -1374,9 +1374,10 @@ export class BackendStack extends cdk.Stack {
     // US-IMP lazy IAM trust-path: on the APPROVED activation of an imported
     // agent the resolver calls computeTrustPath (../utils/trust-path), which
     // performs READ-ONLY IAM introspection of the agent's invocation.roleArn.
-    // computeTrustPath issues iam:GetRole + iam:GetRolePolicy today; the
-    // List*/GetPolicy* actions are granted additively for the richer
-    // attached/managed-policy walk. An imported agent's invocation.roleArn is
+    // computeTrustPath issues iam:GetRole + iam:GetRolePolicy for the named
+    // hop check and, with attestFromIam, walks every inline and attached
+    // managed policy (iam:ListRolePolicies, ListAttachedRolePolicies, GetPolicy,
+    // GetPolicyVersion) to derive the role's effective permissions. An imported agent's invocation.roleArn is
     // operator-supplied and NOT citadel-prefixed (and may be cross-account), so
     // role/policy reads are scoped to THIS account's IAM namespace rather than a
     // citadel-* prefix; cross-account / unresolvable roles simply fail GetRole
@@ -1399,7 +1400,15 @@ export class BackendStack extends cdk.Stack {
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["iam:GetPolicy", "iam:GetPolicyVersion"],
-        resources: [`arn:aws:iam::${this.account}:policy/*`],
+        resources: [
+          `arn:aws:iam::${this.account}:policy/*`,
+          // AWS-managed policies (e.g. AdministratorAccess, ReadOnlyAccess)
+          // live under the literal `aws` account segment. The IAM-backed
+          // attestation must read them to see what an attached managed policy
+          // really grants; without this grant the inspection would be denied
+          // for any role that has one attached. Read-only, public documents.
+          `arn:aws:iam::aws:policy/*`,
+        ],
       }),
     );
 

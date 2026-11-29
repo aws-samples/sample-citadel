@@ -927,6 +927,9 @@ export class RegistryStack extends cdk.Stack {
         environment: {
           FABRICATOR_QUEUE_URL: `https://sqs.${this.region}.amazonaws.com/${this.account}/citadel-fabricator-queue-${props.environment}`,
           FABRICATION_JOBS_TABLE: `citadel-fabrication-jobs-${props.environment}`,
+          // utils/emf.ts labels its metric dimension from ENVIRONMENT and
+          // defaults to "dev", which would mislabel metrics in other envs.
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1142,6 +1145,10 @@ export class RegistryStack extends cdk.Stack {
           // is instantiated after this stack (a construct reference would
           // be a cyclic stack dependency).
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // utils/appsync-publish.ts reads this for updateApp's
+          // publishAppStatusEvent (drives onAppStatusChange); unset, it
+          // logs a warning and skips the push.
+          APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
         },
         timeout: cdk.Duration.seconds(30),
         // 128MB default was a contributing factor in the retry-storm
@@ -1253,6 +1260,17 @@ export class RegistryStack extends cdk.Stack {
           "agent-registry:ListRegistryRecords",
         ],
         resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
+    // SigV4 call to the @aws_iam publishAppStatusEvent mutation, scoped to
+    // that one field (same shape as the fabrication event handler's grant).
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["appsync:GraphQL"],
+        resources: [
+          `${props.appSyncApi.arn}/types/Mutation/fields/publishAppStatusEvent`,
+        ],
       }),
     );
     // ApprovalCacheWriteFailed metric emission from the decideRecord

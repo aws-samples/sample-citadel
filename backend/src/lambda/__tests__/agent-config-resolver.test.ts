@@ -814,11 +814,15 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       notes: [],
       findings: [],
       clean: true,
+      iam: { status: "ok", discrepancies: [] },
     });
 
     await handler(activateEvent());
 
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN);
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ attestFromIam: expect.anything() }),
+    );
     const persisted = JSON.parse(
       mockUpdateResource.mock.calls[0][2].customMetadata,
     );
@@ -846,13 +850,17 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       notes: [],
       findings: ["over-broad-action: arn:...:role/imported-agent-role"],
       clean: false,
+      iam: { status: "ok", discrepancies: [] },
     });
 
     await expect(handler(activateEvent())).rejects.toThrow(
       "Activation blocked",
     );
 
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN);
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ attestFromIam: expect.anything() }),
+    );
     // Ordering (finding adde5b79): the governance gate and the registry
     // status transition both run BEFORE any metadata write, so a blocked
     // activation leaves no partial metadata drift — updateResource never runs.
@@ -872,7 +880,10 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
 
     await expect(handler(activateEvent())).resolves.toBeDefined();
 
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN);
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ attestFromIam: expect.anything() }),
+    );
     // best-effort skip — no attestation folded into the persisted metadata.
     // With no content fields and no attestation, the submit-only path skips
     // the UpdateRegistryRecord entirely to avoid demoting the record.
@@ -967,11 +978,15 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       notes: [],
       findings: [],
       clean: true,
+      iam: { status: "ok", discrepancies: [] },
     });
 
     await handler(activateEvent());
 
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN);
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ attestFromIam: expect.anything() }),
+    );
     const persisted = JSON.parse(
       mockUpdateResource.mock.calls[0][2].customMetadata,
     );
@@ -1010,6 +1025,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       notes: [],
       findings: [],
       clean: true,
+      iam: { status: "ok", discrepancies: [] },
     });
     mockGetResource
       .mockResolvedValueOnce(
@@ -1027,9 +1043,10 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       ANALYSIS_ROLE_ARN,
       EXTERNAL_ID,
     );
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN, {
-      iamClient: fakeIamClient,
-    });
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ iamClient: fakeIamClient }),
+    );
     const persisted = JSON.parse(
       mockUpdateResource.mock.calls[0][2].customMetadata,
     );
@@ -1061,6 +1078,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       notes: [],
       findings: [],
       clean: true,
+      iam: { status: "ok", discrepancies: [] },
     });
     mockGetResource
       .mockResolvedValueOnce(
@@ -1124,6 +1142,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
         "over-broad-action: arn:aws:iam::123456789012:role/imported-agent-role",
       ],
       clean: false,
+      iam: { status: "ok", discrepancies: [] },
     });
     mockGetResource.mockResolvedValue(
       importedRecord({
@@ -1141,9 +1160,10 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
       ANALYSIS_ROLE_ARN,
       EXTERNAL_ID,
     );
-    expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN, {
-      iamClient: expect.anything(),
-    });
+    expect(mockComputeTrustPath).toHaveBeenCalledWith(
+      ROLE_ARN,
+      expect.objectContaining({ iamClient: expect.anything() }),
+    );
     // Ordering (finding adde5b79): the governance gate runs BEFORE any
     // metadata write, so a blocked activation leaves no partial metadata
     // drift — updateResource never runs.

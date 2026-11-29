@@ -19,7 +19,7 @@ The Backend layer provides:
 - **Authentication**: Amazon Cognito (User Pools + Identity Pools)
 - **Database**: Amazon DynamoDB
 - **Event Bus**: Amazon EventBridge
-- **Compute**: AWS Lambda (Node.js 24.x, Python 3.14)
+- **Compute**: AWS Lambda (Node.js 26.x, Python 3.14)
 - **Frontend Hosting**: Amazon S3 + CloudFront
 - **Infrastructure**: AWS CDK (TypeScript)
 

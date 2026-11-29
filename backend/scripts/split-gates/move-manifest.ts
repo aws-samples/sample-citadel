@@ -2612,6 +2612,19 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // updateApp pushes publishAppStatusEvent over SigV4 (utils/appsync-publish.ts)
+    // to drive the onAppStatusChange subscription. Single-field appsync:GraphQL
+    // grant on the BackendStack API, same shape as the fabrication event
+    // handler's publishFabricationEvent grant. Confirmed via the rail 6
+    // satellite-synth diff, not hand-typed.
+    {
+      effect: "Allow",
+      actions: ["appsync:GraphQL"],
+      resources: [
+        "JOIN::GETATT:AgenticAIApiABAE82BE:Arn/types/Mutation/fields/publishAppStatusEvent",
+      ],
+      conditionKeys: [],
+    },
     // Publish/attach approval gate reads the governance enforcement mode
     // (getGovernanceEnforce) — scoped ssm:GetParameter on the two rollout
     // parameters only, same shape as backend-stack.ts / services-stack.ts.

@@ -116,7 +116,14 @@ jest.mock("../../utils/governance-flag", () => ({
   getGovernanceEnforce: jest.fn().mockResolvedValue("permissive"),
 }));
 jest.mock("../../utils/trust-path", () => ({
-  computeTrustPath: jest.fn().mockResolvedValue({ clean: true, findings: [] }),
+  computeTrustPath: jest.fn().mockResolvedValue({
+    clean: true,
+    findings: [],
+    iam: { status: "ok", discrepancies: [] },
+  }),
+  extractManifestPermissionClaims: jest
+    .fn()
+    .mockReturnValue({ declared: false, actions: [], resources: [] }),
   isCrossAccountRoleArn: jest.fn().mockReturnValue(false),
   assumeAnalysisRoleClient: jest.fn(),
 }));
