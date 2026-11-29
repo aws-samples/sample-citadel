@@ -1,0 +1,17 @@
+# hadolint configuration for the repo's Dockerfiles (run by the container-lint CI job).
+failure-threshold: warning
+
+# DL3026: only these registries may be used in FROM.
+#   public.ecr.aws - AWS Lambda base images
+#   docker.io      - official python image used by service/agent_intake_single
+#   ghcr.io        - astral-sh/uv binaries copied (digest-pinned) into the intake image
+trustedRegistries:
+  - public.ecr.aws
+  - docker.io
+  - ghcr.io
+
+ignored:
+  # DL3041 (pin dnf package versions) is impractical here: the Lambda base image is
+  # digest-pinned, which fixes the dnf repo snapshot the packages resolve against, and
+  # exact RPM versions for texlive/graphviz/rsvg would break whenever the repo rotates.
+  - DL3041
