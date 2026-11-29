@@ -175,11 +175,70 @@ describe("conversation-resolver — agentId organization check", () => {
     expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
   });
 
-  test("a registry read failure does not block chat (the dispatch consumer re-checks)", async () => {
-    mockGetResource.mockRejectedValue(new Error("registry throttled"));
+  describe("a registry read failure fails closed", () => {
+    const failures: Array<[string, string]> = [
+      ["throttling", "ThrottlingException"],
+      ["access denied (e.g. a missing grant)", "AccessDeniedException"],
+      ["a server error", "InternalServerException"],
+      ["an untyped error", "Error"],
+    ];
 
-    await handler(makeEvent("sendMessage", sendArgs));
-    expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
+    test.each(failures)(
+      "%s refuses the message: no PutItem, no PutEvents",
+      async (_label, errorName) => {
+        const err = new Error("registry unavailable");
+        err.name = errorName;
+        mockGetResource.mockRejectedValue(err);
+
+        await expect(
+          handler(makeEvent("sendMessage", sendArgs)),
+        ).rejects.toThrow(/not available/i);
+
+        expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      },
+    );
+
+    test("sendMessageToAgent applies the same refusal", async () => {
+      mockGetResource.mockRejectedValue(new Error("registry throttled"));
+
+      await expect(
+        handler(
+          makeEvent("sendMessageToAgent", {
+            projectId: "proj-1",
+            agentId: "agent-1",
+            message: "hi",
+          }),
+        ),
+      ).rejects.toThrow(/not available/i);
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+    });
+
+    test("the refusal does not leak the registry error text", async () => {
+      mockGetResource.mockRejectedValue(
+        new Error("not authorized on arn:aws:bedrock-agentcore:secret"),
+      );
+
+      const refusal = await handler(makeEvent("sendMessage", sendArgs)).catch(
+        (e: Error) => e,
+      );
+      expect(refusal).toBeInstanceOf(Error);
+      expect((refusal as Error).message).not.toMatch(/arn:aws/);
+    });
+  });
+
+  describe("answers that show the id is not an imported registry agent still pass", () => {
+    test.each(["TypeMismatchError", "ValidationException"])(
+      "%s is not a read failure: the message is accepted",
+      async (errorName) => {
+        const err = new Error("not a registry agent");
+        err.name = errorName;
+        mockGetResource.mockRejectedValue(err);
+
+        await handler(makeEvent("sendMessage", sendArgs));
+        expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
+      },
+    );
   });
 
   test("an imported agent is refused when the project's org cannot be determined", async () => {

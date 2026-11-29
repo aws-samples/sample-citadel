@@ -237,6 +237,19 @@ export class ProjectsStack extends cdk.Stack {
     // Conversation Resolver
     // ============================================================
 
+    // Registry id/arn are published to SSM by BackendStack (same cross-stack
+    // pattern as registry-stack.ts / services-stack.ts), so no construct
+    // import or Fn::ImportValue is needed. The resolver's agent organization
+    // check (assertAgentOrgAccess) reads the agent record from the Registry.
+    const registryId = ssm.StringParameter.valueForStringParameter(
+      this,
+      `/citadel/${props.environment}/registry/id`,
+    );
+    const registryArn = ssm.StringParameter.valueForStringParameter(
+      this,
+      `/citadel/${props.environment}/registry/arn`,
+    );
+
     const conversationResolverFunction = new lambda.Function(
       this,
       "ConversationResolverFunction",
@@ -251,6 +264,7 @@ export class ProjectsStack extends cdk.Stack {
           AGENT_STATUS_TABLE: props.agentStatusTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
+          REGISTRY_ID: registryId,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ConversationResolverFunctionLogs", {
@@ -275,6 +289,17 @@ export class ProjectsStack extends cdk.Stack {
         resources: [
           `${props.appSyncApi.arn}/types/Mutation/fields/publishConversationMessage`,
         ],
+      }),
+    );
+
+    // assertAgentOrgAccess reads the agent record (GetRegistryRecord) and
+    // fails closed when it cannot, so this grant is required, not optional.
+    // Read-only; same action and resource shape as the other registry readers.
+    conversationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["agent-registry:GetRegistryRecord"],
+        resources: [registryArn, `${registryArn}/*`],
       }),
     );
 

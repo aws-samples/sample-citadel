@@ -474,3 +474,104 @@ describe("governance-notifier — SigV4 signing", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Denied rejection attempts are not relayed. execspec-resolver emits
+// governance.specification.rejected with authResult=DENIED for an attempt that
+// was refused; delivering it to the WS fanout and the SNS page would announce a
+// rejection that never happened.
+// ---------------------------------------------------------------------------
+
+function makeRejectedEvent(
+  authResult?: string,
+): EventBridgeEvent<string, Record<string, unknown>> {
+  return makeEvent("governance.specification.rejected", {
+    projectId: "p1",
+    specId: "spec-1",
+    reason: "needs work",
+    rejectedBy: "user-1",
+    attemptId: "attempt-1",
+    ...(authResult === undefined ? {} : { authResult }),
+  });
+}
+
+describe("governance-notifier — denied rejection attempts are not delivered", () => {
+  test("DENIED specification.rejected: no AppSync publish, no SNS page, no outcome row", async () => {
+    const result = await handler(makeRejectedEvent("DENIED"));
+
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(snsMock.commandCalls(PublishCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(PutItemCommand)).toHaveLength(0);
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body)).toEqual(
+      expect.objectContaining({ skipped: true, reason: "authResult DENIED" }),
+    );
+  });
+
+  test("DENIED specification.rejected is logged and counted via the NotifierDeniedEventSkipped metric", async () => {
+    await handler(makeRejectedEvent("DENIED"));
+
+    const logged = (console.log as jest.Mock).mock.calls
+      .map((c) => JSON.stringify(c))
+      .join("\n");
+    expect(logged).toContain("skipping delivery of denied governance event");
+
+    const metrics = cwMock
+      .commandCalls(PutMetricDataCommand)
+      .flatMap((c) => c.args[0].input.MetricData ?? []);
+    const skipped = metrics.filter(
+      (m) => m.MetricName === "NotifierDeniedEventSkipped",
+    );
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0].Value).toBe(1);
+  });
+
+  test("a failing metric emit does not fail the handler for a DENIED event", async () => {
+    cwMock.on(PutMetricDataCommand).rejects(new Error("Cw.Throttling"));
+
+    await expect(handler(makeRejectedEvent("DENIED"))).resolves.toEqual(
+      expect.objectContaining({ statusCode: 200 }),
+    );
+
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test("ALLOWED specification.rejected is still delivered over WS and recorded in the outcome row", async () => {
+    await handler(makeRejectedEvent("ALLOWED"));
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(ddbMock.commandCalls(PutItemCommand)).toHaveLength(1);
+    const skipped = cwMock
+      .commandCalls(PutMetricDataCommand)
+      .flatMap((c) => c.args[0].input.MetricData ?? [])
+      .filter((m) => m.MetricName === "NotifierDeniedEventSkipped");
+    expect(skipped).toHaveLength(0);
+  });
+
+  test("specification.rejected without an authResult (in-flight pre-fix event) is still delivered", async () => {
+    await handler(makeRejectedEvent());
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(ddbMock.commandCalls(PutItemCommand)).toHaveLength(1);
+  });
+
+  test("only the exact DENIED value skips delivery (PENDING and lowercase are delivered)", async () => {
+    await handler(makeRejectedEvent("PENDING"));
+    await handler(makeRejectedEvent("denied"));
+
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  test("DENIED on a non-rejection governance event is skipped too (the rule keys on authResult)", async () => {
+    const result = await handler(
+      makeEvent("governance.round.started", {
+        projectId: "p1",
+        roundN: 1,
+        authResult: "DENIED",
+      }),
+    );
+
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(JSON.parse(result.body).skipped).toBe(true);
+  });
+});

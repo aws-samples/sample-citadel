@@ -568,3 +568,81 @@ describe("ProjectsStack — assessment-progress resolver project-access wiring",
     expect(readsProjects).toBe(true);
   });
 });
+
+// Conversation-resolver agent organization check (assertAgentOrgAccess) reads
+// the Registry through RegistryService. It is fail-closed, so the function must
+// receive REGISTRY_ID and a GetRegistryRecord grant from real stack wiring.
+describe("ProjectsStack — conversation-resolver registry wiring", () => {
+  let template: Template;
+  beforeAll(() => {
+    ({ template } = createTestStack());
+  });
+
+  function conversationFunction(): {
+    Environment: { Variables: Record<string, unknown> };
+    Role: { "Fn::GetAtt": string[] };
+  } {
+    const fns = template.findResources("AWS::Lambda::Function", {
+      Properties: { Handler: "conversation-resolver.handler" },
+    });
+    const [fnId] = Object.keys(fns);
+    expect(fnId).toBeDefined();
+    return fns[fnId].Properties as {
+      Environment: { Variables: Record<string, unknown> };
+      Role: { "Fn::GetAtt": string[] };
+    };
+  }
+
+  function ssmParamName(ref: unknown): string | undefined {
+    const refName = (ref as { Ref?: string } | undefined)?.Ref;
+    if (!refName) return undefined;
+    const params = template.toJSON().Parameters ?? {};
+    return params[refName]?.Default as string | undefined;
+  }
+
+  test("has REGISTRY_ID resolved from the registry id SSM parameter", () => {
+    const registryId = conversationFunction().Environment.Variables.REGISTRY_ID;
+    expect(registryId).toBeDefined();
+    expect(ssmParamName(registryId)).toBe("/citadel/test/registry/id");
+  });
+
+  test("role grants agent-registry:GetRegistryRecord on the registry ARN and its children", () => {
+    const roleId = conversationFunction().Role["Fn::GetAtt"][0];
+    const policies = template.findResources("AWS::IAM::Policy");
+    const statements = Object.values(policies)
+      .filter((p) =>
+        JSON.stringify(
+          (p.Properties as { Roles?: unknown }).Roles ?? [],
+        ).includes(roleId),
+      )
+      .flatMap(
+        (p) => (p as CfnPolicyLike).Properties?.PolicyDocument?.Statement ?? [],
+      );
+    const grant = statements.find((s) =>
+      JSON.stringify(s.Action).includes("agent-registry:GetRegistryRecord"),
+    );
+    expect(grant).toBeDefined();
+    expect(grant?.Effect).toBe("Allow");
+    const resources = ([] as unknown[]).concat(grant?.Resource);
+    expect(resources).toHaveLength(2);
+    expect(ssmParamName(resources[0])).toBe("/citadel/test/registry/arn");
+    expect(JSON.stringify(resources[1])).toContain("/*");
+  });
+
+  test("grant is read-only: no registry write action on the conversation role", () => {
+    const roleId = conversationFunction().Role["Fn::GetAtt"][0];
+    const policies = template.findResources("AWS::IAM::Policy");
+    const actions = Object.values(policies)
+      .filter((p) =>
+        JSON.stringify(
+          (p.Properties as { Roles?: unknown }).Roles ?? [],
+        ).includes(roleId),
+      )
+      .flatMap(
+        (p) => (p as CfnPolicyLike).Properties?.PolicyDocument?.Statement ?? [],
+      )
+      .flatMap((s) => ([] as string[]).concat(s.Action as string | string[]))
+      .filter((a) => a.startsWith("agent-registry:"));
+    expect(actions).toEqual(["agent-registry:GetRegistryRecord"]);
+  });
+});

@@ -2894,5 +2894,18 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // assertAgentOrgAccess reads the agent record from the Registry and fails
+    // closed, so the function needs the registry read grant: GetRegistryRecord
+    // only, on the SSM-resolved registry ARN and its children (same shape as
+    // the other registry readers above).
+    {
+      effect: "Allow",
+      actions: ["agent-registry:GetRegistryRecord"],
+      resources: [
+        "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
+        "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
+      ],
+      conditionKeys: [],
+    },
   ],
 };
