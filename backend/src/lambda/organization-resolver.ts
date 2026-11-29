@@ -565,6 +565,70 @@ interface UpdateTagPolicyInput {
 }
 
 /**
+ * Tag policies are stored under `TAG_POLICY#<org name>`: the org NAME is the
+ * tenancy key and is what the enforcement path (tag-policy-check.ts) reads
+ * with, because the caller's claim carries the name. This resolver receives
+ * the org UUID, so it maps UUID -> name first. Rows written under
+ * `TAG_POLICY#<org UUID>` before this was fixed are still read (with a
+ * deprecation warning) until scripts/migrate-tag-policy-keys.ts has re-keyed
+ * them.
+ */
+function tagPolicyKey(orgName: string): string {
+  return `TAG_POLICY#${orgName}`;
+}
+
+async function resolveOrgName(orgId: string): Promise<string | undefined> {
+  const orgRow = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId },
+    }),
+  );
+  const name = (orgRow.Item as { name?: unknown } | undefined)?.name;
+  return typeof name === "string" && name !== "" ? name : undefined;
+}
+
+/**
+ * Reads the policy row for an org: canonical name key first, then the legacy
+ * UUID key. Returns the row's policy and which key it came from.
+ */
+async function readTagPolicyRow(
+  orgId: string,
+  orgName: string,
+): Promise<{ policy: TagPolicy | undefined; legacy: boolean }> {
+  const canonical = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId: tagPolicyKey(orgName) },
+    }),
+  );
+  if (canonical.Item?.policy) {
+    return { policy: canonical.Item.policy as TagPolicy, legacy: false };
+  }
+
+  const legacy = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId: `TAG_POLICY#${orgId}` },
+    }),
+  );
+  if (legacy.Item?.policy) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        message: "organization-resolver: legacy_key_read",
+        deprecated: true,
+        legacyKey: `TAG_POLICY#${orgId}`,
+        canonicalKey: tagPolicyKey(orgName),
+        hint: "run backend/scripts/migrate-tag-policy-keys.ts to re-key this policy by org name",
+      }),
+    );
+    return { policy: legacy.Item.policy as TagPolicy, legacy: true };
+  }
+  return { policy: undefined, legacy: false };
+}
+
+/**
  * Read the org's tag policy. Accessible to any authenticated member of the
  * org (server-derived org matches) or any admin. Non-members receive the
  * same "UnauthorizedError" shape as sibling operations (fail closed).
@@ -574,18 +638,14 @@ async function getTagPolicy(
   orgId: string,
   event: OrganizationResolverEvent,
 ): Promise<TagPolicy | null> {
+  // The caller's claim carries the org NAME, and the orgs table stores org
+  // rows with orgId = UUID. Resolve the org name to compare and to key the
+  // policy lookup.
+  const orgName = await resolveOrgName(orgId);
+
   // Admin can read any org's policy; non-admin must belong to the org.
   if (!isAdminFromEvent(event)) {
     const callerOrg = await extractOrgFromEvent(event);
-    // The caller's claim carries the org NAME, and the orgs table stores
-    // org rows with orgId = UUID. Resolve the org name to compare.
-    const orgRow = await docClient.send(
-      new GetCommand({
-        TableName: ORGANIZATIONS_TABLE,
-        Key: { orgId },
-      }),
-    );
-    const orgName = (orgRow.Item as { name?: string } | undefined)?.name;
     if (!callerOrg || !orgName || callerOrg !== orgName) {
       throw new Error(
         "UnauthorizedError: you do not have access to this organization",
@@ -593,16 +653,10 @@ async function getTagPolicy(
     }
   }
 
-  const result = await docClient.send(
-    new GetCommand({
-      TableName: ORGANIZATIONS_TABLE,
-      Key: { orgId: `TAG_POLICY#${orgId}` },
-    }),
-  );
+  // Unknown organisation (admin only reaches here): nothing to read.
+  if (!orgName) return null;
 
-  if (!result.Item) return null;
-
-  const policy = result.Item.policy as TagPolicy | undefined;
+  const { policy } = await readTagPolicyRow(orgId, orgName);
   return policy ?? null;
 }
 
@@ -625,14 +679,20 @@ async function updateTagPolicy(
   const userId = extractUserIdFromEvent(event);
   const now = new Date().toISOString();
 
-  // Determine the next version: read existing, then increment.
-  const existing = await docClient.send(
-    new GetCommand({
-      TableName: ORGANIZATIONS_TABLE,
-      Key: { orgId: `TAG_POLICY#${input.orgId}` },
-    }),
-  );
-  const existingPolicy = existing.Item?.policy as TagPolicy | undefined;
+  // The policy is keyed by org NAME (the tenancy key tag-policy-check.ts
+  // reads with), so map the UUID the caller supplied to the name first.
+  const orgName = await resolveOrgName(input.orgId);
+  if (!orgName) {
+    throw new Error(
+      `ValidationError: organization ${input.orgId} does not exist`,
+    );
+  }
+
+  // Determine the next version: read existing (canonical key, then the
+  // legacy UUID key so a pre-fix policy keeps its version history), then
+  // increment.
+  const { policy: existingPolicy, legacy: existingIsLegacy } =
+    await readTagPolicyRow(input.orgId, orgName);
   const currentVersion = existingPolicy?.version ?? 0;
 
   // Optimistic concurrency: if caller supplies expectedVersion, enforce it.
@@ -653,20 +713,23 @@ async function updateTagPolicy(
     updatedAt: now,
   };
 
-  // Conditional write for create-or-update safety.
-  const conditionExpression =
-    currentVersion === 0
-      ? "attribute_not_exists(orgId)"
-      : "policy.version = :expectedVersion";
-  const conditionValues: Record<string, unknown> =
-    currentVersion === 0 ? {} : { ":expectedVersion": currentVersion };
+  // Conditional write for create-or-update safety. When the only existing
+  // row is the legacy UUID-keyed one, the canonical row does not exist yet,
+  // so the write is a create-if-absent rather than a version match.
+  const createIfAbsent = currentVersion === 0 || existingIsLegacy;
+  const conditionExpression = createIfAbsent
+    ? "attribute_not_exists(orgId)"
+    : "policy.version = :expectedVersion";
+  const conditionValues: Record<string, unknown> = createIfAbsent
+    ? {}
+    : { ":expectedVersion": currentVersion };
 
   try {
     await docClient.send(
       new PutCommand({
         TableName: ORGANIZATIONS_TABLE,
         Item: {
-          orgId: `TAG_POLICY#${input.orgId}`,
+          orgId: tagPolicyKey(orgName),
           itemType: "tag_policy",
           policy,
         },

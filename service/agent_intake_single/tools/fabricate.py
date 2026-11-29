@@ -405,7 +405,10 @@ def _extract_org_from_summary(summary: dict) -> str | None:
         if not data_str or not isinstance(data_str, str):
             return None
         data = json.loads(data_str)
-        return data.get("orgId", "")
+        # A missing or non-string orgId is undeterminable (None -> excluded);
+        # only an explicit "" marks a system/shared record.
+        org = data.get("orgId")
+        return org if isinstance(org, str) else None
     except (json.JSONDecodeError, AttributeError, TypeError):
         pass
     return None
