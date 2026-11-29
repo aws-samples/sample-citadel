@@ -228,8 +228,14 @@ class TestExtractOrgFromSummary:
         assert fab._extract_org_from_summary(summary) is None
 
     def test_no_orgId_key_in_data(self):
+        """A descriptor with no orgId key is undeterminable, not shared."""
         summary = {"descriptors": {"custom": {"data": json.dumps({"other": "val"})}}}
-        assert fab._extract_org_from_summary(summary) == ""
+        assert fab._extract_org_from_summary(summary) is None
+
+    @pytest.mark.parametrize("bad", [5, None, ["org-1"], {"id": "org-1"}])
+    def test_non_string_orgId_is_none(self, bad):
+        summary = {"descriptors": {"custom": {"data": json.dumps({"orgId": bad})}}}
+        assert fab._extract_org_from_summary(summary) is None
 
     def test_system_record_explicit_empty_org(self):
         """A descriptor with explicit orgId '' is system — returns ''."""
