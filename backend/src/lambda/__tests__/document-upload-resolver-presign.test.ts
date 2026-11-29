@@ -7,8 +7,8 @@
  * cannot observe what is actually signed.
  */
 process.env.AWS_REGION = "us-east-1";
-process.env.AWS_ACCESS_KEY_ID = "AKIAFAKEFAKEFAKEFAKE";
-process.env.AWS_SECRET_ACCESS_KEY = "fakefakefakefakefakefakefakefakefakefake";
+process.env.AWS_ACCESS_KEY_ID = "test-key-id";
+process.env.AWS_SECRET_ACCESS_KEY = "test-secret";
 process.env.DOCUMENT_BUCKET = "test-docs-bucket";
 
 jest.mock("../../utils/appsync", () => ({
