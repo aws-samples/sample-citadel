@@ -449,6 +449,51 @@ jobs:
           dockerfile: backend/lib/python-build-image/Dockerfile
           config: .hadolint.yaml
 
+  # ── Container build: a Dockerfile regression must fail the PR, not the deploy ──
+  # Builds the linux/arm64 images (the architecture deployed to AgentCore/Lambda)
+  # under QEMU. Runs on pull requests that touch a service Dockerfile or the
+  # image directories, selected by the changed-files step below.
+  container-build:
+    name: Container Build (arm64)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect container changes
+        id: changes
+        run: |
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          if printf '%s\n' "${changed}" | grep -Eq '^(service/([^/]+/)*Dockerfile[^/]*|service/hld_pdf_generator/|service/agent_intake_single/|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "No container-affecting changes; skipping image builds."
+          fi
+
+      - name: Set up QEMU
+        if: steps.changes.outputs.run == 'true'
+        uses: docker/setup-qemu-action@v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        if: steps.changes.outputs.run == 'true'
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: Build PDF generator image (linux/arm64)
+        if: steps.changes.outputs.run == 'true'
+        run: docker buildx build --platform linux/arm64 --load -t hld-pdf-generator:ci service/hld_pdf_generator
+
+      - name: Build agent intake image (linux/arm64)
+        if: steps.changes.outputs.run == 'true'
+        run: docker buildx build --platform linux/arm64 --load -t agent-intake-single:ci service/agent_intake_single
+
   # ── Security scanning ──
   security:
     name: Security Scan
