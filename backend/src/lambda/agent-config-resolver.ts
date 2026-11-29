@@ -528,7 +528,9 @@ async function listAgentConfigsFromProjection(
         },
       }),
     );
-    const items = result.Items || [];
+    const items = (result.Items || []).filter(
+      (item) => !isSeedPointerRow(item),
+    );
     if (items.length === 0) return [];
 
     // Map DynamoDB items to AgentConfig shape and apply the same filters
@@ -1947,6 +1949,38 @@ function toAwsJsonConfig(value: unknown, agentId?: string): string {
   return "{}";
 }
 
+/**
+ * True for the thin pointer row the seeder writes alongside a canonical
+ * recordId-keyed agent row. The pointer is keyed by the agent slug and carries
+ * `_canonicalRecordId` and/or `registryRecordId` but no config/name of its
+ * own, so listing it shows the same agent twice. Matches when the row has a
+ * `_canonicalRecordId`, or has a `registryRecordId` and no config.
+ * Read-side only: pointer rows are never deleted or rewritten.
+ */
+export function isSeedPointerRow(
+  item: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!item) return false;
+  const canonical = item._canonicalRecordId;
+  if (typeof canonical === "string" && canonical.length > 0) return true;
+  const registryRecordId = item.registryRecordId;
+  const hasRegistryRecordId =
+    typeof registryRecordId === "string" && registryRecordId.length > 0;
+  const config = item.config;
+  const hasConfig = config !== undefined && config !== null && config !== "";
+  return hasRegistryRecordId && !hasConfig;
+}
+
+/** Canonical recordId a seed pointer row refers to, if any. */
+function seedPointerTarget(item: Record<string, unknown>): string | undefined {
+  const canonical = item._canonicalRecordId;
+  if (typeof canonical === "string" && canonical.length > 0) return canonical;
+  const registryRecordId = item.registryRecordId;
+  return typeof registryRecordId === "string" && registryRecordId.length > 0
+    ? registryRecordId
+    : undefined;
+}
+
 async function listAgentConfigs(): Promise<AgentConfig[]> {
   const result = await docClient.send(
     new ScanCommand({
@@ -1954,38 +1988,62 @@ async function listAgentConfigs(): Promise<AgentConfig[]> {
     }),
   );
 
-  return (result.Items || []).map((item) => ({
-    agentId: item.agentId,
-    name: typeof item.name === "string" ? item.name : undefined,
-    orgId: typeof item.orgId === "string" ? item.orgId : undefined,
-    ...(typeof item.orgId === "string" ? {} : { orgUnknown: true }),
-    config: toAwsJsonConfig(item.config, item.agentId),
-    state: item.state || "active",
-    categories: item.categories || [],
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-    // Surface registry back-pointer so the merge step can detect cache
-    // rows that mirror a registry record (set by syncNameKeyedRow).
-    registryRecordId:
-      typeof item.registryRecordId === "string"
-        ? item.registryRecordId
-        : undefined,
-    registryStatus:
-      typeof item.registryStatus === "string" ? item.registryStatus : undefined,
-  }));
+  return (result.Items || [])
+    .filter((item) => !isSeedPointerRow(item))
+    .map((item) => ({
+      agentId: item.agentId,
+      name: typeof item.name === "string" ? item.name : undefined,
+      orgId: typeof item.orgId === "string" ? item.orgId : undefined,
+      ...(typeof item.orgId === "string" ? {} : { orgUnknown: true }),
+      config: toAwsJsonConfig(item.config, item.agentId),
+      state: item.state || "active",
+      categories: item.categories || [],
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+      // Surface registry back-pointer so the merge step can detect cache
+      // rows that mirror a registry record (set by syncNameKeyedRow).
+      registryRecordId:
+        typeof item.registryRecordId === "string"
+          ? item.registryRecordId
+          : undefined,
+      registryStatus:
+        typeof item.registryStatus === "string"
+          ? item.registryStatus
+          : undefined,
+    }));
 }
 
-async function getAgentConfig(agentId: string): Promise<AgentConfig | null> {
-  const result = await docClient.send(
+async function getAgentConfig(
+  agentId: string,
+  opts: { resolvePointers?: boolean } = {},
+): Promise<AgentConfig | null> {
+  const first = await docClient.send(
     new GetCommand({
       TableName: AGENT_CONFIG_TABLE,
       Key: { agentId },
     }),
   );
 
-  if (!result.Item) {
+  if (!first.Item) {
     return null;
   }
+
+  let result = first;
+  // A seed pointer row has no config of its own: serve the canonical row it
+  // points at, never the thin pointer. Mutating callers opt out.
+  if (opts.resolvePointers !== false && isSeedPointerRow(first.Item)) {
+    const canonicalId = seedPointerTarget(first.Item);
+    if (!canonicalId || canonicalId === agentId) return null;
+    const canonical = await docClient.send(
+      new GetCommand({
+        TableName: AGENT_CONFIG_TABLE,
+        Key: { agentId: canonicalId },
+      }),
+    );
+    if (!canonical.Item || isSeedPointerRow(canonical.Item)) return null;
+    result = canonical;
+  }
+  if (!result.Item) return null;
 
   // PR-3: preserve the absent/blank distinction instead of collapsing to ""
   // (the collapse made an unstamped row read as the system-shared marker).
@@ -2040,7 +2098,9 @@ async function createAgentConfig(
 async function updateAgentConfig(
   input: AgentConfigMutationInput,
 ): Promise<AgentConfig> {
-  const existing = await getAgentConfig(input.agentId);
+  const existing = await getAgentConfig(input.agentId, {
+    resolvePointers: false,
+  });
   if (!existing) {
     throw new Error(`Agent config not found: ${input.agentId}`);
   }
