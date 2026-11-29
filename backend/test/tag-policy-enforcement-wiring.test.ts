@@ -8,6 +8,9 @@
  *  - All five Lambdas have dynamodb:GetItem on the organisations table.
  *  - tool-config, agent-import, fabricator-request also have ssm:GetParameter
  *    on the governance enforce + effective_at parameters.
+ *  - datastore-resolver and integration-resolver (BackendStack, CIT-216) have
+ *    ORGANIZATIONS_TABLE, GetItem on the organisations table itself, and the
+ *    governance enforce ssm:GetParameter grant.
  */
 
 import * as cdk from "aws-cdk-lib";
@@ -257,5 +260,106 @@ describe("tag-policy enforcement — ORGANIZATIONS_TABLE wiring + grants", () =>
 
   test("RegistryStack: fabricator-request-resolver has ssm:GetParameter on governance params", () => {
     hasSsmGovernanceGrant(registryTemplate, "fabricator-request-resolver");
+  });
+
+  // ── CIT-216: datastore + integration provisioning ───────────────────────
+
+  function roleStatements(
+    template: Template,
+    handler: string,
+  ): CfnPolicyStatement[] {
+    const lambdas = template.findResources("AWS::Lambda::Function");
+    const logicalId = Object.keys(lambdas).find(
+      (k) =>
+        (lambdas[k].Properties as CfnLambdaProps | undefined)?.Handler ===
+        `${handler}.handler`,
+    );
+    expect(logicalId).toBeDefined();
+    const roleRef = (lambdas[logicalId!].Properties as CfnLambdaProps)?.Role?.[
+      "Fn::GetAtt"
+    ]?.[0];
+    expect(roleRef).toBeDefined();
+    return Object.values(template.findResources("AWS::IAM::Policy"))
+      .filter((p) =>
+        ((p.Properties as CfnPolicyProps)?.Roles ?? []).some(
+          (r) => r.Ref === roleRef,
+        ),
+      )
+      .flatMap(
+        (p) => (p.Properties as CfnPolicyProps).PolicyDocument?.Statement ?? [],
+      );
+  }
+
+  function organisationsTableLogicalId(template: Template): string {
+    const lambdas = template.findResources("AWS::Lambda::Function");
+    const orgLambda = Object.values(lambdas).find(
+      (l) =>
+        (l.Properties as CfnLambdaProps).Handler ===
+        "organization-resolver.handler",
+    );
+    const ref = (
+      (orgLambda!.Properties as CfnLambdaProps).Environment?.Variables
+        ?.ORGANIZATIONS_TABLE as { Ref?: string } | undefined
+    )?.Ref;
+    expect(ref).toBeDefined();
+    return ref!;
+  }
+
+  test.each(["datastore-resolver", "integration-resolver"])(
+    "BackendStack: %s has ORGANIZATIONS_TABLE pointing at the organisations table",
+    (handler) => {
+      const orgTable = organisationsTableLogicalId(backendTemplate);
+      backendTemplate.hasResourceProperties("AWS::Lambda::Function", {
+        Handler: `${handler}.handler`,
+        Environment: {
+          Variables: Match.objectLike({
+            ORGANIZATIONS_TABLE: { Ref: orgTable },
+          }),
+        },
+      });
+    },
+  );
+
+  test.each(["datastore-resolver", "integration-resolver"])(
+    "BackendStack: %s has dynamodb:GetItem on the organisations table itself",
+    (handler) => {
+      const orgTable = organisationsTableLogicalId(backendTemplate);
+      const granted = roleStatements(backendTemplate, handler).some((stmt) => {
+        const actions = Array.isArray(stmt.Action)
+          ? stmt.Action
+          : [stmt.Action ?? ""];
+        return (
+          stmt.Effect === "Allow" &&
+          actions.includes("dynamodb:GetItem") &&
+          JSON.stringify(stmt.Resource ?? "").includes(orgTable)
+        );
+      });
+      expect(granted).toBe(true);
+    },
+  );
+
+  test.each(["datastore-resolver", "integration-resolver"])(
+    "BackendStack: %s has ssm:GetParameter on the governance enforce parameter",
+    (handler) => {
+      hasSsmGovernanceGrant(backendTemplate, handler);
+    },
+  );
+
+  test("BackendStack: neither resolver is granted write access to the organisations table", () => {
+    const orgTable = organisationsTableLogicalId(backendTemplate);
+    for (const handler of ["datastore-resolver", "integration-resolver"]) {
+      const writes = roleStatements(backendTemplate, handler).some((stmt) => {
+        const actions = Array.isArray(stmt.Action)
+          ? stmt.Action
+          : [stmt.Action ?? ""];
+        return (
+          JSON.stringify(stmt.Resource ?? "").includes(orgTable) &&
+          actions.some((a) =>
+            /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
+          )
+        );
+      });
+      expect(writes).toBe(false);
+    }
   });
 });

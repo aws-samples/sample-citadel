@@ -39,6 +39,8 @@ import {
 } from "../utils/arn-safety";
 import { computeTrustPath } from "../utils/trust-path";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
+import { parseProvisioningTags } from "../utils/tag-policy";
+import { enforceTagPolicy } from "./tag-policy-check";
 
 // --- Clients ---
 
@@ -88,6 +90,8 @@ interface CreateDataStoreInput {
   credentials?: string | Record<string, unknown>;
   usage?: string;
   clientRequestToken?: string;
+  /** User-supplied resource tags (CIT-042), AWSJSON. */
+  tags?: unknown;
 }
 
 /** Update-mutation input; only provided fields are written. */
@@ -681,6 +685,27 @@ async function validateCrossAccountConfig(
   }
 }
 
+/**
+ * Tags persisted at create time (CIT-216), re-applied when connect recreates
+ * the citadel-ds-* role. They were validated on the way in; a row that does
+ * not parse is logged and treated as untagged rather than failing connect.
+ */
+function storedRoleTags(
+  raw: unknown,
+  dataStoreId: string,
+): Record<string, string> | undefined {
+  if (typeof raw !== "string") return undefined;
+  try {
+    return parseProvisioningTags(raw);
+  } catch (err) {
+    console.error("connectDataStore: ignoring unparseable stored tags", {
+      dataStoreId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
 async function createDataStore(
   input: CreateDataStoreInput,
   createdBy: string,
@@ -717,20 +742,19 @@ async function createDataStore(
   const dataStoreId = uuidv4();
   const timestamp = new Date().toISOString();
 
-  // CIT-042 PR2: tag-policy enforcement at provisioning time. Datastores are
-  // org-scoped with no bound owning agent, and CreateDataStoreInput carries
-  // no tags field — skip enforcement with a debug log. When owning-agent
-  // binding is added in a future iteration, this block should look up the
-  // agent's tags and call enforceTagPolicy.
-  console.debug(
-    JSON.stringify({
-      level: "debug",
-      message: "tag-policy-check: skipped_no_owning_agent",
-      action: "createDatastore",
+  // CIT-042 / CIT-216: tag-policy enforcement at provisioning time. Same
+  // contract as registry records: format limits always apply to supplied
+  // tags, the org policy is enforced BEFORE any write (secret, row, role),
+  // and omitted tags skip enforcement.
+  const tags = parseProvisioningTags(input.tags);
+  if (tags !== undefined) {
+    await enforceTagPolicy({
       orgId: callerOrgId,
-      dataStoreId,
-    }),
-  );
+      tags,
+      action: "createDatastore",
+      subjectId: dataStoreId,
+    });
+  }
 
   // Check for idempotent creation via clientRequestToken
   if (input.clientRequestToken) {
@@ -806,6 +830,7 @@ async function createDataStore(
     usage,
     version: 1,
     clientRequestToken: input.clientRequestToken || null,
+    ...(tags !== undefined ? { tags: JSON.stringify(tags) } : {}),
   };
 
   try {
@@ -905,7 +930,7 @@ async function createDataStore(
           config.crossAccountRoleArn,
           await getAdditionalTrustedPrincipals(),
           provisionCrossAccountExternalId,
-          { orgId: callerOrgId, agentId: dataStoreId },
+          { orgId: callerOrgId, agentId: dataStoreId, tags },
         );
         roleCreated = true;
         provisionScopedCredentials = await policyManager.assumeScopedRole(
@@ -978,6 +1003,7 @@ async function createDataStore(
       const roleTagInput: RoleTagInput = {
         orgId: callerOrgId,
         agentId: dataStoreId,
+        tags,
       };
       await policyManager.ensureRole(
         dataStoreId,
@@ -1388,6 +1414,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
       const roleTagInput: RoleTagInput = {
         orgId: existing.orgId as string | undefined,
         agentId: dataStoreId,
+        tags: storedRoleTags(existing.tags, dataStoreId),
       };
       await policyManager.ensureRole(
         dataStoreId,
