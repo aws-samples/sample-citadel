@@ -25,10 +25,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import boto3
 
@@ -620,7 +621,7 @@ def _is_parameter_not_found(exc: BaseException) -> bool:
     return False
 
 
-def _resolve_enforcement_mode(force_reload: bool = False) -> str:
+def _resolve_deployment_enforcement_mode(force_reload: bool = False) -> str:
     """Resolve the persisted governance enforcement mode, failing closed.
 
     Reads the SSM parameter ``/citadel/governance/enforce/{ENVIRONMENT}`` —
@@ -721,6 +722,99 @@ def _resolve_enforcement_mode(force_reload: bool = False) -> str:
     return fallback
 
 
+_MODE_RANK = {"permissive": 0, "shadow": 1, "strict": 2}
+
+_ISO_CUTOFF_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def effective_enforcement_mode(deployment: str, org_override: Any) -> str:
+    """The stricter of the deployment mode and an org override.
+
+    Order: ``permissive`` < ``shadow`` < ``strict``. A ``None`` or
+    out-of-allowlist override leaves the deployment mode unchanged, so an
+    organisation can only tighten enforcement. Pure; no I/O. Mirrors
+    ``effectiveEnforcementMode`` in ``backend/src/utils/governance-flag.ts``;
+    both are pinned to ``backend/test/fixtures/governance-org-mode-parity.json``.
+    """
+    if not isinstance(org_override, str) or org_override not in _MODE_RANK:
+        return deployment
+    if _MODE_RANK[org_override] > _MODE_RANK.get(deployment, -1):
+        return org_override
+    return deployment
+
+
+def _parse_cutoff(value: Any) -> datetime | None:
+    """Parse a strict ISO-8601 cutoff to an aware datetime, else ``None``."""
+    if not isinstance(value, str) or not _ISO_CUTOFF_RE.match(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def effective_grandfathering_cutoff(
+    deployment: str | None, org_cutoff: Any
+) -> str | None:
+    """The earliest non-null of the deployment and org grandfathering cutoffs.
+
+    An earlier cutoff grandfathers fewer subjects, so the org can only
+    tighten. An empty or malformed org cutoff counts as ``None``. An
+    unresolved deployment cutoff stays unresolved (an unreadable cutoff never
+    grandfathers everyone). On a tie the deployment value is returned. Pure;
+    no I/O. Mirrors ``effectiveGrandfatheringCutoff`` in
+    ``backend/src/utils/governance-flag.ts``.
+    """
+    if deployment == EFFECTIVE_AT_UNRESOLVED:
+        return deployment
+    dep = None if deployment == "" else deployment
+    org_parsed = _parse_cutoff(org_cutoff)
+    if org_parsed is None:
+        return dep
+    if dep is None:
+        return org_cutoff
+    dep_parsed = _parse_cutoff(dep)
+    if dep_parsed is not None and org_parsed < dep_parsed:
+        return org_cutoff
+    return dep
+
+
+def _resolve_enforcement_mode(
+    force_reload: bool = False,
+    org_override_supplier: Callable[[], str | None] | None = None,
+) -> str:
+    """Deployment enforcement mode, optionally tightened by an org override.
+
+    Slice 1 of the per-organisation mode: the optional
+    ``org_override_supplier`` returns the org's override (or ``None``) and the
+    result is the stricter of the two. A supplier that raises counts as no
+    override, so a failed org read floors at the deployment mode. The
+    supplier is not consulted when the deployment mode is already
+    ``strict``. The override is never written into the deployment cache.
+
+    No DynamoDB read of the organisation row happens in this module yet:
+    wiring a supplier from the parent or snapshot is slice 2. Without a
+    supplier this is exactly the deployment mode.
+    """
+    deployment = _resolve_deployment_enforcement_mode(force_reload=force_reload)
+    if org_override_supplier is None or deployment == "strict":
+        return deployment
+    try:
+        override = org_override_supplier()
+    except Exception:
+        logger.warning(
+            "org enforcement-mode override unavailable; using the deployment mode",
+            exc_info=True,
+        )
+        return deployment
+    return effective_enforcement_mode(deployment, override)
+
+
 def __reset_mode_cache_for_test() -> None:
     """Clear the process-local enforcement-mode cache. Test-only helper."""
     global _env_unset_warned  # noqa: PLW0603
@@ -740,7 +834,7 @@ def _is_valid_effective_at(value: Any) -> bool:
     return True
 
 
-def _resolve_effective_at(force_reload: bool = False) -> str | None:
+def _resolve_deployment_effective_at(force_reload: bool = False) -> str | None:
     """Resolve the persisted grandfathering cutoff.
 
     Reads ``/citadel/governance/effective_at/{ENVIRONMENT}`` (the second
@@ -821,6 +915,31 @@ def _resolve_effective_at(force_reload: bool = False) -> str | None:
     )
     _emit_unresolved_metric(reason)
     return fallback
+
+
+def _resolve_effective_at(
+    force_reload: bool = False,
+    org_cutoff_supplier: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Deployment grandfathering cutoff, optionally moved earlier by an org.
+
+    The optional ``org_cutoff_supplier`` returns the org's cutoff (or
+    ``None``); the result is the earliest non-null of the two
+    (``effective_grandfathering_cutoff``). A supplier that raises counts as no
+    org cutoff. Slice 1: no organisation-row read happens in this module.
+    """
+    deployment = _resolve_deployment_effective_at(force_reload=force_reload)
+    if org_cutoff_supplier is None:
+        return deployment
+    try:
+        org_cutoff = org_cutoff_supplier()
+    except Exception:
+        logger.warning(
+            "org grandfathering cutoff unavailable; using the deployment cutoff",
+            exc_info=True,
+        )
+        return deployment
+    return effective_grandfathering_cutoff(deployment, org_cutoff)
 
 
 def _resolution_degraded(now: float) -> bool:

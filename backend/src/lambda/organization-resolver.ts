@@ -60,6 +60,10 @@ interface Organization {
   name: string;
   description?: string;
   createdAt: string;
+  /** Per-organisation enforcement override (can only tighten). */
+  enforcementMode?: string | null;
+  /** Set once, the first time the mode becomes shadow or strict. */
+  enforcementEffectiveAt?: string | null;
 }
 
 interface UserManagementResponse {
@@ -189,6 +193,17 @@ export const handler = async (
         return await updateTagPolicy(
           args.input as unknown as UpdateTagPolicyInput,
           event,
+        );
+      }
+      case "setOrganizationEnforcementMode": {
+        // Same admin-only gate as updateTagPolicy; resolved inside the case
+        // so a derivation failure surfaces as a refusal, never as "allow".
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "set the organization enforcement mode");
+        return await setOrganizationEnforcementMode(
+          args.orgId,
+          args.mode,
+          authContext.userId,
         );
       }
       default:
@@ -756,4 +771,103 @@ async function updateTagPolicy(
   }
 
   return policy;
+}
+
+// ── Per-organisation governance enforcement mode ─────────────────────────
+
+const ENFORCEMENT_MODES = ["permissive", "shadow", "strict"] as const;
+
+/**
+ * Set or clear the organisation's enforcement-mode override. Admin-only (the
+ * gate runs in the dispatch case). The override is read through
+ * governance-flag.ts, which only ever TIGHTENS the deployment mode, so a
+ * weaker value stored here can never loosen enforcement.
+ *
+ * `enforcementEffectiveAt` (the org's grandfathering cutoff) is written with
+ * `if_not_exists`, so it is set the first time the mode becomes shadow or
+ * strict and never moves afterwards. Setting permissive and clearing the
+ * override (mode null/omitted) leave the cutoff untouched.
+ *
+ * The update is conditioned on an existing ORGANISATION row
+ * (`attribute_not_exists(itemType)` excludes reservation, tombstone and
+ * policy rows that share the table).
+ *
+ * TODO(follow-up): write a governance ledger row for this mutation once
+ * governance-ledger-writer.ts lands (branch
+ * feat/ledger-audit-rows-for-approvals-and-intake).
+ */
+async function setOrganizationEnforcementMode(
+  orgId: unknown,
+  mode: unknown,
+  actor: string,
+): Promise<Organization> {
+  if (typeof orgId !== "string" || orgId === "") {
+    throw new Error("ValidationError: orgId is required");
+  }
+  const clearing = mode === undefined || mode === null;
+  if (!clearing && !(ENFORCEMENT_MODES as readonly unknown[]).includes(mode)) {
+    throw new Error(
+      `ValidationError: mode must be one of ${ENFORCEMENT_MODES.join(", ")} or null`,
+    );
+  }
+
+  const now = new Date().toISOString();
+  let updateExpression: string;
+  const values: Record<string, unknown> = {};
+  if (clearing) {
+    updateExpression = "REMOVE enforcementMode";
+  } else if (mode === "permissive") {
+    updateExpression = "SET enforcementMode = :mode";
+    values[":mode"] = mode;
+  } else {
+    updateExpression =
+      "SET enforcementMode = :mode, enforcementEffectiveAt = if_not_exists(enforcementEffectiveAt, :now)";
+    values[":mode"] = mode;
+    values[":now"] = now;
+  }
+
+  let attrs: Record<string, unknown> | undefined;
+  try {
+    const result = await docClient.send(
+      new UpdateCommand({
+        TableName: ORGANIZATIONS_TABLE,
+        Key: { orgId },
+        UpdateExpression: updateExpression,
+        ConditionExpression:
+          "attribute_exists(orgId) AND attribute_not_exists(itemType)",
+        ...(Object.keys(values).length > 0
+          ? { ExpressionAttributeValues: values }
+          : {}),
+        ReturnValues: "ALL_NEW",
+      }),
+    );
+    attrs = result.Attributes;
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error(`ValidationError: organization ${orgId} does not exist`);
+    }
+    throw error;
+  }
+
+  console.info(
+    JSON.stringify({
+      message: "organization-resolver: enforcement_mode_set",
+      orgId,
+      mode: clearing ? null : mode,
+      actor,
+    }),
+  );
+
+  return {
+    orgId,
+    name: attrs?.name as string,
+    description: attrs?.description as string | undefined,
+    createdAt: attrs?.createdAt as string,
+    enforcementMode: (attrs?.enforcementMode as string | undefined) ?? null,
+    enforcementEffectiveAt:
+      (attrs?.enforcementEffectiveAt as string | undefined) ?? null,
+  };
 }

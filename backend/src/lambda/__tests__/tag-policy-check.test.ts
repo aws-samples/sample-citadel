@@ -24,9 +24,17 @@ jest.mock("@aws-sdk/lib-dynamodb", () => {
   };
 });
 
-jest.mock("../../utils/governance-flag", () => ({
-  getGovernanceEnforce: jest.fn(),
-}));
+jest.mock("../../utils/governance-flag", () => {
+  const getGovernanceEnforce = jest.fn();
+  return {
+    getGovernanceEnforce,
+    // Org-aware resolver: delegates to the deployment-mode mock unless a test
+    // overrides it to simulate an org override.
+    resolveEnforcementModeForOrgName: jest.fn((_org: string, env: string) =>
+      getGovernanceEnforce(env),
+    ),
+  };
+});
 
 jest.mock("../../utils/emf", () => ({
   emitMetrics: jest.fn(),
@@ -38,7 +46,10 @@ import {
   TagPolicyLookupError,
   __resetPolicyCacheForTest,
 } from "../tag-policy-check";
-import { getGovernanceEnforce } from "../../utils/governance-flag";
+import {
+  getGovernanceEnforce,
+  resolveEnforcementModeForOrgName,
+} from "../../utils/governance-flag";
 import { emitMetrics } from "../../utils/emf";
 import type { TagPolicy } from "../../utils/tag-policy";
 
@@ -498,6 +509,41 @@ describe("enforceTagPolicy", () => {
           action: "createAgent",
         }),
       ).rejects.toBeInstanceOf(TagPolicyLookupError);
+    });
+  });
+
+  // ── Per-organisation override ──────────────────────────────────────
+
+  describe("per-organisation enforcement mode", () => {
+    it("resolves the mode for the caller's org name and environment", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("permissive");
+      await enforceTagPolicy({
+        orgId: TEST_ORG,
+        tags: {},
+        action: "createAgent",
+        event: { env: "staging" },
+      });
+      expect(resolveEnforcementModeForOrgName).toHaveBeenCalledWith(
+        TEST_ORG,
+        "staging",
+      );
+    });
+
+    it("enforces strict when the org override tightens a permissive deployment", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("permissive");
+      (
+        resolveEnforcementModeForOrgName as jest.MockedFunction<
+          typeof resolveEnforcementModeForOrgName
+        >
+      ).mockResolvedValueOnce("strict");
+      stubPolicyResponse(makePolicy());
+      await expect(
+        enforceTagPolicy({
+          orgId: TEST_ORG,
+          tags: {},
+          action: "createAgent",
+        }),
+      ).rejects.toBeInstanceOf(TagPolicyViolationError);
     });
   });
 
