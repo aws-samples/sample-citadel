@@ -45,7 +45,11 @@ import {
   computeTrustPath,
   isCrossAccountRoleArn,
   assumeAnalysisRoleClient,
+  extractManifestPermissionClaims,
+  type EffectivePermissionsSummary,
+  type TrustPathResult,
 } from "../utils/trust-path";
+import { emitMetrics } from "../utils/emf";
 import { resolveKind } from "../utils/citadel-kind";
 import {
   CloudWatchClient,
@@ -69,6 +73,54 @@ interface TrustPathAttestationSummary {
    * byte-identically to Phase-1.
    */
   crossAccount?: boolean;
+  /**
+   * What the auto-attest rested on. 'iam': the role's real policies matched the
+   * manifest claims. 'manifest': the policies disagreed with the manifest but
+   * the governance mode (shadow / permissive) let the attestation through
+   * anyway, so it rests on the operator's claims. Absent when not attested.
+   */
+  attestedFrom?: "iam" | "manifest";
+  /** Claim-vs-IAM differences (present whenever the IAM inspection ran). */
+  discrepancies?: string[];
+  /** Compact effective-permission summary derived from IAM. */
+  effective?: AttestationEffectiveSummary;
+}
+
+/** Bounded copy of {@link EffectivePermissionsSummary} kept on the record. */
+interface AttestationEffectiveSummary {
+  inlinePolicyNames: string[];
+  attachedPolicyArns: string[];
+  allowedActions: string[];
+  allowedResources: string[];
+  wildcardActions: string[];
+  wildcardResources: boolean;
+  /** True when allowedActions / allowedResources were cut to the stored cap. */
+  truncated?: boolean;
+}
+
+const MAX_STORED_EFFECTIVE_ENTRIES = 100;
+
+function compactEffective(
+  effective: EffectivePermissionsSummary,
+): AttestationEffectiveSummary {
+  const truncated =
+    effective.allowedActions.length > MAX_STORED_EFFECTIVE_ENTRIES ||
+    effective.allowedResources.length > MAX_STORED_EFFECTIVE_ENTRIES;
+  return {
+    inlinePolicyNames: effective.inlinePolicyNames,
+    attachedPolicyArns: effective.attachedPolicyArns,
+    allowedActions: effective.allowedActions.slice(
+      0,
+      MAX_STORED_EFFECTIVE_ENTRIES,
+    ),
+    allowedResources: effective.allowedResources.slice(
+      0,
+      MAX_STORED_EFFECTIVE_ENTRIES,
+    ),
+    wildcardActions: effective.wildcardActions,
+    wildcardResources: effective.wildcardResources,
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
 /**
@@ -81,6 +133,8 @@ type GovernanceAttestationWithTrustPath = NonNullable<
   AgentCustomMetadata["governanceAttestation"]
 > & {
   trustPath?: TrustPathAttestationSummary;
+  /** See {@link TrustPathAttestationSummary.attestedFrom}; set on auto-attest. */
+  attestedFrom?: "iam" | "manifest";
 };
 
 const client = new DynamoDBClient({});
@@ -946,6 +1000,83 @@ async function enforceImportActivationGate(
 }
 
 /**
+ * Decide the attestation to persist from a computed trust path.
+ *
+ * Auto-attest requires ALL of: the legacy hop checks are clean, the role's real
+ * IAM policies were read (`tp.iam.status === 'ok'`), and those policies agree
+ * with the manifest's permission claims. A result with no IAM inspection at all
+ * is never attested (fail closed).
+ *
+ * On a claim-vs-IAM mismatch the governance enforcement mode (the same flag the
+ * activation gate consults) decides: strict refuses the auto-attest so manual
+ * attestation is required; shadow / permissive log, emit the
+ * `TrustPathAttestMismatch` metric and keep the pre-existing outcome
+ * (attested, but `attestedFrom: 'manifest'` records that it rests on claims).
+ */
+async function buildTrustPathAttestation(args: {
+  agentId: string;
+  existing: GovernanceAttestationWithTrustPath;
+  tp: TrustPathResult;
+  crossAccount: boolean;
+}): Promise<GovernanceAttestationWithTrustPath> {
+  const { agentId, existing, tp, crossAccount } = args;
+  const checkedAt = new Date().toISOString();
+  const findings = [...tp.findings];
+  const iam = tp.iam;
+  const discrepancies = iam?.status === "ok" ? iam.discrepancies : [];
+  let attestedFrom: "iam" | "manifest" | undefined;
+
+  if (!iam) {
+    findings.push("iam-inspection-unavailable: manual attestation required");
+  } else if (tp.clean && iam.status === "ok") {
+    if (discrepancies.length === 0) {
+      attestedFrom = "iam";
+    } else {
+      const env = process.env.ENVIRONMENT || "unknown";
+      const mode = await getGovernanceEnforce(env);
+      console.warn("agent-config-resolver: trust-path attestation mismatch", {
+        agentId,
+        mode,
+        discrepancies,
+      });
+      emitMetrics({
+        namespace: "Citadel/Resolvers",
+        dimensions: { Environment: env, Mode: mode },
+        metrics: [{ name: "TrustPathAttestMismatch", value: 1, unit: "Count" }],
+        properties: { agentId, discrepancyCount: discrepancies.length },
+      });
+      if (mode === "strict") {
+        findings.push(
+          `attest-refused: ${discrepancies.length} discrepancies between the manifest claims and the role's IAM policies; manual attestation required`,
+        );
+      } else {
+        attestedFrom = "manifest";
+      }
+    }
+  }
+
+  const summary: TrustPathAttestationSummary = {
+    checkedAt,
+    clean: findings.length === 0,
+    ...(crossAccount ? { crossAccount: true } : {}),
+    findings,
+    ...(attestedFrom ? { attestedFrom } : {}),
+    ...(iam ? { discrepancies } : {}),
+    ...(iam?.effective ? { effective: compactEffective(iam.effective) } : {}),
+  };
+  return attestedFrom
+    ? {
+        ...existing,
+        status: "attested",
+        attestedBy: "system:trust-path",
+        attestedAt: checkedAt,
+        attestedFrom,
+        trustPath: summary,
+      }
+    : { ...existing, trustPath: summary };
+}
+
+/**
  * Registry-backed update: updates the Registry resource with new metadata.
  * If state is being changed, also updates the Registry status via toRegistryStatus.
  * Returns the mapped AgentConfig.
@@ -1105,11 +1236,18 @@ export async function updateAgentConfigRegistry(
     governanceAttestation?: GovernanceAttestationWithTrustPath;
     invocation?: AgentInvocationBlock;
     origin?: AgentOrigin;
+    manifest?: Record<string, unknown>;
   }>(existing.customDescriptorContent ?? null, {
     governanceAttestation: undefined,
     invocation: undefined,
     origin: undefined,
+    manifest: undefined,
   });
+  // The operator's permission claims, compared with the role's real IAM
+  // policies by computeTrustPath({ attestFromIam }).
+  const manifestPermissionClaims = extractManifestPermissionClaims(
+    importView.manifest,
+  );
 
   let importAttestationToPersist:
     GovernanceAttestationWithTrustPath | undefined;
@@ -1160,22 +1298,14 @@ export async function updateAgentConfigRegistry(
           );
           const tp = await computeTrustPath(invocationRoleArn, {
             iamClient: crossAccountIamClient,
+            attestFromIam: { claims: manifestPermissionClaims },
           });
-          const summary: TrustPathAttestationSummary = {
-            checkedAt: new Date().toISOString(),
-            clean: tp.clean,
+          importAttestationToPersist = await buildTrustPathAttestation({
+            agentId: input.agentId,
+            existing: existingAttestation,
+            tp,
             crossAccount: true,
-            findings: tp.findings,
-          };
-          importAttestationToPersist = tp.clean
-            ? {
-                ...existingAttestation,
-                status: "attested",
-                attestedBy: "system:trust-path",
-                attestedAt: summary.checkedAt,
-                trustPath: summary,
-              }
-            : { ...existingAttestation, trustPath: summary };
+          });
         } catch (err) {
           // Best-effort: never log credentials (none reach this scope — the
           // helper owns the STS temp creds). Record a finding and leave
@@ -1214,21 +1344,15 @@ export async function updateAgentConfigRegistry(
       }
     } else {
       try {
-        const tp = await computeTrustPath(invocationRoleArn);
-        const summary: TrustPathAttestationSummary = {
-          checkedAt: new Date().toISOString(),
-          clean: tp.clean,
-          findings: tp.findings,
-        };
-        importAttestationToPersist = tp.clean
-          ? {
-              ...existingAttestation,
-              status: "attested",
-              attestedBy: "system:trust-path",
-              attestedAt: summary.checkedAt,
-              trustPath: summary,
-            }
-          : { ...existingAttestation, trustPath: summary };
+        const tp = await computeTrustPath(invocationRoleArn, {
+          attestFromIam: { claims: manifestPermissionClaims },
+        });
+        importAttestationToPersist = await buildTrustPathAttestation({
+          agentId: input.agentId,
+          existing: existingAttestation,
+          tp,
+          crossAccount: false,
+        });
       } catch (err) {
         // Best-effort: leave the attestation 'pending' and let the gate govern.
         console.error(
