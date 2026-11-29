@@ -108,6 +108,15 @@ jest.mock("../../utils/credential-manager", () => ({
     mockGetAgentInvocationSecret(...a),
 }));
 
+// The id presented on the hop is the record organisation's, minted by the
+// platform; a record that predates that keeps its stored id (legacy rule).
+const mockResolveHop = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: (...a: unknown[]) => mockResolveHop(...a),
+}));
+
 const DEPLOY_ACCOUNT = "111122223333";
 const FOREIGN_ACCOUNT = "999988887777";
 const CROSS_ROLE = `arn:aws:iam::${FOREIGN_ACCOUNT}:role/CitadelInvoke`;
@@ -230,6 +239,10 @@ beforeEach(() => {
   });
   mockGetResource.mockResolvedValue(null);
   mockVend.mockReset();
+  mockResolveHop.mockReset();
+  mockResolveHop.mockImplementation(
+    async (a: { legacyId?: string }) => a.legacyId ?? "ORG-ID",
+  );
 });
 
 describe("cross-account imported invoke", () => {
@@ -279,6 +292,61 @@ describe("cross-account imported invoke", () => {
     expect(mockAgentCoreSend).not.toHaveBeenCalled();
     // Response stored + published exactly as today.
     expect(mockDynamoSend).toHaveBeenCalled();
+  });
+
+  it("a record with no stored id assumes the role with the organisation's external id", async () => {
+    mockVend.mockResolvedValue({
+      roleArn: CROSS_ROLE,
+      accessKeyId: "ASIA-ASSUMED",
+      secretAccessKey: ASSUMED_SECRET,
+      sessionToken: "assumed-token",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    });
+    const { externalId: _legacy, ...withoutInline } = crossInvocation;
+    mockGetResource.mockResolvedValue(recordWithInvocation(withoutInline));
+
+    await handler(makeEvent());
+
+    expect(mockResolveHop).toHaveBeenCalledWith({
+      org: "test-org",
+      hop: "import-invoke",
+      legacyId: undefined,
+    });
+    expect(mockGetAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      externalId: "ORG-ID",
+    });
+  });
+
+  it("fails the invoke (no assume, no fall back to the handler identity) when the organisation's id cannot be resolved", async () => {
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockResolveHop.mockRejectedValue(new Error("organization does not exist"));
+    const { externalId: _legacy, ...withoutInline } = crossInvocation;
+    mockGetResource.mockResolvedValue(recordWithInvocation(withoutInline));
+
+    await handler(makeEvent());
+
+    expect(mockVend).not.toHaveBeenCalled();
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+    expect(mockSsmSend).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it("a legacy record past the cutoff is refused (no assume)", async () => {
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockResolveHop.mockRejectedValue(new Error("Re-attest the record"));
+    mockGetResource.mockResolvedValue(recordWithInvocation(crossInvocation));
+
+    await handler(makeEvent());
+
+    expect(mockVend).not.toHaveBeenCalled();
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
   });
 
   it("reads the stored external id first: hydrates it from Secrets Manager before assuming the role", async () => {

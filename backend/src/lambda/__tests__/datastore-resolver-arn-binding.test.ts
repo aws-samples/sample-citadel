@@ -2,7 +2,10 @@
  * CIT-254 C12: datastore-resolver createDataStore / connectDataStore reject
  * bad crossAccountRoleArn values via arn-safety.ts.
  *
- * Per site: two negatives (foreign account without externalId; non-IAM ARN) + positive.
+ * Per site: two negatives (foreign account whose organisation has no issued
+ * external id; non-IAM ARN) + positive. Since CIT-406 the external id is the
+ * organisation's, minted by the platform; the hop-level coverage lives in
+ * datastore-resolver-org-external-id.test.ts.
  */
 
 // ---- Mock setup (same shape as sibling datastore-resolver-create.test.ts) ----
@@ -80,6 +83,33 @@ jest.mock("../adapters/registry", () => ({
 }));
 
 const PLATFORM = "123456789012";
+/** Answer the organisation rows the external-id lookup reads; delegate the rest. */
+function withOrgRows(
+  inner: (cmd: { _type?: string }) => Promise<unknown>,
+): (cmd: {
+  _type?: string;
+  input?: { Key?: { orgId?: string } };
+}) => Promise<unknown> {
+  return (cmd) => {
+    const key = cmd.input?.Key?.orgId;
+    if (cmd._type === "Get" && typeof key === "string") {
+      if (key.startsWith("NAME#")) {
+        return Promise.resolve({
+          Item: { orgId: key, itemType: "name_reservation", name: "org-test" },
+        });
+      }
+      if (key.startsWith("EXTERNAL_ID#")) {
+        return Promise.resolve({
+          Item: orgIdIssued
+            ? { orgId: key, externalId: "org-minted-id" }
+            : undefined,
+        });
+      }
+    }
+    return inner(cmd);
+  };
+}
+
 const FOREIGN = "999888777666";
 
 const mockPolicyManager = {
@@ -111,9 +141,13 @@ jest.mock("../../utils/trust-path", () => ({
 jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("test-ds-uuid") }));
 
 process.env.DATASTORES_TABLE = "TestDataStoresTable";
+process.env.ORGANIZATIONS_TABLE = "TestOrgsTable";
+
+let orgIdIssued = true;
 
 import { handler } from "../datastore-resolver";
 import { ValidationError } from "../adapters/errors";
+import { __resetExternalIdCacheForTests } from "../../utils/external-id";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -148,38 +182,43 @@ function makeConnectEvent(
 describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockDynamoSend.mockImplementation((cmd: { _type?: string }) => {
-      if (cmd._type === "Query") return Promise.resolve({ Items: [] });
-      if (cmd._type === "Put") return Promise.resolve({});
-      if (cmd._type === "Update")
-        return Promise.resolve({
-          Attributes: {
-            dataStoreId: "test-ds-uuid",
-            status: "CONNECTED",
-            version: 1,
-          },
-        });
-      if (cmd._type === "Get")
-        return Promise.resolve({
-          Item: {
-            dataStoreId: "existing-ds",
-            type: "S3",
-            config: JSON.stringify({
-              bucketName: "b",
-              crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
-            }),
-            version: 1,
-            status: "DISCONNECTED",
-            orgId: "org-test",
-          },
-        });
-      return Promise.resolve({});
-    });
+    __resetExternalIdCacheForTests();
+    orgIdIssued = true;
+    mockDynamoSend.mockImplementation(
+      withOrgRows((cmd: { _type?: string }) => {
+        if (cmd._type === "Query") return Promise.resolve({ Items: [] });
+        if (cmd._type === "Put") return Promise.resolve({});
+        if (cmd._type === "Update")
+          return Promise.resolve({
+            Attributes: {
+              dataStoreId: "test-ds-uuid",
+              status: "CONNECTED",
+              version: 1,
+            },
+          });
+        if (cmd._type === "Get")
+          return Promise.resolve({
+            Item: {
+              dataStoreId: "existing-ds",
+              type: "S3",
+              config: JSON.stringify({
+                bucketName: "b",
+                crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
+              }),
+              version: 1,
+              status: "DISCONNECTED",
+              orgId: "org-test",
+            },
+          });
+        return Promise.resolve({});
+      }),
+    );
   });
 
   describe("createDataStore", () => {
-    // --- Negative: cross-account without externalId ---
-    it("rejects crossAccountRoleArn in a foreign account without externalId", async () => {
+    // --- Negative: cross-account while the org has no issued external id ---
+    it("rejects crossAccountRoleArn in a foreign account when the org id was not issued", async () => {
+      orgIdIssued = false;
       const event = makeCreateEvent({
         bucketName: "b",
         crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
@@ -194,7 +233,6 @@ describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
       const event = makeCreateEvent({
         bucketName: "b",
         crossAccountRoleArn: "arn:aws:s3:::evil-bucket",
-        externalId: "ext-123",
       });
 
       await expect(handler(event)).rejects.toThrow(ValidationError);
@@ -202,11 +240,10 @@ describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
     });
 
     // --- Positive: valid cross-account role with externalId ---
-    it("accepts a valid cross-account IAM role with externalId", async () => {
+    it("accepts a valid cross-account IAM role and uses the org's external id", async () => {
       const event = makeCreateEvent({
         bucketName: "b",
         crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
-        externalId: "ext-abc",
       });
 
       const result = await handler(event);
@@ -219,16 +256,16 @@ describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
         "datastore",
         `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
         expect.any(Array),
-        "ext-abc",
+        "org-minted-id",
         expect.any(Object),
       );
     });
   });
 
   describe("connectDataStore", () => {
-    // --- Negative: cross-account without externalId stored in config ---
-    it("rejects a stored crossAccountRoleArn without externalId", async () => {
-      // Config from the DynamoDB mock has crossAccountRoleArn but no externalId
+    // --- Negative: cross-account while the org has no issued external id ---
+    it("rejects a stored crossAccountRoleArn when the org id was not issued", async () => {
+      orgIdIssued = false;
       const event = makeConnectEvent("existing-ds", {});
 
       await expect(handler(event)).rejects.toThrow(ValidationError);
@@ -236,33 +273,39 @@ describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
     });
 
     // --- Positive: stored config with externalId ---
-    it("accepts a stored crossAccountRoleArn when config includes externalId", async () => {
-      mockDynamoSend.mockImplementation((cmd: { _type?: string }) => {
-        if (cmd._type === "Get")
-          return Promise.resolve({
-            Item: {
-              dataStoreId: "existing-ds",
-              type: "S3",
-              config: JSON.stringify({
-                bucketName: "b",
-                crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
-                externalId: "ext-xyz",
-              }),
-              version: 1,
-              status: "DISCONNECTED",
-              orgId: "org-test",
-            },
-          });
-        if (cmd._type === "Update")
-          return Promise.resolve({
-            Attributes: {
-              dataStoreId: "existing-ds",
-              status: "CONNECTED",
-              version: 2,
-            },
-          });
-        return Promise.resolve({ Items: [] });
-      });
+    it("accepts a stored crossAccountRoleArn when a legacy record carries its own externalId", async () => {
+      jest.spyOn(global, "setTimeout").mockImplementation(((fn: () => void) => {
+        fn();
+        return 0 as unknown as NodeJS.Timeout;
+      }) as unknown as typeof setTimeout);
+      mockDynamoSend.mockImplementation(
+        withOrgRows((cmd: { _type?: string }) => {
+          if (cmd._type === "Get")
+            return Promise.resolve({
+              Item: {
+                dataStoreId: "existing-ds",
+                type: "S3",
+                config: JSON.stringify({
+                  bucketName: "b",
+                  crossAccountRoleArn: `arn:aws:iam::${FOREIGN}:role/CustomerRole`,
+                  externalId: "ext-xyz",
+                }),
+                version: 1,
+                status: "DISCONNECTED",
+                orgId: "org-test",
+              },
+            });
+          if (cmd._type === "Update")
+            return Promise.resolve({
+              Attributes: {
+                dataStoreId: "existing-ds",
+                status: "CONNECTED",
+                version: 2,
+              },
+            });
+          return Promise.resolve({ Items: [] });
+        }),
+      );
 
       const event = makeConnectEvent("existing-ds", {});
       const result = await handler(event);

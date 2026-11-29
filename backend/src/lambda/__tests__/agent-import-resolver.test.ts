@@ -153,6 +153,16 @@ jest.mock("../../utils/credential-manager", () => ({
     mockStoreAgentInvocationSecret(...args),
 }));
 
+// ── Mock external-id: the register hop checks the organisation's id resolves
+//    (fail closed) but never reads or stores a tenant-supplied one. ────────
+const mockResolveOrgExternalId = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveOrgExternalId: (...args: unknown[]) =>
+    mockResolveOrgExternalId(...args),
+}));
+
 import {
   importAgent,
   attestAgentImport,
@@ -282,6 +292,8 @@ beforeEach(() => {
   process.env.AWS_REGION = "us-east-1";
   _resetRegistryService();
   jest.clearAllMocks();
+  mockResolveOrgExternalId.mockReset();
+  mockResolveOrgExternalId.mockResolvedValue("ORG-MINTED-ID");
   mockExtractOrgFromEvent.mockResolvedValue(ORG);
   // Discovery authz: deny by default each test (clearAllMocks preserves a
   // prior test's mockReturnValue, so re-establish the safe default here).
@@ -1076,17 +1088,19 @@ describe("importAgent — invocation analysisRoleArn", () => {
   });
 });
 
-// ── importAgent: invocation roleArn / externalId (cross-account invoke) ───
-// US-IMP Phase-2 KEYSTONE: an operator may supply the CROSS-ACCOUNT INVOKE role
-// (+ STS external id) at import time. When present they are stamped onto the
-// persisted record's invocation.roleArn / invocation.externalId so the
-// activation trust-path + invoke paths can DETECT a cross-account target and
-// assume it (externalId-gated). Omitted ⇒ unset (back-compat: same-account
-// invoke unchanged). Not a secret — persisted verbatim. Mirrors analysisRoleArn.
-describe("importAgent — invocation roleArn / externalId", () => {
+// ── importAgent: invocation roleArn + the organisation's external id ──────
+// US-IMP Phase-2 KEYSTONE + CIT-406: an operator may supply the CROSS-ACCOUNT
+// INVOKE role at import time; it is stamped onto the persisted record's
+// invocation.roleArn so activation + invoke can detect and assume it. The STS
+// external id is NOT supplied by the tenant: Citadel presents the
+// organisation's own id at every hop, so the record stores no id at all and a
+// client-supplied one is rejected.
+describe("importAgent — invocation roleArn / organisation external id", () => {
   beforeEach(() => {
     mockIsAdminFromEvent.mockReturnValue(true);
   });
+
+  const MINTED = "external id is minted by the platform";
 
   /** The invocation block within the metadata handed to serializeCustomMetadata. */
   const stampedInvocation = ():
@@ -1113,7 +1127,7 @@ describe("importAgent — invocation roleArn / externalId", () => {
       mockSerializeCustomMetadata.mock.calls,
     ]);
 
-  it("stamps invocation.roleArn + externalId into the persisted customMetadata when provided", async () => {
+  const created = () =>
     mockCreateResource.mockResolvedValue(
       existingRecord({
         recordId: "rec-1",
@@ -1122,87 +1136,22 @@ describe("importAgent — invocation roleArn / externalId", () => {
       }),
     );
 
+  it("stamps invocation.roleArn and stores NO external id (no inline value, no Secrets Manager ref)", async () => {
+    created();
+
     await importAgent(
-      validInput({
-        invocationRoleArn: INVOKE_ROLE_ARN,
-        invocationExternalId: INVOKE_EXTERNAL_ID,
-      }),
+      validInput({ invocationRoleArn: INVOKE_ROLE_ARN }),
       eventWithOrg,
     );
 
     expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    // The external id is NEVER persisted in the record: it moves to Secrets
-    // Manager and the record carries only the reference.
     expect(stampedInvocation()?.externalId).toBeUndefined();
-    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
-    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
-      ORG,
-      expect.any(String),
-      INVOKE_EXTERNAL_ID,
-    );
-  });
-
-  it("never writes the external id into the record description or customMetadata", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await importAgent(
-      validInput({
-        invocationRoleArn: INVOKE_ROLE_ARN,
-        invocationExternalId: INVOKE_EXTERNAL_ID,
-      }),
-      eventWithOrg,
-    );
-
-    expect(mockCreateResource).toHaveBeenCalledTimes(1);
-    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
-  });
-
-  it("drops an external id smuggled inside the nested invocation block", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-    const input = validInput({ invocationRoleArn: INVOKE_ROLE_ARN });
-    (input.invocation as Record<string, unknown>).externalId = "nested-ext-9";
-
-    await importAgent(input, eventWithOrg);
-
-    expect(persistedPayload()).not.toContain("nested-ext-9");
-    expect(mockStoreAgentInvocationSecret).toHaveBeenCalledWith(
-      ORG,
-      expect.any(String),
-      "nested-ext-9",
-    );
-  });
-
-  it("does not touch Secrets Manager when no external id is supplied", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await importAgent(validInput(), eventWithOrg);
-
-    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
     expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
   });
 
-  it("fails the import (and writes no record) when the external id cannot be stored", async () => {
-    mockStoreAgentInvocationSecret.mockRejectedValueOnce(
-      new Error("secretsmanager down"),
-    );
+  it("rejects a client-supplied invocationExternalId and writes nothing", async () => {
+    created();
 
     await expect(
       importAgent(
@@ -1212,95 +1161,102 @@ describe("importAgent — invocation roleArn / externalId", () => {
         }),
         eventWithOrg,
       ),
-    ).rejects.toThrow(/Failed to persist/);
+    ).rejects.toThrow(MINTED);
+
+    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+  });
+
+  it("rejects an external id smuggled inside the nested invocation block", async () => {
+    created();
+    const input = validInput({ invocationRoleArn: INVOKE_ROLE_ARN });
+    (input.invocation as Record<string, unknown>).externalId = "nested-ext-9";
+
+    await expect(importAgent(input, eventWithOrg)).rejects.toThrow(MINTED);
+
+    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(persistedPayload()).not.toContain("nested-ext-9");
+  });
+
+  it("handler: a flat invocationExternalId is rejected end-to-end", async () => {
+    created();
+
+    await expect(
+      handler({
+        info: { fieldName: "importAgent" },
+        arguments: {
+          input: validFlatInput({
+            invocationRoleArn: INVOKE_ROLE_ARN,
+            invocationExternalId: INVOKE_EXTERNAL_ID,
+          }),
+        },
+        identity: eventWithOrg.identity,
+      }),
+    ).rejects.toThrow(MINTED);
     expect(mockCreateResource).not.toHaveBeenCalled();
   });
 
-  it("leaves invocation.roleArn + externalId unset when not provided", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
+  it("a cross-account role needs no client id: the org id must resolve, nothing is stored", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      created();
+
+      await importAgent(
+        validInput({ invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN }),
+        eventWithOrg,
+      );
+
+      expect(mockResolveOrgExternalId).toHaveBeenCalledWith(ORG);
+      expect(stampedInvocation()?.roleArn).toBe(CROSS_ACCOUNT_INVOKE_ROLE_ARN);
+      expect(stampedInvocation()?.externalId).toBeUndefined();
+      expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+      expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+      expect(persistedPayload()).not.toContain("ORG-MINTED-ID");
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("a cross-account role fails closed (no record) when the organisation's id cannot be resolved", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      created();
+      mockResolveOrgExternalId.mockRejectedValue(
+        new Error("organization external id has not been issued yet"),
+      );
+
+      await expect(
+        importAgent(
+          validInput({ invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN }),
+          eventWithOrg,
+        ),
+      ).rejects.toThrow(/has not been issued/);
+      expect(mockCreateResource).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("a same-account role does not consult the organisation's id", async () => {
+    created();
+
+    await importAgent(
+      validInput({ invocationRoleArn: INVOKE_ROLE_ARN }),
+      eventWithOrg,
     );
+
+    expect(mockResolveOrgExternalId).not.toHaveBeenCalled();
+  });
+
+  it("leaves invocation.roleArn + externalId unset when not provided", async () => {
+    created();
 
     await importAgent(validInput(), eventWithOrg);
 
     const invocation = stampedInvocation() ?? {};
     expect(invocation.roleArn).toBeUndefined();
-    expect(invocation.externalId).toBeUndefined();
     expect("roleArn" in invocation).toBe(false);
     expect("externalId" in invocation).toBe(false);
-  });
-
-  it("handler: flat invocationRoleArn + invocationExternalId flow end-to-end into persisted invocation", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-h",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await handler({
-      info: { fieldName: "importAgent" },
-      arguments: {
-        input: validFlatInput({
-          invocationRoleArn: INVOKE_ROLE_ARN,
-          invocationExternalId: INVOKE_EXTERNAL_ID,
-        }),
-      },
-      identity: eventWithOrg.identity,
-    });
-
-    expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBeUndefined();
-    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
-    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
-  });
-
-  it("END-TO-END cross-account: a CROSS-ACCOUNT invocationRoleArn is persisted on invocation.roleArn (activation can now detect it)", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-x",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await importAgent(
-      validInput({
-        invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN,
-        invocationExternalId: INVOKE_EXTERNAL_ID,
-      }),
-      eventWithOrg,
-    );
-
-    // The persisted invocation carries the cross-account role verbatim, so the
-    // activation trust-path + invoke paths (isCrossAccountRoleArn vs ACCOUNT_ID)
-    // can now detect the cross-account target and assume it.
-    expect(stampedInvocation()?.roleArn).toBe(CROSS_ACCOUNT_INVOKE_ROLE_ARN);
-    expect(stampedInvocation()?.externalId).toBeUndefined();
-    expect(stampedInvocation()?.externalIdRef).toBe(STORED_SECRET_ARN);
-  });
-
-  it("rejects cross-account invocationRoleArn when invocationExternalId is missing", async () => {
-    process.env.ACCOUNT_ID = "111122223333";
-    try {
-      await expect(
-        importAgent(
-          validInput({
-            invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN,
-            // no invocationExternalId
-          }),
-          eventWithOrg,
-        ),
-      ).rejects.toThrow(/cross-account.*require.*externalId/i);
-      expect(mockCreateResource).not.toHaveBeenCalled();
-    } finally {
-      delete process.env.ACCOUNT_ID;
-    }
   });
 });
 

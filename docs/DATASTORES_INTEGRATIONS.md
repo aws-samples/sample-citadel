@@ -17,6 +17,7 @@ The data store and integration subsystem provides a unified interface for regist
     - [Integration Bindings](#integration-bindings)
     - [Binding Direction](#binding-direction)
     - [Scoped IAM Roles](#scoped-iam-roles)
+    - [Cross-Account Roles and the Organisation External Id](#cross-account-roles-and-the-organisation-external-id)
   - [Component Map](#component-map)
     - [Backend](#backend)
     - [Frontend](#frontend)
@@ -279,6 +280,30 @@ The direction field lives on bindings, not on DataStore or Integration items. Th
 ### Scoped IAM Roles
 
 Each integration gets a dedicated IAM role: `citadel-int-{integrationId}`. When an agent runs a tool with integration bindings, the Worker_Wrapper aggregates all binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials.
+
+### Cross-Account Roles and the Organisation External Id
+
+A data store may name a customer role with `config.crossAccountRoleArn`. A cross-account role takes two hops, and both present the same STS external id:
+
+1. Citadel's platform identity assumes the customer's `crossAccountRoleArn`.
+2. The customer session assumes Citadel's `citadel-ds-{dataStoreId}` role, whose trust policy carries `StringEquals sts:ExternalId` for the same value.
+
+The external id is minted by Citadel, one per organisation, and is not chosen by the tenant. `createDataStore` rejects a supplied `config.externalId` with `external id is minted by the platform`, and `updateDataStore` rejects introducing or changing one. The id is read at hop time from the data store record's organisation (`utils/external-id.ts`, the `EXTERNAL_ID#<organisation name>` row in the organisations table, cached 60 seconds). If the organisation does not exist, or no id has been issued, the create/connect/test fails closed and no `citadel-ds-*` role is created.
+
+Trust policy to give the customer for the role named in `crossAccountRoleArn` (use the organisation's external id shown to admins, from `Query.organizationExternalId`):
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:root" },
+  "Action": "sts:AssumeRole",
+  "Condition": { "StringEquals": { "sts:ExternalId": "<ORGANISATION_EXTERNAL_ID>" } }
+}
+```
+
+Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `testDataStoreConnection`. Not covered: `disconnectDataStore`, `deleteDataStore` and the health monitor assume `citadel-ds-{id}` without the customer-role hop or an id; that behaviour predates this change and is unchanged. Integrations have no cross-account role hop today, so nothing changes for them.
+
+**Migration.** A data store created before org-minted ids keeps its stored `config.externalId` and keeps working: the stored id is used, and each use emits the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). When `EXTERNAL_ID_LEGACY_CUTOFF` (ISO date, deploy context `externalIdLegacyCutoff`, unset by default) has passed, connect and test refuse such a record and ask for re-attestation. To migrate: add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then remove `externalId` from the data store's config so the next connect re-creates `citadel-ds-{id}` with the organisation's id. The admin UI that displays the id is slice 2 of this change; until then admins read it through the GraphQL query.
 
 ## Component Map
 

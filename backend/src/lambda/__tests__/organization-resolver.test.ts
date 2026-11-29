@@ -181,7 +181,7 @@ describe("organization-resolver", () => {
 
       expect(result.orgId).toBe("org-uuid-123");
       // Two PutCommands: the name reservation row, then the org row itself.
-      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(2);
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(3); // reservation, org row, external id row;
     });
   });
 
@@ -202,7 +202,7 @@ describe("organization-resolver", () => {
 
       const putCalls = dynamoMock.commandCalls(PutCommand);
       // Reservation row put first, org row put second.
-      expect(putCalls).toHaveLength(2);
+      expect(putCalls).toHaveLength(3); // + the org external id row, issued last;
       const reservationItem = putCalls[0].args[0].input.Item as Record<
         string,
         unknown
@@ -233,7 +233,7 @@ describe("organization-resolver", () => {
       // the real (unmocked) client and produced the Lambda:Unhandled error
       // in Issue #14.
       const putCalls = dynamoMock.commandCalls(PutCommand);
-      expect(putCalls).toHaveLength(2);
+      expect(putCalls).toHaveLength(3); // + the org external id row, issued last;
       const item = putCalls[1].args[0].input.Item as Record<string, unknown>;
       expect(item.description).toBe("");
       const undefinedAttrs = Object.entries(item)
@@ -505,7 +505,7 @@ describe("organization-resolver", () => {
       );
 
       expect(result.success).toBe(true);
-      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
+      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(2); // org row + external id row;
     });
   });
 
@@ -554,7 +554,7 @@ describe("organization-resolver", () => {
 
       expect(result.success).toBe(true);
       // DeleteCommand ran exactly once.
-      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
+      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(2); // org row + external id row;
     });
 
     // (c): the ListUsers input must NOT contain a `custom:` attribute Filter —
@@ -628,7 +628,7 @@ describe("organization-resolver", () => {
       );
 
       expect(result.success).toBe(true);
-      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
+      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(2); // org row + external id row;
     });
 
     // (d): pagination — a match on the SECOND page must still block the delete.
@@ -732,7 +732,7 @@ describe("organization-resolver", () => {
       );
 
       expect(result.success).toBe(true);
-      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
+      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(2); // org row + external id row;
     });
   });
 
@@ -867,7 +867,7 @@ describe("organization-resolver", () => {
           makeEvent("deleteOrganization", { orgId: "org-1" }, adminIdentity),
         );
         expect(result.success).toBe(true);
-        expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
+        expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(2); // org row + external id row;
         expect(errSpy).toHaveBeenCalled();
       } finally {
         errSpy.mockRestore();

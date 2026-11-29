@@ -1688,6 +1688,20 @@ export const MOVED_LAMBDA_ROLES: MovedLambdaMapping[] =
  */
 export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
   {
+    logicalId: "Query.organizationExternalId",
+    justification:
+      "Organisation-minted STS external id: admin-only read (directive + " +
+      "requireAdmin), minted on first read. See ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiOrganizationExternalIdResolver77533F43.",
+  },
+  {
+    logicalId: "Organization.externalId",
+    justification:
+      "Admin-only field resolver for the organisation's STS external id on " +
+      "the Organization type. See ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiOrganizationExternalIdFieldResolver77C87706.",
+  },
+  {
     logicalId: "Query.getPlatformAlarms",
     justification:
       "Board task 4cc234d1: admin-only, read-only platform alarm state. " +
@@ -1901,6 +1915,27 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
  * construct ID or its position in the construct tree ever changes.
  */
 export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
+  // ═══════════════════════════════════════════════════════════════════════
+  // Organisation-minted STS external id (2 resolver additions). Both hang on
+  // the existing OrganizationLambdaDataSource (organization-resolver.ts) and
+  // are admin-only (schema directive + requireAdmin in the dispatch case).
+  // Citadel, not the tenant, now chooses the external id it presents on every
+  // cross-account role hop. No existing resource changes.
+  // ═══════════════════════════════════════════════════════════════════════
+  {
+    logicalId: "AgenticAIApiOrganizationExternalIdResolver77533F43",
+    justification:
+      "Query.organizationExternalId on the existing " +
+      "OrganizationLambdaDataSource; admin-only read that mints the " +
+      "organisation's external id on first read (write-once).",
+  },
+  {
+    logicalId: "AgenticAIApiOrganizationExternalIdFieldResolver77C87706",
+    justification:
+      "Organization.externalId field resolver on the existing " +
+      "OrganizationLambdaDataSource; admin-only, same gate as " +
+      "Query.organizationExternalId.",
+  },
   // Role gate enforcement-mode SSM parameter (utils/write-gate.ts). Owned by
   // BackendStack and consumed by the workflow and tool-config resolvers
   // there and by the project resolver in CitadelProjectsStack. Logical ID

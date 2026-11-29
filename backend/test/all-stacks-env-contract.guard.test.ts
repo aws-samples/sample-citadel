@@ -161,6 +161,18 @@ const KNOWN_GAPS: Classified[] = [
     "Replay envelope reports producerCommit null when no build SHA is supplied (`|| null`).",
   ),
   ...classify(
+    "*",
+    "*",
+    "EXTERNAL_ID_LEGACY_CUTOFF",
+    "Optional ISO date in utils/external-id.ts; unset means no cutoff (records with a legacy stored external id keep working).",
+  ),
+  ...classify(
+    "governance",
+    "eval-conversation-worker",
+    "ORGANIZATIONS_TABLE",
+    "Reached only through the static import of agent-message-handler for getAgentConfig; the imported-agent hop (hydrateInvocationExternalId) never runs here, the worker invokes the runtime directly.",
+  ),
+  ...classify(
     "registry",
     "agent-import-resolver",
     "AWS_ACCOUNT_ID",

@@ -72,6 +72,11 @@ import {
   isCrossAccountRoleArn,
 } from "../utils/trust-path";
 import {
+  rejectClientExternalId,
+  resolveHopExternalId,
+  resolveOrgExternalId,
+} from "../utils/external-id";
+import {
   vendImportCredentials,
   toInvokeCredentials,
 } from "../adapters/agent-source/invoke-support";
@@ -1221,28 +1226,26 @@ export async function importAgent(
   if (invokeRoleArn) {
     invocation.roleArn = invokeRoleArn;
   }
-  // The external id is a confused-deputy control: it is kept OUT of the record.
-  // The raw value (flat field, or one smuggled into the nested invocation
-  // block) is held here, moved to Secrets Manager by
-  // ensureInvocationSecretStored, and only the secret reference is persisted
-  // as invocation.externalIdRef.
-  const invokeExternalId =
+  // The external id is a confused-deputy control and is minted by the
+  // platform, one per organisation: Citadel presents the organisation's id at
+  // every hop (invoke, attestation, test), so a tenant-supplied value is
+  // rejected (flat field or smuggled into the nested invocation block) and the
+  // record stores no id at all. A stale reference from a client is dropped.
+  rejectClientExternalId(
     asNonEmptyString(root.invocationExternalId) ??
-    asNonEmptyString(invocation.externalId);
+      asNonEmptyString(invocation.externalId),
+  );
   delete invocation.externalId;
   delete invocation.externalIdRef;
-  // Cross-account imports MUST carry an ExternalId (confused-deputy guard).
-  // The IAM policy condition (Null sts:ExternalId false) enforces this at
-  // the STS layer; this runtime check gives a clear validation error before
-  // the record is persisted.
+  // Fail closed up front for a cross-account role: its hops can only succeed if
+  // the organisation's id resolves, so refuse the record rather than persist
+  // an import that can never be invoked. (The IAM policy condition
+  // `Null sts:ExternalId false` still enforces an id at the STS layer.)
   if (
     invokeRoleArn &&
-    isCrossAccountRoleArn(invokeRoleArn, process.env.ACCOUNT_ID) &&
-    !invokeExternalId
+    isCrossAccountRoleArn(invokeRoleArn, process.env.ACCOUNT_ID)
   ) {
-    throw new Error(
-      "Cross-account imports require an externalId: supply invocationExternalId when invocationRoleArn is in a different account",
-    );
+    await resolveOrgExternalId(orgId);
   }
   const origin = {
     ...(root.origin as Record<string, unknown>),
@@ -1480,33 +1483,6 @@ export async function importAgent(
     // TODO(agent-import): invoke-side secretRef resolution is a follow-up
   };
 
-  // Move the cross-account external id into Secrets Manager and attach ONLY
-  // the returned reference to invocation.externalIdRef. Same contract as the
-  // invocation secret above: memoised, runs before any record write, a store
-  // failure is a hard error, and the raw value is never logged or persisted.
-  let externalIdStored = false;
-  const ensureExternalIdStored = async (): Promise<void> => {
-    if (externalIdStored || !invokeExternalId) return;
-    let stored: StoreAgentInvocationSecretResult;
-    try {
-      stored = await storeAgentInvocationSecret(
-        orgId,
-        uuidv4(),
-        invokeExternalId,
-      );
-    } catch (err) {
-      console.error(
-        "agent-import-resolver: failed to store imported-agent external id (raw value not logged):",
-        err,
-      );
-      throw new Error(
-        "Failed to persist invocation secret to Secrets Manager for imported agent",
-      );
-    }
-    invocation.externalIdRef = stored.secretArn;
-    externalIdStored = true;
-  };
-
   if (match && reason) {
     // Conflict detected but no resolution chosen → ask the caller to pick.
     if (!onConflict) {
@@ -1524,7 +1500,6 @@ export async function importAgent(
     // replace → overwrite the existing record in place (preserve its recordId).
     if (onConflict === "replace") {
       await ensureInvocationSecretStored();
-      await ensureExternalIdStored();
       const adrId = await createImportAdrBestEffort();
       const replaced = await registryService.updateResource(
         "agent",
@@ -1548,7 +1523,6 @@ export async function importAgent(
     // copy → create a new record under a non-colliding suffixed name.
     if (onConflict === "copy") {
       await ensureInvocationSecretStored();
-      await ensureExternalIdStored();
       const taken = new Set(orgRecords.map((r) => r.name));
       const copyName = buildImportCopyName(name, taken);
       const adrId = await createImportAdrBestEffort();
@@ -1572,7 +1546,6 @@ export async function importAgent(
   // 4. No conflict (or no match for a supplied onConflict) → create a fresh
   //    DRAFT/inactive record. Never auto-activate.
   await ensureInvocationSecretStored();
-  await ensureExternalIdStored();
   const adrId = await createImportAdrBestEffort();
   const created = await registryService.createResource("agent", name, {
     name,
@@ -2230,19 +2203,11 @@ function buildTestInvocationDescriptor(
   // (externalId-gated, via vendImportCredentials). Absent ⇒ same-account
   // behaviour, unchanged. Never a secret — the role must trust Citadel.
   const roleArn = asNonEmptyString(flat.invocationRoleArn);
-  const externalId = asNonEmptyString(flat.invocationExternalId);
   if (roleArn) invocation.roleArn = roleArn;
-  if (externalId) invocation.externalId = externalId;
-  // Cross-account invoke requires an ExternalId (confused-deputy guard).
-  if (
-    roleArn &&
-    isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID) &&
-    !externalId
-  ) {
-    throw new Error(
-      "Cross-account imports require an externalId: supply invocationExternalId when invocationRoleArn is in a different account",
-    );
-  }
+  // The external id is the organisation's, minted by the platform and applied
+  // when the role is assumed (see buildInvokeRegistryFor); a tenant-supplied
+  // value is rejected.
+  rejectClientExternalId(asNonEmptyString(flat.invocationExternalId));
 
   const origin: AgentOrigin = {
     substrate: "test-invoke",
@@ -2291,6 +2256,7 @@ function buildTestInvocationDescriptor(
 async function buildInvokeRegistryFor(
   invocation: AgentInvocationBlock,
   resolveSecret: ((ref: string) => Promise<string>) | undefined,
+  callerOrg: string | null | undefined,
 ): Promise<ReturnType<typeof buildDefaultAgentSourceRegistry>> {
   const roleArn = invocation.roleArn;
   if (!roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID)) {
@@ -2301,7 +2267,14 @@ async function buildInvokeRegistryFor(
   // Cross-account: assume the operator-supplied invoke role (externalId-gated).
   // A throw here propagates to the caller's try/catch and becomes a normal
   // failure result. The vended/assumed credentials are NEVER logged.
-  const vended = await vendImportCredentials(invocation);
+  // CIT-406: the id presented is the caller organisation's (minted by the
+  // platform), never one supplied with the request. Fails closed when the
+  // organisation or its id cannot be resolved.
+  const externalId = await resolveHopExternalId({
+    org: callerOrg ?? "",
+    hop: "import-test",
+  });
+  const vended = await vendImportCredentials({ ...invocation, externalId });
   const credentialProvider: InvokeCredentials | undefined =
     toInvokeCredentials(vended);
   if (!credentialProvider) {
@@ -2396,6 +2369,7 @@ export async function testImportedAgent(
     const registry = await buildInvokeRegistryFor(
       descriptor.invocation,
       resolveSecret,
+      callerOrgId,
     );
     const adapter = registry.resolve(descriptor.invocation.protocol);
     const resp = await adapter.invoke(
@@ -2605,6 +2579,7 @@ export async function probeAgentCandidate(
     const invokeRegistry = await buildInvokeRegistryFor(
       probeInvocation,
       resolveSecret,
+      callerOrgId,
     );
     const invokeAdapter = invokeRegistry.resolve(probeInvocation.protocol);
     const resp = await invokeAdapter.invoke(
