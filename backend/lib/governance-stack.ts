@@ -1224,6 +1224,9 @@ exports.handler = async (event) => {
           EVAL_DISPATCH_QUEUE_URL: evalDispatchQueue.queueUrl,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           AGENT_CONFIGS_TABLE: props.agentConfigTable.tableName,
+          // utils/emf.ts labels its metric dimension from ENVIRONMENT and
+          // defaults to "dev".
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "EvalRunResolverFunctionLogs", {
