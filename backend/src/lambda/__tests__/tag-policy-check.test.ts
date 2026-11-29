@@ -67,6 +67,8 @@ function makePolicy(
 
 function stubPolicyResponse(policy: TagPolicy | null): void {
   if (policy === null) {
+    // canonical miss, then the legacy-key compat read (NAME# row) also misses
+    mockSend.mockResolvedValueOnce({ Item: undefined });
     mockSend.mockResolvedValueOnce({ Item: undefined });
   } else {
     mockSend.mockResolvedValueOnce({
@@ -320,6 +322,182 @@ describe("enforceTagPolicy", () => {
 
       // DynamoDB GetCommand called only once
       expect(mockSend).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // ── Key resolution: canonical (org NAME) + legacy (org UUID) ──────
+
+  describe("tag policy key resolution", () => {
+    const ORG_NAME = "Operations";
+    const ORG_UUID = "5b2f6c1e-0000-4000-8000-000000000042";
+
+    /** Keyed fake of the organisations table: Key.orgId -> Item. */
+    function fakeOrgsTable(rows: Record<string, Record<string, unknown>>) {
+      mockSend.mockImplementation(
+        async (cmd: { Key?: { orgId?: string } }) => ({
+          Item: rows[cmd.Key?.orgId ?? ""],
+        }),
+      );
+    }
+
+    const requestedKeys = (): string[] =>
+      mockSend.mock.calls.map(
+        (c) => (c[0] as { Key: { orgId: string } }).Key.orgId,
+      );
+
+    afterEach(() => {
+      mockSend.mockReset();
+    });
+
+    it("finds a policy stored under the canonical TAG_POLICY#<org name> key", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("strict");
+      fakeOrgsTable({
+        [`TAG_POLICY#${ORG_NAME}`]: { policy: makePolicy() },
+      });
+
+      await expect(
+        enforceTagPolicy({
+          orgId: ORG_NAME,
+          tags: { env: "prod" },
+          action: "createAgent",
+        }),
+      ).rejects.toBeInstanceOf(TagPolicyViolationError);
+
+      expect(requestedKeys()).toEqual([`TAG_POLICY#${ORG_NAME}`]);
+      expect(warnSpy).not.toHaveBeenCalled();
+    });
+
+    it("falls back to the legacy TAG_POLICY#<uuid> key and logs a deprecation warning", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("shadow");
+      fakeOrgsTable({
+        [`NAME#${ORG_NAME}`]: {
+          itemType: "name_reservation",
+          name: ORG_NAME,
+          reservedOrgId: ORG_UUID,
+        },
+        [`TAG_POLICY#${ORG_UUID}`]: { policy: makePolicy() },
+      });
+
+      const result = await enforceTagPolicy({
+        orgId: ORG_NAME,
+        tags: { env: "prod" },
+        action: "createAgent",
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.violations).toEqual([{ type: "MISSING_KEY", key: "team" }]);
+      expect(requestedKeys()).toEqual([
+        `TAG_POLICY#${ORG_NAME}`,
+        `NAME#${ORG_NAME}`,
+        `TAG_POLICY#${ORG_UUID}`,
+      ]);
+      const messages = warnSpy.mock.calls.map(
+        (c) => JSON.parse(c[0] as string).message,
+      );
+      expect(messages).toContain("tag-policy-check: legacy_key_read");
+      const legacyLog = warnSpy.mock.calls
+        .map((c) => JSON.parse(c[0] as string))
+        .find((l) => l.message === "tag-policy-check: legacy_key_read");
+      expect(legacyLog).toMatchObject({
+        deprecated: true,
+        orgId: ORG_NAME,
+        legacyKey: `TAG_POLICY#${ORG_UUID}`,
+        canonicalKey: `TAG_POLICY#${ORG_NAME}`,
+      });
+    });
+
+    it("blocks in strict mode on a policy found via the legacy key", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("strict");
+      fakeOrgsTable({
+        [`NAME#${ORG_NAME}`]: {
+          itemType: "name_reservation",
+          reservedOrgId: ORG_UUID,
+        },
+        [`TAG_POLICY#${ORG_UUID}`]: { policy: makePolicy() },
+      });
+
+      await expect(
+        enforceTagPolicy({
+          orgId: ORG_NAME,
+          tags: {},
+          action: "publish",
+        }),
+      ).rejects.toBeInstanceOf(TagPolicyViolationError);
+    });
+
+    it("prefers the canonical row over a legacy row for the same org", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("shadow");
+      fakeOrgsTable({
+        [`TAG_POLICY#${ORG_NAME}`]: {
+          policy: makePolicy([{ key: "team" }]),
+        },
+        [`NAME#${ORG_NAME}`]: { reservedOrgId: ORG_UUID },
+        [`TAG_POLICY#${ORG_UUID}`]: {
+          policy: makePolicy([{ key: "legacy-only" }]),
+        },
+      });
+
+      const result = await enforceTagPolicy({
+        orgId: ORG_NAME,
+        tags: { team: "x" },
+        action: "createAgent",
+      });
+
+      expect(result).toEqual({ ok: true, violations: [] });
+      expect(requestedKeys()).toEqual([`TAG_POLICY#${ORG_NAME}`]);
+    });
+
+    it("does not read the legacy key for a tombstoned (deleted) org name", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("strict");
+      fakeOrgsTable({
+        [`NAME#${ORG_NAME}`]: {
+          itemType: "name_tombstone",
+          reservedOrgId: ORG_UUID,
+        },
+        [`TAG_POLICY#${ORG_UUID}`]: { policy: makePolicy() },
+      });
+
+      const result = await enforceTagPolicy({
+        orgId: ORG_NAME,
+        tags: {},
+        action: "createAgent",
+      });
+
+      expect(result).toEqual({ ok: true, violations: [] });
+      expect(requestedKeys()).not.toContain(`TAG_POLICY#${ORG_UUID}`);
+    });
+
+    it("returns ok when neither the canonical nor the legacy key holds a policy", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("strict");
+      fakeOrgsTable({
+        [`NAME#${ORG_NAME}`]: {
+          itemType: "name_reservation",
+          reservedOrgId: ORG_UUID,
+        },
+      });
+
+      const result = await enforceTagPolicy({
+        orgId: ORG_NAME,
+        tags: {},
+        action: "createAgent",
+      });
+
+      expect(result).toEqual({ ok: true, violations: [] });
+    });
+
+    it("fails closed in strict mode when the legacy-key read errors", async () => {
+      mockGetGovernanceEnforce.mockResolvedValue("strict");
+      mockSend
+        .mockResolvedValueOnce({ Item: undefined })
+        .mockRejectedValueOnce(new Error("DynamoDB timeout"));
+
+      await expect(
+        enforceTagPolicy({
+          orgId: ORG_NAME,
+          tags: {},
+          action: "createAgent",
+        }),
+      ).rejects.toBeInstanceOf(TagPolicyLookupError);
     });
   });
 

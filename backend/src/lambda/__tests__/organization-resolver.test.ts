@@ -940,8 +940,16 @@ describe("organization-resolver", () => {
     "cognito:groups": ["project_manager"],
   };
 
+  /** Stubs the org row `{ orgId: uuid } -> { name }` the resolver reads to map UUID -> name. */
+  const stubOrgRow = (orgId: string, name: string): void => {
+    dynamoMock
+      .on(GetCommand, { TableName: "test-orgs", Key: { orgId } })
+      .resolves({ Item: { orgId, name } });
+  };
+
   describe("updateTagPolicy — admin update + read back", () => {
     test("admin creates a tag policy and the stored item is returned", async () => {
+      stubOrgRow("org-uuid-123", "Operations");
       const result = await handler(
         makeEvent(
           "updateTagPolicy",
@@ -968,17 +976,100 @@ describe("organization-resolver", () => {
       });
       expect(result.updatedAt).toBeDefined();
 
-      // Verify a PutCommand was sent to the TAG_POLICY# key
+      // Stored under the org NAME (the tenancy key the enforcement path
+      // reads with), never under the UUID.
       const putCalls = dynamoMock.commandCalls(PutCommand);
       const policyPut = putCalls.find(
         (c) =>
           (c.args[0].input.Item as Record<string, unknown>).orgId ===
-          "TAG_POLICY#org-uuid-123",
+          "TAG_POLICY#Operations",
       );
       expect(policyPut).toBeDefined();
       expect(
         (policyPut!.args[0].input.Item as Record<string, unknown>).itemType,
       ).toBe("tag_policy");
+      expect(
+        putCalls.some(
+          (c) =>
+            (c.args[0].input.Item as Record<string, unknown>).orgId ===
+            "TAG_POLICY#org-uuid-123",
+        ),
+      ).toBe(false);
+    });
+
+    test("an update over a legacy UUID-keyed row continues its version and writes the canonical key", async () => {
+      const warnSpy = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      stubOrgRow("org-uuid-123", "Operations");
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "TAG_POLICY#org-uuid-123" },
+        })
+        .resolves({
+          Item: {
+            orgId: "TAG_POLICY#org-uuid-123",
+            itemType: "tag_policy",
+            policy: {
+              requiredKeys: [{ key: "team" }],
+              version: 3,
+              updatedBy: "admin-0",
+              updatedAt: "2026-10-04T06:00:00Z",
+            },
+          },
+        });
+
+      const result = await handler(
+        makeEvent(
+          "updateTagPolicy",
+          {
+            input: {
+              orgId: "org-uuid-123",
+              requiredKeys: [{ key: "team" }, { key: "cost-center" }],
+            },
+          },
+          adminIdentity,
+        ),
+      );
+
+      expect(result.version).toBe(4);
+      const policyPut = dynamoMock
+        .commandCalls(PutCommand)
+        .find(
+          (c) =>
+            (c.args[0].input.Item as Record<string, unknown>).orgId ===
+            "TAG_POLICY#Operations",
+        );
+      expect(policyPut).toBeDefined();
+      // canonical row does not exist yet → create-if-absent, not a version match
+      expect(policyPut!.args[0].input.ConditionExpression).toBe(
+        "attribute_not_exists(orgId)",
+      );
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes("legacy_key_read"),
+        ),
+      ).toBe(true);
+      warnSpy.mockRestore();
+    });
+
+    test("refuses to write a policy for an organisation that does not exist", async () => {
+      await expect(
+        handler(
+          makeEvent(
+            "updateTagPolicy",
+            {
+              input: {
+                orgId: "org-missing",
+                requiredKeys: [{ key: "team" }],
+              },
+            },
+            adminIdentity,
+          ),
+        ),
+      ).rejects.toThrow(/ValidationError.*organization/i);
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
     });
   });
 
@@ -1059,11 +1150,11 @@ describe("organization-resolver", () => {
       dynamoMock
         .on(GetCommand, {
           TableName: "test-orgs",
-          Key: { orgId: "TAG_POLICY#org-uuid-123" },
+          Key: { orgId: "TAG_POLICY#Operations" },
         })
         .resolves({
           Item: {
-            orgId: "TAG_POLICY#org-uuid-123",
+            orgId: "TAG_POLICY#Operations",
             itemType: "tag_policy",
             policy: {
               requiredKeys: [{ key: "team", allowedValues: ["platform"] }],
@@ -1096,7 +1187,7 @@ describe("organization-resolver", () => {
       dynamoMock
         .on(GetCommand, {
           TableName: "test-orgs",
-          Key: { orgId: "TAG_POLICY#org-uuid-123" },
+          Key: { orgId: "TAG_POLICY#Operations" },
         })
         .resolves({ Item: undefined });
 
@@ -1104,6 +1195,68 @@ describe("organization-resolver", () => {
         makeEvent("getTagPolicy", { orgId: "org-uuid-123" }, memberIdentity),
       );
 
+      expect(result).toBeNull();
+    });
+  });
+
+  describe("getTagPolicy — key resolution", () => {
+    test("an admin read resolves the org name and reads the canonical key", async () => {
+      stubOrgRow("org-uuid-123", "Operations");
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "TAG_POLICY#Operations" },
+        })
+        .resolves({
+          Item: {
+            orgId: "TAG_POLICY#Operations",
+            itemType: "tag_policy",
+            policy: { requiredKeys: [{ key: "team" }], version: 2 },
+          },
+        });
+
+      const result = await handler(
+        makeEvent("getTagPolicy", { orgId: "org-uuid-123" }, adminIdentity),
+      );
+
+      expect(result).toMatchObject({ version: 2 });
+    });
+
+    test("falls back to the legacy UUID key and logs a deprecation warning", async () => {
+      const warnSpy = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      stubOrgRow("org-uuid-123", "Operations");
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "TAG_POLICY#org-uuid-123" },
+        })
+        .resolves({
+          Item: {
+            orgId: "TAG_POLICY#org-uuid-123",
+            itemType: "tag_policy",
+            policy: { requiredKeys: [{ key: "team" }], version: 5 },
+          },
+        });
+
+      const result = await handler(
+        makeEvent("getTagPolicy", { orgId: "org-uuid-123" }, memberIdentity),
+      );
+
+      expect(result).toMatchObject({ version: 5 });
+      expect(
+        warnSpy.mock.calls.some((c) =>
+          String(c[0]).includes("legacy_key_read"),
+        ),
+      ).toBe(true);
+      warnSpy.mockRestore();
+    });
+
+    test("an admin read of an unknown organisation returns null", async () => {
+      const result = await handler(
+        makeEvent("getTagPolicy", { orgId: "org-missing" }, adminIdentity),
+      );
       expect(result).toBeNull();
     });
   });

@@ -50,22 +50,74 @@ const ORGANIZATIONS_TABLE = process.env.ORGANIZATIONS_TABLE || "";
  */
 const policyCache = new Map<string, TagPolicy | null>();
 
+/**
+ * Policies are stored in the organisations table under
+ * `TAG_POLICY#<org name>`: the org NAME is the tenancy key, and it is what
+ * callers pass as `orgId` here (the caller's `custom:organization` claim).
+ *
+ * Rows written before that was fixed sit under `TAG_POLICY#<org UUID>`.
+ * They are still read (and a deprecation warning is logged) so enabling the
+ * name-keyed lookup cannot silently drop an existing policy. The UUID is
+ * resolved through the org's `NAME#<name>` reservation row (`reservedOrgId`),
+ * which is a point read: the table has no index on name. Remove the compat
+ * read once `scripts/migrate-tag-policy-keys.ts` has been applied everywhere.
+ */
+async function readPolicyRow(key: string): Promise<TagPolicy | null> {
+  const result = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId: key },
+    }),
+  );
+  return result.Item?.policy !== undefined
+    ? (result.Item.policy as TagPolicy)
+    : null;
+}
+
+async function readLegacyPolicy(orgName: string): Promise<TagPolicy | null> {
+  const reservation = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId: `NAME#${orgName}` },
+    }),
+  );
+  const item = reservation.Item as
+    { itemType?: string; reservedOrgId?: unknown } | undefined;
+  // A tombstoned name belongs to a deleted org: its policy no longer applies.
+  if (
+    item?.itemType !== "name_reservation" ||
+    typeof item.reservedOrgId !== "string" ||
+    item.reservedOrgId === ""
+  ) {
+    return null;
+  }
+
+  const legacyKey = `TAG_POLICY#${item.reservedOrgId}`;
+  const policy = await readPolicyRow(legacyKey);
+  if (policy !== null) {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        message: "tag-policy-check: legacy_key_read",
+        deprecated: true,
+        orgId: orgName,
+        legacyKey,
+        canonicalKey: `TAG_POLICY#${orgName}`,
+        hint: "run backend/scripts/migrate-tag-policy-keys.ts to re-key this policy by org name",
+      }),
+    );
+  }
+  return policy;
+}
+
 async function loadTagPolicy(orgId: string): Promise<TagPolicy | null> {
   if (policyCache.has(orgId)) {
     return policyCache.get(orgId)!;
   }
 
-  const result = await docClient.send(
-    new GetCommand({
-      TableName: ORGANIZATIONS_TABLE,
-      Key: { orgId: `TAG_POLICY#${orgId}` },
-    }),
-  );
-
   const policy =
-    result.Item?.policy !== undefined
-      ? (result.Item.policy as TagPolicy)
-      : null;
+    (await readPolicyRow(`TAG_POLICY#${orgId}`)) ??
+    (await readLegacyPolicy(orgId));
 
   policyCache.set(orgId, policy);
   return policy;
