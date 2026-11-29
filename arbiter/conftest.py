@@ -363,6 +363,16 @@ def _pin_governance_mode_for_legacy_tests(request, monkeypatch):  # noqa: ANN001
     if "ENVIRONMENT" not in os.environ:
         monkeypatch.setenv("ENVIRONMENT", "test")
     monkeypatch.setattr(_b3, "client", _client)
+    # A test that patches ``boto3.client`` (to stub EventBridge, say) replaces the
+    # SSM client too, so the mode would resolve to a MagicMock and fail closed to
+    # strict unless an earlier test happened to prime the 300 s mode cache. Pin
+    # the resolver's own client factory so the result no longer depends on which
+    # tests ran first (``pytest arbiter/workerWrapper`` alone vs ``pytest arbiter/``).
+    for _name, _mod in list(sys.modules.items()):
+        if _name.endswith("hierarchy") and hasattr(_mod, "_get_ssm_client") and (
+            _name.startswith("_citadel_governance_") or _name.startswith("governance")
+        ):
+            monkeypatch.setattr(_mod, "_get_ssm_client", lambda: ssm)
     yield
 
 

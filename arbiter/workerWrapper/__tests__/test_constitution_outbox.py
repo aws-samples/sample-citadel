@@ -54,11 +54,12 @@ def _credentialless_write(_finding):
     raise LedgerWriteError('Unable to locate credentials')
 
 
-def _finding(decision=ArbitrationDecision.PERMIT, workflow_id='exec-1', **kw):
+def _finding(decision=ArbitrationDecision.PERMIT, workflow_id='exec-1',
+             agent='agent-1', **kw):
     return GovernanceFinding.create(
         workflow_id=workflow_id, decision=decision,
-        requesting_agent='agent-1', target_agent='tool:good_tool',
-        reason='r', scope_evaluated='worker-invoke-tool-all', **kw,
+        requesting_agent=agent, target_agent='tool:good_tool',
+        reason='r', scope_evaluated='worker-tool-dispatch', **kw,
     )
 
 
@@ -222,7 +223,7 @@ class TestParentDrain:
         assert [w.finding_id for w in written] == [a.finding_id, b.finding_id]
         assert written[0].decision == ArbitrationDecision.PERMIT
         assert written[1].decision == ArbitrationDecision.DENY
-        assert written[0].scope_evaluated == 'worker-invoke-tool-all'
+        assert written[0].scope_evaluated == 'worker-tool-dispatch'
         assert result.written == 2
         assert result.failed == 0
         assert result.permit_failures == []
@@ -303,7 +304,7 @@ class TestWorkerIndexDrain:
             captured['path'] = extra_env.get(FINDINGS_OUTBOX_ENV)
             captured['mode'] = stat.S_IMODE(os.stat(captured['path']).st_mode)
             with open(captured['path'], 'a') as fh:
-                fh.write(_outbox_line(_finding()))
+                fh.write(_outbox_line(_finding(agent='agent-A')))
             return run_side_effect()
 
         with patch.dict('os.environ', _NODE_ENV):
@@ -372,7 +373,8 @@ class TestWorkerIndexDrain:
             sys.modules[__name__], '_finding',
             lambda *a, **k: GovernanceFinding.create(
                 workflow_id='exec-1', decision=ArbitrationDecision.DENY,
-                requesting_agent='agent-1', target_agent='tool:x', reason='r',
+                requesting_agent='agent-A', target_agent='tool:x', reason='r',
+                scope_evaluated='worker-tool-dispatch',
             ),
         ):
             self._dispatch(run_deny, write, events)

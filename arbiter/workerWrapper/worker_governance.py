@@ -203,6 +203,7 @@ def build_subprocess_env(
     declared_tools: list[Any] | None = None,
     governance_snapshot_path: str | None = None,
     governance_findings_outbox_path: str | None = None,
+    governance_snapshot_sha256: str | None = None,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -359,6 +360,10 @@ def build_subprocess_env(
     # the gate reads live and fails closed.
     if isinstance(governance_snapshot_path, str) and governance_snapshot_path:
         env['CITADEL_GOVERNANCE_STATE_FILE'] = governance_snapshot_path
+        # Digest of the bytes the parent wrote; the child refuses a snapshot
+        # that does not hash to it.
+        if isinstance(governance_snapshot_sha256, str) and governance_snapshot_sha256:
+            env['CITADEL_GOVERNANCE_STATE_SHA256'] = governance_snapshot_sha256
     # Parent-created private file the gate appends constitution findings to
     # (the subprocess cannot write the ledger); the parent writes them after
     # the subprocess exits. Absent means the gate writes directly.

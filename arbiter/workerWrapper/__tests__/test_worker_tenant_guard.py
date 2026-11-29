@@ -31,6 +31,15 @@ def _fresh_index():
 # ---------------------------------------------------------------------------
 # require_same_org integration — worker process_event path
 # ---------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _remove_invocation_dir():
+    """Each load writes into a per-invocation directory; do not leak it."""
+    yield
+    idx = sys.modules.get('index')
+    if idx is not None and hasattr(idx, '_end_invocation_dir'):
+        idx._end_invocation_dir()
+
+
 class TestWorkerTwoOrgNegative:
     """C5 regression: worker must refuse an agent record from a different org."""
 
@@ -83,7 +92,7 @@ class TestLoadFileFromS3IntoTmp:
             )
         # The key must use basename only, scoped by record_id
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/rec-1/passwd", "/tmp/loaded_module.py"
+            "bucket", "agents/rec-1/passwd", index.loaded_module_path()
         )
 
     def test_legacy_fallback_no_record_id(self):
@@ -93,7 +102,7 @@ class TestLoadFileFromS3IntoTmp:
             mock_boto3.client.return_value = mock_s3
             index.load_file_from_s3_into_tmp("bucket", "agent.py")
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/agent.py", index.loaded_module_path()
         )
 
     def test_record_id_key_derivation(self):
@@ -105,13 +114,13 @@ class TestLoadFileFromS3IntoTmp:
                 "bucket", "my_agent.py", record_id="abc-123"
             )
         mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/abc-123/my_agent.py", "/tmp/loaded_module.py"
+            "bucket", "agents/abc-123/my_agent.py", index.loaded_module_path()
         )
 
     def test_digest_mismatch_removes_file(self, tmp_path):
         index = _fresh_index()
         # Write a known file to /tmp/loaded_module.py
-        target = "/tmp/loaded_module.py"
+        target = index.loaded_module_path()
         content = b"print('hello')"
         actual_hash = hashlib.sha256(content).hexdigest()
         bad_hash = "0" * 64
@@ -152,4 +161,4 @@ class TestLoadFileFromS3IntoTmp:
             index.load_file_from_s3_into_tmp(
                 "bucket", "agent.py", record_id="r1", expected_sha256=actual_hash
             )
-        assert os.path.exists("/tmp/loaded_module.py")
+        assert os.path.exists(index.loaded_module_path())
