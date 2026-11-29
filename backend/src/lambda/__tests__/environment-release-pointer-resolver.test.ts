@@ -764,6 +764,35 @@ describe("promoteEnvironmentReleasePointer — release existence + org validatio
     expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
   });
 
+  test("rejects a release cut for a different agent and writes nothing", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-agent-releases-test" })
+      .resolves({
+        Item: release({ orgId: "org-1", agentTargetId: "agent-OTHER" }),
+      });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-environment-release-pointers-test",
+      })
+      .resolves({ Item: undefined });
+    stubLadderSatisfied();
+    ddbMock.on(TransactWriteCommand).resolves({});
+
+    await expect(
+      promoteEnvironmentReleasePointer(
+        {
+          agentTargetId: "agent-1",
+          environment: "DEV",
+          releaseId: "release-1",
+        },
+        architect,
+        "org-1",
+      ),
+    ).rejects.toThrow(/ValidationError.*different agent/);
+
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
   test("accepts a same-org, existing release and writes the pointer", async () => {
     ddbMock
       .on(GetCommand, { TableName: "citadel-agent-releases-test" })
