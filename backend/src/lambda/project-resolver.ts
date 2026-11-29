@@ -21,6 +21,7 @@ import {
   requireCallerOrg,
 } from "../utils/auth-event";
 import { LifecycleManager, PROJECT_TRANSITIONS } from "../adapters/lifecycle";
+import { projectAccessAllowed } from "../utils/project-access-policy";
 import {
   isGrandfathered,
   emitGrandfatheredBypass,
@@ -195,12 +196,11 @@ async function getProject(
   }
 
   // Check if user has access to this project
-  // Allow access if: user is owner OR user is in same organization
+  // Allow access if the user is in the project's organization; the owner is
+  // trusted only for a legacy project that carries no organization.
   const userOrganization = await extractOrgFromEvent(event);
 
-  const hasAccess =
-    project.owner === userId ||
-    (userOrganization && project.organization === userOrganization);
+  const hasAccess = projectAccessAllowed(project, userId, userOrganization);
 
   if (!hasAccess) {
     throw new Error("Access denied");

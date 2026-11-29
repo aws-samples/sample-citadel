@@ -11,10 +11,11 @@
  * This deliberately reuses project-resolver.ts's OWN "may access this
  * project" semantics rather than inventing a second definition:
  *
- *   hasAccess = project.owner === callerId
- *            || (callerOrg && project.organization === callerOrg)
+ *   hasAccess = project.organization
+ *               ? callerOrg === project.organization
+ *               : project.owner === callerId   // legacy org-less project
  *
- * (see `getProject` in project-resolver.ts). project.organization is the
+ * (see `projectAccessAllowed`). project.organization is the
  * server-derived tenant boundary stamped onto the row at createProject time
  * from the caller's `custom:organization` claim —
  * never a client-suppliable value. project-resolver.ts is not imported
@@ -26,10 +27,12 @@
  *
  * Fail-closed matrix (mirrors assertRowOrg / assertManifestAccess):
  *  - absent/unresolvable caller identity            -> deny
- *  - unresolvable caller organization (and not owner) -> deny
+ *  - unresolvable caller organization on an org-scoped project -> deny
  *  - missing project                                 -> deny
  *  - project whose organization cannot be determined
  *    (no `organization` attribute) and caller is not the owner -> deny
+ *  - the owner of an org-scoped project is NOT exempt: a stale owner who
+ *    left the project's organization is denied
  *
  * Admin bypass is preserved via `isAdminFromEvent`, matching the sibling
  * helpers' convention exactly (short-circuits BEFORE the DynamoDB read, so
@@ -39,6 +42,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { getUserId } from "./appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import { projectAccessAllowed } from "./project-access-policy";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -107,15 +111,13 @@ export async function assertProjectOrgAccess(
     throw new ProjectOrgAccessError();
   }
 
-  if (project.owner === callerId) {
-    return;
-  }
-
-  const callerOrg = await extractOrgFromEvent(event);
-  const projectOrg =
-    typeof project.organization === "string" ? project.organization : undefined;
-
-  if (!callerOrg || !projectOrg || callerOrg !== projectOrg) {
+  // A legacy org-less project is decided by ownership alone; skip the org
+  // lookup (and its failure modes) in that case.
+  const callerOrg =
+    typeof project.organization === "string" && project.organization.length > 0
+      ? await extractOrgFromEvent(event)
+      : null;
+  if (!projectAccessAllowed(project, callerId, callerOrg)) {
     throw new ProjectOrgAccessError();
   }
 }
