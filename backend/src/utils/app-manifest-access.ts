@@ -1,0 +1,76 @@
+/**
+ * Pure app-ACL evaluation shared by the registry app resolver
+ * (`assertManifestAccess`) and the write gate (`write-gate.ts`).
+ *
+ * The registry record manifest's `access` map is the sole app ACL store.
+ * This module holds the role hierarchy and the decision rule only; it does
+ * no I/O, so every caller applies byte-identical semantics.
+ */
+
+export type AppRole = "viewer" | "editor" | "owner";
+
+/** Role hierarchy: owner > editor > viewer. */
+export const APP_ROLE_LEVEL: Record<string, number> = {
+  viewer: 1,
+  editor: 2,
+  owner: 3,
+};
+
+export interface AppManifestAcl {
+  orgId?: string;
+  createdBy?: string;
+  access?: Record<string, { role: string }>;
+}
+
+/**
+ * Extracts the manifest from a registry record's `customDescriptorContent`
+ * JSON. Malformed or absent content yields an empty manifest (fail closed:
+ * an empty manifest has no org, so no non-admin caller matches it).
+ */
+export function readAppManifest(
+  record: { customDescriptorContent?: string } | null | undefined,
+): AppManifestAcl {
+  if (!record?.customDescriptorContent) return {};
+  try {
+    const parsed = JSON.parse(record.customDescriptorContent);
+    const manifest =
+      parsed && typeof parsed === "object" ? parsed.manifest : undefined;
+    if (manifest && typeof manifest === "object" && !Array.isArray(manifest)) {
+      return manifest as AppManifestAcl;
+    }
+  } catch (err) {
+    console.error("readAppManifest: malformed descriptor", err);
+  }
+  return {};
+}
+
+/**
+ * True when the caller is in the manifest's org AND either holds
+ * `requiredRole` (or higher) in `access`, or is the recorded creator of an
+ * app that has no explicit owner entry yet (implicit creator-owner, kept for
+ * apps created before owner entries were populated).
+ */
+export function callerMeetsAppRole(
+  manifest: AppManifestAcl,
+  callerId: string,
+  callerOrgId: string | null | undefined,
+  requiredRole: AppRole,
+): boolean {
+  if (!callerId || callerId === "anonymous") return false;
+  if (!callerOrgId || callerOrgId !== manifest.orgId) return false;
+
+  const callerRole = manifest.access?.[callerId]?.role;
+  const meetsExplicitRole =
+    !!callerRole &&
+    (APP_ROLE_LEVEL[callerRole] ?? 0) >= (APP_ROLE_LEVEL[requiredRole] ?? 0);
+
+  const hasAnyOwnerEntry = Object.values(manifest.access ?? {}).some(
+    (entry) => entry?.role === "owner",
+  );
+  const isImplicitCreatorOwner =
+    !hasAnyOwnerEntry &&
+    !!manifest.createdBy &&
+    manifest.createdBy === callerId;
+
+  return meetsExplicitRole || isImplicitCreatorOwner;
+}

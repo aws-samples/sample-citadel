@@ -1901,6 +1901,17 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
  * construct ID or its position in the construct tree ever changes.
  */
 export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
+  // Role gate enforcement-mode SSM parameter (utils/write-gate.ts). Owned by
+  // BackendStack and consumed by the workflow and tool-config resolvers
+  // there and by the project resolver in CitadelProjectsStack. Logical ID
+  // confirmed via a live `bash scripts/split-gates.sh dev` run.
+  {
+    logicalId: "RoleGateModeParamB1A0BC29",
+    justification:
+      "Role-gate enforcement mode (permissive|shadow|strict) for project, " +
+      "workflow and tool writes; seeded at shadow. Additive SSM parameter, " +
+      "no existing resource changes.",
+  },
   // ═══════════════════════════════════════════════════════════════════════
   // Board task 4cc234d1 — Query.getPlatformAlarms cross-stack AppSync
   // wiring. platform-health-resolver.ts's Lambda now lives in
@@ -2329,6 +2340,19 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   string,
   NormalizedPolicyStatement[]
 > = {
+  // Role gate (utils/write-gate.ts): the project resolver reads the
+  // enforcement-mode parameter owned by BackendStack. Read-only, scoped to
+  // that one parameter. Confirmed via `bash scripts/split-gates.sh dev`.
+  ProjectResolverFunction1AB69E16: [
+    {
+      effect: "Allow",
+      actions: ["ssm:GetParameter"],
+      resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+      ],
+      conditionKeys: [],
+    },
+  ],
   ChatterPublisherFunction40B50CEA: [
     {
       effect: "Allow",

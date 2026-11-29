@@ -26,6 +26,7 @@ import {
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
 import {
   bind as bindingServiceBind,
@@ -156,6 +157,7 @@ export const handler: AppSyncResolverHandler<
   const userId = getUserId(identity);
 
   try {
+    await gateWorkflowWrite(fieldName, args, event);
     switch (fieldName) {
       case "getWorkflow":
         return await getWorkflow(args.workflowId, userId, event);
@@ -209,6 +211,74 @@ export const handler: AppSyncResolverHandler<
     throw error;
   }
 };
+
+/**
+ * Reads the app a stored workflow belongs to. Used only to pick the role
+ * gate's rule; tenant isolation is still enforced by getWorkflow's
+ * assertRowOrg inside each delegate. A missing row yields null and the
+ * delegate then raises its own not-found error.
+ */
+async function storedWorkflowAppId(workflowId: string): Promise<string | null> {
+  const result = await docClient.send(
+    new GetCommand({ TableName: WORKFLOWS_TABLE, Key: { workflowId } }),
+  );
+  const appId = result.Item?.appId;
+  return typeof appId === "string" && appId !== "" && appId !== "undefined"
+    ? appId
+    : null;
+}
+
+/**
+ * Role gate for the client-facing write fields (staged enforcement: see
+ * utils/write-gate.ts). Placed at dispatch, not inside the exported
+ * delegates, so the intake orchestration callers of createWorkflow,
+ * publishWorkflow and importBlueprint are unaffected.
+ */
+async function gateWorkflowWrite(
+  fieldName: string,
+  args: WorkflowResolverArguments,
+  event: WorkflowResolverEvent,
+): Promise<void> {
+  switch (fieldName) {
+    case "createWorkflow":
+      return assertWriteAllowed("workflow", event, {
+        action: "create",
+        appId: null,
+      });
+    case "importWorkflow":
+      return assertWriteAllowed("workflow", event, {
+        action: "import",
+        appId: null,
+      });
+    case "importBlueprint":
+      return assertWriteAllowed("workflow", event, {
+        action: "import",
+        appId: args.appId,
+      });
+    case "updateWorkflow":
+      return assertWriteAllowed("workflow", event, {
+        action: "update",
+        appId: await storedWorkflowAppId(args.input.workflowId),
+      });
+    case "updateWorkflowConfiguration":
+      return assertWriteAllowed("workflow", event, {
+        action: "update",
+        appId: await storedWorkflowAppId(args.workflowId),
+      });
+    case "deleteWorkflow":
+      return assertWriteAllowed("workflow", event, {
+        action: "delete",
+        appId: await storedWorkflowAppId(args.workflowId),
+      });
+    case "publishWorkflow":
+      return assertWriteAllowed("workflow", event, {
+        action: "publish",
+        appId: await storedWorkflowAppId(args.workflowId),
+      });
+    default:
+      return;
+  }
+}
 
 async function getWorkflow(
   workflowId: string,

@@ -21,6 +21,7 @@ import {
   isAdminFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { LifecycleManager, PROJECT_TRANSITIONS } from "../adapters/lifecycle";
 import { projectAccessAllowed } from "../utils/project-access-policy";
 import {
@@ -154,6 +155,7 @@ export const handler: AppSyncResolverHandler<HandlerArgs, unknown> = async (
   const userId = getUserId(identity);
 
   try {
+    await gateProjectWrite(fieldName, args, event);
     switch (fieldName) {
       case "getProject":
         return await getProject(args.id, userId, event);
@@ -173,6 +175,30 @@ export const handler: AppSyncResolverHandler<HandlerArgs, unknown> = async (
     throw error;
   }
 };
+
+/**
+ * Role gate for the client-facing write fields (staged enforcement: see
+ * utils/write-gate.ts). Runs before any DynamoDB access; read fields pass.
+ */
+async function gateProjectWrite(
+  fieldName: string,
+  args: HandlerArgs,
+  event: ResolverEvent,
+): Promise<void> {
+  if (fieldName === "createProject") {
+    await assertWriteAllowed("project", event, { action: "create" });
+  } else if (fieldName === "updateProject") {
+    await assertWriteAllowed("project", event, {
+      action: "update",
+      projectId: args.id,
+    });
+  } else if (fieldName === "uploadDocument") {
+    await assertWriteAllowed("project", event, {
+      action: "upload",
+      projectId: args.projectId,
+    });
+  }
+}
 
 async function getProject(
   id: string,
