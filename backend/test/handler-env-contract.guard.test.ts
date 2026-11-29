@@ -31,6 +31,14 @@ import { Bucket } from "aws-cdk-lib/aws-s3";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import {
+  AMBIENT_VARS,
+  PROCESS_ENV_RE,
+  envVarsInFile,
+  envVarsTransitive,
+  extractLambdaEnvMap,
+  handlerToSourceFile,
+} from "./helpers/env-scan";
 import { scaffoldBackendAssetDirs } from "./helpers/scaffold-stub-assets";
 
 scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
@@ -50,24 +58,10 @@ import { ProjectsStack } from "../lib/projects-stack";
 
 jest.setTimeout(60000);
 
-const BACKEND_ROOT = path.resolve(__dirname, "..");
-const SRC_ROOT = path.join(BACKEND_ROOT, "src");
-
 // ---------------------------------------------------------------------------
 // Allowlist: env vars a Node.js handler may read WITHOUT the CDK function
 // providing them.  Each entry MUST have a reason comment.
 // ---------------------------------------------------------------------------
-
-/** Ambient / Lambda-runtime-injected vars. */
-const AMBIENT_VARS = new Set<string>([
-  "AWS_REGION", // Lambda runtime injects the execution region.
-  "AWS_ACCESS_KEY_ID", // Lambda runtime credential chain.
-  "AWS_SECRET_ACCESS_KEY", // Lambda runtime credential chain.
-  "AWS_SESSION_TOKEN", // Lambda runtime credential chain.
-  "AWS_LAMBDA_FUNCTION_NAME", // Lambda runtime metadata.
-  "NODE_ENV", // Not set by CDK; read defensively in some utils.
-  "_X_AMZN_TRACE_ID", // X-Ray trace header — runtime-injected.
-]);
 
 /**
  * Per-handler optional vars: the handler reads them with a fallback default
@@ -106,114 +100,6 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // types only, so no ENVIRONMENT read is reachable at runtime.
   "conversation-resolver": new Set(["ENVIRONMENT"]),
 };
-
-// ---------------------------------------------------------------------------
-// Source analysis helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Regex: process.env.SOME_VAR (dot access) OR process.env["SOME_VAR"] /
- * process.env['SOME_VAR'] (bracket access, either quote style).
- */
-const PROCESS_ENV_RE =
-  /process\.env\.([A-Z][A-Z0-9_]*)|process\.env\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]/g;
-
-/** Regex: local relative imports (from "./foo" or from "../bar/baz"). */
-const LOCAL_IMPORT_RE =
-  /(?:from\s+['"](\.[^'"]+)['"]|require\(\s*['"](\.[^'"]+)['"]\s*\))/g;
-
-/**
- * Given an absolute TS file path, return all process.env var names referenced.
- * Matches both dot access (process.env.X) and bracket access
- * (process.env["X"] / process.env['X']).
- */
-function envVarsInFile(absPath: string): Set<string> {
-  const names = new Set<string>();
-  let src: string;
-  try {
-    src = fs.readFileSync(absPath, "utf8");
-  } catch {
-    return names;
-  }
-  for (const m of src.matchAll(PROCESS_ENV_RE)) {
-    names.add((m[1] ?? m[2]) as string);
-  }
-  return names;
-}
-
-/**
- * Resolve a TS import specifier to an absolute file path.
- * Tries .ts, /index.ts, and bare (already has extension).
- */
-function resolveImport(
-  fromFile: string,
-  specifier: string,
-): string | undefined {
-  const dir = path.dirname(fromFile);
-  const base = path.resolve(dir, specifier);
-  for (const candidate of [
-    base + ".ts",
-    path.join(base, "index.ts"),
-    base,
-    base + ".js",
-  ]) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Walk the import graph of a TS file within backend/src/ and return the union
- * of all process.env.X names.
- */
-function envVarsTransitive(entryFile: string): Set<string> {
-  const visited = new Set<string>();
-  const allVars = new Set<string>();
-
-  function walk(absPath: string): void {
-    const real = fs.realpathSync(absPath);
-    if (visited.has(real)) return;
-    visited.add(real);
-
-    // Only follow files under backend/src/ (skip node_modules, etc.).
-    if (!real.startsWith(SRC_ROOT)) return;
-
-    for (const v of envVarsInFile(real)) allVars.add(v);
-
-    let src: string;
-    try {
-      src = fs.readFileSync(real, "utf8");
-    } catch {
-      return;
-    }
-
-    for (const m of src.matchAll(LOCAL_IMPORT_RE)) {
-      const spec = m[1] || m[2];
-      const resolved = resolveImport(real, spec);
-      if (resolved) walk(resolved);
-    }
-  }
-
-  walk(entryFile);
-  return allVars;
-}
-
-/**
- * Resolve a CDK handler string (e.g. "document-upload-resolver.handler") to
- * the absolute path of the TS entry file under backend/src/lambda/.
- */
-function handlerToSourceFile(handler: string): string | undefined {
-  // handler = "foo-bar.handler" → file = "foo-bar"
-  // handler = "seed-blueprints/index.handler" → file = "seed-blueprints/index"
-  const dotIdx = handler.lastIndexOf(".");
-  if (dotIdx < 0) return undefined;
-  const filePart = handler.substring(0, dotIdx);
-  const candidate = path.join(SRC_ROOT, "lambda", filePart + ".ts");
-  if (fs.existsSync(candidate)) return candidate;
-  return undefined;
-}
 
 // ---------------------------------------------------------------------------
 // ProjectsStack fixture (mirrors projects-stack.test.ts)
@@ -320,49 +206,6 @@ function synthProjectsStack(): Template {
     ...fixture,
   });
   return Template.fromStack(stack);
-}
-
-// ---------------------------------------------------------------------------
-// Helpers to extract Lambda function → env from a synthesized template
-// ---------------------------------------------------------------------------
-
-type CfnFunctionProps = {
-  Properties?: {
-    Handler?: string;
-    Runtime?: string;
-    Environment?: { Variables?: Record<string, unknown> };
-  };
-};
-
-function extractLambdaEnvMap(template: Template): Array<{
-  logicalId: string;
-  handler: string;
-  envKeys: Set<string>;
-}> {
-  const fns = template.findResources("AWS::Lambda::Function") as Record<
-    string,
-    CfnFunctionProps
-  >;
-  const results: Array<{
-    logicalId: string;
-    handler: string;
-    envKeys: Set<string>;
-  }> = [];
-
-  for (const [logicalId, resource] of Object.entries(fns)) {
-    const handler = resource.Properties?.Handler;
-    const runtime = resource.Properties?.Runtime ?? "";
-    // Skip non-Node.js runtimes (e.g. Python lambdas if any).
-    if (!handler || !runtime.toString().startsWith("nodejs")) continue;
-
-    const envVars = resource.Properties?.Environment?.Variables ?? {};
-    results.push({
-      logicalId,
-      handler,
-      envKeys: new Set(Object.keys(envVars)),
-    });
-  }
-  return results;
 }
 
 // ---------------------------------------------------------------------------
