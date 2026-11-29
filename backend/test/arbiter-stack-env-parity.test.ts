@@ -162,11 +162,33 @@ const SUBPROCESS_RESERVED_UNSET = new Set<string>([
   "CITADEL_APP_ID", // absent -> None (no registry scope)
 ]);
 
-// Optional operator flags: absent means the feature is off. Never required on
-// the function env; an operator opts in per deployment.
-const OPERATOR_OPTIONAL = new Set<string>([
-  "ARBITER_GOVERNANCE_BYPASS", // absent -> 'false' (no bypass)
-]);
+// Security-mode variables. A handler reading one of these changes its
+// enforcement posture, so the read must be a deliberate, declared decision and
+// never an unclassified default. Each entry states the only acceptable
+// deployed state; today that is ABSENT for every entry.
+//
+// ARBITER_GOVERNANCE_BYPASS: 'true' forces shadow-style dispatch (evaluate,
+// record, always proceed) even when the persisted mode is 'strict'
+// (arbiter/workerWrapper/constitution_gate.py, arbiter/supervisor/index.py;
+// docs/GOVERNANCE_ROLLOUT_RUNBOOK.md "Emergency override"). It is a
+// human-operator incident switch applied to a live function, never IaC. A
+// deployed stack must never carry it, so the contract asserts absence on every
+// synthesized Lambda in every synth, and fails if a new handler starts reading
+// it without being declared here.
+interface SecurityModeVar {
+  // Source files (relative to arbiter/) that read the variable.
+  readers: string[];
+  // Handler functions (logical id prefix) whose scanned sources read it.
+  handlers: string[];
+  why: string;
+}
+const SECURITY_MODE_REQUIRED: Record<string, SecurityModeVar> = {
+  ARBITER_GOVERNANCE_BYPASS: {
+    readers: ["workerWrapper/constitution_gate.py", "supervisor/index.py"],
+    handlers: ["WorkerAgentWrapper", "SupervisorAgent"],
+    why: "emergency governance override; must never be set by IaC",
+  },
+};
 
 function buildSubprocessEnvBody(): string {
   const src = fs.readFileSync(
@@ -192,6 +214,11 @@ interface Target {
   // Function-specific optional / feature-gated / tunable vars (read defensively
   // via .get() with a fallback/skip), documented per entry.
   optional: Set<string>;
+  // Individually verified, real deployment gaps that are NOT fixed here
+  // because the fix needs an IAM/design decision. Each entry carries its
+  // reason. The test fails when an entry stops being a gap (variable no
+  // longer read, or now set), so the list cannot go stale.
+  knownGaps?: Record<string, string>;
 }
 
 const TARGETS: Target[] = [
@@ -257,75 +284,194 @@ const TARGETS: Target[] = [
       "APPROVAL_TIMEOUT_SECONDS",
     ]),
   },
+  {
+    name: "ActivatorAgent",
+    logicalIdPrefix: "ActivatorAgent",
+    // activator/index.py only. admin_cli.py is the operator CLI (run from a
+    // shell, never deployed as the handler); its CLI_ACTOR and EVENT_BUS_NAME
+    // reads are local tooling and are excluded by not scanning that file.
+    sources: ["activator/index.py"],
+    optional: new Set<string>([]),
+  },
+  {
+    name: "EvalJudge",
+    logicalIdPrefix: "EvalJudge",
+    sources: ["eval_judge"],
+    optional: new Set<string>([
+      // Defaults to /citadel/eval-replay-bucket-${ENVIRONMENT}, the name the
+      // stack provisions; ENVIRONMENT is set on the function.
+      "REPLAY_BUCKET_PARAM",
+    ]),
+  },
+  {
+    name: "FabricatorAgent",
+    logicalIdPrefix: "FabricatorAgent",
+    sources: ["fabricator"],
+    optional: new Set<string>([]),
+  },
+  {
+    name: "SeedAgentConfigFunction",
+    logicalIdPrefix: "SeedAgentConfigFunction",
+    sources: ["seedConfig"],
+    optional: new Set<string>([
+      // Smoke-fixture table, read only behind SMOKE_FIXTURES_ENABLED, which
+      // the stack sets in non-prod environments only.
+      "SMOKE_IDEMPOTENCY_TABLE",
+    ]),
+  },
+  {
+    name: "SupervisorAgent",
+    logicalIdPrefix: "SupervisorAgent",
+    sources: [
+      "supervisor",
+      "governance/models.py",
+      "governance/hierarchy.py",
+      "governance/engine.py",
+      "governance/ledger.py",
+      "governance/release_resolution.py",
+      "governance/grandfathering.py",
+      "governance/record_approval.py",
+    ],
+    optional: new Set<string>([]),
+  },
+  {
+    name: "WorkflowTimeoutWatchdogFunction",
+    logicalIdPrefix: "WorkflowTimeoutWatchdogFunction",
+    // The deployed watchdog is stepRunner/timeout_watchdog.py (handler
+    // `timeout_watchdog.handler`) and the stepRunner modules it imports.
+    // stepRunner/index.py is the StepRunnerFunction entry and is not run here.
+    sources: [
+      "stepRunner/timeout_watchdog.py",
+      "stepRunner/executor.py",
+      "stepRunner/events.py",
+      "stepRunner/dag.py",
+      "stepRunner/condition.py",
+      "stepRunner/retry.py",
+      "governance/hierarchy.py",
+    ],
+    optional: new Set<string>([
+      // Same classification as StepRunnerFunction: registry createdAt lookup
+      // for grandfathering; absent -> conservative bypass, never fail-open.
+      "REGISTRY_ENABLED",
+      "REGISTRY_ID",
+    ]),
+    // schedule_frontier -> executor.invoke_node runs the release gate, the
+    // record-approval gate and the approval-park check on every stalled-node
+    // re-dispatch. None of their inputs are on this function: the release gate
+    // is skipped (RELEASE_DISPATCH_ENVIRONMENT unset), the approval gate reads
+    // Table(None) and fails closed in strict, and the governance mode resolves
+    // without ENVIRONMENT. Wiring them needs read grants (agent config table,
+    // release tables, governance SSM parameters) that the watchdog role
+    // deliberately lacks (least-privilege decision a41e12a6; the Step Runner
+    // test pins dynamodb:Query as NOT granted), so this is a design change
+    // tracked as a follow-up, not a one-line env fix.
+    knownGaps: {
+      AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
+      APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
+      ENVIRONMENT: "governance mode SSM path; role has no ssm grant",
+      RELEASE_DEFAULT_ORG_ID: "release gate org id",
+      RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
+    },
+  },
 ];
+
+/**
+ * Synthesizes the arbiter stack for one environment name. Every optional
+ * table prop that gates a function env var (apps, release tables) is supplied
+ * so those conditional vars are exercised rather than skipped.
+ */
+function synthArbiterStack(environment: string): Template {
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  const backendStack = new cdk.Stack(app, "MockBackendStack", {
+    env: { account: "123456789012", region: "us-east-1" },
+  });
+  const agentEventBus = new events.EventBus(backendStack, "AgentEventBus", {
+    eventBusName: `citadel-agents-${environment}`,
+  });
+  const mkTable = (id: string, name: string, pk: string) =>
+    new dynamodb.Table(backendStack, id, {
+      tableName: name,
+      partitionKey: { name: pk, type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+  const agentConfigTable = mkTable(
+    "AgentConfigTable",
+    `citadel-agents-${environment}`,
+    "agentId",
+  );
+  const workflowsTable = mkTable(
+    "WorkflowsTable",
+    `citadel-workflows-${environment}`,
+    "workflowId",
+  );
+  const executionsTable = mkTable(
+    "ExecutionsTable",
+    `citadel-executions-${environment}`,
+    "executionId",
+  );
+  const executionSpecificationsTable = mkTable(
+    "ExecutionSpecificationsTable",
+    `citadel-execution-specifications-${environment}`,
+    "specId",
+  );
+  const appsTable = mkTable(
+    "AppsTable",
+    `citadel-apps-${environment}`,
+    "appId",
+  );
+  const agentReleasesTable = mkTable(
+    "AgentReleasesTable",
+    `citadel-agent-releases-${environment}`,
+    "agentId",
+  );
+  const environmentReleasePointersTable = mkTable(
+    "EnvironmentReleasePointersTable",
+    `citadel-environment-release-pointers-${environment}`,
+    "pointerKey",
+  );
+  const codeBucket = new Bucket(backendStack, "CodeBucket", {
+    bucketName: `citadel-code-${environment}`,
+  });
+  const fanoutFunction = new lambda.Function(backendStack, "FanoutFunction", {
+    runtime: lambda.Runtime.NODEJS_26_X,
+    handler: "workflow-progress-fanout.handler",
+    code: lambda.Code.fromAsset("dist/lambda"),
+    timeout: cdk.Duration.seconds(30),
+  });
+  const appSyncApi = new appsync.GraphqlApi(backendStack, "MockApi", {
+    name: "mock-api",
+    schema: appsync.SchemaFile.fromAsset(
+      path.resolve(__dirname, "../src/schema/schema.graphql"),
+    ),
+  });
+
+  const stack = new ArbiterStack(app, "TestArbiterStack", {
+    environment,
+    env: { account: "123456789012", region: "us-east-1" },
+    agentEventBus,
+    agentConfigTable,
+    codeBucket,
+    workflowsTable,
+    executionsTable,
+    fanoutFunction,
+    appSyncEndpoint: appSyncApi.graphqlUrl,
+    executionSpecificationsTable,
+    appsTable,
+    agentReleasesTable,
+    environmentReleasePointersTable,
+  });
+  return Template.fromStack(stack);
+}
 
 describe("ArbiterStack — handler env-var parity (deployment contract)", () => {
   let template: Template;
+  // A deployed-shaped synth (prod) used to assert security-mode absence.
+  let prodTemplate: Template;
 
   beforeAll(() => {
-    const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
-    const backendStack = new cdk.Stack(app, "MockBackendStack", {
-      env: { account: "123456789012", region: "us-east-1" },
-    });
-    const agentEventBus = new events.EventBus(backendStack, "AgentEventBus", {
-      eventBusName: "citadel-agents-test",
-    });
-    const mkTable = (id: string, name: string, pk: string) =>
-      new dynamodb.Table(backendStack, id, {
-        tableName: name,
-        partitionKey: { name: pk, type: dynamodb.AttributeType.STRING },
-        billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
-        removalPolicy: cdk.RemovalPolicy.DESTROY,
-      });
-    const agentConfigTable = mkTable(
-      "AgentConfigTable",
-      "citadel-agents-test",
-      "agentId",
-    );
-    const workflowsTable = mkTable(
-      "WorkflowsTable",
-      "citadel-workflows-test",
-      "workflowId",
-    );
-    const executionsTable = mkTable(
-      "ExecutionsTable",
-      "citadel-executions-test",
-      "executionId",
-    );
-    const executionSpecificationsTable = mkTable(
-      "ExecutionSpecificationsTable",
-      "citadel-execution-specifications-test",
-      "specId",
-    );
-    const codeBucket = new Bucket(backendStack, "CodeBucket", {
-      bucketName: "citadel-code-test",
-    });
-    const fanoutFunction = new lambda.Function(backendStack, "FanoutFunction", {
-      runtime: lambda.Runtime.NODEJS_26_X,
-      handler: "workflow-progress-fanout.handler",
-      code: lambda.Code.fromAsset("dist/lambda"),
-      timeout: cdk.Duration.seconds(30),
-    });
-    const appSyncApi = new appsync.GraphqlApi(backendStack, "MockApi", {
-      name: "mock-api",
-      schema: appsync.SchemaFile.fromAsset(
-        path.resolve(__dirname, "../src/schema/schema.graphql"),
-      ),
-    });
-
-    const stack = new ArbiterStack(app, "TestArbiterStack", {
-      environment: "test",
-      env: { account: "123456789012", region: "us-east-1" },
-      agentEventBus,
-      agentConfigTable,
-      codeBucket,
-      workflowsTable,
-      executionsTable,
-      fanoutFunction,
-      appSyncEndpoint: appSyncApi.graphqlUrl,
-      executionSpecificationsTable,
-    });
-    template = Template.fromStack(stack);
+    template = synthArbiterStack("test");
+    prodTemplate = synthArbiterStack("prod");
   });
 
   for (const target of TARGETS) {
@@ -337,10 +483,11 @@ describe("ArbiterStack — handler env-var parity (deployment contract)", () => 
       for (const name of read) {
         if (AMBIENT_OR_SUBPROCESS.has(name)) continue;
         if (target.optional.has(name)) continue;
+        if (name in SECURITY_MODE_REQUIRED) continue; // asserted separately
+        if (target.knownGaps && name in target.knownGaps) continue;
         if (target.name === "WorkerAgentWrapper") {
           if (SUBPROCESS_PROVIDED.has(name)) continue;
           if (SUBPROCESS_RESERVED_UNSET.has(name)) continue;
-          if (OPERATOR_OPTIONAL.has(name)) continue;
         }
         if (!provided.has(name)) missing.push(name);
       }
@@ -351,12 +498,92 @@ describe("ArbiterStack — handler env-var parity (deployment contract)", () => 
     });
   }
 
+  test("every known gap is still a real gap (list is not stale)", () => {
+    const stale: string[] = [];
+    for (const target of TARGETS) {
+      if (!target.knownGaps) continue;
+      const read = envVarsRead(target.sources);
+      const provided = functionEnvKeys(template, target.logicalIdPrefix);
+      for (const name of Object.keys(target.knownGaps)) {
+        if (!read.has(name) || provided.has(name)) {
+          stale.push(`${target.name}:${name}`);
+        }
+      }
+    }
+    expect(stale).toEqual([]);
+  });
+
+  describe("security-mode variables (SECURITY_MODE_REQUIRED)", () => {
+    const entries = Object.entries(SECURITY_MODE_REQUIRED);
+
+    test.each(entries)(
+      "%s is still read by each declared reader (list is not stale)",
+      (_name, def) => {
+        for (const reader of def.readers) {
+          expect({
+            reader,
+            reads: envVarsRead([reader]).has(_name),
+          }).toEqual({ reader, reads: true });
+        }
+      },
+    );
+
+    test("every handler whose scanned sources read a security-mode variable is declared for it", () => {
+      const undeclared: string[] = [];
+      for (const target of TARGETS) {
+        const read = envVarsRead(target.sources);
+        for (const [name, def] of entries) {
+          if (read.has(name) && !def.handlers.includes(target.name)) {
+            undeclared.push(`${target.name} reads ${name}`);
+          }
+        }
+      }
+      expect(undeclared).toEqual([]);
+    });
+
+    test("every declared handler is a scanned target and still reads the variable", () => {
+      const problems: string[] = [];
+      for (const [name, def] of entries) {
+        for (const handler of def.handlers) {
+          const target = TARGETS.find((t) => t.name === handler);
+          if (!target) {
+            problems.push(`${name}: ${handler} is not in TARGETS`);
+          } else if (!envVarsRead(target.sources).has(name)) {
+            problems.push(`${name}: ${handler} no longer reads it`);
+          }
+        }
+      }
+      expect(problems).toEqual([]);
+    });
+
+    test.each([
+      ["test", () => template],
+      ["prod", () => prodTemplate],
+    ])(
+      "no synthesized Lambda sets a security-mode variable (%s synth)",
+      (_label, getTemplate) => {
+        const fns = getTemplate().findResources("AWS::Lambda::Function");
+        const offenders: string[] = [];
+        for (const [logicalId, res] of Object.entries(fns)) {
+          const vars =
+            (
+              res as {
+                Properties?: {
+                  Environment?: { Variables?: Record<string, unknown> };
+                };
+              }
+            ).Properties?.Environment?.Variables ?? {};
+          for (const name of Object.keys(SECURITY_MODE_REQUIRED)) {
+            if (name in vars) offenders.push(`${logicalId} sets ${name}`);
+          }
+        }
+        expect(offenders).toEqual([]);
+      },
+    );
+  });
+
   describe("classified agent-process env", () => {
-    const classified = [
-      ...SUBPROCESS_PROVIDED,
-      ...SUBPROCESS_RESERVED_UNSET,
-      ...OPERATOR_OPTIONAL,
-    ];
+    const classified = [...SUBPROCESS_PROVIDED, ...SUBPROCESS_RESERVED_UNSET];
 
     test.each([...SUBPROCESS_PROVIDED])(
       "%s is still set by build_subprocess_env",
