@@ -437,6 +437,39 @@ export class RegistryStack extends cdk.Stack {
         ],
       }),
     );
+    // Same-account import test/probe/describe run under THIS role, and the
+    // Allow grants above are account-wide wildcards. An explicit Deny keeps the
+    // role away from Citadel's own functions and runtimes: every Citadel
+    // resource carries Project=Citadel (bin/app.ts `Tags.of(app)`), and an
+    // explicit Deny wins over any Allow. Operator-owned targets, which do not
+    // carry that tag, stay reachable. Split by service so each statement keeps
+    // its own action family, like the Allow statements.
+    agentImportResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: ["lambda:InvokeFunction"],
+        resources: [`arn:aws:lambda:*:${this.account}:function:*`],
+        conditions: {
+          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+        },
+      }),
+    );
+    agentImportResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: [
+          "bedrock-agentcore:InvokeAgentRuntime",
+          "bedrock:InvokeAgent",
+        ],
+        resources: [
+          `arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`,
+          `arn:aws:bedrock:*:${this.account}:agent-alias/*`,
+        ],
+        conditions: {
+          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+        },
+      }),
+    );
     agentImportResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
