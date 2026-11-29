@@ -55,6 +55,8 @@ import logging
 import os
 import pickle
 import tempfile
+import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -68,6 +70,16 @@ from governance.ledger import LedgerWriteError, write_finding  # noqa: E402
 logger = logging.getLogger(__name__)
 
 SCOPE_WORKER_TOOL_DISPATCH = 'worker-tool-dispatch'
+
+# Scopes the agent subprocess may legitimately report besides the authority
+# unit ids in the parent's own governance snapshot. Literals (not imports)
+# because the sibling modules that define them import this module.
+KNOWN_CHILD_SCOPES = frozenset({
+    SCOPE_WORKER_TOOL_DISPATCH,
+    'worker-tool-handler',
+    'worker-tool-approval',
+    'tool-target-breaker',
+})
 
 FINDINGS_OUTBOX_ENV = 'CITADEL_GOVERNANCE_FINDINGS_OUTBOX'
 SNAPSHOT_SHA256_ENV = 'CITADEL_GOVERNANCE_STATE_SHA256'
@@ -169,23 +181,44 @@ def prepare_governance_snapshot(
         return None
     # Digest of the exact bytes written, kept in the parent. The child
     # refuses any file that does not hash to it (see ``_load_snapshot``).
-    _SNAPSHOT_META[path] = _SnapshotMeta(sha256=hashlib.sha256(payload).hexdigest())
+    _SNAPSHOT_META[path] = _SnapshotMeta(
+        sha256=hashlib.sha256(payload).hexdigest(),
+        scope_ids=_authority_unit_ids(state),
+    )
     return path
 
 
 @dataclass(frozen=True)
 class _SnapshotMeta:
     sha256: str
+    scope_ids: frozenset
 
 
 # Parent-process only: path -> what the parent knew when it wrote the file.
 _SNAPSHOT_META: dict[str, _SnapshotMeta] = {}
 
 
+def _authority_unit_ids(state: Any) -> frozenset:
+    try:
+        return frozenset(
+            u.unit_id for u in (getattr(state, 'authority_units', None) or [])
+            if isinstance(getattr(u, 'unit_id', None), str)
+        )
+    except Exception:  # noqa: BLE001 — no ids means only the fixed scopes pass
+        logger.warning('could not read authority unit ids from snapshot', exc_info=True)
+        return frozenset()
+
+
 def snapshot_sha256(path: str | None) -> str | None:
     """SHA-256 of the snapshot bytes the parent wrote (None if unknown)."""
     meta = _SNAPSHOT_META.get(path or '')
     return meta.sha256 if meta else None
+
+
+def snapshot_scope_ids(path: str | None) -> frozenset:
+    """Authority unit ids the parent saw when it wrote the snapshot."""
+    meta = _SNAPSHOT_META.get(path or '')
+    return meta.scope_ids if meta else frozenset()
 
 
 def remove_governance_snapshot(path: str | None) -> None:
@@ -242,6 +275,96 @@ class OutboxDrainResult:
     written: int = 0
     failed: int = 0
     permit_failures: list[str] = dataclasses.field(default_factory=list)
+    rejected: int = 0
+
+
+@dataclass(frozen=True)
+class OutboxIdentity:
+    """What the parent knows about this dispatch from its own context.
+
+    The drain stamps these onto every ledger row and never copies them from
+    the file, which the agent subprocess can write.
+    """
+
+    workflow_id: str
+    org_id: str = ''
+    agent_id: str = ''
+    run_id: str = ''
+    trace_id: str | None = None
+    eval_run_id: str | None = None
+    node_id: str = ''
+    allowed_scopes: frozenset = frozenset()
+
+
+class OutboxRejected(ValueError):
+    """A line the parent refuses to write (identity mismatch, bad scope)."""
+
+
+_RECENT_SECONDS = 24 * 3600
+
+
+def _valid_uuid(value: Any) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _stamped_finding(record: dict, identity: OutboxIdentity) -> GovernanceFinding:
+    """Build the ledger row from the parent's own context.
+
+    Only decision-specific fields come from the child: scope, decision,
+    target, reason and the contract that was evaluated.
+    """
+    if not isinstance(record, dict):
+        raise OutboxRejected('line is not an object')
+    if record.get('workflowId') != identity.workflow_id:
+        raise OutboxRejected('workflowId disagrees with the dispatch')
+    child_org = record.get('orgId')
+    if child_org not in (None, '') and child_org != (identity.org_id or None):
+        raise OutboxRejected('orgId disagrees with the dispatch')
+    child_agent = record.get('requesting_agent')
+    if identity.agent_id and child_agent not in (None, '', identity.agent_id):
+        raise OutboxRejected('requesting_agent disagrees with the dispatch')
+    child_run = record.get('run_id')
+    if child_run not in (None, '') and child_run != (identity.run_id or None):
+        raise OutboxRejected('run_id disagrees with the dispatch')
+    scope = record.get('scope_evaluated')
+    if not isinstance(scope, str) or not scope or (
+        scope not in KNOWN_CHILD_SCOPES and scope not in identity.allowed_scopes
+    ):
+        raise OutboxRejected('unknown scope')
+    try:
+        decision = ArbitrationDecision(record['decision'])
+    except (KeyError, ValueError) as exc:
+        raise OutboxRejected('unknown decision') from exc
+    target = record.get('target_agent')
+    reason = record.get('reason')
+    if not isinstance(target, str) or not isinstance(reason, str):
+        raise OutboxRejected('target or reason missing')
+    contract = record.get('contract_evaluated')
+    now = time.time()
+    ts = record.get('timestamp')
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or abs(now - float(ts)) > _RECENT_SECONDS:
+        ts = now
+    finding_id = record.get('findingId')
+    return GovernanceFinding(
+        workflow_id=identity.workflow_id,
+        decision=decision,
+        requesting_agent=identity.agent_id or str(child_agent or 'unknown-agent'),
+        target_agent=target,
+        reason=reason,
+        finding_id=finding_id if _valid_uuid(finding_id) else str(uuid.uuid4()),
+        timestamp=float(ts),
+        scope_evaluated=scope,
+        contract_evaluated=contract if isinstance(contract, str) else None,
+        escalation_target=None,
+        residual_authority_denial=False,
+        trace_id=identity.trace_id,
+        run_id=identity.run_id or None,
+        eval_run_id=identity.eval_run_id,
+        org_id=identity.org_id or None,
+    )
 
 
 def _finding_from_record(record: dict) -> GovernanceFinding:
@@ -258,6 +381,7 @@ def drain_findings_outbox(
     *,
     expected_workflow_id: str | None = None,
     write_finding_fn: Callable[[Any], None] | None = None,
+    identity: OutboxIdentity | None = None,
 ) -> OutboxDrainResult:
     """Parent side: write every finding in the outbox to the ledger with the
     worker's own credentials. Never raises; failures are counted and logged.
@@ -265,6 +389,12 @@ def drain_findings_outbox(
     A line that is not a valid finding, or whose ``workflowId`` differs from
     ``expected_workflow_id`` (the file is writable by the agent subprocess),
     is rejected and counted as failed.
+
+    With ``identity`` (the worker always passes it) the ledger row is built
+    from the parent's own context: tenant and identity fields are never
+    copied from the file, a line whose identity fields disagree is dropped
+    and counted (``GovernanceOutboxRejected``), and scopes outside the known
+    set are refused.
     """
     result = OutboxDrainResult()
     if not path:
@@ -292,12 +422,21 @@ def drain_findings_outbox(
             continue
         try:
             record = json.loads(line)
-            if (
-                expected_workflow_id is not None
-                and record.get('workflowId') != expected_workflow_id
-            ):
-                raise ValueError('finding belongs to another workflow')
-            finding = _finding_from_record(record)
+            if identity is not None:
+                finding = _stamped_finding(record, identity)
+            else:
+                if (
+                    expected_workflow_id is not None
+                    and record.get('workflowId') != expected_workflow_id
+                ):
+                    raise ValueError('finding belongs to another workflow')
+                finding = _finding_from_record(record)
+        except OutboxRejected as exc:
+            logger.error('forged or invalid finding in outbox %s dropped: %s', path, exc)
+            result.failed += 1
+            result.rejected += 1
+            result.permit_failures.append('<rejected>')
+            continue
         except Exception:  # noqa: BLE001 — one bad line must not hide the rest
             logger.error('malformed finding in outbox %s; skipped', path, exc_info=True)
             result.failed += 1
@@ -318,8 +457,15 @@ def drain_findings_outbox(
         logger.error('findings outbox %s truncated at %d lines', path, _OUTBOX_MAX_LINES)
         result.failed += len(lines) - _OUTBOX_MAX_LINES
         result.permit_failures.append('<unreadable>')
+    if result.rejected:
+        try:
+            from emf_metrics import METRIC_GOVERNANCE_OUTBOX_REJECTED, emit_count
+            emit_count(METRIC_GOVERNANCE_OUTBOX_REJECTED, result.rejected)
+        except Exception:  # noqa: BLE001 — telemetry never alters the drain outcome
+            logger.warning('GovernanceOutboxRejected metric emit failed', exc_info=True)
     logger.info(
-        'findings outbox drained written=%d failed=%d', result.written, result.failed,
+        'findings outbox drained written=%d failed=%d rejected=%d',
+        result.written, result.failed, result.rejected,
     )
     return result
 

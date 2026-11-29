@@ -1325,6 +1325,32 @@ def _governance_snapshot_sha256(path: str | None) -> str | None:
     return snapshot_sha256(path)
 
 
+def _outbox_identity(msg, org_id: str, snapshot_path: str | None):
+    """What the parent knows about this node dispatch, for stamping ledger rows.
+
+    Everything here comes from the validated dispatch message, the execution
+    row and the parent's own trace context, never from the outbox file.
+    """
+    from constitution_gate import OutboxIdentity, snapshot_scope_ids
+    trace_id = None
+    try:
+        import common.tracing as tracing
+        ctx = tracing.active_trace_context()
+        if ctx and ctx.get('traceId'):
+            trace_id = ctx['traceId']
+    except Exception:  # noqa: BLE001 — trace id is best-effort evidence
+        trace_id = None
+    return OutboxIdentity(
+        workflow_id=msg.execution_id,
+        org_id=org_id or '',
+        agent_id=msg.agent_id,
+        run_id=getattr(msg, 'run_id', None) or '',
+        trace_id=trace_id,
+        node_id=msg.node_id,
+        allowed_scopes=snapshot_scope_ids(snapshot_path),
+    )
+
+
 def _remove_governance_snapshot(path: str | None) -> None:
     if not path:
         return
@@ -1348,7 +1374,9 @@ def _prepare_governance_outbox() -> str | None:
         return None
 
 
-def _drain_governance_outbox(path: str | None, execution_id: str):
+def _drain_governance_outbox(
+    path: str | None, execution_id: str, identity=None,
+):
     """Write the subprocess's queued findings with the worker's own role and
     remove the file. Never raises.
 
@@ -1368,7 +1396,9 @@ def _drain_governance_outbox(path: str | None, execution_id: str):
         }))
         return None
     try:
-        result = drain_findings_outbox(path, expected_workflow_id=execution_id)
+        result = drain_findings_outbox(
+            path, expected_workflow_id=execution_id, identity=identity,
+        )
     except Exception:  # noqa: BLE001 — drain must never mask the dispatch outcome
         print(json.dumps({
             'level': 'ERROR', 'component': 'WorkerWrapper',
@@ -1387,6 +1417,7 @@ def _drain_governance_outbox(path: str | None, execution_id: str):
         'executionId': execution_id,
         'written': result.written,
         'failed': result.failed,
+        'rejected': getattr(result, 'rejected', 0),
     }))
     if result.permit_failures:
         return AgentExecutionError(
@@ -2392,12 +2423,18 @@ def _process_workflow_node(event, message_attributes=None):
                     usage_sink=usage_sink, credential_mode=credential_mode,
                 )
             finally:
+                # Identity is built before the snapshot is removed: the scope
+                # ids the parent saw live with the snapshot's metadata.
+                outbox_identity = _outbox_identity(
+                    msg, node_org_id, governance_snapshot_path,
+                )
                 _remove_governance_snapshot(governance_snapshot_path)
                 # The subprocess queued its constitution findings (it has no
                 # ledger access); write them with the worker's role whether it
                 # succeeded or failed.
                 outbox_error = _drain_governance_outbox(
                     governance_outbox_path, msg.execution_id,
+                    identity=outbox_identity,
                 )
                 _end_invocation_dir()
             if outbox_error is not None:
