@@ -5,7 +5,7 @@ Get Citadel up and running in 5 minutes.
 ## 1. Prerequisites
 
 ```bash
-# Install Node.js 24+
+# Install Node.js 26+
 node --version
 
 # Install AWS CDK

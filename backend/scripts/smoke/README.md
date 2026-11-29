@@ -4,7 +4,7 @@ Headless post-deploy smoke that validates the critical AppSync paths against a l
 
 ## Prerequisites
 
-- Node.js 24+
+- Node.js 26+
 - A deployed Citadel environment with a Cognito user pool client that has `ALLOW_ADMIN_USER_PASSWORD_AUTH` enabled
 - A Cognito user with access to the target project
 - The Echo Demo workflow and a smoke echo tool seeded in the deployment
