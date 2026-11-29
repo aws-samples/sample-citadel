@@ -108,7 +108,7 @@ The Blueprints & Workflows system provides server-side workflow persistence, a r
 │             │                               │                       │
 │  ┌──────────▼───────────┐    ┌──────────────▼───────────────────┐   │
 │  │ Step Runner λ        │    │ Subscription Fan-out λ           │   │
-│  │ (Python 3.14)        │    │ (Node.js 24.x)                   │   │
+│  │ (Python 3.14)        │    │ (Node.js 26.x)                   │   │
 │  └──────────────────────┘    └──────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
