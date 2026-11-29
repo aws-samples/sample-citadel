@@ -181,7 +181,11 @@ describe("Integration Resolver - Unit Tests", () => {
             },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -240,7 +244,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await expect(invoke(event)).rejects.toThrow(
@@ -302,7 +310,11 @@ describe("Integration Resolver - Unit Tests", () => {
             },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -352,7 +364,11 @@ describe("Integration Resolver - Unit Tests", () => {
             },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -404,7 +420,11 @@ describe("Integration Resolver - Unit Tests", () => {
             },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -471,7 +491,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -541,7 +565,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -590,7 +618,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -656,7 +688,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "testIntegration" },
         arguments: { integrationId },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       // This will fail at connection test but we can verify SSM retrieval
@@ -711,7 +747,11 @@ describe("Integration Resolver - Unit Tests", () => {
             },
           },
         },
-        identity: { username: "test-user", "custom:organization": "org-123" },
+        identity: {
+          username: "test-user",
+          "custom:organization": "org-123",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await invoke(event);
@@ -783,7 +823,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "tester", "custom:organization": "org-2lo" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-2lo",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -878,7 +922,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "tester", "custom:organization": "org-3lo" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-3lo",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -939,7 +987,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "tester", "custom:organization": "org-disc" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-disc",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await invoke(event);
@@ -978,7 +1030,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "tester", "custom:organization": "org-api" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-api",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await invoke(event);
@@ -1017,7 +1073,11 @@ describe("Integration Resolver - Unit Tests", () => {
             config: { serverUrl: "https://mcp.example.com" },
           },
         },
-        identity: { username: "tester", "custom:organization": "org-legacy" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-legacy",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await expect(invoke(event)).rejects.toThrow(/grantType/);
@@ -1069,7 +1129,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "connectIntegration" },
         arguments: { integrationId },
-        identity: { username: "tester", "custom:organization": "org-3lo" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-3lo",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -1142,7 +1206,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "tester", "custom:organization": "org-del" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-del",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);
@@ -1229,7 +1297,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "tester", "custom:organization": "org-del" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-del",
+          "cognito:groups": ["architect"],
+        },
       };
 
       await expect(invoke(event)).rejects.toThrow(/EventBridge unreachable/);
@@ -1278,7 +1350,11 @@ describe("Integration Resolver - Unit Tests", () => {
       const event = {
         info: { fieldName: "deleteIntegration" },
         arguments: { integrationId },
-        identity: { username: "tester", "custom:organization": "org-del" },
+        identity: {
+          username: "tester",
+          "custom:organization": "org-del",
+          "cognito:groups": ["architect"],
+        },
       };
 
       const result = await invoke(event);

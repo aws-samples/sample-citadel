@@ -160,7 +160,9 @@ class TestUploadToS3:
             fh.write(b"pass")
             real_path = fh.name
         try:
-            with patch("index.boto3") as mock_boto3:
+            with patch("index.boto3") as mock_boto3, patch(
+                "index._JOB_DIR", os.path.dirname(real_path)
+            ):
                 mock_boto3.client.return_value = mock_s3
                 _sha, s3_key = upload_to_s3(real_path, folder)
         finally:
@@ -189,7 +191,9 @@ class TestUploadToS3:
             fh.write(b"pass")
             real_path = fh.name
         try:
-            with patch("index.boto3") as mock_boto3:
+            with patch("index.boto3") as mock_boto3, patch(
+                "index._JOB_DIR", os.path.dirname(real_path)
+            ):
                 mock_boto3.client.return_value = mock_s3
                 _sha, s3_key = upload_to_s3(real_path, folder)
         finally:

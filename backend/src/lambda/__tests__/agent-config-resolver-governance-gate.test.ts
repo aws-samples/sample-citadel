@@ -133,6 +133,7 @@ const eventWithOrg = {
 };
 
 const importedMeta = (status: "pending" | "attested") => ({
+  citadelKind: "agent",
   categories: [],
   icon: "",
   state: "active",
@@ -164,6 +165,7 @@ const nonImportedRecord = (recordStatus = "PENDING_APPROVAL") => ({
   description: '{"name":"PlainAgent"}',
   status: recordStatus,
   customDescriptorContent: JSON.stringify({
+    citadelKind: "agent",
     categories: [],
     icon: "",
     state: "active",

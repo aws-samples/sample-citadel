@@ -21,6 +21,7 @@ import {
   extractOrgFromEvent,
   isAdminFromEvent,
   assertRowOrg,
+  canCallerSeeRow,
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
@@ -1327,7 +1328,18 @@ async function listAppWorkflows(
     }),
   );
 
-  return result.Responses?.[tableName] || [];
+  // The app's workflowIds list is not proof that each row belongs to the
+  // caller's org (a stale or foreign id may sit in it), so every row is
+  // filtered individually. Admins see all rows; non-admins need a matching
+  // orgId on the row (rows without one are dropped).
+  const rows = (result.Responses?.[tableName] || []) as {
+    orgId?: unknown;
+  }[];
+  const visible: unknown[] = [];
+  for (const row of rows) {
+    if (await canCallerSeeRow(row, event)) visible.push(row);
+  }
+  return visible;
 }
 
 async function emitEvent(eventType: string, detail: unknown): Promise<void> {

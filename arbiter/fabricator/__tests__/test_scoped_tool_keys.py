@@ -102,8 +102,9 @@ def s3_fake():
 
 
 @pytest.fixture()
-def tmp_tool(tmp_path):
-    """Create a temporary .py file with known content."""
+def tmp_tool(tmp_path, monkeypatch):
+    """Create a temporary .py file with known content inside the job dir."""
+    monkeypatch.setattr("index._JOB_DIR", str(tmp_path))
     p = tmp_path / "my_tool.py"
     p.write_text("# tool code\n")
     return str(p)

@@ -153,10 +153,12 @@ function makeEvent(
 const ATTACKER_IDENTITY = {
   sub: "attacker-1",
   "custom:organization": "org-attacker",
+  "cognito:groups": ["architect"],
 };
 const SAME_ORG_IDENTITY = {
   sub: "victim-user",
   "custom:organization": "org-victim",
+  "cognito:groups": ["architect"],
 };
 const ADMIN_IDENTITY = {
   sub: "admin-1",
@@ -373,7 +375,11 @@ describe("createIntegration rejects a foreign/mismatched orgId", () => {
               config: {},
             },
           },
-          { sub: "user-real", "custom:organization": "org-real" },
+          {
+            sub: "user-real",
+            "custom:organization": "org-real",
+            "cognito:groups": ["architect"],
+          },
         ),
       ),
     ).rejects.toThrow(/access denied|org/i);
@@ -398,7 +404,11 @@ describe("createIntegration rejects a foreign/mismatched orgId", () => {
             config: {},
           },
         },
-        { sub: "user-real", "custom:organization": "org-real" },
+        {
+          sub: "user-real",
+          "custom:organization": "org-real",
+          "cognito:groups": ["architect"],
+        },
       ),
     )) as { integrationId: string };
 

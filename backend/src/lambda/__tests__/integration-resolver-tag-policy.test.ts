@@ -24,6 +24,7 @@ jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("org-int-test"),
   isAdminFromEvent: jest.fn().mockReturnValue(false),
   assertRowOrg: jest.fn(),
+  deriveRoles: jest.fn().mockReturnValue(["architect"]),
 }));
 
 // ── mocks: connector-registry ──────────────────────────────────────────
@@ -109,7 +110,11 @@ import { handler } from "../integration-resolver";
 // ── helpers ────────────────────────────────────────────────────────────
 const TEST_ORG = "org-int-test";
 const CALLER_EVENT = {
-  identity: { sub: "user-1", username: "user-1" },
+  identity: {
+    sub: "user-1",
+    username: "user-1",
+    "cognito:groups": ["architect"],
+  },
   info: { fieldName: "createIntegration" },
   arguments: {
     orgId: TEST_ORG,

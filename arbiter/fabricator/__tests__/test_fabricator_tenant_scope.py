@@ -168,7 +168,8 @@ class TestLoadConfigOrgScope:
 class TestUploadToS3ScopedKey:
     """upload_to_s3 must use {folder}/{record_id}/{basename} and return sha256."""
 
-    def test_scoped_key_and_sha256(self, tmp_path):
+    def test_scoped_key_and_sha256(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("index._JOB_DIR", str(tmp_path))
         """S3 key is agents/{record_id}/{basename} and sha256 is correct."""
         from fabrication_context import fabrication_org_id, fabrication_job_id
         # Ensure no ContextVar override.
@@ -197,7 +198,8 @@ class TestUploadToS3ScopedKey:
         assert call_kwargs["Key"] == "agents/rec-123/my_agent.py"
         assert call_kwargs["IfNoneMatch"] == "*"
 
-    def test_no_record_id_uses_flat_key(self, tmp_path):
+    def test_no_record_id_uses_flat_key(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("index._JOB_DIR", str(tmp_path))
         """Without record_id, falls back to legacy flat key."""
         from fabrication_context import fabrication_org_id, fabrication_job_id
         fabrication_org_id.set("")

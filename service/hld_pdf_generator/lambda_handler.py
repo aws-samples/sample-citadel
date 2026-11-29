@@ -67,11 +67,20 @@ def run_pandoc_with_timeout(cmd, env, context=None):
 # xelatex pipeline.  This is defence layer 1 of 4 (see build_pandoc_command).
 PANDOC_INPUT_FORMAT = 'markdown+hard_line_breaks-raw_tex-raw_html-raw_attribute'
 
+# Lua pattern for the only image targets allowed through the filter: the
+# diagrams this job renders itself (see extract_and_render_dot_diagrams).
+# Any other image (remote URL, absolute or relative path, file:// URI) would
+# make pandoc fetch or read it while producing the PDF, so it is replaced by
+# its alt text.  --sandbox does not limit IO during PDF production, so this
+# filter is the control for images.
+IMAGE_ALLOWLIST_LUA_PATTERN = '^diagram_%d+%.svg$'
+
 
 def write_lua_filter(tmp_dir):
     """Write a Lua filter that inserts page breaks before H2 headers and
     strips any raw TeX/HTML blocks that survive the input-format restriction
-    (defence layer 3 — belt-and-suspenders)."""
+    (defence layer 3 — belt-and-suspenders). It also replaces every image
+    outside the diagram allowlist with its alt text."""
     lua_filter = r'''
 -- Defence layer 3: strip raw blocks/inlines regardless of format flags
 function RawBlock(el)
@@ -88,13 +97,21 @@ function RawInline(el)
   return el
 end
 
+-- Only job-rendered diagrams may be embedded; anything else becomes alt text.
+function Image(el)
+  if el.src:match('__IMAGE_ALLOWLIST__') then
+    return el
+  end
+  return el.caption
+end
+
 function Header(el)
   if el.level == 2 then
     return {pandoc.RawBlock('tex', '\\newpage'), el}
   end
   return el
 end
-'''
+'''.replace('__IMAGE_ALLOWLIST__', IMAGE_ALLOWLIST_LUA_PATTERN)
     lua_filter_path = os.path.join(tmp_dir, 'pagebreak.lua')
     with open(lua_filter_path, 'w') as f:
         f.write(lua_filter)
@@ -110,9 +127,13 @@ def build_pandoc_command(md_path, pdf_path, lua_filter_path, resource_dir):
       3. Lua filter strips surviving RawBlock / RawInline nodes.
       4. openin_any / openout_any env vars (see build_pandoc_env) restrict
          TeX file access to the working tree.
+    Additionally, --sandbox limits reader/writer IO to the files named on the
+    command line (blocks include directives), and the Lua filter replaces
+    non-allowlisted images (see IMAGE_ALLOWLIST_LUA_PATTERN).
     """
     return [
         'pandoc',
+        '--sandbox',
         md_path,
         '-o', pdf_path,
         '--pdf-engine=xelatex',

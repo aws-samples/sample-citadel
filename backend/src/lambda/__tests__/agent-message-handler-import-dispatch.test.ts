@@ -137,13 +137,20 @@ function makeEvent(
   } as unknown as Parameters<Handler>[0];
 }
 
-function recordWithInvocation(invocation: Record<string, unknown> | undefined) {
+// The project row served by the Dynamo mock below belongs to PROJECT_ORG.
+const PROJECT_ORG = "test-org";
+
+function recordWithInvocation(
+  invocation: Record<string, unknown> | undefined,
+  orgId: string | null = PROJECT_ORG,
+) {
   const meta: Record<string, unknown> = {
     manifest: {},
     categories: [],
     icon: "",
     state: "active",
   };
+  if (orgId !== null) meta.orgId = orgId;
   if (invocation) meta.invocation = invocation;
   return {
     recordId: "rec-1",
@@ -353,6 +360,120 @@ describe("HTTP_ENDPOINT dispatch", () => {
 
     expect(mockSsmSend).not.toHaveBeenCalled();
     expect(mockAgentCoreSend).not.toHaveBeenCalled();
+  });
+});
+
+describe("tenancy: imported-agent record organisation vs project organisation", () => {
+  const LAMBDA_INVOCATION = {
+    protocol: "LAMBDA_INVOKE",
+    target: "arn:aws:lambda:us-east-1:123456789012:function:imported-agent",
+    auth: { mode: "NONE" },
+    mode: "sync",
+  };
+
+  // Everything that would act on behalf of a tenant: the adapter invoke, the
+  // progress/response writes, and the AppSync publishes (global fetch).
+  const expectNoDispatchSideEffects = () => {
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+    expect(mockSsmSend).not.toHaveBeenCalled();
+    expect(mockAgentCoreSend).not.toHaveBeenCalled();
+    const sentTexts = mockFetch().mock.calls.map((c: unknown[]) =>
+      JSON.stringify(c),
+    );
+    expect(sentTexts.join("\n")).not.toContain("Agent is processing");
+  };
+
+  it("refuses to dispatch to an imported agent record owned by ANOTHER organisation", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(LAMBDA_INVOCATION, "other-org"),
+    );
+
+    await handler(makeEvent());
+
+    expectNoDispatchSideEffects();
+    // Structured refusal is logged with both orgs and the agent id.
+    const logged = errorSpy.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(logged).toContain("import-dispatch: refusing");
+    expect(logged).toContain("other-org");
+    expect(logged).toContain("agent-1");
+    errorSpy.mockRestore();
+  });
+
+  it("dispatches when the record organisation equals the project organisation", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(LAMBDA_INVOCATION, PROJECT_ORG),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockLambdaSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispatches when the record is system-shared (ALL_ORGS sentinel)", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(LAMBDA_INVOCATION, "All Organizations"),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockLambdaSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a record with no orgId (blank is never a wildcard)", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(LAMBDA_INVOCATION, null),
+    );
+
+    await handler(makeEvent());
+
+    expectNoDispatchSideEffects();
+    errorSpy.mockRestore();
+  });
+
+  it("refuses when the project's organisation cannot be determined", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    mockDynamoSend.mockImplementation(async (cmd: unknown) => {
+      const c = cmd as {
+        __cmd?: string;
+        input?: { ProjectionExpression?: string };
+      };
+      if (c.__cmd === "Get" && c.input?.ProjectionExpression === "organization")
+        return { Item: {} };
+      return {};
+    });
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(LAMBDA_INVOCATION, "other-org"),
+    );
+
+    await handler(makeEvent());
+
+    expectNoDispatchSideEffects();
+    errorSpy.mockRestore();
+  });
+
+  it("still falls through to the legacy path for a record with no invocation block, whatever its orgId", async () => {
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(undefined, "other-org"),
+    );
+
+    await handler(makeEvent());
+
+    // Legacy fall-through is untouched by the tenancy check.
+    expect(mockAgentCoreSend).toHaveBeenCalledTimes(1);
   });
 });
 
