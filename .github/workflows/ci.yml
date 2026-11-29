@@ -449,6 +449,43 @@ jobs:
           dockerfile: backend/lib/python-build-image/Dockerfile
           config: .hadolint.yaml
 
+  # ── Container build: a Dockerfile regression must fail the PR, not the deploy ──
+  # Builds the linux/arm64 images (the architecture deployed to AgentCore/Lambda)
+  # natively on an arm64 runner (no QEMU), so a wrong-architecture binary fails
+  # loudly instead of being masked by an x86 host. Runs on pull requests that
+  # touch a service Dockerfile or the image directories, selected by the
+  # changed-files step below.
+  container-build:
+    name: Container Build (arm64)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect container changes
+        id: changes
+        run: |
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          if printf '%s\n' "${changed}" | grep -Eq '^(service/([^/]+/)*Dockerfile[^/]*|service/hld_pdf_generator/|service/agent_intake_single/|\.github/workflows/ci\.yml$)'; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+            echo "No container-affecting changes; skipping image builds."
+          fi
+
+      - name: Build PDF generator image (linux/arm64)
+        if: steps.changes.outputs.run == 'true'
+        run: docker build --platform linux/arm64 -t hld-pdf-generator:ci service/hld_pdf_generator
+
+      - name: Build agent intake image (linux/arm64)
+        if: steps.changes.outputs.run == 'true'
+        run: docker build --platform linux/arm64 -t agent-intake-single:ci service/agent_intake_single
+
   # ── Security scanning ──
   security:
     name: Security Scan

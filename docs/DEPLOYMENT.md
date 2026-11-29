@@ -70,6 +70,8 @@ All CDK commands (`cdk synth`, `cdk deploy`, etc.) will then use Finch for conta
 
 ### Local arm64 Bundling (x86 Linux Hosts)
 
+arm64 is the single build platform for every Citadel image and for the runner-sensitive CI jobs: container images are built with `--platform linux/arm64`, and the CI jobs that build or bundle them run natively on `ubuntu-24.04-arm` runners rather than under QEMU. Pin multi-platform base images by their image index digest, never by a single-platform child manifest digest.
+
 Every Lambda function and layer in Citadel targets arm64 (see `LAMBDA_ARCHITECTURE` in `backend/lib/runtime-constants.ts`). On Apple Silicon Macs this is native and requires no extra setup. On an **x86-64 Linux** host, Docker (or Finch) needs QEMU user-mode emulation registered so it can build arm64 container images.
 
 Register the emulator (not persistent across reboots on most distros):

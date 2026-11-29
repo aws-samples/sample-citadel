@@ -13,7 +13,7 @@ FROM public.ecr.aws/lambda/python:3.15@sha256:ff118eaa5fb0e4a322ae28c5b8a7337f53
 
 # Install system dependencies (arch-independent package names; dnf handles
 # the underlying RPM arch automatically).
-RUN dnf install -y --setopt=install_weak_deps=False \
+RUN dnf install -y --setopt=install_weak_deps=0 \
         wget tar gzip \
         texlive texlive-xetex texlive-collection-fontsrecommended \
         texlive-collection-latexextra \
