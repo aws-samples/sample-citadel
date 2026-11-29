@@ -23,8 +23,12 @@
  */
 import {
   IAMClient,
+  GetPolicyCommand,
+  GetPolicyVersionCommand,
   GetRoleCommand,
   GetRolePolicyCommand,
+  ListAttachedRolePoliciesCommand,
+  ListRolePoliciesCommand,
   type GetRoleCommandOutput,
   type GetRolePolicyCommandOutput,
 } from "@aws-sdk/client-iam";
@@ -339,8 +343,391 @@ export async function fetchTrustPathHop(
 }
 
 // ---------------------------------------------------------------------------
+// Effective-permission inspection (IAM-backed attestation)
+// ---------------------------------------------------------------------------
+//
+// The named `DataStoreAccess` inline policy that fetchTrustPathHop reads is a
+// convention of Citadel-vended roles. An imported agent's execution role is
+// operator-owned and normally has neither that policy nor any single place its
+// permissions live: they are spread over inline policies and attached managed
+// policies. The functions below read ALL of them (read-only IAM calls) and
+// summarise what the role can really do, so the activation auto-attest rests on
+// IAM rather than on the absence of a policy Citadel never expected to find.
+//
+// IAM calls issued (the identity running them needs all of these):
+//   iam:ListRolePolicies, iam:GetRolePolicy,
+//   iam:ListAttachedRolePolicies, iam:GetPolicy, iam:GetPolicyVersion
+// (iam:GetRole is already issued by fetchTrustPathHop.)
+
+/** What a role can do, derived from its inline and attached managed policies. */
+export interface EffectivePermissionsSummary {
+  roleArn: string;
+  /** Inline policy names, in the order IAM returned them. */
+  inlinePolicyNames: string[];
+  /** Attached managed policy ARNs, in the order IAM returned them. */
+  attachedPolicyArns: string[];
+  /** Sorted, de-duplicated actions granted by Allow statements. */
+  allowedActions: string[];
+  /** Sorted, de-duplicated resources granted by Allow statements. */
+  allowedResources: string[];
+  /** Sorted, de-duplicated actions named by Deny statements (never subtracted). */
+  deniedActions: string[];
+  /** Subset of allowedActions that is `*` or a service-wide `<svc>:*`. */
+  wildcardActions: string[];
+  /** True when an Allow statement grants on Resource `*`. */
+  wildcardResources: boolean;
+}
+
+export type TrustPathInspectionErrorKind = "access-denied" | "failed";
+
+/**
+ * Raised when the role's policies cannot be read. `access-denied` means the
+ * identity doing the inspection lacks an IAM read permission (the message names
+ * it); `failed` is any other IAM failure (throttling, network).
+ */
+export class TrustPathInspectionError extends Error {
+  readonly kind: TrustPathInspectionErrorKind;
+  readonly missingAction?: string;
+
+  constructor(
+    message: string,
+    kind: TrustPathInspectionErrorKind,
+    missingAction?: string,
+  ) {
+    super(message);
+    this.name = "TrustPathInspectionError";
+    this.kind = kind;
+    this.missingAction = missingAction;
+  }
+}
+
+const ACCESS_DENIED_NAMES = new Set([
+  "AccessDenied",
+  "AccessDeniedException",
+  "UnauthorizedOperation",
+  "UnauthorizedAccess",
+]);
+
+function isAccessDeniedError(err: unknown): boolean {
+  const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    (typeof e?.name === "string" && ACCESS_DENIED_NAMES.has(e.name)) ||
+    e?.$metadata?.httpStatusCode === 403
+  );
+}
+
+/** Runs one IAM read, translating failures into {@link TrustPathInspectionError}. */
+async function inspectCall<T>(
+  action: string,
+  roleArn: string,
+  call: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    if (err instanceof TrustPathInspectionError) throw err;
+    if (isAccessDeniedError(err)) {
+      throw new TrustPathInspectionError(
+        `Cannot inspect ${roleArn}: the role used for IAM inspection is not allowed ${action}. ` +
+          `Grant it (see docs/AGENT_IMPORT.md, "IAM permissions for trust-path inspection") ` +
+          `or attest the import manually.`,
+        "access-denied",
+        action,
+      );
+    }
+    throw new TrustPathInspectionError(
+      `${action} failed while inspecting ${roleArn}: ${(err as Error)?.message ?? String(err)}`,
+      "failed",
+    );
+  }
+}
+
+/** IAM may URL-encode policy documents; decode only when not already JSON. */
+function decodePolicyDocument(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  return raw.trim().startsWith("{") ? raw : decodeURIComponent(raw);
+}
+
+function asStringList(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  if (Array.isArray(value)) {
+    return value.filter((v): v is string => typeof v === "string");
+  }
+  return [];
+}
+
+interface PolicyAccumulator {
+  allowedActions: Set<string>;
+  allowedResources: Set<string>;
+  deniedActions: Set<string>;
+}
+
+/**
+ * Fold one policy document into the accumulator. Conservative: an Allow with
+ * `NotAction` / `NotResource` grants "everything but X", which is treated as
+ * `*`; Deny statements are recorded but never subtracted from the allowed set.
+ */
+function accumulatePolicyDocument(
+  documentJson: string | undefined,
+  acc: PolicyAccumulator,
+): void {
+  if (!documentJson) return;
+  let doc: unknown;
+  try {
+    doc = JSON.parse(documentJson);
+  } catch {
+    // A policy we cannot parse is a policy we cannot reason about: fail the
+    // inspection rather than silently treating it as granting nothing.
+    throw new TrustPathInspectionError(
+      "A role policy document is not valid JSON",
+      "failed",
+    );
+  }
+  const raw = (doc as { Statement?: unknown })?.Statement;
+  const statements = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const stmt of statements as Array<Record<string, unknown>>) {
+    const effect = typeof stmt?.Effect === "string" ? stmt.Effect : "Allow";
+    if (effect === "Deny") {
+      for (const a of asStringList(stmt.Action)) acc.deniedActions.add(a);
+      continue;
+    }
+    const actions = asStringList(stmt.Action);
+    if (stmt.NotAction !== undefined) actions.push("*");
+    for (const a of actions) acc.allowedActions.add(a);
+    const resources = asStringList(stmt.Resource);
+    if (stmt.NotResource !== undefined) resources.push("*");
+    for (const r of resources) acc.allowedResources.add(r);
+  }
+}
+
+const MAX_INSPECTION_PAGES = 20;
+
+/**
+ * Read every inline and attached managed policy of `roleArn` with the injected
+ * IAM client and summarise the effective permissions. Read-only. Throws
+ * {@link TrustPathInspectionError} when any read fails; callers must treat that
+ * as "could not verify" and never attest.
+ */
+export async function inspectRoleEffectivePermissions(
+  iamClient: IAMClient,
+  roleArn: string,
+): Promise<EffectivePermissionsSummary> {
+  const roleName = roleNameFromArn(roleArn);
+  const acc: PolicyAccumulator = {
+    allowedActions: new Set(),
+    allowedResources: new Set(),
+    deniedActions: new Set(),
+  };
+
+  // Inline policies.
+  const inlinePolicyNames: string[] = [];
+  let marker: string | undefined;
+  for (let page = 0; page < MAX_INSPECTION_PAGES; page++) {
+    const out = await inspectCall("iam:ListRolePolicies", roleArn, () =>
+      iamClient.send(
+        new ListRolePoliciesCommand({ RoleName: roleName, Marker: marker }),
+      ),
+    );
+    inlinePolicyNames.push(...(out.PolicyNames ?? []));
+    if (!out.IsTruncated || !out.Marker) break;
+    marker = out.Marker;
+  }
+  for (const policyName of inlinePolicyNames) {
+    const out = await inspectCall("iam:GetRolePolicy", roleArn, () =>
+      iamClient.send(
+        new GetRolePolicyCommand({
+          RoleName: roleName,
+          PolicyName: policyName,
+        }),
+      ),
+    );
+    accumulatePolicyDocument(decodePolicyDocument(out.PolicyDocument), acc);
+  }
+
+  // Attached managed policies (default version of each).
+  const attachedPolicyArns: string[] = [];
+  marker = undefined;
+  for (let page = 0; page < MAX_INSPECTION_PAGES; page++) {
+    const out = await inspectCall("iam:ListAttachedRolePolicies", roleArn, () =>
+      iamClient.send(
+        new ListAttachedRolePoliciesCommand({
+          RoleName: roleName,
+          Marker: marker,
+        }),
+      ),
+    );
+    for (const p of out.AttachedPolicies ?? []) {
+      if (p.PolicyArn) attachedPolicyArns.push(p.PolicyArn);
+    }
+    if (!out.IsTruncated || !out.Marker) break;
+    marker = out.Marker;
+  }
+  for (const policyArn of attachedPolicyArns) {
+    const policy = await inspectCall("iam:GetPolicy", roleArn, () =>
+      iamClient.send(new GetPolicyCommand({ PolicyArn: policyArn })),
+    );
+    const versionId = policy.Policy?.DefaultVersionId;
+    if (!versionId) {
+      throw new TrustPathInspectionError(
+        `iam:GetPolicy returned no default version for ${policyArn} while inspecting ${roleArn}`,
+        "failed",
+      );
+    }
+    const version = await inspectCall("iam:GetPolicyVersion", roleArn, () =>
+      iamClient.send(
+        new GetPolicyVersionCommand({
+          PolicyArn: policyArn,
+          VersionId: versionId,
+        }),
+      ),
+    );
+    accumulatePolicyDocument(
+      decodePolicyDocument(version.PolicyVersion?.Document),
+      acc,
+    );
+  }
+
+  const allowedActions = [...acc.allowedActions].sort();
+  const allowedResources = [...acc.allowedResources].sort();
+  return {
+    roleArn,
+    inlinePolicyNames,
+    attachedPolicyArns,
+    allowedActions,
+    allowedResources,
+    deniedActions: [...acc.deniedActions].sort(),
+    wildcardActions: allowedActions.filter(isWildcardAction),
+    wildcardResources: allowedResources.includes("*"),
+  };
+}
+
+/**
+ * What the import manifest says the role may do (`manifest.iamPermissions`:
+ * `{ actions?: string[], resources?: string[] }`, IAM-style wildcards allowed).
+ * `declared:false` means the manifest made no claim, which is read as the
+ * implied claim "least privilege, nothing over-broad".
+ */
+export interface ManifestPermissionClaims {
+  declared: boolean;
+  actions: string[];
+  resources: string[];
+}
+
+export function extractManifestPermissionClaims(
+  manifest: unknown,
+): ManifestPermissionClaims {
+  const block =
+    manifest && typeof manifest === "object"
+      ? (manifest as Record<string, unknown>).iamPermissions
+      : undefined;
+  if (!block || typeof block !== "object" || Array.isArray(block)) {
+    return { declared: false, actions: [], resources: [] };
+  }
+  const actions = asStringList((block as Record<string, unknown>).actions);
+  const resources = asStringList((block as Record<string, unknown>).resources);
+  return {
+    declared: actions.length > 0 || resources.length > 0,
+    actions,
+    resources,
+  };
+}
+
+/**
+ * Iterative `*` / `?` glob match (no regex, so operator-supplied patterns
+ * cannot trigger catastrophic backtracking).
+ */
+function globMatches(
+  pattern: string,
+  value: string,
+  ignoreCase: boolean,
+): boolean {
+  const p = ignoreCase ? pattern.toLowerCase() : pattern;
+  const v = ignoreCase ? value.toLowerCase() : value;
+  let pi = 0;
+  let vi = 0;
+  let star = -1;
+  let mark = 0;
+  while (vi < v.length) {
+    if (pi < p.length && (p[pi] === "?" || p[pi] === v[vi])) {
+      pi++;
+      vi++;
+    } else if (pi < p.length && p[pi] === "*") {
+      star = pi++;
+      mark = vi;
+    } else if (star !== -1) {
+      pi = star + 1;
+      vi = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
+}
+
+const MAX_DISCREPANCIES = 50;
+
+/**
+ * Compare the manifest's permission claims with the role's effective
+ * permissions. Returns human-readable discrepancy strings (empty = match).
+ *
+ *   - claims declared: every effective Allow action / resource must be covered
+ *     by a claim pattern, else `undeclared-action|resource: <x>`;
+ *   - claims absent for a dimension: any over-broad effective grant (`*`,
+ *     `<svc>:*`, Resource `*`) contradicts the implied least-privilege claim,
+ *     else `over-broad-action|resource: <x>`.
+ */
+export function compareClaimsToEffective(
+  claims: ManifestPermissionClaims,
+  effective: EffectivePermissionsSummary,
+): string[] {
+  const out: string[] = [];
+
+  if (claims.actions.length > 0) {
+    for (const action of effective.allowedActions) {
+      if (!claims.actions.some((c) => globMatches(c, action, true))) {
+        out.push(`undeclared-action: ${action}`);
+      }
+    }
+  } else {
+    for (const action of effective.wildcardActions) {
+      out.push(`over-broad-action: ${action}`);
+    }
+  }
+
+  if (claims.resources.length > 0) {
+    for (const resource of effective.allowedResources) {
+      if (!claims.resources.some((c) => globMatches(c, resource, false))) {
+        out.push(`undeclared-resource: ${resource}`);
+      }
+    }
+  } else if (effective.wildcardResources) {
+    out.push("over-broad-resource: *");
+  }
+
+  if (out.length > MAX_DISCREPANCIES) {
+    const extra = out.length - MAX_DISCREPANCIES;
+    return [
+      ...out.slice(0, MAX_DISCREPANCIES),
+      `truncated: ${extra} more discrepancies`,
+    ];
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // computeTrustPath — hops + notes + issue-level findings + clean flag
 // ---------------------------------------------------------------------------
+
+/** Outcome of the IAM-backed effective-permission inspection. */
+export interface IamInspectionResult {
+  /** ok: policies read; denied: an IAM read permission is missing; error: other failure. */
+  status: "ok" | "denied" | "error";
+  effective?: EffectivePermissionsSummary;
+  /** Differences between the manifest claims and the effective permissions. */
+  discrepancies: string[];
+  error?: string;
+}
 
 /** Summary returned by {@link computeTrustPath}. */
 export interface TrustPathResult {
@@ -350,6 +737,8 @@ export interface TrustPathResult {
   findings: string[];
   /** True iff there are zero issue-level findings (conservative). */
   clean: boolean;
+  /** Present only when {@link ComputeTrustPathDeps.attestFromIam} was requested. */
+  iam?: IamInspectionResult;
 }
 
 export interface ComputeTrustPathDeps {
@@ -361,6 +750,13 @@ export interface ComputeTrustPathDeps {
   scope?: string;
   /** Inline policy name to inspect (defaults to the citadel convention). */
   inlinePolicyName?: string;
+  /**
+   * Opt in to the IAM-backed attestation: also read every inline and attached
+   * managed policy of the role and compare the effective permissions with the
+   * manifest claims. Off by default so existing callers (datastore roles) issue
+   * no extra IAM calls.
+   */
+  attestFromIam?: { claims?: ManifestPermissionClaims };
 }
 
 /** An action is over-broad when it is `*` or a service-wide `<svc>:*`. */
@@ -453,7 +849,67 @@ export async function computeTrustPath(
     collectHopFindings(cross, findings);
   }
 
-  return { hops, notes, findings, clean: findings.length === 0 };
+  let iam: IamInspectionResult | undefined;
+  if (deps.attestFromIam) {
+    iam = await inspectForAttestation(
+      iamClient,
+      roleArn,
+      primary.roleFound,
+      deps.attestFromIam.claims ?? {
+        declared: false,
+        actions: [],
+        resources: [],
+      },
+      findings,
+    );
+  }
+
+  return {
+    hops,
+    notes,
+    findings,
+    clean: findings.length === 0,
+    ...(iam ? { iam } : {}),
+  };
+}
+
+/**
+ * Run the effective-permission inspection and fold an unreadable role into
+ * `findings` (which forces `clean:false`, so nothing is attested).
+ */
+async function inspectForAttestation(
+  iamClient: IAMClient,
+  roleArn: string,
+  roleFound: boolean,
+  claims: ManifestPermissionClaims,
+  findings: string[],
+): Promise<IamInspectionResult> {
+  if (!roleFound) {
+    // role-not-found is already a finding; there is nothing to read.
+    return { status: "error", discrepancies: [], error: "role-not-found" };
+  }
+  try {
+    const effective = await inspectRoleEffectivePermissions(iamClient, roleArn);
+    return {
+      status: "ok",
+      effective,
+      discrepancies: compareClaimsToEffective(claims, effective),
+    };
+  } catch (err) {
+    const message = (err as Error)?.message ?? String(err);
+    const denied =
+      err instanceof TrustPathInspectionError && err.kind === "access-denied";
+    findings.push(
+      denied
+        ? `iam-inspection-denied: ${message}`
+        : `iam-inspection-failed: ${message}`,
+    );
+    return {
+      status: denied ? "denied" : "error",
+      discrepancies: [],
+      error: message,
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------

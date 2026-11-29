@@ -922,7 +922,10 @@ if (app.node.tryGetContext("nag") !== "false") {
           "GetPolicy/GetPolicyVersion) on an imported agent's operator-supplied " +
           "invocation.roleArn, which is not citadel-prefixed. Scoped to this " +
           "account's role/* and policy/* namespace (account-scoped, not bare *); " +
-          "no write or assume granted. Tracked: AAF-NAG-IAM5-trustpath.",
+          "GetPolicy/GetPolicyVersion additionally cover the AWS-managed " +
+          "policy/* namespace (arn:aws:iam::aws:policy/*) so an attached " +
+          "managed policy can be read; no write or assume granted. " +
+          "Tracked: AAF-NAG-IAM5-trustpath.",
         appliesTo: [
           { regex: "/^Resource::arn:aws:iam::.*:role\\/\\*$/g" },
           { regex: "/^Resource::arn:aws:iam::.*:policy\\/\\*$/g" },

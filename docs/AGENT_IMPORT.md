@@ -497,7 +497,19 @@ governanceAttestation?: {
     clean: boolean;
     findings: string[];
     crossAccount?: boolean;             // true when introspected via the analysis role
+    attestedFrom?: 'iam' | 'manifest';  // what an auto-attest rested on (absent when not attested)
+    discrepancies?: string[];           // manifest claims vs the role's real IAM policies
+    effective?: {                       // effective-permission summary derived from IAM
+      inlinePolicyNames: string[];
+      attachedPolicyArns: string[];
+      allowedActions: string[];
+      allowedResources: string[];
+      wildcardActions: string[];
+      wildcardResources: boolean;
+      truncated?: boolean;
+    };
   };
+  attestedFrom?: 'iam' | 'manifest';    // set alongside attestedBy on an auto-attest
 };
 proposedManifest?: {                    // Tier-3 LLM proposal — UNTRUSTED, human-accept-gated
   manifest?: Record<string, unknown>;   // sanitized proposed body
@@ -665,7 +677,63 @@ Governance (as-built). Every import is recorded and gated through the existing g
 - Authority unit: `grantFabricatorAuthority` grants one authority unit per imported record (best-effort, idempotent).
 - Attestation: import stamps `governanceAttestation = { status:'pending', enforcementMode, authorityRequested, requestedAt }`; the admin/architect `attestAgentImport` mutation advances it to `attested` (recording `attestedBy`/`attestedAt`).
 - Mode-aware activation gate: at the DRAFT→APPROVED transition of an imported, not-yet-attested record, `enforceImportActivationGate` runs. `strict` throws before the APPROVED write; `shadow`/`permissive` emit an `agent.import.activation_gate` "would-block" event and proceed. The governance flag fails open to `permissive`.
-- Lazy IAM trust-path attestation: when an imported, pending record with an `invocation.roleArn` is activated, `computeTrustPath` introspects that role; a clean path auto-attests (`attestedBy:'system:trust-path'`) so activation proceeds in the same request, and the summary is persisted to `governanceAttestation.trustPath`. A **cross-account** role is introspected via the operator-supplied read-only `analysisRoleArn` (externalId-gated, `assumeAnalysisRoleClient`); without one, a manual-attestation finding is recorded and the record stays `pending`.
+- Lazy IAM trust-path attestation: when an imported, pending record with an `invocation.roleArn` is activated, `computeTrustPath` introspects that role and the result decides whether activation auto-attests (`attestedBy:'system:trust-path'`) in the same request. The decision rests on the role's real IAM policies, not on the manifest alone: see [IAM-backed trust-path attestation](#iam-backed-trust-path-attestation). A **cross-account** role is introspected via the operator-supplied read-only `analysisRoleArn` (externalId-gated, `assumeAnalysisRoleClient`); without one, a manual-attestation finding is recorded and the record stays `pending`.
+
+#### IAM-backed trust-path attestation
+
+On activation Citadel reads the agent's execution role (`invocation.roleArn`) and derives what it can really do, then compares that with what the manifest claims.
+
+What is read (read-only, all under the identity that inspects the role):
+
+1. `iam:GetRole`: the trust policy.
+2. `iam:ListRolePolicies` and `iam:GetRolePolicy`: every inline policy.
+3. `iam:ListAttachedRolePolicies`, `iam:GetPolicy` and `iam:GetPolicyVersion`: the default version of every attached managed policy (including AWS-managed ones such as `arn:aws:iam::aws:policy/...`).
+
+The effective Allow actions and resources are summarised and stored on `governanceAttestation.trustPath.effective` (capped at 100 entries each). `Deny` statements are recorded but never subtracted, and `NotAction` / `NotResource` in an Allow count as `*`, so the summary can only over-report access.
+
+Manifest claims. The manifest may carry `iamPermissions: { actions: string[], resources: string[] }` (IAM-style `*` and `?` wildcards, case-insensitive for actions). With claims, every effective action and resource must be covered by a claim, otherwise the discrepancy is `undeclared-action: <x>` or `undeclared-resource: <x>`. Without claims, the implied claim is least privilege: an effective `*`, `<service>:*` or Resource `*` is reported as `over-broad-action` / `over-broad-resource`.
+
+Outcome, by governance enforcement mode (the same `/citadel/governance/enforce/{env}` flag that drives the activation gate):
+
+| IAM inspection | `shadow` / `permissive` | `strict` |
+|---|---|---|
+| Policies match the claims | Auto-attest, `attestedFrom: 'iam'` | Auto-attest, `attestedFrom: 'iam'` |
+| Policies disagree with the claims | Log a warning, emit the `TrustPathAttestMismatch` metric (namespace `Citadel/Resolvers`, dimensions `Environment`, `Mode`), keep the existing outcome: auto-attest with `attestedFrom: 'manifest'` | Emit the metric, refuse the auto-attest, record `attest-refused`; the record stays `pending` and needs `attestAgentImport` |
+| Role unreadable (missing IAM permission, IAM error, role not found) | No attestation, finding `iam-inspection-denied` / `iam-inspection-failed` / `role-not-found` | Same |
+
+`governanceAttestation.attestedFrom` is `'iam'` when the policies matched and `'manifest'` when the attestation went through despite a mismatch (it then rests on the operator's claims). The full list is in `trustPath.discrepancies`. Alarm on `TrustPathAttestMismatch` during the shadow period before moving the flag to `strict`.
+
+IAM permissions required by the inspecting identity:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:ListRolePolicies",
+        "iam:GetRolePolicy",
+        "iam:ListAttachedRolePolicies"
+      ],
+      "Resource": "arn:aws:iam::<target-account>:role/<agent-execution-role>"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iam:GetPolicy", "iam:GetPolicyVersion"],
+      "Resource": [
+        "arn:aws:iam::<target-account>:policy/*",
+        "arn:aws:iam::aws:policy/*"
+      ]
+    }
+  ]
+}
+```
+
+- Same-account roles are read by the platform's `agent-config-resolver` role, which already holds these actions (see `backend/lib/backend-stack.ts`, including the `aws:policy/*` read).
+- Cross-account roles are read through the operator-supplied `analysisRoleArn`. That role must trust Citadel with the external ID and **must carry the permissions above**. If it lacks any of them the inspection fails with a message naming the missing action (for example `not allowed iam:ListAttachedRolePolicies`), nothing is attested, and the record stays `pending` for manual attestation.
+- Scope the analysis role's `Resource` to the agent execution role, not `*`, and grant no write action.
 
 (Interrogation rounds and composition contracts remain project-keyed governance artefacts and are not part of the import path; an import is governed via the ADR + authority unit + attestation + activation gate above.)
 
