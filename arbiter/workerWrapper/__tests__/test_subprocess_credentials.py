@@ -25,6 +25,8 @@ These tests pin the CORRECTED (fail-closed) behavior:
 All AWS (boto3 client construction, subprocess) is mocked; no real network.
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import os
 import sys
@@ -69,7 +71,7 @@ def _run_capture_env(index, scoped_credentials, credential_mode):
     """Invoke run_agent_in_subprocess with subprocess.run mocked; return the
     ``env`` dict that would have been handed to the child subprocess."""
     mock_result = MagicMock(returncode=0, stdout=_success_stdout(), stderr='')
-    with patch('subprocess.run', return_value=mock_result) as mock_run:
+    with patch_subprocess_run(return_value=mock_result) as mock_run:
         index.run_agent_in_subprocess(
             {'taskDetails': 'x'}, scoped_credentials, None,
             raise_on_error=True, credential_mode=credential_mode,
@@ -93,7 +95,7 @@ class TestScopedModeWithoutCredentialsRefusesBeforeSpawn:
         import credential_guard as cg
         with patch.dict('os.environ', {**_ENV, **_AMBIENT_CREDS}):
             index = _fresh_index()
-            with patch('subprocess.run') as mock_run:
+            with patch_subprocess_run() as mock_run:
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, None, None,
@@ -105,7 +107,7 @@ class TestScopedModeWithoutCredentialsRefusesBeforeSpawn:
         import credential_guard as cg
         with patch.dict('os.environ', {**_ENV, **_AMBIENT_CREDS}):
             index = _fresh_index()
-            with patch('subprocess.run') as mock_run:
+            with patch_subprocess_run() as mock_run:
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, {}, None,
@@ -139,7 +141,7 @@ class TestAmbientInheritBranchRemoved:
         import credential_guard as cg
         with patch.dict('os.environ', {**_ENV, **_AMBIENT_CREDS}):
             index = _fresh_index()
-            with patch('subprocess.run'):
+            with patch_subprocess_run():
                 with pytest.raises(cg.CredentialRefusal):
                     index.run_agent_in_subprocess(
                         {'taskDetails': 'x'}, None, None,

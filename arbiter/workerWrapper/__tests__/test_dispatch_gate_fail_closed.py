@@ -20,6 +20,8 @@ ambient-inherit branch stays deleted).
 All AWS (boto3, subprocess) is mocked; no network.
 """
 
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import os
 import sys
@@ -85,7 +87,7 @@ class TestWorkflowNodeGate:
                                   return_value={'config': config}), \
                      patch.object(index, 'load_file_from_s3_into_tmp') as mock_s3, \
                      patch.object(index, '_write_credential_refusal_finding') as mock_ledger, \
-                     patch('subprocess.run') as mock_run:
+                     patch_subprocess_run() as mock_run:
                     if scoped_side_effect is not None:
                         ctx = patch.object(index, 'get_scoped_credentials',
                                            side_effect=scoped_side_effect)
@@ -152,7 +154,7 @@ class TestWorkflowNodeGate:
                                   return_value={'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
                      patch.object(index, 'get_scoped_credentials') as mock_vend, \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result) as mock_run:
+                     patch_subprocess_run(return_value=mock_result) as mock_run:
                     index.process_event(dict(NODE_MESSAGE), {})
         mock_vend.assert_not_called()
         env = mock_run.call_args.kwargs['env']
@@ -171,7 +173,7 @@ class TestWorkflowNodeGate:
                                                            'requiredPermissions': {'integrations': ['i']}}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=creds), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result) as mock_run:
+                     patch_subprocess_run(return_value=mock_result) as mock_run:
                     index.process_event(dict(NODE_MESSAGE), {})
         env = mock_run.call_args.kwargs['env']
         assert env['AWS_ACCESS_KEY_ID'] == 'SCOPED'
@@ -190,7 +192,7 @@ class TestSupervisorGate:
                      patch.object(index, 'load_file_from_s3_into_tmp') as mock_s3, \
                      patch.object(index, 'post_task_complete') as mock_post, \
                      patch.object(index, '_write_credential_refusal_finding') as mock_ledger, \
-                     patch('subprocess.run') as mock_run:
+                     patch_subprocess_run() as mock_run:
                     ctx = (patch.object(index, 'get_scoped_credentials', side_effect=scoped_side_effect)
                            if scoped_side_effect is not None else
                            patch.object(index, 'get_scoped_credentials', return_value=None))
@@ -229,7 +231,7 @@ class TestSupervisorGate:
                                   return_value={'config': {'filename': 'agent.py'}}), \
                      patch.object(index, 'post_task_complete'), \
                      patch.object(index, '_write_credential_refusal_finding'), \
-                     patch('subprocess.run') as mock_run:
+                     patch_subprocess_run() as mock_run:
                     result = index.lambda_handler({'Records': [record]}, {})
         mock_run.assert_not_called()
         assert result == {'batchItemFailures': []}

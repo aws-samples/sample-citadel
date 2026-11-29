@@ -7,6 +7,8 @@ Lambda-owned FacadeSegment (the prior current-segment-first design)
 silently dropped the annotation. annotate_from_carried remains
 unchanged/additive.
 """
+import os as _o, sys as _s; _s.path.insert(0, _o.path.dirname(_o.path.abspath(__file__)))  # noqa: E702
+from _popen_compat import patch_subprocess_run, patch_index_subprocess  # noqa: E402
 import json
 import sys
 from unittest.mock import patch, MagicMock
@@ -59,9 +61,9 @@ def _run_node_dispatch(message, patch_scope=True, patch_annotate_carried=False, 
                 extra_patches.append(patch.object(index, 'annotate_from_carried'))
 
             subprocess_patch = (
-                patch('subprocess.run', side_effect=RuntimeError('boom'))
+                patch_subprocess_run(side_effect=RuntimeError('boom'))
                 if raise_in_agent
-                else patch('subprocess.run', return_value=mock_result)
+                else patch_subprocess_run(return_value=mock_result)
             )
 
             with patch.object(index, 'load_config_from_dynamodb',
@@ -145,7 +147,7 @@ class TestWorkerUsesExecutionTraceScope:
                                   return_value={'config': {'filename': 'agent.py'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result):
+                     patch_subprocess_run(return_value=mock_result):
                     record = {'body': json.dumps(NODE_MESSAGE), 'messageId': 'm1'}
                     result = index.lambda_handler({'Records': [record]}, {})
 
@@ -170,7 +172,7 @@ class TestWorkerUsesExecutionTraceScope:
                                   return_value={'config': {'filename': 'agent.py'}}), \
                      patch.object(index, 'get_scoped_credentials', return_value=None), \
                      patch.object(index, 'load_file_from_s3_into_tmp'), \
-                     patch('subprocess.run', return_value=mock_result), \
+                     patch_subprocess_run(return_value=mock_result), \
                      patch.object(index, 'annotate_from_carried') as mock_annotate_carried:
                     record = {'body': json.dumps(message), 'messageId': 'm1'}
                     index.lambda_handler({'Records': [record]}, {})

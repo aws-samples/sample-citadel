@@ -1,6 +1,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -51,8 +52,17 @@ from credential_guard import (
     NO_REQUIRED_PERMISSIONS,
     VEND_FAILED,
     VEND_REFUSED,
+    ParentHardeningError,
     build_agent_credential_env,
+    harden_parent_process,
 )
+
+# Make this process non-dumpable at import, before any credential is read or
+# any agent child exists: the agent child runs under the same uid and would
+# otherwise read this process's AWS credentials from /proc/<ppid>/environ (or
+# ptrace it). Fails closed (ParentHardeningError aborts module init). It is
+# re-applied immediately before every spawn in ``_spawn_agent_child``.
+harden_parent_process()
 
 # Governed single-tool-run request path (board task 10c3bf48, Slice 1):
 # bundle-sibling module, always co-deployed with index.py (same convention
@@ -1171,6 +1181,58 @@ def _drain_governance_outbox(path: str | None, execution_id: str):
     return None
 
 
+def _kill_process_group(pgid) -> None:
+    """SIGKILL the agent child's whole process group; tolerate it being gone.
+
+    The child is its own session/group leader (``start_new_session=True``), so
+    its pgid equals its pid. The kernel never reuses a pid while a group with
+    that id still has members, so any surviving grandchild is still reachable
+    here; if none survive the group is gone and ``ProcessLookupError`` is
+    expected and ignored.
+    """
+    if not isinstance(pgid, int) or pgid <= 1 or pgid == os.getpgrp():
+        return  # never signal init, an invalid id, or our own group
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # intentional-empty-catch: group already gone, nothing to kill
+
+
+def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
+    """Run the agent child and return a ``subprocess.CompletedProcess``.
+
+    * Re-asserts parent hardening immediately before the spawn. A failure
+      raises ``ParentHardeningError`` and NOTHING is spawned: an agent is
+      never started while this process is dumpable.
+    * The child runs in a new session, and its process group is SIGKILLed in
+      ``finally`` on every exit path (normal exit, timeout, error), so a
+      daemonised grandchild cannot outlive the invocation and linger in the
+      warm execution environment into the next one.
+    * A timeout kills the child, drains its pipes and re-raises
+      ``subprocess.TimeoutExpired``, as ``subprocess.run`` did.
+    """
+    harden_parent_process()
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=child_env,
+        start_new_session=True,
+    )
+    try:
+        try:
+            stdout, stderr = proc.communicate(input=runner_input, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            exc.stdout, exc.stderr = proc.communicate()
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    finally:
+        _kill_process_group(proc.pid)
+
+
 def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, credential_mode: str) -> str:
     """
     Execute the agent code in an isolated subprocess.
@@ -1253,13 +1315,11 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
         'request': request,
     })
 
-    result = subprocess.run(
+    result = _spawn_agent_child(
         [sys.executable, AGENT_RUNNER_PATH],
-        input=runner_input,
-        capture_output=True,
-        text=True,
-        timeout=840, # 14 minutes (Lambda timeout is 15)
-        env=child_env,
+        runner_input,
+        child_env,
+        timeout=840,  # 14 minutes (Lambda timeout is 15)
     )
 
     # Log stderr from the child (agent print statements, errors)
