@@ -119,6 +119,10 @@ const AMBIENT_OR_SUBPROCESS = new Set<string>([
   "AWS_REGION",
   "PATH",
   "_X_AMZN_TRACE_ID",
+  // Set by the Lambda runtime; the worker reads both to confirm it is inside the
+  // function sandbox before sweeping stray processes.
+  "AWS_LAMBDA_FUNCTION_NAME",
+  "LAMBDA_TASK_ROOT",
   // Per-invocation dispatch context the worker sets on the agent SUBPROCESS's
   // env at launch (never a CDK function env var): see workerWrapper subprocess
   // launch. All CITADEL_* + MODEL_OVERRIDE are in this class.

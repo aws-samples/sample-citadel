@@ -5,7 +5,8 @@ the Lambda execution environment is reused. Contract pinned here:
 
 * A grandchild that calls ``setsid()`` escapes the child's process-group kill;
   ``index.sweep_stray_processes`` kills it, before each spawn and after each
-  child exits.
+  child exits. The sweep runs only inside the Lambda sandbox; tests drive it with
+  a fake /proc tree and a recording kill callback, never the real /proc.
 * Agent artefacts (module, snapshot, outbox) live in a fresh 0700
   ``/tmp/citadel-inv-*`` directory that is removed when the dispatch ends.
 * The governance snapshot is unpickled only if it hashes to the digest the
@@ -18,9 +19,8 @@ import json
 import os
 import pickle
 import stat
+import subprocess
 import sys
-import textwrap
-import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -65,8 +65,9 @@ def _index():
 
 @pytest.fixture(autouse=True)
 def _no_lambda_env(monkeypatch):
-    # Outside Lambda the sweep only touches this process's own descendants.
+    # Developer/CI default: not in the function sandbox, so the sweep is inert.
     monkeypatch.delenv('AWS_LAMBDA_FUNCTION_NAME', raising=False)
+    monkeypatch.delenv('LAMBDA_TASK_ROOT', raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -77,91 +78,106 @@ def _remove_invocation_dir():
         idx._end_invocation_dir()
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    try:
-        with open(f'/proc/{pid}/status') as fh:
-            return 'State:\tZ' not in fh.read()
-    except OSError:
-        return False
+class TestStrayProcessSweepGating:
+    """The sweep must never look at, or signal, processes on a dev/CI machine."""
+
+    def test_spawn_sweeps_before_and_after_the_child(self):
+        index = _index()
+        calls = []
+        with patch.object(index, 'sweep_stray_processes',
+                          side_effect=lambda **kw: calls.append('sweep') or 0):
+            real_popen = index.subprocess.Popen
+
+            def _popen(*a, **kw):
+                calls.append('popen')
+                return real_popen(*a, **kw)
+
+            with patch.object(index.subprocess, 'Popen', side_effect=_popen):
+                index._spawn_agent_child(
+                    [sys.executable, '-c', 'pass'], '', dict(os.environ), timeout=20,
+                )
+
+        assert calls == ['sweep', 'popen', 'sweep']
+
+    @pytest.mark.parametrize('env', [
+        {},
+        {'AWS_LAMBDA_FUNCTION_NAME': 'fn'},
+        {'LAMBDA_TASK_ROOT': '/var/task'},
+    ])
+    def test_outside_the_sandbox_the_real_proc_is_never_read(self, env, monkeypatch):
+        index = _index()
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        kill = MagicMock()
+
+        with patch.object(index, '_list_pids', side_effect=AssertionError('read /proc')) as lp, \
+             patch.object(index.os, 'kill', side_effect=AssertionError('os.kill')):
+            assert index.sweep_stray_processes(kill_fn=kill) == 0
+            assert index.sweep_stray_processes(proc_root='/proc', kill_fn=kill) == 0
+            index._capture_stray_baseline()
+
+        lp.assert_not_called()
+        kill.assert_not_called()
+
+    def test_inside_the_sandbox_the_real_proc_is_enumerated(self, monkeypatch):
+        index = _index()
+        monkeypatch.setenv('AWS_LAMBDA_FUNCTION_NAME', 'fn')
+        monkeypatch.setenv('LAMBDA_TASK_ROOT', '/var/task')
+
+        with patch.object(index, '_list_pids', return_value=[]) as lp:
+            assert index.sweep_stray_processes(kill_fn=MagicMock()) == 0
+
+        lp.assert_called_once_with('/proc')
+
+    def test_orphans_are_not_adopted_outside_the_sandbox(self):
+        index = _index()
+        with patch('ctypes.CDLL', side_effect=AssertionError('prctl')):
+            index._adopt_orphans()  # returns before touching libc
+
+    def test_a_fake_tree_without_a_kill_callback_or_allowlist_kills_nothing(self, tmp_path):
+        index = _index()
+        TestStrayProcessSweep._fake_proc(tmp_path, TestStrayProcessSweep._ROWS)
+
+        with patch.object(index.os, 'kill', side_effect=AssertionError('os.kill')):
+            assert index.sweep_stray_processes(
+                proc_root=str(tmp_path), uid=1000, self_pid=900010,
+                baseline=frozenset(), lambda_mode=True,
+            ) == 0
 
 
-def _wait_gone(pid: int, seconds: float = 3.0) -> bool:
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if not _alive(pid):
-            return True
-        time.sleep(0.05)
-    return not _alive(pid)
+class TestStrayProcessSweepOwnChild:
+    """The only real signal a test sends: to a child it spawned, by allowlist."""
 
+    def test_allowlist_limits_the_real_kill_to_the_tests_own_child(self, tmp_path):
+        index = _index()
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+        try:
+            own = child.pid
+            other = own + 1_000_000  # fake pid, in the tree but not allowlisted
+            TestStrayProcessSweep._fake_proc(tmp_path, {
+                1: (0, 0, 'S'),
+                900010: (1000, 1, 'R'),
+                own: (1000, 1, 'S'),
+                other: (1000, 1, 'S'),
+            })
 
-_ESCAPE_SCRIPT = textwrap.dedent('''
-    import os, sys, time
-    pid = os.fork()
-    if pid == 0:
-        os.setsid()                      # leaves the child's process group
-        devnull = os.open(os.devnull, os.O_RDWR)
-        for fd in (0, 1, 2):             # daemonise: release the inherited pipes
-            os.dup2(devnull, fd)
-        with open(sys.argv[1], 'w') as fh:
-            fh.write(str(os.getpid()))
-        time.sleep(60)
-        os._exit(0)
-    for _ in range(200):                 # exit only once the grandchild is up
-        if os.path.exists(sys.argv[1]) and open(sys.argv[1]).read():
-            break
-        time.sleep(0.05)
-''')
+            count = index.sweep_stray_processes(
+                proc_root=str(tmp_path), uid=1000, self_pid=900010,
+                baseline=frozenset(), lambda_mode=True,
+                allowed_pids=frozenset({own}),
+            )
+
+            assert count == 1
+            # The sweep reaps the killed child itself, so the exit status may
+            # already be collected; a live ``sleep 60`` would time out here.
+            assert child.wait(timeout=5) is not None
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 class TestStrayProcessSweep:
-    def _spawn_escaping_grandchild(self, index, tmp_path):
-        pidfile = tmp_path / 'grandchild.pid'
-        index._spawn_agent_child(
-            [sys.executable, '-c', _ESCAPE_SCRIPT, str(pidfile)],
-            '', dict(os.environ), timeout=20,
-        )
-        return int(pidfile.read_text())
-
-    def test_process_group_kill_alone_leaves_a_setsid_grandchild_running(self, tmp_path):
-        index = _index()
-        gpid = None
-        try:
-            with patch.object(index, 'sweep_stray_processes', return_value=0):
-                gpid = self._spawn_escaping_grandchild(index, tmp_path)
-            assert _alive(gpid), 'premise: killpg cannot reach a setsid() grandchild'
-        finally:
-            if gpid and _alive(gpid):
-                os.kill(gpid, 9)
-
-    def test_sweep_kills_a_setsid_grandchild_once_the_child_has_exited(self, tmp_path):
-        index = _index()
-        gpid = None
-        try:
-            gpid = self._spawn_escaping_grandchild(index, tmp_path)
-            assert _wait_gone(gpid), 'a setsid() grandchild survived into the next invocation'
-        finally:
-            if gpid and _alive(gpid):
-                os.kill(gpid, 9)
-
-    def test_sweep_before_a_spawn_kills_a_leftover_from_an_earlier_dispatch(self, tmp_path):
-        index = _index()
-        gpid = None
-        try:
-            with patch.object(index, 'sweep_stray_processes', return_value=0):
-                gpid = self._spawn_escaping_grandchild(index, tmp_path)
-            assert _alive(gpid)
-            index._spawn_agent_child(
-                [sys.executable, '-c', 'pass'], '', dict(os.environ), timeout=20,
-            )
-            assert _wait_gone(gpid)
-        finally:
-            if gpid and _alive(gpid):
-                os.kill(gpid, 9)
-
     @staticmethod
     def _fake_proc(root, rows):
         for pid, (uid, ppid, state) in rows.items():

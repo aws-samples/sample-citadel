@@ -602,7 +602,30 @@ def loaded_module_path() -> str:
 
 
 _PR_SET_CHILD_SUBREAPER = 36
+_REAL_PROC_ROOT = '/proc'
 _stray_baseline: frozenset = frozenset()
+
+
+def _in_lambda_sandbox() -> bool:
+    """True only inside a Lambda execution environment.
+
+    Both variables are set by the Lambda runtime. Requiring both keeps a
+    developer shell or CI job that happens to export one of them from being
+    treated as a disposable sandbox.
+    """
+    return bool(os.environ.get('AWS_LAMBDA_FUNCTION_NAME')) and bool(
+        os.environ.get('LAMBDA_TASK_ROOT'))
+
+
+def _resolve_proc_root(proc_root: str | None) -> str | None:
+    """The /proc tree the stray-process code may read, or None to do nothing.
+
+    The real /proc is only ever read inside the Lambda sandbox. Anywhere else
+    (a laptop, a CI runner) the caller must inject a fake tree.
+    """
+    if proc_root is None or os.path.abspath(proc_root) == _REAL_PROC_ROOT:
+        return _REAL_PROC_ROOT if _in_lambda_sandbox() else None
+    return proc_root
 
 
 def _proc_stat(pid: int, proc_root: str = '/proc'):
@@ -638,9 +661,12 @@ def _list_pids(proc_root: str = '/proc') -> list:
         return []
 
 
-def _capture_stray_baseline(proc_root: str = '/proc') -> None:
+def _capture_stray_baseline(proc_root: str | None = None) -> None:
     """Remember who was running at init (runtime, extensions) so the sweep spares them."""
     global _stray_baseline
+    proc_root = _resolve_proc_root(proc_root)
+    if proc_root is None:
+        return  # not in the function sandbox: never enumerate this machine's processes
     uid = os.getuid()
     found = set()
     for pid in _list_pids(proc_root):
@@ -654,8 +680,10 @@ def _adopt_orphans() -> None:
     """Make this process the reaper of orphaned descendants (best effort).
 
     A grandchild whose parent exits is re-parented here instead of to init, so
-    it stays reachable by the sweep.
+    it stays reachable by the sweep. Only done inside the function sandbox.
     """
+    if not _in_lambda_sandbox():
+        return
     try:
         import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
@@ -678,25 +706,38 @@ def _reap(pid: int) -> None:
 
 
 def sweep_stray_processes(
-    *, proc_root: str = '/proc', uid: int | None = None,
+    *, proc_root: str | None = None, uid: int | None = None,
     self_pid: int | None = None, baseline: frozenset | None = None,
     lambda_mode: bool | None = None, kill_fn=None,
+    allowed_pids: frozenset | None = None,
 ) -> int:
     """SIGKILL processes that must not survive into the next invocation.
 
     Candidates are processes owned by this uid other than this process, its
-    ancestors and pid 1, and not present at init (``_stray_baseline``). In the
-    Lambda sandbox (``AWS_LAMBDA_FUNCTION_NAME``) every such process is ours to
-    kill. Elsewhere other same-uid processes belong to a person, so only this
-    process's descendants are touched. Returns the number killed; never raises.
+    ancestors and pid 1, and not present at init (``_stray_baseline``).
+
+    The sweep runs only inside the Lambda sandbox (``AWS_LAMBDA_FUNCTION_NAME``
+    and ``LAMBDA_TASK_ROOT`` both set), where every such process is ours to
+    kill. Anywhere else it does nothing and never reads the real /proc, because
+    other same-uid processes there belong to a person. A caller (a test) may
+    inject a fake ``proc_root``; then ``kill_fn`` or ``allowed_pids`` is
+    required, and ``allowed_pids`` limits every signal and reap to those pids.
+    Returns the number killed; never raises.
     """
     try:
+        injected = proc_root is not None and os.path.abspath(proc_root) != _REAL_PROC_ROOT
+        proc_root = _resolve_proc_root(proc_root)
+        if proc_root is None:
+            return 0
+        if injected and kill_fn is None and allowed_pids is None:
+            return 0  # a fake tree must never drive os.kill on real pids
         uid = os.getuid() if uid is None else uid
         self_pid = os.getpid() if self_pid is None else self_pid
         baseline = _stray_baseline if baseline is None else baseline
         if lambda_mode is None:
-            lambda_mode = bool(os.environ.get('AWS_LAMBDA_FUNCTION_NAME'))
+            lambda_mode = _in_lambda_sandbox()
         kill = kill_fn or (lambda pid: os.kill(pid, signal.SIGKILL))
+        reap = kill_fn is None  # an injected callback only simulates; nothing to wait on
 
         table = {}
         for pid in _list_pids(proc_root):
@@ -728,8 +769,11 @@ def sweep_stray_processes(
                 continue
             if not lambda_mode and not _descends_from_self(pid):
                 continue
+            if allowed_pids is not None and pid not in allowed_pids:
+                continue
             if state == 'Z':
-                _reap(pid)  # already dead; only the exit status is left to collect
+                if reap:
+                    _reap(pid)  # already dead; only the exit status is left to collect
                 continue
             victims.append(pid)
 
@@ -744,8 +788,9 @@ def sweep_stray_processes(
                 print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
                                   'action': 'stray_process_kill_failed',
                                   'pid': pid, 'error': str(exc)}))
-        for pid in victims:
-            _reap(pid)
+        if reap:
+            for pid in victims:
+                _reap(pid)
         if killed:
             print(json.dumps({
                 'level': 'WARNING', 'component': 'WorkerWrapper',
