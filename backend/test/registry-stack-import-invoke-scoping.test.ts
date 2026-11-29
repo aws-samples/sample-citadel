@@ -20,6 +20,7 @@ import * as appsync from "aws-cdk-lib/aws-appsync";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
+import * as fs from "fs";
 import * as path from "path";
 import { scaffoldBackendAssetDirs } from "./helpers/scaffold-stub-assets";
 
@@ -177,6 +178,63 @@ describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
     expect(assumeStmt).toBeDefined();
     expect(assumeStmt!.Condition).toEqual({
       Null: { "sts:ExternalId": "false" },
+    });
+  });
+
+  // Same-account import runs under this role. The Allow grants above are
+  // account-wide wildcards, so an explicit Deny keeps the role away from
+  // Citadel's own functions and runtimes (every Citadel resource carries
+  // Project=Citadel, see bin/app.ts), whoever the caller is.
+  describe("explicit Deny on platform-tagged resources", () => {
+    const denyStatements = () =>
+      importPolicyStatements.filter((s) => s.Effect === "Deny");
+
+    test("denies lambda:InvokeFunction on resources tagged Project=Citadel", () => {
+      const stmt = denyStatements().find((s) =>
+        actionsOf(s).includes("lambda:InvokeFunction"),
+      );
+      expect(stmt).toBeDefined();
+      expect(stmt!.Condition).toEqual({
+        StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+      });
+    });
+
+    test("denies AgentCore runtime and Bedrock agent invokes on Project=Citadel resources", () => {
+      const stmt = denyStatements().find((s) =>
+        actionsOf(s).includes("bedrock-agentcore:InvokeAgentRuntime"),
+      );
+      expect(stmt).toBeDefined();
+      expect(actionsOf(stmt!)).toEqual(
+        expect.arrayContaining([
+          "bedrock-agentcore:InvokeAgentRuntime",
+          "bedrock:InvokeAgent",
+        ]),
+      );
+      expect(stmt!.Condition).toEqual({
+        StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+      });
+    });
+
+    test("the Allow grants for operator targets are still present", () => {
+      const allows = importPolicyStatements.filter((s) => s.Effect === "Allow");
+      const allowedActions = allows.flatMap(actionsOf);
+      expect(allowedActions).toEqual(
+        expect.arrayContaining([
+          "lambda:InvokeFunction",
+          "bedrock-agentcore:InvokeAgentRuntime",
+          "bedrock:InvokeAgent",
+        ]),
+      );
+    });
+
+    test("the denied tag matches the Project tag the app applies to every stack", () => {
+      const appSource = fs.readFileSync(
+        path.resolve(__dirname, "../bin/app.ts"),
+        "utf8",
+      );
+      expect(appSource).toMatch(
+        /cdk\.Tags\.of\(app\)\.add\("Project",\s*"Citadel"\)/,
+      );
     });
   });
 });

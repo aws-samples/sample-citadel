@@ -687,7 +687,7 @@ export const handler = async (
         requireAuthenticated(event);
         requireDiscoveryRole(event);
         const input = event.arguments?.input;
-        const candidates = await discoverAgents(input);
+        const candidates = await discoverAgents(input, event);
         // Best-effort discovery summary — exactly one event per discovery call.
         const source = isRecord(input)
           ? (asNonEmptyString(input.source) ?? null)
@@ -715,9 +715,18 @@ export const handler = async (
         // Optional CROSS-ACCOUNT describe (US-IMP Phase-2): when a discovery
         // role is supplied, the describe runs in the TARGET account under that
         // assumed READ-ONLY role (externalId-gated); absent ⇒ same-account.
+        const discoveryRoleArn = asNonEmptyString(
+          event.arguments?.discoveryRoleArn,
+        );
+        // An ARN ref is described through AWS APIs; without a cross-account
+        // role that is the platform identity, so admin only. A URL ref makes
+        // no AWS call.
+        if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
+          requireAdminForPlatformIdentity(event, "describeAgentCandidate");
+        }
         return await describeAgentCandidate(
           ref,
-          asNonEmptyString(event.arguments?.discoveryRoleArn),
+          discoveryRoleArn,
           asNonEmptyString(event.arguments?.discoveryExternalId),
         );
       }
@@ -820,6 +829,53 @@ function requireDiscoveryRole(event: ImportAgentEvent): void {
   );
 }
 
+/**
+ * Same-account import test/probe/describe/scan run with THIS Lambda's own
+ * identity (the platform account), which can invoke Citadel's own functions and
+ * runtimes and enumerate its resources. Only the admin tier may use that
+ * identity. An architect must supply a cross-account role (assumed with an
+ * externalId), whose reach is limited to the customer's account.
+ *
+ * A role ARN counts as cross-account only when `ACCOUNT_ID` is known and
+ * differs from the role's account; an unset `ACCOUNT_ID` therefore fails
+ * closed to "same-account".
+ */
+function isSameAccountRole(roleArn: string | undefined): boolean {
+  return !roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID);
+}
+
+/** Protocols that reach the target without any AWS identity (HTTP-style). */
+const NON_AWS_IDENTITY_PROTOCOLS: ReadonlySet<string> = new Set([
+  "HTTP_ENDPOINT",
+  "MCP",
+  "A2A",
+]);
+
+/**
+ * True when invoking `protocol` signs or authorises with the platform's AWS
+ * identity: every AWS-API protocol, SigV4-authenticated HTTP, and any
+ * protocol this check does not recognise (fail closed).
+ */
+function invokeUsesPlatformIdentity(
+  protocol: string | undefined,
+  authMode: string | undefined,
+): boolean {
+  if (!protocol) return false; // nothing is invoked; the caller reports it
+  if (!NON_AWS_IDENTITY_PROTOCOLS.has(protocol)) return true;
+  return authMode === "SIGV4";
+}
+
+/** Throws unless the caller is admin. Used for same-account platform-identity paths. */
+function requireAdminForPlatformIdentity(
+  event: ImportAgentEvent,
+  action: string,
+): void {
+  if (isAdminFromEvent(event)) return;
+  throw new Error(
+    `Unauthorized: ${action} in same-account mode runs under the platform identity and requires the admin role; supply a cross-account role (roleArn and externalId) instead`,
+  );
+}
+
 /** Maps an internal (origin-nested) {@link AgentCandidate} to the flat GraphQL shape. */
 function toFlatCandidate(candidate: AgentCandidate): FlatAgentCandidate {
   const { origin } = candidate;
@@ -888,12 +944,21 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
  * `InvalidSourceRefError` for a missing/unrecognised source or PASTE ref (the
  * handler surfaces it as a clean GraphQL error).
  */
-async function discoverAgents(input: unknown): Promise<FlatAgentCandidate[]> {
+async function discoverAgents(
+  input: unknown,
+  event: ImportAgentEvent,
+): Promise<FlatAgentCandidate[]> {
   const flat = isRecord(input) ? input : {};
   const source = asNonEmptyString(flat.source);
 
   switch (source) {
     case "SCAN": {
+      // A same-account scan lists the PLATFORM account's resources under this
+      // Lambda's identity: admin only. Architects scan through a cross-account
+      // discovery role.
+      if (isSameAccountRole(asNonEmptyString(flat.discoveryRoleArn))) {
+        requireAdminForPlatformIdentity(event, "discoverAgents SCAN");
+      }
       // Cross-account discovery: when discoveryRoleArn is supplied,
       // tagScanDiscover assumes that READ-ONLY role in the TARGET account
       // (externalId-gated) and scans THERE; absent ⇒ same-account scan under
@@ -2284,6 +2349,17 @@ export async function testImportedAgent(
   }
 
   const flat = isRecord(input) ? input : {};
+  // Platform-identity gate (authorization, so it THROWS like the gate above):
+  // without a cross-account invoke role the call would run as this Lambda.
+  if (
+    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    invokeUsesPlatformIdentity(
+      asNonEmptyString(flat.invocationProtocol),
+      asNonEmptyString(flat.invocationAuthMode),
+    )
+  ) {
+    requireAdminForPlatformIdentity(event, "testImportedAgent");
+  }
   const rawSecret = asNonEmptyString(flat.invocationSecret);
   const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
@@ -2455,6 +2531,18 @@ export async function probeAgentCandidate(
     throw new Error("probeAgentCandidate: invocationProtocol is required");
   if (!target)
     throw new Error("probeAgentCandidate: invocationTarget is required");
+
+  // Platform-identity gate: both the static describe and the dry-run invoke
+  // run as this Lambda unless a cross-account invoke role is supplied.
+  if (
+    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    invokeUsesPlatformIdentity(
+      protocol,
+      asNonEmptyString(flat.invocationAuthMode),
+    )
+  ) {
+    requireAdminForPlatformIdentity(event, "probeAgentCandidate");
+  }
 
   const rawSecret = asNonEmptyString(flat.invocationSecret);
   const secretRef = asNonEmptyString(flat.invocationSecretRef);

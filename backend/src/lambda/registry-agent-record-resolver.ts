@@ -37,6 +37,7 @@
  * The full JSON blob is opaque to the Registry SDK; this resolver is the
  * sole reader/writer of the manifest surface.
  */
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import type { AppSyncResolverHandler } from "aws-lambda";
 
 import { getGovernanceEnforce } from "../utils/governance-flag";
@@ -1195,7 +1196,7 @@ export const handler: AppSyncResolverHandler<
 > = async (event) => {
   console.log(
     "Registry agent record resolver event:",
-    JSON.stringify(event, null, 2),
+    JSON.stringify(summarizeAppSyncEvent(event)),
   );
 
   // Clear the invocation-scoped createdByName cache. It exists to dedupe

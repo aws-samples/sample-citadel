@@ -42,6 +42,7 @@ jest.mock("@aws-sdk/client-dynamodb", () => ({
   DynamoDBClient: jest.fn().mockImplementation(() => ({ send: mockDdbSend })),
   CreateTableCommand: jest.fn().mockImplementation((i) => i),
   DescribeTableCommand: jest.fn().mockImplementation((i) => i),
+  ListTagsOfResourceCommand: jest.fn().mockImplementation((i) => i),
   KeyType: { HASH: "HASH", RANGE: "RANGE" },
   ScalarAttributeType: { S: "S" },
   BillingMode: { PAY_PER_REQUEST: "PAY_PER_REQUEST" },
@@ -440,6 +441,37 @@ describe("Property 16: Adapter idempotent provisioning on already-exists", () =>
                 TagSet: [
                   { Key: "citadel:dataStoreId", Value: config.dataStoreId },
                   { Key: "citadel:orgId", Value: config.orgId },
+                ],
+              });
+            } else if (name === "DynamoDBAdapter") {
+              // Conflict handling verifies ownership tags (DescribeTable ->
+              // ListTagsOfResource) and never writes tags to the existing table.
+              mock
+                .mockRejectedValueOnce(err)
+                .mockResolvedValueOnce({
+                  Table: {
+                    TableArn:
+                      "arn:aws:dynamodb:us-east-1:123456789012:table/test-table",
+                  },
+                })
+                .mockResolvedValueOnce({
+                  Tags: [
+                    { Key: "citadel:dataStoreId", Value: config.dataStoreId },
+                    { Key: "citadel:orgId", Value: config.orgId },
+                  ],
+                });
+            } else if (name === "RdsAdapter") {
+              // Same contract for RDS: DescribeDBInstances TagList must name
+              // this datastore; no AddTagsToResource is ever sent.
+              mock.mockRejectedValueOnce(err).mockResolvedValueOnce({
+                DBInstances: [
+                  {
+                    DBInstanceIdentifier: config.dbInstanceIdentifier,
+                    TagList: [
+                      { Key: "citadel:dataStoreId", Value: config.dataStoreId },
+                      { Key: "citadel:orgId", Value: config.orgId },
+                    ],
+                  },
                 ],
               });
             } else {

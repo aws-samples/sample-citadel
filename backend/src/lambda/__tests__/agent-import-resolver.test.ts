@@ -2350,17 +2350,71 @@ describe("handler — discoverAgents authorization", () => {
     expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
   });
 
-  it("allows a caller with role architect (reaches discovery logic)", async () => {
+  it("denies an architect a same-account SCAN (it runs under the platform identity)", async () => {
     mockIsAdminFromEvent.mockReturnValue(false);
     mockHasRoleFromEvent.mockReturnValue(true);
 
-    await expect(handler(scanEvent())).resolves.toEqual([]);
-    expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
-    // The gate must check specifically for the architect role.
-    expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
-      expect.anything(),
-      "architect",
+    await expect(handler(scanEvent())).rejects.toThrow(
+      /requires the admin role/i,
     );
+    expect(mockTagScanDiscover).not.toHaveBeenCalled();
+  });
+
+  it("denies an architect a SCAN whose discovery role is in the platform account", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      mockIsAdminFromEvent.mockReturnValue(false);
+      mockHasRoleFromEvent.mockReturnValue(true);
+      const event = scanEvent();
+      event.arguments.input = {
+        source: "SCAN",
+        discoveryRoleArn: "arn:aws:iam::111122223333:role/Same",
+        discoveryExternalId: "e",
+      } as never;
+      await expect(handler(event)).rejects.toThrow(/requires the admin role/i);
+      expect(mockTagScanDiscover).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("allows an architect a SCAN through a cross-account discovery role", async () => {
+    process.env.ACCOUNT_ID = "111122223333";
+    try {
+      mockIsAdminFromEvent.mockReturnValue(false);
+      mockHasRoleFromEvent.mockReturnValue(true);
+      const event = scanEvent();
+      event.arguments.input = {
+        source: "SCAN",
+        discoveryRoleArn: "arn:aws:iam::999988887777:role/Discovery",
+        discoveryExternalId: "ext-1",
+      } as never;
+      await expect(handler(event)).resolves.toEqual([]);
+      expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);
+      expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
+        expect.anything(),
+        "architect",
+      );
+    } finally {
+      delete process.env.ACCOUNT_ID;
+    }
+  });
+
+  it("allows an architect a PASTE discovery (pure parsing, no AWS call)", async () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    const event = scanEvent();
+    event.arguments.input = {
+      source: "PASTE",
+      ref: "https://agent.example.com/invoke",
+    } as never;
+    mockResolveSourceRef.mockReturnValue({
+      protocol: "HTTP_ENDPOINT",
+      substrate: "http",
+      target: "https://agent.example.com/invoke",
+    });
+    await expect(handler(event)).resolves.toHaveLength(1);
+    expect(mockTagScanDiscover).not.toHaveBeenCalled();
   });
 
   it("denies a caller with role developer (authenticated but neither admin nor architect)", async () => {
@@ -2403,14 +2457,31 @@ describe("handler — describeAgentCandidate authorization", () => {
     expect(mockDescribe).toHaveBeenCalledTimes(1);
   });
 
-  it("allows a caller with role architect (reaches the protocol adapter)", async () => {
+  it("denies an architect a same-account describe of an ARN (platform identity)", async () => {
     mockIsAdminFromEvent.mockReturnValue(false);
     mockHasRoleFromEvent.mockReturnValue(true);
 
-    await expect(handler(describeEvent())).resolves.toBe(
-      JSON.stringify({ name: "pay" }),
+    await expect(handler(describeEvent())).rejects.toThrow(
+      /requires the admin role/i,
     );
-    expect(mockDescribe).toHaveBeenCalledTimes(1);
+    expect(mockDescribe).not.toHaveBeenCalled();
+  });
+
+  it("allows an architect to describe a plain URL ref (no AWS API call)", async () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    mockResolveSourceRef.mockReturnValue({
+      protocol: "HTTP_ENDPOINT",
+      substrate: "http",
+      target: "https://agent.example.com/invoke",
+    });
+
+    await expect(
+      handler({
+        ...describeEvent(),
+        arguments: { ref: "https://agent.example.com/invoke" },
+      }),
+    ).resolves.toBe(JSON.stringify({ name: "pay" }));
     expect(mockHasRoleFromEvent).toHaveBeenCalledWith(
       expect.anything(),
       "architect",

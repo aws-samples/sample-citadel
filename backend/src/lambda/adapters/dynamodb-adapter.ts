@@ -3,7 +3,7 @@ import {
   CreateTableCommand,
   DeleteTableCommand,
   DescribeTableCommand,
-  TagResourceCommand,
+  ListTagsOfResourceCommand,
   KeyType,
   ScalarAttributeType,
   BillingMode,
@@ -26,6 +26,16 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  OwnershipTag,
+  ResourceOwnershipError,
+  emitOwnershipRefused,
+  isPlatformResourceName,
+  isSafeResourceName,
+  resourceNameFromArn,
+  tagsMatchDatastore,
+  tagsMatchOrg,
+} from "./resource-ownership";
 
 export class DynamoDBAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -57,7 +67,7 @@ export class DynamoDBAdapter implements ConnectorAdapter {
 
   /**
    * Continuum C3 (PR-2): control-plane provisioning (CreateTable/
-   * DeleteTable/DescribeTable/TagResource) runs under the
+   * DeleteTable/DescribeTable/ListTagsOfResource) runs under the
    * datastore-resolver Lambda's directly-granted, tag/region-constrained
    * permissions — NOT under the scoped citadel-ds-<id> role, which is
    * minted connect-only post-provision. Named so the ambient-client guard
@@ -65,6 +75,85 @@ export class DynamoDBAdapter implements ConnectorAdapter {
    */
   private platformProvisionClient(): DynamoDBClient {
     return new DynamoDBClient({});
+  }
+
+  private refuse(operation: string): never {
+    emitOwnershipRefused("DynamoDB", operation);
+    throw new ResourceOwnershipError("table");
+  }
+
+  /**
+   * Read a table's tags with the platform client. DescribeTable resolves the
+   * real ARN (the ARN recorded on the datastore uses placeholder account and
+   * region values), then ListTagsOfResource is paged to completion. Any
+   * failure (AccessDenied on an untagged or foreign table, throttling, ...)
+   * propagates so callers fail closed.
+   */
+  private async readTableTags(
+    client: DynamoDBClient,
+    tableName: string,
+  ): Promise<OwnershipTag[]> {
+    const described = await client.send(
+      new DescribeTableCommand({ TableName: tableName }),
+    );
+    const arn = described.Table?.TableArn;
+    if (!arn) {
+      throw new ResourceOwnershipError("table");
+    }
+    const tags: OwnershipTag[] = [];
+    let nextToken: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const response = await client.send(
+        new ListTagsOfResourceCommand({
+          ResourceArn: arn,
+          NextToken: nextToken,
+        }),
+      );
+      tags.push(...(response.Tags ?? []));
+      nextToken = response.NextToken;
+      if (!nextToken) return tags;
+    }
+    throw new ResourceOwnershipError("table");
+  }
+
+  /**
+   * Ownership preflight, run with the platform role BEFORE any IAM role is
+   * minted (see datastore-resolver createDataStore / connectDataStore).
+   *
+   * - Names that are not plain table names (wildcards, ARNs, path segments)
+   *   and the platform namespace `citadel-*` are always refused.
+   * - CONNECT_EXISTING additionally requires the table to carry the
+   *   `citadel:orgId` tag of the caller's organisation. Citadel stamps that
+   *   tag on tables it creates; for a table Citadel did not create, an
+   *   operator applies it to opt the table in. Untagged, foreign-tagged and
+   *   unreadable tables are refused.
+   * - CREATE_NEW needs no AWS call here; provision() refuses name conflicts.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: { dataStoreId: string; orgId: string; provisionMode?: string },
+  ): Promise<void> {
+    const tableName = config.tableName;
+    const isCreate = ctx.provisionMode === "CREATE_NEW";
+
+    if (tableName === undefined && isCreate) return; // provision() rejects
+    if (!isSafeResourceName(tableName) || isPlatformResourceName(tableName)) {
+      this.refuse("preflight");
+    }
+    if (isCreate) return;
+
+    let tags: OwnershipTag[];
+    try {
+      tags = await this.readTableTags(
+        this.platformProvisionClient(),
+        tableName,
+      );
+    } catch {
+      this.refuse("preflight");
+    }
+    if (!tagsMatchOrg(tags, ctx.orgId)) {
+      this.refuse("preflight");
+    }
   }
 
   requiredPolicies(
@@ -88,7 +177,7 @@ export class DynamoDBAdapter implements ConnectorAdapter {
             "dynamodb:CreateTable",
             "dynamodb:DeleteTable",
             "dynamodb:DescribeTable",
-            "dynamodb:TagResource",
+            "dynamodb:ListTagsOfResource",
           ],
           resources: ["*"],
         },
@@ -120,7 +209,8 @@ export class DynamoDBAdapter implements ConnectorAdapter {
     // Continuum C3 (PR-2): dataStoreId + orgId are required so the table
     // can be tagged at create. Tags back the `aws:ResourceTag` condition
     // that bounds the platform role's DeleteTable grant to citadel-managed
-    // tables (backend-stack.ts), and future ownership checks.
+    // tables (backend-stack.ts) and the ownership checks in deprovision()
+    // and preflight().
     const dataStoreId = config.dataStoreId as string | undefined;
     const orgId = config.orgId as string | undefined;
     if (!dataStoreId || !orgId) {
@@ -159,23 +249,29 @@ export class DynamoDBAdapter implements ConnectorAdapter {
     } catch (error) {
       const err = error as SdkError;
       if (err.name === "ResourceInUseException") {
-        // Idempotent success — table already exists. Ensure it carries the
-        // ownership tags (e.g. a retry after a partial prior failure).
+        // A table with this name already exists. Never write tags to it: that
+        // would let a tenant adopt (and later delete) someone else's table.
+        // Accept only a table that ALREADY carries this datastore's tags
+        // (an idempotent retry of our own create).
+        let ownedByThisDatastore = false;
         try {
-          const tableArn = `arn:aws:dynamodb:${config.region ?? "us-east-1"}:${config.accountId ?? "000000000000"}:table/${tableName}`;
-          await client.send(
-            new TagResourceCommand({
-              ResourceArn: tableArn,
-              Tags: [
-                { Key: "citadel:orgId", Value: orgId },
-                { Key: "citadel:dataStoreId", Value: dataStoreId },
-                { Key: "ManagedBy", Value: "citadel" },
-              ],
-            }),
+          ownedByThisDatastore = tagsMatchDatastore(
+            await this.readTableTags(client, tableName as string),
+            dataStoreId,
+            orgId,
           );
-        } catch {
-          // Tagging a pre-existing table is best-effort; idempotent
-          // re-provision must not fail because of it.
+        } catch (readError) {
+          console.warn(
+            "DynamoDBAdapter.provision: could not read tags of existing table",
+            (readError as SdkError).name,
+          );
+        }
+        if (!ownedByThisDatastore) {
+          emitOwnershipRefused("DynamoDB", "provision-conflict");
+          throw new ProvisioningError(
+            `Failed to create table ${tableName}: the table name is not available`,
+            err,
+          );
         }
       } else if (
         err.name === "AccessDenied" ||
@@ -248,12 +344,58 @@ export class DynamoDBAdapter implements ConnectorAdapter {
     // No-op: disconnecting from DynamoDB doesn't require cleanup
   }
 
+  /**
+   * Deletes the table backing a CREATE_NEW datastore.
+   *
+   * `config` is tenant-editable JSON, so it is NOT trusted to name the
+   * victim. The resolver overwrites `dataStoreId` and `orgId` from the
+   * datastore record and passes the ARN recorded when the table was created
+   * as `recordedResourceArn`. Before deleting, this requires:
+   *   1. config.tableName equals the table name recorded at creation, and
+   *   2. the table's tags name this datastore (citadel:dataStoreId) and this
+   *      organisation (citadel:orgId).
+   * Anything else (including unreadable tags) is refused and nothing is
+   * deleted. IAM only requires that a citadel:dataStoreId tag exists, so this
+   * comparison is the control that stops cross-tenant deletes.
+   */
   async deprovision(
     config: Record<string, unknown>,
     _credentials?: Record<string, unknown>,
   ): Promise<void> {
+    const tableName = config.tableName;
+    const dataStoreId = config.dataStoreId;
+    const orgId = config.orgId;
+    const recordedName = resourceNameFromArn(
+      config.recordedResourceArn,
+      "table/",
+    );
+
+    if (
+      !isSafeResourceName(tableName) ||
+      typeof dataStoreId !== "string" ||
+      typeof orgId !== "string" ||
+      !dataStoreId ||
+      !orgId ||
+      recordedName === undefined ||
+      recordedName !== tableName
+    ) {
+      this.refuse("deprovision");
+    }
+
     const client = this.platformProvisionClient();
-    const tableName = config.tableName as string | undefined;
+
+    let tags: OwnershipTag[];
+    try {
+      tags = await this.readTableTags(client, tableName);
+    } catch (error) {
+      if ((error as SdkError).name === "ResourceNotFoundException") {
+        return; // Already gone
+      }
+      this.refuse("deprovision");
+    }
+    if (!tagsMatchDatastore(tags, dataStoreId, orgId)) {
+      this.refuse("deprovision");
+    }
 
     try {
       await client.send(new DeleteTableCommand({ TableName: tableName }));

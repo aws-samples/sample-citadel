@@ -359,6 +359,60 @@ describe("execspec-resolver", () => {
       ).rejects.toThrow(/conditional/i);
     });
 
+    test("re-approving an APPROVED spec → Invalid status transition; no write, no event", async () => {
+      const approved = existingSpec({
+        status: "APPROVED",
+        version: 3,
+        approvedAt: "2026-04-30T00:00:00.000Z",
+        approvedBy: "user-first-approver",
+      });
+      ddbMock.on(GetCommand).resolves({ Item: approved });
+      ddbMock.on(UpdateCommand).resolves({ Attributes: approved });
+
+      const auth = authContextFor("architect");
+      await expect(
+        approveExecutionSpecification("spec-1", auth),
+      ).rejects.toThrow(/Invalid status transition.*APPROVED.*APPROVED/);
+
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    });
+
+    test("approve write is conditional on the status read (guards a concurrent approval)", async () => {
+      const pending = existingSpec({ status: "PENDING_REVIEW", version: 2 });
+      ddbMock.on(GetCommand).resolves({ Item: pending });
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: { ...pending, status: "APPROVED", version: 3 },
+      });
+
+      await approveExecutionSpecification(
+        "spec-1",
+        authContextFor("architect"),
+      );
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ConditionExpression).toBe(
+        "#version = :currentVersion AND #status = :currentStatus",
+      );
+      expect(input.ExpressionAttributeValues?.[":currentStatus"]).toBe(
+        "PENDING_REVIEW",
+      );
+      expect(input.ExpressionAttributeNames?.["#status"]).toBe("status");
+    });
+
+    test("lost race: status already APPROVED at write time → ConditionalCheckFailedException, no event", async () => {
+      const pending = existingSpec({ status: "PENDING_REVIEW", version: 2 });
+      ddbMock.on(GetCommand).resolves({ Item: pending });
+      const ccf = new Error("The conditional request failed");
+      ccf.name = "ConditionalCheckFailedException";
+      ddbMock.on(UpdateCommand).rejects(ccf);
+
+      await expect(
+        approveExecutionSpecification("spec-1", authContextFor("architect")),
+      ).rejects.toThrow(/conditional/i);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    });
+
     test("approving a DRAFT directly (architect fast-path) → APPROVED allowed by matrix", async () => {
       // EXECSPEC_TRANSITIONS.actions.approve permits ['PENDING_REVIEW','DRAFT'].
       const draft = existingSpec({ status: "DRAFT", version: 1 });

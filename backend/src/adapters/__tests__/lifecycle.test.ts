@@ -11,6 +11,7 @@ import {
   INTEGRATION_TRANSITIONS,
   PROJECT_TRANSITIONS,
   REGISTRY_TRANSITIONS,
+  EXECSPEC_TRANSITIONS,
   PreTransitionContext,
 } from "../lifecycle";
 
@@ -289,6 +290,40 @@ describe("REGISTRY_TRANSITIONS", () => {
       if (lifecycle.isValidTransition(from, to)) {
         expect(() => lifecycle.validateTransition(from, to)).not.toThrow();
       }
+    });
+  });
+
+  describe("validateStrictTransition", () => {
+    const lifecycle = new LifecycleManager(EXECSPEC_TRANSITIONS);
+
+    test("PENDING_REVIEW -> APPROVED is allowed", () => {
+      expect(() =>
+        lifecycle.validateStrictTransition("PENDING_REVIEW", "APPROVED"),
+      ).not.toThrow();
+    });
+
+    test("APPROVED -> APPROVED is rejected (same-state not idempotent)", () => {
+      expect(() =>
+        lifecycle.validateStrictTransition("APPROVED", "APPROVED"),
+      ).toThrow(/Invalid status transition: APPROVED → APPROVED/);
+    });
+
+    test("DRAFT -> APPROVED is rejected (not in the matrix)", () => {
+      expect(() =>
+        lifecycle.validateStrictTransition("DRAFT", "APPROVED"),
+      ).toThrow(/Invalid status transition/);
+    });
+
+    test("unknown current status is rejected", () => {
+      expect(() =>
+        lifecycle.validateStrictTransition("BOGUS", "APPROVED"),
+      ).toThrow(/Invalid status transition/);
+    });
+
+    test("validateTransition still treats same-state as idempotent", () => {
+      expect(() =>
+        lifecycle.validateTransition("APPROVED", "APPROVED"),
+      ).not.toThrow();
     });
   });
 });

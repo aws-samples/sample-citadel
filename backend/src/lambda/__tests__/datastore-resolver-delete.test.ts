@@ -135,7 +135,11 @@ describe("deleteDataStore - infrastructure cleanup", () => {
     // Continuum C3 (PR-2): deprovision runs on the platform path — no
     // scoped credentials are dispatched for the destructive Delete* call.
     expect(mockAdapter.deprovision).toHaveBeenCalledWith(
-      { bucketName: "my-bucket" },
+      expect.objectContaining({
+        bucketName: "my-bucket",
+        dataStoreId: "ds-123",
+        orgId: "org-test",
+      }),
       undefined,
     );
   });

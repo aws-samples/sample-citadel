@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import {
   EventBridgeClient,
   PutEventsCommand,
@@ -102,7 +103,7 @@ function requireArchitectOrAdmin(
 }
 
 export const handler = async (event: TaskRunnerEvent) => {
-  console.log("Event:", JSON.stringify(event, null, 2));
+  console.log("Event:", JSON.stringify(summarizeAppSyncEvent(event)));
 
   const fieldName = event.info.fieldName;
 

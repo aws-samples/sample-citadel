@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { AppSyncResolverEvent } from "aws-lambda";
 
 export interface AgentChatterInput {
@@ -21,7 +22,10 @@ export interface AgentChatterMessage {
 export const handler = async (
   event: AppSyncResolverEvent<{ input: AgentChatterInput }>,
 ): Promise<AgentChatterMessage> => {
-  console.log("Chatter resolver event:", JSON.stringify(event, null, 2));
+  console.log(
+    "Chatter resolver event:",
+    JSON.stringify(summarizeAppSyncEvent(event)),
+  );
 
   const { input } = event.arguments;
 

@@ -1,3 +1,4 @@
+import { summarizeAppSyncEvent } from "../utils/redact-auth";
 import { AppSyncResolverEvent, AppSyncResolverHandler } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -143,7 +144,10 @@ function normaliseArchetype<T extends Partial<Project> | null | undefined>(
 export const handler: AppSyncResolverHandler<HandlerArgs, unknown> = async (
   event,
 ) => {
-  console.log("Project resolver event:", JSON.stringify(event, null, 2));
+  console.log(
+    "Project resolver event:",
+    JSON.stringify(summarizeAppSyncEvent(event)),
+  );
 
   const { info, arguments: args, identity } = event;
   const fieldName = info.fieldName;
