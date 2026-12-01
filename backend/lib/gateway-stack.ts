@@ -21,6 +21,12 @@ export interface GatewayStackProps extends cdk.StackProps {
   agentConfigTable: dynamodb.ITable;
   /** Tag-policy enforcement: read-only access to the organisations table. */
   organisationTable: dynamodb.ITable;
+  /**
+   * Read-only here: the publish handler loads the app's sourceProjectId
+   * project and emits intake.progress.updated only when it belongs to the
+   * same organisation as the app.
+   */
+  projectsTable: dynamodb.ITable;
 }
 
 export class GatewayStack extends cdk.Stack {
@@ -113,6 +119,8 @@ export class GatewayStack extends cdk.Stack {
         AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
         // Tag-policy enforcement: reads the caller's organisation policy row.
         ORGANIZATIONS_TABLE: props.organisationTable.tableName,
+        // sourceProjectId org check before emitting intake.progress.updated.
+        PROJECTS_TABLE: props.projectsTable.tableName,
         // publishApp writes an 'app-publish-approval' ledger row.
         // Deterministic name: the table is ArbiterStack-owned, which is
         // instantiated after this stack (a construct reference would be a
@@ -171,6 +179,14 @@ export class GatewayStack extends cdk.Stack {
     props.agentConfigTable.grantReadData(this.publishHandler);
     // Tag-policy enforcement: read-only access to the organisations table.
     props.organisationTable.grantReadData(this.publishHandler);
+    // GetItem-only: single keyed project lookup for the org-match check.
+    this.publishHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.projectsTable.tableArn],
+      }),
+    );
 
     // --- Publish Handler: API Gateway management permissions ---
     this.publishHandler.addToRolePolicy(

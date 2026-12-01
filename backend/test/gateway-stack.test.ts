@@ -64,6 +64,13 @@ function createTestStack(): { stack: GatewayStack; template: Template } {
     },
   );
 
+  const projectsTable = new dynamodb.Table(helperStack, "ProjectsTable", {
+    tableName: "citadel-projects-test",
+    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: cdk.RemovalPolicy.DESTROY,
+  });
+
   const stack = new GatewayStack(app, "TestGatewayStack", {
     env: { account: "123456789012", region: "us-east-1" },
     environment: "test",
@@ -72,6 +79,7 @@ function createTestStack(): { stack: GatewayStack; template: Template } {
     idempotencyTable,
     agentConfigTable,
     organisationTable,
+    projectsTable,
   });
 
   const template = Template.fromStack(stack);
@@ -142,6 +150,35 @@ describe("GatewayStack — Shared Lambda Functions (Task 1.1)", () => {
         }),
       },
     });
+  });
+
+  // The publish handler loads the app's sourceProjectId project and emits
+  // intake.progress.updated only on an org match; unset, the lookup cannot
+  // run and the emit is skipped.
+  test("AppPublishHandler has PROJECTS_TABLE and a GetItem-only grant on the projects table", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "app-publish-handler.handler",
+      Environment: {
+        Variables: Match.objectLike({ PROJECTS_TABLE: Match.anyValue() }),
+      },
+    });
+    const policies = template.findResources("AWS::IAM::Policy");
+    const lambdas = template.findResources("AWS::Lambda::Function");
+    const handlerLogicalId = Object.keys(lambdas).find(
+      (k) => lambdas[k].Properties?.Handler === "app-publish-handler.handler",
+    );
+    const roleRef =
+      lambdas[handlerLogicalId!].Properties.Role?.["Fn::GetAtt"]?.[0];
+    const projectStmts = (Object.values(policies) as CfnPolicyResourceLike[])
+      .filter((p) => (p.Properties?.Roles ?? []).some((r) => r.Ref === roleRef))
+      .flatMap((p) => p.Properties?.PolicyDocument?.Statement ?? [])
+      .filter((s) =>
+        JSON.stringify(s.Resource ?? "").includes("ProjectsTable"),
+      );
+    expect(projectStmts.length).toBeGreaterThan(0);
+    for (const s of projectStmts) {
+      expect(s.Action).toBe("dynamodb:GetItem");
+    }
   });
 
   // --- Owner-gate registry wiring (finding 13a58234; SSM-resolved per

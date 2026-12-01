@@ -77,6 +77,10 @@ import { v4 as uuidv4 } from "uuid";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
 import { getUserId } from "../utils/appsync";
+import {
+  assertProjectAccess,
+  ProjectAccessDeniedError,
+} from "../utils/project-access";
 import { isSystemOrg } from "../utils/org-constants";
 import {
   isAdminFromEvent,
@@ -1607,6 +1611,34 @@ export async function findAppBySourceProjectId(
   return null;
 }
 
+/**
+ * Tenant fence for the caller-supplied `sourceProjectId` (createApp /
+ * updateApp). The id is persisted on the app and later drives an
+ * `intake.progress.updated` emission at publish, so it must reference a
+ * project the caller's organisation owns — otherwise one tenant could write
+ * another organisation's project progress. Reuses the shared
+ * `assertProjectAccess` gate (fail closed: missing project, missing table,
+ * lookup failure, or org mismatch all deny). A denial is surfaced in the
+ * resolver's usual `UnauthorizedError:` shape; the message is identical for
+ * "not found" and "other org" so it cannot be used to probe project ids.
+ */
+async function assertSourceProjectInCallerOrg(
+  sourceProjectId: string,
+  userId: string,
+  event: unknown,
+): Promise<void> {
+  try {
+    await assertProjectAccess(sourceProjectId, userId, event);
+  } catch (err) {
+    if (err instanceof ProjectAccessDeniedError) {
+      throw new Error(
+        "UnauthorizedError: sourceProjectId does not reference a project in the caller's organization",
+      );
+    }
+    throw err;
+  }
+}
+
 // Exported for reuse by intake-orchestration-resolver (IAM-only intake
 // mutations delegate to this core so app-creation governance — registry
 // record, #META mirror, fabricator authority grant, app.created event —
@@ -1641,6 +1673,16 @@ export async function createApp(
       );
     }
     resolvedOrgId = callerOrgId;
+
+    // Only on the AppSync path: the intake path (no event) derives
+    // sourceProjectId server-side from the session, so it is trusted.
+    if (input.sourceProjectId) {
+      await assertSourceProjectInCallerOrg(
+        input.sourceProjectId,
+        userId,
+        event,
+      );
+    }
   }
 
   // The AgentCore Registry API requires description length >= 1. The Import
@@ -1794,6 +1836,12 @@ async function updateApp(
     throw new Error(
       "ValidationError: orgId cannot be changed on an existing app",
     );
+  }
+
+  // sourceProjectId must reference a project in the caller's organisation —
+  // checked before any write (see assertSourceProjectInCallerOrg).
+  if (input.sourceProjectId) {
+    await assertSourceProjectInCallerOrg(input.sourceProjectId, userId, event);
   }
 
   const existingVersion = existingManifest.version ?? 1;

@@ -154,6 +154,7 @@ const registryStack = new RegistryStack(
     userPool: backendStack.userPool,
     adrsTable: backendStack.adrsTable,
     organisationTable: backendStack.organisationTable,
+    projectsTable: backendStack.projectsTable,
   },
 );
 registryStack.addStackDependency(backendStack);
@@ -519,6 +520,7 @@ const gatewayStack = new GatewayStack(app, `citadel-gateway-${environment}`, {
   idempotencyTable: backendStack.idempotencyTable,
   agentConfigTable: backendStack.agentConfigTable,
   organisationTable: backendStack.organisationTable,
+  projectsTable: backendStack.projectsTable,
 });
 
 // Telemetry stack has already been instantiated above (before FrontendStack)

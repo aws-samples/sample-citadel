@@ -111,6 +111,7 @@ describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
         "OrganisationTable",
         "citadel-organisations-test",
       ),
+      projectsTable: makeTable("ProjectsTable", "citadel-projects-test"),
     });
 
     const template = Template.fromStack(stack);

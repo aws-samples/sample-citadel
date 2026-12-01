@@ -156,6 +156,13 @@ function createFixture(app: cdk.App) {
     },
   );
 
+  const projectsTable = new dynamodb.Table(backendStack, "ProjectsTable", {
+    tableName: "citadel-projects-test",
+    partitionKey: { name: "id", type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: cdk.RemovalPolicy.DESTROY,
+  });
+
   const userPool = new cognito.UserPool(backendStack, "UserPool", {
     userPoolName: "citadel-test-pool",
   });
@@ -170,6 +177,7 @@ function createFixture(app: cdk.App) {
     idempotencyTable,
     adrsTable,
     organisationTable,
+    projectsTable,
     userPool,
   };
 }
@@ -440,6 +448,43 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
       Handler: "registry-agent-record-resolver.handler",
       FunctionName: "citadel-registry-agent-record-resolver-test",
     });
+  });
+
+  // createApp/updateApp call assertProjectAccess on a caller-supplied
+  // sourceProjectId; it reads PROJECTS_TABLE and fails closed when unset.
+  test("registry-agent-record-resolver has PROJECTS_TABLE and a GetItem-only grant on the projects table", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "registry-agent-record-resolver.handler",
+      Environment: {
+        Variables: Match.objectLike({ PROJECTS_TABLE: Match.anyValue() }),
+      },
+    });
+    const fns = template.findResources("AWS::Lambda::Function", {
+      Properties: Match.objectLike({
+        Handler: "registry-agent-record-resolver.handler",
+      }),
+    });
+    const roleRef = (Object.values(fns)[0] as CfnLambdaFunctionResource)
+      .Properties?.Role?.["Fn::GetAtt"]?.[0];
+    const policies = template.findResources("AWS::IAM::Policy");
+    const projectStmts = Object.values(policies)
+      .filter((p) =>
+        JSON.stringify((p as CfnIamPolicyResource).Properties?.Roles).includes(
+          roleRef,
+        ),
+      )
+      .flatMap(
+        (p) =>
+          (p as CfnIamPolicyResource).Properties?.PolicyDocument?.Statement ??
+          [],
+      )
+      .filter((s) =>
+        JSON.stringify(s.Resource ?? "").includes("ProjectsTable"),
+      );
+    expect(projectStmts.length).toBeGreaterThan(0);
+    for (const s of projectStmts) {
+      expect(s.Action).toBe("dynamodb:GetItem");
+    }
   });
 
   test("registry-agent-record-resolver role grants ssm:GetParameter on the governance enforcement parameters", () => {

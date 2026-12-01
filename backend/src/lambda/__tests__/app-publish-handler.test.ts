@@ -24,6 +24,7 @@ import {
 } from "@aws-sdk/client-cloudwatch-logs";
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   QueryCommand,
   UpdateCommand,
   PutCommand,
@@ -1143,8 +1144,18 @@ describe("publishApp intake progress-on-publish", () => {
       environment: "dev",
       authorizerFnArn: "arn:aws:lambda:us-east-1:123:function:auth",
       region: "us-east-1",
+      projectsTable: "citadel-projects-test",
     };
   });
+
+  /** Seeds the Projects-table row the publish handler loads for the org check. */
+  function seedProject(id: string, organization: string | undefined) {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-projects-test", Key: { id } })
+      .resolves({
+        Item: { id, owner: "someone", ...(organization && { organization }) },
+      });
+  }
 
   function seedPublishableApp(metadataOverrides: Partial<AppMetadata> = {}) {
     ddbMock.on(QueryCommand).resolves({
@@ -1174,6 +1185,7 @@ describe("publishApp intake progress-on-publish", () => {
 
   test("emits implementation=100 intake progress event when the app carries a sourceProjectId", async () => {
     seedPublishableApp({ sourceProjectId: "proj-42" });
+    seedProject("proj-42", PUBLISH_APP_ORG);
 
     await publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps);
 
@@ -1186,6 +1198,76 @@ describe("publishApp intake progress-on-publish", () => {
       phase: "implementation",
       completionPercentage: 100,
     });
+  });
+
+  test("skips the intake progress event when the source project belongs to another organisation", async () => {
+    seedPublishableApp({ sourceProjectId: "proj-other" });
+    seedProject("proj-other", "org-2");
+
+    const result = await publishApp(
+      "app-1",
+      "user-1",
+      OWNER_EVENT,
+      defaultDeps,
+    );
+
+    expect(findIntakeProgressEntries()).toHaveLength(0);
+    // The publish itself is unaffected.
+    expect(result.app.status).toBe("PUBLISHED");
+  });
+
+  test("logs a warning with ids only when it skips the emit on org mismatch", async () => {
+    seedPublishableApp({ sourceProjectId: "proj-other" });
+    seedProject("proj-other", "org-2");
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      await publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps);
+
+      const call = warn.mock.calls.find((c) =>
+        String(c[0]).includes("intake progress skipped"),
+      );
+      expect(call).toBeDefined();
+      expect(call![1]).toEqual({
+        appId: "app-1",
+        sourceProjectId: "proj-other",
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("skips the intake progress event when the source project does not exist (fail closed)", async () => {
+    seedPublishableApp({ sourceProjectId: "proj-ghost" });
+    ddbMock.on(GetCommand).resolves({});
+
+    await publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps);
+
+    expect(findIntakeProgressEntries()).toHaveLength(0);
+  });
+
+  test("skips the intake progress event when the source project carries no organisation (fail closed)", async () => {
+    seedPublishableApp({ sourceProjectId: "proj-legacy" });
+    seedProject("proj-legacy", undefined);
+
+    await publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps);
+
+    expect(findIntakeProgressEntries()).toHaveLength(0);
+  });
+
+  test("skips the intake progress event when the project lookup fails (best-effort, fail closed)", async () => {
+    seedPublishableApp({ sourceProjectId: "proj-42" });
+    ddbMock.on(GetCommand).rejects(new Error("DynamoDB unavailable"));
+
+    const result = await publishApp(
+      "app-1",
+      "user-1",
+      OWNER_EVENT,
+      defaultDeps,
+    );
+
+    expect(result.app.status).toBe("PUBLISHED");
+    expect(findIntakeProgressEntries()).toHaveLength(0);
   });
 
   test("emits NO intake progress event when the app has no sourceProjectId linkage (backward compatible)", async () => {
@@ -1202,6 +1284,7 @@ describe("publishApp intake progress-on-publish", () => {
 
   test("publish still succeeds when the progress emission fails (best-effort)", async () => {
     seedPublishableApp({ sourceProjectId: "proj-42" });
+    seedProject("proj-42", PUBLISH_APP_ORG);
     ebMock
       .on(PutEventsCommand)
       .callsFake((input: { Entries?: Array<{ Source?: string }> }) => {
