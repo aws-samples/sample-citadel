@@ -22,6 +22,8 @@
  * org/user values):
  *   - partial-top-level-identity        exactly one of orgId/createdBy present
  *   - top-level-differs-from-manifest   both present, manifest disagrees
+ *   - non-draft-status                  the registry record's status is not
+ *                                       DRAFT (or is unknown); see below
  *   - import-marker-present             top-level origin, invocation or
  *                                       governanceAttestation (imported
  *                                       agent shape; Citadel never stamps
@@ -39,11 +41,16 @@
  * before each write it re-reads the registry record and the #META row and
  * refuses unless both still match what was planned.
  *
- * CAUTION: the registry treats an UpdateRegistryRecord on a non-DRAFT
- * record as a content edit and may demote it to DRAFT (decision df5c0472).
- * The planned set shows each record's registryStatus, and a write that
- * changes the status is logged as STATUS-CHANGED and counted. Review the
- * dry-run output for non-DRAFT records before using --apply.
+ * Non-DRAFT apps are never written. The registry treats an
+ * UpdateRegistryRecord on a non-DRAFT record as a content edit and may demote
+ * it to DRAFT (decision df5c0472), and there is no status-preserving write
+ * path. This follows backfill-citadel-kind.ts (reports non-DRAFT records,
+ * does not rewrite them) and backfill-record-org.ts (writes registry records
+ * only when DRAFT). Each non-DRAFT candidate is refused with
+ * `non-draft-status`, listed in the plan with its registryStatus, counted as
+ * refused (so the exit code is 1) and left untouched. Apps that need the
+ * fields must be handled outside this script. As a backstop, a write that
+ * still changes the status is logged as STATUS-CHANGED and counted.
  *
  * Usage:
  *   npx ts-node --project tsconfig.scripts.json \
@@ -51,8 +58,9 @@
  *     --registry-id <id> --apps-table <table> [--region <r>] \
  *     [--dry-run] [--apply] [--delay-ms 250]
  *
- * --dry-run (default): scans, prints the planned set and a summary; no writes.
- * --apply:             stamps the planned set.
+ * --dry-run (default): scans, prints the planned set, the refused non-DRAFT
+ *                      apps and a summary; no writes.
+ * --apply:             stamps the planned set (DRAFT apps only).
  *
  * Exit code: 1 when any record was refused or any error occurred, else 0.
  * Idempotent: a stamped record is skipped on the next run.
@@ -72,7 +80,8 @@ import { resolveRegionOrExit } from "./lib/resolve-region";
 // ---------------------------------------------------------------------------
 
 const USAGE =
-  "Usage: --registry-id <id> --apps-table <table> [--region <r>] [--apply] [--dry-run] [--delay-ms <n>]";
+  "Usage: --registry-id <id> --apps-table <table> [--region <r>] [--apply] [--dry-run] [--delay-ms <n>]\n" +
+  "Only DRAFT apps are stamped; non-DRAFT apps are left untouched and reported as refused (non-draft-status).";
 
 const KNOWN_FLAGS = new Set([
   "--registry-id",
@@ -138,6 +147,7 @@ export type RefusalReason =
   | "partial-top-level-identity"
   | "top-level-differs-from-manifest"
   | "import-marker-present"
+  | "non-draft-status"
   | "manifest-identity-missing"
   | "meta-row-missing"
   | "meta-differs-from-manifest"
@@ -146,7 +156,7 @@ export type RefusalReason =
 export type AppRecordPlan =
   | { action: "skip-non-app" }
   | { action: "skip-already-stamped" }
-  | { action: "refuse"; reason: RefusalReason }
+  | { action: "refuse"; reason: RefusalReason; status?: string }
   | { action: "stamp"; orgId: string; createdBy: string };
 
 /** Result of the record-only checks, before the #META row is consulted. */
@@ -184,7 +194,7 @@ function parseDescriptorObject(content: string): Json | null {
  * AppsTable. Lets the runner skip the #META read for non-candidates.
  */
 function evaluateRecord(
-  record: Pick<RegistryRecord, "customDescriptorContent">,
+  record: Pick<RegistryRecord, "customDescriptorContent" | "status">,
 ): RecordEvaluation {
   // Explicit kind only. extractCitadelKind never infers from shape and
   // returns undefined for malformed JSON.
@@ -230,6 +240,15 @@ function evaluateRecord(
   ) {
     return { action: "refuse", reason: "manifest-identity-missing" };
   }
+  // Only DRAFT records may be rewritten: a content edit can demote any other
+  // status to DRAFT. A missing status is treated as unknown, not DRAFT.
+  if (record.status !== "DRAFT") {
+    return {
+      action: "refuse",
+      reason: "non-draft-status",
+      status: record.status || "UNKNOWN",
+    };
+  }
   return {
     action: "needs-meta",
     orgId: manifest.orgId,
@@ -260,7 +279,7 @@ function checkMeta(
  * AppsTable #META row (null/undefined when absent). Pure: no I/O, no logging.
  */
 export function planAppRecord(
-  record: Pick<RegistryRecord, "customDescriptorContent">,
+  record: Pick<RegistryRecord, "customDescriptorContent" | "status">,
   metaRow: Json | null | undefined,
 ): AppRecordPlan {
   const ev = evaluateRecord(record);
@@ -337,11 +356,15 @@ function refuse(
   summary: BackfillSummary,
   appId: string,
   reason: RefusalReason,
+  status?: string,
 ): void {
   summary.refused++;
   summary.refusedByReason[reason] = (summary.refusedByReason[reason] ?? 0) + 1;
-  // Id and reason code only: never echo org/user values.
-  console.error(`[REFUSED] appId=${appId} reason=${reason}`);
+  // Id, reason code and (for non-draft-status) the registry status only:
+  // never echo org/user values.
+  console.error(
+    `[REFUSED] appId=${appId} reason=${reason}${status ? ` registryStatus=${status}` : ""}`,
+  );
 }
 
 async function getMetaRow(
@@ -391,6 +414,7 @@ export async function runBackfillAppRecordIdentity(
   summary.errors += read.errors;
 
   const planned: PlannedStamp[] = [];
+  const refusedNonDraft: { appId: string; status: string }[] = [];
   // Apps are normally in `agents`, but the reader classifies by shape, so a
   // record with an explicit app kind and no manifest lands in `tools`.
   for (const record of [...read.agents, ...read.tools]) {
@@ -408,7 +432,10 @@ export async function runBackfillAppRecordIdentity(
       continue;
     }
     if (ev.action === "refuse") {
-      refuse(summary, appId, ev.reason);
+      refuse(summary, appId, ev.reason, ev.status);
+      if (ev.reason === "non-draft-status") {
+        refusedNonDraft.push({ appId, status: ev.status ?? "UNKNOWN" });
+      }
       continue;
     }
 
@@ -432,7 +459,7 @@ export async function runBackfillAppRecordIdentity(
         appId,
         orgId: plan.orgId,
         createdBy: plan.createdBy,
-        registryStatus: record.status ?? "",
+        registryStatus: record.status as string,
         content,
       });
     }
@@ -444,6 +471,15 @@ export async function runBackfillAppRecordIdentity(
   for (const p of planned) {
     console.log(
       `[plan] appId=${p.appId} orgId=${p.orgId} createdBy=${p.createdBy} registryStatus=${p.registryStatus}`,
+    );
+  }
+
+  console.log(
+    `--- Refused, not written (non-DRAFT): ${refusedNonDraft.length} ---`,
+  );
+  for (const r of refusedNonDraft) {
+    console.log(
+      `[plan] appId=${r.appId} refused reason=non-draft-status registryStatus=${r.status}`,
     );
   }
 

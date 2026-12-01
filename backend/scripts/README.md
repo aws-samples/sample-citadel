@@ -87,9 +87,16 @@ preserved. The planned set (appId, orgId, createdBy, registryStatus) is printed
 before any write, and the record and `#META` row are re-read and compared right
 before each write.
 
-The registry can demote a non-DRAFT record to DRAFT on a content edit. Check the
-`registryStatus` column of the dry-run plan before `--apply`; a write that
-changes the status is logged as `STATUS-CHANGED`.
+**Only DRAFT apps are stamped.** The registry can demote a non-DRAFT record to
+DRAFT on a content edit, and there is no status-preserving write path. As in
+`backfill-citadel-kind.ts` (reports non-DRAFT records, does not rewrite them) and
+`backfill-record-org.ts` (writes registry records only when DRAFT), a non-DRAFT
+app (or one with no status) is refused with reason `non-draft-status`: it is
+listed in the plan with its `registryStatus`, counted as refused (exit code 1),
+and left untouched. A record that leaves DRAFT between the scan and the write is
+refused as `changed-since-plan`. Such apps need their identity fields set by
+another route. A write that still changes a record's status is logged as
+`STATUS-CHANGED`.
 
 ```bash
 # Dry-run (default): prints the planned set and counts, writes nothing

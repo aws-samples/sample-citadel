@@ -242,6 +242,13 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--apps-table", "t"])).toThrow("exit:1");
   });
 
+  it("usage text says only DRAFT apps are stamped and non-DRAFT apps are left untouched", () => {
+    expect(() => parseArgs(["--apps-table", "t"])).toThrow("exit:1");
+    const usage = errLines.join("\n");
+    expect(usage).toContain("Usage:");
+    expect(usage).toMatch(/non-DRAFT apps are left untouched/);
+  });
+
   it("exits 1 when --apps-table is missing", () => {
     expect(() => parseArgs(["--registry-id", "r"])).toThrow("exit:1");
   });
@@ -424,6 +431,59 @@ describe("planAppRecord", () => {
       action: "refuse",
       reason: "meta-differs-from-manifest",
     });
+  });
+
+  it.each([["APPROVED"], ["PENDING_APPROVAL"], ["REJECTED"], ["DEPRECATED"]])(
+    "refuses a %s app with non-draft-status and carries the status",
+    (status) => {
+      expect(
+        planAppRecord(rec("app-1", appDescriptor(), status), metaRow("app-1")),
+      ).toEqual({
+        action: "refuse",
+        reason: "non-draft-status",
+        status,
+      });
+    },
+  );
+
+  it("refuses a record with no status as non-draft-status (UNKNOWN)", () => {
+    const r = rec("app-1", appDescriptor());
+    delete (r as Partial<FakeRecord>).status;
+    expect(planAppRecord(r, metaRow("app-1"))).toEqual({
+      action: "refuse",
+      reason: "non-draft-status",
+      status: "UNKNOWN",
+    });
+  });
+
+  it("applies the status check without consulting #META", () => {
+    expect(
+      planAppRecord(rec("app-1", appDescriptor(), "APPROVED"), null),
+    ).toMatchObject({ reason: "non-draft-status" });
+  });
+
+  it("still skips a non-DRAFT already-stamped app and a non-DRAFT non-app", () => {
+    expect(
+      planAppRecord(
+        rec("a", appDescriptor({ orgId: ORG, createdBy: USER }), "APPROVED"),
+        null,
+      ),
+    ).toEqual({ action: "skip-already-stamped" });
+    expect(
+      planAppRecord(
+        rec("a", appDescriptor({ citadelKind: "agent" }), "APPROVED"),
+        null,
+      ),
+    ).toEqual({ action: "skip-non-app" });
+  });
+
+  it("keeps the specific refusal for a non-DRAFT app that also has an import marker", () => {
+    expect(
+      planAppRecord(
+        rec("a", appDescriptor({ origin: { x: 1 } }), "APPROVED"),
+        metaRow("a"),
+      ),
+    ).toEqual({ action: "refuse", reason: "import-marker-present" });
   });
 
   it("checks import markers before manifest and #META", () => {
@@ -877,9 +937,9 @@ describe("runBackfillAppRecordIdentity", () => {
     });
   });
 
-  it("warns, with ids and statuses only, when a write moves the record out of its previous registry status", async () => {
-    seed([rec("app-1", appDescriptor(), "APPROVED")]);
-    statusAfterUpdate = "DRAFT";
+  it("warns, with ids and statuses only, when a write moves a DRAFT record to a different registry status", async () => {
+    seed([rec("app-1", appDescriptor(), "DRAFT")]);
+    statusAfterUpdate = "REJECTED";
 
     const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
 
@@ -888,18 +948,18 @@ describe("runBackfillAppRecordIdentity", () => {
       .split("\n")
       .find((l) => l.includes("STATUS-CHANGED"));
     expect(warn).toContain("appId=app-1");
-    expect(warn).toContain("APPROVED");
     expect(warn).toContain("DRAFT");
+    expect(warn).toContain("REJECTED");
     expect(warn).not.toContain(ORG);
     expect(warn).not.toContain(USER);
   });
 
-  it("shows each planned record's registry status so non-DRAFT records are visible before apply", async () => {
-    seed([rec("app-1", appDescriptor(), "APPROVED")]);
+  it("shows each planned record's registry status", async () => {
+    seed([rec("app-1", appDescriptor(), "DRAFT")]);
 
     await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
 
-    expect(allOutput()).toMatch(/appId=app-1.*registryStatus=APPROVED/);
+    expect(allOutput()).toMatch(/appId=app-1.*registryStatus=DRAFT/);
   });
 
   it("does not warn when the status is unchanged by the write", async () => {
@@ -909,6 +969,125 @@ describe("runBackfillAppRecordIdentity", () => {
 
     expect(s.statusChanged).toBe(0);
     expect(allOutput()).not.toContain("STATUS-CHANGED");
+  });
+
+  describe("non-DRAFT apps", () => {
+    const seedMixed = () =>
+      seed([
+        rec("draft-app", appDescriptor({ appId: "draft-app" }), "DRAFT"),
+        rec("live-app", appDescriptor({ appId: "live-app" }), "APPROVED"),
+        rec(
+          "wait-app",
+          appDescriptor({ appId: "wait-app" }),
+          "PENDING_APPROVAL",
+        ),
+      ]);
+
+    it("apply never writes a non-DRAFT app and still stamps the DRAFT one", async () => {
+      seedMixed();
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+      expect(mockUpdateResource.mock.calls[0][1]).toBe("draft-app");
+      expect(parsed("live-app")).not.toHaveProperty("orgId");
+      expect(parsed("wait-app")).not.toHaveProperty("createdBy");
+      expect(s).toMatchObject({
+        planned: 1,
+        stamped: 1,
+        refused: 2,
+        statusChanged: 0,
+      });
+      expect(s.refusedByReason["non-draft-status"]).toBe(2);
+    });
+
+    it("does not read the registry record or #META for a non-DRAFT app", async () => {
+      seed([rec("live-app", appDescriptor({ appId: "live-app" }), "APPROVED")]);
+
+      await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      expect(events.filter((e) => /^(meta|get|update):/.test(e))).toEqual([]);
+    });
+
+    it("dry-run lists each refused non-DRAFT app with its status in the plan, before any write", async () => {
+      seedMixed();
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(s.refused).toBe(2);
+      const out = allOutput();
+      expect(out).toMatch(
+        /appId=live-app.*non-draft-status.*registryStatus=APPROVED/,
+      );
+      expect(out).toMatch(
+        /appId=wait-app.*non-draft-status.*registryStatus=PENDING_APPROVAL/,
+      );
+      expect(out).not.toMatch(/appId=draft-app.*non-draft-status/);
+    });
+
+    it("lists the refused non-DRAFT apps in the plan before the first write", async () => {
+      seedMixed();
+
+      await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      const firstWrite = events.findIndex((e) => e.startsWith("update:"));
+      const before = events.slice(0, firstWrite).join("\n");
+      expect(before).toMatch(
+        /appId=live-app.*non-draft-status.*registryStatus=APPROVED/,
+      );
+    });
+
+    it("exits non-zero because a non-DRAFT app was refused", async () => {
+      seed([rec("live-app", appDescriptor({ appId: "live-app" }), "APPROVED")]);
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+      expect(exitCodeForSummary(s)).toBe(1);
+    });
+
+    it("the refusal line carries ids and status only, never org or user values", async () => {
+      seed([rec("live-app", appDescriptor({ appId: "live-app" }), "APPROVED")]);
+
+      await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+      const lines = allOutput()
+        .split("\n")
+        .filter((l) => l.includes("non-draft-status"));
+      expect(lines.length).toBeGreaterThan(0);
+      for (const l of lines) {
+        expect(l).not.toContain(ORG);
+        expect(l).not.toContain(USER);
+      }
+    });
+
+    it("refuses with changed-since-plan, without writing, when a DRAFT app left DRAFT after the scan", async () => {
+      seed([rec("app-1", appDescriptor(), "DRAFT")]);
+      mockGetResource.mockImplementationOnce(async (_t: string, id: string) => {
+        const r = registry.get(id)!;
+        r.status = "APPROVED";
+        return { ...r };
+      });
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(s.refusedByReason["changed-since-plan"]).toBe(1);
+    });
+
+    it("a non-DRAFT app that is already stamped is skipped, not refused", async () => {
+      seed([
+        rec(
+          "live-app",
+          appDescriptor({ appId: "live-app", orgId: ORG, createdBy: USER }),
+          "APPROVED",
+        ),
+      ]);
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      expect(s).toMatchObject({ skippedAlreadyStamped: 1, refused: 0 });
+    });
   });
 
   it("reports summary counts for a mixed registry", async () => {
