@@ -17,6 +17,7 @@ import {
 import {
   AgentRegistryControlClient,
   GetRegistryRecordCommand,
+  UpdateRegistryRecordCommand,
 } from "@aws-sdk/client-agent-registry-control";
 import { mockClient } from "aws-sdk-client-mock";
 import { Readable } from "stream";
@@ -52,6 +53,12 @@ const WRITER_IDENTITY = {
 
 /** Mocks a same-org Registry record for the given agentId so the org/role gate passes. */
 function mockAuthorizedAgent(agentId: string): void {
+  // updateAgentCode returns an APPROVED agent to DRAFT before writing code.
+  registryMock.on(UpdateRegistryRecordCommand).resolves({
+    recordId: agentId,
+    name: agentId,
+    status: "DRAFT",
+  });
   registryMock.on(GetRegistryRecordCommand).resolves({
     recordId: agentId,
     name: agentId,

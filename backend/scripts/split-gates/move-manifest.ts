@@ -2469,16 +2469,23 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // agentcore:GetRegistryRecord-only grant on the Registry (02a95f3, later
   // renamed to agent-registry:GetRegistryRecord per finding c6544456) to
   // look up the agent's Registry record for the orgId reconciliation check.
-  // Read-only, scoped to the registry ARN — no Create/Update/Delete action
-  // is granted. The satellite's frozen baseline predates this branch's authz
-  // work, so it cannot cover the statement; allowlisted here per the PR 111
-  // reconciliation pattern rather than regenerating the baseline
-  // (a separate governance act). E19 phase-1 now resolves the registry
-  // reference via SSM parameters instead of Fn::ImportValue.
+  // Scoped to the registry ARN — no Create/Delete/List or direct status
+  // action is granted. UpdateRegistryRecord was added so updateAgentCode can
+  // invalidate an approved agent's approval before replacing its code
+  // (agent-code-resolver.ts invalidateApprovalForCodeChange; the registry
+  // demotes a content-edited non-DRAFT record to DRAFT). The satellite's
+  // frozen baseline predates this branch's authz work, so it cannot cover the
+  // statement; allowlisted here per the PR 111 reconciliation pattern rather
+  // than regenerating the baseline (a separate governance act). E19 phase-1
+  // now resolves the registry reference via SSM parameters instead of
+  // Fn::ImportValue.
   AgentCodeResolverFunction720FFFB6: [
     {
       effect: "Allow",
-      actions: ["agent-registry:GetRegistryRecord"],
+      actions: [
+        "agent-registry:GetRegistryRecord",
+        "agent-registry:UpdateRegistryRecord",
+      ],
       resources: [
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",

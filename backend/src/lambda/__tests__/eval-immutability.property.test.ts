@@ -65,11 +65,14 @@ function frozenOrReferencedSuiteArb(): fc.Arbitrary<EvalSuite> {
       createdAt: fc.constant("2026-04-29T00:00:00.000Z"),
       createdBy: fc.constant("user-architect"),
       updatedAt: fc.constant("2026-04-29T00:00:00.000Z"),
-      // Two independent immutability triggers — generate either or both.
+      // Three independent immutability triggers — generate any combination.
       frozen: fc.boolean(),
+      // ARCHIVED suite that was FROZEN first: status no longer says FROZEN,
+      // only the frozenAt stamp survives.
+      archivedFromFrozen: fc.boolean(),
       referenceCount: fc.integer({ min: 0, max: 3 }),
     })
-    .filter((r) => r.frozen || r.referenceCount > 0)
+    .filter((r) => r.frozen || r.archivedFromFrozen || r.referenceCount > 0)
     .map((r) => ({
       suiteId: r.suiteId,
       orgId: r.orgId,
@@ -77,7 +80,14 @@ function frozenOrReferencedSuiteArb(): fc.Arbitrary<EvalSuite> {
       name: r.name,
       description: r.description,
       semver: r.semver,
-      status: r.frozen ? ("FROZEN" as const) : ("DRAFT" as const),
+      status: r.frozen
+        ? ("FROZEN" as const)
+        : r.archivedFromFrozen
+          ? ("ARCHIVED" as const)
+          : ("DRAFT" as const),
+      ...(r.frozen || r.archivedFromFrozen
+        ? { frozenAt: "2026-04-28T00:00:00.000Z" }
+        : {}),
       version: r.version,
       references: Array.from(
         { length: r.referenceCount },
@@ -238,7 +248,7 @@ describe("CIT-101 acceptance property: frozen-or-referenced suite rejects all mu
     // the frozen/referenced check itself never throws — exactly the bug
     // class ("guard-stripped") the acceptance property must catch.
     const guardBodyPattern =
-      /if \(suite\.status === "FROZEN" \|\| \(suite\.references\?\.length \?\? 0\) > 0\) \{\s*throw new Error\(\s*`ValidationError: eval suite \$\{suiteId\} is frozen\/referenced and cannot be mutated`,\s*\);\s*\}/;
+      /if \(\s*suite\.status === "FROZEN" \|\|\s*suite\.frozenAt \|\|\s*\(suite\.references\?\.length \?\? 0\) > 0\s*\) \{\s*throw new Error\(\s*`ValidationError: eval suite \$\{suiteId\} is frozen\/referenced and cannot be mutated`,\s*\);\s*\}/;
     if (!guardBodyPattern.test(source)) {
       throw new Error(
         "Mutant generation could not find the assertSuiteMutable guard body to neutralize — " +

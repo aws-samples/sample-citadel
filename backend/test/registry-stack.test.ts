@@ -1049,7 +1049,13 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
       expectNoRegistryExportImports(template.toJSON() as TemplateJson);
     });
 
-    test("has a READ-ONLY agent-registry:GetRegistryRecord statement scoped to the registry ARN — no Create/Update/Delete", () => {
+    // updateAgentCode demotes an approved agent to DRAFT before replacing its
+    // code (agent-code-resolver.ts invalidateApprovalForCodeChange ->
+    // RegistryService.updateResource -> UpdateRegistryRecord). Unit tests mock
+    // RegistryService, so this assertion is the only guard that the deployed
+    // role can perform the demotion; without it the fail-closed resolver
+    // would refuse every code edit on an approved agent with AccessDenied.
+    test("grants only agent-registry:GetRegistryRecord + UpdateRegistryRecord, scoped to the registry ARN — no Create/Delete/List or direct status change", () => {
       const fn = agentCodeResolverFn();
       const roleRef = fn.Properties?.Role?.["Fn::GetAtt"]?.[0];
       expect(roleRef).toBeDefined();
@@ -1078,15 +1084,21 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
           ? stmt.Action
           : [stmt.Action];
         expect(new Set(actions)).toEqual(
-          new Set(["agent-registry:GetRegistryRecord"]),
+          new Set([
+            "agent-registry:GetRegistryRecord",
+            "agent-registry:UpdateRegistryRecord",
+          ]),
         );
-        // No write-capable registry action anywhere on this role.
+        // No other write-capable registry action anywhere on this role.
         expect(actions).not.toContain("agent-registry:CreateRegistryRecord");
-        expect(actions).not.toContain("agent-registry:UpdateRegistryRecord");
         expect(actions).not.toContain(
           "agent-registry:UpdateRegistryRecordStatus",
         );
         expect(actions).not.toContain("agent-registry:DeleteRegistryRecord");
+        expect(actions).not.toContain("agent-registry:ListRegistryRecords");
+        // Scoped to the registry ARN, never a bare wildcard.
+        expect(JSON.stringify(stmt.Resource)).not.toBe('"*"');
+        expect(Array.isArray(stmt.Resource)).toBe(true);
       }
     });
   });

@@ -792,14 +792,22 @@ export class RegistryStack extends cdk.Stack {
       },
     );
 
-    // Read-only Registry access for the org/role gate (finding 1a9181a4).
-    // GetRegistryRecord only — never Create/Update/Delete — scoped to this
-    // registry's ARN, exactly as gateway-stack.ts grants the publish
-    // handler's owner gate (finding 13a58234).
+    // Registry access for the org/role gate (finding 1a9181a4) and for
+    // approval invalidation on code change (agent-code-resolver.ts
+    // invalidateApprovalForCodeChange). GetRegistryRecord feeds the gate and
+    // the settle poll; UpdateRegistryRecord lets updateAgentCode write the
+    // record's metadata so the registry demotes an approved record to DRAFT
+    // before the S3 write. Never Create/Delete/List or a direct
+    // UpdateRegistryRecordStatus — scoped to this registry's ARN (the gate
+    // mirrors gateway-stack.ts's publish-handler owner gate, finding
+    // 13a58234).
     agentCodeResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["agent-registry:GetRegistryRecord"],
+        actions: [
+          "agent-registry:GetRegistryRecord",
+          "agent-registry:UpdateRegistryRecord",
+        ],
         resources: [registryArn, `${registryArn}/*`],
       }),
     );

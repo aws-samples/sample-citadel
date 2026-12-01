@@ -12,7 +12,11 @@ import {
   isAdminFromEvent,
   hasRoleFromEvent,
 } from "../utils/auth-event";
-import { RegistryService } from "../services/registry-service";
+import {
+  RegistryService,
+  RegistryRecord,
+  AgentCustomMetadata,
+} from "../services/registry-service";
 import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
@@ -31,10 +35,10 @@ let _registryService: RegistryService | undefined;
 
 /**
  * Lazy RegistryService singleton, mirroring the pattern in
- * app-publish-handler.ts / registry-agent-record-resolver.ts. Read-only
- * usage here: this resolver only calls getResource to fetch the agent's
- * manifest for the org/role gate (finding 1a9181a4) — it never writes to
- * the Registry.
+ * app-publish-handler.ts / registry-agent-record-resolver.ts. getResource
+ * feeds the org/role gate (finding 1a9181a4); updateResource is used only by
+ * updateAgentCode to invalidate an approval when the agent's code changes
+ * (see invalidateApprovalForCodeChange).
  */
 function getRegistryService(): RegistryService {
   if (!_registryService) {
@@ -109,7 +113,7 @@ async function assertAgentCodeAccess(
   agentId: string,
   event: unknown,
   requiredWriteRole?: string,
-): Promise<void> {
+): Promise<RegistryRecord> {
   const record = await getRegistryService().getResource("agent", agentId);
   if (!record) {
     throw new Error(`Access denied: agent ${agentId} not found`);
@@ -128,6 +132,88 @@ async function assertAgentCodeAccess(
       );
     }
   }
+
+  return record;
+}
+
+/**
+ * Registry statuses whose approval a code change must invalidate: APPROVED
+ * (the code that was reviewed is being replaced) and PENDING_APPROVAL (the
+ * approver must not approve code they did not review). DRAFT has no approval
+ * to lose; REJECTED and DEPRECATED are not executable-by-approval states.
+ */
+const APPROVAL_INVALIDATED_BY_CODE_CHANGE = new Set([
+  "APPROVED",
+  "PENDING_APPROVAL",
+]);
+
+/**
+ * Convention for content changes to approved registry records (decisions
+ * b9910580 / df5c0472; same as agent-config-resolver.ts updateAgentConfigRegistry
+ * and tool-config-resolver.ts): the registry treats an UpdateRegistryRecord on
+ * a non-DRAFT record as a content edit and returns it to DRAFT, and the
+ * resolver does NOT auto-resubmit — the owner must resubmit for approval.
+ * Agent code lives in S3, outside the registry record, so a code change is
+ * made visible to the registry by writing the record's own custom metadata
+ * back with a `codeUpdatedAt` stamp (the stamp guarantees a real content edit).
+ *
+ * Runs BEFORE the S3 write: if the demotion fails, or the registry still
+ * reports the approval as live, the write is refused so approved agents can
+ * never run unreviewed code (fail-closed). The converse failure (demoted,
+ * then S3 write fails) leaves the old code under a DRAFT record, which is safe.
+ */
+async function invalidateApprovalForCodeChange(
+  agentId: string,
+  record: RegistryRecord,
+): Promise<void> {
+  if (!APPROVAL_INVALIDATED_BY_CODE_CHANGE.has(record.status)) {
+    return;
+  }
+
+  let existingMeta: unknown;
+  try {
+    existingMeta = JSON.parse(record.customDescriptorContent ?? "");
+  } catch {
+    existingMeta = undefined;
+  }
+  if (
+    typeof existingMeta !== "object" ||
+    existingMeta === null ||
+    Array.isArray(existingMeta)
+  ) {
+    throw new Error(
+      `cannot invalidate approval for agent ${agentId}: record metadata is not a JSON object`,
+    );
+  }
+
+  const registryService = getRegistryService();
+  const updated = await registryService.updateResource("agent", agentId, {
+    customMetadata: registryService.serializeCustomMetadata({
+      ...(existingMeta as AgentCustomMetadata),
+      codeUpdatedAt: new Date().toISOString(),
+    }),
+  });
+
+  // A settle failure leaves a transitional snapshot (see
+  // RegistryRecord.settleFailed); the write itself landed, so only refuse
+  // when the registry positively reports the approval is still live.
+  if (
+    !updated.settleFailed &&
+    APPROVAL_INVALIDATED_BY_CODE_CHANGE.has(updated.status)
+  ) {
+    throw new Error(
+      `approval was not invalidated for agent ${agentId} (registry status ${updated.status}); refusing to replace its code`,
+    );
+  }
+
+  console.info(
+    "approval invalidated by content edit",
+    JSON.stringify({
+      agentId,
+      from: record.status,
+      to: updated.status,
+    }),
+  );
 }
 
 export const handler = async (
@@ -294,7 +380,7 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
   // The write additionally requires REQUIRED_WRITE_ROLE (or admin): see
   // that constant's comment for why 'architect' was chosen over mere org
   // membership.
-  await assertAgentCodeAccess(agentId, event, REQUIRED_WRITE_ROLE);
+  const rec = await assertAgentCodeAccess(agentId, event, REQUIRED_WRITE_ROLE);
 
   try {
     // Get agent config from DynamoDB to retrieve filename
@@ -332,6 +418,10 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
       }
       throw err;
     }
+
+    // Replacing the executable source of an approved agent invalidates its
+    // approval (returns it to DRAFT) BEFORE the new code lands.
+    await invalidateApprovalForCodeChange(agentId, rec);
 
     // Update code in S3 — always at the scoped key.
     const s3Command = new PutObjectCommand({
