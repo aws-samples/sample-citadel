@@ -44,7 +44,8 @@ export type AuditScope =
   | "registry-approval"
   | "app-publish-approval"
   | "workflow-publish-approval"
-  | "intake-privileged-mutation";
+  | "intake-privileged-mutation"
+  | "org-enforcement-mode";
 
 export type AuditDecision = "permit" | "deny";
 

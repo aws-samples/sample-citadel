@@ -2,7 +2,8 @@
  * governance-ledger-audit-wiring.test.ts — CDK template assertions for the
  * governance-ledger audit rows written by:
  *
- *   tool-config-resolver, workflow-resolver   (BackendStack)
+ *   tool-config-resolver, workflow-resolver,
+ *   organization-resolver                     (BackendStack)
  *   registry-agent-record-resolver            (RegistryStack)
  *   app-publish-handler                       (GatewayStack)
  *   intake-orchestration-resolver             (ServicesStack)
@@ -146,12 +147,13 @@ describe("governance ledger audit wiring — BackendStack", () => {
     template = Template.fromStack(stack);
   });
 
-  test.each(["tool-config-resolver.handler", "workflow-resolver.handler"])(
-    "%s has GOVERNANCE_LEDGER_TABLE and a PutItem-only grant",
-    (handler) => {
-      expectLedgerWiring(template, handler);
-    },
-  );
+  test.each([
+    "tool-config-resolver.handler",
+    "workflow-resolver.handler",
+    "organization-resolver.handler",
+  ])("%s has GOVERNANCE_LEDGER_TABLE and a PutItem-only grant", (handler) => {
+    expectLedgerWiring(template, handler);
+  });
 });
 
 describe("governance ledger audit wiring — RegistryStack", () => {

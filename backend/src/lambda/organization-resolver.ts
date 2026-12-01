@@ -32,6 +32,7 @@ import {
   type TagPolicyRule,
 } from "../utils/tag-policy";
 import { extractUserIdFromEvent } from "../utils/auth";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
   issueOrgExternalId,
   resolveOrgExternalId,
@@ -850,9 +851,16 @@ const ENFORCEMENT_MODES = ["permissive", "shadow", "strict"] as const;
  * (`attribute_not_exists(itemType)` excludes reservation, tombstone and
  * policy rows that share the table).
  *
- * TODO(follow-up): write a governance ledger row for this mutation once
- * governance-ledger-writer.ts lands (branch
- * feat/ledger-audit-rows-for-approvals-and-intake).
+ * The update returns the row as it was BEFORE the write (ALL_OLD), which gives
+ * the exact `before` mode in one round trip. The response is rebuilt from the
+ * old row plus the values just written.
+ *
+ * Audit: one governance-ledger row (scope 'org-enforcement-mode') is written
+ * after the update, keyed by the organisation NAME (the tenancy key the ledger
+ * visibility check compares). FAIL-CLOSED like the other ledger writers: a
+ * LedgerWriteError fails the mutation. The change is already applied by then,
+ * so the `enforcement_mode_set` log line (before, after, cutoff, actor) is
+ * emitted first and a retry of the same call is idempotent.
  */
 async function setOrganizationEnforcementMode(
   orgId: unknown,
@@ -884,7 +892,7 @@ async function setOrganizationEnforcementMode(
     values[":now"] = now;
   }
 
-  let attrs: Record<string, unknown> | undefined;
+  let oldAttrs: Record<string, unknown> | undefined;
   try {
     const result = await docClient.send(
       new UpdateCommand({
@@ -896,10 +904,10 @@ async function setOrganizationEnforcementMode(
         ...(Object.keys(values).length > 0
           ? { ExpressionAttributeValues: values }
           : {}),
-        ReturnValues: "ALL_NEW",
+        ReturnValues: "ALL_OLD",
       }),
     );
-    attrs = result.Attributes;
+    oldAttrs = result.Attributes;
   } catch (error: unknown) {
     if (
       error instanceof Error &&
@@ -910,22 +918,49 @@ async function setOrganizationEnforcementMode(
     throw error;
   }
 
+  const before = (oldAttrs?.enforcementMode as string | undefined) ?? null;
+  const after = clearing ? null : (mode as string);
+  // The cutoff is only ever stamped on first entry to shadow/strict
+  // (if_not_exists), so an existing value always wins over `now`.
+  const oldCutoff =
+    (oldAttrs?.enforcementEffectiveAt as string | undefined) ?? null;
+  const effectiveAt =
+    oldCutoff ?? (after === "shadow" || after === "strict" ? now : null);
+  const orgName = oldAttrs?.name as string;
+
   console.info(
     JSON.stringify({
       message: "organization-resolver: enforcement_mode_set",
       orgId,
-      mode: clearing ? null : mode,
+      mode: after,
+      before,
+      after,
+      effectiveAt,
       actor,
     }),
   );
 
+  // orgId is the organisation NAME, not the row's UUID: the ledger's
+  // visibility check compares the caller's org name.
+  await writeAuditRow({
+    scope: "org-enforcement-mode",
+    decision: "permit",
+    requestingAgent: "org-enforcement-mode",
+    targetAgent: orgName,
+    reason:
+      `org ${orgName} enforcement mode ${before ?? "none"} -> ` +
+      `${after ?? "none"}; cutoff ${effectiveAt ?? "none"}; set by ${actor}`,
+    orgId: orgName,
+    decidedBy: actor,
+    workflowId: `AUDIT#org-enforcement-mode#${orgId}`,
+  });
+
   return {
     orgId,
-    name: attrs?.name as string,
-    description: attrs?.description as string | undefined,
-    createdAt: attrs?.createdAt as string,
-    enforcementMode: (attrs?.enforcementMode as string | undefined) ?? null,
-    enforcementEffectiveAt:
-      (attrs?.enforcementEffectiveAt as string | undefined) ?? null,
+    name: orgName,
+    description: oldAttrs?.description as string | undefined,
+    createdAt: oldAttrs?.createdAt as string,
+    enforcementMode: after,
+    enforcementEffectiveAt: effectiveAt,
   };
 }
