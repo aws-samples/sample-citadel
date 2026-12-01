@@ -2706,6 +2706,19 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: ["*"],
       conditionKeys: [],
     },
+    // Cross-org sourceProjectId check: createApp/updateApp call
+    // assertProjectAccess, a single keyed lookup of the named project to
+    // confirm it belongs to the caller's organisation before it is stored
+    // on the app. Deliberately NEW privilege on this role, not a move:
+    // dynamodb:GetItem only (no Query/Scan/write, no index ARN) on the
+    // BackendStack-owned projects table, passed in as props.projectsTable.
+    // Resource form is the normalized cross-stack GetAtt rail 6 reported.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: ["GETATT:ProjectsTableAA0A2089:Arn"],
+      conditionKeys: [],
+    },
   ],
   RegistrySyncLambdaC145524B: [
     {
