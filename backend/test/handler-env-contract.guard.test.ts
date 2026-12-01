@@ -523,11 +523,12 @@ describe("Handler TABLE env → DynamoDB grant guard (BackendStack)", () => {
  */
 const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // utils/write-gate.ts imports assertProjectAccess (utils/project-access.ts),
-  // which reads PROJECTS_TABLE. The workflow and tool-config resolvers only
-  // call assertWriteAllowed with kind "workflow" / "tool", which never enter
-  // the project branch (unused-sibling attribution, as for
+  // which reads PROJECTS_TABLE. The workflow, execution and tool-config
+  // resolvers only call assertWriteAllowed with kind "workflow" / "tool",
+  // which never enter the project branch (unused-sibling attribution, as for
   // integration-resolver below).
   "workflow-resolver": new Set(["PROJECTS_TABLE"]),
+  "execution-resolver": new Set(["PROJECTS_TABLE"]),
   // logger.ts: `process.env.LOG_LEVEL || "INFO"` — defaults when unset.
   // Every handler transitively imports the shared logger; listing the ones
   // observed here keeps the allowlist precise rather than global.
