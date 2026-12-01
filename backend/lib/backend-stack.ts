@@ -32,6 +32,7 @@ import {
   resolveBackendSrcDir,
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
   computeSeedBlueprintFingerprint,
@@ -1125,6 +1126,9 @@ export class BackendStack extends cdk.Stack {
           // agentMessageHandlerFunction wiring below (same table, same
           // read-only grant shape).
           PROJECTS_TABLE: this.projectsTable.tableName,
+          // Legacy external-id cutoff for the attestation analysis-role hop
+          // (utils/external-id.ts); unset by default.
+          ...externalIdLegacyCutoffEnv(this),
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -2558,6 +2562,10 @@ export class BackendStack extends cdk.Stack {
           // invoke role (externalId-gated) instead of using the handler
           // identity. Same-account invokes are unaffected.
           ACCOUNT_ID: this.account,
+          // Organisation-minted STS external id presented when assuming the
+          // customer's invoke role (utils/external-id.ts).
+          ORGANIZATIONS_TABLE: organisationTable.tableName,
+          ...externalIdLegacyCutoffEnv(this),
         },
         timeout: cdk.Duration.minutes(15), // Max timeout for agent interactions (extraction can be slow)
         // Right-sized from the 128MB default (~1/12 vCPU): this handler does
@@ -2576,6 +2584,7 @@ export class BackendStack extends cdk.Stack {
 
     this.idempotencyTable.grantReadWriteData(agentMessageHandlerFunction);
     this.projectsTable.grantReadData(agentMessageHandlerFunction);
+    organisationTable.grantReadData(agentMessageHandlerFunction);
 
     // Grant permissions to read SSM parameters for agent configuration
     agentMessageHandlerFunction.addToRolePolicy(
@@ -3115,6 +3124,28 @@ export class BackendStack extends cdk.Stack {
       responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
     });
 
+    // CIT-406: Citadel-minted STS external id per organisation. Admin-only
+    // (directive + requireAdmin in the Lambda); minted on first read.
+    organizationLambdaDataSource.createResolver(
+      "OrganizationExternalIdResolver",
+      {
+        typeName: "Query",
+        fieldName: "organizationExternalId",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
+    organizationLambdaDataSource.createResolver(
+      "OrganizationExternalIdFieldResolver",
+      {
+        typeName: "Organization",
+        fieldName: "externalId",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
     organizationLambdaDataSource.createResolver("UpdateTagPolicyResolver", {
       typeName: "Mutation",
       fieldName: "updateTagPolicy",
@@ -3242,8 +3273,11 @@ export class BackendStack extends cdk.Stack {
           DATASTORES_TABLE: dataStoresTable.tableName,
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
-          // Tag-policy enforcement at create time (CIT-216).
+          // Organisation-minted STS external id (utils/external-id.ts): the
+          // cross-account hops read it from the organisations table. Also
+          // tag-policy enforcement at create time (CIT-216).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
+          ...externalIdLegacyCutoffEnv(this),
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3257,8 +3291,11 @@ export class BackendStack extends cdk.Stack {
     // Grant DynamoDB permissions
     dataStoresTable.grantReadWriteData(dataStoreResolverFunction);
 
-    // CIT-216: createDataStore loads the org tag policy (read-only) and the
-    // governance enforcement mode before it writes anything.
+    // Read-only organisations-table access for two readers:
+    //   - the organisation's external id, issued by the organisation
+    //     resolver (admin read, lazy mint); hops never write it.
+    //   - CIT-216: createDataStore loads the org tag policy (read-only) and
+    //     the governance enforcement mode before it writes anything.
     organisationTable.grantReadData(dataStoreResolverFunction);
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({

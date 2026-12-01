@@ -23,6 +23,8 @@ const SENSITIVE_KEYS = new Set([
   "xapikey",
   "password",
   "secret",
+  // Covers externalId, external_id and external-id after normalisation.
+  "externalid",
 ]);
 
 const JWT_RE = /eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g;

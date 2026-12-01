@@ -401,8 +401,8 @@ DIAGRAM 5 — Extended descriptor data model (additive blocks marked *; all ship
      │     ├─ auth { mode, secretRef ─▶ Secrets Manager }
      │     ├─ mode             ── sync | async_callback
      │     ├─ region, account
-     │     ├─ roleArn ─────────── scoped invoke role (PolicyManager)
-     │     └─ externalId
+     │     └─ roleArn ─────────── scoped invoke role (PolicyManager); the STS external id
+     │                            is the organisation's, minted by the platform (not stored here)
      └─ origin {} *            ── provenance + ownership invariant
            ├─ sourceArn        ── dedupe key (conflict policy)
            ├─ account, region, substrate
@@ -462,7 +462,7 @@ interface AgentInvocationBlock {
   region?: string;
   account?: string;
   roleArn?: string;                     // cross-account INVOKE role (externalId-gated)
-  externalIdRef?: string;               // Secrets Manager ARN of the STS ExternalId (confused-deputy guard)
+  externalIdRef?: string;               // LEGACY: Secrets Manager ARN of a tenant-chosen STS ExternalId (records imported before org-minted ids; never written for new imports)
   externalId?: string;                  // LEGACY inline ExternalId (pre-existing records only; never written, redacted from responses)
   analysisRoleArn?: string;             // cross-account read-only role for activation trust-path
 }
@@ -565,8 +565,7 @@ Example — an imported Lambda agent (`customDescriptorContent`):
     "mode": "sync",
     "region": "us-west-2",
     "account": "111122223333",
-    "roleArn": "arn:aws:iam::123456789012:role/citadel-agent-invoke-invoice-classifier",
-    "externalId": "citadel-import-7f3a"
+    "roleArn": "arn:aws:iam::123456789012:role/citadel-agent-invoke-invoice-classifier"
   },
   "origin": {
     "sourceArn": "arn:aws:lambda:us-west-2:111122223333:function:invoice-classifier",
@@ -604,8 +603,7 @@ Example — an imported Bedrock Agent (import the alias, not the draft):
     "mode": "sync",
     "region": "us-west-2",
     "account": "111122223333",
-    "roleArn": "arn:aws:iam::123456789012:role/citadel-agent-invoke-tier1-support",
-    "externalId": "citadel-import-9b2c"
+    "roleArn": "arn:aws:iam::123456789012:role/citadel-agent-invoke-tier1-support"
   },
   "origin": {
     "sourceArn": "arn:aws:bedrock:us-west-2:111122223333:agent-alias/AGENT123/ALIAS456",
@@ -619,6 +617,40 @@ Example — an imported Bedrock Agent (import the alias, not the draft):
   "orgId": "org-xyz"
 }
 ```
+
+## Organisation External Id
+
+The confused-deputy guard for every cross-account role Citadel assumes (the invoke role, the activation analysis role, and the test/probe invoke role) is the organisation's external id.
+
+**Where an admin finds it.** `Query.organizationExternalId(orgId)` (and the admin-only `Organization.externalId` field) returns the id for an organisation, by name or UUID. It is admin-only by the AppSync directive and by `requireAdmin` in `organization-resolver.ts`. The first read mints the id; `createOrganization` also issues it at creation. Concurrent first reads converge on one value because the write is conditional (`attribute_not_exists`). The id is not a secret, but it is never logged. The admin UI for it is slice 2 of this change; until then admins read it through the GraphQL query.
+
+**What the customer puts in the role's trust policy.** Use the organisation's external id shown to admins:
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:root" },
+  "Action": "sts:AssumeRole",
+  "Condition": { "StringEquals": { "sts:ExternalId": "<ORGANISATION_EXTERNAL_ID>" } }
+}
+```
+
+The same value goes on every role of that organisation (invoke, analysis, discovery), including roles managed through StackSets or other IaC.
+
+**Which hops use it.**
+
+| Hop | Source of the id |
+|---|---|
+| Invoke (`agent-message-handler`, `vendImportCredentials`) | the record's organisation; legacy rule below |
+| Activation analysis role (`assumeAnalysisRoleClient`) | the record's organisation; legacy rule below |
+| `testImportedAgent` / `probeAgentCandidate` with a cross-account `invocationRoleArn` | the caller's organisation; a supplied `invocationExternalId` is rejected |
+| `importAgent` with a cross-account `invocationRoleArn` | must resolve (fail closed) before the record is written; a supplied id is rejected |
+
+Not covered yet: discovery and describe with a `discoveryRoleArn` (`discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3`) still take an operator-supplied `discoveryExternalId`. They run before any record exists and are a follow-up slice.
+
+**Fail closed.** If the organisation does not exist (or its name was deleted), or no id has been issued, the hop throws and nothing is assumed. The lookup is cached for 60 seconds.
+
+**Legacy records and migration.** A record imported before org-minted ids carries its own id (Secrets Manager `invocation.externalIdRef`, or inline `invocation.externalId`). It keeps working: the stored id is used and the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop`) is emitted on every use, so the remaining legacy records are countable. When the `EXTERNAL_ID_LEGACY_CUTOFF` environment variable (an ISO date, set with `-c externalIdLegacyCutoff=<date>` at deploy; unset by default) is in the past, the hop refuses a record that still relies on its stored id and says to re-attest it. To migrate a record, add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then re-import the agent so it carries no stored id. An unparseable cutoff value fails the deploy (and is treated as unset at runtime, with a warning).
 
 ## Invocation Dispatch
 
@@ -668,7 +700,7 @@ Identity and credentials:
 - Discovery role: read-only describe/list, the minimum to enumerate and introspect. Never write, never invoke.
 - Per-agent invoke role: vended by PolicyManager, scoped to exactly one target ARN. Imported agents do not share an invoke role.
 - Cross-account: `AssumeRole` plus an external ID to defeat the confused-deputy problem. `PolicyManager.assumeScopedRole` refuses any hop whose target role is in a different account than the calling identity unless a non-blank external ID is supplied; in-account hops are unchanged.
-- External ID storage: the external ID of an invoke role is stored in Secrets Manager (`/citadel/agents/{orgId}/{id}`) and the record keeps only `invocation.externalIdRef`. It is never written to the record description or customMetadata and is stripped from the `config` returned to clients. Compatibility: records imported before this change keep the value inline in `invocation.externalId`; the invoke and activation paths read the stored secret first and fall back to the inline value, so those records keep working. Their inline copy is removed from responses immediately and from the description on the next update; re-importing the agent moves the value into Secrets Manager.
+- External ID: Citadel mints one STS external id per organisation (192 bits, `crypto.randomBytes(24)`, base64url) and presents it on every cross-account role hop made for that organisation. A tenant cannot choose it, so one tenant cannot name another tenant's role plus a guessable id and have Citadel assume it. The id is stored once, in the organisations table (`EXTERNAL_ID#<organisation name>`, written once with a conditional put), and is read at hop time from the record's organisation. New imports store no id: `importAgent` rejects a supplied `invocationExternalId` (or `invocation.externalId`) with `external id is minted by the platform`, and `invocation.externalIdRef` is not written. See [Organisation external id](#organisation-external-id).
 - Secrets: API keys, OAuth client secrets, and bearer tokens live in Secrets Manager and are referenced by `secretRef`. They never enter the descriptor record.
 
 Governance (as-built). Every import is recorded and gated through the existing governance engine:
@@ -863,7 +895,7 @@ The wizard ships as `frontend/src/components/ImportAgentWizard.tsx` (mirroring `
 1. Choose source: account tag scan (`SCAN`, with optional region/tagKey/tagValue and an optional cross-account read-only `discoveryRoleArn` + `discoveryExternalId`), paste an ARN/endpoint (`PASTE`), or upload a manifest (`MANIFEST`).
 2. Select candidates: multi-select from the discovered list (scan mode) or confirm the single pasted reference. Selecting several drives a batch DRAFT import.
 3. Review/edit the inferred descriptor: name, categories, schemas, skills — annotated with `high`/`medium`/`low` confidence badges; low-confidence/thin descriptors surface the Tier-3 propose option.
-4. Configure invocation + test: protocol, target, auth mode (`NONE`/`SIGV4`/`API_KEY`/`BEARER`/`OAUTH2`/`COGNITO`), optional custom API-key header, a transient secret, sync/async mode, and optional cross-account `invocationRoleArn`/`invocationExternalId`/`analysisRoleArn`, then a pre-activation **test-invoke** (`testImportedAgent`) that actually reaches the target and returns a sanitized result without persisting anything.
+4. Configure invocation + test: protocol, target, auth mode (`NONE`/`SIGV4`/`API_KEY`/`BEARER`/`OAUTH2`/`COGNITO`), optional custom API-key header, a transient secret, sync/async mode, and optional cross-account `invocationRoleArn`/`analysisRoleArn` (the external id is the organisation's; the wizard's external-id input is replaced by a read-only value in the follow-up UI slice), then a pre-activation **test-invoke** (`testImportedAgent`) that actually reaches the target and returns a sanitized result without persisting anything.
 5. Governance & register: register (DRAFT) via `importAgent`; on a conflict the wizard surfaces `LINK`/`REPLACE`/`COPY`. The success screen exposes the Tier-3 `Tier3ProposalPanel`, reachability probe, and attest actions. Activation is a separate, explicit action gated on attestation: Activate submits the record for approval (DRAFT→PENDING_APPROVAL), and registry auto-approval when configured, or an admin decision, makes it APPROVED.
 
 ## Eventing

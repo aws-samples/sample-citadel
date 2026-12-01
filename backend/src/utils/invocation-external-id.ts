@@ -6,38 +6,66 @@
  * only `invocation.externalIdRef`, the secret ARN. It is never written to the
  * record description or customMetadata and never returned to clients.
  *
- * Compatibility: records imported before this change carry the id inline in
- * `invocation.externalId`. {@link hydrateInvocationExternalId} reads the stored
- * secret first and falls back to the inline value, so those records keep
- * working unchanged.
+ * Since org-minted ids, NEW imports store no id at all: the hop presents the
+ * organisation's id. Records imported before that carry the id in Secrets
+ * Manager (`externalIdRef`) or inline in `invocation.externalId`;
+ * {@link hydrateInvocationExternalId} honours those (legacy rule) until the
+ * cutoff.
  */
 import type { AgentInvocationBlock } from "../services/registry-service";
+import { resolveHopExternalId, type ExternalIdHop } from "./external-id";
 
 export { redactInvocationExternalIdFromConfig } from "./invocation-redact";
 
 /**
  * Return a copy of `invocation` whose `externalId` is populated for an STS
  * assume. The hydrated copy is in-memory only and must never be persisted or
- * logged. A stored reference wins over a legacy inline value; with neither, the
- * block is returned as is.
+ * logged.
+ *
+ * The id is the organisation's, minted by the platform
+ * ({@link resolveHopExternalId}). A record imported before that carries its own
+ * id (stored reference first, inline value second); it is used, with the
+ * `ExternalIdLegacyUsed` metric, until EXTERNAL_ID_LEGACY_CUTOFF and refused
+ * after it. A block that names no role to assume is returned as is.
  *
  * @throws when a reference exists but the org is unknown or the secret cannot
- *   be read (fail closed: never assume a role without its external id).
+ *   be read, when the organisation's id cannot be resolved, or when a legacy id
+ *   is past the cutoff (fail closed: never assume a role without its external
+ *   id).
  */
 export async function hydrateInvocationExternalId(
   invocation: AgentInvocationBlock,
   orgId: string | undefined,
+  hop: ExternalIdHop = "import-invoke",
 ): Promise<AgentInvocationBlock> {
   const ref = invocation.externalIdRef;
-  if (typeof ref !== "string" || ref === "") return invocation;
-  if (!orgId) {
-    throw new Error(
-      "Cannot resolve the stored external id: record organization is unknown",
-    );
+  let legacyId: string | undefined;
+  if (typeof ref === "string" && ref !== "") {
+    if (!orgId) {
+      throw new Error(
+        "Cannot resolve the stored external id: record organization is unknown",
+      );
+    }
+    // Loaded lazily: credential-manager builds AWS clients at import time, which
+    // callers on the cold-start path (the message handler) deliberately avoid.
+    const { getAgentInvocationSecret } = await import("./credential-manager");
+    legacyId = await getAgentInvocationSecret(ref, orgId);
+  } else if (
+    typeof invocation.externalId === "string" &&
+    invocation.externalId.trim() !== ""
+  ) {
+    legacyId = invocation.externalId;
   }
-  // Loaded lazily: credential-manager builds AWS clients at import time, which
-  // callers on the cold-start path (the message handler) deliberately avoid.
-  const { getAgentInvocationSecret } = await import("./credential-manager");
-  const externalId = await getAgentInvocationSecret(ref, orgId);
+
+  const assumesARole = Boolean(
+    invocation.roleArn || invocation.analysisRoleArn,
+  );
+  if (legacyId === undefined && !assumesARole) return invocation;
+
+  const externalId = await resolveHopExternalId({
+    org: orgId ?? "",
+    hop,
+    legacyId,
+  });
   return { ...invocation, externalId };
 }

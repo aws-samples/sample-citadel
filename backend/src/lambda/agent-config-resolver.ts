@@ -1294,11 +1294,14 @@ export async function updateAgentConfigRegistry(
       const analysisRoleArn = importView.invocation?.analysisRoleArn;
       if (typeof analysisRoleArn === "string" && analysisRoleArn.length > 0) {
         try {
-          // Stored external id first (Secrets Manager), legacy inline second.
+          // The organisation's minted external id; a record imported before
+          // that keeps its stored id (Secrets Manager first, inline second)
+          // until the legacy cutoff.
           const analysisInvocation = importView.invocation
             ? await hydrateInvocationExternalId(
                 importView.invocation,
                 existingMeta.orgId,
+                "import-attest",
               )
             : undefined;
           const crossAccountIamClient = await assumeAnalysisRoleClient(

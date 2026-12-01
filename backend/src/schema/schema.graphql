@@ -155,6 +155,12 @@ type Query {
   listPendingApprovals(limit: Int, nextToken: String): PendingApprovalConnection!
   # CIT-042: Organisation tag policy. Authenticated org member or admin.
   getTagPolicy(orgId: ID!): TagPolicy
+  # CIT-406: the organisation's STS external id, minted by the platform on first
+  # read. Admin-only (an admin writes it into the customer's trust policy); the
+  # authoritative gate is requireAdmin in organization-resolver.ts. `orgId` is
+  # the organisation name or UUID.
+  organizationExternalId(orgId: String!): String
+    @aws_cognito_user_pools(cognito_groups: ["admin"])
   # Admin-only platform alarm state (DLQ + SLO CloudWatch alarms). Read-only,
   # account-wide (no org scoping — platform signal, not tenant data). Gated
   # both by the directive (defence-in-depth) and, authoritatively, by
@@ -1158,6 +1164,10 @@ type Organization {
   # Set once, the first time enforcementMode becomes shadow or strict.
   # Retained when the override is cleared.
   enforcementEffectiveAt: AWSDateTime
+  # CIT-406: the organisation's STS external id. Admin-only, same gate as
+  # Query.organizationExternalId; resolved lazily, never returned in lists for
+  # non-admin callers.
+  externalId: String @aws_cognito_user_pools(cognito_groups: ["admin"])
 }
 
 type AssessmentCompletionEvent {

@@ -429,7 +429,20 @@ describe("activation trust-path attestation from IAM", () => {
         claims: { declared: false, actions: [], resources: [] },
       },
     });
-    expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
+    // The record carries a pre-existing (legacy) external id, so the hop also
+    // reports ExternalIdLegacyUsed; the gate's own metric is the other call.
+    const gateMetrics = mockEmitMetrics.mock.calls.filter(
+      (c) => (c[0] as { namespace?: string }).namespace !== "Citadel/Authz",
+    );
+    expect(gateMetrics).toHaveLength(1);
+    const legacyMetrics = mockEmitMetrics.mock.calls.filter(
+      (c) => (c[0] as { namespace?: string }).namespace === "Citadel/Authz",
+    );
+    expect(legacyMetrics).toHaveLength(1);
+    expect(legacyMetrics[0][0]).toMatchObject({
+      metrics: [{ name: "ExternalIdLegacyUsed" }],
+      dimensions: { Hop: "import-attest" },
+    });
   });
 
   test("cross-account analysis role: a match attests from iam and records crossAccount", async () => {

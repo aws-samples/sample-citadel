@@ -32,6 +32,11 @@ import {
   type TagPolicyRule,
 } from "../utils/tag-policy";
 import { extractUserIdFromEvent } from "../utils/auth";
+import {
+  issueOrgExternalId,
+  resolveOrgExternalId,
+  revokeOrgExternalId,
+} from "../utils/external-id";
 
 const client = new DynamoDBClient({});
 // removeUndefinedValues: defensive guard so no undefined attribute can break
@@ -112,6 +117,8 @@ interface UserManagementResponse {
 /** AppSync event slice this resolver reads. */
 interface OrganizationResolverEvent {
   info: { fieldName: string };
+  /** Parent object for a field resolver (`Organization.externalId`). */
+  source?: { orgId?: string; name?: string };
   arguments: {
     input: CreateOrganizationInput;
     orgId: string;
@@ -184,6 +191,21 @@ export const handler = async (
         requireAdmin(authContext, "delete an organization");
         return await deleteOrganization(args.orgId);
       }
+      case "organizationExternalId": {
+        // Admin-only: tenants must not read each other's id, and the id is
+        // shown to admins so they can write it into the customer's trust
+        // policy. Gate BEFORE any DynamoDB call.
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "read the organization external id");
+        return await organizationExternalId(args.orgId);
+      }
+      case "externalId": {
+        // `Organization.externalId` field resolver: same gate, parent org
+        // taken from the AppSync source object.
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "read the organization external id");
+        return await organizationExternalId(event.source?.orgId);
+      }
       case "getTagPolicy": {
         return await getTagPolicy(args.orgId, event);
       }
@@ -214,6 +236,17 @@ export const handler = async (
     throw error;
   }
 };
+
+/**
+ * The organisation's STS external id, minted on first read (write-once, so
+ * concurrent first reads converge). Fails closed for an unknown organisation.
+ * The value is never logged.
+ */
+async function organizationExternalId(org: unknown): Promise<string> {
+  return resolveOrgExternalId(typeof org === "string" ? org : "", {
+    mint: true,
+  });
+}
 
 async function createOrganization(
   input: CreateOrganizationInput,
@@ -329,6 +362,18 @@ async function createOrganization(
       Item: organization,
     }),
   );
+
+  // Issue the organisation's STS external id now so admins can read it right
+  // away. A failure here must not fail creation: organizationExternalId mints
+  // lazily on first read, so this is only the eager path.
+  try {
+    await issueOrgExternalId(input.name);
+  } catch (error: unknown) {
+    console.error(
+      `Could not issue external id for organization "${input.name}" (it will be minted on first read):`,
+      error,
+    );
+  }
 
   console.log("Organization created:", organization);
   return organization;
@@ -518,6 +563,19 @@ async function deleteOrganization(
       Key: { orgId },
     }),
   );
+
+  // 3b. Drop the organisation's STS external id row. Best-effort: the org row
+  //     is already gone, and a leftover id is inert because the name stays
+  //     tombstoned and hops fail closed for an organisation that no longer
+  //     exists.
+  try {
+    await revokeOrgExternalId(orgName);
+  } catch (error: unknown) {
+    console.error(
+      `Could not remove external id row for deleted organization "${orgName}":`,
+      error,
+    );
+  }
 
   // 4. Tombstone the freed name so it can never be reserved again (decision
   //    228b3cc8, piece 3). The name-reservation row created by
