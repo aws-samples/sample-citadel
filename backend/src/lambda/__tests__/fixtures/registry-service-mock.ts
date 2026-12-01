@@ -200,12 +200,24 @@ export function getMockRegistryService() {
       id: string,
       input: CreateResourceInput,
     ): Promise<RegistryRecord> {
+      // Mirrors RegistryService.createResource: a caller-supplied createdBy
+      // identity is stamped into the descriptor's top-level `createdBy`.
+      let customDescriptorContent = input.customMetadata;
+      if (input.createdBy) {
+        try {
+          const parsed = JSON.parse(customDescriptorContent);
+          parsed.createdBy = input.createdBy;
+          customDescriptorContent = JSON.stringify(parsed);
+        } catch {
+          // Unparseable metadata is left as-is, matching the real service.
+        }
+      }
       const record: MockRegistryRecord = {
         recordId: id,
         name: input.name,
         description: input.description,
         status: "DRAFT",
-        customDescriptorContent: input.customMetadata,
+        customDescriptorContent,
         createdAt: new Date(),
         updatedAt: new Date(),
       };

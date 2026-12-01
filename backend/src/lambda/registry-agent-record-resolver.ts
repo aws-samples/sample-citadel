@@ -1740,6 +1740,14 @@ export async function createApp(
     ...(skeleton.customDescriptorContent
       ? (JSON.parse(skeleton.customDescriptorContent) as CustomDescriptor)
       : {}),
+    // Server-stamped TOP-LEVEL tenant boundary — the same server-derived
+    // value as manifest.orgId (requireCallerOrg on the AppSync path, the
+    // intake-resolved org on the internal path), never a separate read of
+    // caller input. scripts/reconcile-apps-meta.ts mirrors an app row ONLY
+    // from these top-level fields (it refuses records that lack them), and
+    // registry visibility reads meta.orgId at the top level. Spread order
+    // keeps this authoritative over anything in the skeleton above.
+    orgId: resolvedOrgId,
     manifest: initialManifest,
   };
 
@@ -1747,6 +1755,11 @@ export async function createApp(
     name: skeleton.name || agentAppInput.name,
     description: skeleton.description,
     customMetadata: JSON.stringify(descriptor),
+    // RegistryService.createResource stamps this into the descriptor's
+    // top-level `createdBy` (the same server-derived identity as
+    // manifest.createdBy: getUserId(identity) on AppSync, the intake
+    // caller's id on the internal path). Never taken from input.
+    createdBy: userId,
   });
 
   // Eventually-consistent mirror to AppsTable.#META so OrgIndex stays current

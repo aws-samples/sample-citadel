@@ -15,6 +15,22 @@
  *                  comparison set. Other fields may differ silently.
  *   - 'orphan'   : `#META` row exists but no matching Registry record.
  *
+ * Tenant isolation (trust boundary):
+ *   The nested `manifest` inside a registry record's descriptor is
+ *   caller-supplied for imported agents, so nothing in it may decide which
+ *   organisation or user a mirrored row belongs to. The reconciler therefore:
+ *     1. mirrors ONLY records whose explicit, server-stamped top-level
+ *        `citadelKind` is "app" (shape inference is never used — shape
+ *        hints such as `appId` / `manifest.agentBindings` are forgeable);
+ *     2. takes `orgId` and `createdBy` ONLY from the server-stamped
+ *        top-level descriptor fields, never from `manifest`;
+ *     3. REFUSES a record whose manifest orgId/createdBy disagree with the
+ *        server-stamped values, or whose server-stamped values are absent.
+ *        Refusals are logged by id and reason code only (no org/user values),
+ *        counted in `refused`, and make the CLI exit non-zero;
+ *     4. prints the planned write set (appId + orgId) BEFORE any write, in
+ *        both --dry-run and --apply.
+ *
  * Repair policy:
  *   - --dry-run (default) : log every drift line and a summary; no writes.
  *   - --apply             : write the `#META` row for every 'missing' case
@@ -53,6 +69,7 @@ import {
   RegistryService,
   RegistryRecord,
 } from "../src/services/registry-service";
+import { extractCitadelKind } from "../src/utils/citadel-kind";
 import {
   AppMetaRow,
   upsertAppMeta,
@@ -194,7 +211,7 @@ function extractHumanDescription(raw: string | null | undefined): string {
  *
  * Source of each field:
  *   - appId        : record.recordId
- *   - orgId        : manifest.orgId → descriptor.orgId → ''
+ *   - orgId        : descriptor.orgId (server-stamped; NEVER manifest) → ''
  *   - name         : record.name
  *   - description  : extractHumanDescription(record.description)
  *   - status       : manifest.status → record.status → 'DRAFT'
@@ -202,7 +219,7 @@ function extractHumanDescription(raw: string | null | undefined): string {
  *                    record.status is the underlying Registry SDK enum)
  *   - workflowIds  : manifest.workflowIds → []
  *   - routingConfig: serialised JSON of manifest.routingConfig (or empty)
- *   - createdBy    : manifest.createdBy → descriptor.createdBy → ''
+ *   - createdBy    : descriptor.createdBy (server-stamped; NEVER manifest) → ''
  *   - createdAt    : record.createdAt.toISOString() → ''
  *   - updatedAt    : record.updatedAt.toISOString() → ''
  *   - version      : manifest.version → descriptor.version → 1
@@ -246,9 +263,12 @@ export function projectRegistryRecordToMeta(
         (descriptor.manifest as Record<string, any>)
       : {};
 
-  const orgId = String(manifest.orgId ?? descriptor.orgId ?? "");
+  // Tenant isolation: identity fields come from the server-stamped
+  // top-level descriptor fields only. `manifest` is importer-supplied for
+  // imported agents and must never decide org or owner.
+  const orgId = readServerString(descriptor.orgId);
   const status = String(manifest.status ?? record.status ?? "DRAFT");
-  const createdBy = String(manifest.createdBy ?? descriptor.createdBy ?? "");
+  const createdBy = readServerString(descriptor.createdBy);
 
   const version =
     typeof manifest.version === "number"
@@ -300,6 +320,68 @@ export function projectRegistryRecordToMeta(
     updatedAt,
     version,
   };
+}
+
+/** Returns the value when it is a non-empty string, else ''. */
+function readServerString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/** Reason a record that looks like an app was refused. Safe to log. */
+export type RefusalReason = "manifest-mismatch" | "server-fields-missing";
+
+export type RecordPlan =
+  | { action: "skip-non-app" }
+  | { action: "refuse"; reason: RefusalReason }
+  | { action: "mirror"; row: AppMetaRow };
+
+/**
+ * Decides what the reconciler may do with one registry record.
+ *
+ *   - 'skip-non-app' : the server-stamped top-level `citadelKind` is not
+ *                      "app" (agent, tool, absent, or unparseable
+ *                      descriptor). Never mirrored.
+ *   - 'refuse'       : an app whose server-stamped orgId/createdBy are
+ *                      absent, or whose nested manifest orgId/createdBy
+ *                      disagree with them (forged or corrupted record).
+ *   - 'mirror'       : an app whose identity fields are server-stamped and
+ *                      consistent; `row` is the projection to write.
+ *
+ * Pure: no I/O, no logging.
+ */
+export function planRegistryRecord(
+  record: Parameters<typeof projectRegistryRecordToMeta>[0],
+): RecordPlan {
+  // Explicit kind only. extractCitadelKind never falls back to shape
+  // inference, and returns undefined for malformed JSON.
+  if (extractCitadelKind(record) !== "app") return { action: "skip-non-app" };
+
+  // extractCitadelKind already proved the content parses to an object.
+  const descriptor = JSON.parse(record.customDescriptorContent as string) as {
+    orgId?: unknown;
+    createdBy?: unknown;
+    manifest?: unknown;
+  };
+  const serverOrgId = readServerString(descriptor.orgId);
+  const serverCreatedBy = readServerString(descriptor.createdBy);
+  if (!serverOrgId || !serverCreatedBy) {
+    return { action: "refuse", reason: "server-fields-missing" };
+  }
+
+  const manifest =
+    descriptor.manifest &&
+    typeof descriptor.manifest === "object" &&
+    !Array.isArray(descriptor.manifest)
+      ? (descriptor.manifest as { orgId?: unknown; createdBy?: unknown })
+      : {};
+  if (
+    (manifest.orgId !== undefined && manifest.orgId !== serverOrgId) ||
+    (manifest.createdBy !== undefined && manifest.createdBy !== serverCreatedBy)
+  ) {
+    return { action: "refuse", reason: "manifest-mismatch" };
+  }
+
+  return { action: "mirror", row: projectRegistryRecordToMeta(record) };
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +466,10 @@ interface Summary {
   orphan: number;
   fixed: number; // only mutated under --apply for 'missing'
   errors: number;
+  /** App records refused: forged/mismatched or unstamped identity fields. */
+  refused: number;
+  /** Registry records skipped because their server-stamped kind is not app. */
+  skippedNonApp: number;
 }
 
 function emptySummary(): Summary {
@@ -396,7 +482,19 @@ function emptySummary(): Summary {
     orphan: 0,
     fixed: 0,
     errors: 0,
+    refused: 0,
+    skippedNonApp: 0,
   };
+}
+
+/**
+ * Process exit code for a finished run: non-zero when any record was refused
+ * (possible forgery that needs a human) or any error was counted.
+ */
+export function exitCodeForSummary(
+  summary: Pick<Summary, "errors" | "refused">,
+): number {
+  return summary.refused > 0 || summary.errors > 0 ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -497,19 +595,34 @@ async function reconcileFromRegistry(
     return;
   }
 
+  // Rows to write (kind=app, server-stamped identity, missing from #META).
+  // Collected first so the full plan is printed before any write.
+  const planned: AppMetaRow[] = [];
+
   for (const record of records) {
     summary.scannedRegistry++;
     const appId = record.recordId;
-    seenAppIds.add(appId);
 
-    let projection: AppMetaRow;
+    let plan: RecordPlan;
     try {
-      projection = projectRegistryRecordToMeta(record);
+      plan = planRegistryRecord(record);
     } catch (err) {
       log("error", `[agent] appId=${appId} projection failed: ${String(err)}`);
       summary.errors++;
       continue;
     }
+    if (plan.action === "skip-non-app") {
+      summary.skippedNonApp++;
+      continue;
+    }
+    if (plan.action === "refuse") {
+      // Ids and reason code only: never echo caller-supplied org/user values.
+      summary.refused++;
+      log("error", `[agent] appId=${appId} REFUSED reason=${plan.reason}`);
+      continue;
+    }
+    seenAppIds.add(appId);
+    const projection = plan.row;
 
     let metaRow: Record<string, NativeAttributeValue> | null;
     try {
@@ -534,14 +647,7 @@ async function reconcileFromRegistry(
           "info",
           `[agent] appId=${appId} drift=missing  -> mirroring from Registry`,
         );
-        if (apply) {
-          const ok = await upsertAppMeta(tableName, projection);
-          if (ok) {
-            summary.fixed++;
-          } else {
-            summary.errors++;
-          }
-        }
+        planned.push(projection);
         break;
       case "stale": {
         summary.stale++;
@@ -570,6 +676,23 @@ async function reconcileFromRegistry(
         break;
     }
   }
+
+  // Print the complete write plan (ids + org) BEFORE any write, in both
+  // dry-run and apply, so the operator can see exactly what would land.
+  log("info", `--- Planned mirror writes: ${planned.length} ---`);
+  for (const row of planned) {
+    log("info", `[plan] planned mirror appId=${row.appId} orgId=${row.orgId}`);
+  }
+
+  if (!apply) return;
+  for (const row of planned) {
+    const ok = await upsertAppMeta(tableName, row);
+    if (ok) {
+      summary.fixed++;
+    } else {
+      summary.errors++;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +719,7 @@ async function reconcileFromMeta(
       summary.orphan++;
       log(
         "info",
-        `[agent] appId=${appId} drift=orphan   in #META but not in Registry`,
+        `[agent] appId=${appId} drift=orphan   in #META but no mirrorable Registry app record`,
       );
     }
   } catch (err) {
@@ -631,6 +754,8 @@ export interface ReconciliationSummary {
   orphan: number;
   fixed: number;
   errors: number;
+  refused: number;
+  skippedNonApp: number;
 }
 
 /**
@@ -690,6 +815,8 @@ export async function runReconciliation(
     orphan: summary.orphan,
     fixed: summary.fixed,
     errors: summary.errors,
+    refused: summary.refused,
+    skippedNonApp: summary.skippedNonApp,
   };
 }
 
@@ -725,6 +852,9 @@ export async function main(): Promise<void> {
     log("info", `fixed:            ${summary.fixed}`);
   }
   log("info", `errors:           ${summary.errors}`);
+  log("info", `refused:          ${summary.refused}`);
+  log("info", `skipped-non-app:  ${summary.skippedNonApp}`);
+  process.exitCode = exitCodeForSummary(summary);
 }
 
 if (require.main === module) {

@@ -12,11 +12,17 @@ import {
   projectRegistryRecordToMeta,
   firstDifferingField,
   runReconciliation,
+  planRegistryRecord,
+  exitCodeForSummary,
 } from "../reconcile-apps-meta";
 import { AppMetaRow } from "../../src/utils/apps-table-meta";
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  ScanCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 // Mock RegistryService with a per-test-controllable `listResources` so the
@@ -28,6 +34,14 @@ jest.mock("../../src/services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
     listResources: mockListResources,
   })),
+}));
+
+// upsertAppMeta is the ONLY write path of the reconciler; stub it so tests can
+// assert exactly which rows would be written (and that dry-run writes none).
+const mockUpsertAppMeta = jest.fn();
+jest.mock("../../src/utils/apps-table-meta", () => ({
+  ...jest.requireActual("../../src/utils/apps-table-meta"),
+  upsertAppMeta: (...args: unknown[]) => mockUpsertAppMeta(...args),
 }));
 
 const ddbMock = mockClient(DynamoDBClient);
@@ -250,7 +264,11 @@ describe("firstDifferingField", () => {
 describe("projectRegistryRecordToMeta", () => {
   it("projects every field correctly when manifest carries them all", () => {
     const customDescriptor = {
+      citadelKind: "app",
       appId: "app-xyz",
+      // Server-stamped record fields: the ONLY source of orgId / createdBy.
+      orgId: "org-acme",
+      createdBy: "user-1",
       manifest: {
         orgId: "org-acme",
         version: 4,
@@ -318,8 +336,9 @@ describe("projectRegistryRecordToMeta", () => {
     });
   });
 
-  it("falls back to descriptor.orgId / descriptor.createdBy / descriptor.version when manifest is absent", () => {
+  it("reads orgId / createdBy from the server-stamped descriptor fields and version from descriptor when manifest is absent", () => {
     const customDescriptor = {
+      citadelKind: "app",
       orgId: "org-from-descriptor",
       createdBy: "descriptor-user",
       version: 7,
@@ -515,6 +534,8 @@ describe("runReconciliation", () => {
       orphan: 0,
       fixed: 0,
       errors: 0,
+      refused: 0,
+      skippedNonApp: 0,
     });
   });
 
@@ -538,5 +559,340 @@ describe("runReconciliation", () => {
     await expect(runReconciliation({ apply: false })).rejects.toThrow(
       /APPS_TABLE/,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Tenant isolation: only server-stamped registry fields drive the mirror.
+// ---------------------------------------------------------------------------
+
+/** Registry record whose descriptor carries the server-stamped fields. */
+function makeAppRecord(
+  recordId: string,
+  descriptor: Record<string, unknown>,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    recordId,
+    name: `Name ${recordId}`,
+    description: "",
+    status: "DRAFT",
+    customDescriptorContent: JSON.stringify(descriptor),
+    createdAt: new Date("2024-03-01T12:00:00.000Z"),
+    updatedAt: new Date("2024-03-02T12:00:00.000Z"),
+    ...overrides,
+  };
+}
+
+/** A well-formed app: kind + orgId + createdBy stamped by the server. */
+function serverApp(recordId: string, orgId = "org-A", createdBy = "user-a") {
+  return makeAppRecord(recordId, {
+    citadelKind: "app",
+    orgId,
+    createdBy,
+    manifest: { orgId, createdBy, workflowIds: [] },
+  });
+}
+
+describe("planRegistryRecord (server-stamped kind and fields)", () => {
+  it("plans a mirror for a citadelKind=app record using top-level orgId and createdBy", () => {
+    const plan = planRegistryRecord(serverApp("app-1", "org-A", "user-a"));
+    expect(plan.action).toBe("mirror");
+    if (plan.action !== "mirror") throw new Error("unreachable");
+    expect(plan.row.orgId).toBe("org-A");
+    expect(plan.row.createdBy).toBe("user-a");
+  });
+
+  it("skips an agent record (citadelKind=agent) as non-app", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("agent-1", {
+        citadelKind: "agent",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-A" },
+      }),
+    );
+    expect(plan.action).toBe("skip-non-app");
+  });
+
+  it("skips a tool record (citadelKind=tool) as non-app", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("tool-1", { citadelKind: "tool", orgId: "org-A" }),
+    );
+    expect(plan.action).toBe("skip-non-app");
+  });
+
+  it("skips a record with no citadelKind even when its shape looks like an app", () => {
+    // appId / manifest.agentBindings are importer-controllable shape hints;
+    // only the explicit server-stamped kind may qualify a record.
+    const plan = planRegistryRecord(
+      makeAppRecord("forged-1", {
+        appId: "forged-1",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { agentBindings: [], access: {}, orgId: "org-A" },
+      }),
+    );
+    expect(plan.action).toBe("skip-non-app");
+  });
+
+  it("skips a record with malformed descriptor JSON as non-app", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("bad-1", {}, { customDescriptorContent: "{ nope" }),
+    );
+    expect(plan.action).toBe("skip-non-app");
+  });
+
+  it("ignores a forged nested manifest.orgId: row org comes from the server field", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("app-2", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: {},
+      }),
+    );
+    expect(plan.action).toBe("mirror");
+    if (plan.action !== "mirror") throw new Error("unreachable");
+    expect(plan.row.orgId).toBe("org-A");
+  });
+
+  it("refuses when manifest.orgId disagrees with the server orgId", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("forged-2", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-VICTIM", createdBy: "user-a" },
+      }),
+    );
+    expect(plan).toEqual({ action: "refuse", reason: "manifest-mismatch" });
+  });
+
+  it("refuses when manifest.createdBy disagrees with the server createdBy", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("forged-3", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-A", createdBy: "someone-else" },
+      }),
+    );
+    expect(plan).toEqual({ action: "refuse", reason: "manifest-mismatch" });
+  });
+
+  it("refuses an app record whose server-stamped orgId is missing, even if the manifest has one", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("noserver-1", {
+        citadelKind: "app",
+        createdBy: "user-a",
+        manifest: { orgId: "org-VICTIM", createdBy: "user-a" },
+      }),
+    );
+    expect(plan).toEqual({
+      action: "refuse",
+      reason: "server-fields-missing",
+    });
+  });
+
+  it("refuses an app record whose server-stamped createdBy is missing", () => {
+    const plan = planRegistryRecord(
+      makeAppRecord("noserver-2", {
+        citadelKind: "app",
+        orgId: "org-A",
+        manifest: { orgId: "org-A", createdBy: "forged" },
+      }),
+    );
+    expect(plan).toEqual({
+      action: "refuse",
+      reason: "server-fields-missing",
+    });
+  });
+});
+
+describe("exitCodeForSummary", () => {
+  const base = { errors: 0, refused: 0 };
+
+  it("is 0 when nothing was refused and nothing errored", () => {
+    expect(exitCodeForSummary(base)).toBe(0);
+  });
+
+  it("is non-zero when any record was refused", () => {
+    expect(exitCodeForSummary({ ...base, refused: 1 })).not.toBe(0);
+  });
+
+  it("is non-zero when errors were counted", () => {
+    expect(exitCodeForSummary({ ...base, errors: 1 })).not.toBe(0);
+  });
+});
+
+describe("runReconciliation (tenant isolation)", () => {
+  const ORIGINAL_ENV = { ...process.env };
+  let logSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    ddbMock.reset();
+    docClientMock.reset();
+    mockListResources.mockReset();
+    mockUpsertAppMeta.mockReset();
+    mockUpsertAppMeta.mockResolvedValue(true);
+    process.env = { ...ORIGINAL_ENV };
+    process.env.REGISTRY_ID = "reg-test";
+    process.env.APPS_TABLE = "citadel-apps-test";
+    process.env.AWS_REGION = "us-west-2";
+    docClientMock.on(GetCommand).resolves({});
+    docClientMock.on(ScanCommand).resolves({ Items: [] });
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    jest.spyOn(console, "error").mockRestore();
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  const loggedLines = (): string[] =>
+    logSpy.mock.calls.map((c: unknown[]) => String(c[0]));
+
+  it("(1) mirrors only app records and never writes agent or tool records", async () => {
+    mockListResources.mockResolvedValue([
+      serverApp("app-1"),
+      makeAppRecord("agent-1", {
+        citadelKind: "agent",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-A" },
+      }),
+      makeAppRecord("tool-1", { citadelKind: "tool", orgId: "org-A" }),
+    ]);
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockUpsertAppMeta).toHaveBeenCalledTimes(1);
+    expect(mockUpsertAppMeta.mock.calls[0][1].appId).toBe("app-1");
+    expect(summary.skippedNonApp).toBe(2);
+    expect(summary.missing).toBe(1);
+    expect(summary.scannedRegistry).toBe(3);
+  });
+
+  it("(2) writes the server-stamped orgId and createdBy, not the manifest values", async () => {
+    mockListResources.mockResolvedValue([
+      makeAppRecord("app-1", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        // Manifest agrees on identity fields here; only server fields are used.
+        manifest: { orgId: "org-A", createdBy: "user-a" },
+      }),
+    ]);
+
+    await runReconciliation({ apply: true });
+
+    const written = mockUpsertAppMeta.mock.calls[0][1];
+    expect(written.orgId).toBe("org-A");
+    expect(written.createdBy).toBe("user-a");
+  });
+
+  it("(3) refuses a record whose manifest orgId/createdBy disagree, counts it, and writes nothing for it", async () => {
+    mockListResources.mockResolvedValue([
+      serverApp("good-1"),
+      makeAppRecord("forged-1", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-VICTIM", createdBy: "victim-user" },
+      }),
+    ]);
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.refused).toBe(1);
+    expect(exitCodeForSummary(summary)).not.toBe(0);
+    const writtenIds = mockUpsertAppMeta.mock.calls.map((c) => c[1].appId);
+    expect(writtenIds).toEqual(["good-1"]);
+    // Log ids only: neither the forged nor the server org/user values leak.
+    const output = [
+      ...loggedLines(),
+      ...errSpy.mock.calls.map((c) => String(c[0])),
+    ].join("\n");
+    expect(output).toMatch(/forged-1/);
+    expect(output).not.toMatch(/org-VICTIM|victim-user/);
+    errSpy.mockRestore();
+  });
+
+  it("(3) a refused record is not counted as missing or fixed", async () => {
+    mockListResources.mockResolvedValue([
+      makeAppRecord("forged-1", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-VICTIM" },
+      }),
+    ]);
+    jest.spyOn(console, "error").mockImplementation(() => {});
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.missing).toBe(0);
+    expect(summary.fixed).toBe(0);
+    expect(summary.refused).toBe(1);
+  });
+
+  it("(4) dry run performs no write and prints the planned set (ids and org)", async () => {
+    mockListResources.mockResolvedValue([
+      serverApp("app-1", "org-A"),
+      serverApp("app-2", "org-B"),
+    ]);
+
+    const summary = await runReconciliation({ apply: false });
+
+    expect(mockUpsertAppMeta).not.toHaveBeenCalled();
+    expect(summary.mode).toBe("dry-run");
+    const lines = loggedLines();
+    expect(lines.some((l) => /appId=app-1\b.*orgId=org-A\b/.test(l))).toBe(
+      true,
+    );
+    expect(lines.some((l) => /appId=app-2\b.*orgId=org-B\b/.test(l))).toBe(
+      true,
+    );
+  });
+
+  it("(4) apply mode prints the planned set before the first write", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1", "org-A")]);
+
+    await runReconciliation({ apply: true });
+
+    expect(mockUpsertAppMeta).toHaveBeenCalledTimes(1);
+    const planLogIdx = logSpy.mock.calls.findIndex((c: unknown[]) =>
+      /appId=app-1\b.*orgId=org-A\b/.test(String(c[0])),
+    );
+    expect(planLogIdx).toBeGreaterThanOrEqual(0);
+    const planLogOrder = logSpy.mock.invocationCallOrder[planLogIdx];
+    const writeOrder = mockUpsertAppMeta.mock.invocationCallOrder[0];
+    expect(planLogOrder).toBeLessThan(writeOrder);
+  });
+
+  it("(4) the planned set excludes refused and non-app records", async () => {
+    mockListResources.mockResolvedValue([
+      serverApp("app-1", "org-A"),
+      makeAppRecord("agent-1", { citadelKind: "agent", orgId: "org-A" }),
+      makeAppRecord("forged-1", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-VICTIM" },
+      }),
+    ]);
+    jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await runReconciliation({ apply: false });
+
+    const planned = loggedLines().filter((l) => /planned\b.*orgId=/.test(l));
+    expect(planned.length).toBe(1);
+    expect(planned[0]).toMatch(/app-1/);
   });
 });

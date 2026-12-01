@@ -45,7 +45,9 @@ const ddbMock = mockClient(DynamoDBDocumentClient);
 import {
   seedMockRegistry,
   resetMockRegistry,
+  getMockRegistryService,
 } from "./fixtures/registry-service-mock";
+import { planRegistryRecord } from "../../../scripts/reconcile-apps-meta";
 
 jest.mock("../../services/registry-service", () => {
   const { getMockRegistryService } = jest.requireActual(
@@ -611,6 +613,193 @@ describe("registry-agent-record-resolver — CRUD", () => {
       } as unknown as HandlerEvent;
       const result = await invokeHandler(adminWithOrg);
       expect(result).toMatchObject({ orgId: "org-admin" });
+    });
+  });
+
+  // ─── server-stamped top-level orgId / createdBy ────────────────
+  //
+  // The reconciler (scripts/reconcile-apps-meta.ts) trusts ONLY the
+  // descriptor's top-level orgId/createdBy and refuses an app that lacks
+  // them. createApp (AppSync + intake) must therefore stamp both at the top
+  // level of the registry record, derived server-side — never from input.
+
+  describe("createApp top-level server-stamped fields", () => {
+    async function readDescriptor(appId: string) {
+      const record = await getMockRegistryService().getResource("agent", appId);
+      expect(record).toBeTruthy();
+      return {
+        record: record!,
+        descriptor: JSON.parse(record!.customDescriptorContent as string),
+      };
+    }
+
+    test("AppSync path stamps top-level orgId (caller org) and createdBy (caller identity)", async () => {
+      const result = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Stamped App", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+
+      const { descriptor } = await readDescriptor(result.appId);
+      expect(descriptor.citadelKind).toBe("app");
+      expect(descriptor.orgId).toBe("org-1");
+      expect(descriptor.createdBy).toBe("user-123");
+    });
+
+    test("AppSync path derives the top-level orgId from the claim when input omits it", async () => {
+      const result = (await invokeHandler(
+        makeOrgEvent(
+          "createApp",
+          { input: { name: "Claim Org App" } },
+          "org-claim",
+        ),
+      )) as { appId: string };
+
+      const { descriptor } = await readDescriptor(result.appId);
+      expect(descriptor.orgId).toBe("org-claim");
+      // getUserId is mocked module-wide to return "user-123".
+      expect(descriptor.createdBy).toBe("user-123");
+    });
+
+    test("top-level fields equal the manifest copies (single server-derived source)", async () => {
+      const result = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Consistent App", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+
+      const { descriptor } = await readDescriptor(result.appId);
+      expect(descriptor.manifest.orgId).toBe(descriptor.orgId);
+      expect(descriptor.manifest.createdBy).toBe(descriptor.createdBy);
+    });
+
+    test("a caller-supplied createdBy in the input is ignored", async () => {
+      const result = (await invokeHandler(
+        makeEvent("createApp", {
+          input: {
+            name: "Spoof Creator",
+            orgId: "org-1",
+            createdBy: "attacker",
+          },
+        }),
+      )) as { appId: string };
+
+      const { descriptor } = await readDescriptor(result.appId);
+      expect(descriptor.createdBy).toBe("user-123");
+      expect(descriptor.manifest.createdBy).toBe("user-123");
+    });
+
+    test("a mismatching caller-supplied orgId is still rejected and nothing is stamped", async () => {
+      await expect(
+        invokeHandler(
+          makeEvent("createApp", {
+            input: { name: "Spoof Org", orgId: "org-2" },
+          }),
+        ),
+      ).rejects.toThrow(/org/i);
+
+      const records = await getMockRegistryService().searchResources(
+        "agent",
+        "",
+      );
+      expect(records).toHaveLength(0);
+    });
+
+    test("intake path (no event) stamps top-level orgId and createdBy from its server-derived values", async () => {
+      const { createApp } = jest.requireActual(
+        "../registry-agent-record-resolver",
+      );
+      const result = (await createApp(
+        {
+          name: "Intake Stamped",
+          orgId: "intake-org",
+          sourceProjectId: "sess-1",
+        },
+        "intake-user",
+      )) as { appId: string };
+
+      const { descriptor } = await readDescriptor(result.appId);
+      expect(descriptor.orgId).toBe("intake-org");
+      expect(descriptor.createdBy).toBe("intake-user");
+      expect(descriptor.manifest.orgId).toBe("intake-org");
+      expect(descriptor.manifest.createdBy).toBe("intake-user");
+    });
+
+    test("updateApp preserves the top-level orgId and createdBy", async () => {
+      const created = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Update Me", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+
+      await invokeHandler(
+        makeEvent("updateApp", {
+          input: {
+            appId: created.appId,
+            version: 1,
+            name: "Renamed",
+            status: "DRAFT",
+          },
+        }),
+      );
+
+      const { descriptor } = await readDescriptor(created.appId);
+      expect(descriptor.orgId).toBe("org-1");
+      expect(descriptor.createdBy).toBe("user-123");
+      expect(descriptor.citadelKind).toBe("app");
+    });
+
+    test("grantAppAccess (writeManifestMutation) preserves the top-level orgId and createdBy", async () => {
+      const created = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Grant Me", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+
+      await invokeHandler(
+        makeEvent("grantAppAccess", {
+          appId: created.appId,
+          userId: "target-user",
+          role: "editor",
+        }),
+      );
+
+      const { descriptor } = await readDescriptor(created.appId);
+      expect(descriptor.orgId).toBe("org-1");
+      expect(descriptor.createdBy).toBe("user-123");
+    });
+
+    test("a freshly created app record is mirrored (not refused) by the reconciler", async () => {
+      const created = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Reconcile Me", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+
+      const { record } = await readDescriptor(created.appId);
+      const plan = planRegistryRecord(record);
+
+      expect(plan.action).toBe("mirror");
+      if (plan.action === "mirror") {
+        expect(plan.row.orgId).toBe("org-1");
+        expect(plan.row.createdBy).toBe("user-123");
+      }
+    });
+
+    test("an updated app record is still mirrored by the reconciler", async () => {
+      const created = (await invokeHandler(
+        makeEvent("createApp", {
+          input: { name: "Reconcile After Update", orgId: "org-1" },
+        }),
+      )) as { appId: string };
+      await invokeHandler(
+        makeEvent("updateApp", {
+          input: { appId: created.appId, version: 1, name: "Renamed Again" },
+        }),
+      );
+
+      const { record } = await readDescriptor(created.appId);
+      expect(planRegistryRecord(record).action).toBe("mirror");
     });
   });
 
