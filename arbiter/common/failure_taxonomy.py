@@ -131,6 +131,15 @@ DISPOSITION: dict[FailureClass, RetryDisposition] = {
 # identified by this stable string.
 POLICY_DENIED_CLASS = "GovernanceDenied"
 
+# Token a human approver's DENY is recorded under. ``stepRunner/executor.py``
+# (``deny_execution`` / ``_deny_execution_scoped``) fails the parked node with
+# ``approval_denied`` or ``approval_denied:<reason>``. It is a settled
+# governance DENY, so it classifies POLICY_DENIED (never retryable, and a
+# governance smell if an author's ``retryableErrors`` names it). The reason
+# suffix is free text, so the token is matched as the part before the first
+# ``:`` rather than through the exact-name table. See :func:`classify`.
+APPROVAL_DENIED_TOKEN = "approval_denied"
+
 # The ONE source of truth mapping an error class-name / Bedrock error code to a
 # FailureClass. Keys are the canonical (CamelCase) forms; a case-insensitive
 # fallback index (built below) also matches Bedrock's mid-stream camelCase
@@ -233,7 +242,15 @@ def classify(err: Any) -> FailureClass:
     fc = _CLASSNAME_TO_CLASS.get(code)
     if fc is not None:
         return fc
-    return _LOWER_INDEX.get(code.lower(), FailureClass.UNKNOWN)
+    fc = _LOWER_INDEX.get(code.lower())
+    if fc is not None:
+        return fc
+    # ``approval_denied`` or ``approval_denied:<free-text reason>``: the token
+    # must end the string or be followed directly by ``:``, so a near miss such
+    # as ``approval_denied_by_timeout`` is not swept in.
+    if code.split(":", 1)[0].strip().lower() == APPROVAL_DENIED_TOKEN:
+        return FailureClass.POLICY_DENIED
+    return FailureClass.UNKNOWN
 
 
 def disposition(fc: FailureClass) -> RetryDisposition:

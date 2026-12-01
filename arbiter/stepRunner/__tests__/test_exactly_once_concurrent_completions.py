@@ -85,7 +85,7 @@ def _apply_set_expression(item, expr, names, values):
         target[resolved[-1]] = value
 
 
-def _eval_condition_expression(item, expr, names, values):
+def _eval_single_condition(item, expr, names, values):
     expr = expr.strip()
     op = '<>' if '<>' in expr else '='
     lhs, rhs = expr.split(op, 1)
@@ -103,6 +103,15 @@ def _eval_condition_expression(item, expr, names, values):
     if op == '=':
         return found and target == expected
     return (not found) or target != expected
+
+
+def _eval_condition_expression(item, expr, names, values):
+    """AND over the clauses. The step runner appends a flat not-terminal status
+    guard (``#status <> :blocked0 AND ...``) to its writes."""
+    return all(
+        _eval_single_condition(item, clause, names, values)
+        for clause in expr.split(' AND ')
+    )
 
 
 class ConditionalFakeTable:
