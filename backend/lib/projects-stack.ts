@@ -413,6 +413,13 @@ export class ProjectsStack extends cdk.Stack {
           // first and degrades to a Bedrock KB query if the var/table is
           // absent.
           INGESTION_TABLE: `citadel-document-ingestion-${props.environment}`,
+          ENVIRONMENT: props.environment,
+          // Role gate (utils/write-gate.ts): same wiring as the project
+          // resolver. The parameter is owned by BackendStack and referenced
+          // here by deterministic name; REGISTRY_ID is the Registry id
+          // published to SSM above (write-gate's app-role check).
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          REGISTRY_ID: registryId,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -455,6 +462,25 @@ export class ProjectsStack extends cdk.Stack {
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/knowledge-base-id-${props.environment}`,
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/knowledge-base-datasource-id-${props.environment}`,
         ],
+      }),
+    );
+    // Role gate: read the enforcement-mode parameter only.
+    documentUploadResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
+    // Role gate app-role check reads the app record; read-only, same action
+    // and resource shape as the conversation resolver's registry grant.
+    documentUploadResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["agent-registry:GetRegistryRecord"],
+        resources: [registryArn, `${registryArn}/*`],
       }),
     );
     props.agentEventBus.grantPutEventsTo(documentUploadResolverFunction);
