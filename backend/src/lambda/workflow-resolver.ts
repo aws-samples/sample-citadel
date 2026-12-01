@@ -30,6 +30,10 @@ import { assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
+  assertEnabledCatalogModel,
+  ModelCatalogValidationError,
+} from "../utils/model-catalog";
+import {
   bind as bindingServiceBind,
   unbind as bindingServiceUnbind,
   type BindingServiceDeps,
@@ -132,6 +136,7 @@ interface WorkflowRecord {
 interface WorkflowDefinitionNode {
   id: string;
   agentId?: unknown;
+  configuration?: unknown;
 }
 
 interface WorkflowDefinitionEdge {
@@ -485,6 +490,13 @@ export async function createWorkflow(
     }
   }
 
+  // Node modelOverride must reference an enabled catalog model (same check
+  // agent-binding overrides get).
+  const invalidOverride = await findInvalidNodeModelOverride(definition);
+  if (invalidOverride) {
+    throw new Error(`Invalid workflow definition: ${invalidOverride}`);
+  }
+
   const workflow = {
     workflowId,
     orgId,
@@ -570,6 +582,15 @@ async function updateWorkflow(
       throw new Error(
         `Invalid workflow definition: ${validation.errors.join("; ")}`,
       );
+    }
+    // Only NEW or CHANGED node modelOverrides are checked against the
+    // catalog; unchanged stored values are grandfathered.
+    const invalidOverride = await findInvalidNodeModelOverride(
+      definition,
+      typeof existing.definition === "string" ? existing.definition : null,
+    );
+    if (invalidOverride) {
+      throw new Error(`Invalid workflow definition: ${invalidOverride}`);
     }
     updateExpression.push("#definition = :definition");
     expressionAttributeNames["#definition"] = "definition";
@@ -862,6 +883,87 @@ function validateDefinition(definitionJson: string): {
 }
 
 /**
+ * Reads a node's per-node `modelOverride` (`node.configuration.modelOverride`,
+ * the key the worker consumes at dispatch). Only a non-empty string counts —
+ * the worker applies the same falsy/non-string skip. `configuration` may be a
+ * parsed object or a JSON string.
+ */
+function nodeModelOverride(node: WorkflowDefinitionNode): string | undefined {
+  let configuration = node.configuration;
+  if (typeof configuration === "string") {
+    try {
+      configuration = JSON.parse(configuration);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof configuration !== "object" || configuration === null) {
+    return undefined;
+  }
+  const value = (configuration as { modelOverride?: unknown }).modelOverride;
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+function parseDefinitionNodes(
+  definitionJson: string | null | undefined,
+): WorkflowDefinitionNode[] {
+  if (!definitionJson) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(definitionJson) as ParsedWorkflowDefinition;
+    return Array.isArray(parsed?.nodes) ? parsed.nodes : [];
+  } catch {
+    // Malformed definitions are caught by the structure/publish validators.
+    return [];
+  }
+}
+
+/**
+ * Checks each node's `modelOverride` against the enabled model catalog — the
+ * exact check agent-binding model overrides get (utils/model-catalog.ts).
+ * Returns a message naming the first offending node, or null when every
+ * override is acceptable. Catalog read failures throw unchanged (fail closed).
+ *
+ * `previousDefinitionJson` grandfathers unchanged values on save: a node whose
+ * override equals the one already stored for the same node id is skipped, so
+ * legacy workflows stay editable. Publish passes no previous definition and
+ * validates every node.
+ */
+async function findInvalidNodeModelOverride(
+  definitionJson: string | null | undefined,
+  previousDefinitionJson?: string | null,
+): Promise<string | null> {
+  const previous = new Map<string, string | undefined>();
+  for (const node of parseDefinitionNodes(previousDefinitionJson)) {
+    previous.set(node.id, nodeModelOverride(node));
+  }
+  const checked = new Map<string, Error | null>();
+  for (const node of parseDefinitionNodes(definitionJson)) {
+    const modelKey = nodeModelOverride(node);
+    if (modelKey === undefined || previous.get(node.id) === modelKey) {
+      continue;
+    }
+    if (!checked.has(modelKey)) {
+      try {
+        await assertEnabledCatalogModel(docClient, modelKey);
+        checked.set(modelKey, null);
+      } catch (error: unknown) {
+        if (!(error instanceof ModelCatalogValidationError)) {
+          throw error;
+        }
+        checked.set(modelKey, error);
+      }
+    }
+    const failure = checked.get(modelKey);
+    if (failure) {
+      return `node '${node.id}': ${failure.message}`;
+    }
+  }
+  return null;
+}
+
+/**
  * Verifies that every node's agentId resolves to an existing agent in the
  * agents table AND that the agent belongs to the workflow's org or to the
  * shared 'All Organizations' sentinel.  This is the async companion to
@@ -978,6 +1080,18 @@ export async function publishWorkflow(
     throw new Error(
       `Validation failed: workflow references agents that do not exist: ${details}. ` +
         `Map each node to an existing agent before publishing; the workflow remains DRAFT.`,
+    );
+  }
+
+  // Every node's modelOverride must reference an enabled catalog model at the
+  // moment of publish (a model disabled since save blocks publishing).
+  const invalidOverride = await findInvalidNodeModelOverride(
+    workflow.definition,
+  );
+  if (invalidOverride) {
+    throw new Error(
+      `Validation failed: ${invalidOverride}. ` +
+        `Choose an enabled model for that node before publishing; the workflow remains DRAFT.`,
     );
   }
 

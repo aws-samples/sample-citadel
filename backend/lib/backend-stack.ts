@@ -2236,6 +2236,9 @@ export class BackendStack extends cdk.Stack {
           REGISTRY_GENERATION,
           // publishWorkflow writes a 'workflow-publish-approval' ledger row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Node modelOverride is checked against the enabled model catalog
+          // on save and publish (utils/model-catalog.ts).
+          MODEL_CATALOG_TABLE: modelCatalogTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "WorkflowResolverFunctionLogs", {
@@ -2250,6 +2253,8 @@ export class BackendStack extends cdk.Stack {
     this.workflowsTable.grantReadWriteData(workflowResolverFunction);
     this.appsTable.grantReadWriteData(workflowResolverFunction);
     this.agentConfigTable.grantReadData(workflowResolverFunction);
+    // GetItem on the catalog for the node modelOverride enabled check.
+    modelCatalogTable.grantReadData(workflowResolverFunction);
     this.agentEventBus.grantPutEventsTo(workflowResolverFunction);
     // Role gate: enforcement-mode parameter, plus a registry record read for
     // the app ACL (assertWriteAllowed workflow rule). Read-only.

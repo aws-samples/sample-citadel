@@ -53,6 +53,8 @@ from worker_governance import (
 # always co-deployed with index.py.
 from credential_guard import (
     CredentialRefusal,
+    MODEL_CATALOG_UNAVAILABLE,
+    MODEL_NOT_ENABLED,
     NO_ORG,
     NO_REQUIRED_PERMISSIONS,
     VEND_FAILED,
@@ -1209,6 +1211,72 @@ NO_CLOUD_SENTINEL = {"credentialMode": "none"}
 _cached_runtime_model: str | None = None
 
 
+def _index_model_catalog(
+    catalog_items: list[dict],
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Index catalog items by ``modelKey`` and by every region inference-profile
+    id, so an override given as either resolves to its catalog entry."""
+    catalog_by_key: dict[str, dict] = {}
+    catalog_by_profile: dict[str, dict] = {}
+    for item in catalog_items:
+        mk = item.get('modelKey', '')
+        if mk:
+            catalog_by_key[mk] = item
+        for profile_id in (item.get('regionProfiles') or {}).values():
+            if profile_id:
+                catalog_by_profile[profile_id] = item
+    return catalog_by_key, catalog_by_profile
+
+
+def _model_override_refusal_reason(model_override: str) -> str | None:
+    """Check a workflow node's ``modelOverride`` against the model catalog —
+    the same catalog lookup (modelKey or inference-profile id) and ``enabled``
+    gate that agent-binding model overrides get.
+
+    Returns ``None`` when the override may run, else the refusal reason:
+    ``MODEL_NOT_ENABLED`` (unknown or not ``enabled``) or
+    ``MODEL_CATALOG_UNAVAILABLE`` (the catalog could not be read — fail
+    closed). When ``MODEL_CATALOG_TABLE`` is not configured (the deployment
+    does not wire the catalog) the check is skipped, mirroring the
+    save/publish-time check in ``backend/src/utils/model-catalog.ts``.
+    """
+    catalog_table = os.environ.get('MODEL_CATALOG_TABLE')
+    if not catalog_table:
+        print(json.dumps({
+            'level': 'WARN',
+            'component': 'WorkerWrapper',
+            'action': 'model_override_catalog_check_skipped',
+            'reason': 'MODEL_CATALOG_TABLE is not configured',
+        }))
+        return None
+
+    try:
+        table = _get_dynamodb().Table(catalog_table)
+        catalog_items: list[dict] = []
+        scan_kwargs: dict = {}
+        while True:
+            page = table.scan(**scan_kwargs)
+            catalog_items.extend(page.get('Items', []))
+            last_key = page.get('LastEvaluatedKey')
+            if not last_key:
+                break
+            scan_kwargs['ExclusiveStartKey'] = last_key
+    except Exception as exc:  # noqa: BLE001 — unreadable catalog must refuse, not run unchecked
+        print(json.dumps({
+            'level': 'ERROR',
+            'component': 'WorkerWrapper',
+            'action': 'model_override_catalog_read_failed',
+            'error': str(exc),
+        }))
+        return MODEL_CATALOG_UNAVAILABLE
+
+    catalog_by_key, catalog_by_profile = _index_model_catalog(catalog_items)
+    entry = catalog_by_profile.get(model_override) or catalog_by_key.get(model_override)
+    if not entry or entry.get('status') != 'enabled':
+        return MODEL_NOT_ENABLED
+    return None
+
+
 def _resolve_runtime_model_id(*, model_override: str | None = None) -> str | None:
     """Resolve the foundation model id (baseModelId) the subprocess will invoke.
 
@@ -1246,15 +1314,7 @@ def _resolve_runtime_model_id(*, model_override: str | None = None) -> str | Non
         return None
 
     # Build a lookup: {modelKey: item, profileId: item} for reverse mapping
-    catalog_by_key: dict[str, dict] = {}
-    catalog_by_profile: dict[str, dict] = {}
-    for item in catalog_items:
-        mk = item.get('modelKey', '')
-        if mk:
-            catalog_by_key[mk] = item
-        for profile_id in (item.get('regionProfiles') or {}).values():
-            if profile_id:
-                catalog_by_profile[profile_id] = item
+    catalog_by_key, catalog_by_profile = _index_model_catalog(catalog_items)
 
     # If model_override is an inference-profile id, reverse-map to baseModelId
     if model_override:
@@ -2481,6 +2541,29 @@ def _process_workflow_node(event, message_attributes=None):
             # gate below. Raises before any further dispatch work on refusal.
             _check_approval_gate(agent, msg.agent_id)
             config = _parse_agent_config(config, agent_id=msg.agent_id, field_name='config')
+
+            # A node's modelOverride gets the same enabled-model-catalog check
+            # agent-binding overrides get. Fail closed BEFORE any credential
+            # vend, S3 load, or subprocess spawn; the CredentialRefusal below
+            # is handled by the except-Exception block (workflow.node.failed).
+            if model_override:
+                model_refusal = _model_override_refusal_reason(model_override)
+                if model_refusal:
+                    print(json.dumps({
+                        'level': 'ERROR',
+                        'component': 'WorkerWrapper',
+                        'action': 'node_model_override_refused',
+                        'reason': model_refusal,
+                        'modelOverride': model_override,
+                        'agentId': msg.agent_id,
+                        'nodeId': msg.node_id,
+                    }))
+                    _refuse_dispatch_fail_closed(
+                        agent_id=msg.agent_id,
+                        reason=model_refusal,
+                        workflow_id=msg.workflow_id,
+                        org_id=_resolve_execution_org_id(msg.execution_id),
+                    )
 
             # Same mechanism as the supervisor task path (Req 3.6): append the
             # addition to the agent's description via worker_governance.

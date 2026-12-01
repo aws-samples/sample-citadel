@@ -153,6 +153,29 @@ describe("ServicesStack — intake post-fabrication orchestration wiring", () =>
     });
   });
 
+  test("wires MODEL_CATALOG_TABLE and a GetItem-only catalog grant for the node modelOverride check", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "intake-orchestration-resolver.handler",
+      Environment: {
+        Variables: cdk.assertions.Match.objectLike({
+          MODEL_CATALOG_TABLE: "citadel-model-catalog-test",
+        }),
+      },
+    });
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: cdk.assertions.Match.arrayWith([
+          cdk.assertions.Match.objectLike({
+            Effect: "Allow",
+            Action: "dynamodb:GetItem",
+            Resource:
+              "arn:aws:dynamodb:us-west-2:123456789012:table/citadel-model-catalog-test",
+          }),
+        ]),
+      },
+    });
+  });
+
   test("provisions the intake-orchestration resolver with 512MB memory", () => {
     // Live triplicate-create incident: at the 128MB default the resolver ran
     // its DDB/registry round trips slowly enough to exhaust the 30s timeout.
