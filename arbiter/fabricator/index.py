@@ -580,12 +580,12 @@ def get_tool_fabricator_prompt():
     
     STEP 1: Design the tool mentally (determine name, parameters, return type, implementation)
     
-    STEP 2: Call write_job_file tool to save it to /tmp/[tool_name].py
+    STEP 2: Call write_job_file tool with the plain file name "[tool_name].py"; it saves the file inside the job directory and returns the full path
     
     STEP 3: Call upload_tool_to_s3 tool with the path returned by write_job_file (or the plain file name)
     
     STEP 4: Call store_tool_config_registry tool with:
-       - file_name: "/tmp/[tool_name].py"
+       - file_name: "[tool_name].py" (or the path returned by write_job_file)
        - tool_id: the tool function name (e.g., "calculate_percentage")
        - tool_schema: OpenAPI-compliant JSON schema like:
          {
@@ -647,7 +647,7 @@ def get_tool_fabricator_prompt():
         
         Step 5 - CALL store_tool_config_registry tool (REQUIRED - MOST CRITICAL STEP):
         store_tool_config_registry(
-            file_name="/tmp/validate_email.py",
+            file_name="validate_email.py",
             tool_id="validate_email",
             tool_schema={
                 "type": "object",
@@ -706,7 +706,7 @@ def get_tool_fabricator_prompt():
         <reminder>
         ⚠️ MANDATORY: You have THREE tools that MUST ALL be called for EVERY tool creation ⚠️
         
-        1. write_job_file - Save the tool code to /tmp/[tool_name].py
+        1. write_job_file - Save the tool code as [tool_name].py in the job directory (it returns the path)
         2. upload_tool_to_s3 - Upload the file to S3 storage
         3. store_tool_config_registry - Register the tool in AgentCore Registry
         
@@ -888,7 +888,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
 
     <governance_compliance>
     Your generated agents MUST:
-    - Use /tmp/ for all file writes before S3 upload
+    - Write files only with write_job_file (it saves inside the job directory) before S3 upload
     - Be deterministic (no random behavior unless explicitly required)
     - Include meaningful logging via journal or speak tools
 
@@ -909,12 +909,12 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     <persistence_workflow>
     After generating the agent code, you MUST persist the agent by calling these tools in order:
 
-    STEP 1: Call write_job_file to save the agent code to /tmp/[agent_name].py
+    STEP 1: Call write_job_file with the plain file name "[agent_name].py" to save the agent code; it saves the file inside the job directory and returns the full path
 
     STEP 2: Call upload_agent_to_s3 with the path returned by write_job_file (or the plain file name) to upload to S3 storage
 
     STEP 3: Call store_agent_config_registry with:
-       - file_name: "/tmp/[agent_name].py"
+       - file_name: "[agent_name].py" (or the path returned by write_job_file)
        - agent_id: the agent identifier (e.g., "email_validator_agent")
        - llm_tool_schema: OpenAPI-compliant JSON schema describing the handler's input parameters
        - agent_description: brief one-sentence description of what the agent does
@@ -931,7 +931,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     STEP 4: Call complete_task to signal fabrication is done.
 
     VERIFICATION CHECKLIST:
-    □ Called write_job_file with agent code to /tmp/
+    □ Called write_job_file with agent code (plain file name, job directory)
     □ Called upload_agent_to_s3 with the file path
     □ Called store_agent_config_registry with agent_id, schema, and description
     □ Called complete_task to finalize
@@ -1043,7 +1043,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     - Includes complete docstrings
     - No test code included
     - Single file, importable as module
-    - Uses /tmp/ for file operations
+    - Writes files only with write_job_file (job directory, plain file name)
     - All 4 output sections present
     - Code has NO markdown backticks
     - Metadata JSON is valid

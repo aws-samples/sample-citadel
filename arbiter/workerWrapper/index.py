@@ -1,5 +1,6 @@
 
 import atexit
+import contextlib
 import json
 import os
 import shutil
@@ -574,6 +575,8 @@ def assert_tool_spec_binding(tool_config: dict, spec_id: str | None) -> None:
 # group kill).
 # ---------------------------------------------------------------------------
 INVOCATION_DIR_PREFIX = 'citadel-inv-'
+# Variables that point scratch space and home at the private directory.
+_PRIVATE_DIR_ENV_VARS = ('TMPDIR', 'TMP', 'TEMP', 'HOME')
 LOADED_MODULE_NAME = 'loaded_module.py'
 _REAL_TMP_ROOT = '/tmp'
 # Where per-invocation directories live and where stale entries are swept.
@@ -675,6 +678,50 @@ def _end_invocation_dir() -> None:
     path, _invocation_dir = _invocation_dir, None
     if path:
         shutil.rmtree(path, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _isolated_in_process_run():
+    """Run in-process work (the direct tool-run path) in a private directory.
+
+    The SQS dispatch paths isolate a child process; the direct tool run has no
+    child, so the process itself is isolated for the duration: TMPDIR, TMP,
+    TEMP, HOME, the cwd and ``tempfile``'s default directory all point at the
+    per-invocation directory. Creating it sweeps stale entries under the temp
+    root, and stray processes from an earlier dispatch are killed first. On
+    exit, on every path, the directory is removed and the prior environment,
+    cwd and ``tempfile`` default are restored.
+    """
+    sweep_stray_processes()
+    _end_invocation_dir()
+    private_dir = _begin_invocation_dir()
+    saved_env = {var: os.environ.get(var) for var in _PRIVATE_DIR_ENV_VARS}
+    saved_tempdir = tempfile.tempdir
+    try:
+        saved_cwd = os.getcwd()
+    except OSError:
+        saved_cwd = None  # the working directory was already removed
+    try:
+        for var in _PRIVATE_DIR_ENV_VARS:
+            os.environ[var] = private_dir
+        tempfile.tempdir = private_dir
+        os.chdir(private_dir)
+        yield private_dir
+    finally:
+        # Leave the directory before removing it.
+        if saved_cwd is not None:
+            try:
+                os.chdir(saved_cwd)
+            except OSError as exc:
+                print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                                  'action': 'cwd_restore_failed', 'error': str(exc)}))
+        tempfile.tempdir = saved_tempdir
+        for var, value in saved_env.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
+        _end_invocation_dir()
 
 
 def loaded_module_path() -> str:
@@ -1676,7 +1723,7 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     # the dispatch ends. Set AFTER ``extra_env`` so a caller-supplied value
     # cannot point the child back at the shared /tmp.
     private_dir = _begin_invocation_dir()
-    for _var in ('TMPDIR', 'TMP', 'TEMP', 'HOME'):
+    for _var in _PRIVATE_DIR_ENV_VARS:
         child_env[_var] = private_dir
 
     # Propagate THIS (parent) Lambda process's import roots to the child so the
@@ -2673,7 +2720,10 @@ def process_event(event, context, message_attributes=None):
     # falling through to the SQS-oriented branches below (which all `return`
     # None having already emitted their own completion side effects).
     if tool_run_handler.is_tool_run_message(event):
-        return tool_run_handler.process_tool_run(event)
+        # Same per-invocation isolation and stale-/tmp sweep as the dispatch
+        # paths: this branch is reached directly from lambda_handler too.
+        with _isolated_in_process_run():
+            return tool_run_handler.process_tool_run(event)
 
     # Discriminated shared queue: the step runner dispatches workflow-node
     # execution over the same SQS queue the supervisor uses for task messages.
