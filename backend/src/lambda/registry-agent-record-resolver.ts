@@ -343,6 +343,13 @@ const USER_POOL_ID = process.env.USER_POOL_ID || "";
  */
 const registryLifecycle = new LifecycleManager(REGISTRY_TRANSITIONS);
 
+/**
+ * App-specific publish state. Held in the manifest and the AppsTable mirror
+ * only (never propagated to the Registry); moving it is owner-only — see
+ * assertPublishStateOwnerOnly.
+ */
+const PUBLISHED_STATUS = "PUBLISHED";
+
 // DECISION_STATUSES imported from ../services/registry-service
 
 /**
@@ -1814,6 +1821,60 @@ export async function createApp(
   return projectAgentAppNormalized(record);
 }
 
+/**
+ * Publish-state gate for updateApp. The app-specific PUBLISHED status is held
+ * in the manifest and in the AppsTable #META mirror (never in the Registry),
+ * and the mirror is the store getApp and the publish path read it from. The
+ * publish/unpublish mutations are owner-only, so updateApp (an editor-level
+ * mutation) must not be a second way to move that state.
+ *
+ * A request touches publish state when it carries a `status` AND either
+ *   - it targets PUBLISHED, or
+ *   - the app is currently PUBLISHED in the manifest or the mirror (the
+ *     handler writes `input.status` to both stores, so even re-stating the
+ *     Registry status would overwrite a PUBLISHED mirror).
+ * Such requests require the owner role (admins pass, as everywhere else).
+ *
+ * The mirror read is only paid by callers who are not owners, and fails
+ * CLOSED: if an editor's request cannot be checked against the mirror, it is
+ * refused rather than allowed to overwrite a state it cannot see.
+ */
+async function assertPublishStateOwnerOnly(
+  input: UpdateAppInput,
+  record: RegistryRecord,
+  manifest: AgentAppManifest,
+  event: unknown,
+): Promise<void> {
+  if (input.status === undefined) return;
+  if (await callerMeetsManifestRole(record, event, "owner")) return;
+
+  const ownerDenied = new Error(
+    `Access denied: requires owner role for app ${input.appId} to change its publish state`,
+  );
+  if (
+    input.status === PUBLISHED_STATUS ||
+    manifest.status === PUBLISHED_STATUS
+  ) {
+    throw ownerDenied;
+  }
+
+  let mirrorStatus: unknown;
+  try {
+    const result = await getDocClient().send(
+      new GetCommand({ TableName: APPS_TABLE, Key: { appId: input.appId } }),
+    );
+    mirrorStatus = result.Item?.status;
+  } catch (err) {
+    console.error("updateApp: could not read AppsTable publish state", err);
+    throw new Error(
+      `Unable to verify publish state for app ${input.appId}; status change refused`,
+    );
+  }
+  if (mirrorStatus === PUBLISHED_STATUS) {
+    throw ownerDenied;
+  }
+}
+
 async function updateApp(
   input: UpdateAppInput,
   userId: string,
@@ -1850,6 +1911,10 @@ async function updateApp(
       "ValidationError: orgId cannot be changed on an existing app",
     );
   }
+
+  // Publish state (status PUBLISHED, in the manifest and the AppsTable
+  // mirror) is owner-only. See assertPublishStateOwnerOnly.
+  await assertPublishStateOwnerOnly(input, existing, existingManifest, event);
 
   // sourceProjectId must reference a project in the caller's organisation —
   // checked before any write (see assertSourceProjectInCallerOrg).
@@ -3125,36 +3190,48 @@ export async function assertManifestAccess(
   event: unknown,
   requiredRole: "viewer" | "editor" | "owner",
 ): Promise<void> {
+  if (!(await callerMeetsManifestRole(record, event, requiredRole))) {
+    throw new Error(
+      `Access denied: requires ${requiredRole} role for app ${appId}`,
+    );
+  }
+}
+
+/**
+ * Non-throwing form of {@link assertManifestAccess}: true when the caller is
+ * an admin, or is in the manifest's own org and holds `requiredRole` (or
+ * higher), including the implicit-creator-owner fallback. Same rule, same
+ * fail-closed behaviour (missing/anonymous identity, unresolvable org or an
+ * org mismatch all return false); only the reporting differs, so callers that
+ * branch on the role (rather than refuse outright) share the one gate.
+ */
+async function callerMeetsManifestRole(
+  record: RegistryRecord,
+  event: unknown,
+  requiredRole: "viewer" | "editor" | "owner",
+): Promise<boolean> {
   if (isAdminFromEvent(event)) {
-    return;
+    return true;
   }
 
   const callerId = getUserId(
     (event as { identity?: Parameters<typeof getUserId>[0] })?.identity,
   );
   if (!callerId || callerId === "anonymous") {
-    throw new Error(
-      `Access denied: requires ${requiredRole} role for app ${appId}`,
-    );
+    return false;
   }
 
   const callerOrgId = await extractOrgFromEvent(event);
   const manifest = readManifest(record);
   if (!callerOrgId || callerOrgId !== manifest.orgId) {
-    throw new Error(
-      `Access denied: requires ${requiredRole} role for app ${appId}`,
-    );
+    return false;
   }
 
   // Role hierarchy, the same-org requirement and the backward-compat
   // implicit-creator-owner fallback (apps created before owner entries were
   // populated) live in utils/app-manifest-access.ts so the write gate applies
   // the identical rule.
-  if (!callerMeetsAppRole(manifest, callerId, callerOrgId, requiredRole)) {
-    throw new Error(
-      `Access denied: requires ${requiredRole} role for app ${appId}`,
-    );
-  }
+  return callerMeetsAppRole(manifest, callerId, callerOrgId, requiredRole);
 }
 
 /**
