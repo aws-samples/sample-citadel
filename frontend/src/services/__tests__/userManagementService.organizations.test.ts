@@ -1,0 +1,167 @@
+/**
+ * userManagementService (organisations) — enforcement mode fields on
+ * listOrganizations and the setOrganizationEnforcementMode mutation.
+ */
+import * as fs from 'fs';
+import * as path from 'path';
+import { buildSchema, parse, validate } from 'graphql';
+
+jest.mock('../server', () => ({
+  __esModule: true,
+  default: {
+    query: jest.fn(),
+    mutate: jest.fn(),
+    subscribe: jest.fn(),
+  },
+}));
+
+import serverService from '../server';
+import { userManagementService } from '../userManagementService';
+
+const mockQuery = serverService.query as jest.Mock;
+const mockMutate = serverService.mutate as jest.Mock;
+
+const SDL_PATH = path.resolve(__dirname, '../../../../backend/src/schema/schema.graphql');
+const schema = buildSchema(`
+  directive @aws_subscribe(mutations: [String!]!) on FIELD_DEFINITION
+  directive @aws_cognito_user_pools(cognito_groups: [String]) on FIELD_DEFINITION | OBJECT
+  directive @aws_iam on FIELD_DEFINITION | OBJECT
+  directive @aws_api_key on FIELD_DEFINITION | OBJECT
+  directive @aws_auth(cognito_groups: [String]) on FIELD_DEFINITION | OBJECT
+  scalar AWSDateTime
+  scalar AWSJSON
+  scalar AWSEmail
+  scalar AWSURL
+  scalar AWSTimestamp
+  ${fs.readFileSync(SDL_PATH, 'utf8')}
+`);
+
+function validationMessages(doc: string): string[] {
+  return validate(schema, parse(doc)).map((e) => e.message);
+}
+
+describe('userManagementService organisations', () => {
+  beforeEach(() => jest.clearAllMocks());
+  afterEach(() => jest.restoreAllMocks());
+
+  describe('listOrganizations', () => {
+    it('selects enforcementMode and enforcementEffectiveAt', async () => {
+      mockQuery.mockResolvedValue({ listOrganizations: [] });
+
+      await userManagementService.listOrganizations();
+
+      const doc = mockQuery.mock.calls[0][0] as string;
+      expect(doc).toContain('enforcementMode');
+      expect(doc).toContain('enforcementEffectiveAt');
+    });
+
+    it('does not select the external id', async () => {
+      mockQuery.mockResolvedValue({ listOrganizations: [] });
+
+      await userManagementService.listOrganizations();
+
+      expect(mockQuery.mock.calls[0][0]).not.toContain('externalId');
+    });
+
+    it('returns the override and cutoff on each organisation', async () => {
+      const orgs = [
+        {
+          orgId: 'org-1',
+          name: 'Acme',
+          description: null,
+          createdAt: '2026-01-01T00:00:00Z',
+          enforcementMode: 'shadow',
+          enforcementEffectiveAt: '2026-06-01T00:00:00Z',
+        },
+        {
+          orgId: 'org-2',
+          name: 'Beta',
+          description: null,
+          createdAt: '2026-01-02T00:00:00Z',
+          enforcementMode: null,
+          enforcementEffectiveAt: null,
+        },
+      ];
+      mockQuery.mockResolvedValue({ listOrganizations: orgs });
+
+      const result = await userManagementService.listOrganizations();
+
+      expect(result).toEqual(orgs);
+    });
+
+    it('validates against the backend schema', async () => {
+      mockQuery.mockResolvedValue({ listOrganizations: [] });
+      await userManagementService.listOrganizations();
+
+      expect(validationMessages(mockQuery.mock.calls[0][0])).toEqual([]);
+    });
+  });
+
+  describe('setOrganizationEnforcementMode', () => {
+    const updated = {
+      orgId: 'org-1',
+      name: 'Acme',
+      description: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      enforcementMode: 'strict',
+      enforcementEffectiveAt: '2026-12-01T00:00:00Z',
+    };
+
+    it('sends the mutation with the org id and mode', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationEnforcementMode: updated });
+
+      await userManagementService.setOrganizationEnforcementMode('org-1', 'strict');
+
+      expect(mockMutate).toHaveBeenCalledTimes(1);
+      expect(mockMutate).toHaveBeenCalledWith(
+        expect.stringContaining('setOrganizationEnforcementMode'),
+        { orgId: 'org-1', mode: 'strict' },
+      );
+    });
+
+    it('sends a null mode to clear the override', async () => {
+      mockMutate.mockResolvedValue({
+        setOrganizationEnforcementMode: { ...updated, enforcementMode: null },
+      });
+
+      await userManagementService.setOrganizationEnforcementMode('org-1', null);
+
+      expect(mockMutate.mock.calls[0][1]).toEqual({ orgId: 'org-1', mode: null });
+    });
+
+    it('returns the updated organisation', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationEnforcementMode: updated });
+
+      const result = await userManagementService.setOrganizationEnforcementMode('org-1', 'strict');
+
+      expect(result).toEqual(updated);
+    });
+
+    it('selects the mode and cutoff but not the external id', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationEnforcementMode: updated });
+
+      await userManagementService.setOrganizationEnforcementMode('org-1', 'shadow');
+
+      const doc = mockMutate.mock.calls[0][0] as string;
+      expect(doc).toContain('enforcementMode');
+      expect(doc).toContain('enforcementEffectiveAt');
+      expect(doc).not.toContain('externalId');
+    });
+
+    it('validates against the backend schema', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationEnforcementMode: updated });
+      await userManagementService.setOrganizationEnforcementMode('org-1', 'shadow');
+
+      expect(validationMessages(mockMutate.mock.calls[0][0])).toEqual([]);
+    });
+
+    it('rethrows the server error so the caller can show it', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockMutate.mockRejectedValue(new Error('Not authorized'));
+
+      await expect(
+        userManagementService.setOrganizationEnforcementMode('org-1', 'strict'),
+      ).rejects.toThrow('Not authorized');
+    });
+  });
+});

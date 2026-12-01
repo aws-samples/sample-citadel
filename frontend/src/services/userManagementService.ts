@@ -1,4 +1,5 @@
 import serverService from './server';
+import type { EnforcementMode } from '../lib/governance/effective-mode';
 
 const LIST_USERS = `
   query ListUsers {
@@ -82,6 +83,8 @@ const LIST_ORGANIZATIONS = `
       name
       description
       createdAt
+      enforcementMode
+      enforcementEffectiveAt
     }
   }
 `;
@@ -124,6 +127,19 @@ const CREATE_ORGANIZATION = `
   }
 `;
 
+const SET_ORGANIZATION_ENFORCEMENT_MODE = `
+  mutation SetOrganizationEnforcementMode($orgId: ID!, $mode: EnforcementMode) {
+    setOrganizationEnforcementMode(orgId: $orgId, mode: $mode) {
+      orgId
+      name
+      description
+      createdAt
+      enforcementMode
+      enforcementEffectiveAt
+    }
+  }
+`;
+
 const DELETE_ORGANIZATION = `
   mutation DeleteOrganization($orgId: String!) {
     deleteOrganization(orgId: $orgId) {
@@ -162,6 +178,16 @@ export interface Organization {
   name: string;
   description?: string;
   createdAt?: string;
+  /**
+   * Per-organisation override. Can only tighten the deployment mode; null
+   * means no override. Returned to admins only.
+   */
+  enforcementMode?: EnforcementMode | null;
+  /**
+   * Set once, the first time enforcementMode becomes shadow or strict, and
+   * kept when the override is later loosened or cleared.
+   */
+  enforcementEffectiveAt?: string | null;
 }
 
 export interface AdminCreateUserInput {
@@ -347,6 +373,26 @@ export const userManagementService = {
       return response.createOrganization;
     } catch (error: any) {
       console.error('Error creating organization:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Admin-only. Set the organisation's enforcement mode override; a null mode
+   * clears it. The backend refuses a non-admin caller.
+   */
+  async setOrganizationEnforcementMode(
+    orgId: string,
+    mode: EnforcementMode | null
+  ): Promise<Organization> {
+    try {
+      const response = await serverService.mutate<{
+        setOrganizationEnforcementMode: Organization;
+      }>(SET_ORGANIZATION_ENFORCEMENT_MODE, { orgId, mode });
+
+      return response.setOrganizationEnforcementMode;
+    } catch (error: unknown) {
+      console.error('Error setting organization enforcement mode:', error);
       throw error;
     }
   },

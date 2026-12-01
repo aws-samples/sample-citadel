@@ -36,9 +36,12 @@ import { updatePassword, signOut } from 'aws-amplify/auth';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { PageContainer } from '../components/PageContainer';
 import { TagPolicyEditor } from '../components/TagPolicyEditor';
+import { OrgEnforcementModeControl } from '../components/governance/OrgEnforcementModeControl';
+import { useGovernanceMode } from '../hooks/useGovernanceMode';
 
 export function Team() {
   const { selectedOrganization: currentOrg, currentUser, isAdmin } = useOrganization();
+  const { mode: governanceMode } = useGovernanceMode();
   const [users, setUsers] = useState<User[]>([]);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [selectedRole, setSelectedRole] = useState('');
@@ -382,6 +385,15 @@ export function Team() {
       console.error('Failed to delete organization:', err);
       setError(err.message || 'Failed to delete organization');
     }
+  };
+
+  // The mutation returns the updated organisation; merge it in place so the
+  // Manage Organizations modal stays open and keeps its scroll position.
+  const handleOrgEnforcementModeChanged = (updated: Organization) => {
+    setOrganizations((prev) =>
+      prev.map((o) => (o.orgId === updated.orgId ? { ...o, ...updated } : o))
+    );
+    toast.success(`Enforcement mode updated for ${updated.name}`);
   };
 
   const handleChangeOrganization = async (user: User) => {
@@ -1329,6 +1341,12 @@ export function Team() {
                         </Button>
                       </div>
                       <TagPolicyEditor orgId={org.orgId} isAdmin={isAdmin} />
+                      <OrgEnforcementModeControl
+                        org={org}
+                        isAdmin={isAdmin}
+                        deploymentMode={governanceMode?.enforce}
+                        onChanged={handleOrgEnforcementModeChanged}
+                      />
                     </Card>
                   ))
                 ) : (
