@@ -62,6 +62,14 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+// sourceProjectId org-ownership is covered by
+// registry-agent-record-resolver-source-project-org.test.ts; here the gate is
+// stubbed so this suite stays focused on propagation/mirroring behaviour.
+jest.mock("../../utils/project-access", () => ({
+  ...jest.requireActual("../../utils/project-access"),
+  assertProjectAccess: jest.fn().mockResolvedValue(undefined),
+}));
+
 jest.mock("../../utils/appsync-publish", () => ({
   publishAppStatusEvent: jest.fn().mockResolvedValue(undefined),
 }));

@@ -136,6 +136,7 @@ describe("CitadelRegistryStack — agent-import resolver wiring (US-IMP-017 guar
       userPool: backendStack.userPool,
       adrsTable: backendStack.adrsTable,
       organisationTable: backendStack.organisationTable,
+      projectsTable: backendStack.projectsTable,
     });
     const template = Template.fromStack(stack);
 

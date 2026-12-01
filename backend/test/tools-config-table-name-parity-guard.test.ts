@@ -251,6 +251,7 @@ describe("citadel-tools table name parity (finding 9b702e07 regression guard)", 
         userPool: backendStack.userPool,
         adrsTable: backendStack.adrsTable,
         organisationTable: backendStack.organisationTable,
+        projectsTable: backendStack.projectsTable,
       },
     );
 

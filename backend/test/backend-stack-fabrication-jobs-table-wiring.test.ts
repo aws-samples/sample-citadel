@@ -100,6 +100,7 @@ describe("CitadelRegistryStack — fabricator resolver grants on the fabrication
       userPool: backendStack.userPool,
       adrsTable: backendStack.adrsTable,
       organisationTable: backendStack.organisationTable,
+      projectsTable: backendStack.projectsTable,
     });
     template = Template.fromStack(stack);
   });

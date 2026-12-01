@@ -434,6 +434,7 @@ function synthAllStacks(): Synthesized {
     userPool: backend.userPool,
     adrsTable: backend.adrsTable,
     organisationTable: backend.organisationTable,
+    projectsTable: backend.projectsTable,
   });
 
   const workerWrapperFunctionArn = `arn:aws:lambda:${ENV.region}:${ENV.account}:function:citadel-worker-wrapper-${environment}`;
@@ -539,6 +540,7 @@ function synthAllStacks(): Synthesized {
     idempotencyTable: backend.idempotencyTable,
     agentConfigTable: backend.agentConfigTable,
     organisationTable: backend.organisationTable,
+    projectsTable: backend.projectsTable,
   });
 
   return {

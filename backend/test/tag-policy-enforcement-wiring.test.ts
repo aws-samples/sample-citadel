@@ -78,6 +78,7 @@ describe("tag-policy enforcement — ORGANIZATIONS_TABLE wiring + grants", () =>
       userPool: backendStack.userPool,
       adrsTable: backendStack.adrsTable,
       organisationTable: backendStack.organisationTable,
+      projectsTable: backendStack.projectsTable,
     });
 
     const gatewayStack = new GatewayStack(app, "TestGatewayTagPolicy", {
@@ -88,6 +89,7 @@ describe("tag-policy enforcement — ORGANIZATIONS_TABLE wiring + grants", () =>
       idempotencyTable: backendStack.idempotencyTable,
       agentConfigTable: backendStack.agentConfigTable,
       organisationTable: backendStack.organisationTable,
+      projectsTable: backendStack.projectsTable,
     });
 
     backendTemplate = Template.fromStack(backendStack);

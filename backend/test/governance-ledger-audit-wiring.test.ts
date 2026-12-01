@@ -200,6 +200,11 @@ describe("governance ledger audit wiring — RegistryStack", () => {
         "OrganisationTable",
         "citadel-organisations-test",
       ),
+      projectsTable: makeTable(
+        backend,
+        "ProjectsTable",
+        "citadel-projects-test",
+      ),
     });
     expectLedgerWiring(
       Template.fromStack(stack),
@@ -235,6 +240,11 @@ describe("governance ledger audit wiring — GatewayStack", () => {
         helper,
         "OrganisationTable",
         "citadel-organisations-test",
+      ),
+      projectsTable: makeTable(
+        helper,
+        "ProjectsTable",
+        "citadel-projects-test",
       ),
     });
     expectLedgerWiring(

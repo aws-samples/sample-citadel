@@ -113,6 +113,12 @@ export interface RegistryStackProps extends cdk.StackProps {
   adrsTable: dynamodb.ITable;
   /** Tag-policy enforcement: read-only access to the organisations table. */
   organisationTable: dynamodb.ITable;
+  /**
+   * Read-only here: createApp/updateApp load the project named by a
+   * caller-supplied sourceProjectId (assertProjectAccess) to confirm it
+   * belongs to the caller's organisation before storing it on the app.
+   */
+  projectsTable: dynamodb.ITable;
 }
 
 export class RegistryStack extends cdk.Stack {
@@ -1133,6 +1139,9 @@ export class RegistryStack extends cdk.Stack {
           APPS_TABLE: props.appsTable.tableName,
           WORKFLOWS_TABLE: props.workflowsTable.tableName,
           AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
+          // createApp/updateApp sourceProjectId org check
+          // (assertProjectAccess reads this; unset fails closed).
+          PROJECTS_TABLE: props.projectsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           USER_POOL_ID: props.userPool.userPoolId,
           REGISTRY_ID: registryId,
@@ -1181,6 +1190,14 @@ export class RegistryStack extends cdk.Stack {
       registryAgentRecordResolverFunction,
     );
     props.modelCatalogTable.grantReadData(registryAgentRecordResolverFunction);
+    // GetItem-only: assertProjectAccess does a single keyed lookup.
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.projectsTable.tableArn],
+      }),
+    );
     props.agentEventBus.grantPutEventsTo(registryAgentRecordResolverFunction);
     // Ledger audit row for app approve/reject decisions. Explicit
     // PutItem-only statement by deterministic ARN, deliberately NOT

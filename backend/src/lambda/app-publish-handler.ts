@@ -27,6 +27,7 @@ import {
 } from "@aws-sdk/client-cloudwatch-logs";
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   QueryCommand,
   UpdateCommand,
   PutCommand,
@@ -476,6 +477,38 @@ export async function provisionApiGateway(
 // ── Publish App Flow ────────────────────────────────────────
 
 /**
+ * True only when the project exists and its `organization` equals `orgId`.
+ * Fails closed (false) on a missing table, empty org, lookup error, absent
+ * project, or a project with no organization.
+ */
+async function projectBelongsToOrg(
+  docClient: DynamoDBDocumentClient,
+  projectsTable: string | undefined,
+  projectId: string,
+  orgId: string,
+): Promise<boolean> {
+  if (!projectsTable || !orgId) return false;
+  try {
+    const result = await docClient.send(
+      new GetCommand({ TableName: projectsTable, Key: { id: projectId } }),
+    );
+    const projectOrg = (result.Item as { organization?: unknown } | undefined)
+      ?.organization;
+    return (
+      typeof projectOrg === "string" &&
+      projectOrg.length > 0 &&
+      projectOrg === orgId
+    );
+  } catch (err) {
+    console.error("publishApp: project org lookup failed", {
+      projectId,
+      err: String(err),
+    });
+    return false;
+  }
+}
+
+/**
  * Full publish flow orchestrator.
  * Called by the Lambda handler for the publishApp mutation.
  */
@@ -493,6 +526,9 @@ export async function publishApp(
     environment: string;
     authorizerFnArn: string;
     region: string;
+    /** Projects table used to verify the source project's organisation before
+     * emitting intake progress. Falls back to the PROJECTS_TABLE env var. */
+    projectsTable?: string;
   } = {
     docClient: getDocClient(),
     apiGwClient: getApiGwClient(),
@@ -803,7 +839,31 @@ export async function publishApp(
     metadata.sourceProjectId.length > 0
       ? metadata.sourceProjectId
       : null;
-  if (sourceProjectId) {
+  // The stamped sourceProjectId is caller-influenced (createApp/updateApp
+  // validate it, but rows written before that gate may carry any id), so the
+  // emit is tenant-fenced here too: the project must exist and belong to the
+  // app's own organisation, else a tenant could write another org's project
+  // progress. Fail closed — a missing table, lookup error, absent project, or
+  // org-less project all skip the emit (never the publish).
+  const appOrgId =
+    typeof manifest.orgId === "string" && manifest.orgId.length > 0
+      ? manifest.orgId
+      : (metadata.orgId ?? "");
+  if (
+    sourceProjectId &&
+    !(await projectBelongsToOrg(
+      deps.docClient,
+      deps.projectsTable ?? process.env.PROJECTS_TABLE,
+      sourceProjectId,
+      appOrgId,
+    ))
+  ) {
+    // IDs only — never project/app content.
+    console.warn("publishApp: intake progress skipped (project org mismatch)", {
+      appId,
+      sourceProjectId,
+    });
+  } else if (sourceProjectId) {
     try {
       await deps.eventBridgeClient.send(
         new PutEventsCommand({
