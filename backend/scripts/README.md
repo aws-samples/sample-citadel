@@ -66,6 +66,53 @@ Flags: `--org` (required), `--registry-id` (required), `--table-agents` (require
 (also consider rows lacking `citadelKind` whose orgId is absent — `decision#` keys
 and orgId `'All Organizations'` rows are never touched).
 
+## backfill-app-record-identity
+
+Owner-run, one-off. Stamps top-level `orgId` and `createdBy` on existing app
+registry records so the strict reconciler (`reconcile-apps-meta.ts`), which takes
+identity only from those server-stamped fields, can mirror them (decision
+12fac259, option A). Apps created since `createApp`/intake started stamping the
+fields are skipped.
+
+Candidates are records with top-level `citadelKind: "app"` and neither
+top-level `orgId` nor `createdBy`. A candidate is stamped only when its
+manifest `orgId`/`createdBy` are present and equal the AppsTable `#META` row's.
+Otherwise it is **refused** (nothing written; the log shows the appId and a
+reason code, never the org or user values): a top-level `origin`, `invocation`
+or `governanceAttestation` marker; one of the two top-level fields present, or
+top-level values that differ from the manifest; manifest identity missing; no
+`#META` row; `#META` differing from the manifest; or the record or `#META` row
+changing between the scan and the write. Every other descriptor field is
+preserved. The planned set (appId, orgId, createdBy, registryStatus) is printed
+before any write, and the record and `#META` row are re-read and compared right
+before each write.
+
+**Only DRAFT apps are stamped.** The registry can demote a non-DRAFT record to
+DRAFT on a content edit, and there is no status-preserving write path. As in
+`backfill-citadel-kind.ts` (reports non-DRAFT records, does not rewrite them) and
+`backfill-record-org.ts` (writes registry records only when DRAFT), a non-DRAFT
+app (or one with no status) is refused with reason `non-draft-status`: it is
+listed in the plan with its `registryStatus`, counted as refused (exit code 1),
+and left untouched. A record that leaves DRAFT between the scan and the write is
+refused as `changed-since-plan`. Such apps need their identity fields set by
+another route. A write that still changes a record's status is logged as
+`STATUS-CHANGED`.
+
+```bash
+# Dry-run (default): prints the planned set and counts, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/backfill-app-record-identity.ts \
+  --registry-id <id> --apps-table <table> --region <region>
+
+# Apply
+npx ts-node --project tsconfig.scripts.json scripts/backfill-app-record-identity.ts \
+  --registry-id <id> --apps-table <table> --region <region> --apply
+```
+
+Flags: `--registry-id` (required), `--apps-table` (required), `--region` (or
+`AWS_REGION`), `--apply`, `--dry-run` (default), `--delay-ms` (default 250,
+between registry and DynamoDB calls). Exit code 1 when any record was refused or
+any error occurred. Re-running is safe: stamped records are skipped.
+
 ## resync-datastore-roles
 
 Re-issues the scoped IAM inline policy for each S3 datastore's `citadel-ds-{id}` role **and** backfills Citadel ownership tags on the S3 buckets. After the S3 adapter's `requiredPolicies` was tightened to scope `DeleteBucket`/`DeleteObject` to the specific bucket ARN (instead of `*`), existing roles still carry the old wildcard grants. Additionally, the new tag-based adoption guard requires `citadel:dataStoreId` + `citadel:orgId` tags on every bucket — existing buckets created before the guard have none.
@@ -147,12 +194,14 @@ Flags: `--table` (required), `--workflows-table` (required), `--bucket`
 Identifies and optionally deletes non-blueprint DRAFT workflow copies whose definition still contains nodes with `agentId` starting `placeholder-`. These are intermediate copies created during the fabrication flow that were never finalised — the placeholder agent IDs were never replaced with real agent IDs.
 
 Selection criteria (all must hold):
+
 - `isBlueprint` is NOT `'true'` (copies, not source blueprints)
 - `status` is `'DRAFT'`
 - At least one node in the parsed `definition` has an `agentId` starting `placeholder-`
 - No execution references exist in the executions table (via WorkflowIndex GSI)
 
 Exclusions:
+
 - **Blueprints** (`isBlueprint = 'true'`) are never touched
 - **PUBLISHED** rows are never touched
 - **Bound workflows** (workflow has an `appId` attribute set, or appears in any app's `workflowIds` array) are reported as `BOUND, SKIPPED`
@@ -185,6 +234,7 @@ detection via `workflowIds`), `--apply`, `--dry-run` (default). Idempotent.
 Identifies and optionally deletes non-blueprint DRAFT workflows whose name starts with a configurable prefix (default `Untitled Workflow`), that have never been executed and are not bound to any app. These are leftover draft workflows created during exploratory canvas sessions that were abandoned without being named, executed, or published.
 
 Selection criteria (all must hold):
+
 - `isBlueprint` is NOT `'true'`
 - `status` is `'DRAFT'`
 - `name` starts with the `--name-prefix` string (default `Untitled Workflow`)
@@ -193,6 +243,7 @@ Selection criteria (all must hold):
 - Not bound to any app (neither via `appId` attribute nor via any app's `workflowIds` array)
 
 Exclusions:
+
 - **Blueprints** (`isBlueprint = 'true'`) are never touched
 - **PUBLISHED** rows are never touched
 - **Executed** workflows (any row in the executions table referencing the workflowId) are never touched
