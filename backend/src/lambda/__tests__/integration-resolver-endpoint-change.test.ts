@@ -95,6 +95,7 @@ process.env.INTEGRATIONS_TABLE = "TestIntegrationsTable";
 process.env.EVENT_BUS_NAME = "test-event-bus";
 
 import { handler } from "../integration-resolver";
+import { provisionCredentialProvider } from "../../utils/gateway-target-manager";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 
@@ -200,6 +201,9 @@ beforeEach(() => {
     return Promise.resolve({});
   });
   mockSsmSend.mockResolvedValue({});
+  (provisionCredentialProvider as jest.Mock).mockResolvedValue({
+    credentialProviderArn: "arn:aws:bedrock-agentcore:us-east-1:123:cp/x",
+  });
 });
 
 describe("updateIntegration endpoint change requires fresh credentials", () => {
