@@ -271,6 +271,60 @@ describe("eval-resolver", () => {
       expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
     });
 
+    test("updateEvalSuite on an ARCHIVED suite that was FROZEN (frozenAt set) -> rejected, zero writes", async () => {
+      // archiveEvalSuite only SETs status/version/updatedAt, so the frozenAt
+      // stamp from freezeEvalSuite survives and records the frozen origin.
+      ddbMock.on(GetCommand).resolves({
+        Item: existingSuite({
+          status: "ARCHIVED",
+          frozenAt: "2026-04-30T00:00:00.000Z",
+          frozenBy: "user-architect",
+        }),
+      });
+      const auth = authContextFor("architect");
+      await expect(
+        updateEvalSuite("suite-1", baseSuiteInput(), auth),
+      ).rejects.toThrow(/frozen\/referenced and cannot be mutated/);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    });
+
+    test("addEvalCase / updateEvalCase / deleteEvalCase on an ARCHIVED-from-FROZEN suite -> rejected, zero writes", async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: existingSuite({
+          status: "ARCHIVED",
+          frozenAt: "2026-04-30T00:00:00.000Z",
+        }),
+      });
+      const auth = authContextFor("architect");
+      await expect(
+        addEvalCase("suite-1", baseCaseInput(), auth),
+      ).rejects.toThrow(/frozen\/referenced and cannot be mutated/);
+      await expect(
+        updateEvalCase("suite-1", "case-1", baseCaseInput(), auth),
+      ).rejects.toThrow(/frozen\/referenced and cannot be mutated/);
+      await expect(deleteEvalCase("suite-1", "case-1", auth)).rejects.toThrow(
+        /frozen\/referenced and cannot be mutated/,
+      );
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+    });
+
+    test("updateEvalSuite on an ARCHIVED suite that was never frozen (archived from DRAFT) still succeeds", async () => {
+      const archivedFromDraft = existingSuite({ status: "ARCHIVED" });
+      ddbMock.on(GetCommand).resolves({ Item: archivedFromDraft });
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: { ...archivedFromDraft, name: "Updated", version: 2 },
+      });
+      const auth = authContextFor("architect");
+      const result = await updateEvalSuite(
+        "suite-1",
+        baseSuiteInput({ name: "Updated" }),
+        auth,
+      );
+      expect(result.name).toBe("Updated");
+    });
+
     test("updateEvalSuite on a plain DRAFT (unreferenced) suite succeeds", async () => {
       ddbMock.on(GetCommand).resolves({ Item: existingSuite() });
       ddbMock.on(UpdateCommand).resolves({

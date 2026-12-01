@@ -1,0 +1,195 @@
+/**
+ * Approval invalidation on agent code change (Continuum 01a22962c85b7f).
+ *
+ * updateAgentCode replaces the executable source an approved agent runs, but
+ * used to leave the agent's Registry approval untouched, so unreviewed code
+ * ran under an APPROVED record. Convention applied (same as
+ * agent-config-resolver.ts / tool-config-resolver.ts, decisions b9910580 and
+ * df5c0472): a content edit to a non-DRAFT Registry record goes through
+ * RegistryService.updateResource, which returns the record to DRAFT; the
+ * resolver logs "approval invalidated by content edit" and does NOT
+ * auto-resubmit. The demotion runs BEFORE the S3 write so a failure leaves
+ * the agent demoted (fail-closed) rather than approved with unreviewed code.
+ */
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import {
+  AgentRegistryControlClient,
+  GetRegistryRecordCommand,
+  UpdateRegistryRecordCommand,
+} from "@aws-sdk/client-agent-registry-control";
+import { mockClient } from "aws-sdk-client-mock";
+
+const dynamoMock = mockClient(DynamoDBDocumentClient);
+const s3Mock = mockClient(S3Client);
+const registryMock = mockClient(AgentRegistryControlClient);
+
+import { handler } from "../agent-code-resolver";
+
+type HandlerEvent = Parameters<typeof handler>[0];
+
+const ORG_ID = "org-a";
+const WRITER_IDENTITY = {
+  sub: "writer-1",
+  "custom:organization": ORG_ID,
+  "cognito:groups": ["architect"],
+};
+
+const META = {
+  categories: ["x"],
+  icon: "i",
+  state: "active",
+  manifest: { note: "marks record type=agent" },
+  orgId: ORG_ID,
+};
+
+function mockRecord(status: string): void {
+  registryMock.on(GetRegistryRecordCommand).resolves({
+    recordId: "a1",
+    name: "a1",
+    status,
+    descriptors: { custom: { data: JSON.stringify(META) } },
+  });
+}
+
+function mockUpdateResult(status: string): void {
+  registryMock.on(UpdateRegistryRecordCommand).resolves({
+    recordId: "a1",
+    name: "a1",
+    status,
+    descriptors: { custom: { data: JSON.stringify(META) } },
+  });
+}
+
+const makeEvent = (code = "print('x')"): HandlerEvent =>
+  ({
+    info: { fieldName: "updateAgentCode" },
+    arguments: { input: { agentId: "a1", code } },
+    identity: WRITER_IDENTITY,
+  }) as unknown as HandlerEvent;
+
+describe("agent-code-resolver — approval invalidation on code change", () => {
+  beforeEach(() => {
+    dynamoMock.reset();
+    s3Mock.reset();
+    registryMock.reset();
+    process.env.AGENT_BUCKET_NAME = "test-bucket";
+    process.env.AGENT_CONFIG_TABLE = "test-agent-config";
+    process.env.REGISTRY_ID = "test-registry-id";
+    dynamoMock.on(GetCommand).resolves({
+      Item: { agentId: "a1", config: { filename: "my_agent.py" } },
+    });
+    s3Mock.on(PutObjectCommand).resolves({ VersionId: "v2" });
+  });
+
+  afterEach(() => {
+    delete process.env.AGENT_BUCKET_NAME;
+    delete process.env.AGENT_CONFIG_TABLE;
+    delete process.env.REGISTRY_ID;
+  });
+
+  test("APPROVED agent: code change writes the Registry record (demotes to DRAFT) and then the code", async () => {
+    mockRecord("APPROVED");
+    mockUpdateResult("DRAFT");
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+
+    await handler(makeEvent());
+
+    expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
+      1,
+    );
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+    expect(info).toHaveBeenCalledWith(
+      "approval invalidated by content edit",
+      JSON.stringify({ agentId: "a1", from: "APPROVED", to: "DRAFT" }),
+    );
+    info.mockRestore();
+  });
+
+  test("demotion write preserves the existing custom metadata (orgId, manifest) and stamps codeUpdatedAt", async () => {
+    mockRecord("APPROVED");
+    mockUpdateResult("DRAFT");
+
+    await handler(makeEvent());
+
+    const input = registryMock.commandCalls(UpdateRegistryRecordCommand)[0]
+      .args[0].input as {
+      descriptors?: {
+        optionalValue?: {
+          custom?: { optionalValue?: { data?: { optionalValue?: string } } };
+        };
+      };
+    };
+    const written = JSON.parse(
+      input.descriptors!.optionalValue!.custom!.optionalValue!.data!
+        .optionalValue!,
+    );
+    expect(written).toMatchObject(META);
+    expect(typeof written.codeUpdatedAt).toBe("string");
+    expect(Number.isNaN(Date.parse(written.codeUpdatedAt))).toBe(false);
+  });
+
+  test("the Registry demotion happens BEFORE the S3 write", async () => {
+    mockRecord("APPROVED");
+    const order: string[] = [];
+    registryMock.on(UpdateRegistryRecordCommand).callsFake(async () => {
+      order.push("registry");
+      return { recordId: "a1", name: "a1", status: "DRAFT" };
+    });
+    s3Mock.on(PutObjectCommand).callsFake(async () => {
+      order.push("s3");
+      return { VersionId: "v2" };
+    });
+
+    await handler(makeEvent());
+
+    expect(order).toEqual(["registry", "s3"]);
+  });
+
+  test("PENDING_APPROVAL agent: code change also invalidates (the approver must not approve code they did not review)", async () => {
+    mockRecord("PENDING_APPROVAL");
+    mockUpdateResult("DRAFT");
+
+    await handler(makeEvent());
+
+    expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
+      1,
+    );
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+  });
+
+  test("DRAFT agent: code change is a plain S3 write with no Registry write", async () => {
+    mockRecord("DRAFT");
+
+    await handler(makeEvent());
+
+    expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
+      0,
+    );
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+  });
+
+  test("fail-closed: if the Registry demotion write fails, the code is NOT written", async () => {
+    mockRecord("APPROVED");
+    registryMock
+      .on(UpdateRegistryRecordCommand)
+      .rejects(new Error("registry down"));
+    jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(handler(makeEvent())).rejects.toThrow(
+      /Failed to update agent code/,
+    );
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+
+  test("fail-closed: if the Registry still reports APPROVED after the write, the code is NOT written", async () => {
+    mockRecord("APPROVED");
+    mockUpdateResult("APPROVED");
+    jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(handler(makeEvent())).rejects.toThrow(
+      /approval was not invalidated/,
+    );
+    expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+  });
+});

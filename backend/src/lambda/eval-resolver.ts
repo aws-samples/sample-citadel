@@ -24,7 +24,9 @@ import {
  * every case-mutating or suite-content-mutating operation
  * (updateEvalSuite, addEvalCase, updateEvalCase, deleteEvalCase,
  * importReplayAsEvalCase) MUST first load the parent suite and reject if
- * status === 'FROZEN' OR references.length > 0, throwing a ValidationError
+ * status === 'FROZEN' OR frozenAt is set (a suite archived from FROZEN keeps
+ * the frozenAt stamp freezeEvalSuite wrote, so ARCHIVED-from-FROZEN stays
+ * immutable) OR references.length > 0, throwing a ValidationError
  * BEFORE any DDB write. This mirrors assert_spec_approved
  * (arbiter/fabricator/tools_config.py:197-234): a referenced/frozen
  * artifact is read-only to consumers, enforced on the write path itself
@@ -206,10 +208,11 @@ function validateCaseInput(input: EvalCaseInput): void {
 // ── Immutability write-path guard ─────────────────────────────────────────
 
 /**
- * Load the parent suite and reject BEFORE any DDB write if it is FROZEN or
- * referenced. Every mutating operation on a suite's content or its cases
- * routes through this guard first. Returns the loaded suite so callers
- * don't re-fetch.
+ * Load the parent suite and reject BEFORE any DDB write if it is FROZEN, was
+ * ever frozen (frozenAt is set — archiveEvalSuite SETs only status/version/
+ * updatedAt, so the stamp survives FROZEN -> ARCHIVED), or is referenced.
+ * Every mutating operation on a suite's content or its cases routes through
+ * this guard first. Returns the loaded suite so callers don't re-fetch.
  */
 async function assertSuiteMutable(
   suiteId: string,
@@ -222,7 +225,11 @@ async function assertSuiteMutable(
   if (event) {
     await assertRowOrg(suite, event);
   }
-  if (suite.status === "FROZEN" || (suite.references?.length ?? 0) > 0) {
+  if (
+    suite.status === "FROZEN" ||
+    suite.frozenAt ||
+    (suite.references?.length ?? 0) > 0
+  ) {
     throw new Error(
       `ValidationError: eval suite ${suiteId} is frozen/referenced and cannot be mutated`,
     );

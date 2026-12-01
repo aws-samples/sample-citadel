@@ -371,6 +371,12 @@ export interface AgentCustomMetadata {
   orgId?: string;
   /** AppSync caller identity (Cognito sub/username) recorded at create time. */
   createdBy?: string;
+  /**
+   * ISO timestamp stamped by updateAgentCode on every code change to an
+   * APPROVED / PENDING_APPROVAL agent. The registry only demotes on a real
+   * content edit, so this marker guarantees the write changes the record.
+   */
+  codeUpdatedAt?: string;
   /** Present only on imported agents (US-IMP-001). Absent ⇒ AGENTCORE_RUNTIME. */
   invocation?: AgentInvocationBlock;
   /** Present only on imported agents (US-IMP-001). */

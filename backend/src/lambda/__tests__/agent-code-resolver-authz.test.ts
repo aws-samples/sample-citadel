@@ -37,6 +37,7 @@ import {
 import {
   AgentRegistryControlClient,
   GetRegistryRecordCommand,
+  UpdateRegistryRecordCommand,
 } from "@aws-sdk/client-agent-registry-control";
 import { mockClient } from "aws-sdk-client-mock";
 
@@ -72,6 +73,12 @@ function agentDescriptor(orgId: string): string {
 }
 
 function mockRegistryRecord(recordId: string, orgId: string | null): void {
+  // updateAgentCode returns an APPROVED agent to DRAFT before writing code.
+  registryMock.on(UpdateRegistryRecordCommand).resolves({
+    recordId: recordId,
+    name: recordId,
+    status: "DRAFT",
+  });
   registryMock.on(GetRegistryRecordCommand).resolves({
     recordId,
     name: recordId,
