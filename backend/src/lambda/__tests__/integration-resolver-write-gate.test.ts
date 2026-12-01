@@ -4,6 +4,11 @@
  * A read-only role (developer) or a role with no registry grant
  * (project_manager) is refused before any Secrets Manager, SSM, or DynamoDB
  * write, mirroring the UnauthorizedError shape the other resolvers use.
+ *
+ * deleteIntegration, connectIntegration, disconnectIntegration and
+ * testIntegration also change state or send the stored secret to the
+ * configured host, so they require registry:update and are refused before
+ * the row is read or any event, secret, SSM or DynamoDB call is made.
  */
 
 const mockDynamoSend = jest.fn();
@@ -140,6 +145,14 @@ function updateEvent(groups: string[]): HandlerEvent {
   } as unknown as HandlerEvent;
 }
 
+function lifecycleEvent(fieldName: string, groups: string[]): HandlerEvent {
+  return {
+    info: { fieldName },
+    arguments: { integrationId: "int-1" },
+    identity: identity(groups),
+  } as unknown as HandlerEvent;
+}
+
 function writeCalls() {
   const secretWrites = mockSecretsSend.mock.calls.filter(
     ([cmd]) => cmd._type === "CreateSecret" || cmd._type === "UpdateSecret",
@@ -148,10 +161,14 @@ function writeCalls() {
   return { secretWrites, puts, ssm: mockSsmSend.mock.calls };
 }
 
+let currentStatus = "CONFIGURED";
+
 beforeEach(() => {
   jest.clearAllMocks();
+  currentStatus = "CONFIGURED";
   mockDynamoSend.mockImplementation((cmd: { _type?: string }) => {
-    if (cmd._type === "Query") return Promise.resolve({ Items: [{ ...ROW }] });
+    if (cmd._type === "Query")
+      return Promise.resolve({ Items: [{ ...ROW, status: currentStatus }] });
     return Promise.resolve({});
   });
   mockSecretsSend.mockImplementation((cmd: { _type?: string }) => {
@@ -222,5 +239,50 @@ describe("integration writes require the registry write permission", () => {
     await expect(handler(createEvent(["editor"]))).rejects.toThrow(
       /UnauthorizedError/,
     );
+  });
+});
+
+describe("integration lifecycle mutations require the registry write permission", () => {
+  const LIFECYCLE_FIELDS = [
+    "deleteIntegration",
+    "connectIntegration",
+    "disconnectIntegration",
+    "testIntegration",
+  ];
+
+  describe.each(LIFECYCLE_FIELDS)("%s", (fieldName) => {
+    // disconnect is only valid from CONNECTED; the others from CONFIGURED.
+    const startStatus =
+      fieldName === "disconnectIntegration" ? "CONNECTED" : "CONFIGURED";
+
+    describe.each([["developer"], ["project_manager"], [""]])(
+      "caller role %p",
+      (role) => {
+        test("is denied before the row is read or any side effect runs", async () => {
+          currentStatus = startStatus;
+          await expect(
+            handler(lifecycleEvent(fieldName, role ? [role] : [])),
+          ).rejects.toThrow(
+            /UnauthorizedError: registry:update permission required/,
+          );
+          expect(mockDynamoSend).not.toHaveBeenCalled();
+          expect(mockSecretsSend).not.toHaveBeenCalled();
+          expect(mockSsmSend).not.toHaveBeenCalled();
+          expect(mockEventBridgeSend).not.toHaveBeenCalled();
+        });
+      },
+    );
+
+    describe.each([["architect"], ["admin"]])("caller role %p", (role) => {
+      test("is allowed", async () => {
+        currentStatus = startStatus;
+        mockSecretsSend.mockImplementation(() =>
+          Promise.resolve({ SecretString: JSON.stringify({ apiToken: "t" }) }),
+        );
+        await expect(
+          handler(lifecycleEvent(fieldName, [role])),
+        ).resolves.toBeDefined();
+      });
+    });
   });
 });

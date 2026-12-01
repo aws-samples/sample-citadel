@@ -8,7 +8,6 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import {
   SecretsManagerClient,
-  CreateSecretCommand,
   GetSecretValueCommand,
   UpdateSecretCommand,
   DeleteSecretCommand,
@@ -414,8 +413,12 @@ async function requireEffectiveOrgId(event: AppSyncEvent): Promise<string> {
  * it needs the same registry write grants as the other registry mutations:
  * registry:create for createIntegration, registry:update for
  * updateIntegration (architect, plus admin via the hasPermission bypass).
- * Roles come from verified `cognito:groups` only. Runs before any org
- * lookup, Secrets Manager, SSM, or DynamoDB access.
+ * deleteIntegration, connectIntegration, disconnectIntegration and
+ * testIntegration also change integration state or send the stored secret
+ * to the configured host, so they require registry:update too (there is no
+ * registry:delete grant). Roles come from verified `cognito:groups` only.
+ * Runs before any org lookup, Secrets Manager, SSM, EventBridge, or
+ * DynamoDB access.
  */
 function requireRegistryWritePermission(
   event: unknown,
@@ -869,6 +872,70 @@ function assertValidEndpointValue(
   }
 }
 
+/**
+ * Move an integration's AgentCore Identity credential provider onto the
+ * credentials supplied with an endpoint change. `provisionCredentialProvider`
+ * upserts per integration, so the existing provider (and the ARN the gateway
+ * target references) is overwritten with the new key / OAuth client. If the
+ * auth method changed, the provider of the old type is deleted after the new
+ * one exists; if the new auth method needs no provider, the old one is
+ * deleted and its fields are cleared from the row.
+ *
+ * Fails closed: any provisioning or cleanup error is rethrown and the row is
+ * left untouched, so the caller rejects the update before writing anything.
+ */
+async function rebindCredentialProvider(
+  integration: Awaited<ReturnType<typeof getIntegration>>,
+  credentials: IntegrationCredentialsInput,
+): Promise<void> {
+  const newType = getCredentialProviderType(
+    integration.integrationType,
+    credentials,
+  );
+  const previousType = inferCredentialProviderType(integration);
+  if (!newType && !previousType) return;
+
+  let provision: ProvisionResult = {};
+  try {
+    if (newType) {
+      provision = await provisionProviderForIntegration(
+        integration.integrationId,
+        integration.integrationType,
+        credentials,
+      );
+    }
+    if (previousType && previousType !== newType) {
+      await deprovisionCredentialProvider(
+        integration.integrationId,
+        previousType,
+      );
+    }
+  } catch (rebindErr: unknown) {
+    console.error("Credential provider rebind failed:", {
+      integrationId: integration.integrationId,
+      integrationType: integration.integrationType,
+      error: rebindErr instanceof Error ? rebindErr.message : String(rebindErr),
+    });
+    throw new Error(
+      `Failed to rebind credential provider: ${rebindErr instanceof Error ? rebindErr.message : String(rebindErr)}`,
+    );
+  }
+
+  if (provision.credentialProviderArn && provision.credentialProviderType) {
+    integration.credentialProviderArn = provision.credentialProviderArn;
+    integration.credentialProviderType = provision.credentialProviderType;
+    if (provision.agentCoreCallbackUrl) {
+      integration.agentCoreCallbackUrl = provision.agentCoreCallbackUrl;
+    } else {
+      delete integration.agentCoreCallbackUrl;
+    }
+  } else {
+    delete integration.credentialProviderArn;
+    delete integration.credentialProviderType;
+    delete integration.agentCoreCallbackUrl;
+  }
+}
+
 async function updateIntegration(
   input: UpdateIntegrationInput,
   event: unknown,
@@ -928,6 +995,13 @@ async function updateIntegration(
         `Invalid credentials: ${credValidation.errors.join(", ")}`,
       );
     }
+
+    // The AgentCore credential provider holds its own copy of the API key /
+    // OAuth client and the gateway sends it to the integration's host, so it
+    // has to move to the fresh credentials together with the endpoint. This
+    // runs before the secret, SSM and row writes so a failure leaves them
+    // untouched.
+    await rebindCredentialProvider(integration, input.credentials);
   }
 
   if (input.credentials) {
@@ -966,9 +1040,11 @@ async function updateIntegration(
         : {};
       const mergedData = { ...existingData, ...secretValue };
 
+      // Update the integration's own secret in place: it is the one
+      // testIntegration reads and deletion removes.
       await secretsManager.send(
-        new CreateSecretCommand({
-          Name: integration.secretArn.split(":").pop()!,
+        new UpdateSecretCommand({
+          SecretId: integration.secretArn,
           SecretString: JSON.stringify(mergedData),
         }),
       );
@@ -1059,6 +1135,8 @@ async function updateIntegration(
 }
 
 async function testIntegration(integrationId: string, event: unknown) {
+  requireRegistryWritePermission(event, "registry:update", "test integration");
+
   const integration = await getIntegration(integrationId);
 
   // Org scoping (finding ca76d041): reconcile BEFORE reading the secret,
@@ -1166,6 +1244,12 @@ async function testIntegration(integrationId: string, event: unknown) {
  * surfaced so the frontend can redirect the user to the IdP.
  */
 async function connectIntegration(integrationId: string, event: unknown) {
+  requireRegistryWritePermission(
+    event,
+    "registry:update",
+    "connect integration",
+  );
+
   const integration = await getIntegration(integrationId);
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
@@ -1245,6 +1329,12 @@ async function connectIntegration(integrationId: string, event: unknown) {
 }
 
 async function disconnectIntegration(integrationId: string, event: unknown) {
+  requireRegistryWritePermission(
+    event,
+    "registry:update",
+    "disconnect integration",
+  );
+
   const integration = await getIntegration(integrationId);
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
@@ -1372,6 +1462,12 @@ async function getIntegration(integrationId: string) {
  * frontend can show "Disconnecting..." until the handler finishes.
  */
 async function deleteIntegration(integrationId: string, event: unknown) {
+  requireRegistryWritePermission(
+    event,
+    "registry:update",
+    "delete integration",
+  );
+
   const integration = await getIntegration(integrationId);
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
