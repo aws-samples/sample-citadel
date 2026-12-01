@@ -200,7 +200,9 @@ Same bundled aws-cdk-lib copy. See GHSA-6j4f-fj2g-mc7p justification above.
 2. Check for a deepmerge release beyond 4.3.1 that patches the advisory.
 3. When resolved, remove this entry from both `.audit-ci.json` and `frontend/.audit-ci.json`.
 
-## GHSA-rj75-hqrm-r3gf — postcss-selector-parser (MODERATE quadratic complexity in flat selector parsing)
+## GHSA-rj75-hqrm-r3gf — postcss-selector-parser (MODERATE quadratic complexity in flat selector parsing) — RESOLVED, entry removed
+
+**Resolved (2026-12-01):** `frontend/package-lock.json` resolves `postcss-selector-parser@6.1.6` through the existing `overrides.postcss-selector-parser` floor (`>=6.1.5 <7`), at or above the advisory's fixed version 6.1.5. `audit-ci` no longer reports it. The entry is removed from `frontend/.audit-ci.json`. The text below is historical.
 
 **Added: 2026-10-06** | **revisitBy: 2026-12-06**
 
@@ -226,7 +228,9 @@ features used in the project). No 0.5.x release of `@tailwindcss/typography` shi
 1. Check for `@tailwindcss/typography` releases with `postcss-selector-parser >=7.1.6`.
 2. When available, bump `@tailwindcss/typography` and remove this allowlist entry.
 
-## GHSA-3g3m-2fjr-6pw4 — glob (MODERATE ReDoS via pattern compilation)
+## GHSA-3g3m-2fjr-6pw4 — glob (MODERATE ReDoS via pattern compilation) — RESOLVED, entry removed
+
+**Resolved (2026-12-01):** a global `overrides.glob` floor of `>=14.0.6 <15` was added to the root `package.json` (key `"."` inside the existing `glob` object override) and to `frontend/package.json`. Both lockfiles resolve `glob@14.0.7` everywhere, including the `test-exclude` chain that previously held `glob@10.5.0`. `npm update glob` alone could not do this because `jest` (`glob@^13.0.6`) and `test-exclude@7.0.2` (`glob@^10.4.1`) cap the range; the override replaces those ranges. The entry is removed from `.audit-ci.json` and `frontend/.audit-ci.json`. The text below is historical, including its claim that an override risks breaking jest.
 
 **Added: 2026-10-31** | **revisitBy: 2027-01-31**
 
@@ -250,7 +254,9 @@ features used in the project). No 0.5.x release of `@tailwindcss/typography` shi
 1. Check for jest and test-exclude releases with `glob >=14.0.2`.
 2. When available, bump and remove this allowlist entry from `.audit-ci.json` and `frontend/.audit-ci.json`.
 
-## GHSA-g3hv-75wg-m249 — minimatch (MODERATE ReDoS via bracket expression parsing)
+## GHSA-g3hv-75wg-m249 — minimatch (MODERATE ReDoS via bracket expression parsing) — RESOLVED, entry removed
+
+**Resolved (2026-12-01):** both lockfiles resolve `minimatch@11.0.9` through the existing `overrides.minimatch` floor (`>=11.0.1 <12`), above the fixed version 11.0.1. `audit-ci` no longer reports it. The entry is removed from `.audit-ci.json` and `frontend/.audit-ci.json`. The text below is historical.
 
 **Added: 2026-10-31** | **revisitBy: 2027-01-31**
 
@@ -276,7 +282,9 @@ features used in the project). No 0.5.x release of `@tailwindcss/typography` shi
 **Recommended follow-ups:**
 1. Check for aws-cdk-lib, eslint, jest, and test-exclude releases with `minimatch >=11.0.1`.
 2. When available, bump and remove this allowlist entry from `.audit-ci.json` and `frontend/.audit-ci.json`.
-## GHSA-fc5q-39xc-vjpf — picomatch (HIGH ReDoS via single-branch repeated extglobs)
+## GHSA-fc5q-39xc-vjpf — picomatch (HIGH ReDoS via single-branch repeated extglobs) — WITHDRAWN, entry removed
+
+**Resolved (2026-12-01):** the advisory was withdrawn upstream on 2026-11-18, so `audit-ci` no longer reports it. The entry is removed from `.audit-ci.json` and `frontend/.audit-ci.json`. The text below is historical.
 
 **Added: 2026-11-17** | **revisitBy: 2027-02-17**
 
