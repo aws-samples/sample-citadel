@@ -281,6 +281,19 @@ dispatch payload. This path is a no-op unless a binding actually sets
 `modelOverride` and the key resolves against an `enabled` catalog entry, and any
 resolution failure is swallowed so a bad override can never break dispatch.
 
+**Per-node workflow override.** A workflow node's
+`configuration.modelOverride` gets the same enabled-catalog check as a binding
+override (`backend/src/utils/model-catalog.ts`). `createWorkflow` and
+`updateWorkflow` reject a new or changed node override that is unknown or not
+`enabled` (unchanged stored values are grandfathered), `publishWorkflow`
+checks every node, and each error names the node. At dispatch the worker
+(`arbiter/workerWrapper/index.py`) looks the override up in the catalog (by
+`modelKey` or inference-profile id) and refuses an unknown or non-`enabled`
+model fail-closed with a `CredentialRefusal` (`MODEL_NOT_ENABLED`, or
+`MODEL_CATALOG_UNAVAILABLE` when the catalog cannot be read), before any
+credential vend or subprocess spawn. Both checks are skipped when
+`MODEL_CATALOG_TABLE` is not configured.
+
 > Note: the config table's `agentOverrides` map and `orgDefaults` map are part
 > of the resolver's precedence chain and data model, but the current per-slot
 > loaders resolve without passing an agent id and the operator UI's update path

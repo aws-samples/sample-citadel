@@ -128,6 +128,7 @@ import {
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
+import { assertEnabledCatalogModel as assertEnabledCatalogModelShared } from "../utils/model-catalog";
 
 // ---------------------------------------------------------------------------
 // AgentApp-shape projection helpers (inlined from the deleted
@@ -613,39 +614,12 @@ function getSharedDeps(): ApiKeyDeps {
 
 /**
  * Validates that a per-agent-binding `modelOverride` refers to a model that
- * exists in the shared model catalog AND is currently `enabled`.
- *
- * Non-breaking / grandfathering contract:
- *   - When `MODEL_CATALOG_TABLE` is not configured (local runs and unit-test
- *     paths that do not wire the catalog), this is a deliberate no-op: it logs
- *     a warning and returns, so unconfigured environments are never blocked.
- *   - Callers only invoke this for a NEW or CHANGED, non-empty override, so
- *     legacy/unchanged stored values are grandfathered and never re-validated.
- *
- * Throws a descriptive Error when the model key is unknown or disabled. Uses
- * the file's shared lazy DynamoDBDocumentClient (read-only GetItem).
+ * exists in the shared model catalog AND is currently `enabled`. Delegates to
+ * the shared check (utils/model-catalog.ts) that workflow node overrides also
+ * use; see there for the no-op / grandfathering contract.
  */
 async function assertEnabledCatalogModel(modelKey: string): Promise<void> {
-  const table = process.env.MODEL_CATALOG_TABLE;
-  if (!table) {
-    console.warn(
-      "MODEL_CATALOG_TABLE is not configured; skipping modelOverride catalog validation",
-    );
-    return;
-  }
-  const res = await getDocClient().send(
-    new GetCommand({ TableName: table, Key: { modelKey } }),
-  );
-  if (!res.Item) {
-    throw new Error(
-      `Invalid modelOverride '${modelKey}': not found in the model catalog`,
-    );
-  }
-  if (res.Item.status !== "enabled") {
-    throw new Error(
-      `Invalid modelOverride '${modelKey}': model is not enabled`,
-    );
-  }
+  await assertEnabledCatalogModelShared(getDocClient(), modelKey);
 }
 
 // ---------------------------------------------------------------------------

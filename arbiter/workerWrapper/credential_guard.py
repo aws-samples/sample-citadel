@@ -32,6 +32,10 @@ NO_REQUIRED_PERMISSIONS = "NO_REQUIRED_PERMISSIONS"
 VEND_FAILED = "VEND_FAILED"
 VEND_REFUSED = "VEND_REFUSED"
 NO_ORG = "NO_ORG"
+# A workflow node's ``modelOverride`` names a model that is missing from, or
+# not ``enabled`` in, the model catalog (or the catalog could not be read).
+MODEL_NOT_ENABLED = "MODEL_NOT_ENABLED"
+MODEL_CATALOG_UNAVAILABLE = "MODEL_CATALOG_UNAVAILABLE"
 
 
 class CredentialRefusal(Exception):

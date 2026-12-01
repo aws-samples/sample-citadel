@@ -1516,6 +1516,9 @@ def handler(event, context):
             WORKFLOWS_TABLE: `citadel-workflows-${props.environment}`,
             APPS_TABLE: `citadel-apps-${props.environment}`,
             AGENT_CONFIG_TABLE: `citadel-agents-${props.environment}`,
+            // Node modelOverride enabled-catalog check inside the bundled
+            // createWorkflow/publishWorkflow cores (utils/model-catalog.ts).
+            MODEL_CATALOG_TABLE: `citadel-model-catalog-${props.environment}`,
             EVENT_BUS_NAME: props.agentEventBus.eventBusName,
             // registry-backed cores (activateProjectAgents / createApp)
             REGISTRY_ID: registryId,
@@ -1613,6 +1616,14 @@ def handler(event, context):
             "dynamodb:PutItem",
           ],
           resources: [tableArn(`citadel-agents-${props.environment}`)],
+        }),
+      );
+      // Model catalog: GetItem-only for the node modelOverride enabled check
+      // (assertEnabledCatalogModel) in the bundled workflow cores.
+      intakeOrchestrationResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["dynamodb:GetItem"],
+          resources: [tableArn(`citadel-model-catalog-${props.environment}`)],
         }),
       );
       // activateProjectAgents → findProjectAgentRecords issues a Query
