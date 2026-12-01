@@ -2901,6 +2901,32 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // fix(documents): role gate (utils/write-gate.ts) on generateDocumentUploadUrl
+    // and deleteDocument. Reads the enforcement-mode parameter owned by
+    // BackendStack, plus the app record for the app-role check (read-only
+    // agent-registry:GetRegistryRecord on the registry ARN, resolved via SSM
+    // like the other moved Lambdas). CDK merges the role-gate parameter into
+    // the existing ssm:GetParameter statement, so the allowed statement lists
+    // all three parameters. Confirmed via `cdk synth` + run-rails.ts.
+    {
+      effect: "Allow",
+      actions: ["ssm:GetParameter"],
+      resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-datasource-id-dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-id-dev",
+      ],
+      conditionKeys: [],
+    },
+    {
+      effect: "Allow",
+      actions: ["agent-registry:GetRegistryRecord"],
+      resources: [
+        "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
+        "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
+      ],
+      conditionKeys: [],
+    },
     // fix(projects): grantReadData on the projects table so
     // assertProjectAccess (project-access.ts) can reconcile the caller's
     // tenancy — without this the resolver fails closed with "Access denied".
