@@ -1,0 +1,938 @@
+/**
+ * Tests for backfill-app-record-identity.ts: the owner-run backfill that
+ * stamps top-level `orgId` / `createdBy` on pre-existing app registry
+ * records so the strict reconciler (reconcile-apps-meta.ts) can mirror them.
+ *
+ * Rules covered (one or more tests each):
+ *   - candidates: top-level citadelKind "app" with NEITHER top-level orgId
+ *     nor createdBy; both present => skip; one present => refuse;
+ *     top-level differs from manifest => refuse
+ *   - refuse (no write, id + reason only): any top-level import marker
+ *     (origin / invocation / governanceAttestation); manifest orgId or
+ *     createdBy missing; AppsTable #META row missing; #META orgId/createdBy
+ *     differ from the manifest's
+ *   - stamp: top-level orgId + createdBy, every other descriptor field
+ *     preserved byte-for-byte; re-read and compare right before each write
+ *   - planned set printed before any write; summary counts; exit code 1 on
+ *     refused/errors; idempotent; dry-run default writes nothing
+ *
+ * No AWS call is made: RegistryService, the sequential reader and the
+ * DynamoDB document client are all faked.
+ */
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { mockClient } from "aws-sdk-client-mock";
+
+const mockGetResource = jest.fn();
+const mockUpdateResource = jest.fn();
+jest.mock("../../src/services/registry-service", () => ({
+  RegistryService: jest.fn().mockImplementation(() => ({
+    getResource: (...args: unknown[]) => mockGetResource(...args),
+    updateResource: (...args: unknown[]) => mockUpdateResource(...args),
+  })),
+}));
+
+const mockReadRegistry = jest.fn();
+jest.mock("../lib/registry-sequential-reader", () => ({
+  readRegistrySequentially: (...args: unknown[]) => mockReadRegistry(...args),
+}));
+
+import {
+  exitCodeForSummary,
+  parseArgs,
+  planAppRecord,
+  runBackfillAppRecordIdentity,
+} from "../backfill-app-record-identity";
+
+const dynamoMock = mockClient(DynamoDBDocumentClient);
+
+// ---------------------------------------------------------------------------
+// Fixtures and fakes
+// ---------------------------------------------------------------------------
+
+const ORG = "org-acme-7731";
+const USER = "user-sub-4f9a2c";
+
+type Json = Record<string, unknown>;
+
+interface FakeRecord {
+  recordId: string;
+  name: string;
+  status: string;
+  customDescriptorContent: string;
+}
+
+/** Registry app descriptor as written BEFORE eaa3d12c (no top-level ids). */
+function appDescriptor(over: Json = {}, manifestOver: Json = {}): Json {
+  return {
+    citadelKind: "app",
+    appId: "app-1",
+    sourceProjectId: "proj-9",
+    categories: ["ops"],
+    icon: "box",
+    state: { phase: "x" },
+    customFutureField: { keep: ["me", 1, null] },
+    manifest: {
+      status: "DRAFT",
+      version: 3,
+      orgId: ORG,
+      createdBy: USER,
+      workflowIds: ["wf-1"],
+      routingConfig: '{"mode":"x"}',
+      access: { owner: USER },
+      ...manifestOver,
+    },
+    ...over,
+  };
+}
+
+function rec(id: string, descriptor: Json, status = "DRAFT"): FakeRecord {
+  return {
+    recordId: id,
+    name: `name-${id}`,
+    status,
+    customDescriptorContent: JSON.stringify(descriptor),
+  };
+}
+
+function metaRow(id: string, over: Json = {}): Json {
+  return {
+    appId: id,
+    sortId: "METADATA",
+    orgId: ORG,
+    createdBy: USER,
+    ...over,
+  };
+}
+
+let registry: Map<string, FakeRecord>;
+let metas: Map<string, Json>;
+let events: string[];
+let logLines: string[];
+let errLines: string[];
+/** Status the fake registry reports after an update (default: unchanged). */
+let statusAfterUpdate: string | undefined;
+
+function seed(records: FakeRecord[], metaRows?: Json[]): void {
+  registry = new Map(records.map((r) => [r.recordId, { ...r }]));
+  metas = new Map(
+    (metaRows ?? records.map((r) => metaRow(r.recordId))).map((m) => [
+      String(m.appId),
+      m,
+    ]),
+  );
+}
+
+function parsed(id: string): Json {
+  return JSON.parse(registry.get(id)!.customDescriptorContent) as Json;
+}
+
+const OPTS = {
+  registryId: "reg-1",
+  appsTable: "apps-table",
+  region: "us-west-2",
+  delayMs: 0,
+  sleepFn: async () => {},
+};
+
+beforeEach(() => {
+  jest.restoreAllMocks();
+  mockGetResource.mockReset();
+  mockUpdateResource.mockReset();
+  mockReadRegistry.mockReset();
+  dynamoMock.reset();
+  events = [];
+  logLines = [];
+  errLines = [];
+  statusAfterUpdate = undefined;
+  registry = new Map();
+  metas = new Map();
+
+  jest.spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+    const line = a.map(String).join(" ");
+    logLines.push(line);
+    events.push(`log:${line}`);
+  });
+  jest.spyOn(console, "warn").mockImplementation((...a: unknown[]) => {
+    const line = a.map(String).join(" ");
+    logLines.push(line);
+    events.push(`log:${line}`);
+  });
+  jest.spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+    const line = a.map(String).join(" ");
+    errLines.push(line);
+    events.push(`log:${line}`);
+  });
+
+  mockReadRegistry.mockImplementation(async () => ({
+    agents: [...registry.values()].map((r) => ({ ...r })),
+    tools: [],
+    errors: 0,
+  }));
+  mockGetResource.mockImplementation(async (_t: string, id: string) => {
+    events.push(`get:${id}`);
+    const r = registry.get(id);
+    return r ? { ...r } : null;
+  });
+  mockUpdateResource.mockImplementation(
+    async (_t: string, id: string, input: { customMetadata?: string }) => {
+      events.push(`update:${id}`);
+      const r = registry.get(id)!;
+      const before = r.status;
+      if (input.customMetadata !== undefined) {
+        r.customDescriptorContent = input.customMetadata;
+      }
+      return { ...r, status: statusAfterUpdate ?? before };
+    },
+  );
+  dynamoMock.on(GetCommand).callsFake((input: { Key: { appId: string } }) => {
+    events.push(`meta:${input.Key.appId}`);
+    return { Item: metas.get(input.Key.appId) };
+  });
+});
+
+const allOutput = (): string => [...logLines, ...errLines].join("\n");
+
+// ---------------------------------------------------------------------------
+// parseArgs
+// ---------------------------------------------------------------------------
+
+describe("parseArgs", () => {
+  beforeEach(() => {
+    jest.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`exit:${code}`);
+    }) as never);
+  });
+
+  it("defaults to dry-run", () => {
+    const a = parseArgs(["--registry-id", "r", "--apps-table", "t"]);
+    expect(a).toMatchObject({
+      registryId: "r",
+      appsTable: "t",
+      dryRun: true,
+    });
+  });
+
+  it("--apply switches off dry-run", () => {
+    expect(
+      parseArgs(["--registry-id", "r", "--apps-table", "t", "--apply"]).dryRun,
+    ).toBe(false);
+  });
+
+  it("a later --dry-run wins over an earlier --apply", () => {
+    expect(
+      parseArgs([
+        "--registry-id",
+        "r",
+        "--apps-table",
+        "t",
+        "--apply",
+        "--dry-run",
+      ]).dryRun,
+    ).toBe(true);
+  });
+
+  it("reads --delay-ms", () => {
+    expect(
+      parseArgs(["--registry-id", "r", "--apps-table", "t", "--delay-ms", "5"])
+        .delayMs,
+    ).toBe(5);
+  });
+
+  it("exits 1 when --registry-id is missing", () => {
+    expect(() => parseArgs(["--apps-table", "t"])).toThrow("exit:1");
+  });
+
+  it("exits 1 when --apps-table is missing", () => {
+    expect(() => parseArgs(["--registry-id", "r"])).toThrow("exit:1");
+  });
+
+  it("exits 1 on an unknown flag", () => {
+    expect(() =>
+      parseArgs(["--registry-id", "r", "--apps-table", "t", "--force"]),
+    ).toThrow("exit:1");
+  });
+
+  it("exits 1 on a non-numeric --delay-ms", () => {
+    expect(() =>
+      parseArgs([
+        "--registry-id",
+        "r",
+        "--apps-table",
+        "t",
+        "--delay-ms",
+        "abc",
+      ]),
+    ).toThrow("exit:1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// planAppRecord (pure decision logic)
+// ---------------------------------------------------------------------------
+
+describe("planAppRecord", () => {
+  const plan = (d: Json, meta: Json | null = metaRow("app-1")) =>
+    planAppRecord(rec("app-1", d), meta);
+
+  it("stamps a candidate whose manifest and #META agree", () => {
+    expect(plan(appDescriptor())).toEqual({
+      action: "stamp",
+      orgId: ORG,
+      createdBy: USER,
+    });
+  });
+
+  it.each([["agent"], ["tool"]])(
+    "skips a record whose citadelKind is %s",
+    (kind) => {
+      expect(plan(appDescriptor({ citadelKind: kind }))).toEqual({
+        action: "skip-non-app",
+      });
+    },
+  );
+
+  it("skips a record with no explicit citadelKind even when it looks like an app", () => {
+    const d = appDescriptor();
+    delete d.citadelKind;
+    expect(plan(d)).toEqual({ action: "skip-non-app" });
+  });
+
+  it("skips a record with unparseable descriptor content", () => {
+    const r = rec("app-1", appDescriptor());
+    r.customDescriptorContent = "{not json";
+    expect(planAppRecord(r, metaRow("app-1"))).toEqual({
+      action: "skip-non-app",
+    });
+  });
+
+  it("skips (no write needed) when both top-level fields are present and match the manifest", () => {
+    expect(plan(appDescriptor({ orgId: ORG, createdBy: USER }))).toEqual({
+      action: "skip-already-stamped",
+    });
+  });
+
+  it("skips a stamped record without consulting #META", () => {
+    expect(plan(appDescriptor({ orgId: ORG, createdBy: USER }), null)).toEqual({
+      action: "skip-already-stamped",
+    });
+  });
+
+  it("refuses when only top-level orgId is present", () => {
+    expect(plan(appDescriptor({ orgId: ORG }))).toEqual({
+      action: "refuse",
+      reason: "partial-top-level-identity",
+    });
+  });
+
+  it("refuses when only top-level createdBy is present", () => {
+    expect(plan(appDescriptor({ createdBy: USER }))).toEqual({
+      action: "refuse",
+      reason: "partial-top-level-identity",
+    });
+  });
+
+  it("refuses when top-level orgId differs from the manifest", () => {
+    expect(
+      plan(appDescriptor({ orgId: "other-org", createdBy: USER })),
+    ).toEqual({ action: "refuse", reason: "top-level-differs-from-manifest" });
+  });
+
+  it("refuses when top-level createdBy differs from the manifest", () => {
+    expect(
+      plan(appDescriptor({ orgId: ORG, createdBy: "someone-else" })),
+    ).toEqual({ action: "refuse", reason: "top-level-differs-from-manifest" });
+  });
+
+  it.each([["origin"], ["invocation"], ["governanceAttestation"]])(
+    "refuses a candidate carrying the top-level import marker %s",
+    (marker) => {
+      expect(plan(appDescriptor({ [marker]: { any: "thing" } }))).toEqual({
+        action: "refuse",
+        reason: "import-marker-present",
+      });
+    },
+  );
+
+  it("treats a null-valued import marker as present", () => {
+    expect(plan(appDescriptor({ origin: null }))).toEqual({
+      action: "refuse",
+      reason: "import-marker-present",
+    });
+  });
+
+  it("refuses when manifest.orgId is missing", () => {
+    const d = appDescriptor();
+    delete (d.manifest as Json).orgId;
+    expect(plan(d)).toEqual({
+      action: "refuse",
+      reason: "manifest-identity-missing",
+    });
+  });
+
+  it("refuses when manifest.createdBy is missing", () => {
+    const d = appDescriptor();
+    delete (d.manifest as Json).createdBy;
+    expect(plan(d)).toEqual({
+      action: "refuse",
+      reason: "manifest-identity-missing",
+    });
+  });
+
+  it.each([[""], [42], [null]])(
+    "refuses when manifest.orgId is not a non-empty string (%p)",
+    (bad) => {
+      expect(plan(appDescriptor({}, { orgId: bad }))).toEqual({
+        action: "refuse",
+        reason: "manifest-identity-missing",
+      });
+    },
+  );
+
+  it("refuses when the descriptor has no manifest", () => {
+    const d = appDescriptor();
+    delete d.manifest;
+    expect(plan(d)).toEqual({
+      action: "refuse",
+      reason: "manifest-identity-missing",
+    });
+  });
+
+  it("refuses when the #META row is missing", () => {
+    expect(plan(appDescriptor(), null)).toEqual({
+      action: "refuse",
+      reason: "meta-row-missing",
+    });
+  });
+
+  it("refuses when #META orgId differs from the manifest", () => {
+    expect(plan(appDescriptor(), metaRow("app-1", { orgId: "x" }))).toEqual({
+      action: "refuse",
+      reason: "meta-differs-from-manifest",
+    });
+  });
+
+  it("refuses when #META createdBy differs from the manifest", () => {
+    expect(plan(appDescriptor(), metaRow("app-1", { createdBy: "x" }))).toEqual(
+      { action: "refuse", reason: "meta-differs-from-manifest" },
+    );
+  });
+
+  it("refuses when #META lacks orgId", () => {
+    const m = metaRow("app-1");
+    delete m.orgId;
+    expect(plan(appDescriptor(), m)).toEqual({
+      action: "refuse",
+      reason: "meta-differs-from-manifest",
+    });
+  });
+
+  it("checks import markers before manifest and #META", () => {
+    const d = appDescriptor({ origin: { ownership: "external" } });
+    delete (d.manifest as Json).orgId;
+    expect(plan(d, null)).toEqual({
+      action: "refuse",
+      reason: "import-marker-present",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// exitCodeForSummary
+// ---------------------------------------------------------------------------
+
+describe("exitCodeForSummary", () => {
+  it("is 0 for a clean run", () => {
+    expect(exitCodeForSummary({ refused: 0, errors: 0 })).toBe(0);
+  });
+  it("is 1 when any record was refused", () => {
+    expect(exitCodeForSummary({ refused: 1, errors: 0 })).toBe(1);
+  });
+  it("is 1 when any error was counted", () => {
+    expect(exitCodeForSummary({ refused: 0, errors: 1 })).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runBackfillAppRecordIdentity
+// ---------------------------------------------------------------------------
+
+describe("runBackfillAppRecordIdentity", () => {
+  it("dry-run writes nothing and still reports the planned set", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s).toMatchObject({ planned: 1, stamped: 0, errors: 0, refused: 0 });
+    expect(allOutput()).toContain("app-1");
+  });
+
+  it("requires a region", async () => {
+    seed([]);
+    const saved = process.env.AWS_REGION;
+    delete process.env.AWS_REGION;
+    try {
+      await expect(
+        runBackfillAppRecordIdentity({
+          ...OPTS,
+          region: undefined,
+          dryRun: true,
+        }),
+      ).rejects.toThrow(/Region required/);
+    } finally {
+      if (saved !== undefined) process.env.AWS_REGION = saved;
+    }
+  });
+
+  it("apply stamps top-level orgId and createdBy", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s).toMatchObject({ planned: 1, stamped: 1, errors: 0, refused: 0 });
+    expect(parsed("app-1")).toMatchObject({ orgId: ORG, createdBy: USER });
+  });
+
+  it("apply preserves every other descriptor field exactly", async () => {
+    const original = appDescriptor();
+    seed([rec("app-1", original)]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(parsed("app-1")).toEqual({
+      ...original,
+      orgId: ORG,
+      createdBy: USER,
+    });
+  });
+
+  it("apply passes only customMetadata to updateResource (name and description untouched)", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    const [type, id, input] = mockUpdateResource.mock.calls[0];
+    expect(type).toBe("agent");
+    expect(id).toBe("app-1");
+    expect(Object.keys(input)).toEqual(["customMetadata"]);
+  });
+
+  it("considers records returned in the reader's tools bucket too", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    mockReadRegistry.mockImplementation(async () => ({
+      agents: [],
+      tools: [...registry.values()].map((r) => ({ ...r })),
+      errors: 0,
+    }));
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s.stamped).toBe(1);
+  });
+
+  it("skips agent and tool kinds and counts them as non-app", async () => {
+    seed([
+      rec("ag-1", appDescriptor({ citadelKind: "agent" })),
+      rec("tl-1", appDescriptor({ citadelKind: "tool" })),
+    ]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s).toMatchObject({ scanned: 2, skippedNonApp: 2, planned: 0 });
+  });
+
+  it("skips an already-stamped app, reads no #META row for it, and counts it", async () => {
+    seed([rec("app-1", appDescriptor({ orgId: ORG, createdBy: USER }))]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(events.filter((e) => e.startsWith("meta:"))).toEqual([]);
+    expect(s).toMatchObject({ skippedAlreadyStamped: 1, refused: 0 });
+  });
+
+  it.each([
+    ["only top-level orgId", { orgId: ORG }, "partial-top-level-identity"],
+    [
+      "only top-level createdBy",
+      { createdBy: USER },
+      "partial-top-level-identity",
+    ],
+    [
+      "top-level orgId differing from manifest",
+      { orgId: "other", createdBy: USER },
+      "top-level-differs-from-manifest",
+    ],
+    [
+      "origin marker",
+      { origin: { ownership: "external" } },
+      "import-marker-present",
+    ],
+    [
+      "invocation marker",
+      { invocation: { protocol: "http" } },
+      "import-marker-present",
+    ],
+    [
+      "governanceAttestation marker",
+      { governanceAttestation: { by: "x" } },
+      "import-marker-present",
+    ],
+  ])("refuses without writing: %s", async (_label, over, reason) => {
+    seed([rec("app-1", appDescriptor(over as Json))]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s).toMatchObject({ refused: 1, stamped: 0, planned: 0 });
+    expect(s.refusedByReason[reason]).toBe(1);
+    expect(errLines.join("\n")).toContain(`appId=app-1`);
+    expect(errLines.join("\n")).toContain(reason);
+  });
+
+  it("refuses without writing when manifest.orgId is missing", async () => {
+    const d = appDescriptor();
+    delete (d.manifest as Json).orgId;
+    seed([rec("app-1", d)]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["manifest-identity-missing"]).toBe(1);
+  });
+
+  it("refuses without writing when manifest.createdBy is missing", async () => {
+    const d = appDescriptor();
+    delete (d.manifest as Json).createdBy;
+    seed([rec("app-1", d)]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["manifest-identity-missing"]).toBe(1);
+  });
+
+  it("refuses without writing when the #META row is missing", async () => {
+    seed([rec("app-1", appDescriptor())], []);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["meta-row-missing"]).toBe(1);
+  });
+
+  it.each([["orgId"], ["createdBy"]])(
+    "refuses without writing when #META %s differs from the manifest",
+    async (field) => {
+      seed(
+        [rec("app-1", appDescriptor())],
+        [metaRow("app-1", { [field]: "tampered-value-xyz" })],
+      );
+
+      const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(s.refusedByReason["meta-differs-from-manifest"]).toBe(1);
+    },
+  );
+
+  it("reads #META with a consistent read keyed by appId", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    const call = dynamoMock.commandCalls(GetCommand)[0];
+    expect(call.args[0].input).toMatchObject({
+      TableName: "apps-table",
+      Key: { appId: "app-1" },
+      ConsistentRead: true,
+    });
+  });
+
+  it("refusal log lines carry the appId and reason only, never org or user values", async () => {
+    const d = appDescriptor();
+    delete (d.manifest as Json).createdBy;
+    seed(
+      [rec("app-1", d), rec("app-2", appDescriptor({ origin: { x: 1 } }))],
+      [metaRow("app-1"), metaRow("app-2")],
+    );
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    const refusalLines = errLines.filter((l) => l.includes("REFUSED"));
+    expect(refusalLines).toHaveLength(2);
+    for (const l of refusalLines) {
+      expect(l).not.toContain(ORG);
+      expect(l).not.toContain(USER);
+    }
+  });
+
+  it("prints the full planned set (appId, orgId, createdBy) before the first write", async () => {
+    seed(
+      [
+        rec("app-1", appDescriptor()),
+        rec(
+          "app-2",
+          appDescriptor(
+            { appId: "app-2" },
+            { orgId: "org-b", createdBy: "u-b" },
+          ),
+        ),
+      ],
+      [
+        metaRow("app-1"),
+        metaRow("app-2", { orgId: "org-b", createdBy: "u-b" }),
+      ],
+    );
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    const firstWrite = events.findIndex((e) => e.startsWith("update:"));
+    expect(firstWrite).toBeGreaterThan(-1);
+    const before = events.slice(0, firstWrite).join("\n");
+    expect(before).toMatch(
+      /appId=app-1.*orgId=org-acme-7731.*createdBy=user-sub-4f9a2c/,
+    );
+    expect(before).toMatch(/appId=app-2.*orgId=org-b.*createdBy=u-b/);
+  });
+
+  it("prints the planned set in dry-run too", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    expect(allOutput()).toMatch(
+      /appId=app-1.*orgId=org-acme-7731.*createdBy=user-sub-4f9a2c/,
+    );
+  });
+
+  it("re-reads the registry record and #META immediately before each write", async () => {
+    seed([
+      rec("app-1", appDescriptor()),
+      rec("app-2", appDescriptor({ appId: "app-2" })),
+    ]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    const ops = events.filter((e) => /^(get|meta|update):/.test(e));
+    // scan-phase #META reads happen first; the write phase then runs
+    // get -> meta -> update per record, strictly interleaved.
+    const writePhase = ops.slice(ops.indexOf("get:app-1"));
+    expect(writePhase).toEqual([
+      "get:app-1",
+      "meta:app-1",
+      "update:app-1",
+      "get:app-2",
+      "meta:app-2",
+      "update:app-2",
+    ]);
+  });
+
+  it("does not write when the registry descriptor changed after the scan", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    mockGetResource.mockImplementationOnce(async (_t: string, id: string) => {
+      const r = registry.get(id)!;
+      r.customDescriptorContent = JSON.stringify(
+        appDescriptor({ extra: "edited-concurrently" }),
+      );
+      return { ...r };
+    });
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s).toMatchObject({ stamped: 0, refused: 1 });
+    expect(s.refusedByReason["changed-since-plan"]).toBe(1);
+  });
+
+  it("does not write when the record disappeared after the scan", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    mockGetResource.mockImplementationOnce(async () => null);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["changed-since-plan"]).toBe(1);
+  });
+
+  it("does not write when #META changed after the scan", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    let metaReads = 0;
+    dynamoMock.on(GetCommand).callsFake((input: { Key: { appId: string } }) => {
+      events.push(`meta:${input.Key.appId}`);
+      metaReads += 1;
+      return {
+        Item:
+          metaReads === 1
+            ? metas.get(input.Key.appId)
+            : metaRow(input.Key.appId, { orgId: "moved-to-other-org" }),
+      };
+    });
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["changed-since-plan"]).toBe(1);
+  });
+
+  it("does not write when #META disappeared after the scan", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    let metaReads = 0;
+    dynamoMock.on(GetCommand).callsFake((input: { Key: { appId: string } }) => {
+      metaReads += 1;
+      return { Item: metaReads === 1 ? metas.get(input.Key.appId) : undefined };
+    });
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["changed-since-plan"]).toBe(1);
+  });
+
+  it("a refused record does not block other records from being stamped", async () => {
+    seed([
+      rec("bad", appDescriptor({ origin: { x: 1 } })),
+      rec("good", appDescriptor({ appId: "good" })),
+    ]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s).toMatchObject({ refused: 1, stamped: 1 });
+    expect(parsed("good")).toMatchObject({ orgId: ORG, createdBy: USER });
+    expect(parsed("bad")).not.toHaveProperty("orgId");
+  });
+
+  it("an updateResource failure is counted as an error and the run continues", async () => {
+    seed([
+      rec("app-1", appDescriptor()),
+      rec("app-2", appDescriptor({ appId: "app-2" })),
+    ]);
+    mockUpdateResource.mockImplementationOnce(async () => {
+      throw new Error("boom");
+    });
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s).toMatchObject({ errors: 1, stamped: 1 });
+    expect(parsed("app-2")).toMatchObject({ orgId: ORG });
+    expect(exitCodeForSummary(s)).toBe(1);
+  });
+
+  it("a #META read failure during the scan is an error and nothing is written for it", async () => {
+    seed([rec("app-1", appDescriptor())]);
+    dynamoMock.on(GetCommand).rejects(new Error("ddb down"));
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.errors).toBe(1);
+  });
+
+  it("counts registry read errors from the sequential reader", async () => {
+    seed([]);
+    mockReadRegistry.mockResolvedValue({ agents: [], tools: [], errors: 2 });
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    expect(s.errors).toBe(2);
+    expect(exitCodeForSummary(s)).toBe(1);
+  });
+
+  it("refused records in a dry-run still give a non-zero exit code", async () => {
+    seed([rec("app-1", appDescriptor({ orgId: ORG }))]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    expect(exitCodeForSummary(s)).toBe(1);
+  });
+
+  it("a clean apply gives exit code 0", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(exitCodeForSummary(s)).toBe(0);
+  });
+
+  it("is idempotent: a second apply makes no writes and reports the record as already stamped", async () => {
+    seed([rec("app-1", appDescriptor())]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+    const afterFirst = registry.get("app-1")!.customDescriptorContent;
+    mockUpdateResource.mockClear();
+    const second = await runBackfillAppRecordIdentity({
+      ...OPTS,
+      dryRun: false,
+    });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(registry.get("app-1")!.customDescriptorContent).toBe(afterFirst);
+    expect(second).toMatchObject({
+      planned: 0,
+      stamped: 0,
+      skippedAlreadyStamped: 1,
+      refused: 0,
+      errors: 0,
+    });
+  });
+
+  it("warns, with ids and statuses only, when a write moves the record out of its previous registry status", async () => {
+    seed([rec("app-1", appDescriptor(), "APPROVED")]);
+    statusAfterUpdate = "DRAFT";
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s.statusChanged).toBe(1);
+    const warn = allOutput()
+      .split("\n")
+      .find((l) => l.includes("STATUS-CHANGED"));
+    expect(warn).toContain("appId=app-1");
+    expect(warn).toContain("APPROVED");
+    expect(warn).toContain("DRAFT");
+    expect(warn).not.toContain(ORG);
+    expect(warn).not.toContain(USER);
+  });
+
+  it("shows each planned record's registry status so non-DRAFT records are visible before apply", async () => {
+    seed([rec("app-1", appDescriptor(), "APPROVED")]);
+
+    await runBackfillAppRecordIdentity({ ...OPTS, dryRun: true });
+
+    expect(allOutput()).toMatch(/appId=app-1.*registryStatus=APPROVED/);
+  });
+
+  it("does not warn when the status is unchanged by the write", async () => {
+    seed([rec("app-1", appDescriptor(), "DRAFT")]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s.statusChanged).toBe(0);
+    expect(allOutput()).not.toContain("STATUS-CHANGED");
+  });
+
+  it("reports summary counts for a mixed registry", async () => {
+    seed([
+      rec("ok", appDescriptor({ appId: "ok" })),
+      rec(
+        "done",
+        appDescriptor({ appId: "done", orgId: ORG, createdBy: USER }),
+      ),
+      rec("ref", appDescriptor({ appId: "ref", origin: { x: 1 } })),
+      rec("ag", appDescriptor({ citadelKind: "agent" })),
+    ]);
+
+    const s = await runBackfillAppRecordIdentity({ ...OPTS, dryRun: false });
+
+    expect(s).toMatchObject({
+      scanned: 4,
+      skippedNonApp: 1,
+      skippedAlreadyStamped: 1,
+      refused: 1,
+      planned: 1,
+      stamped: 1,
+      errors: 0,
+    });
+    expect(allOutput()).toMatch(/scanned/i);
+  });
+});
