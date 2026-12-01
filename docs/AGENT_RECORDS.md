@@ -591,7 +591,7 @@ interface AgentInvocationBlock {
   region?: string;
   account?: string;
   roleArn?: string;                     // cross-account INVOKE role (externalId-gated)
-  externalId?: string;                  // STS ExternalId (confused-deputy guard)
+  externalId?: string;                  // LEGACY only: tenant-chosen STS ExternalId on records created before org-minted ids; new records use the organisation's id (docs/AGENT_IMPORT.md#organisation-external-id)
   analysisRoleArn?: string;             // cross-account read-only role for the activation trust-path
 }
 

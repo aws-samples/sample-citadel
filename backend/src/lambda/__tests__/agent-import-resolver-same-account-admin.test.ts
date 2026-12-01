@@ -98,6 +98,12 @@ jest.mock("../../adapters/agent-source/registry-factory", () => ({
 // ── Mock credential-manager: getAgentInvocationSecret + storeAgentInvocationSecret
 const mockGetAgentInvocationSecret = jest.fn();
 const mockStoreAgentInvocationSecret = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: jest.fn().mockResolvedValue("ORG-ID"),
+}));
+
 jest.mock("../../utils/credential-manager", () => ({
   __esModule: true,
   getAgentInvocationSecret: (...a: unknown[]) =>
@@ -252,7 +258,6 @@ describe.each([
           input({
             ...overrides,
             invocationRoleArn: SAME_ROLE,
-            invocationExternalId: "e",
           }),
           architectEvent,
         ),
@@ -273,7 +278,6 @@ describe.each([
       run(
         input({
           invocationRoleArn: CROSS_ROLE,
-          invocationExternalId: "ext-1",
           account: FOREIGN_ACCOUNT,
         }),
         architectEvent,

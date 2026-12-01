@@ -38,6 +38,11 @@ import {
   emitArnRefused,
 } from "../utils/arn-safety";
 import { computeTrustPath } from "../utils/trust-path";
+import {
+  OrgExternalIdError,
+  rejectClientExternalId,
+  resolveHopExternalId,
+} from "../utils/external-id";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
@@ -641,42 +646,71 @@ async function listAvailableDataSources(orgId: string, usage?: string) {
 // --- Mutations ---
 
 /**
- * CIT-254 C12: validate `config.crossAccountRoleArn` at mutation time.
+ * CIT-254 C12 + CIT-406: validate `config.crossAccountRoleArn` at mutation time
+ * and return the external id every hop on this record presents.
  *
  * Same-account ARNs must match the platform account (from STS, not caller).
- * Cross-account ARNs require a non-blank externalId. Non-IAM or malformed
- * ARNs are rejected. Returns `{ externalId }` on success for cross-account,
- * or `undefined` for same-account / absent.
+ * Non-IAM or malformed ARNs are rejected.
+ *
+ * The external id is minted by Citadel per organisation, never chosen by the
+ * tenant. `mode: "new"` (create) rejects a client-supplied `config.externalId`.
+ * `mode: "existing"` (connect, test) honours the id stored on a record created
+ * before org-minted ids, until EXTERNAL_ID_LEGACY_CUTOFF (see
+ * {@link resolveHopExternalId}). Returns `undefined` for same-account / absent.
+ * Fails closed (ValidationError) when the organisation's id cannot be resolved.
  */
 async function validateCrossAccountConfig(
   config: Record<string, unknown>,
   pm: PolicyManager,
+  ctx: { org: string | undefined; mode: "new" | "existing" },
 ): Promise<string | undefined> {
+  const storedId =
+    typeof config.externalId === "string" ? config.externalId : undefined;
+  if (ctx.mode === "new") {
+    rejectClientExternalId(storedId, (m) => new ValidationError(m));
+  }
+
   const crossAccountRoleArn = config.crossAccountRoleArn;
   if (!crossAccountRoleArn || typeof crossAccountRoleArn !== "string") {
     return undefined;
   }
 
   const { accountId: platformAccountId } = await pm.getAccountContext();
-  const externalId =
-    typeof config.externalId === "string" ? config.externalId : "";
+
+  let sameAccount = false;
+  try {
+    assertSameAccountArn(crossAccountRoleArn, {
+      platformAccountId,
+      allowedServices: ["iam"],
+    });
+    sameAccount = true;
+  } catch {
+    // intentional-empty-catch: not same-account; validated as cross-account below
+  }
+  if (sameAccount) return undefined; // same-account, no externalId needed
+
+  // Not same-account: must be a well-formed cross-account IAM role. The id is
+  // resolved first so the ARN check sees the id the hop will actually use.
+  let externalId: string;
+  try {
+    externalId = await resolveHopExternalId({
+      org: ctx.org ?? "",
+      hop: "datastore",
+      legacyId: ctx.mode === "existing" ? storedId : undefined,
+    });
+  } catch (e) {
+    if (e instanceof OrgExternalIdError) {
+      throw new ValidationError(e.message);
+    }
+    throw e;
+  }
 
   try {
-    // Try same-account first — must exactly equal platform account
-    try {
-      assertSameAccountArn(crossAccountRoleArn, {
-        platformAccountId,
-        allowedServices: ["iam"],
-      });
-      return undefined; // same-account, no externalId needed
-    } catch {
-      // Not same-account — must be cross-account role with externalId
-      assertCrossAccountRole(crossAccountRoleArn, {
-        platformAccountId,
-        externalId,
-      });
-      return externalId;
-    }
+    assertCrossAccountRole(crossAccountRoleArn, {
+      platformAccountId,
+      externalId,
+    });
+    return externalId;
   } catch (e) {
     if (e instanceof ArnRejectedError) {
       emitArnRefused("datastore-resolver");
@@ -921,7 +955,10 @@ async function createDataStore(
           region,
         ).provision;
         const provisionCrossAccountExternalId =
-          await validateCrossAccountConfig(config, policyManager);
+          await validateCrossAccountConfig(config, policyManager, {
+            org: callerOrgId,
+            mode: "new",
+          });
         await policyManager.ensureRole(
           dataStoreId,
           provisionPolicies,
@@ -999,6 +1036,7 @@ async function createDataStore(
       const crossAccountExternalId = await validateCrossAccountConfig(
         config,
         policyManager,
+        { org: callerOrgId, mode: "new" },
       );
       const roleTagInput: RoleTagInput = {
         orgId: callerOrgId,
@@ -1176,6 +1214,14 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ? JSON.parse(existing.config)
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
+    // CIT-406: the external id is minted by the platform. A legacy record may
+    // re-send its own stored id unchanged; nothing else is accepted.
+    if (parsedConfig.externalId !== recordedConfig.externalId) {
+      rejectClientExternalId(
+        parsedConfig.externalId,
+        (m) => new ValidationError(m),
+      );
+    }
     updates.config = JSON.stringify(parsedConfig);
   }
   if (input.usage !== undefined) {
@@ -1410,6 +1456,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
       const crossAccountExternalId = await validateCrossAccountConfig(
         config,
         policyManager,
+        { org: existing.orgId as string | undefined, mode: "existing" },
       );
       const roleTagInput: RoleTagInput = {
         orgId: existing.orgId as string | undefined,
@@ -1620,11 +1667,17 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
 
   if (policies.length > 0) {
     try {
+      const crossAccountExternalId = await validateCrossAccountConfig(
+        config,
+        policyManager,
+        { org: existing.orgId as string | undefined, mode: "existing" },
+      );
       scopedCredentials = await policyManager.assumeScopedRole(
         dataStoreId,
         accountId,
         "datastore",
         config.crossAccountRoleArn,
+        crossAccountExternalId,
       );
     } catch (error) {
       console.warn("Failed to assume scoped role for test:", error);

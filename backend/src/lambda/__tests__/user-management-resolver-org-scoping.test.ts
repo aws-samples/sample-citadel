@@ -361,6 +361,69 @@ describe("listOrganizations — org scoping", () => {
   });
 });
 
+describe("listOrganizations — sentinel rows and log hygiene", () => {
+  const secretId = "ext-id-SECRET-0123456789abcdef";
+  const mixedItems = [
+    {
+      orgId: "11111111-1111-1111-1111-111111111111",
+      name: "Org A",
+      createdAt: "2024-01-01T00:00:00Z",
+    },
+    {
+      orgId: "EXTERNAL_ID#Org A",
+      itemType: "org_external_id",
+      externalId: secretId,
+      createdAt: "2024-01-01T00:00:00Z",
+    },
+    {
+      orgId: "NAME#Org A",
+      itemType: "name_reservation",
+      name: "Org A",
+      createdAt: "2024-01-01T00:00:00Z",
+    },
+    {
+      orgId: "TAG_POLICY#Org A",
+      itemType: "tag_policy",
+      createdAt: "2024-01-01T00:00:00Z",
+    },
+  ];
+
+  function adminEvent() {
+    cognitoMock
+      .on(AdminListGroupsForUserCommand, { Username: "admin-user" })
+      .resolves({ Groups: [{ GroupName: "admin" }] });
+    dynamoMock.on(ScanCommand).resolves({ Items: mixedItems });
+    return buildEvent("listOrganizations", {
+      username: "admin-user",
+      claims: { "cognito:groups": ["admin"] },
+    });
+  }
+
+  test("admin listing omits EXTERNAL_ID# and other sentinel rows", async () => {
+    const result = (await handler(adminEvent())) as OrganizationResult[];
+
+    expect(result.map((o) => o.orgId)).toEqual([
+      "11111111-1111-1111-1111-111111111111",
+    ]);
+  });
+
+  test("never logs external id values", async () => {
+    const spies = (["log", "info", "warn", "error"] as const).map((m) =>
+      jest.spyOn(console, m).mockImplementation(() => undefined),
+    );
+    try {
+      await handler(adminEvent());
+      const logged = spies
+        .flatMap((spy) => spy.mock.calls)
+        .map((args) => args.map((a) => JSON.stringify(a)).join(" "))
+        .join("\n");
+      expect(logged).not.toContain(secretId);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
+});
+
 // ---------------------------------------------------------------------------
 // listAvailableRoles — must read identity but stays global
 // ---------------------------------------------------------------------------

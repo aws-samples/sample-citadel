@@ -29,6 +29,21 @@ describe("redactAuth", () => {
     expect(dig(out, "id_token")).toBe("[REDACTED]");
   });
 
+  test("masks externalId in camel, snake and kebab variants", () => {
+    const out = redactAuth({
+      externalId: "abc",
+      external_id: "def",
+      "external-id": "ghi",
+      ExternalId: "jkl",
+      nested: { list: [{ externalId: "mno" }] },
+    });
+    expect(dig(out, "externalId")).toBe("[REDACTED]");
+    expect(dig(out, "external_id")).toBe("[REDACTED]");
+    expect(dig(out, "external-id")).toBe("[REDACTED]");
+    expect(dig(out, "ExternalId")).toBe("[REDACTED]");
+    expect(dig(out, "nested", "list", "0", "externalId")).toBe("[REDACTED]");
+  });
+
   test("masks JWT-shaped values under innocuous keys", () => {
     const out = redactAuth({ note: `got ${JWT} here` });
     expect(JSON.stringify(out)).not.toContain(JWT);

@@ -575,11 +575,18 @@ async function listOrganizations(event: UserManagementResolverEvent) {
   // generated `orgId` UUID — comparing it against `item.orgId` was always
   // false for non-admins (see auth-event.ts's "Canonical tenancy claim"
   // note for the shared rule). Compare NAME to NAME.
+  //
+  // The table also holds sibling sentinel rows keyed off the org NAME
+  // (`NAME#<name>` reservations/tombstones, `TAG_POLICY#<name>`,
+  // `EXTERNAL_ID#<name>`), every one of which carries an `itemType`. A real
+  // organisation row has none (the same shape `liveOrgName` in
+  // utils/external-id.ts and createOrganization's drift check rely on), so
+  // keep only rows WITHOUT an `itemType`. Rows are never logged raw: the
+  // sentinel rows carry the organisation's external id.
   return (response.Items || [])
+    .filter((item) => item.itemType === undefined)
     .filter((item) => callerIsAdmin || item.name === callerOrg)
     .map((item) => {
-      redactingLogger.info("Raw item from DynamoDB:", JSON.stringify(item));
-
       // Ensure createdAt is in proper ISO 8601 format for AppSync
       let createdAt = item.createdAt;
       redactingLogger.info(

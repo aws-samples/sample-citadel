@@ -139,7 +139,11 @@ async function resolveImportRegistry(
     // Resolve the stored external id (Secrets Manager first, legacy inline
     // value second); the hydrated copy lives only for this assume.
     const vended = await vendImportCredentials(
-      await hydrateInvocationExternalId(invocation, recordOrgId),
+      await hydrateInvocationExternalId(
+        invocation,
+        recordOrgId,
+        "import-invoke",
+      ),
     );
     credentialProvider = toInvokeCredentials(vended);
   } catch (error) {

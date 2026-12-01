@@ -144,6 +144,15 @@ jest.mock("../../adapters/agent-source/invoke-support", () => {
   };
 });
 
+// ── Mock external-id: the id presented on the hop is the caller organisation's
+//    (minted by the platform), never one carried by the request. ───────────
+const mockResolveHop = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: (...a: unknown[]) => mockResolveHop(...a),
+}));
+
 import {
   testImportedAgent,
   probeAgentCandidate,
@@ -181,7 +190,6 @@ function crossInput(
     region: "us-east-1",
     account: FOREIGN_ACCOUNT,
     invocationRoleArn: CROSS_ROLE,
-    invocationExternalId: "ext-1",
     prompt: "hello",
     ...overrides,
   };
@@ -266,6 +274,8 @@ beforeEach(() => {
   }));
   mockGetAgentInvocationSecret.mockResolvedValue("resolved-secret-value");
   mockVend.mockReset();
+  mockResolveHop.mockReset();
+  mockResolveHop.mockResolvedValue("ORG-ID");
 });
 
 afterAll(() => {
@@ -288,7 +298,7 @@ describe("testImportedAgent — cross-account invoke", () => {
     expect(mockVend).toHaveBeenCalledTimes(1);
     expect(mockVend.mock.calls[0][0]).toMatchObject({
       roleArn: CROSS_ROLE,
-      externalId: "ext-1",
+      externalId: "ORG-ID",
       account: FOREIGN_ACCOUNT,
     });
 
@@ -376,7 +386,6 @@ describe("testImportedAgent — cross-account invoke", () => {
     const res = await testImportedAgent(
       crossInput({
         invocationRoleArn: undefined,
-        invocationExternalId: undefined,
         account: undefined,
         invocationTarget: SAME_TARGET,
       }),
@@ -417,7 +426,7 @@ describe("probeAgentCandidate — cross-account dry-run", () => {
     expect(mockVend).toHaveBeenCalledTimes(1);
     expect(mockVend.mock.calls[0][0]).toMatchObject({
       roleArn: CROSS_ROLE,
-      externalId: "ext-1",
+      externalId: "ORG-ID",
       account: FOREIGN_ACCOUNT,
     });
     // The dry-run registry carried the assumed credentialProvider.
@@ -508,54 +517,73 @@ describe("probeAgentCandidate — cross-account dry-run", () => {
 });
 
 // ---------------------------------------------------------------------------
-// ExternalId REQUIRED for cross-account invoke (CIT-176 confused-deputy gate)
+// The external id is the organisation's (CIT-406)
 // ---------------------------------------------------------------------------
-describe("cross-account externalId requirement", () => {
+describe("cross-account external id is minted by the platform", () => {
   beforeEach(() => {
     mockExtractOrgFromEvent.mockResolvedValue(ORG);
     mockIsAdminFromEvent.mockReturnValue(true);
     mockHasRoleFromEvent.mockReturnValue(false);
   });
 
-  it("testImportedAgent: rejects cross-account roleArn when invocationExternalId is missing", async () => {
-    const input = crossInput({ invocationExternalId: undefined });
-    delete (input as Record<string, unknown>).invocationExternalId;
-    const result = (await testImportedAgent(input, adminEvent)) as {
+  it("testImportedAgent: a client-supplied invocationExternalId is rejected before any assume", async () => {
+    const result = (await testImportedAgent(
+      crossInput({ invocationExternalId: "tenant-chosen" }),
+      adminEvent,
+    )) as { ok: boolean; error?: string };
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/external id is minted by the platform/);
+    expect(mockVend).not.toHaveBeenCalled();
+  });
+
+  it("testImportedAgent: a cross-account role needs no id from the request; the caller org's id is used", async () => {
+    mockVend.mockResolvedValue(vendedOk());
+    mockInvoke.mockResolvedValue({ output: '{"ok":true}' });
+    const result = (await testImportedAgent(crossInput(), adminEvent)) as {
+      ok: boolean;
+    };
+    expect(result.ok).toBe(true);
+    expect(mockResolveHop).toHaveBeenCalledWith({
+      org: ORG,
+      hop: "import-test",
+    });
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      externalId: "ORG-ID",
+    });
+  });
+
+  it("testImportedAgent: fails closed (ok:false, no assume) when the org id cannot be resolved", async () => {
+    mockResolveHop.mockRejectedValue(
+      new Error("organization external id has not been issued yet"),
+    );
+    const result = (await testImportedAgent(crossInput(), adminEvent)) as {
       ok: boolean;
       error?: string;
     };
     expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/cross-account.*require.*externalId/i);
+    expect(result.error).toMatch(/has not been issued/);
     expect(mockVend).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 
-  it("testImportedAgent: accepts cross-account roleArn when invocationExternalId is present", async () => {
-    mockVend.mockResolvedValue(vendedOk());
-    mockInvoke.mockResolvedValue({ output: '{"ok":true}' });
-    // Should NOT throw — externalId is supplied.
+  it("probeAgentCandidate: a client-supplied invocationExternalId is rejected", async () => {
     await expect(
-      testImportedAgent(crossInput(), adminEvent),
-    ).resolves.toBeDefined();
-  });
-
-  it("probeAgentCandidate: rejects cross-account roleArn when invocationExternalId is missing", async () => {
-    const input = crossInput({ invocationExternalId: undefined });
-    delete (input as Record<string, unknown>).invocationExternalId;
-    await expect(probeAgentCandidate(input, adminEvent)).rejects.toThrow(
-      /cross-account.*require.*externalId/i,
-    );
+      probeAgentCandidate(
+        crossInput({ invocationExternalId: "tenant-chosen" }),
+        adminEvent,
+      ),
+    ).rejects.toThrow(/external id is minted by the platform/);
     expect(mockVend).not.toHaveBeenCalled();
   });
 
-  it("same-account roleArn does not require externalId", async () => {
+  it("same-account roleArn never consults the organisation's id", async () => {
     mockInvoke.mockResolvedValue({ output: '{"ok":true}' });
     const input = crossInput({
       invocationRoleArn: SAME_ROLE,
       account: DEPLOY_ACCOUNT,
-      invocationExternalId: undefined,
     });
-    delete (input as Record<string, unknown>).invocationExternalId;
-    // Same-account — no externalId required.
     await expect(testImportedAgent(input, adminEvent)).resolves.toBeDefined();
+    expect(mockResolveHop).not.toHaveBeenCalled();
   });
 });

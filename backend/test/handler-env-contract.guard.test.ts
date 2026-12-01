@@ -554,8 +554,13 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
   ]),
   // datastore-resolver reaches the same governance-flag.ts TTL tunable via
-  // tag-policy-check (CIT-216).
-  "datastore-resolver": new Set(["GOVERNANCE_FLAG_CACHE_TTL_SECONDS"]),
+  // tag-policy-check (CIT-216). EXTERNAL_ID_LEGACY_CUTOFF
+  // (utils/external-id.ts): the datastore resolver sets it only when the
+  // deploy context supplies one.
+  "datastore-resolver": new Set([
+    "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
+    "EXTERNAL_ID_LEGACY_CUTOFF",
+  ]),
   // gateway-registration-handler.ts DOES call buildLambdaTargetPayload /
   // buildSmithyTargetPayload / buildMCPServerTargetPayload, each of which
   // reads AGENTCORE_GATEWAY_ID via the module-private getRequiredGatewayId().
@@ -579,6 +584,9 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // utils/events.ts (imported for publishEvent) pulls in the shared
     // logger, which reads LOG_LEVEL with an "INFO" default.
     "LOG_LEVEL",
+    // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
+    // (CDK context externalIdLegacyCutoff); unset means no cutoff.
+    "EXTERNAL_ID_LEGACY_CUTOFF",
   ]),
   "tool-config-resolver": new Set([
     "AWS_REGION",
@@ -600,6 +608,9 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // Read only inside the IMPORT_ENABLED-gated branch; returns false early
     // when unset rather than failing. Additive feature, not required.
     "REGISTRY_ID",
+    // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
+    // (CDK context externalIdLegacyCutoff); unset means no cutoff.
+    "EXTERNAL_ID_LEGACY_CUTOFF",
   ]),
   // seed-eval-suites/index.ts and organization-resolver.ts both import
   // "../types" (a barrel module). types/index.ts re-exports TYPES ONLY
@@ -614,7 +625,13 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // import with its own `|| "default"` fallback). Verified by hand-tracing
   // both handlers' value-import graphs: neither reads process.env.ENVIRONMENT
   // anywhere reachable at runtime.
-  "organization-resolver": new Set(["ENVIRONMENT"]),
+  // EXTERNAL_ID_LEGACY_CUTOFF: utils/external-id.ts (issue/resolve on the
+  // organisation's external id); the cutoff is only consulted by
+  // resolveHopExternalId, which this handler never calls.
+  "organization-resolver": new Set([
+    "ENVIRONMENT",
+    "EXTERNAL_ID_LEGACY_CUTOFF",
+  ]),
   "seed-eval-suites/index": new Set([
     // notifier-base.ts: `process.env.EVENT_BUS_NAME || "default"` — defaulted.
     "EVENT_BUS_NAME",
