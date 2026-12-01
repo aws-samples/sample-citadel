@@ -82,7 +82,7 @@ export interface RegistryLike {
   updateResource(
     type: string,
     id: string,
-    input: { customMetadata?: string },
+    input: { customMetadata?: string; expectedVersion?: string },
   ): Promise<RegistryRecordLike>;
 }
 
@@ -90,6 +90,8 @@ export interface RegistryRecordLike {
   recordId: string;
   name: string;
   customDescriptorContent?: string;
+  /** Registry `recordVersion` at read time; sent back as `expectedVersion`. */
+  recordVersion?: string;
 }
 
 export interface BindingContext {
@@ -200,11 +202,30 @@ async function mirrorToRegistry(
       });
 
       lastOperation = "updateResource";
+      // Send the version this read was based on, so a write built from a stale
+      // manifest (e.g. one that predates an access revocation) is refused
+      // instead of restoring the old `access` map. Do not rely on status
+      // transitions bumping the version; only content writes are guarded.
       await deps.registryService!.updateResource("agent", appId, {
         customMetadata: updatedContent,
+        ...(record.recordVersion
+          ? { expectedVersion: record.recordVersion }
+          : {}),
       });
       return true;
     } catch (err) {
+      // A version conflict means another writer won: the next iteration
+      // re-reads the fresh manifest and re-applies the workflowIds change,
+      // so retry immediately. Matched by name because the typed error lives
+      // in registry-service (importing it here risks a cycle, and tests mock
+      // that module).
+      if (
+        attempt < maxRetries &&
+        err instanceof Error &&
+        err.name === "RegistryConflictError"
+      ) {
+        continue;
+      }
       if (attempt < maxRetries) {
         // Exponential backoff: 100ms, 200ms
         await new Promise((r) => setTimeout(r, 100 * attempt));

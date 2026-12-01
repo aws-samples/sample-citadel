@@ -747,6 +747,152 @@ function writeManifestMutation(
   return JSON.stringify(descriptor);
 }
 
+/** Max read-authorize-mutate-write attempts per manifest write (CIT-462 B). */
+const MANIFEST_WRITE_MAX_ATTEMPTS = 3;
+/** Linear backoff between attempts: 25 ms, 50 ms. */
+const MANIFEST_WRITE_RETRY_DELAY_MS = 25;
+
+/**
+ * Thrown when a manifest write kept losing the race against concurrent
+ * writers for every attempt. The message starts with `Conflict:` like the
+ * other optimistic-lock errors in this resolver, so callers and the UI treat
+ * it as "reload and try again".
+ */
+export class AppManifestConflictError extends Error {
+  readonly appId: string;
+  readonly attempts: number;
+  constructor(appId: string, attempts: number) {
+    super(
+      `Conflict: app ${appId} was modified concurrently (${attempts} attempts). Please retry.`,
+    );
+    this.name = "AppManifestConflictError";
+    this.appId = appId;
+    this.attempts = attempts;
+  }
+}
+
+/**
+ * True for a write refused because the record moved on since it was read.
+ * Matched by name so it recognises the service's `RegistryConflictError`
+ * without importing the class (suites that mock the service module do not
+ * export it) and a raw SDK `ConflictException`.
+ */
+function isManifestWriteConflict(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : "";
+  return name === "RegistryConflictError" || name === "ConflictException";
+}
+
+let warnedUnversionedRecord = false;
+
+/** What one attempt of a manifest write wants to do to a freshly read record. */
+interface ManifestWritePlan<C> {
+  /** Edits a shallow clone of the fresh manifest (see writeManifestMutation). */
+  mutate: (manifest: AgentAppManifest) => void;
+  /** Top-level record fields written together with the descriptor, if any. */
+  name?: string;
+  description?: string;
+  /** Anything the caller needs after the write (events, mirrors, response). */
+  context: C;
+}
+
+/**
+ * The single write path for app manifest mutations (CIT-462 part B, decision
+ * 6af3d3f1). Every manifest write is a read-modify-write of the whole
+ * `customDescriptorContent`, so two concurrent writers used to overwrite each
+ * other, and a stale copy could restore an access grant that an owner had just
+ * revoked. Each attempt here:
+ *
+ *   1. reads the record (and its registry `recordVersion`);
+ *   2. re-checks the caller's role against THAT record's manifest (`access`),
+ *      so a caller revoked while the write was in flight is refused on retry;
+ *   3. calls `plan(record)`, which validates against the fresh record and
+ *      returns the mutation (and may throw);
+ *   4. writes with `expectedVersion = record.recordVersion`. A write based on a
+ *      stale read is refused by the registry (ConflictException ->
+ *      RegistryConflictError) and the loop starts again from step 1.
+ *
+ * After MANIFEST_WRITE_MAX_ATTEMPTS conflicts it throws
+ * {@link AppManifestConflictError}. Errors from steps 1 to 3 are never retried.
+ *
+ * What the version does NOT cover: status transitions. `updateResourceStatus`,
+ * `submitForApproval` and `decideRecord` are not guaranteed to change
+ * `recordVersion`, so a status change landing between the read and the write
+ * is not detected by the version. Do not rely on a transition bumping it;
+ * `plan` must re-derive anything status-dependent from the fresh record, and
+ * status writes keep their own `expectedStatus` guard.
+ *
+ * `initial` lets a caller that has already read AND authorized a record (and
+ * planned against it) hand it in for the first attempt, to avoid a second
+ * read and role check. Later attempts always re-read and re-authorize.
+ * A record the registry returns without a `recordVersion` is written without
+ * a version check (last writer wins); that is logged once per process.
+ */
+async function commitManifestMutation<C = undefined>(opts: {
+  appId: string;
+  access?: { event: unknown; role: "viewer" | "editor" | "owner" };
+  initial?: RegistryRecord;
+  plan: (
+    record: RegistryRecord,
+  ) => ManifestWritePlan<C> | Promise<ManifestWritePlan<C>>;
+}): Promise<{ record: RegistryRecord; context: C }> {
+  const { appId, access, initial, plan } = opts;
+  for (let attempt = 1; attempt <= MANIFEST_WRITE_MAX_ATTEMPTS; attempt++) {
+    const reused = attempt === 1 && initial !== undefined;
+    const record =
+      reused && initial
+        ? initial
+        : await getRegistryService().getResource("agent", appId);
+    if (!record) {
+      throw new Error("App not found");
+    }
+    if (access && !reused) {
+      await assertManifestAccess(appId, record, access.event, access.role);
+    }
+
+    const planned = await plan(record);
+    const content = writeManifestMutation(record, planned.mutate);
+
+    if (record.recordVersion === undefined && !warnedUnversionedRecord) {
+      warnedUnversionedRecord = true;
+      console.warn(
+        "commitManifestMutation: registry returned no recordVersion; manifest writes are last-writer-wins",
+        { appId },
+      );
+    }
+
+    try {
+      const updated = await getRegistryService().updateResource(
+        "agent",
+        appId,
+        {
+          ...(planned.name !== undefined && { name: planned.name }),
+          ...(planned.description !== undefined && {
+            description: planned.description,
+          }),
+          customMetadata: content,
+          expectedVersion: record.recordVersion,
+        },
+      );
+      return { record: updated, context: planned.context };
+    } catch (err) {
+      if (!isManifestWriteConflict(err)) {
+        throw err;
+      }
+      console.warn("commitManifestMutation: stale record version, retrying", {
+        appId,
+        attempt,
+        maxAttempts: MANIFEST_WRITE_MAX_ATTEMPTS,
+      });
+      if (attempt < MANIFEST_WRITE_MAX_ATTEMPTS) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, MANIFEST_WRITE_RETRY_DELAY_MS * attempt),
+        );
+      }
+    }
+  }
+  throw new AppManifestConflictError(appId, MANIFEST_WRITE_MAX_ATTEMPTS);
+}
+
 /**
  * Projects a RegistryRecord into an AgentApp-shaped object via the inline
  * `projectAgentAppShape` helper, then enriches with manifest-derived fields
@@ -1866,136 +2012,164 @@ async function updateApp(
   // covers the entire function.
   await assertManifestAccess(input.appId, existing, event, "editor");
 
-  const existingManifest = readManifest(existing);
+  // Every check between the read and the write lives here so the write path
+  // can re-run it against a freshly read record after a version conflict
+  // (see commitManifestMutation). The caller's editor role on `record` is
+  // checked by the caller of this function.
+  const preflight = async (record: RegistryRecord) => {
+    const existingManifest = readManifest(record);
 
-  // orgId reassignment is rejected outright, never authorized-and-applied.
-  // manifest.orgId is the tenant boundary assertManifestAccess itself reads
-  // (callerOrgId === manifest.orgId) and that getApp/listApps use to scope
-  // visibility — letting ANY caller (including a legitimate same-org
-  // editor) change it would let an app be walked out of its owning org's
-  // listApps and into another org's, i.e. a tenant-takeover primitive with
-  // no legitimate lifecycle use: no other gated mutation here needs to move
-  // an app between orgs, and the intended path for provisioning a NEW app
-  // in a different org is createApp, not an update of an existing one.
-  // Reject unconditionally (not just for non-owners) rather than silently
-  // ignoring the field, so a caller sees an explicit error instead of a
-  // confusing partial-apply.
-  if (input.orgId !== undefined && input.orgId !== existingManifest.orgId) {
-    throw new Error(
-      "ValidationError: orgId cannot be changed on an existing app",
-    );
-  }
-
-  // Publish state (status PUBLISHED, in the manifest and the AppsTable
-  // mirror) is owner-only. See assertPublishStateOwnerOnly.
-  await assertPublishStateOwnerOnly(input, existing, existingManifest, event);
-
-  // sourceProjectId must reference a project in the caller's organisation —
-  // checked before any write (see assertSourceProjectInCallerOrg).
-  if (input.sourceProjectId) {
-    await assertSourceProjectInCallerOrg(input.sourceProjectId, userId, event);
-  }
-
-  const existingVersion = existingManifest.version ?? 1;
-  if (input.version !== undefined && input.version !== existingVersion) {
-    throw new Error("Conflict: app was modified concurrently. Please retry.");
-  }
-
-  const currentStatus = existing.status ?? "DRAFT";
-  const isStatusChange =
-    input.status !== undefined && input.status !== currentStatus;
-
-  // Pending-immutability: while a record is PENDING_APPROVAL, content
-  // updates (name/description/routingConfig/sourceProjectId) are rejected.
-  // Status-only decisions (approve/reject) are exempt — this is what lets
-  // the approval workflow itself proceed. When content fields are combined
-  // with a decision status, the decision short-circuit below gives a more
-  // specific error ("decisions are status-only").
-  const isContentChange =
-    input.name !== undefined ||
-    input.description !== undefined ||
-    input.routingConfig !== undefined ||
-    input.sourceProjectId !== undefined;
-  const isPotentialDecision =
-    isStatusChange && DECISION_STATUSES.has(input.status!);
-  if (
-    currentStatus === "PENDING_APPROVAL" &&
-    isContentChange &&
-    !isPotentialDecision
-  ) {
-    throw new RegistryLifecycleError(
-      `App ${input.appId} is PENDING_APPROVAL and cannot be modified until an authorized decision is recorded`,
-      "RECORD_IMMUTABLE",
-    );
-  }
-
-  // Submit special-case: DRAFT -> PENDING_APPROVAL is NOT validated against
-  // REGISTRY_TRANSITIONS/registryLifecycle at all, and NOT written via
-  // updateResourceStatus below. The AWS registry's UpdateRegistryRecordStatus
-  // rejects both DRAFT and PENDING_APPROVAL as targets (decision 3d5843e9,
-  // finding 462c17ad) — the only legal path from DRAFT towards approval is
-  // the dedicated `SubmitRegistryRecordForApproval` operation, wrapped here
-  // by `RegistryService.submitForApproval`. That method never auto-approves
-  // on its own (autoApproval is a registry-level config this service does
-  // not enable); it lands the record on PENDING_APPROVAL exactly like every
-  // other transition here, so the "no auto-approval regression" contract
-  // holds. Any other DRAFT target continues into the REGISTRY_TRANSITIONS
-  // gate below (e.g. DRAFT -> DEPRECATED).
-  const isSubmit =
-    isStatusChange &&
-    currentStatus === "DRAFT" &&
-    input.status === "PENDING_APPROVAL";
-
-  // Validated-transition gate. Every OTHER status change on this path MUST
-  // pass through registryLifecycle before any write — illegal transitions
-  // throw a structured error rather than being silently coerced.
-  // PUBLISHED is an app-specific status (not in REGISTRY_TRANSITIONS) and
-  // is validated by its own guard below instead of registryLifecycle.
-  if (isStatusChange && !isSubmit && input.status !== "PUBLISHED") {
-    if (!registryLifecycle.isValidTransition(currentStatus, input.status!)) {
-      const valid = REGISTRY_TRANSITIONS.transitions[currentStatus] || [];
-      throw new RegistryLifecycleError(
-        `Invalid status transition: ${currentStatus} → ${input.status}. ` +
-          `Valid transitions from ${currentStatus}: ${valid.join(", ") || "none"}`,
-        "INVALID_TRANSITION",
+    // orgId reassignment is rejected outright, never authorized-and-applied.
+    // manifest.orgId is the tenant boundary assertManifestAccess itself reads
+    // (callerOrgId === manifest.orgId) and that getApp/listApps use to scope
+    // visibility — letting ANY caller (including a legitimate same-org
+    // editor) change it would let an app be walked out of its owning org's
+    // listApps and into another org's, i.e. a tenant-takeover primitive with
+    // no legitimate lifecycle use: no other gated mutation here needs to move
+    // an app between orgs, and the intended path for provisioning a NEW app
+    // in a different org is createApp, not an update of an existing one.
+    // Reject unconditionally (not just for non-owners) rather than silently
+    // ignoring the field, so a caller sees an explicit error instead of a
+    // confusing partial-apply.
+    if (input.orgId !== undefined && input.orgId !== existingManifest.orgId) {
+      throw new Error(
+        "ValidationError: orgId cannot be changed on an existing app",
       );
     }
 
-    // Approve/reject is an authorized DECISION, not a plain status edit:
-    //   - admin-only (server-side role check via Cognito claims, never
-    //     trusted from client input)
-    //   - reject requires a non-empty statusReason
-    //   - decidedBy is ALWAYS derived from the auth context
-    if (DECISION_STATUSES.has(input.status!)) {
-      if (!isAdminFromEvent(event)) {
-        throw new Error(
-          `UnauthorizedError: admin role required to ${input.status === "APPROVED" ? "approve" : "reject"} app ${input.appId}`,
-        );
-      }
-      if (input.status === "REJECTED" && !(input.statusReason ?? "").trim()) {
-        throw new Error(
-          "ValidationError: statusReason is required to reject an app",
-        );
-      }
-    }
-  }
+    // Publish state (status PUBLISHED, in the manifest and the AppsTable
+    // mirror) is owner-only. See assertPublishStateOwnerOnly.
+    await assertPublishStateOwnerOnly(input, record, existingManifest, event);
 
-  // CIT-294/H16: PUBLISHED lifecycle guard. PUBLISHED is an app-specific
-  // status stored only in the manifest (never propagated to the Registry),
-  // so it is not modelled in REGISTRY_TRANSITIONS. However it MUST still
-  // be lifecycle-gated: only APPROVED → PUBLISHED is valid (the agent must
-  // have passed approval before it can be published). Any other source
-  // status is rejected with the same structured error used for Registry
-  // transitions.
-  if (isStatusChange && input.status === "PUBLISHED") {
-    if (currentStatus !== "APPROVED") {
-      throw new RegistryLifecycleError(
-        `Invalid status transition: ${currentStatus} → PUBLISHED. ` +
-          `PUBLISHED is only valid from APPROVED`,
-        "INVALID_TRANSITION",
+    // sourceProjectId must reference a project in the caller's organisation —
+    // checked before any write (see assertSourceProjectInCallerOrg).
+    if (input.sourceProjectId) {
+      await assertSourceProjectInCallerOrg(
+        input.sourceProjectId,
+        userId,
+        event,
       );
     }
-  }
+
+    const existingVersion = existingManifest.version ?? 1;
+    if (input.version !== undefined && input.version !== existingVersion) {
+      throw new Error("Conflict: app was modified concurrently. Please retry.");
+    }
+
+    const currentStatus = record.status ?? "DRAFT";
+    const isStatusChange =
+      input.status !== undefined && input.status !== currentStatus;
+
+    // Pending-immutability: while a record is PENDING_APPROVAL, content
+    // updates (name/description/routingConfig/sourceProjectId) are rejected.
+    // Status-only decisions (approve/reject) are exempt — this is what lets
+    // the approval workflow itself proceed. When content fields are combined
+    // with a decision status, the decision short-circuit below gives a more
+    // specific error ("decisions are status-only").
+    const isContentChange =
+      input.name !== undefined ||
+      input.description !== undefined ||
+      input.routingConfig !== undefined ||
+      input.sourceProjectId !== undefined;
+    const isPotentialDecision =
+      isStatusChange && DECISION_STATUSES.has(input.status!);
+    if (
+      currentStatus === "PENDING_APPROVAL" &&
+      isContentChange &&
+      !isPotentialDecision
+    ) {
+      throw new RegistryLifecycleError(
+        `App ${input.appId} is PENDING_APPROVAL and cannot be modified until an authorized decision is recorded`,
+        "RECORD_IMMUTABLE",
+      );
+    }
+
+    // Submit special-case: DRAFT -> PENDING_APPROVAL is NOT validated against
+    // REGISTRY_TRANSITIONS/registryLifecycle at all, and NOT written via
+    // updateResourceStatus below. The AWS registry's UpdateRegistryRecordStatus
+    // rejects both DRAFT and PENDING_APPROVAL as targets (decision 3d5843e9,
+    // finding 462c17ad) — the only legal path from DRAFT towards approval is
+    // the dedicated `SubmitRegistryRecordForApproval` operation, wrapped here
+    // by `RegistryService.submitForApproval`. That method never auto-approves
+    // on its own (autoApproval is a registry-level config this service does
+    // not enable); it lands the record on PENDING_APPROVAL exactly like every
+    // other transition here, so the "no auto-approval regression" contract
+    // holds. Any other DRAFT target continues into the REGISTRY_TRANSITIONS
+    // gate below (e.g. DRAFT -> DEPRECATED).
+    const isSubmit =
+      isStatusChange &&
+      currentStatus === "DRAFT" &&
+      input.status === "PENDING_APPROVAL";
+
+    // Validated-transition gate. Every OTHER status change on this path MUST
+    // pass through registryLifecycle before any write — illegal transitions
+    // throw a structured error rather than being silently coerced.
+    // PUBLISHED is an app-specific status (not in REGISTRY_TRANSITIONS) and
+    // is validated by its own guard below instead of registryLifecycle.
+    if (isStatusChange && !isSubmit && input.status !== "PUBLISHED") {
+      if (!registryLifecycle.isValidTransition(currentStatus, input.status!)) {
+        const valid = REGISTRY_TRANSITIONS.transitions[currentStatus] || [];
+        throw new RegistryLifecycleError(
+          `Invalid status transition: ${currentStatus} → ${input.status}. ` +
+            `Valid transitions from ${currentStatus}: ${valid.join(", ") || "none"}`,
+          "INVALID_TRANSITION",
+        );
+      }
+
+      // Approve/reject is an authorized DECISION, not a plain status edit:
+      //   - admin-only (server-side role check via Cognito claims, never
+      //     trusted from client input)
+      //   - reject requires a non-empty statusReason
+      //   - decidedBy is ALWAYS derived from the auth context
+      if (DECISION_STATUSES.has(input.status!)) {
+        if (!isAdminFromEvent(event)) {
+          throw new Error(
+            `UnauthorizedError: admin role required to ${input.status === "APPROVED" ? "approve" : "reject"} app ${input.appId}`,
+          );
+        }
+        if (input.status === "REJECTED" && !(input.statusReason ?? "").trim()) {
+          throw new Error(
+            "ValidationError: statusReason is required to reject an app",
+          );
+        }
+      }
+    }
+
+    // CIT-294/H16: PUBLISHED lifecycle guard. PUBLISHED is an app-specific
+    // status stored only in the manifest (never propagated to the Registry),
+    // so it is not modelled in REGISTRY_TRANSITIONS. However it MUST still
+    // be lifecycle-gated: only APPROVED → PUBLISHED is valid (the agent must
+    // have passed approval before it can be published). Any other source
+    // status is rejected with the same structured error used for Registry
+    // transitions.
+    if (isStatusChange && input.status === "PUBLISHED") {
+      if (currentStatus !== "APPROVED") {
+        throw new RegistryLifecycleError(
+          `Invalid status transition: ${currentStatus} → PUBLISHED. ` +
+            `PUBLISHED is only valid from APPROVED`,
+          "INVALID_TRANSITION",
+        );
+      }
+    }
+
+    const isDecision = isStatusChange && DECISION_STATUSES.has(input.status!);
+    return {
+      existingManifest,
+      existingVersion,
+      currentStatus,
+      isStatusChange,
+      isContentChange,
+      isSubmit,
+      isDecision,
+    };
+  };
+  const pre = await preflight(existing);
+  const {
+    existingManifest,
+    isContentChange,
+    isDecision,
+    currentStatus: decisionBaseStatus,
+  } = pre;
 
   // ─── Decision short-circuit: APPROVED / REJECTED ─────────────────────
   //
@@ -2009,7 +2183,6 @@ async function updateApp(
   //
   // A request that carries both content fields AND a decision status is
   // rejected outright — decisions are status-only by design.
-  const isDecision = isStatusChange && DECISION_STATUSES.has(input.status!);
 
   if (isDecision) {
     if (isContentChange) {
@@ -2028,7 +2201,7 @@ async function updateApp(
       decision: input.status! as "APPROVED" | "REJECTED",
       reason: input.statusReason,
       decidedBy: callerUserId,
-      expectedStatus: currentStatus,
+      expectedStatus: decisionBaseStatus,
     });
 
     // Persist decision metadata into the manifest (customDescriptorContent)
@@ -2217,52 +2390,78 @@ async function updateApp(
 
   // Merge the input fields over the existing AgentApp projection, then run
   // through the factory so the Registry write goes through the canonical
-  // input-boundary projection rule.
-  const existingProjection = projectAgentApp(existing);
-  // Same guard as createApp: the Registry API rejects descriptions shorter
-  // than 1 char, so an explicit-blank input (or an absent input over a legacy
-  // record whose stored description is blank) falls back to the app name.
-  const resolvedName = input.name ?? existingProjection.name;
-  const resolvedDescription =
-    (
-      (input.description ?? existingProjection.description ?? "") as string
-    ).trim() || resolvedName;
-  const mergedAgentApp = {
+  // input-boundary projection rule. Planned per attempt: on a version
+  // conflict the record is re-read, re-authorized and re-planned (including
+  // the preflight above), and everything after the write uses the values of
+  // the attempt that landed. A status DECISION cannot appear on a retry
+  // path: decisions never write the manifest.
+  const { record, context: written } = await commitManifestMutation({
     appId: input.appId,
-    orgId: input.orgId ?? existingProjection.orgId,
-    name: resolvedName,
-    description: resolvedDescription,
-    status: input.status ?? existingProjection.status,
-    version: existingVersion + 1,
-    createdAt: existingProjection.createdAt,
-    updatedAt: new Date().toISOString(),
-    sourceProjectId:
-      input.sourceProjectId !== undefined
-        ? input.sourceProjectId
-        : existingProjection.sourceProjectId,
-  };
-  const skeleton = recordFromInput(mergedAgentApp);
-
-  const updatedContent = writeManifestMutation(existing, (manifest) => {
-    if (input.status !== undefined) manifest.status = input.status;
-    if (input.routingConfig !== undefined)
-      manifest.routingConfig = input.routingConfig;
-    if (input.sourceProjectId !== undefined) {
-      manifest.sourceProjectId = input.sourceProjectId;
-    }
-    manifest.orgId = mergedAgentApp.orgId;
-    manifest.version = mergedAgentApp.version;
-  });
-
-  const record = await getRegistryService().updateResource(
-    "agent",
-    input.appId,
-    {
-      name: skeleton.name,
-      description: skeleton.description,
-      customMetadata: updatedContent,
+    access: { event, role: "editor" },
+    initial: existing,
+    plan: async (fresh) => {
+      const p = fresh === existing ? pre : await preflight(fresh);
+      if (p.isDecision) {
+        throw new Error(
+          `Conflict: app ${input.appId} status changed concurrently. Please retry.`,
+        );
+      }
+      const existingProjection = projectAgentApp(fresh);
+      // Same guard as createApp: the Registry API rejects descriptions shorter
+      // than 1 char, so an explicit-blank input (or an absent input over a legacy
+      // record whose stored description is blank) falls back to the app name.
+      const resolvedName = input.name ?? existingProjection.name;
+      const resolvedDescription =
+        (
+          (input.description ?? existingProjection.description ?? "") as string
+        ).trim() || resolvedName;
+      const mergedAgentApp = {
+        appId: input.appId,
+        orgId: input.orgId ?? existingProjection.orgId,
+        name: resolvedName,
+        description: resolvedDescription,
+        status: input.status ?? existingProjection.status,
+        version: p.existingVersion + 1,
+        createdAt: existingProjection.createdAt,
+        updatedAt: new Date().toISOString(),
+        sourceProjectId:
+          input.sourceProjectId !== undefined
+            ? input.sourceProjectId
+            : existingProjection.sourceProjectId,
+      };
+      const skeleton = recordFromInput(mergedAgentApp);
+      return {
+        mutate: (manifest: AgentAppManifest) => {
+          if (input.status !== undefined) manifest.status = input.status;
+          if (input.routingConfig !== undefined)
+            manifest.routingConfig = input.routingConfig;
+          if (input.sourceProjectId !== undefined) {
+            manifest.sourceProjectId = input.sourceProjectId;
+          }
+          manifest.orgId = mergedAgentApp.orgId;
+          manifest.version = mergedAgentApp.version;
+        },
+        name: skeleton.name,
+        description: skeleton.description,
+        context: {
+          existingProjection,
+          resolvedDescription,
+          mergedAgentApp,
+          currentStatus: p.currentStatus,
+          isStatusChange: p.isStatusChange,
+          isSubmit: p.isSubmit,
+        },
+      };
     },
-  );
+  });
+  const {
+    existingProjection,
+    resolvedDescription,
+    mergedAgentApp,
+    currentStatus,
+    isStatusChange,
+    isSubmit,
+  } = written;
 
   // Eventually-consistent mirror to AppsTable.#META — only the fields the
   // caller actually changed, plus the always-bumped updatedAt + version so
@@ -2499,191 +2698,188 @@ export async function updateAgentBinding(
     throw new Error("ValidationError: an app cannot be bound as its own agent");
   }
 
-  const record = await getRegistryService().getResource("agent", input.appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  if (event !== undefined) {
-    await assertManifestAccess(input.appId, record, event, "editor");
-  }
-
-  // Guard 2: bound agent must actually be an agent record, not an app/tool.
-  let agentRecord: RegistryRecord | null = null;
-  try {
-    const targetRecordId = await getRegistryService().resolveRecordId(
-      "agent",
-      input.agentId,
-    );
-    agentRecord = await getRegistryService().getResource(
-      "agent",
-      targetRecordId,
-    );
-  } catch {
-    // Resolution failure — fall through; the kind check below handles it
-    // gracefully (null agentRecord → agentKind defaults to 'agent' from
-    // resolveKind(null), which is permissive for legacy/unresolvable agents).
-  }
-  const agentKind = resolveKind(agentRecord);
-  if (agentKind !== "agent") {
-    throw new Error("ValidationError: only agents can be bound to an app");
-  }
-
-  const manifest = readManifest(record);
-  const bindings = manifest.agentBindings || [];
-  const idx = bindings.findIndex((b) => b.agentId === input.agentId);
-  if (idx === -1) {
-    throw new Error("Agent is not a component of this app");
-  }
-
-  // Transition to READY requires the underlying agent record to itself be
-  // active (matches legacy validation — keeps a half-wired agent from being
-  // flipped live). Consult the registry for the target agent's state.
-  if (input.status === "READY") {
-    // Bindings may carry a human-readable agentId (legacy DynamoDB agents) OR a
-    // 12-char Registry recordId. The Registry SDK's GetRegistryRecord rejects
-    // anything that isn't a recordId. Resolve first; treat a resolution failure
-    // as "agent not found" so the user sees the normal activation-gate error
-    // rather than a raw regex violation.
-    let targetAgent;
-    // True only for a genuine not-found (resolveRecordId's name-lookup
-    // exhausted, or getResource returned null) — never for a
-    // TypeMismatchError, which means a record DOES exist but is the wrong
-    // type and must keep surfacing the activation-gate message as before.
-    let notFoundInRegistry = false;
-    try {
-      const targetRecordId = await getRegistryService().resolveRecordId(
-        "agent",
-        input.agentId,
-      );
-      targetAgent = await getRegistryService().getResource(
-        "agent",
-        targetRecordId,
-      );
-      if (!targetAgent) {
-        notFoundInRegistry = true;
-      }
-    } catch (err) {
-      if (err instanceof TypeMismatchError) {
-        throw new Error(
-          "Agent must be active before it can be marked as ready",
+  // Everything below runs per attempt against a freshly read record, so a
+  // retry after a version conflict re-validates the binding (and the caller's
+  // editor role) instead of re-applying a stale decision.
+  const { record: updated } = await commitManifestMutation({
+    appId: input.appId,
+    access: event !== undefined ? { event, role: "editor" } : undefined,
+    plan: async (record) => {
+      // Guard 2: bound agent must actually be an agent record, not an app/tool.
+      let agentRecord: RegistryRecord | null = null;
+      try {
+        const targetRecordId = await getRegistryService().resolveRecordId(
+          "agent",
+          input.agentId,
         );
-      }
-      // A bounded resolveRecordId fallback that exhausted its time/page
-      // budget (finding ce7daab8) is NOT the same failure as "not found" —
-      // rethrow the structured RecordResolutionTimeoutError as-is so the
-      // caller sees a distinct, actionable error (retry with the agent's
-      // recordId/ARN) instead of a misleading activation-gate message.
-      if (err instanceof RecordResolutionTimeoutError) {
-        throw err;
-      }
-      // Distinguish 'not found' (resolveRecordId failure) from 'not active'.
-      // A genuine not-found here means the agent may still exist ONLY in
-      // the legacy DynamoDB agents table (finding 8304fa1b) — defer to the
-      // legacy fallback below instead of failing immediately.
-      if (err instanceof Error && /not found/i.test(err.message)) {
-        notFoundInRegistry = true;
-      } else {
-        throw err;
-      }
-    }
-    if (notFoundInRegistry) {
-      // No Registry record resolved. Legacy agents live ONLY in the
-      // DynamoDB agents table (env AGENT_CONFIG_TABLE) and therefore can
-      // never have a Registry record — without this fallback they could
-      // never pass the READY gate (finding 8304fa1b, decision 84ee7227
-      // option (a)). Accept iff the legacy row's state is 'active'.
-      const legacyRow = await getLegacyAgentRow(input.agentId);
-      if (!legacyRow) {
-        throw new Error("Agent not found in registry or legacy catalog");
-      }
-      if (legacyRow.state !== "active") {
-        throw new Error(
-          "Agent must be active before it can be marked as ready",
+        agentRecord = await getRegistryService().getResource(
+          "agent",
+          targetRecordId,
         );
+      } catch {
+        // Resolution failure — fall through; the kind check below handles it
+        // gracefully (null agentRecord → agentKind defaults to 'agent' from
+        // resolveKind(null), which is permissive for legacy/unresolvable agents).
       }
-      console.info(
-        "updateAgentBinding: READY gate satisfied by legacy agents table",
-        { agentId: input.agentId },
-      );
-      // Record-approval dispatch gate (governance), attach action. No
-      // Registry record exists on this path, so approval is derived from
-      // the legacy row's denormalized registryStatus field (may be
-      // undefined -> approval_absent_missing_status in strict mode). New
-      // checkpoint — not grandfathered; see record-approval-check.ts.
-      const legacyEnforcementMode = await getGovernanceEnforce(ENVIRONMENT);
-      assertRecordApprovedForAction(
-        { [REGISTRY_STATUS_FIELD]: legacyRow.registryStatus },
-        "attach",
-        legacyEnforcementMode,
-      );
-    } else {
-      // The agent's state is derived from the AUTHORITATIVE record.status
-      // via toInternalState — never from the descriptor's `state` mirror,
-      // which drifts: the fabricator writes `state: 'inactive'` and
-      // activation (SubmitRegistryRecordForApproval) flips only
-      // record.status, so registry-fabricated agents carry a stale
-      // inactive descriptor while being genuinely active. The inverse
-      // drift (descriptor stuck 'active' on a DRAFT record) must equally
-      // not let a half-wired agent flip live. Matches the state-authority
-      // rule documented in agent-config-resolver's updateAgentConfig.
-      if (
-        getRegistryService().toInternalState(targetAgent?.status) !== "active"
-      ) {
-        throw new Error(
-          "Agent must be active before it can be marked as ready",
-        );
+      const agentKind = resolveKind(agentRecord);
+      if (agentKind !== "agent") {
+        throw new Error("ValidationError: only agents can be bound to an app");
       }
-      // Record-approval dispatch gate (governance), attach action. Checked
-      // for the record being bound/attached (targetAgent, already fetched
-      // above). New checkpoint — not grandfathered; see
-      // record-approval-check.ts.
-      const enforcementMode = await getGovernanceEnforce(ENVIRONMENT);
-      assertRecordApprovedForAction(
-        targetAgent ?? {},
-        "attach",
-        enforcementMode,
-      );
-    }
-  }
 
-  const updatedBinding = { ...bindings[idx] };
-  if (input.systemPromptAddition !== undefined) {
-    updatedBinding.systemPromptAddition = input.systemPromptAddition;
-  }
-  if (input.toolRestrictions !== undefined) {
-    updatedBinding.toolRestrictions = input.toolRestrictions;
-  }
-  if (input.modelOverride !== undefined) {
-    // Catalog validation on CHANGE only. A new, non-empty override that
-    // differs from the currently-stored binding value must reference an
-    // enabled catalog model. Unchanged/legacy values and the empty string
-    // (which clears the override) are grandfathered — never re-validated.
-    if (
-      input.modelOverride !== "" &&
-      input.modelOverride !== bindings[idx].modelOverride
-    ) {
-      await assertEnabledCatalogModel(input.modelOverride);
-    }
-    updatedBinding.modelOverride = input.modelOverride;
-  }
-  if (input.status !== undefined) {
-    updatedBinding.status = input.status;
-  }
-  const updatedBindings = [...bindings];
-  updatedBindings[idx] = updatedBinding;
+      const manifest = readManifest(record);
+      const bindings = manifest.agentBindings || [];
+      const idx = bindings.findIndex((b) => b.agentId === input.agentId);
+      if (idx === -1) {
+        throw new Error("Agent is not a component of this app");
+      }
 
-  const updatedContent = writeManifestMutation(record, (m) => {
-    m.agentBindings = updatedBindings;
-    m.version = (m.version ?? 1) + 1;
-  });
+      // Transition to READY requires the underlying agent record to itself be
+      // active (matches legacy validation — keeps a half-wired agent from being
+      // flipped live). Consult the registry for the target agent's state.
+      if (input.status === "READY") {
+        // Bindings may carry a human-readable agentId (legacy DynamoDB agents) OR a
+        // 12-char Registry recordId. The Registry SDK's GetRegistryRecord rejects
+        // anything that isn't a recordId. Resolve first; treat a resolution failure
+        // as "agent not found" so the user sees the normal activation-gate error
+        // rather than a raw regex violation.
+        let targetAgent;
+        // True only for a genuine not-found (resolveRecordId's name-lookup
+        // exhausted, or getResource returned null) — never for a
+        // TypeMismatchError, which means a record DOES exist but is the wrong
+        // type and must keep surfacing the activation-gate message as before.
+        let notFoundInRegistry = false;
+        try {
+          const targetRecordId = await getRegistryService().resolveRecordId(
+            "agent",
+            input.agentId,
+          );
+          targetAgent = await getRegistryService().getResource(
+            "agent",
+            targetRecordId,
+          );
+          if (!targetAgent) {
+            notFoundInRegistry = true;
+          }
+        } catch (err) {
+          if (err instanceof TypeMismatchError) {
+            throw new Error(
+              "Agent must be active before it can be marked as ready",
+            );
+          }
+          // A bounded resolveRecordId fallback that exhausted its time/page
+          // budget (finding ce7daab8) is NOT the same failure as "not found" —
+          // rethrow the structured RecordResolutionTimeoutError as-is so the
+          // caller sees a distinct, actionable error (retry with the agent's
+          // recordId/ARN) instead of a misleading activation-gate message.
+          if (err instanceof RecordResolutionTimeoutError) {
+            throw err;
+          }
+          // Distinguish 'not found' (resolveRecordId failure) from 'not active'.
+          // A genuine not-found here means the agent may still exist ONLY in
+          // the legacy DynamoDB agents table (finding 8304fa1b) — defer to the
+          // legacy fallback below instead of failing immediately.
+          if (err instanceof Error && /not found/i.test(err.message)) {
+            notFoundInRegistry = true;
+          } else {
+            throw err;
+          }
+        }
+        if (notFoundInRegistry) {
+          // No Registry record resolved. Legacy agents live ONLY in the
+          // DynamoDB agents table (env AGENT_CONFIG_TABLE) and therefore can
+          // never have a Registry record — without this fallback they could
+          // never pass the READY gate (finding 8304fa1b, decision 84ee7227
+          // option (a)). Accept iff the legacy row's state is 'active'.
+          const legacyRow = await getLegacyAgentRow(input.agentId);
+          if (!legacyRow) {
+            throw new Error("Agent not found in registry or legacy catalog");
+          }
+          if (legacyRow.state !== "active") {
+            throw new Error(
+              "Agent must be active before it can be marked as ready",
+            );
+          }
+          console.info(
+            "updateAgentBinding: READY gate satisfied by legacy agents table",
+            { agentId: input.agentId },
+          );
+          // Record-approval dispatch gate (governance), attach action. No
+          // Registry record exists on this path, so approval is derived from
+          // the legacy row's denormalized registryStatus field (may be
+          // undefined -> approval_absent_missing_status in strict mode). New
+          // checkpoint — not grandfathered; see record-approval-check.ts.
+          const legacyEnforcementMode = await getGovernanceEnforce(ENVIRONMENT);
+          assertRecordApprovedForAction(
+            { [REGISTRY_STATUS_FIELD]: legacyRow.registryStatus },
+            "attach",
+            legacyEnforcementMode,
+          );
+        } else {
+          // The agent's state is derived from the AUTHORITATIVE record.status
+          // via toInternalState — never from the descriptor's `state` mirror,
+          // which drifts: the fabricator writes `state: 'inactive'` and
+          // activation (SubmitRegistryRecordForApproval) flips only
+          // record.status, so registry-fabricated agents carry a stale
+          // inactive descriptor while being genuinely active. The inverse
+          // drift (descriptor stuck 'active' on a DRAFT record) must equally
+          // not let a half-wired agent flip live. Matches the state-authority
+          // rule documented in agent-config-resolver's updateAgentConfig.
+          if (
+            getRegistryService().toInternalState(targetAgent?.status) !==
+            "active"
+          ) {
+            throw new Error(
+              "Agent must be active before it can be marked as ready",
+            );
+          }
+          // Record-approval dispatch gate (governance), attach action. Checked
+          // for the record being bound/attached (targetAgent, already fetched
+          // above). New checkpoint — not grandfathered; see
+          // record-approval-check.ts.
+          const enforcementMode = await getGovernanceEnforce(ENVIRONMENT);
+          assertRecordApprovedForAction(
+            targetAgent ?? {},
+            "attach",
+            enforcementMode,
+          );
+        }
+      }
 
-  const updated = await getRegistryService().updateResource(
-    "agent",
-    input.appId,
-    {
-      customMetadata: updatedContent,
+      const updatedBinding = { ...bindings[idx] };
+      if (input.systemPromptAddition !== undefined) {
+        updatedBinding.systemPromptAddition = input.systemPromptAddition;
+      }
+      if (input.toolRestrictions !== undefined) {
+        updatedBinding.toolRestrictions = input.toolRestrictions;
+      }
+      if (input.modelOverride !== undefined) {
+        // Catalog validation on CHANGE only. A new, non-empty override that
+        // differs from the currently-stored binding value must reference an
+        // enabled catalog model. Unchanged/legacy values and the empty string
+        // (which clears the override) are grandfathered — never re-validated.
+        if (
+          input.modelOverride !== "" &&
+          input.modelOverride !== bindings[idx].modelOverride
+        ) {
+          await assertEnabledCatalogModel(input.modelOverride);
+        }
+        updatedBinding.modelOverride = input.modelOverride;
+      }
+      if (input.status !== undefined) {
+        updatedBinding.status = input.status;
+      }
+      const updatedBindings = [...bindings];
+      updatedBindings[idx] = updatedBinding;
+
+      return {
+        mutate: (m) => {
+          m.agentBindings = updatedBindings;
+          m.version = (m.version ?? 1) + 1;
+        },
+        context: undefined,
+      };
     },
-  );
+  });
 
   await emitEvent("app.agent.binding.updated", {
     appId: input.appId,
@@ -2709,89 +2905,87 @@ export async function addAppComponent(
   userId: string,
   event?: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  if (event !== undefined) {
-    await assertManifestAccess(appId, record, event, "editor");
-  }
+  const { record: updated, context: componentId } =
+    await commitManifestMutation({
+      appId,
+      access: event !== undefined ? { event, role: "editor" } : undefined,
+      plan: async (record) => {
+        const data =
+          typeof component.data === "string"
+            ? JSON.parse(component.data)
+            : component.data;
+        const now = new Date().toISOString();
 
-  const data =
-    typeof component.data === "string"
-      ? JSON.parse(component.data)
-      : component.data;
-  const now = new Date().toISOString();
+        const manifest = readManifest(record);
 
-  const manifest = readManifest(record);
-  let componentId: string;
-  let mutatedContent: string;
-
-  switch (component.type.toLowerCase()) {
-    case "agent": {
-      // Creation-path catalog validation: a non-empty modelOverride supplied
-      // at bind time must reference an enabled catalog model before we
-      // persist. Absent/empty override → no validation (grandfathered; mirrors
-      // updateAgentBinding).
-      if (typeof data.modelOverride === "string" && data.modelOverride !== "") {
-        await assertEnabledCatalogModel(data.modelOverride);
-      }
-      componentId = data.agentId;
-      const existing = manifest.agentBindings || [];
-      const filtered = existing.filter((b) => b.agentId !== data.agentId);
-      const binding = {
-        agentId: data.agentId,
-        status: "DESIGN",
-        addedAt: now,
-        ...(data.systemPromptAddition !== undefined && {
-          systemPromptAddition: data.systemPromptAddition,
-        }),
-        ...(data.toolRestrictions !== undefined && {
-          toolRestrictions: data.toolRestrictions,
-        }),
-        ...(data.modelOverride !== undefined && {
-          modelOverride: data.modelOverride,
-        }),
-      };
-      mutatedContent = writeManifestMutation(record, (m) => {
-        m.agentBindings = [...filtered, binding];
-        m.version = (m.version ?? 1) + 1;
-      });
-      break;
-    }
-    case "permission": {
-      const validation = validatePermissionActions(data.actions || []);
-      if (!validation.valid) {
-        throw new Error(
-          `Permission validation failed: ${validation.errors.join("; ")}`,
-        );
-      }
-      componentId = data.permissionId;
-      const existing = manifest.permissions || [];
-      const filtered = existing.filter(
-        (p) => p.permissionId !== data.permissionId,
-      );
-      const permission = {
-        permissionId: data.permissionId,
-        actions: data.actions,
-        resources: data.resources,
-        ...(data.description !== undefined && {
-          description: data.description,
-        }),
-      };
-      mutatedContent = writeManifestMutation(record, (m) => {
-        m.permissions = [...filtered, permission];
-        m.version = (m.version ?? 1) + 1;
-      });
-      break;
-    }
-    default:
-      throw new Error(`Unsupported component type: ${component.type}`);
-  }
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
-  });
+        switch (component.type.toLowerCase()) {
+          case "agent": {
+            // Creation-path catalog validation: a non-empty modelOverride supplied
+            // at bind time must reference an enabled catalog model before we
+            // persist. Absent/empty override → no validation (grandfathered; mirrors
+            // updateAgentBinding).
+            if (
+              typeof data.modelOverride === "string" &&
+              data.modelOverride !== ""
+            ) {
+              await assertEnabledCatalogModel(data.modelOverride);
+            }
+            const existing = manifest.agentBindings || [];
+            const filtered = existing.filter((b) => b.agentId !== data.agentId);
+            const binding = {
+              agentId: data.agentId,
+              status: "DESIGN",
+              addedAt: now,
+              ...(data.systemPromptAddition !== undefined && {
+                systemPromptAddition: data.systemPromptAddition,
+              }),
+              ...(data.toolRestrictions !== undefined && {
+                toolRestrictions: data.toolRestrictions,
+              }),
+              ...(data.modelOverride !== undefined && {
+                modelOverride: data.modelOverride,
+              }),
+            };
+            return {
+              mutate: (m: AgentAppManifest) => {
+                m.agentBindings = [...filtered, binding];
+                m.version = (m.version ?? 1) + 1;
+              },
+              context: data.agentId as string,
+            };
+          }
+          case "permission": {
+            const validation = validatePermissionActions(data.actions || []);
+            if (!validation.valid) {
+              throw new Error(
+                `Permission validation failed: ${validation.errors.join("; ")}`,
+              );
+            }
+            const existing = manifest.permissions || [];
+            const filtered = existing.filter(
+              (p) => p.permissionId !== data.permissionId,
+            );
+            const permission = {
+              permissionId: data.permissionId,
+              actions: data.actions,
+              resources: data.resources,
+              ...(data.description !== undefined && {
+                description: data.description,
+              }),
+            };
+            return {
+              mutate: (m: AgentAppManifest) => {
+                m.permissions = [...filtered, permission];
+                m.version = (m.version ?? 1) + 1;
+              },
+              context: data.permissionId as string,
+            };
+          }
+          default:
+            throw new Error(`Unsupported component type: ${component.type}`);
+        }
+      },
+    });
 
   await emitEvent("app.component.added", {
     appId,
@@ -2942,32 +3136,29 @@ async function removeAppComponent(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  await assertManifestAccess(appId, record, event, "editor");
-
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    switch (componentType) {
-      case "agent":
-        m.agentBindings = (m.agentBindings || []).filter(
-          (b) => b.agentId !== componentId,
-        );
-        break;
-      case "permission":
-        m.permissions = (m.permissions || []).filter(
-          (p) => p.permissionId !== componentId,
-        );
-        break;
-      default:
-        throw new Error(`Unsupported component type: ${componentType}`);
-    }
-    m.version = (m.version ?? 1) + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "editor" },
+    plan: () => ({
+      mutate: (m) => {
+        switch (componentType) {
+          case "agent":
+            m.agentBindings = (m.agentBindings || []).filter(
+              (b) => b.agentId !== componentId,
+            );
+            break;
+          case "permission":
+            m.permissions = (m.permissions || []).filter(
+              (p) => p.permissionId !== componentId,
+            );
+            break;
+          default:
+            throw new Error(`Unsupported component type: ${componentType}`);
+        }
+        m.version = (m.version ?? 1) + 1;
+      },
+      context: undefined,
+    }),
   });
 
   await emitEvent("app.component.removed", {
@@ -2987,43 +3178,49 @@ async function setAppConfigSchema(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  await assertManifestAccess(appId, record, event, "editor");
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "editor" },
+    plan: (record) => {
+      // Checked against the FRESH manifest on every attempt: a concurrent
+      // write that bumped the version makes the caller's `version` stale.
+      if ((readManifest(record).version ?? 1) !== version) {
+        throw new Error(
+          "Conflict: app was modified concurrently. Please retry.",
+        );
+      }
 
-  const manifest = readManifest(record);
-  if ((manifest.version ?? 1) !== version) {
-    throw new Error("Conflict: app was modified concurrently. Please retry.");
-  }
+      const schema =
+        typeof schemaInput === "string" ? JSON.parse(schemaInput) : schemaInput;
+      if (
+        typeof schema !== "object" ||
+        schema === null ||
+        Array.isArray(schema)
+      ) {
+        throw new Error("Invalid JSON Schema: schema must be a JSON object");
+      }
+      // ajv 8 compat for user-supplied schemas: strictSchema is relaxed because
+      // config schemas are authored by API callers and may carry benign unknown
+      // keywords (silently ignored by ajv 6, which this endpoint accepted and
+      // stored). addFormats restores the `format` validation built into ajv 6.
+      const ajv = new Ajv({ strictSchema: false });
+      addFormats(ajv);
+      const isValid = ajv.validateSchema(schema);
+      if (!isValid) {
+        const errors =
+          ajv.errors?.map((e) => e.message).join("; ") ||
+          "unknown validation error";
+        throw new Error(`Invalid JSON Schema: ${errors}`);
+      }
 
-  const schema =
-    typeof schemaInput === "string" ? JSON.parse(schemaInput) : schemaInput;
-  if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
-    throw new Error("Invalid JSON Schema: schema must be a JSON object");
-  }
-  // ajv 8 compat for user-supplied schemas: strictSchema is relaxed because
-  // config schemas are authored by API callers and may carry benign unknown
-  // keywords (silently ignored by ajv 6, which this endpoint accepted and
-  // stored). addFormats restores the `format` validation built into ajv 6.
-  const ajv = new Ajv({ strictSchema: false });
-  addFormats(ajv);
-  const isValid = ajv.validateSchema(schema);
-  if (!isValid) {
-    const errors =
-      ajv.errors?.map((e) => e.message).join("; ") ||
-      "unknown validation error";
-    throw new Error(`Invalid JSON Schema: ${errors}`);
-  }
-
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    m.configSchema = schema;
-    m.version = version + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+      return {
+        mutate: (m) => {
+          m.configSchema = schema;
+          m.version = version + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.config.schema.set", { appId, userId });
@@ -3038,49 +3235,51 @@ async function setAppConfigValues(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  await assertManifestAccess(appId, record, event, "editor");
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "editor" },
+    plan: (record) => {
+      const manifest = readManifest(record);
+      if ((manifest.version ?? 1) !== version) {
+        throw new Error(
+          "Conflict: app was modified concurrently. Please retry.",
+        );
+      }
 
-  const manifest = readManifest(record);
-  if ((manifest.version ?? 1) !== version) {
-    throw new Error("Conflict: app was modified concurrently. Please retry.");
-  }
+      const values =
+        typeof valuesInput === "string" ? JSON.parse(valuesInput) : valuesInput;
 
-  const values =
-    typeof valuesInput === "string" ? JSON.parse(valuesInput) : valuesInput;
+      if (manifest.configSchema) {
+        // ajv 8 compat: stored schemas were accepted under ajv 6, which ignored
+        // unknown keywords and validated `format` built-in. strictSchema: false +
+        // addFormats preserves that behavior so previously stored schemas keep
+        // compiling instead of throwing at this call site.
+        const ajv = new Ajv({ allErrors: true, strictSchema: false });
+        addFormats(ajv);
+        const validate = ajv.compile(manifest.configSchema);
+        const valid = validate(values);
+        if (!valid) {
+          const errors = (validate.errors || [])
+            .map((e) => {
+              const path =
+                e.instancePath ||
+                ((e.params as { missingProperty?: string }).missingProperty ??
+                  "");
+              return `${path ? path + ": " : ""}${e.message}`;
+            })
+            .join("; ");
+          throw new Error(`Config validation failed: ${errors}`);
+        }
+      }
 
-  if (manifest.configSchema) {
-    // ajv 8 compat: stored schemas were accepted under ajv 6, which ignored
-    // unknown keywords and validated `format` built-in. strictSchema: false +
-    // addFormats preserves that behavior so previously stored schemas keep
-    // compiling instead of throwing at this call site.
-    const ajv = new Ajv({ allErrors: true, strictSchema: false });
-    addFormats(ajv);
-    const validate = ajv.compile(manifest.configSchema);
-    const valid = validate(values);
-    if (!valid) {
-      const errors = (validate.errors || [])
-        .map((e) => {
-          const path =
-            e.instancePath ||
-            ((e.params as { missingProperty?: string }).missingProperty ?? "");
-          return `${path ? path + ": " : ""}${e.message}`;
-        })
-        .join("; ");
-      throw new Error(`Config validation failed: ${errors}`);
-    }
-  }
-
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    m.configValues = values;
-    m.version = version + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+      return {
+        mutate: (m) => {
+          m.configValues = values;
+          m.version = version + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.config.values.set", { appId, userId });
@@ -3094,24 +3293,23 @@ async function setAppAuthConfig(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  await assertManifestAccess(appId, record, event, "editor");
-
-  const authConfig =
-    typeof authConfigInput === "string"
-      ? JSON.parse(authConfigInput)
-      : authConfigInput;
-
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    m.authConfig = authConfig;
-    m.version = (m.version ?? 1) + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "editor" },
+    plan: () => {
+      // Parsed after the access check, as before the write path was shared.
+      const authConfig =
+        typeof authConfigInput === "string"
+          ? JSON.parse(authConfigInput)
+          : authConfigInput;
+      return {
+        mutate: (m) => {
+          m.authConfig = authConfig;
+          m.version = (m.version ?? 1) + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.auth.config.set", { appId, userId });
@@ -3229,27 +3427,23 @@ async function grantAppAccess(
   grantingUserId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-
-  await assertManifestOwnerAccess(appId, record, event);
-
   const now = new Date().toISOString();
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    const access = m.access || {};
-    access[targetUserId] = {
-      role,
-      grantedAt: now,
-      grantedBy: grantingUserId,
-    };
-    m.access = access;
-    m.version = (m.version ?? 1) + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "owner" },
+    plan: () => ({
+      mutate: (m) => {
+        const access = m.access || {};
+        access[targetUserId] = {
+          role,
+          grantedAt: now,
+          grantedBy: grantingUserId,
+        };
+        m.access = access;
+        m.version = (m.version ?? 1) + 1;
+      },
+      context: undefined,
+    }),
   });
 
   await emitEvent("app.access.granted", {
@@ -3268,22 +3462,18 @@ async function revokeAppAccess(
   revokingUserId: string,
   event: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-
-  await assertManifestOwnerAccess(appId, record, event);
-
-  const mutatedContent = writeManifestMutation(record, (m) => {
-    const access = m.access || {};
-    delete access[targetUserId];
-    m.access = access;
-    m.version = (m.version ?? 1) + 1;
-  });
-
-  const updated = await getRegistryService().updateResource("agent", appId, {
-    customMetadata: mutatedContent,
+  const { record: updated } = await commitManifestMutation({
+    appId,
+    access: { event, role: "owner" },
+    plan: () => ({
+      mutate: (m) => {
+        const access = m.access || {};
+        delete access[targetUserId];
+        m.access = access;
+        m.version = (m.version ?? 1) + 1;
+      },
+      context: undefined,
+    }),
   });
 
   await emitEvent("app.access.revoked", {

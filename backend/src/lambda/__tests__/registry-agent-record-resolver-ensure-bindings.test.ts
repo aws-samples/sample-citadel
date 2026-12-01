@@ -376,15 +376,11 @@ describe("ensureAppAgentBindings", () => {
   test("gives up after the bounded retry budget and itemizes the failure", async () => {
     seedApp();
     seedFabricatedActiveAgent("agt000000001");
-    // More consecutive conflicts than the retry budget allows.
-    updateFailureQueue = [
-      conflictError(),
-      conflictError(),
-      conflictError(),
-      conflictError(),
-      conflictError(),
-      conflictError(),
-    ];
+    // More consecutive conflicts than the retry budget allows. Each binding
+    // write retries up to 3 times inside the manifest write path (CIT-462 B),
+    // and ensureAppAgentBindings wraps that in its own 3-attempt retry, so
+    // the budget is 3 x 3 = 9 consecutive conflicts.
+    updateFailureQueue = Array.from({ length: 10 }, () => conflictError());
 
     const result = await ensureAppAgentBindings(
       APP_ID,

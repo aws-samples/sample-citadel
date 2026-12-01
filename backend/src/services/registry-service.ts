@@ -71,6 +71,27 @@ export class RegistryThrottledError extends Error {
 }
 
 /**
+ * Thrown by `updateResource` when UpdateRegistryRecord answers
+ * ConflictException: the record changed since the caller read it (or is
+ * mid-update). `withRetry` does not retry it: repeating the same write with
+ * the same stale `expectedVersion` can never succeed. The caller must re-read
+ * the record, re-apply its change and write again (CIT-462 part B, decision
+ * 6af3d3f1). Matched by `name` as well as `instanceof` so callers whose tests
+ * mock this module without the class still recognise it.
+ */
+export class RegistryConflictError extends Error {
+  readonly recordId: string;
+  constructor(recordId: string, cause?: unknown) {
+    super(
+      `Conflict: registry record ${recordId} was modified concurrently` +
+        (cause instanceof Error && cause.message ? ` (${cause.message})` : ""),
+    );
+    this.name = "RegistryConflictError";
+    this.recordId = recordId;
+  }
+}
+
+/**
  * Structured error for the agent-record approval lifecycle gate: illegal
  * status transitions and pending-immutability violations. Carries a `code`
  * so callers/UIs can branch on failure kind rather than string-matching the
@@ -511,6 +532,13 @@ export interface RegistryRecord {
   createdAt?: Date;
   updatedAt?: Date;
   /**
+   * The registry's `recordVersion` for this record, as returned by
+   * GetRegistryRecord / UpdateRegistryRecord. Pass it back as
+   * `UpdateResourceInput.expectedVersion` to serialise read-modify-write
+   * cycles (see `updateResource`).
+   */
+  recordVersion?: string;
+  /**
    * Set by `updateResource` when the write itself (UpdateRegistryRecord)
    * succeeded but the post-write settle step (waitForStableState /
    * getResource) exhausted its retries — e.g. sustained throttling. The
@@ -673,6 +701,14 @@ export interface UpdateResourceInput {
   name?: string;
   description?: string;
   customMetadata?: string; // serialised JSON
+  /**
+   * The `recordVersion` the caller read the record at. Sent as
+   * `recordVersion` on UpdateRegistryRecord so a write based on a stale read
+   * is refused with a ConflictException (surfaced as
+   * {@link RegistryConflictError}) instead of overwriting a concurrent edit.
+   * Omit for last-writer-wins.
+   */
+  expectedVersion?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,6 +1082,7 @@ export class RegistryService {
         customDescriptorContent,
         createdAt: result.createdAt,
         updatedAt: result.updatedAt,
+        recordVersion: result.recordVersion,
       };
     } catch (err: unknown) {
       if (
@@ -1232,34 +1269,46 @@ export class RegistryService {
     input: UpdateResourceInput,
   ): Promise<RegistryRecord> {
     const recordId = id;
-    const result = await this.withRetry(() =>
-      this.client.send(
-        new UpdateRegistryRecordCommand({
-          registryId: this.registryId,
-          recordId,
-          // Renames hit the same name constraint as creates — sanitize with
-          // the shared rule (legal names pass through unchanged).
-          name:
-            input.name != null ? sanitizeRegistryName(input.name) : undefined,
-          description:
-            input.description != null
-              ? { optionalValue: input.description }
-              : undefined,
-          descriptors:
-            input.customMetadata != null
-              ? {
-                  optionalValue: {
-                    custom: {
-                      optionalValue: {
-                        data: { optionalValue: input.customMetadata },
+    const result = await this.withRetry(async () => {
+      try {
+        return await this.client.send(
+          new UpdateRegistryRecordCommand({
+            registryId: this.registryId,
+            recordId,
+            // Renames hit the same name constraint as creates — sanitize with
+            // the shared rule (legal names pass through unchanged).
+            name:
+              input.name != null ? sanitizeRegistryName(input.name) : undefined,
+            description:
+              input.description != null
+                ? { optionalValue: input.description }
+                : undefined,
+            descriptors:
+              input.customMetadata != null
+                ? {
+                    optionalValue: {
+                      custom: {
+                        optionalValue: {
+                          data: { optionalValue: input.customMetadata },
+                        },
                       },
                     },
-                  },
-                }
-              : undefined,
-        }),
-      ),
-    );
+                  }
+                : undefined,
+            // Optimistic-concurrency token (CIT-462 part B): see
+            // UpdateResourceInput.expectedVersion.
+            recordVersion: input.expectedVersion,
+          }),
+        );
+      } catch (err: unknown) {
+        // Typed here, inside the retried operation, so withRetry sees a
+        // non-transient error and rethrows it on the first attempt.
+        if ((err as AwsErrorLike)?.name === "ConflictException") {
+          throw new RegistryConflictError(recordId, err);
+        }
+        throw err;
+      }
+    });
 
     const statusBefore = result.status ?? "";
     let record: RegistryRecord = {
@@ -1270,6 +1319,7 @@ export class RegistryService {
       customDescriptorContent: result.descriptors?.custom?.data,
       createdAt: result.createdAt,
       updatedAt: result.updatedAt,
+      recordVersion: result.recordVersion,
     };
 
     // GA moves a record through UPDATING before it settles on its final

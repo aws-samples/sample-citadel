@@ -243,6 +243,52 @@ function extractDispatch(sw: ts.SwitchStatement): DispatchInfo {
 const GATE_CALL_RE = /assertManifest(Owner)?Access\s*\(/;
 
 /**
+ * Manifest writes go through `commitManifestMutation` (CIT-462 part B), which
+ * re-checks the caller's role on every read-modify-write attempt. A handler
+ * that writes through it is gated when the options object carries
+ * `access: { event, role: "<role>" }` (possibly behind a conditional for the
+ * event-optional handlers). Returns the role literals found under `access`.
+ */
+function commitMutationAccessRoles(
+  body: ts.Block,
+  sf: ts.SourceFile,
+): string[] {
+  const roles: string[] = [];
+  walk(body, (n) => {
+    if (
+      !ts.isCallExpression(n) ||
+      !ts.isIdentifier(n.expression) ||
+      n.expression.text !== "commitManifestMutation"
+    ) {
+      return;
+    }
+    const opts = n.arguments[0];
+    if (!opts || !ts.isObjectLiteralExpression(opts)) return;
+    for (const prop of opts.properties) {
+      if (
+        !ts.isPropertyAssignment(prop) ||
+        !ts.isIdentifier(prop.name) ||
+        prop.name.text !== "access"
+      ) {
+        continue;
+      }
+      walk(prop.initializer, (m) => {
+        if (
+          ts.isPropertyAssignment(m) &&
+          ts.isIdentifier(m.name) &&
+          m.name.text === "role" &&
+          ts.isStringLiteral(m.initializer)
+        ) {
+          roles.push(m.initializer.text);
+        }
+      });
+    }
+  });
+  void sf;
+  return roles;
+}
+
+/**
  * Ops verified to call an assertManifestAccess/assertManifestOwnerAccess
  * gate inside their handler function body before any mutating side effect.
  * `requiredRole` documents which role the call site pins (for humans
@@ -383,11 +429,56 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
         const target = calls.filter((c) => c.callee === fieldName);
         expect(target.length).toBeGreaterThanOrEqual(1);
         const fn = findTopLevelFunction(sf, fieldName);
-        const body = functionBody(fn).getText(sf);
-        expect(GATE_CALL_RE.test(body)).toBe(true);
+        const fnBody = functionBody(fn);
+        const direct = GATE_CALL_RE.test(fnBody.getText(sf));
+        const viaCommit = commitMutationAccessRoles(fnBody, sf);
+        expect(direct || viaCommit.includes(meta.requiredRole)).toBe(true);
       });
     },
   );
+
+  describe("commitManifestMutation applies the gate it is handed", () => {
+    test("its body calls assertManifestAccess with the caller-supplied event and role, on every attempt that re-reads", () => {
+      const fn = findTopLevelFunction(sf, "commitManifestMutation");
+      const calls = collectCalls(functionBody(fn), sf);
+      expect(calls.some((c) => c.callee === "assertManifestAccess")).toBe(true);
+      // Inside the retry loop (a `for` statement), not once before it.
+      let gateInLoop = false;
+      walk(functionBody(fn), (n) => {
+        if (ts.isForStatement(n)) {
+          walk(n.statement, (m) => {
+            if (
+              ts.isCallExpression(m) &&
+              ts.isIdentifier(m.expression) &&
+              m.expression.text === "assertManifestAccess"
+            ) {
+              gateInLoop = true;
+            }
+          });
+        }
+      });
+      expect(gateInLoop).toBe(true);
+    });
+
+    test("every manifest-mutating GATED_OP handler writes through commitManifestMutation, never updateResource directly", () => {
+      const writers = [
+        "updateApp",
+        "addAppComponent",
+        "removeAppComponent",
+        "updateAgentBinding",
+        "setAppConfigSchema",
+        "setAppConfigValues",
+        "setAppAuthConfig",
+        "grantAppAccess",
+        "revokeAppAccess",
+      ];
+      for (const name of writers) {
+        const text = functionBody(findTopLevelFunction(sf, name)).getText(sf);
+        expect(text).toMatch(/commitManifestMutation\s*\(/);
+        expect(text).not.toMatch(/\.updateResource\s*\(/);
+      }
+    });
+  });
 
   describe.each(Object.entries(ORG_DERIVED_CREATE_OPS))(
     "ORG_DERIVED_CREATE_OPS['%s'] dispatches with bare `event` and derives org server-side",
