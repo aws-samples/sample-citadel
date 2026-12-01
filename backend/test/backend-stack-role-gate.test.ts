@@ -5,6 +5,8 @@
  *     (ENVIRONMENT kept), and ssm:GetParameter scoped to that one parameter.
  *   - The workflow resolver also gets REGISTRY_ID and a registry record read
  *     for the app ACL.
+ *   - The execution resolver (startExecution/cancelExecution/resumeExecution
+ *     call the same gate) gets the same env and grants.
  *   - The project resolver (ProjectsStack) references the parameter by name.
  *
  * In-process synth, same pattern as backend-stack-kb-ownership-grant.test.ts.
@@ -94,43 +96,49 @@ describe("role gate CDK wiring", () => {
     expect(param?.Properties?.Type).toBe("String");
   });
 
-  test.each(["workflow-resolver.handler", "tool-config-resolver.handler"])(
-    "%s has ROLE_GATE_PARAMETER and ENVIRONMENT",
+  test.each([
+    "workflow-resolver.handler",
+    "tool-config-resolver.handler",
+    "execution-resolver.handler",
+  ])("%s has ROLE_GATE_PARAMETER and ENVIRONMENT", (handler) => {
+    const env = functionByHandler(handler).props.Environment.Variables;
+    expect(env.ROLE_GATE_PARAMETER).toBe(PARAM_NAME);
+    expect(env.ENVIRONMENT).toBe("test");
+  });
+
+  test.each([
+    "workflow-resolver.handler",
+    "tool-config-resolver.handler",
+    "execution-resolver.handler",
+  ])("%s can read only the role-gate parameter from SSM", (handler) => {
+    expect(
+      grantsRoleGateParameter(roleStatements(functionByHandler(handler))),
+    ).toBe(true);
+  });
+
+  test.each(["workflow-resolver.handler", "execution-resolver.handler"])(
+    "%s has REGISTRY_ID and a registry record read for the app ACL",
     (handler) => {
-      const env = functionByHandler(handler).props.Environment.Variables;
-      expect(env.ROLE_GATE_PARAMETER).toBe(PARAM_NAME);
-      expect(env.ENVIRONMENT).toBe("test");
+      const fn = functionByHandler(handler);
+      expect(fn.props.Environment.Variables.REGISTRY_ID).toBeDefined();
+      const readsRecord = roleStatements(fn).some((s) =>
+        actionsOf(s).includes("agent-registry:GetRegistryRecord"),
+      );
+      expect(readsRecord).toBe(true);
     },
   );
 
-  test.each(["workflow-resolver.handler", "tool-config-resolver.handler"])(
-    "%s can read only the role-gate parameter from SSM",
+  test.each(["workflow-resolver.handler", "execution-resolver.handler"])(
+    "%s is not granted registry writes",
     (handler) => {
-      expect(
-        grantsRoleGateParameter(roleStatements(functionByHandler(handler))),
-      ).toBe(true);
+      const writes = roleStatements(functionByHandler(handler)).some((s) =>
+        actionsOf(s).some((a) =>
+          /^agent-registry:(Create|Update|Delete|Submit)/.test(a),
+        ),
+      );
+      expect(writes).toBe(false);
     },
   );
-
-  test("workflow resolver has REGISTRY_ID and a registry record read for the app ACL", () => {
-    const fn = functionByHandler("workflow-resolver.handler");
-    expect(fn.props.Environment.Variables.REGISTRY_ID).toBeDefined();
-    const readsRecord = roleStatements(fn).some((s) =>
-      actionsOf(s).includes("agent-registry:GetRegistryRecord"),
-    );
-    expect(readsRecord).toBe(true);
-  });
-
-  test("the workflow resolver is not granted registry writes", () => {
-    const writes = roleStatements(
-      functionByHandler("workflow-resolver.handler"),
-    ).some((s) =>
-      actionsOf(s).some((a) =>
-        /^agent-registry:(Create|Update|Delete|Submit)/.test(a),
-      ),
-    );
-    expect(writes).toBe(false);
-  });
 
   test("the project resolver in ProjectsStack names the parameter and grants a scoped read", () => {
     const src = fs.readFileSync(

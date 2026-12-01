@@ -2340,6 +2340,12 @@ export class BackendStack extends cdk.Stack {
           WORKFLOWS_TABLE: this.workflowsTable.tableName,
           EVENT_BUS_NAME: this.agentEventBus.eventBusName,
           USER_POOL_ID: this.userPool.userPoolId,
+          ENVIRONMENT: props.environment,
+          // Role gate (utils/write-gate.ts) on startExecution, cancelExecution
+          // and resumeExecution: same wiring as the workflow resolver.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
+          REGISTRY_ID: registryId,
+          REGISTRY_GENERATION,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ExecutionResolverFunctionLogs", {
@@ -2353,6 +2359,22 @@ export class BackendStack extends cdk.Stack {
     this.executionsTable.grantReadWriteData(executionResolverFunction);
     this.workflowsTable.grantReadData(executionResolverFunction);
     this.agentEventBus.grantPutEventsTo(executionResolverFunction);
+    // Role gate: enforcement-mode parameter, plus a registry record read for
+    // the app ACL (assertWriteAllowed workflow rule). Read-only.
+    executionResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
+    executionResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["agent-registry:GetRegistryRecord"],
+        resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
     executionResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

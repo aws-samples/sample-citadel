@@ -26,6 +26,7 @@ import {
   extractOrgFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import {
   METRIC_NAMESPACE,
@@ -41,6 +42,9 @@ const cloudWatchClient = new CloudWatchClient({});
 const EXECUTIONS_TABLE = process.env.EXECUTIONS_TABLE!;
 const WORKFLOWS_TABLE = process.env.WORKFLOWS_TABLE!;
 const EVENT_BUS_NAME = process.env.EVENT_BUS_NAME!;
+
+/** Execution statuses that are final: never rewritten by cancel. */
+const TERMINAL_STATUSES = ["completed", "failed", "cancelled"];
 
 // Cold-start detection (module-scope flag): a Lambda execution environment
 // reuses this module across invocations, so a plain module-level boolean —
@@ -422,6 +426,28 @@ async function listExecutions(
   };
 }
 
+/**
+ * Role gate for the client-facing execution write fields (startExecution,
+ * cancelExecution, resumeExecution), staged by utils/write-gate.ts: strict
+ * throws, shadow/permissive log and proceed. Running, cancelling and resuming
+ * a workflow mutate the app's runtime state, so they take the same rule as a
+ * workflow update: app editor (or admin) for an app-bound row, registry:update
+ * for an org-level one. Placed at dispatch inside each write function, after
+ * the tenant check and before the first write or event.
+ */
+async function gateExecutionWrite(
+  event: ExecutionResolverEvent,
+  appId: unknown,
+): Promise<void> {
+  await assertWriteAllowed("workflow", event, {
+    action: "update",
+    appId:
+      typeof appId === "string" && appId !== "" && appId !== "undefined"
+        ? appId
+        : null,
+  });
+}
+
 async function startExecution(
   workflowId: string,
   input: string | undefined,
@@ -458,6 +484,9 @@ async function startExecution(
   if (!isSystemBlueprint) {
     await assertRowOrg(workflow as { orgId?: unknown }, event);
   }
+
+  // Role gate: after the tenant check, before the execution row is written.
+  await gateExecutionWrite(event, workflow.appId);
 
   if (workflow.status !== "PUBLISHED") {
     throw new Error("Only published workflows can be executed");
@@ -555,26 +584,54 @@ async function cancelExecution(
     throw new Error("Execution not found");
   }
 
-  // 2. Update status to cancelled
-  const now = new Date().toISOString();
-  const result = await docClient.send(
-    new UpdateCommand({
-      TableName: EXECUTIONS_TABLE,
-      Key: { executionId },
-      UpdateExpression: "SET #status = :status, #completedAt = :completedAt",
-      ExpressionAttributeNames: {
-        "#status": "status",
-        "#completedAt": "completedAt",
-      },
-      ExpressionAttributeValues: {
-        ":status": "cancelled",
-        ":completedAt": now,
-      },
-      ReturnValues: "ALL_NEW",
-    }),
-  );
+  // 2. Role gate: after the tenant check, before the write.
+  await gateExecutionWrite(event, existing.appId);
 
-  // 3. Publish execution.cancel.requested event
+  // 3. Only a live run can be cancelled. A completed/failed/cancelled run is
+  //    final (eval verdicts and workflow.failed consumers read it); refuse
+  //    with no write and no event.
+  if (TERMINAL_STATUSES.includes(existing.status)) {
+    throw new Error(
+      `Cannot cancel execution in terminal state: ${existing.status}`,
+    );
+  }
+
+  // 4. Update status to cancelled. The condition repeats the check above
+  //    atomically: a run that went terminal after the read is not rewritten.
+  const now = new Date().toISOString();
+  let result;
+  try {
+    result = await docClient.send(
+      new UpdateCommand({
+        TableName: EXECUTIONS_TABLE,
+        Key: { executionId },
+        UpdateExpression: "SET #status = :status, #completedAt = :completedAt",
+        ConditionExpression: "NOT (#status IN (:done, :failed, :cancelled))",
+        ExpressionAttributeNames: {
+          "#status": "status",
+          "#completedAt": "completedAt",
+        },
+        ExpressionAttributeValues: {
+          ":status": "cancelled",
+          ":completedAt": now,
+          ":done": "completed",
+          ":failed": "failed",
+          ":cancelled": "cancelled",
+        },
+        ReturnValues: "ALL_NEW",
+      }),
+    );
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error("Cannot cancel execution: it is no longer running");
+    }
+    throw error;
+  }
+
+  // 5. Publish execution.cancel.requested event
   await emitEvent("execution.cancel.requested", {
     executionId,
     workflowId: existing.workflowId,
@@ -599,6 +656,9 @@ async function resumeExecution(
   if (!existing) {
     throw new Error("Execution not found");
   }
+
+  // Role gate: after the tenant check, before any event is emitted.
+  await gateExecutionWrite(event, existing.appId);
 
   // 2. Reject terminal states (decision O5): completed/cancelled/failed are
   //    not resumable. No event emitted; return the row unchanged.
