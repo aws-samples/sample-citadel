@@ -12,10 +12,9 @@
  * stamps the grandfathering cutoff. The effective mode shown here is a
  * display copy of that rule (see lib/governance/effective-mode.ts).
  */
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
-import { Label } from '../ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select';
 import {
   AlertDialog,
@@ -88,6 +87,7 @@ export function OrgEnforcementModeControl({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const headingId = useId();
 
   if (!isAdmin) return null;
 
@@ -135,8 +135,15 @@ export function OrgEnforcementModeControl({
   })();
 
   return (
-    <div className="flex flex-col gap-3 mt-3" data-testid="org-enforcement-mode-control">
-      <Label className="text-foreground font-medium text-sm">Enforcement Mode</Label>
+    <div
+      className="flex flex-col gap-3 mt-3"
+      role="group"
+      aria-labelledby={headingId}
+      data-testid="org-enforcement-mode-control"
+    >
+      <span id={headingId} className="text-foreground font-medium text-sm">
+        Enforcement Mode
+      </span>
 
       <div className="flex items-center gap-4 flex-wrap text-sm">
         <span className="flex items-center gap-2 text-muted-foreground">
@@ -206,7 +213,12 @@ export function OrgEnforcementModeControl({
             ))}
           </SelectContent>
         </Select>
-        <Button size="sm" onClick={handleOpenConfirm} disabled={!canTighten || !target}>
+        <Button
+          size="sm"
+          aria-label={`Set Mode for ${org.name}`}
+          onClick={handleOpenConfirm}
+          disabled={!canTighten || !target}
+        >
           Set Mode
         </Button>
       </div>

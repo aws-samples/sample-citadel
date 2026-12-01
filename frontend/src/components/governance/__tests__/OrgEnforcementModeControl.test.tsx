@@ -228,12 +228,19 @@ describe('OrgEnforcementModeControl', () => {
       expect(optionValues()).not.toContain('shadow');
     });
 
+    it('names the group and the Set Mode button after the organisation', () => {
+      renderControl();
+
+      expect(screen.getByRole('group', { name: 'Enforcement Mode' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Set Mode for Acme' })).toBeInTheDocument();
+    });
+
     it('keeps Set Mode disabled until a mode is chosen', () => {
       renderControl();
 
-      expect(screen.getByRole('button', { name: 'Set Mode' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Set Mode/ })).toBeDisabled();
       choose('shadow');
-      expect(screen.getByRole('button', { name: 'Set Mode' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: /^Set Mode/ })).toBeEnabled();
     });
   });
 
@@ -242,7 +249,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl({ deploymentMode: 'strict' });
 
       expect(screen.getByTestId('org-mode-select')).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Set Mode' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Set Mode/ })).toBeDisabled();
       expect(screen.getByTestId('org-mode-at-max')).toHaveTextContent(
         'The deployment mode is strict, so an organisation override cannot tighten it.',
       );
@@ -259,7 +266,7 @@ describe('OrgEnforcementModeControl', () => {
       });
 
       expect(screen.getByTestId('org-mode-select')).toBeDisabled();
-      expect(screen.getByRole('button', { name: 'Set Mode' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /^Set Mode/ })).toBeDisabled();
       expect(screen.getByTestId('org-mode-at-max')).toHaveTextContent(
         'Already strict. There is nothing stricter to set.',
       );
@@ -268,7 +275,7 @@ describe('OrgEnforcementModeControl', () => {
     it('does not open the confirm dialog from a disabled control', () => {
       renderControl({ deploymentMode: 'strict' });
 
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       expect(screen.queryByTestId('alert-dialog')).not.toBeInTheDocument();
     });
@@ -285,7 +292,7 @@ describe('OrgEnforcementModeControl', () => {
         );
         expect(screen.getByTestId('org-mode-effective')).toHaveTextContent('Unknown');
         expect(screen.getByTestId('org-mode-select')).toBeDisabled();
-        expect(screen.getByRole('button', { name: 'Set Mode' })).toBeDisabled();
+        expect(screen.getByRole('button', { name: /^Set Mode/ })).toBeDisabled();
       },
     );
   });
@@ -295,7 +302,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       const dialog = screen.getByTestId('alert-dialog');
       expect(dialog).toHaveTextContent('Set Acme to strict?');
@@ -306,7 +313,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('shadow');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       const dialog = screen.getByTestId('alert-dialog');
       expect(dialog).toHaveTextContent('grandfathering cutoff');
@@ -324,7 +331,7 @@ describe('OrgEnforcementModeControl', () => {
       });
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       expect(screen.getByTestId('alert-dialog')).toHaveTextContent(
         'existing grandfathering cutoff',
@@ -335,7 +342,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       expect(screen.getByTestId('alert-dialog')).toHaveTextContent(
         'Strict blocks dispatches in this organisation that fail the governance gate.',
@@ -346,7 +353,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Cancel' }),
       );
@@ -369,7 +376,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -383,7 +390,7 @@ describe('OrgEnforcementModeControl', () => {
       const { onChanged } = renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -403,7 +410,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -423,7 +430,7 @@ describe('OrgEnforcementModeControl', () => {
       const { onChanged } = renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -439,7 +446,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('shadow');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to shadow' }),
       );
@@ -454,7 +461,7 @@ describe('OrgEnforcementModeControl', () => {
       const { onChanged } = renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -473,7 +480,7 @@ describe('OrgEnforcementModeControl', () => {
       renderControl();
 
       choose('strict');
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Set to strict' }),
       );
@@ -481,7 +488,7 @@ describe('OrgEnforcementModeControl', () => {
       fireEvent.click(
         within(screen.getByTestId('alert-dialog')).getByRole('button', { name: 'Cancel' }),
       );
-      fireEvent.click(screen.getByRole('button', { name: 'Set Mode' }));
+      fireEvent.click(screen.getByRole('button', { name: /^Set Mode/ }));
 
       expect(screen.queryByTestId('org-mode-error')).not.toBeInTheDocument();
     });
