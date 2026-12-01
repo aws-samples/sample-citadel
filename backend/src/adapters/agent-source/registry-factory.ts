@@ -27,9 +27,12 @@ export interface AgentSourceRegistryDeps {
    * Cross-account invoke-role credentials (Phase 2, agent-import) threaded into
    * the AWS-native adapters (AGENTCORE_RUNTIME / LAMBDA_INVOKE / BEDROCK_AGENT)
    * so they build their protocol SDK client with the assumed credentials rather
-   * than the handler's identity. When omitted, those adapters use the default
-   * provider chain (same-account behaviour, byte-identical to today). Not
-   * applied to HTTP_ENDPOINT / MCP — those are not AWS-native protocol invokes.
+   * than the handler's identity (their control-plane/management clients, used
+   * by discover/describe/healthCheck, use them too). It is also the identity the
+   * HTTP_ENDPOINT SIGV4 signer signs with. When omitted, those adapters use the
+   * default provider chain (same-account behaviour, byte-identical to today);
+   * HTTP_ENDPOINT then refuses SIGV4 for a cross-account role rather than sign
+   * as the platform. Not applied to MCP.
    */
   credentialProvider?: AdapterCredentialProvider;
 }
@@ -49,7 +52,10 @@ export function buildDefaultAgentSourceRegistry(
     }),
   );
   registry.register(
-    new HttpEndpointAdapter({ resolveSecret: deps.resolveSecret }),
+    new HttpEndpointAdapter({
+      resolveSecret: deps.resolveSecret,
+      credentialProvider: deps.credentialProvider,
+    }),
   );
   registry.register(
     new BedrockAgentAdapter({ credentialProvider: deps.credentialProvider }),

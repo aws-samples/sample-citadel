@@ -287,9 +287,13 @@ export class AgentCoreRuntimeAdapter implements AgentSourceAdapter {
     // CommandSender (command in -> Promise out). The double assertion bridges
     // the overload set to the loose injection type used on the test path;
     // production calls flow straight through the real control-plane client.
-    return new BedrockAgentCoreControlClient({
-      region,
-    }) as unknown as CommandSender;
+    // A cross-account credentialProvider (assumed READ-ONLY role) is applied
+    // here too, so describe/discover never run under the handler's identity.
+    return new BedrockAgentCoreControlClient(
+      this.deps.credentialProvider
+        ? { region, credentials: this.deps.credentialProvider }
+        : { region },
+    ) as unknown as CommandSender;
   }
 
   /** Best-effort manifest lookup for a runtime registered in the Registry. */

@@ -37,7 +37,8 @@ import {
   extractTextOutput,
   vendImportCredentials,
 } from "./invoke-support";
-import type { AuthHeader } from "./invoke-support";
+import type { AdapterCredentialProvider, AuthHeader } from "./invoke-support";
+import { isCrossAccountRoleArn } from "../../utils/trust-path";
 import {
   parsePublicHttpsUrl,
   emitUrlRefused,
@@ -55,7 +56,15 @@ type AuthBlock = AgentInvocationBlock["auth"];
 export interface HttpSigner {
   sign(request: HttpRequest): Promise<{ headers: Record<string, string> }>;
 }
-export type HttpSignerFactory = (region: string) => HttpSigner;
+/**
+ * Builds the SigV4 signer. `credentials` are the credentials assumed from the
+ * operator-supplied cross-account invoke role; when absent the signer uses the
+ * default provider chain (this Lambda's own identity, same-account only).
+ */
+export type HttpSignerFactory = (
+  region: string,
+  credentials?: AdapterCredentialProvider,
+) => HttpSigner;
 
 export interface HttpEndpointAdapterDeps {
   /** Transport injected into safeFetch (tests inject a fake). */
@@ -72,15 +81,25 @@ export interface HttpEndpointAdapterDeps {
   resolveSecret?: (secretRef: string) => Promise<string>;
   /** Injectable DNS lookup for SSRF-safe address resolution (test seam). */
   dnsLookup?: DnsLookupFn;
+  /**
+   * Cross-account invoke-role credentials (agent-import). When set, SIGV4
+   * requests are signed with THESE credentials instead of the default provider
+   * chain (the platform identity). Absent ⇒ the default chain, which is only
+   * permitted for a same-account / role-less invocation: a cross-account
+   * `invocation.roleArn` with no credentials is refused rather than signed as
+   * the platform.
+   */
+  credentialProvider?: AdapterCredentialProvider;
 }
 
 const defaultSignerFactory: HttpSignerFactory = (
   region: string,
+  credentials?: AdapterCredentialProvider,
 ): HttpSigner => {
   const signer = new SignatureV4({
     service: "execute-api",
     region,
-    credentials: defaultProvider(),
+    credentials: credentials ?? defaultProvider(),
     sha256: Sha256,
   });
   return { sign: (request: HttpRequest) => signer.sign(request) };
@@ -129,6 +148,21 @@ export class HttpEndpointAdapter implements AgentSourceAdapter {
     let requestHeaders: Record<string, string> = headers;
 
     if (auth.mode === "SIGV4") {
+      // A cross-account invoke role means the request must be signed as that
+      // role. If no credentials were vended for it, fail closed: never fall
+      // back to the default chain (the platform identity).
+      const credentials = this.deps.credentialProvider;
+      if (
+        !credentials &&
+        isCrossAccountRoleArn(
+          descriptor.invocation.roleArn,
+          process.env.ACCOUNT_ID,
+        )
+      ) {
+        throw new Error(
+          "HTTP_ENDPOINT SIGV4 refused: a cross-account invoke role was supplied but no assumed credentials are available; not signing with the platform identity",
+        );
+      }
       const request = new HttpRequest({
         method: "POST",
         protocol: url.protocol,
@@ -138,9 +172,10 @@ export class HttpEndpointAdapter implements AgentSourceAdapter {
         headers,
         body,
       });
-      const signed = await this.signerFactory(region || DEFAULT_REGION).sign(
-        request,
-      );
+      const signed = await this.signerFactory(
+        region || DEFAULT_REGION,
+        credentials,
+      ).sign(request);
       requestHeaders = signed.headers;
     } else {
       const authHeader = await this.resolveAuthHeader(auth);

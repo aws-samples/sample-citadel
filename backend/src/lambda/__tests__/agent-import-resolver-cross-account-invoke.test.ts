@@ -443,23 +443,19 @@ describe("probeAgentCandidate — cross-account dry-run", () => {
     expect(merged.outputSample).toBe('{"answer":"42"}');
   });
 
-  it("a cross-account ASSUME FAILURE is best-effort: describe-only + probe note (NOT thrown)", async () => {
+  it("a cross-account ASSUME FAILURE refuses the probe: nothing is described or invoked", async () => {
     mockVend.mockRejectedValue(
       new Error("AccessDenied: not authorized to perform sts:AssumeRole"),
     );
 
-    const raw = await probeAgentCandidate(crossInput(), adminEvent);
-    const merged = JSON.parse(raw) as ParsedDescriptor;
+    await expect(probeAgentCandidate(crossInput(), adminEvent)).rejects.toThrow(
+      /AccessDenied/,
+    );
 
     expect(mockVend).toHaveBeenCalledTimes(1);
-    // describe still produced the static descriptor; the dry-run never invoked.
-    expect(mockDescribe).toHaveBeenCalledTimes(1);
+    // The describe must never run on the default chain, so it does not run at all.
+    expect(mockDescribe).not.toHaveBeenCalled();
     expect(mockInvoke).not.toHaveBeenCalled();
-    // No confidence bump, no fabricated sample — describe-only + a probe note.
-    expect(merged.fieldConfidence?.outputSchema).toBe("low");
-    expect(merged.outputSample).toBeUndefined();
-    expect(typeof merged.probeNote).toBe("string");
-    expect(merged.probeNote).toMatch(/probe/i);
   });
 
   it("NEVER logs the assumed credentials (success path)", async () => {
