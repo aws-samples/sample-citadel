@@ -575,16 +575,97 @@ def assert_tool_spec_binding(tool_config: dict, spec_id: str | None) -> None:
 # ---------------------------------------------------------------------------
 INVOCATION_DIR_PREFIX = 'citadel-inv-'
 LOADED_MODULE_NAME = 'loaded_module.py'
+_REAL_TMP_ROOT = '/tmp'
+# Where per-invocation directories live and where stale entries are swept.
+# Tests point this at a pytest directory; production always uses /tmp.
+INVOCATION_TMP_ROOT = _REAL_TMP_ROOT
 _invocation_dir: str | None = None
 
 
+def _make_tree_removable(path: str) -> None:
+    """Restore owner rwx on a directory tree so it can be deleted.
+
+    A stale directory left at mode 0500 or 0000 cannot be listed or emptied by
+    ``shutil.rmtree``. Symlinks are skipped: ``chmod`` would follow them out of
+    the tree.
+    """
+    def _open_up(target: str) -> None:
+        if os.path.islink(target):
+            return
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass  # intentional-empty-catch: best effort, the removal retry reports
+
+    _open_up(path)  # a 0000 top directory cannot even be listed by the walk
+    for dirpath, dirnames, _filenames in os.walk(path, followlinks=False):
+        for name in dirnames:
+            _open_up(os.path.join(dirpath, name))  # before the walk descends
+
+
+def _remove_tmp_entry(path: str) -> bool:
+    """Remove one entry without following symlinks. Never raises."""
+    try:
+        if os.path.islink(path) or not os.path.isdir(path):
+            os.unlink(path)  # a symlink is unlinked; its target is never touched
+            return True
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            _make_tree_removable(path)
+            shutil.rmtree(path)
+        return True
+    except FileNotFoundError:
+        return True  # already gone
+    except OSError as exc:
+        print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                          'action': 'stale_tmp_entry_remove_failed',
+                          'entry': os.path.basename(path), 'error': str(exc)}))
+        return False
+
+
+def sweep_stale_tmp(*, keep: str | None = None) -> int:
+    """Remove every entry under the temp root left by an earlier invocation.
+
+    The execution environment is reused across tenants, so anything an earlier
+    agent left in /tmp must not be readable by the next one. ``keep`` (the
+    directory just created for this invocation) is spared. Symlinks are
+    unlinked, never followed. Returns the number of entries removed; never
+    raises.
+
+    Against the real /tmp this runs only inside the Lambda sandbox: on a
+    developer or CI machine /tmp holds other people's files.
+    """
+    root = INVOCATION_TMP_ROOT
+    if os.path.abspath(root) == _REAL_TMP_ROOT and not _in_lambda_sandbox():
+        return 0
+    keep_name = os.path.basename(os.path.normpath(keep)) if keep else None
+    removed = 0
+    try:
+        with os.scandir(root) as entries:
+            stale = [e.path for e in entries if e.name != keep_name]
+    except OSError as exc:
+        print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                          'action': 'stale_tmp_scan_failed', 'error': str(exc)}))
+        return 0
+    for path in stale:
+        if _remove_tmp_entry(path):
+            removed += 1
+    return removed
+
+
 def _begin_invocation_dir() -> str:
-    """Return this dispatch's private directory, creating it (0700) on first use."""
+    """Return this dispatch's private directory, creating it (0700) on first use.
+
+    Creating a fresh directory marks the start of an invocation, so every stale
+    entry an earlier tenant left under the temp root is removed at that point.
+    """
     global _invocation_dir
     if _invocation_dir is None or not os.path.isdir(_invocation_dir):
-        path = tempfile.mkdtemp(prefix=INVOCATION_DIR_PREFIX, dir='/tmp')
+        path = tempfile.mkdtemp(prefix=INVOCATION_DIR_PREFIX, dir=INVOCATION_TMP_ROOT)
         os.chmod(path, 0o700)
         _invocation_dir = path
+        sweep_stale_tmp(keep=path)
     return _invocation_dir
 
 
@@ -1492,7 +1573,7 @@ def _kill_process_group(pgid) -> None:
         pass  # intentional-empty-catch: group already gone, nothing to kill
 
 
-def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
+def _spawn_agent_child(argv, runner_input, child_env, *, timeout, cwd=None):
     """Run the agent child and return a ``subprocess.CompletedProcess``.
 
     * Re-asserts parent hardening immediately before the spawn. A failure
@@ -1504,6 +1585,8 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
       warm execution environment into the next one.
     * A timeout kills the child, drains its pipes and re-raises
       ``subprocess.TimeoutExpired``, as ``subprocess.run`` did.
+    * ``cwd`` is the child's working directory (the per-invocation private
+      directory on the dispatch path).
     """
     harden_parent_process()
     sweep_stray_processes()  # nothing from an earlier dispatch survives into this one
@@ -1514,6 +1597,7 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout):
         stderr=subprocess.PIPE,
         text=True,
         env=child_env,
+        cwd=cwd,
         start_new_session=True,
     )
     try:
@@ -1587,6 +1671,14 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     if extra_env:
         child_env.update(extra_env)
 
+    # Tenant isolation in a warm sandbox: the child's scratch space, home and
+    # working directory are this invocation's private directory, removed when
+    # the dispatch ends. Set AFTER ``extra_env`` so a caller-supplied value
+    # cannot point the child back at the shared /tmp.
+    private_dir = _begin_invocation_dir()
+    for _var in ('TMPDIR', 'TMP', 'TEMP', 'HOME'):
+        child_env[_var] = private_dir
+
     # Propagate THIS (parent) Lambda process's import roots to the child so the
     # agent_runner subprocess can import the shared arbiter packages the
     # ``ArbiterCatalogLayer`` delivers at ``/opt/python`` (``governance`` /
@@ -1616,6 +1708,7 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
         runner_input,
         child_env,
         timeout=840,  # 14 minutes (Lambda timeout is 15)
+        cwd=private_dir,
     )
 
     # Log stderr from the child (agent print statements, errors)
