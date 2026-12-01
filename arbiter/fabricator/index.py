@@ -2,8 +2,11 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
+import atexit
 import json
 import logging
+import shutil
+import tempfile
 from datetime import datetime, timezone
 from typing import Any
 from strands import Agent, tool, models
@@ -577,12 +580,12 @@ def get_tool_fabricator_prompt():
     
     STEP 1: Design the tool mentally (determine name, parameters, return type, implementation)
     
-    STEP 2: Call write_job_file tool to save it to /tmp/[tool_name].py
+    STEP 2: Call write_job_file tool with the plain file name "[tool_name].py"; it saves the file inside the job directory and returns the full path
     
-    STEP 3: Call upload_tool_to_s3 tool with the file path
+    STEP 3: Call upload_tool_to_s3 tool with the path returned by write_job_file (or the plain file name)
     
     STEP 4: Call store_tool_config_registry tool with:
-       - file_name: "/tmp/[tool_name].py"
+       - file_name: "[tool_name].py" (or the path returned by write_job_file)
        - tool_id: the tool function name (e.g., "calculate_percentage")
        - tool_schema: OpenAPI-compliant JSON schema like:
          {
@@ -639,12 +642,12 @@ def get_tool_fabricator_prompt():
         ✓ Step 3 complete - file written
         
         Step 4 - CALL upload_tool_to_s3 tool (REQUIRED):
-        upload_tool_to_s3(file_path="/tmp/validate_email.py")
+        upload_tool_to_s3(file_path="validate_email.py")
         ✓ Step 4 complete - file uploaded to S3 (key is recorded automatically for later retrieval)
         
         Step 5 - CALL store_tool_config_registry tool (REQUIRED - MOST CRITICAL STEP):
         store_tool_config_registry(
-            file_name="/tmp/validate_email.py",
+            file_name="validate_email.py",
             tool_id="validate_email",
             tool_schema={
                 "type": "object",
@@ -703,7 +706,7 @@ def get_tool_fabricator_prompt():
         <reminder>
         ⚠️ MANDATORY: You have THREE tools that MUST ALL be called for EVERY tool creation ⚠️
         
-        1. write_job_file - Save the tool code to /tmp/[tool_name].py
+        1. write_job_file - Save the tool code as [tool_name].py in the job directory (it returns the path)
         2. upload_tool_to_s3 - Upload the file to S3 storage
         3. store_tool_config_registry - Register the tool in AgentCore Registry
         
@@ -885,7 +888,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
 
     <governance_compliance>
     Your generated agents MUST:
-    - Use /tmp/ for all file writes before S3 upload
+    - Write files only with write_job_file (it saves inside the job directory) before S3 upload
     - Be deterministic (no random behavior unless explicitly required)
     - Include meaningful logging via journal or speak tools
 
@@ -906,12 +909,12 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     <persistence_workflow>
     After generating the agent code, you MUST persist the agent by calling these tools in order:
 
-    STEP 1: Call write_job_file to save the agent code to /tmp/[agent_name].py
+    STEP 1: Call write_job_file with the plain file name "[agent_name].py" to save the agent code; it saves the file inside the job directory and returns the full path
 
-    STEP 2: Call upload_agent_to_s3 with the file path to upload to S3 storage
+    STEP 2: Call upload_agent_to_s3 with the path returned by write_job_file (or the plain file name) to upload to S3 storage
 
     STEP 3: Call store_agent_config_registry with:
-       - file_name: "/tmp/[agent_name].py"
+       - file_name: "[agent_name].py" (or the path returned by write_job_file)
        - agent_id: the agent identifier (e.g., "email_validator_agent")
        - llm_tool_schema: OpenAPI-compliant JSON schema describing the handler's input parameters
        - agent_description: brief one-sentence description of what the agent does
@@ -928,7 +931,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     STEP 4: Call complete_task to signal fabrication is done.
 
     VERIFICATION CHECKLIST:
-    □ Called write_job_file with agent code to /tmp/
+    □ Called write_job_file with agent code (plain file name, job directory)
     □ Called upload_agent_to_s3 with the file path
     □ Called store_agent_config_registry with agent_id, schema, and description
     □ Called complete_task to finalize
@@ -1040,7 +1043,7 @@ def get_agent_fabricator_prompt(org_id: str = ""):
     - Includes complete docstrings
     - No test code included
     - Single file, importable as module
-    - Uses /tmp/ for file operations
+    - Writes files only with write_job_file (job directory, plain file name)
     - All 4 output sections present
     - Code has NO markdown backticks
     - Metadata JSON is valid
@@ -1298,7 +1301,7 @@ def upload_to_s3(file_path, folder, record_id=None):
     print(f"storing {file_path!r}")
 
     # Confine to a regular file the job wrote under its own job directory.
-    real_path = _resolve_job_file(file_path, _JOB_DIR)
+    real_path = _resolve_job_file(file_path, _begin_job_dir())
     basename = _validate_basename(os.path.basename(real_path))
 
     # Read once so the hash, the validation and the upload see the same bytes.
@@ -2590,16 +2593,49 @@ def store_tool_config_registry(
 
 # ---------------------------------------------------------------------------
 # Confined file-write tool — replaces raw file_write from strands_tools.
-# The fabricator only needs to write generated code to /tmp/ before S3 upload.
-# This tool validates paths so the LLM cannot escape /tmp/.
+# The fabricator only needs to write generated code to its private job
+# directory before S3 upload. This tool validates paths so the LLM cannot
+# escape that directory.
 # ---------------------------------------------------------------------------
 
-_JOB_DIR = "/tmp"
+# The job directory is private to one fabrication job. A Lambda environment is
+# reused across tenants, so using /tmp itself would expose one job's generated
+# code to the next. The directory is created lazily (0700, under ``_JOB_ROOT``)
+# the first time a tool needs it and removed by ``_end_job_dir`` when the job
+# ends. ``_JOB_DIR`` is None between jobs; tests may point it at a fixed path.
+_JOB_ROOT = "/tmp"
+JOB_DIR_PREFIX = "citadel-job-"
+_JOB_DIR = None
+_owned_job_dir = None
+
+
+def _begin_job_dir() -> str:
+    """Return this job's private directory, creating it (0700) on first use."""
+    global _JOB_DIR, _owned_job_dir
+    if _JOB_DIR is None:
+        path = tempfile.mkdtemp(prefix=JOB_DIR_PREFIX, dir=_JOB_ROOT)
+        os.chmod(path, 0o700)
+        _JOB_DIR = _owned_job_dir = path
+    return _JOB_DIR
+
+
+def _end_job_dir() -> None:
+    """Remove the private job directory this module created. Never raises."""
+    global _JOB_DIR, _owned_job_dir
+    path, _owned_job_dir = _owned_job_dir, None
+    if path is None:
+        return
+    if _JOB_DIR == path:
+        _JOB_DIR = None
+    shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(_end_job_dir)  # nothing private outlives the process
 
 
 @tool
 def write_job_file(file_name: str, content: str) -> str:
-    """Write generated code to a file inside the job directory (/tmp).
+    """Write generated code to a file inside the private job directory.
 
     PR-4 §2c (owner decision 5750aeec): before any write, the content is
     statically validated by ``code_validation.validate_generated_code`` —
@@ -2641,8 +2677,9 @@ def write_job_file(file_name: str, content: str) -> str:
     # touches disk.
     validate_generated_code(content)
 
-    resolved = pathlib.Path(_JOB_DIR, file_name).resolve()
-    job_root = pathlib.Path(_JOB_DIR).resolve()
+    job_dir = _begin_job_dir()
+    resolved = pathlib.Path(job_dir, file_name).resolve()
+    job_root = pathlib.Path(job_dir).resolve()
     if not str(resolved).startswith(str(job_root) + "/") and resolved != job_root:
         raise ValueError(
             f"Resolved path {resolved} escapes job directory {job_root}"
@@ -3392,6 +3429,9 @@ def process_event(event, context, request_type=None):
         fabrication_org_id.set("")
         fabrication_job_id.set("")
         fabrication_tool_keys.set(None)
+        # The job's generated code lives in a private directory: remove it so
+        # the next job (possibly another tenant's) cannot see it.
+        _end_job_dir()
 
     # Fallback: ensure progress is published even if the LLM didn't call complete_task
     publish_intake_progress(orchestration_id, agent_index, total_agents, agent_use_id)
