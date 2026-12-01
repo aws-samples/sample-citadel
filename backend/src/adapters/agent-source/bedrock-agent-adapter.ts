@@ -393,7 +393,13 @@ export class BedrockAgentAdapter implements AgentSourceAdapter {
     // The concrete BedrockAgentClient's overloaded send() is structurally a
     // CommandSender (command in -> Promise out); the double assertion bridges
     // the overload set to the loose injection type used on the test path.
-    return new BedrockAgentClient({ region }) as unknown as CommandSender;
+    // A cross-account credentialProvider (assumed READ-ONLY role) is applied
+    // here too, so describe/discover never run under the handler's identity.
+    return new BedrockAgentClient(
+      this.deps.credentialProvider
+        ? { region, credentials: this.deps.credentialProvider }
+        : { region },
+    ) as unknown as CommandSender;
   }
 }
 

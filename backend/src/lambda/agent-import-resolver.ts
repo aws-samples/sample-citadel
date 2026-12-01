@@ -2254,8 +2254,10 @@ function buildTestInvocationDescriptor(
  * UNLIKE the message handler (a void EventBridge handler whose throw becomes a
  * stored error response), the INVOKE paths are RESULT-RETURNING: each caller
  * invokes this INSIDE its existing try/catch so a cross-account assume failure
- * surfaces as the NORMAL failure result (testImportedAgent → `{ ok:false, error }`;
- * probeAgentCandidate → describe-only + `probeNote`), never a thrown 500.
+ * surfaces as the NORMAL failure result (testImportedAgent → `{ ok:false, error }`),
+ * never a thrown 500. probeAgentCandidate calls it BEFORE its static describe()
+ * (describe runs under the same assumed credentials), so there an assume failure
+ * REFUSES the probe (throws) instead of degrading to a default-chain describe.
  */
 async function buildInvokeRegistryFor(
   invocation: AgentInvocationBlock,
@@ -2537,13 +2539,27 @@ export async function probeAgentCandidate(
     resolveSecret = (ref: string) => getAgentInvocationSecret(ref, callerOrgId);
   }
 
-  // Base registry for the static describe() — runs under this Lambda's identity.
-  // The cross-account assume is scoped to the DRY-RUN below (the credentialProvider
-  // is for INVOKING the target, not describing it); resolveSecret is threaded so
-  // secret-backed describe()s still resolve.
-  const adapter = buildDefaultAgentSourceRegistry({ resolveSecret }).resolve(
-    protocol as AgentInvocationProtocol,
+  // The operator-supplied invocation block (carries the optional invoke role).
+  // Built BEFORE describe so the same role governs the static describe and the
+  // dry-run; rejects a client-supplied external id before any AWS call.
+  const probeInvocation = buildTestInvocationDescriptor(
+    flat,
+    Boolean(rawSecret),
+  ).invocation;
+
+  // One registry for BOTH the static describe() and the dry-run. A cross-account
+  // roleArn is assumed FIRST (org-minted externalId) and the adapters are built
+  // with those credentials, so describe and signing never run as the platform.
+  // An assume failure (or no usable credentials) THROWS here — the probe is
+  // refused rather than falling back to this Lambda's default credential chain.
+  // Same-account / no role: no credentialProvider (this Lambda's identity),
+  // which the admin-only gate above already restricts.
+  const probeRegistry = await buildInvokeRegistryFor(
+    probeInvocation,
+    resolveSecret,
+    callerOrgId,
   );
+  const adapter = probeRegistry.resolve(protocol as AgentInvocationProtocol);
 
   // 1. Static describe() — the Tier-0/1 capability descriptor.
   const descriptor = await adapter.describe(buildProbeCandidate(flat, target));
@@ -2565,27 +2581,15 @@ export async function probeAgentCandidate(
   //    fields but overlays the operator-supplied invocation block (built by the
   //    shared test-invoke helper) so the SAME transient/secretRef resolution
   //    applies and the dry-run reaches the operator's target with their auth.
-  const probeInvocation = buildTestInvocationDescriptor(
-    flat,
-    Boolean(rawSecret),
-  ).invocation;
   const invokeDescriptor: AgentCapabilityDescriptor = {
     ...descriptor,
     invocation: probeInvocation,
   };
 
   try {
-    // Cross-account-aware registry for the DRY-RUN: a cross-account
-    // probeInvocation.roleArn assumes the operator-supplied invoke role
-    // (externalId-gated) so the dry-run runs under the assumed credentials. The
-    // assume is INSIDE this existing try/catch, so a failure is BEST-EFFORT — it
-    // maps to the describe-only + probeNote result below, never a thrown 500.
-    const invokeRegistry = await buildInvokeRegistryFor(
-      probeInvocation,
-      resolveSecret,
-      callerOrgId,
-    );
-    const invokeAdapter = invokeRegistry.resolve(probeInvocation.protocol);
+    // The dry-run reuses the registry built above (assumed credentials when a
+    // cross-account role was supplied), so it signs as the same identity.
+    const invokeAdapter = probeRegistry.resolve(probeInvocation.protocol);
     const resp = await invokeAdapter.invoke(
       {
         prompt: asNonEmptyString(flat.prompt) ?? PROBE_PROMPT,
