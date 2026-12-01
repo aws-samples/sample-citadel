@@ -30,6 +30,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { getUserId } from "../utils/appsync";
 import { assertProjectAccess } from "../utils/project-access";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { getKbIds, pollStatuses } from "./document-ingestion-shared";
 import {
   resolveProjectDocumentKey,
@@ -52,6 +53,42 @@ interface UploadUrlResponse {
   uploadUrl: string;
   documentKey: string;
   expiresIn: number;
+}
+
+/**
+ * Build the S3 key for an upload from a client-supplied fileName, using the
+ * same normalisation deleteDocument applies (resolveProjectDocumentKey), so
+ * the key an upload is signed for is a key deleteDocument can resolve.
+ *
+ * A fileName is a single path segment: names that normalise to empty, or that
+ * contain a path separator before or after decoding, are rejected. The result
+ * must also be a fixed point of the normaliser; otherwise (for example a
+ * double-encoded `%2520`) delete would resolve a different key than the one
+ * the object was written to.
+ */
+function resolveUploadKey(projectId: string, fileName: string): string {
+  const reject = (reason: string): never => {
+    throw new DocumentKeyError(`Invalid fileName: ${reason}`);
+  };
+  if (typeof fileName !== "string" || fileName.trim() === "") {
+    return reject("must not be empty");
+  }
+  if (/[/\\]/.test(fileName)) {
+    return reject("must not contain a path separator");
+  }
+
+  const documentKey = resolveProjectDocumentKey(projectId, fileName);
+  const suffix = documentKey.slice(projectId.length + 1);
+  if (suffix.trim() === "") {
+    return reject("must not be empty");
+  }
+  if (/[/\\]/.test(suffix)) {
+    return reject("must not contain a path separator");
+  }
+  if (resolveProjectDocumentKey(projectId, documentKey) !== documentKey) {
+    return reject("is not stable under normalisation");
+  }
+  return documentKey;
 }
 
 /**
@@ -89,11 +126,8 @@ async function generateUploadUrl(
     );
   }
 
-  // Generate unique document key
-  const docParts = fileName.split(".");
-  const fileExtension = docParts.pop();
-  const docName = docParts.at(0);
-  const documentKey = `${projectId}/${docName}.${fileExtension}`;
+  // Canonical document key: the same rule deleteDocument resolves with.
+  const documentKey = resolveUploadKey(projectId, fileName);
 
   console.log("Generating upload URL:", {
     projectId,
@@ -378,6 +412,11 @@ export const handler: AppSyncResolverHandler<
     // project-resolver.ts's getProject enforces. Fail closed on any
     // identity/lookup failure.
     //
+    // The two mutations (generateDocumentUploadUrl, deleteDocument) then also
+    // pass the project write gate uploadDocument uses (utils/write-gate.ts):
+    // a read-only member must not add to or remove from the knowledge base.
+    // Staging is identical (shadow logs and proceeds, strict throws).
+    //
     // getDocumentIngestionStatus derives its S3-facing projectId from the
     // documentKey prefix, but the schema also supplies projectId directly
     // (args.projectId) — gate on that value so the check itself never
@@ -385,6 +424,10 @@ export const handler: AppSyncResolverHandler<
     switch (fieldName) {
       case "generateDocumentUploadUrl":
         await assertProjectAccess(args.input.projectId, userId, event);
+        await assertWriteAllowed("project", event, {
+          action: "upload",
+          projectId: args.input.projectId,
+        });
         return await generateUploadUrl(args.input, userId);
       case "listProjectDocuments":
         await assertProjectAccess(args.projectId, userId, event);
@@ -396,6 +439,10 @@ export const handler: AppSyncResolverHandler<
         );
       case "deleteDocument":
         await assertProjectAccess(args.projectId, userId, event);
+        await assertWriteAllowed("project", event, {
+          action: "delete",
+          projectId: args.projectId,
+        });
         return await deleteDocument(args.projectId, args.documentKey);
       default:
         throw new Error(`Unknown field: ${fieldName}`);
