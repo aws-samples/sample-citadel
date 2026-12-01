@@ -110,6 +110,7 @@ jest.mock("../../utils/events", () => ({
 jest.mock("../../utils/governance-flag", () => ({
   __esModule: true,
   getGovernanceEnforce: jest.fn().mockResolvedValue("shadow"),
+  resolveEnforcementModeForOrgName: jest.fn().mockResolvedValue("shadow"),
 }));
 jest.mock("../registry-agent-authority-lifecycle", () => ({
   __esModule: true,

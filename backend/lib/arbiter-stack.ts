@@ -1336,15 +1336,29 @@ export class ArbiterStack extends cdk.Stack {
     // on the CMK. grantEncryptDecrypt covers both; scoped to this one key.
     toolResultsKey.grantEncryptDecrypt(workerAgentWrapperLambda);
 
-    // The worker emits best-effort node-level metrics (NodeDurationMs /
-    // NodeFailure) into the Citadel/Workflows namespace after running each
-    // workflow node. PutMetricData has no resource-level scoping; the call is
-    // narrowed to that namespace in code.
+    // The worker emits best-effort metrics into three namespaces:
+    //   - Citadel/Workflows: node-level metrics (NodeDurationMs / NodeFailure,
+    //     cold start), workerWrapper/index.py via common/metrics_constants.py.
+    //   - CitadelGovernance: OffFrontierEscalations, workerWrapper/tools/
+    //     escalate.py.
+    //   - Citadel/Arbiter: tenant-guard metrics, common/tenant_guard.py
+    //     (require_same_org, called from workerWrapper/index.py).
+    // PutMetricData has no resource-level scoping, so Resource must be "*";
+    // the cloudwatch:namespace condition narrows the grant to these three.
     workerAgentWrapperLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": [
+              "Citadel/Workflows",
+              "CitadelGovernance",
+              "Citadel/Arbiter",
+            ],
+          },
+        },
       }),
     );
     NagSuppressions.addResourceSuppressions(
@@ -1353,9 +1367,11 @@ export class ArbiterStack extends cdk.Stack {
         {
           id: "AwsSolutions-IAM5",
           reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "worker narrows the call to the Citadel/Workflows namespace " +
-            "(node duration/failure metrics).",
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to " +
+            "Citadel/Workflows, CitadelGovernance and Citadel/Arbiter, the " +
+            "only namespaces the worker writes.",
           appliesTo: ["Resource::*"],
         },
         {
@@ -1667,16 +1683,29 @@ export class ArbiterStack extends cdk.Stack {
       );
     }
 
-    // The fabricator emits best-effort metrics (FabricatorStalePendingClaim,
-    // SparseConfigSkipped) into the CitadelArbiter / Citadel/Fabricator
-    // namespaces. PutMetricData has no resource-level scoping; the calls are
-    // narrowed to those namespaces in code (same pattern as the worker grant
-    // at ~L1183).
+    // The fabricator emits best-effort metrics into three namespaces:
+    //   - CitadelArbiter: FabricatorStalePendingClaim
+    //     (fabricator/index.py, STALE_PENDING_METRIC_NAMESPACE).
+    //   - Citadel/Fabricator: SparseConfigSkipped, LegacyToolKeyFallback
+    //     (fabricator/index.py, fabricator/tools_config.py).
+    //   - Citadel/Arbiter: tenant-guard metrics, common/tenant_guard.py
+    //     (filter_by_org, called from fabricator/tools_config.py).
+    // PutMetricData has no resource-level scoping, so Resource must be "*";
+    // the cloudwatch:namespace condition narrows the grant to these three.
     fabricatorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": [
+              "Citadel/Fabricator",
+              "CitadelArbiter",
+              "Citadel/Arbiter",
+            ],
+          },
+        },
       }),
     );
     NagSuppressions.addResourceSuppressions(
@@ -1685,9 +1714,11 @@ export class ArbiterStack extends cdk.Stack {
         {
           id: "AwsSolutions-IAM5",
           reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "fabricator narrows calls to the CitadelArbiter and " +
-            "Citadel/Fabricator namespaces in code.",
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to CitadelArbiter, " +
+            "Citadel/Fabricator and Citadel/Arbiter, the only namespaces " +
+            "the fabricator writes.",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -2229,13 +2260,20 @@ export class ArbiterStack extends cdk.Stack {
       workerAgentQueue.grantSendMessages(stepRunnerFunction);
 
       // The Step Runner emits best-effort node-level metrics (NodeDurationMs /
-      // NodeFailure) into the Citadel/Workflows namespace. PutMetricData has no
-      // resource-level scoping; the call is narrowed to that namespace in code.
+      // NodeFailure, canary assignment) into the Citadel/Workflows namespace
+      // only (stepRunner/executor.py via common/metrics_constants.py).
+      // PutMetricData has no resource-level scoping, so Resource must be "*";
+      // the cloudwatch:namespace condition narrows the grant to it.
       stepRunnerFunction.addToRolePolicy(
         new iam.PolicyStatement({
           effect: iam.Effect.ALLOW,
           actions: ["cloudwatch:PutMetricData"],
           resources: ["*"],
+          conditions: {
+            StringEquals: {
+              "cloudwatch:namespace": ["Citadel/Workflows"],
+            },
+          },
         }),
       );
       NagSuppressions.addResourceSuppressions(
@@ -2244,9 +2282,10 @@ export class ArbiterStack extends cdk.Stack {
           {
             id: "AwsSolutions-IAM5",
             reason:
-              "cloudwatch:PutMetricData has no resource-level scoping; the " +
-              "step runner narrows the call to the Citadel/Workflows namespace " +
-              "(node duration/failure metrics).",
+              "cloudwatch:PutMetricData has no resource-level scoping, so " +
+              "Resource must be *; the statement is narrowed by a " +
+              "cloudwatch:namespace StringEquals condition to " +
+              "Citadel/Workflows, the only namespace the step runner writes.",
             appliesTo: ["Resource::*"],
           },
         ],
@@ -2472,11 +2511,23 @@ export class ArbiterStack extends cdk.Stack {
       );
       workerAgentQueue.grantSendMessages(workflowTimeoutWatchdogFunction);
       props.agentEventBus.grantPutEventsTo(workflowTimeoutWatchdogFunction);
+      // Namespaces written by stepRunner/timeout_watchdog.py (and the
+      // executor it imports): Citadel/Workflows (METRIC_NAMESPACE) and
+      // Citadel/StepRunner. Resource must be "*"; the cloudwatch:namespace
+      // condition narrows the grant to these two.
       workflowTimeoutWatchdogFunction.addToRolePolicy(
         new iam.PolicyStatement({
           effect: iam.Effect.ALLOW,
           actions: ["cloudwatch:PutMetricData"],
           resources: ["*"],
+          conditions: {
+            StringEquals: {
+              "cloudwatch:namespace": [
+                "Citadel/Workflows",
+                "Citadel/StepRunner",
+              ],
+            },
+          },
         }),
       );
       NagSuppressions.addResourceSuppressions(
@@ -2485,9 +2536,11 @@ export class ArbiterStack extends cdk.Stack {
           {
             id: "AwsSolutions-IAM5",
             reason:
-              "cloudwatch:PutMetricData has no resource-level scoping; the " +
-              "workflow timeout watchdog narrows the call to the " +
-              "Citadel/Workflows namespace.",
+              "cloudwatch:PutMetricData has no resource-level scoping, so " +
+              "Resource must be *; the statement is narrowed by a " +
+              "cloudwatch:namespace StringEquals condition to " +
+              "Citadel/Workflows and Citadel/StepRunner, the only " +
+              "namespaces the workflow timeout watchdog writes.",
             appliesTo: ["Resource::*"],
           },
         ],
@@ -4196,13 +4249,21 @@ export class ArbiterStack extends cdk.Stack {
       governanceGraphSnapshotFn,
     );
 
-    // CloudWatch metrics — namespace narrowed in code; no resource-level
-    // scoping is available for PutMetricData.
+    // CloudWatch metrics — the handler writes only the
+    // Citadel/Governance/GraphSnapshot namespace
+    // (src/lambda/governance-graph-snapshot.ts). PutMetricData has no
+    // resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to that namespace.
     governanceGraphSnapshotFn.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": ["Citadel/Governance/GraphSnapshot"],
+          },
+        },
       }),
     );
     NagSuppressions.addResourceSuppressions(
@@ -4211,9 +4272,11 @@ export class ArbiterStack extends cdk.Stack {
         {
           id: "AwsSolutions-IAM5",
           reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "governance-graph-snapshot Lambda narrows the call to the " +
-            "Citadel/Governance/GraphSnapshot namespace.",
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to " +
+            "Citadel/Governance/GraphSnapshot, the only namespace the " +
+            "governance-graph-snapshot Lambda writes.",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -4348,13 +4411,21 @@ export class ArbiterStack extends cdk.Stack {
       governanceGraphSnapshotOnChangeFn,
     );
 
-    // CloudWatch metrics — namespace narrowed in code; no resource-level
-    // scoping is available for PutMetricData.
+    // CloudWatch metrics — the handler writes only the
+    // Citadel/Governance/GraphSnapshot namespace
+    // (src/lambda/governance-graph-snapshot-on-change.ts). PutMetricData has
+    // no resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to that namespace.
     governanceGraphSnapshotOnChangeFn.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": ["Citadel/Governance/GraphSnapshot"],
+          },
+        },
       }),
     );
     NagSuppressions.addResourceSuppressions(
@@ -4364,9 +4435,10 @@ export class ArbiterStack extends cdk.Stack {
           id: "AwsSolutions-IAM5",
           reason:
             "Two scoped wildcards on the on-change snapshot Lambda role: " +
-            "(1) cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "handler narrows calls to the Citadel/Governance/GraphSnapshot " +
-            "namespace. (2) DynamoDB stream ARNs include a timestamp suffix " +
+            "(1) cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to " +
+            "Citadel/Governance/GraphSnapshot. (2) DynamoDB stream ARNs include a timestamp suffix " +
             "that CFN cannot resolve at template time; the wildcards are " +
             "bounded to the four authority source-table stream sub-resources " +
             "via their tableArn prefixes, so no other table is reachable.",
@@ -4600,15 +4672,21 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
-    // CloudWatch metrics — the Citadel/Governance/Refresher namespace
-    // does not support resource-level scoping (PutMetricData has no
-    // resource ARN). The action stays narrow because the resolver
-    // emits only into this single namespace.
+    // CloudWatch metrics — the refresher writes only the
+    // Citadel/Governance/Refresher namespace
+    // (src/lambda/governance-mode-refresher.ts). PutMetricData has no
+    // resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to that namespace.
     governanceModeRefresherFn.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": ["Citadel/Governance/Refresher"],
+          },
+        },
       }),
     );
     NagSuppressions.addResourceSuppressions(
@@ -4617,10 +4695,12 @@ export class ArbiterStack extends cdk.Stack {
         {
           id: "AwsSolutions-IAM5",
           reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "governance-mode-refresher Lambda narrows the call to the " +
-            "Citadel/Governance/Refresher namespace and only emits " +
-            "RefreshAttempt / RefreshSuccess / RefreshFailure counters.",
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to " +
+            "Citadel/Governance/Refresher, the only namespace the " +
+            "governance-mode-refresher Lambda writes (RefreshAttempt / " +
+            "RefreshSuccess / RefreshFailure counters).",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -4746,13 +4826,20 @@ export class ArbiterStack extends cdk.Stack {
         }),
       );
 
-      // CloudWatch PutMetricData has no resource-level scoping; the
-      // Lambda narrows the call to a single namespace + metric name.
+      // CloudWatch PutMetricData has no resource-level scoping, so Resource
+      // must be "*"; the cloudwatch:namespace condition narrows the grant to
+      // the single namespace the handler writes
+      // (src/lambda/governance-finding-fanout.ts).
       governanceFindingFanoutFn.addToRolePolicy(
         new iam.PolicyStatement({
           effect: iam.Effect.ALLOW,
           actions: ["cloudwatch:PutMetricData"],
           resources: ["*"],
+          conditions: {
+            StringEquals: {
+              "cloudwatch:namespace": ["Citadel/Governance/Fanout"],
+            },
+          },
         }),
       );
       NagSuppressions.addResourceSuppressions(
@@ -4761,10 +4848,12 @@ export class ArbiterStack extends cdk.Stack {
           {
             id: "AwsSolutions-IAM5",
             reason:
-              "cloudwatch:PutMetricData has no resource-level scoping; the " +
-              "governance-finding-fanout Lambda narrows the call to the " +
-              "Citadel/Governance/Fanout namespace and only emits the " +
-              "PublishFailure counter.",
+              "cloudwatch:PutMetricData has no resource-level scoping, so " +
+              "Resource must be *; the statement is narrowed by a " +
+              "cloudwatch:namespace StringEquals condition to " +
+              "Citadel/Governance/Fanout, the only namespace the " +
+              "governance-finding-fanout Lambda writes (PublishFailure " +
+              "counter).",
             appliesTo: ["Resource::*"],
           },
         ],

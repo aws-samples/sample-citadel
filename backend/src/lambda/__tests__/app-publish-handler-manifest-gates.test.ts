@@ -197,6 +197,13 @@ function makeDeps() {
 
 // ── Unit: validatePublishPreconditions ──────────────────────
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("validatePublishPreconditions — zero-agent fail-closed guard", () => {
   test("rejects publish when component items have zero agent bindings", () => {
     const metadata = makeMetadata();

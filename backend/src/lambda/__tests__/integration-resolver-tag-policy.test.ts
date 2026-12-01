@@ -2,11 +2,10 @@
  * CIT-042 PR2: tag-policy enforcement for integration.provision
  * (integration-resolver.ts).
  *
- * Integrations are org-scoped with no bound owning agent and no tags on
- * CreateIntegrationInput. Enforcement is skipped with a debug log — the
- * wiring exists for future owning-agent binding. Tests verify the debug
- * log is emitted and that the import of enforceTagPolicy doesn't break
- * the module.
+ * CreateIntegrationInput carries optional `tags` (AWSJSON), validated like
+ * registry records: format limits always, org policy via enforceTagPolicy
+ * BEFORE any credential or DynamoDB write. Omitted tags skip enforcement
+ * (same as records). Accepted tags are persisted on the row.
  */
 process.env.INTEGRATIONS_TABLE = "int-table-test";
 process.env.ENVIRONMENT = "dev";
@@ -39,11 +38,9 @@ jest.mock("../../utils/connector-registry", () => ({
 }));
 
 // ── mocks: credential-manager ──────────────────────────────────────────
+const mockStoreCredentials = jest.fn();
 jest.mock("../../utils/credential-manager", () => ({
-  storeCredentials: jest.fn().mockResolvedValue({
-    secretArn: "arn:aws:secretsmanager:us-east-1:123:secret:test",
-    ssmParameterPrefix: "/citadel/test",
-  }),
+  storeCredentials: mockStoreCredentials,
 }));
 
 // ── mocks: connection-tester ───────────────────────────────────────────
@@ -142,6 +139,10 @@ describe("integration-resolver tag-policy enforcement", () => {
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     jest.spyOn(console, "warn").mockImplementation(() => undefined);
 
+    mockStoreCredentials.mockResolvedValue({
+      secretArn: "arn:aws:secretsmanager:us-east-1:123:secret:test",
+      ssmParameterPrefix: "/citadel/test",
+    });
     ddbMock.on(PutCommand).resolves({});
     ddbMock.on(QueryCommand).resolves({ Items: [] });
     ddbMock.on(UpdateCommand).resolves({});
@@ -152,26 +153,102 @@ describe("integration-resolver tag-policy enforcement", () => {
     jest.restoreAllMocks();
   });
 
-  test("createIntegration emits debug log about skipping enforcement (no owning agent)", async () => {
-    await handler(CALLER_EVENT as never);
+  const withTags = (tags: unknown) => ({
+    ...CALLER_EVENT,
+    arguments: {
+      ...CALLER_EVENT.arguments,
+      input: { ...CALLER_EVENT.arguments.input, tags },
+    },
+  });
+  const putCalls = () => ddbMock.commandCalls(PutCommand);
 
-    const debugCalls = debugSpy.mock.calls.map((c) => c[0]);
-    const tagPolicySkip = debugCalls.find(
-      (msg: string) =>
-        typeof msg === "string" &&
-        msg.includes("skipped_no_owning_agent") &&
-        msg.includes("createIntegration"),
+  test("tags supplied → enforceTagPolicy called with the input org and createIntegration action", async () => {
+    await handler(withTags({ team: "ops", env: "dev" }) as never);
+
+    expect(mockEnforceTagPolicy).toHaveBeenCalledTimes(1);
+    expect(mockEnforceTagPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orgId: TEST_ORG,
+        tags: { team: "ops", env: "dev" },
+        action: "createIntegration",
+        subjectId: expect.any(String),
+      }),
     );
-    expect(tagPolicySkip).toBeDefined();
   });
 
-  test("enforceTagPolicy is NOT called (no owning agent, no tags on input)", async () => {
+  test("tags arriving as an AWSJSON string are parsed before enforcement", async () => {
+    await handler(withTags(JSON.stringify({ team: "ops" })) as never);
+
+    expect(mockEnforceTagPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({ tags: { team: "ops" } }),
+    );
+  });
+
+  test("strict violation → rejects before credentials are stored or any row is written", async () => {
+    mockEnforceTagPolicy.mockRejectedValueOnce(
+      new Error("tag_policy_violation: missing required keys: costCenter"),
+    );
+
+    await expect(handler(withTags({ team: "ops" }) as never)).rejects.toThrow(
+      /tag_policy_violation/,
+    );
+    expect(mockStoreCredentials).not.toHaveBeenCalled();
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("malformed tags (non-string value) → format error, enforcement and writes skipped", async () => {
+    await expect(handler(withTags({ team: 42 }) as never)).rejects.toThrow(
+      /must be a string/,
+    );
+    expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    expect(mockStoreCredentials).not.toHaveBeenCalled();
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("malformed tags (unparseable JSON string) → rejected before any write", async () => {
+    await expect(handler(withTags("{not json") as never)).rejects.toThrow();
+    expect(mockStoreCredentials).not.toHaveBeenCalled();
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("accepted tags are persisted on the integration row and returned", async () => {
+    const result = (await handler(withTags({ team: "ops" }) as never)) as {
+      tags?: unknown;
+    };
+
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item.tags).toEqual({ team: "ops" });
+    expect(result.tags).toEqual({ team: "ops" });
+  });
+
+  test("no tags on input → enforceTagPolicy NOT called and no tags attribute written", async () => {
     await handler(CALLER_EVENT as never);
 
     expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item).not.toHaveProperty("tags");
   });
 
-  test("createIntegration still succeeds despite enforcement import", async () => {
+  test("explicit null tags behave like omitted tags", async () => {
+    await handler(withTags(null) as never);
+
+    expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item).not.toHaveProperty("tags");
+  });
+
+  test("the debug 'skipped_no_owning_agent' marker is gone", async () => {
+    await handler(CALLER_EVENT as never);
+
+    const skipped = debugSpy.mock.calls
+      .map((c) => c[0])
+      .some(
+        (m) => typeof m === "string" && m.includes("skipped_no_owning_agent"),
+      );
+    expect(skipped).toBe(false);
+  });
+
+  test("createIntegration still succeeds without tags", async () => {
     const result = await handler(CALLER_EVENT as never);
 
     expect(result).toBeDefined();

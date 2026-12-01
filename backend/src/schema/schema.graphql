@@ -321,6 +321,12 @@ type Mutation {
   adminResendInvitation(userId: String!): UserManagementResponse
   createOrganization(input: CreateOrganizationInput!): Organization
   deleteOrganization(orgId: String!): UserManagementResponse
+  # Admin-only per-organisation governance enforcement mode override. The
+  # override can only tighten the deployment mode (permissive < shadow <
+  # strict). A null mode clears the override but keeps the grandfathering
+  # cutoff (enforcementEffectiveAt), which is set once, the first time the
+  # mode becomes shadow or strict, and never moves.
+  setOrganizationEnforcementMode(orgId: ID!, mode: EnforcementMode): Organization
   # CIT-042: Admin-only tag policy editor.
   updateTagPolicy(input: UpdateTagPolicyInput!): TagPolicy!
   publishAssessmentCompletion(input: AssessmentCompletionInput!): AssessmentCompletionEvent @aws_iam
@@ -1139,11 +1145,25 @@ type UserManagementResponse {
   message: String
 }
 
+# Governance enforcement mode literals; same values as the deployment-wide
+# /citadel/governance/enforce/{env} parameter.
+enum EnforcementMode {
+  permissive
+  shadow
+  strict
+}
+
 type Organization {
   orgId: String!
   name: String!
   description: String
   createdAt: AWSDateTime
+  # Per-organisation override; can only tighten the deployment mode. Null
+  # means no override (the deployment mode applies).
+  enforcementMode: EnforcementMode
+  # Set once, the first time enforcementMode becomes shadow or strict.
+  # Retained when the override is cleared.
+  enforcementEffectiveAt: AWSDateTime
   # CIT-406: the organisation's STS external id. Admin-only, same gate as
   # Query.organizationExternalId; resolved lazily, never returned in lists for
   # non-admin callers.
@@ -1231,6 +1251,10 @@ type Integration {
   # credential provider is in CREATE_PENDING_AUTH. Cleared once the user
   # completes the OAuth dance and the target moves past CREATE_PENDING_AUTH.
   authorizationUrl: String
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 type IntegrationMetadata {
@@ -1465,6 +1489,10 @@ input CreateIntegrationInput {
   orgId: String!
   config: AWSJSON!
   credentials: AWSJSON!
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 input IntegrationConfigInput {
@@ -1713,6 +1741,10 @@ type DataStore {
   resourceArn: String
   secretArn: String
   version: Int!
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 type DataStoreStats {
@@ -1764,6 +1796,10 @@ input CreateDataStoreInput {
   credentials: AWSJSON
   clientRequestToken: String!
   usage: DataStoreUsage
+  # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
+  # native map type — the value is a JSON object of string→string pairs.
+  # Validated against the organisation tag policy at create time (CIT-216).
+  tags: AWSJSON
 }
 
 input UpdateDataStoreInput {

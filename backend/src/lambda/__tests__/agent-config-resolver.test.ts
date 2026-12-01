@@ -136,6 +136,11 @@ const mockGetGovernanceEnforce = jest.fn();
 jest.mock("../../utils/governance-flag", () => ({
   getGovernanceEnforce: mockGetGovernanceEnforce,
   getGovernanceEffectiveAt: jest.fn(),
+  // The org-aware resolver delegates to the deployment-mode mock here (no org
+  // override in these tests; the override itself is covered in
+  // utils/__tests__/governance-flag-org-mode.test.ts).
+  resolveEnforcementModeForOrgName: (_org: string, env: string) =>
+    mockGetGovernanceEnforce(env),
 }));
 const mockPublishEvent = jest.fn();
 jest.mock("../../utils/events", () => ({

@@ -32,6 +32,7 @@ import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
 import { ALL_ORGS as ALL_ORGS_ORG_ID } from "../utils/org-constants";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
   CloudWatchClient,
   PutMetricDataCommand,
@@ -1314,6 +1315,24 @@ export async function updateToolConfigRegistry(
       decidedBy: result.decidedBy,
       decidedAt: result.decidedAt,
       statusReason: result.statusReason || undefined,
+    });
+
+    // Governance-ledger audit row (scope 'registry-approval'). Written after
+    // the registry transition and the decision metadata/projection above,
+    // before the response. FAIL-CLOSED: a LedgerWriteError fails the
+    // mutation. The tenant is the tool record's own org (never client
+    // input); a blank org is refused by the writer.
+    await writeAuditRow({
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.toolId,
+      reason:
+        `Tool ${input.toolId} ${input.status} by ${decidedBy}` +
+        (result.statusReason ? `: ${result.statusReason}` : ""),
+      orgId: preservedOrgId ?? "",
+      decidedBy,
+      workflowId: `AUDIT#registry-approval#tool#${input.toolId}`,
     });
 
     // Re-fetch for consistent return

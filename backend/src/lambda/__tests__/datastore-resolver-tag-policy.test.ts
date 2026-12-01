@@ -2,11 +2,11 @@
  * CIT-042 PR2: tag-policy enforcement for datastore.provision
  * (datastore-resolver.ts).
  *
- * Datastores are org-scoped with no bound owning agent and no tags on the
- * CreateDataStoreInput. Enforcement is skipped with a debug log — the
- * wiring exists for future owning-agent binding. Tests verify the debug
- * log is emitted and that the import of enforceTagPolicy doesn't break
- * the module.
+ * CreateDataStoreInput carries optional `tags` (AWSJSON), validated like
+ * registry records: format limits always, org policy via enforceTagPolicy
+ * BEFORE any write. Omitted tags skip enforcement (same as records).
+ * Accepted tags are persisted on the row and stamped on the citadel-ds-*
+ * role.
  */
 process.env.DATASTORES_TABLE = "ds-table-test";
 process.env.HEALTH_MONITOR_ROLE_PARAM = "";
@@ -32,6 +32,7 @@ const mockProvision = jest.fn().mockResolvedValue({
   records: 42,
 });
 const mockConnect = jest.fn().mockResolvedValue(undefined);
+const mockRequiredPolicies = jest.fn();
 const mockGetMetrics = jest.fn().mockResolvedValue({
   size: "100MB",
   records: 42,
@@ -45,20 +46,18 @@ jest.mock("../adapters/registry", () => ({
     deprovision: jest.fn(),
     getMetrics: mockGetMetrics,
     testConnection: jest.fn(),
-    requiredPolicies: jest.fn().mockReturnValue({
-      provision: [],
-      connect: [],
-    }),
+    requiredPolicies: mockRequiredPolicies,
   }),
 }));
 
 // ── mocks: policy-manager ──────────────────────────────────────────────
+const mockEnsureRole = jest.fn();
 jest.mock("../../utils/policy-manager", () => ({
   PolicyManager: jest.fn().mockImplementation(() => ({
     getAccountContext: jest
       .fn()
       .mockResolvedValue({ accountId: "123456789012", region: "us-east-1" }),
-    ensureRole: jest.fn(),
+    ensureRole: mockEnsureRole,
     assumeScopedRole: jest.fn(),
     deleteRole: jest.fn(),
   })),
@@ -114,6 +113,7 @@ describe("datastore-resolver tag-policy enforcement", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRequiredPolicies.mockReturnValue({ provision: [], connect: [] });
     ddbMock.reset();
     debugSpy = jest.spyOn(console, "debug").mockImplementation(() => undefined);
     jest.spyOn(console, "log").mockImplementation(() => undefined);
@@ -139,26 +139,133 @@ describe("datastore-resolver tag-policy enforcement", () => {
     jest.restoreAllMocks();
   });
 
-  test("createDataStore emits debug log about skipping enforcement (no owning agent)", async () => {
-    await handler(CALLER_EVENT as never);
+  const withTags = (tags: unknown) => ({
+    ...CALLER_EVENT,
+    arguments: {
+      ...CALLER_EVENT.arguments,
+      input: { ...CALLER_EVENT.arguments.input, tags },
+    },
+  });
+  const putCalls = () => ddbMock.commandCalls(PutCommand);
 
-    const debugCalls = debugSpy.mock.calls.map((c) => c[0]);
-    const tagPolicySkip = debugCalls.find(
-      (msg: string) =>
-        typeof msg === "string" &&
-        msg.includes("skipped_no_owning_agent") &&
-        msg.includes("createDatastore"),
+  test("tags supplied → enforceTagPolicy called with caller org and createDatastore action", async () => {
+    await handler(withTags({ team: "data", env: "dev" }) as never);
+
+    expect(mockEnforceTagPolicy).toHaveBeenCalledTimes(1);
+    expect(mockEnforceTagPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orgId: TEST_ORG,
+        tags: { team: "data", env: "dev" },
+        action: "createDatastore",
+        subjectId: expect.any(String),
+      }),
     );
-    expect(tagPolicySkip).toBeDefined();
   });
 
-  test("enforceTagPolicy is NOT called (no owning agent, no tags on input)", async () => {
+  test("tags arriving as an AWSJSON string are parsed before enforcement", async () => {
+    await handler(withTags(JSON.stringify({ team: "data" })) as never);
+
+    expect(mockEnforceTagPolicy).toHaveBeenCalledWith(
+      expect.objectContaining({ tags: { team: "data" } }),
+    );
+  });
+
+  test("strict violation → rejects before any DynamoDB write or role creation", async () => {
+    mockEnforceTagPolicy.mockRejectedValueOnce(
+      new Error("tag_policy_violation: missing required keys: costCenter"),
+    );
+
+    await expect(handler(withTags({ team: "data" }) as never)).rejects.toThrow(
+      /tag_policy_violation/,
+    );
+    expect(putCalls()).toHaveLength(0);
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+    expect(mockProvision).not.toHaveBeenCalled();
+  });
+
+  test("malformed tags (non-string value) → format error, enforcement and writes skipped", async () => {
+    await expect(handler(withTags({ team: 42 }) as never)).rejects.toThrow(
+      /must be a string/,
+    );
+    expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("malformed tags (unparseable JSON string) → rejected before any write", async () => {
+    await expect(handler(withTags("{not json") as never)).rejects.toThrow();
+    expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("more than 10 tag keys → rejected by the format limit", async () => {
+    const many = Object.fromEntries(
+      Array.from({ length: 11 }, (_, i) => [`k${i}`, "v"]),
+    );
+    await expect(handler(withTags(many) as never)).rejects.toThrow(
+      /at most 10 keys/,
+    );
+    expect(putCalls()).toHaveLength(0);
+  });
+
+  test("accepted tags are persisted on the datastore row as a JSON string", async () => {
+    await handler(withTags({ team: "data" }) as never);
+
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item.tags).toBe(JSON.stringify({ team: "data" }));
+  });
+
+  test("accepted tags are stamped on the citadel-ds role via ensureRole resourceTags", async () => {
+    mockRequiredPolicies.mockReturnValue({
+      provision: [],
+      connect: [
+        {
+          Effect: "Allow",
+          Action: ["dynamodb:GetItem"],
+          Resource: [
+            "arn:aws:dynamodb:us-east-1:123456789012:table/test-table",
+          ],
+        },
+      ],
+    });
+    await handler(withTags({ team: "data" }) as never);
+
+    expect(mockEnsureRole).toHaveBeenCalled();
+    const resourceTags = mockEnsureRole.mock.calls.map((c) => c[7]);
+    for (const rt of resourceTags) {
+      expect(rt).toEqual(
+        expect.objectContaining({ orgId: TEST_ORG, tags: { team: "data" } }),
+      );
+    }
+  });
+
+  test("no tags on input → enforceTagPolicy NOT called and no tags attribute written", async () => {
     await handler(CALLER_EVENT as never);
 
     expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item).not.toHaveProperty("tags");
   });
 
-  test("createDataStore still succeeds despite enforcement import", async () => {
+  test("explicit null tags behave like omitted tags", async () => {
+    await handler(withTags(null) as never);
+
+    expect(mockEnforceTagPolicy).not.toHaveBeenCalled();
+    const item = putCalls()[0].args[0].input.Item as Record<string, unknown>;
+    expect(item).not.toHaveProperty("tags");
+  });
+
+  test("the debug 'skipped_no_owning_agent' marker is gone", async () => {
+    await handler(CALLER_EVENT as never);
+
+    const skipped = debugSpy.mock.calls
+      .map((c) => c[0])
+      .some(
+        (m) => typeof m === "string" && m.includes("skipped_no_owning_agent"),
+      );
+    expect(skipped).toBe(false);
+  });
+
+  test("createDataStore still succeeds without tags", async () => {
     const result = await handler(CALLER_EVENT as never);
 
     expect(result).toBeDefined();

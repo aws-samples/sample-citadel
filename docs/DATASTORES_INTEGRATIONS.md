@@ -518,6 +518,18 @@ SQS → Worker_Wrapper
 | Operation IDs | snake_case | `search_pages`, `get_page`, `create_page` |
 | Integration types | UPPER_SNAKE_CASE | `CONFLUENCE`, `JIRA`, `AWS_LAMBDA`, `MCP_SERVER` |
 
+## Tag Policy at Provisioning
+
+`createDataStore` and `createIntegration` accept an optional `tags` input (AWSJSON: a JSON object of string pairs) and treat it like registry records do:
+
+- Format limits always apply to supplied tags (at most 10 keys, key at most 64 characters, value at most 256). A violation is rejected before any write.
+- The organisation's tag policy (`TAG_POLICY#<org name>` on the organisations table) is enforced through `enforceTagPolicy` with action `createDatastore` / `createIntegration`, before the secret, the row, or the role is written. Governance mode decides the outcome: `permissive` skips, `shadow` warns and emits `TagPolicyWouldBlock`, `strict` rejects with `TAG_POLICY_VIOLATION`.
+- Omitted or null `tags` skip enforcement, the same as records. Required-key enforcement therefore applies only to requests that send tags.
+- Accepted tags are stored on the row (`tags`) and stamped on the `citadel-ds-*` role next to the system tags. System keys (`ManagedBy`, `ResourceId`, `Scope`, `citadel:*`) win over user tags with the same key. The tags are re-applied when `connectDataStore` recreates the role. Integrations have no role, so their tags live on the row only.
+- Only create inputs carry tags. `updateDataStore` and `updateIntegration` do not accept them.
+
+The datastore and integration resolvers hold read access to the organisations table and the governance `enforce` / `effective_at` SSM parameters for this check, and no write access.
+
 ## Retry and Resilience
 
 ### Optimistic Locking

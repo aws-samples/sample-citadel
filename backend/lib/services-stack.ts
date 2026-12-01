@@ -1531,6 +1531,13 @@ def handler(event, context):
             // Governance activation gate (defaults to 'shadow')
             ENVIRONMENT: props.environment,
             ACCOUNT_ID: cdk.Stack.of(this).account,
+            // The four consent-gated mutations write an
+            // 'intake-privileged-mutation' ledger row, and the bundled
+            // workflow/app cores write approval rows. Deterministic name:
+            // the table is ArbiterStack-owned, which is instantiated after
+            // this stack (a construct reference would be a cyclic stack
+            // dependency).
+            GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
           },
           timeout: cdk.Duration.seconds(30),
           // 512MB (from the 128 default): the live triplicate-create
@@ -1646,6 +1653,17 @@ def handler(event, context):
         );
       }
       props.agentEventBus.grantPutEventsTo(intakeOrchestrationResolverFn);
+      // Ledger audit rows. Explicit PutItem-only statement by deterministic
+      // ARN, deliberately NOT grantWriteData (the table is append-only).
+      intakeOrchestrationResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [
+            tableArn(`citadel-governance-ledger-${props.environment}`),
+          ],
+        }),
+      );
       // Registry record access for activation (list/get/updateStatus/submit)
       // and app creation (create). Deliberately NARROWER than the general
       // registry-agent-record resolver: no delete path exists here.

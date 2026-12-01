@@ -235,6 +235,13 @@ function setupDefaultMocks() {
 
 // ── Task 4.1: Precondition Validation Tests ─────────────────
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("validatePublishPreconditions (extended)", () => {
   test("returns empty errors when all agents READY, workflow bound, config valid, admin email present", () => {
     const metadata = makeMetadata({ workflowIds: ["wf-1"] });

@@ -1194,6 +1194,23 @@ export class BackendStack extends cdk.Stack {
     });
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
 
+    // Governance-ledger audit rows (utils/governance-ledger-writer.ts).
+    // The ledger table is owned by ArbiterStack, instantiated AFTER this
+    // stack, so a construct reference would be a cyclic stack dependency:
+    // reference it by deterministic name/ARN string (same convention as
+    // environmentReleasePointerWriterRole below). Explicit PutItem-only
+    // statement, deliberately NOT grantWriteData: the table is append-only
+    // and the writer only ever issues a conditional PutItem.
+    const auditLedgerTableName = `citadel-governance-ledger-${props.environment}`;
+    const auditLedgerPutItemStatement = (): iam.PolicyStatement =>
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [
+          `arn:aws:dynamodb:${this.region}:${this.account}:table/${auditLedgerTableName}`,
+        ],
+      });
+
     const toolConfigResolverFunction = new lambda.Function(
       this,
       "ToolConfigResolverFunction",
@@ -1216,6 +1233,8 @@ export class BackendStack extends cdk.Stack {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
           DATASTORES_TABLE: `citadel-datastores-${props.environment}`,
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Approve/reject decisions write a 'registry-approval' ledger row.
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1461,6 +1480,9 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Ledger audit row for approve/reject decisions (PutItem-only).
+    toolConfigResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
+
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(toolConfigResolverFunction);
 
@@ -1614,6 +1636,8 @@ export class BackendStack extends cdk.Stack {
           // a redeploy if a future runtime SSM read is wired in P3.A.
           OAUTH_DEFAULT_RETURN_URL: oauthReturnUrlValue,
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
+          // Tag-policy enforcement at create time (CIT-216).
+          ORGANIZATIONS_TABLE: organisationTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "IntegrationResolverFunctionLogs", {
@@ -1658,6 +1682,20 @@ export class BackendStack extends cdk.Stack {
 
     // Grant permissions to integration resolver
     integrationsTable.grantReadWriteData(integrationResolverFunction);
+
+    // CIT-216: createIntegration loads the org tag policy (read-only) and the
+    // governance enforcement mode before it writes anything.
+    organisationTable.grantReadData(integrationResolverFunction);
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2196,6 +2234,8 @@ export class BackendStack extends cdk.Stack {
           ROLE_GATE_PARAMETER: roleGateParameterName,
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
+          // publishWorkflow writes a 'workflow-publish-approval' ledger row.
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "WorkflowResolverFunctionLogs", {
@@ -2206,6 +2246,7 @@ export class BackendStack extends cdk.Stack {
     );
 
     // Workflow Resolver IAM — least-privilege per design 8.2
+    workflowResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
     this.workflowsTable.grantReadWriteData(workflowResolverFunction);
     this.appsTable.grantReadWriteData(workflowResolverFunction);
     this.agentConfigTable.grantReadData(workflowResolverFunction);
@@ -3112,6 +3153,17 @@ export class BackendStack extends cdk.Stack {
       responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
     });
 
+    // Admin-only per-organisation governance enforcement mode override.
+    organizationLambdaDataSource.createResolver(
+      "SetOrganizationEnforcementModeResolver",
+      {
+        typeName: "Mutation",
+        fieldName: "setOrganizationEnforcementMode",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
     // NOTE: GetPlatformAlarmsResolver moved to CitadelTelemetryStack (wired
     // cross-stack via addPlatformHealthResolver() below).
 
@@ -3222,7 +3274,8 @@ export class BackendStack extends cdk.Stack {
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
           // Organisation-minted STS external id (utils/external-id.ts): the
-          // cross-account hops read it from the organisations table.
+          // cross-account hops read it from the organisations table. Also
+          // tag-policy enforcement at create time (CIT-216).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
           ...externalIdLegacyCutoffEnv(this),
         },
@@ -3237,9 +3290,23 @@ export class BackendStack extends cdk.Stack {
 
     // Grant DynamoDB permissions
     dataStoresTable.grantReadWriteData(dataStoreResolverFunction);
-    // Read-only: the organisation's external id is issued by the organisation
-    // resolver (admin read, lazy mint); hops never write it.
+
+    // Read-only organisations-table access for two readers:
+    //   - the organisation's external id, issued by the organisation
+    //     resolver (admin read, lazy mint); hops never write it.
+    //   - CIT-216: createDataStore loads the org tag policy (read-only) and
+    //     the governance enforcement mode before it writes anything.
     organisationTable.grantReadData(dataStoreResolverFunction);
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
 
     // Grant Secrets Manager permissions
     dataStoreResolverFunction.addToRolePolicy(

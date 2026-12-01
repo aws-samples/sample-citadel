@@ -1,0 +1,34 @@
+{
+  "$comment": "Shared parity fixture for the per-organisation governance enforcement mode. Consumed by backend/test/governance-org-mode-parity.test.ts (TypeScript: effectiveEnforcementMode / effectiveGrandfatheringCutoff in backend/src/utils/governance-flag.ts) and arbiter/governance/__tests__/test_hierarchy_org_mode.py (Python: effective_enforcement_mode / effective_grandfathering_cutoff in arbiter/governance/hierarchy.py). Both runtimes must agree on every row. Mode order: permissive < shadow < strict; the org override can only tighten the deployment mode. Cutoff: the earliest non-null of the deployment and org cutoffs; an unresolved deployment cutoff stays unresolved (fail closed); an empty string counts as null.",
+  "unresolvedCutoff": "__EFFECTIVE_AT_UNRESOLVED__",
+  "modes": [
+    { "deployment": "permissive", "orgOverride": "permissive", "expected": "permissive" },
+    { "deployment": "permissive", "orgOverride": "shadow", "expected": "shadow" },
+    { "deployment": "permissive", "orgOverride": "strict", "expected": "strict" },
+    { "deployment": "shadow", "orgOverride": "permissive", "expected": "shadow" },
+    { "deployment": "shadow", "orgOverride": "shadow", "expected": "shadow" },
+    { "deployment": "shadow", "orgOverride": "strict", "expected": "strict" },
+    { "deployment": "strict", "orgOverride": "permissive", "expected": "strict" },
+    { "deployment": "strict", "orgOverride": "shadow", "expected": "strict" },
+    { "deployment": "strict", "orgOverride": "strict", "expected": "strict" },
+    { "deployment": "permissive", "orgOverride": null, "expected": "permissive" },
+    { "deployment": "shadow", "orgOverride": null, "expected": "shadow" },
+    { "deployment": "strict", "orgOverride": null, "expected": "strict" },
+    { "deployment": "shadow", "orgOverride": "bogus", "expected": "shadow" },
+    { "deployment": "permissive", "orgOverride": "STRICT", "expected": "permissive" }
+  ],
+  "cutoffs": [
+    { "deployment": null, "org": null, "expected": null },
+    { "deployment": "2026-05-15T00:00:00Z", "org": null, "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": null, "org": "2026-06-01T00:00:00Z", "expected": "2026-06-01T00:00:00Z" },
+    { "deployment": "2026-05-15T00:00:00Z", "org": "2026-06-01T00:00:00Z", "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": "2026-06-01T00:00:00Z", "org": "2026-05-15T00:00:00Z", "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": "2026-05-15T00:00:00Z", "org": "2026-05-15T00:00:00Z", "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": "", "org": "2026-06-01T00:00:00Z", "expected": "2026-06-01T00:00:00Z" },
+    { "deployment": "2026-05-15T00:00:00Z", "org": "", "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": "__EFFECTIVE_AT_UNRESOLVED__", "org": "2026-06-01T00:00:00Z", "expected": "__EFFECTIVE_AT_UNRESOLVED__" },
+    { "deployment": "__EFFECTIVE_AT_UNRESOLVED__", "org": null, "expected": "__EFFECTIVE_AT_UNRESOLVED__" },
+    { "deployment": "2026-05-15T00:00:00Z", "org": "not-a-date", "expected": "2026-05-15T00:00:00Z" },
+    { "deployment": null, "org": "not-a-date", "expected": null }
+  ]
+}

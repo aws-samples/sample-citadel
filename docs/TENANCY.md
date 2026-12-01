@@ -20,6 +20,10 @@ This rule applies uniformly:
 - IAM callers that cannot resolve an org from the session's project are denied.
 - No resolver, handler, or arbiter module falls back to a hardcoded org string.
 
+## Per-organisation governance mode
+
+An organisation row can carry an `enforcementMode` override and an `enforcementEffectiveAt` cutoff, set by the admin-only `setOrganizationEnforcementMode` mutation. The effective mode is the stricter of the deployment mode and the org override, so an organisation can tighten governance but never loosen it, and a failed org read falls back to the deployment mode. Callers that hold the org name (the tenancy key) resolve the override through the org's `NAME#<name>` reservation row. See [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md) section 5.3.
+
 ## Admin tier and cross-tenant role assignment (accepted risk)
 
 There is exactly one admin tier today: membership in the single, GLOBAL Cognito `admin` group — it is not org-scoped. Because of this, `assignUserRole` / `removeUserRole` in `backend/src/lambda/user-management-resolver.ts` perform no org reconciliation between the caller and the target user; an admin may assign or remove roles for a user in any organisation. This is permitted by design while admin remains a single global tier, and is pinned by `backend/test/single-global-admin-tier-tripwire.test.ts` (finding 59e5a79c) — introducing an org-scoped admin tier requires revisiting both the test and this accepted risk.

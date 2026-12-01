@@ -131,6 +131,11 @@ jest.mock("../../utils/governance-flag", () => ({
   __esModule: true,
   getGovernanceEnforce: (...args: unknown[]) =>
     mockGetGovernanceEnforce(...args),
+  // The org-aware resolver delegates to the deployment-mode mock here (no org
+  // override in these tests; the override itself is covered in
+  // utils/__tests__/governance-flag-org-mode.test.ts).
+  resolveEnforcementModeForOrgName: (_org: string, env: string) =>
+    mockGetGovernanceEnforce(env),
 }));
 
 // ── Mock the ADR resolver's createADR (the reusable "ADR write fn"; writes to

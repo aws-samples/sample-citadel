@@ -130,6 +130,13 @@ function seedApp(status: string, version: number = 1, orgId: string = "org-1") {
   });
 }
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("registry-agent-record-resolver — status transition events", () => {
   beforeEach(() => {
     resetMockRegistry();

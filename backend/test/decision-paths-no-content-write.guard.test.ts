@@ -142,6 +142,13 @@ const RESOLVER_FILES = [
   "src/lambda/agent-config-resolver.ts",
 ];
 
+// The governance-ledger audit row (see *-ledger-audit tests) is stubbed here
+// so this suite stays focused on its own behaviour.
+jest.mock("../src/utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../src/utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 describe("decision-paths-no-content-write guard", () => {
   describe("Part A: source scan — no updateResource inside APPROVED/REJECTED branches", () => {
     for (const relPath of RESOLVER_FILES) {

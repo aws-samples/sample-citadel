@@ -21,6 +21,15 @@ import {
   getToolConfigRegistry,
   _resetRegistryService,
 } from "../tool-config-resolver";
+import { LedgerWriteError } from "../../utils/governance-ledger-writer";
+
+// Governance-ledger audit row (scope 'registry-approval'): mocked so the
+// call-site contract is asserted without a DynamoDB round trip.
+const mockWriteAuditRow = jest.fn();
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: (...args: unknown[]) => mockWriteAuditRow(...args),
+}));
 
 // ---------------------------------------------------------------------------
 // Stateful registry fake that models real AWS behaviour
@@ -345,6 +354,8 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
     dynamoMock.reset();
     dynamoMock.on(PutCommand).resolves({});
     dynamoMock.on(GetCommand).resolves({});
+    mockWriteAuditRow.mockReset();
+    mockWriteAuditRow.mockResolvedValue("finding-1");
     mockedIsAdmin.mockReturnValue(true);
     mockedGetUserId.mockReturnValue("admin-user-123");
   });
@@ -570,5 +581,71 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
     expect(result!.decidedBy).toBe("admin-user-123");
     expect(result!.decidedAt).toBe("2026-01-15T10:00:00.000Z");
     expect(result!.statusReason).toBe("Looks good");
+  });
+  test("admin approval writes a permit ledger row scoped to the tool's org", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+
+    await updateToolConfigRegistry(
+      { toolId: "tool-001", status: "APPROVED" },
+      "admin-user-123",
+      adminEvent,
+    );
+
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditRow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "registry-approval",
+        decision: "permit",
+        requestingAgent: "registry-approval",
+        targetAgent: "tool-001",
+        orgId: "test-org-a",
+        decidedBy: "admin-user-123",
+      }),
+    );
+  });
+
+  test("admin rejection writes a deny ledger row carrying the reason", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+
+    await updateToolConfigRegistry(
+      {
+        toolId: "tool-001",
+        status: "REJECTED",
+        statusReason: "Policy violation",
+      },
+      "admin-user-123",
+      adminEvent,
+    );
+
+    const row = mockWriteAuditRow.mock.calls[0][0];
+    expect(row.decision).toBe("deny");
+    expect(row.reason).toContain("Policy violation");
+  });
+
+  test("fails the mutation when the ledger write fails (fail-closed)", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+    mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+    await expect(
+      updateToolConfigRegistry(
+        { toolId: "tool-001", status: "APPROVED" },
+        "admin-user-123",
+        adminEvent,
+      ),
+    ).rejects.toThrow(/ledger down/);
+  });
+
+  test("a refused (non-admin) approval writes no ledger row", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+    mockedIsAdmin.mockReturnValue(false);
+
+    await expect(
+      updateToolConfigRegistry(
+        { toolId: "tool-001", status: "APPROVED" },
+        "regular-user-456",
+        nonAdminEvent,
+      ),
+    ).rejects.toThrow();
+    expect(mockWriteAuditRow).not.toHaveBeenCalled();
   });
 });

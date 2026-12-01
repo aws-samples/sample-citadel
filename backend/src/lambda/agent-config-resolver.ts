@@ -37,7 +37,10 @@ import {
   hydrateInvocationExternalId,
   redactInvocationExternalIdFromConfig,
 } from "../utils/invocation-external-id";
-import { getGovernanceEnforce } from "../utils/governance-flag";
+import {
+  getGovernanceEnforce,
+  resolveEnforcementModeForOrgName,
+} from "../utils/governance-flag";
 import { publishEvent } from "../utils/events";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
@@ -967,7 +970,13 @@ async function enforceImportActivationGate(
     return;
   }
 
-  const mode = await getGovernanceEnforce(process.env.ENVIRONMENT || "unknown");
+  // Deployment mode, tightened by the record's organisation override when
+  // the record carries an org (an org read failure yields the deployment
+  // mode).
+  const gateEnv = process.env.ENVIRONMENT || "unknown";
+  const mode = orgId
+    ? await resolveEnforcementModeForOrgName(orgId, gateEnv)
+    : await getGovernanceEnforce(gateEnv);
   if (mode === "strict") {
     throw new Error(
       `Activation blocked: governance attestation pending for imported agent ${agentId}`,

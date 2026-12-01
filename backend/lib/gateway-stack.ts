@@ -113,6 +113,11 @@ export class GatewayStack extends cdk.Stack {
         AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
         // Tag-policy enforcement: reads the caller's organisation policy row.
         ORGANIZATIONS_TABLE: props.organisationTable.tableName,
+        // publishApp writes an 'app-publish-approval' ledger row.
+        // Deterministic name: the table is ArbiterStack-owned, which is
+        // instantiated after this stack (a construct reference would be a
+        // cyclic stack dependency).
+        GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
       },
       timeout: cdk.Duration.seconds(120),
       logGroup: new logs.LogGroup(this, "AppPublishHandlerLogs", {
@@ -141,6 +146,17 @@ export class GatewayStack extends cdk.Stack {
     // appsTable read/write to all three Lambdas
     props.appsTable.grantReadWriteData(this.authorizerFunction);
     props.appsTable.grantReadWriteData(this.publishHandler);
+    // Ledger audit row for publishApp. Explicit PutItem-only statement by
+    // deterministic ARN, deliberately NOT grantWriteData (append-only table).
+    this.publishHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [
+          `arn:aws:dynamodb:${this.region}:${this.account}:table/citadel-governance-ledger-${props.environment}`,
+        ],
+      }),
+    );
     props.appsTable.grantReadWriteData(this.metricsHandler);
 
     // eventBus put events to publish handler

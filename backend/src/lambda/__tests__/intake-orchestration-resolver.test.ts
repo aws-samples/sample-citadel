@@ -32,6 +32,13 @@ jest.mock("../workflow-resolver", () => ({
   publishWorkflow: jest.fn(),
   importBlueprint: jest.fn(),
 }));
+// Governance-ledger audit row (scope 'intake-privileged-mutation'): mocked so
+// the call-site contract is asserted without a DynamoDB round trip.
+const mockWriteAuditRow = jest.fn();
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: (...args: unknown[]) => mockWriteAuditRow(...args),
+}));
 jest.mock("../ensure-agent-config-rows", () => ({
   // Real extractor (pure) + mocked healer so wiring order is observable.
   extractAgentIdsFromDefinition: jest.requireActual(
@@ -55,6 +62,7 @@ import {
   importBlueprint,
 } from "../workflow-resolver";
 import { ensureAgentConfigRows } from "../ensure-agent-config-rows";
+import { LedgerWriteError } from "../../utils/governance-ledger-writer";
 import { handler } from "../intake-orchestration-resolver";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -179,6 +187,8 @@ describe("intake-orchestration-resolver", () => {
     // No stray fallback lookups succeed unless a test wires them explicitly.
     cognitoMock.on(AdminGetUserCommand).resolves({ UserAttributes: [] });
     jest.clearAllMocks();
+    mockWriteAuditRow.mockReset();
+    mockWriteAuditRow.mockResolvedValue("finding-1");
     // Healing is a no-op unless a test asserts on it explicitly.
     ensureAgentConfigRowsMock.mockResolvedValue({
       ensured: [],
@@ -1512,6 +1522,291 @@ describe("intake-orchestration-resolver", () => {
       );
 
       expect(result).toMatchObject({ workflowId: "wf-new" });
+    });
+  });
+  // ─── governance-ledger audit rows (intake-privileged-mutation) ───────
+
+  describe("ledger audit rows for the consent-gated mutations", () => {
+    const APP_ID = "rec123456789";
+    const BLUEPRINT_ID = "wf-bp-1";
+    const DEFINITION = { version: "1.0.0", nodes: [], edges: [] };
+
+    function expectRow(fieldName: string): Record<string, unknown> {
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      const row = mockWriteAuditRow.mock.calls[0][0];
+      expect(row).toMatchObject({
+        scope: "intake-privileged-mutation",
+        decision: "permit",
+        requestingAgent: "intake",
+        targetAgent: fieldName,
+        workflowId: SESSION_ID,
+        orgId: ORG_ID,
+        decidedBy: IAM_IDENTITY.userArn,
+      });
+      return row;
+    }
+
+    function mockOrgOwnedRows(): void {
+      ddbMock
+        .on(GetCommand, {
+          TableName: "citadel-apps-test",
+          Key: { appId: APP_ID },
+        })
+        .resolves({ Item: { appId: APP_ID, orgId: ORG_ID } });
+      ddbMock
+        .on(GetCommand, {
+          TableName: "citadel-workflows-test",
+          Key: { workflowId: BLUEPRINT_ID },
+        })
+        .resolves({ Item: { workflowId: BLUEPRINT_ID, orgId: ORG_ID } });
+    }
+
+    function mockHappyBlueprint(): void {
+      createWorkflowMock.mockResolvedValueOnce({
+        workflowId: "wf-1",
+        status: "DRAFT",
+      });
+      publishWorkflowMock.mockResolvedValueOnce({
+        workflowId: "wf-1",
+        status: "PUBLISHED",
+      });
+      ddbMock
+        .on(QueryCommand, {
+          TableName: "citadel-workflows-test",
+          IndexName: "OrgStatusIndex",
+        })
+        .resolves({ Items: [] });
+    }
+
+    // intakeActivateProjectAgents -------------------------------------
+
+    test("intakeActivateProjectAgents writes a row for the session org after activating agents", async () => {
+      mockSessionLinkage();
+      activateMock.mockResolvedValueOnce({
+        activated: ["agent-a"],
+        failed: [],
+        alreadyActive: [],
+      });
+
+      await invoke(
+        makeEvent("intakeActivateProjectAgents", { sessionId: SESSION_ID }),
+      );
+
+      expectRow("intakeActivateProjectAgents");
+    });
+
+    test("intakeActivateProjectAgents fails closed when the ledger write fails", async () => {
+      mockSessionLinkage();
+      activateMock.mockResolvedValueOnce({
+        activated: ["agent-a"],
+        failed: [],
+        alreadyActive: [],
+      });
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(
+        invoke(
+          makeEvent("intakeActivateProjectAgents", { sessionId: SESSION_ID }),
+        ),
+      ).rejects.toThrow(/ledger down/);
+    });
+
+    test("intakeActivateProjectAgents writes no row when nothing was activated (matchedBy null)", async () => {
+      mockSessionLinkage();
+      activateMock.mockResolvedValue({
+        activated: [],
+        failed: [],
+        alreadyActive: [],
+      });
+
+      await invoke(
+        makeEvent("intakeActivateProjectAgents", { sessionId: SESSION_ID }),
+      );
+
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    // intakeCreateApp -------------------------------------------------
+
+    test("intakeCreateApp writes a row for the session org after creating the app", async () => {
+      mockSessionLinkage();
+      createAppMock.mockResolvedValueOnce({ appId: APP_ID, name: "My App" });
+
+      await invoke(
+        makeEvent("intakeCreateApp", { sessionId: SESSION_ID, name: "My App" }),
+      );
+
+      const row = expectRow("intakeCreateApp");
+      expect(String(row.reason)).toContain(APP_ID);
+    });
+
+    test("intakeCreateApp fails closed when the ledger write fails", async () => {
+      mockSessionLinkage();
+      createAppMock.mockResolvedValueOnce({ appId: APP_ID, name: "My App" });
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(
+        invoke(
+          makeEvent("intakeCreateApp", {
+            sessionId: SESSION_ID,
+            name: "My App",
+          }),
+        ),
+      ).rejects.toThrow(/ledger down/);
+    });
+
+    test("intakeCreateApp records the idempotent re-return of an existing app (a retry after a failed ledger write must not leave the app unaudited)", async () => {
+      mockSessionLinkage();
+      findAppBySourceProjectIdMock.mockResolvedValueOnce({
+        appId: APP_ID,
+        name: "My App",
+      } as never);
+
+      await invoke(
+        makeEvent("intakeCreateApp", { sessionId: SESSION_ID, name: "My App" }),
+      );
+
+      expect(createAppMock).not.toHaveBeenCalled();
+      expectRow("intakeCreateApp");
+    });
+
+    test("intakeCreateApp writes no row when the org cannot be resolved", async () => {
+      mockSessionLinkage({ project: null });
+
+      await expect(
+        invoke(
+          makeEvent("intakeCreateApp", {
+            sessionId: SESSION_ID,
+            name: "My App",
+          }),
+        ),
+      ).rejects.toThrow();
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    // intakeCreateBlueprint -------------------------------------------
+
+    test("intakeCreateBlueprint writes a row for the session org after the blueprint is published", async () => {
+      mockSessionLinkage();
+      mockHappyBlueprint();
+
+      await invoke(
+        makeEvent("intakeCreateBlueprint", {
+          sessionId: SESSION_ID,
+          name: "BP",
+          definition: DEFINITION,
+        }),
+      );
+
+      const row = expectRow("intakeCreateBlueprint");
+      expect(String(row.reason)).toContain("wf-1");
+    });
+
+    test("intakeCreateBlueprint fails closed when the ledger write fails", async () => {
+      mockSessionLinkage();
+      mockHappyBlueprint();
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(
+        invoke(
+          makeEvent("intakeCreateBlueprint", {
+            sessionId: SESSION_ID,
+            name: "BP",
+            definition: DEFINITION,
+          }),
+        ),
+      ).rejects.toThrow(/ledger down/);
+    });
+
+    test("intakeCreateBlueprint writes no row when publishing fails (VALIDATION_FAILED)", async () => {
+      mockSessionLinkage();
+      createWorkflowMock.mockResolvedValueOnce({
+        workflowId: "wf-1",
+        status: "DRAFT",
+      });
+      publishWorkflowMock.mockRejectedValueOnce(new Error("Validation failed"));
+      ddbMock
+        .on(QueryCommand, {
+          TableName: "citadel-workflows-test",
+          IndexName: "OrgStatusIndex",
+        })
+        .resolves({ Items: [] });
+      ddbMock.on(DeleteCommand).resolves({});
+
+      const result = await invoke(
+        makeEvent("intakeCreateBlueprint", {
+          sessionId: SESSION_ID,
+          name: "BP",
+          definition: DEFINITION,
+        }),
+      );
+
+      expect(result).toMatchObject({ ok: false });
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    // intakeImportBlueprintToApp --------------------------------------
+
+    test("intakeImportBlueprintToApp writes a row for the session org after the import", async () => {
+      mockSessionLinkage();
+      mockOrgOwnedRows();
+      importBlueprintMock.mockResolvedValueOnce({
+        workflowId: "wf-new",
+        status: "DRAFT",
+      });
+
+      await invoke(
+        makeEvent("intakeImportBlueprintToApp", {
+          sessionId: SESSION_ID,
+          blueprintId: BLUEPRINT_ID,
+          appId: APP_ID,
+        }),
+      );
+
+      const row = expectRow("intakeImportBlueprintToApp");
+      expect(String(row.reason)).toContain(APP_ID);
+      expect(String(row.reason)).toContain(BLUEPRINT_ID);
+    });
+
+    test("intakeImportBlueprintToApp fails closed when the ledger write fails", async () => {
+      mockSessionLinkage();
+      mockOrgOwnedRows();
+      importBlueprintMock.mockResolvedValueOnce({
+        workflowId: "wf-new",
+        status: "DRAFT",
+      });
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(
+        invoke(
+          makeEvent("intakeImportBlueprintToApp", {
+            sessionId: SESSION_ID,
+            blueprintId: BLUEPRINT_ID,
+            appId: APP_ID,
+          }),
+        ),
+      ).rejects.toThrow(/ledger down/);
+    });
+
+    test("intakeImportBlueprintToApp writes no row when the app belongs to another org", async () => {
+      mockSessionLinkage();
+      ddbMock
+        .on(GetCommand, {
+          TableName: "citadel-apps-test",
+          Key: { appId: APP_ID },
+        })
+        .resolves({ Item: { appId: APP_ID, orgId: "org-other" } });
+
+      await expect(
+        invoke(
+          makeEvent("intakeImportBlueprintToApp", {
+            sessionId: SESSION_ID,
+            blueprintId: BLUEPRINT_ID,
+            appId: APP_ID,
+          }),
+        ),
+      ).rejects.toThrow(/different organization/);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
     });
   });
 });

@@ -1902,6 +1902,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "gate). See ADDITION_ALLOWLIST entry " +
       "AgenticAIApiOnAppStatusChangeSubscriptionAuthorizerResolver27AF0234.",
   },
+  {
+    logicalId: "Mutation.setOrganizationEnforcementMode",
+    justification:
+      "Decision 5e1498bc: see ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1.",
+  },
 ];
 
 /**
@@ -2352,6 +2358,13 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "CIT-253: Subscription.onAppStatusChange resolver in " +
       "citadel-backend-dev.",
   },
+  {
+    logicalId: "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1",
+    justification:
+      "Decision 5e1498bc: per-organisation governance enforcement mode — " +
+      "Mutation.setOrganizationEnforcementMode resolver on the existing " +
+      "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
+  },
 ];
 
 /**
@@ -2628,6 +2641,22 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
+      ],
+      conditionKeys: [],
+    },
+    // Governance-ledger audit row for app approve/reject decisions
+    // (updateApp -> writeAuditRow, scope 'registry-approval'). Deliberately
+    // NEW privilege on this role, not a move: a single conditional PutItem
+    // on the append-only citadel-governance-ledger-<env> table, referenced
+    // by deterministic ARN because ArbiterStack (table owner) is
+    // instantiated after RegistryStack. No read, update or delete on the
+    // ledger. 000000000000/us-west-2 are rail 6's normalized sandbox
+    // account/region; confirmed via the actual rail 6 diff, not hand-typed.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:PutItem"],
+      resources: [
+        "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-governance-ledger-dev",
       ],
       conditionKeys: [],
     },

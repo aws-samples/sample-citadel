@@ -38,9 +38,27 @@
  *
  * Cache TTL defaults to 60 seconds (process-local, per-Lambda-container),
  * overridable via the GOVERNANCE_FLAG_CACHE_TTL_SECONDS env variable.
+ *
+ * PER-ORGANISATION OVERRIDE (slice 1). An organisation row may carry
+ * `enforcementMode` and `enforcementEffectiveAt` (set by the admin-only
+ * `setOrganizationEnforcementMode` mutation). The override can only TIGHTEN
+ * the deployment mode: `effectiveEnforcementMode` returns the stricter of
+ * the two (permissive < shadow < strict), and
+ * `effectiveGrandfatheringCutoff` returns the earliest non-null cutoff.
+ * `resolveEnforcementModeForOrg` / `resolveEnforcementModeForOrgName` /
+ * `resolveEffectiveAtForOrg` read the org row through a 60 s per-org cache.
+ * ANY failure reading the org (missing table env, DynamoDB error, missing
+ * or non-org row, out-of-allowlist value) yields the deployment value, the
+ * floor, so an org read can never weaken enforcement. A failed read is
+ * retried after FAILURE_RETRY_TTL_SECONDS. Mirrors
+ * `effective_enforcement_mode` / `effective_grandfathering_cutoff` in
+ * arbiter/governance/hierarchy.py; both are pinned to
+ * backend/test/fixtures/governance-org-mode-parity.json.
  */
 
 import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { emitMetrics } from "./emf";
 import { EFFECTIVE_AT_UNRESOLVED } from "./is-grandfathered";
 
@@ -239,8 +257,222 @@ export async function getGovernanceEffectiveAt(
   return (await getOrRefresh(env)).effectiveAt;
 }
 
+// ---------------------------------------------------------------------------
+// Per-organisation override (can only tighten the deployment mode)
+// ---------------------------------------------------------------------------
+
+const ENFORCE_RANK: Record<GovernanceEnforce, number> = {
+  permissive: 0,
+  shadow: 1,
+  strict: 2,
+};
+
+/** Retry delay after a failed org read; same floor as the SSM failure retry. */
+export const ORG_FAILURE_RETRY_TTL_SECONDS = FAILURE_RETRY_TTL_SECONDS;
+
+/**
+ * The stricter of the deployment mode and an org override
+ * (permissive < shadow < strict). A null, undefined or out-of-allowlist
+ * override leaves the deployment mode unchanged. Pure; no I/O.
+ */
+export function effectiveEnforcementMode(
+  deployment: GovernanceEnforce,
+  orgOverride: string | null | undefined,
+): GovernanceEnforce {
+  if (!isValidEnforce(orgOverride ?? null)) return deployment;
+  const override = orgOverride as GovernanceEnforce;
+  return ENFORCE_RANK[override] > ENFORCE_RANK[deployment]
+    ? override
+    : deployment;
+}
+
+const ISO_CUTOFF_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function isIsoCutoff(v: string | null | undefined): v is string {
+  return (
+    typeof v === "string" &&
+    ISO_CUTOFF_RE.test(v) &&
+    !Number.isNaN(Date.parse(v))
+  );
+}
+
+/**
+ * The effective grandfathering cutoff: the earliest non-null of the
+ * deployment and org cutoffs. An earlier cutoff grandfathers fewer
+ * subjects, so the org can only tighten. An empty or malformed org cutoff
+ * counts as null. An unresolved deployment cutoff stays unresolved (an
+ * unreadable cutoff never grandfathers everyone). Pure; no I/O.
+ */
+export function effectiveGrandfatheringCutoff(
+  deployment: string | null,
+  orgCutoff: string | null | undefined,
+): string | null {
+  if (deployment === EFFECTIVE_AT_UNRESOLVED) return deployment;
+  const dep = deployment === "" ? null : deployment;
+  const org = isIsoCutoff(orgCutoff) ? orgCutoff : null;
+  if (dep === null) return org;
+  if (org === null) return dep;
+  return Date.parse(org) < Date.parse(dep) ? org : dep;
+}
+
+interface OrgOverrideEntry {
+  mode: GovernanceEnforce | null;
+  effectiveAt: string | null;
+  loadedAt: number;
+  /** True when the org read failed; the entry then holds no override. */
+  failed: boolean;
+}
+
+const orgCache: Map<string, OrgOverrideEntry> = new Map();
+
+let _doc: DynamoDBDocumentClient | null = null;
+function orgDoc(): DynamoDBDocumentClient {
+  if (!_doc) _doc = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  return _doc;
+}
+
+function orgEntry(
+  mode: GovernanceEnforce | null,
+  effectiveAt: string | null,
+  failed: boolean,
+): OrgOverrideEntry {
+  return { mode, effectiveAt, loadedAt: Date.now(), failed };
+}
+
+async function readOrgRow(
+  orgId: string,
+): Promise<Record<string, unknown> | undefined> {
+  const table = process.env.ORGANIZATIONS_TABLE;
+  if (!table) throw new Error("ORGANIZATIONS_TABLE is not set");
+  const resp = await orgDoc().send(
+    new GetCommand({ TableName: table, Key: { orgId } }),
+  );
+  return resp.Item as Record<string, unknown> | undefined;
+}
+
+async function loadOrgOverride(orgId: string): Promise<OrgOverrideEntry> {
+  try {
+    const item = await readOrgRow(orgId);
+    // A reservation, tombstone or policy row shares the table but is not an
+    // organisation row: it never carries an override.
+    if (!item || item.itemType !== undefined) {
+      return orgEntry(null, null, false);
+    }
+    const mode = isValidEnforce((item.enforcementMode as string) ?? null)
+      ? (item.enforcementMode as GovernanceEnforce)
+      : null;
+    const at = item.enforcementEffectiveAt;
+    return orgEntry(
+      mode,
+      isIsoCutoff(at as string) ? (at as string) : null,
+      false,
+    );
+  } catch (err) {
+    console.warn(
+      `governance-flag: org override read failed for org="${orgId}"; using the deployment value; retrying in ${ORG_FAILURE_RETRY_TTL_SECONDS}s.`,
+      err,
+    );
+    return orgEntry(null, null, true);
+  }
+}
+
+async function loadOrgOverrideByName(name: string): Promise<OrgOverrideEntry> {
+  try {
+    const reservation = (await readOrgRow(`NAME#${name}`)) as
+      { itemType?: string; reservedOrgId?: unknown } | undefined;
+    // A tombstoned or unknown name has no live organisation.
+    if (
+      reservation?.itemType !== "name_reservation" ||
+      typeof reservation.reservedOrgId !== "string" ||
+      reservation.reservedOrgId === ""
+    ) {
+      return orgEntry(null, null, false);
+    }
+    return await getOrgOverride(reservation.reservedOrgId);
+  } catch (err) {
+    console.warn(
+      `governance-flag: org name lookup failed for name="${name}"; using the deployment value; retrying in ${ORG_FAILURE_RETRY_TTL_SECONDS}s.`,
+      err,
+    );
+    return orgEntry(null, null, true);
+  }
+}
+
+async function cachedOrgOverride(
+  key: string,
+  load: () => Promise<OrgOverrideEntry>,
+): Promise<OrgOverrideEntry> {
+  const existing = orgCache.get(key);
+  if (existing) {
+    const ttl = existing.failed
+      ? Math.min(cacheTtlMs(), ORG_FAILURE_RETRY_TTL_SECONDS * 1000)
+      : cacheTtlMs();
+    if (Date.now() - existing.loadedAt < ttl) return existing;
+  }
+  const fresh = await load();
+  orgCache.set(key, fresh);
+  return fresh;
+}
+
+function getOrgOverride(orgId: string): Promise<OrgOverrideEntry> {
+  return cachedOrgOverride(`id:${orgId}`, () => loadOrgOverride(orgId));
+}
+
+function defaultEnv(): string {
+  return process.env.ENVIRONMENT || "unknown";
+}
+
+/**
+ * Enforcement mode for the organisation with this UUID: the stricter of the
+ * deployment mode and the org's override. Never throws on an org read
+ * failure (yields the deployment mode).
+ */
+export async function resolveEnforcementModeForOrg(
+  orgId: string,
+  env: string = defaultEnv(),
+): Promise<GovernanceEnforce> {
+  const deployment = await getGovernanceEnforce(env);
+  // Nothing can tighten strict, so skip the org read.
+  if (deployment === "strict") return deployment;
+  const entry = await getOrgOverride(orgId);
+  return effectiveEnforcementMode(deployment, entry.mode);
+}
+
+/**
+ * Same as `resolveEnforcementModeForOrg` for callers that hold the org NAME
+ * (the `custom:organization` claim, the tenancy key). The name is mapped to
+ * the org UUID through its `NAME#<name>` reservation row.
+ */
+export async function resolveEnforcementModeForOrgName(
+  orgName: string,
+  env: string = defaultEnv(),
+): Promise<GovernanceEnforce> {
+  const deployment = await getGovernanceEnforce(env);
+  if (deployment === "strict") return deployment;
+  const entry = await cachedOrgOverride(`name:${orgName}`, () =>
+    loadOrgOverrideByName(orgName),
+  );
+  return effectiveEnforcementMode(deployment, entry.mode);
+}
+
+/**
+ * Grandfathering cutoff for the organisation with this UUID: the earliest
+ * non-null of the deployment and org cutoffs.
+ */
+export async function resolveEffectiveAtForOrg(
+  orgId: string,
+  env: string = defaultEnv(),
+): Promise<string | null> {
+  const deployment = await getGovernanceEffectiveAt(env);
+  const entry = await getOrgOverride(orgId);
+  return effectiveGrandfatheringCutoff(deployment, entry.effectiveAt);
+}
+
 /** Test-only: reset the internal cache. Do not call from production code. */
 export function __resetGovernanceFlagCacheForTest(): void {
   cache.clear();
+  orgCache.clear();
   _client = null;
+  _doc = null;
 }
