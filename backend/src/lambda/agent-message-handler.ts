@@ -154,7 +154,7 @@ async function resolveImportRegistry(
         msg: "import-dispatch: cross-account invoke-role assume failed; not falling back to handler identity",
         agentId,
         protocol: invocation.protocol,
-        error: message,
+        ...describeError(error),
       }),
     );
     throw new Error(
@@ -182,6 +182,37 @@ async function resolveImportRegistry(
 /** True only when the agent-import dispatcher is explicitly enabled. */
 export function isImportEnabled(): boolean {
   return process.env.IMPORT_ENABLED === "true";
+}
+
+/**
+ * Log-safe description of a caught error: name, string code and HTTP status
+ * only. Error messages, stacks and response bodies are never logged because
+ * they can echo the customer's prompt, the agent's response or tool payloads.
+ */
+function describeError(error: unknown): {
+  errorName: string;
+  errorCode?: string;
+  httpStatusCode?: number;
+} {
+  if (error === null || typeof error !== "object") {
+    return { errorName: typeof error };
+  }
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  };
+  const status = candidate.$metadata?.httpStatusCode;
+  return {
+    errorName:
+      typeof candidate.name === "string"
+        ? candidate.name.slice(0, 100)
+        : "UnknownError",
+    ...(typeof candidate.code === "string" && {
+      errorCode: candidate.code.slice(0, 100),
+    }),
+    ...(typeof status === "number" && { httpStatusCode: status }),
+  };
 }
 
 export function _resetCaches(): void {
@@ -255,7 +286,10 @@ export async function getAgentConfig(
 
     return config;
   } catch (error) {
-    console.error("Failed to get agent config:", { agentId, error });
+    console.error("Failed to get agent config:", {
+      agentId,
+      ...describeError(error),
+    });
     throw error;
   }
 }
@@ -315,11 +349,13 @@ async function sendMessageToAgentCore(
         Object.keys(sessionAttributes).length > 0 && { sessionAttributes }),
     });
 
+    // Sizes only: the payload carries the customer's prompt.
+    const payloadBytes = Buffer.byteLength(payload, "utf-8");
     console.log("Invoking AgentCore:", {
       agentRuntimeArn: config.agentRuntimeArn,
       sessionId: sessionId,
       region: region,
-      payload: payload,
+      payloadBytes,
     });
 
     const command = new InvokeAgentRuntimeCommand({
@@ -352,6 +388,8 @@ async function sendMessageToAgentCore(
         response.contentType.includes("text/event-stream")
       ) {
         console.log("Processing streaming response...");
+        let streamChunkCount = 0;
+        let streamBytes = 0;
 
         // Read the stream
         const chunks: string[] = [];
@@ -366,12 +404,19 @@ async function sendMessageToAgentCore(
           if (chunk) {
             const chunkStr = Buffer.from(chunk).toString("utf-8");
             chunks.push(chunkStr);
+            streamChunkCount += 1;
+            streamBytes += chunk.byteLength;
           }
         }
         streamEndAtMs = Date.now();
 
         const fullResponse = chunks.join("");
-        console.log("Raw stream response:", fullResponse);
+        console.log("AgentCore stream consumed:", {
+          sessionId,
+          chunkCount: streamChunkCount,
+          streamBytes,
+          streamMs: streamEndAtMs - invokeStartMs,
+        });
 
         // Parse event-stream format
         const lines = fullResponse.split("\n");
@@ -422,11 +467,12 @@ async function sendMessageToAgentCore(
       responseText = "Agent processing completed (no response text)";
     }
 
-    console.log(
-      "Agent response:",
-      responseText.substring(0, 200) + (responseText.length > 200 ? "..." : ""),
-    );
-    console.log("AgentCore invocation completed successfully");
+    console.log("AgentCore invocation completed successfully", {
+      sessionId,
+      requestId: response.$metadata?.requestId,
+      responseChars: responseText.length,
+      durationMs: (streamEndAtMs ?? Date.now()) - invokeStartMs,
+    });
 
     // Wave 0 baseline metrics — one EMF flush per completed turn. sessionId
     // and requestId are high-cardinality, so they ride as properties (log
@@ -459,7 +505,10 @@ async function sendMessageToAgentCore(
 
     return responseText;
   } catch (error) {
-    console.error("Failed to send message to AgentCore:", error);
+    console.error("Failed to send message to AgentCore:", {
+      sessionId,
+      ...describeError(error),
+    });
     throw error;
   }
 }
@@ -612,7 +661,22 @@ async function triggerAppSyncMutation(
   const result = await response.json();
 
   if (!response.ok || result.errors) {
-    console.error("AppSync mutation failed:", result);
+    // AppSync error messages can echo the mutation input (the message text),
+    // so log only the HTTP status and the GraphQL error types.
+    const graphqlErrors: Array<{ errorType?: unknown }> = Array.isArray(
+      result?.errors,
+    )
+      ? result.errors
+      : [];
+    const errorTypes = graphqlErrors
+      .map((e) => (typeof e?.errorType === "string" ? e.errorType : "unknown"))
+      .slice(0, 10);
+    console.error("AppSync mutation failed:", {
+      messageId: messageRecord.id,
+      httpStatus: response.status,
+      errorCount: graphqlErrors.length,
+      errorTypes,
+    });
     throw new Error(
       `AppSync mutation failed: ${JSON.stringify(result.errors)}`,
     );
@@ -709,7 +773,7 @@ async function dispatchImportedInvocation(
         level: "warn",
         msg: "import-dispatch: registry read failed; falling back to legacy AgentCore path",
         agentId,
-        error: error instanceof Error ? error.message : String(error),
+        ...describeError(error),
       }),
     );
     return false;
@@ -781,7 +845,7 @@ async function dispatchImportedInvocation(
           msg: "import-dispatch: unknown invocation protocol; not falling back to legacy path",
           agentId,
           protocol: invocation.protocol,
-          error: error.message,
+          ...describeError(error),
         }),
       );
     }
@@ -866,7 +930,13 @@ export const handler = async (
 ): Promise<void> => {
   // Wave 0 metric anchor: handler start (HandlerOverhead_ms = this → invoke start).
   const handlerStartMs = Date.now();
-  console.log("Received event:", JSON.stringify(event, null, 2));
+  // Outcome of this invocation, logged once on exit. Ids, sizes and timings
+  // only: the event carries the customer's message and metadata.
+  let outcome = "error";
+  const incomingMessage = event.detail?.message;
+  const messageChars =
+    typeof incomingMessage === "string" ? incomingMessage.length : 0;
+  const hasMetadata = event.detail?.metadata !== undefined;
 
   // Consumer parse+annotate (design §"Annotation-key contract"): no-op-safe
   // when event.detail carries no traceContext (property-tested).
@@ -882,6 +952,8 @@ export const handler = async (
       projectId: event.detail?.projectId,
       agentId: event.detail?.agentId,
       messageId: event.detail?.messageId,
+      messageChars,
+      hasMetadata,
       ...logFields(carried),
     }),
   );
@@ -931,12 +1003,16 @@ export const handler = async (
             metadata,
           )
         ) {
+          outcome = "imported-responded";
           return;
         }
 
         // Get agent configuration from SSM
         const agentConfig = await getAgentConfig(agentId);
-        console.log(`Retrieved agent config:`, agentConfig);
+        console.log("Retrieved agent config:", {
+          agentId,
+          agentRuntimeArn: agentConfig.agentRuntimeArn,
+        });
 
         // ── Derive the project's organization SERVER-SIDE ────────────────────
         // The org is read from the projects table (the same row
@@ -969,6 +1045,7 @@ export const handler = async (
             metadata,
           );
           await triggerAppSyncMutation(errorRecord);
+          outcome = "missing-project-org";
           return;
         }
 
@@ -985,12 +1062,9 @@ export const handler = async (
           ...(metadata && { metadata }),
         };
 
-        console.log(
-          "Session attributes:",
-          JSON.stringify(sessionAttributes, null, 2),
-        );
-        console.log("Metadata type:", typeof metadata);
-        console.log("Metadata value:", metadata);
+        // Keys only: values include the client-supplied metadata.
+        const sessionAttributeKeys = Object.keys(sessionAttributes);
+        console.log("Session attributes:", { keys: sessionAttributeKeys });
 
         // Send progress update to frontend (agent is thinking)
         await sendProgressUpdate(
@@ -1009,7 +1083,10 @@ export const handler = async (
           { handlerStartMs },
         );
 
-        console.log("Successfully received response from agent", { agentId });
+        console.log("Successfully received response from agent", {
+          agentId,
+          responseChars: agentResponse.length,
+        });
 
         // Store agent response in DynamoDB
         const responseRecord = await storeAgentResponse(
@@ -1026,8 +1103,14 @@ export const handler = async (
         console.log(
           `Successfully processed message for agent ${agentId} for project ${projectId}`,
         );
+        outcome = "responded";
       } catch (error: unknown) {
-        console.error("Error processing message:", error);
+        console.error("Error processing message:", {
+          projectId,
+          agentId,
+          messageId,
+          ...describeError(error),
+        });
 
         // Store error as agent response so frontend gets notified
         try {
@@ -1041,13 +1124,31 @@ export const handler = async (
           );
           await triggerAppSyncMutation(errorRecord);
         } catch (notifyError) {
-          console.error("Failed to notify frontend of error:", notifyError);
+          console.error("Failed to notify frontend of error:", {
+            projectId,
+            agentId,
+            messageId,
+            ...describeError(notifyError),
+          });
         }
       }
     },
   ); // end idempotency guard
 
   if (!executed) {
+    outcome = "duplicate";
     console.log("Skipping duplicate event:", idempotencyKey);
   }
+
+  console.log(
+    JSON.stringify({
+      level: "info",
+      message: "agent-message-handler completed",
+      projectId: event.detail?.projectId,
+      agentId: event.detail?.agentId,
+      messageId: event.detail?.messageId,
+      outcome,
+      durationMs: Date.now() - handlerStartMs,
+    }),
+  );
 };

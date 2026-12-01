@@ -102,8 +102,6 @@ export function findFullEventLogging(
  * resolver here is a bug; use summarizeAppSyncEvent instead.
  */
 const FULL_EVENT_LOGGING_ALLOWLIST: Record<string, string> = {
-  "agent-message-handler.ts":
-    "EventBridge message.sent_to_agent; no caller JWT",
   "app-component-registration-handler.ts": "EventBridge fabrication event",
   "chatter-publisher.ts": "EventBridge event; no caller JWT",
   "design-progress-notifier.ts": "EventBridge design.progress.updated",
