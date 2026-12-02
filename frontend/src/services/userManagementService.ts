@@ -89,6 +89,16 @@ const LIST_ORGANIZATIONS = `
   }
 `;
 
+// Admin-only. Reading the id mints it on first use (write-once, converges on
+// one value), so this doubles as the "issue" call. It is a separate query, not
+// a selection on LIST_ORGANIZATIONS: that list is also read by non-admins and
+// would mint an id for every organisation.
+const ORGANIZATION_EXTERNAL_ID = `
+  query OrganizationExternalId($orgId: String!) {
+    organizationExternalId(orgId: $orgId)
+  }
+`;
+
 const ADMIN_RESET_USER_PASSWORD = `
   mutation AdminResetUserPassword($userId: String!) {
     adminResetUserPassword(userId: $userId) {
@@ -188,6 +198,11 @@ export interface Organization {
    * kept when the override is later loosened or cleared.
    */
   enforcementEffectiveAt?: string | null;
+  /**
+   * The organisation's STS external id. Admin-only on the server and never
+   * selected by listOrganizations; present only after issueOrganizationExternalId.
+   */
+  externalId?: string | null;
 }
 
 export interface AdminCreateUserInput {
@@ -393,6 +408,28 @@ export const userManagementService = {
       return response.setOrganizationEnforcementMode;
     } catch (error: unknown) {
       console.error('Error setting organization enforcement mode:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Issue (or read back) the organisation's STS external id. Admin only. The
+   * server mints the id on first read and returns the same value afterwards, so
+   * calling this twice is safe. The id is never logged.
+   */
+  async issueOrganizationExternalId(orgId: string): Promise<string> {
+    try {
+      const response = await serverService.query<{ organizationExternalId: string | null }>(
+        ORGANIZATION_EXTERNAL_ID,
+        { orgId }
+      );
+      const externalId = response.organizationExternalId;
+      if (!externalId) {
+        throw new Error('No external id was returned');
+      }
+      return externalId;
+    } catch (error: unknown) {
+      console.error('Error issuing organization external id:', error);
       throw error;
     }
   },

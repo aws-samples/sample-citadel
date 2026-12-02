@@ -37,6 +37,7 @@ import { useOrganization } from '../contexts/OrganizationContext';
 import { PageContainer } from '../components/PageContainer';
 import { TagPolicyEditor } from '../components/TagPolicyEditor';
 import { OrgEnforcementModeControl } from '../components/governance/OrgEnforcementModeControl';
+import { OrgExternalIdControl } from '../components/governance/OrgExternalIdControl';
 import { useGovernanceMode } from '../hooks/useGovernanceMode';
 
 export function Team() {
@@ -1347,6 +1348,7 @@ export function Team() {
                         deploymentMode={governanceMode?.enforce}
                         onChanged={handleOrgEnforcementModeChanged}
                       />
+                      <OrgExternalIdControl org={org} isAdmin={isAdmin} />
                     </Card>
                   ))
                 ) : (

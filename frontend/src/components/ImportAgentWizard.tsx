@@ -175,6 +175,62 @@ const confidenceClass = (level: string): string => {
   }
 };
 
+// The organisation's STS external id, read-only. Citadel presents it on every
+// cross-account role hop, so it is never a wizard input: an admin issues it in
+// Team > Organisations, and the role's trust policy needs an sts:ExternalId
+// condition on it. Only an admin can read the id, so everyone else sees where
+// to ask for it. Masked by default and never logged.
+function OrgExternalIdReadOnly({
+  inputId,
+  externalId,
+  roleLabel,
+}: {
+  inputId: string;
+  externalId: string | null;
+  roleLabel: string;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const guidance = `Citadel presents the organisation's external id when it assumes the ${roleLabel}. Add it as the sts:ExternalId condition of the role's trust policy (see docs/AGENT_IMPORT.md).`;
+
+  if (!externalId) {
+    return (
+      <div className="flex flex-col gap-2">
+        <span className="text-sm font-medium">Organisation external ID</span>
+        <p
+          className="text-xs text-muted-foreground"
+          data-testid="org-external-id-unavailable"
+        >
+          An administrator issues it in Team &gt; Organisations. {guidance}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <Label htmlFor={inputId}>Organisation external ID</Label>
+      <div className="flex items-center gap-2">
+        <Input
+          id={inputId}
+          readOnly
+          type={revealed ? 'text' : 'password'}
+          value={externalId}
+          className="font-mono"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          aria-label={`${revealed ? 'Hide' : 'Show'} external id value`}
+          onClick={() => setRevealed((value) => !value)}
+        >
+          {revealed ? 'Hide' : 'Show'}
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">{guidance}</p>
+    </div>
+  );
+}
+
 export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps) {
   const [currentStep, setCurrentStep] = useState<Step>('source');
 
@@ -184,7 +240,7 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
   // a non-privileged caller sees a clear, actionable message here instead of
   // the resolver's raw "Access denied…" error surfacing after they've
   // stepped through the whole wizard.
-  const { currentUser } = useOrganization();
+  const { currentUser, organizationExternalId } = useOrganization();
   const canImportAgent =
     currentUser?.role === 'admin' || currentUser?.role === 'architect';
 
@@ -195,12 +251,12 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
   const [tagValue, setTagValue] = useState('');
   const [pasteRef, setPasteRef] = useState('');
   const [manifestText, setManifestText] = useState('');
-  // Optional cross-account SCAN discovery: a read-only role (+ external id) in
-  // the target account that Citadel assumes to scan/describe a cross-account
-  // target. Threaded into discoverAgents AND describeAgentCandidate; omitted
-  // when blank. SCAN-only — PASTE/MANIFEST never send these.
+  // Optional cross-account SCAN discovery: a read-only role in the target
+  // account that Citadel assumes to scan/describe a cross-account target.
+  // Threaded into discoverAgents AND describeAgentCandidate; omitted when
+  // blank. SCAN-only — PASTE/MANIFEST never send it. The external id is the
+  // organisation's, added by the platform; it is not a client input.
   const [discoveryRoleArn, setDiscoveryRoleArn] = useState('');
-  const [discoveryExternalId, setDiscoveryExternalId] = useState('');
 
   // Step 2 — Candidates
   const [candidates, setCandidates] = useState<AgentCandidate[]>([]);
@@ -231,7 +287,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
   const [invocationMode, setInvocationMode] = useState<AgentInvocationMode>('sync');
   const [analysisRoleArn, setAnalysisRoleArn] = useState('');
   const [invocationRoleArn, setInvocationRoleArn] = useState('');
-  const [invocationExternalId, setInvocationExternalId] = useState('');
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'pass' | 'fail'>('idle');
   const [testError, setTestError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<ImportTestResult | null>(null);
@@ -300,7 +355,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
           tagKey: tagKey.trim() || undefined,
           tagValue: tagValue.trim() || undefined,
           discoveryRoleArn: discoveryRoleArn.trim() || undefined,
-          discoveryExternalId: discoveryExternalId.trim() || undefined,
         };
       } else if (source === 'PASTE') {
         input = { source: 'PASTE', ref: pasteRef.trim() };
@@ -317,19 +371,13 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
   };
 
   // Cross-account discovery opts for describing a SCAN-discovered candidate.
-  // Returns undefined for non-SCAN sources or when both fields are blank, so
+  // Returns undefined for non-SCAN sources or when the role is blank, so
   // describeAgentCandidate is called with just the ref (back-compat).
-  const describeDiscoveryOpts = ():
-    | { discoveryRoleArn?: string; discoveryExternalId?: string }
-    | undefined => {
+  const describeDiscoveryOpts = (): { discoveryRoleArn: string } | undefined => {
     if (source !== 'SCAN') return undefined;
     const roleArn = discoveryRoleArn.trim();
-    const extId = discoveryExternalId.trim();
-    if (!roleArn && !extId) return undefined;
-    return {
-      discoveryRoleArn: roleArn || undefined,
-      discoveryExternalId: extId || undefined,
-    };
+    if (!roleArn) return undefined;
+    return { discoveryRoleArn: roleArn };
   };
 
   const loadDescriptor = async (ref: string): Promise<void> => {
@@ -352,7 +400,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
       setSecret('');
       setAnalysisRoleArn('');
       setInvocationRoleArn('');
-      setInvocationExternalId('');
       invalidateTest();
     } catch (err) {
       setDescriptor(null);
@@ -374,9 +421,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
       invocationSecret: authNeedsSecret && secret.trim() ? secret.trim() : undefined,
       invocationMode,
       invocationRoleArn: invocationRoleArn.trim() ? invocationRoleArn.trim() : undefined,
-      invocationExternalId: invocationExternalId.trim()
-        ? invocationExternalId.trim()
-        : undefined,
       region: origin?.region,
       account: origin?.account,
       prompt: TEST_PROMPT,
@@ -422,9 +466,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
       invocationMode,
       invocationAnalysisRoleArn: analysisRoleArn.trim() ? analysisRoleArn.trim() : undefined,
       invocationRoleArn: invocationRoleArn.trim() ? invocationRoleArn.trim() : undefined,
-      invocationExternalId: invocationExternalId.trim()
-        ? invocationExternalId.trim()
-        : undefined,
       region: origin?.region,
       account: origin?.account,
       sourceArn: origin?.sourceArn,
@@ -661,20 +702,16 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
               placeholder="arn:aws:iam::<target-account>:role/<read-only-discovery-role>"
             />
           </div>
-          <div className="flex flex-col gap-2">
-            <Label htmlFor="discovery-external-id">External ID</Label>
-            <Input
-              id="discovery-external-id"
-              value={discoveryExternalId}
-              onChange={(e) => setDiscoveryExternalId(e.target.value)}
-              placeholder="external ID required by the discovery role's trust policy"
-            />
-            <p className="text-xs text-muted-foreground">
-              Optional: a read-only role in the target account that Citadel assumes —
-              with the external id — to scan/describe a cross-account target. Leave
-              blank for same-account discovery.
-            </p>
-          </div>
+          <p className="text-xs text-muted-foreground">
+            Optional: a read-only role in the target account that Citadel assumes to
+            scan/describe a cross-account target. Leave the role blank for
+            same-account discovery.
+          </p>
+          <OrgExternalIdReadOnly
+            inputId="discovery-org-external-id"
+            externalId={organizationExternalId}
+            roleLabel="discovery role"
+          />
         </div>
       )}
 
@@ -1112,8 +1149,8 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
         />
         <p className="text-xs text-muted-foreground">
           Read-only IAM role in the target AWS account that Citadel assumes (with the
-          external ID) to analyze a cross-account invoke role; required only for
-          cross-account targets.
+          organisation's external ID) to analyze a cross-account invoke role; required
+          only for cross-account targets.
         </p>
       </div>
 
@@ -1127,23 +1164,16 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
         />
         <p className="text-xs text-muted-foreground">
           For a cross-account target: the IAM role in the target account that Citadel
-          assumes (with the external ID) to invoke the agent; the role must trust Citadel
-          and the external ID.
+          assumes (with the organisation's external ID) to invoke the agent; the role
+          must require that external ID.
         </p>
       </div>
 
-      <div className="flex flex-col gap-2">
-        <Label htmlFor="invocation-external-id">External ID</Label>
-        <Input
-          id="invocation-external-id"
-          value={invocationExternalId}
-          onChange={(e) => setInvocationExternalId(e.target.value)}
-          placeholder="external ID required by the invoke role's trust policy"
-        />
-        <p className="text-xs text-muted-foreground">
-          The external ID Citadel presents when assuming the cross-account invoke role.
-        </p>
-      </div>
+      <OrgExternalIdReadOnly
+        inputId="invocation-org-external-id"
+        externalId={organizationExternalId}
+        roleLabel="cross-account invoke and analysis roles"
+      />
 
       <div className="flex flex-col gap-3">
         <div className="flex items-center gap-3">
@@ -1305,7 +1335,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
               agentId={registeredAgent.agentId}
               reference={activeRef}
               discoveryRoleArn={discoveryOpts?.discoveryRoleArn}
-              discoveryExternalId={discoveryOpts?.discoveryExternalId}
             />
           )}
         </div>

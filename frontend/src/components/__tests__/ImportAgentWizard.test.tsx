@@ -37,9 +37,14 @@ jest.mock('../../services/agentImportService', () => ({
 // (pre-gate) test below keeps exercising the wizard as an authorized caller;
 // the dedicated role-gate test overrides this to a non-privileged role.
 let mockCurrentUserRole: string | undefined = 'architect';
+// The organisation's external id, as OrganizationContext exposes it: set for an
+// admin, null for everyone else (the server refuses non-admins).
+const ORG_EXTERNAL_ID = 'Zk3-example-external-id-0123456789ab';
+let mockOrgExternalId: string | null = ORG_EXTERNAL_ID;
 jest.mock('../../contexts/OrganizationContext', () => ({
   useOrganization: () => ({
     currentUser: { role: mockCurrentUserRole },
+    organizationExternalId: mockOrgExternalId,
   }),
 }));
 
@@ -833,49 +838,78 @@ describe('ImportAgentWizard — Step 4 analysis role ARN (cross-account trust-pa
   });
 });
 
-describe('ImportAgentWizard — Step 4 cross-account invoke role (ARN + external ID)', () => {
-  beforeEach(() => jest.clearAllMocks());
+describe('ImportAgentWizard — Step 4 cross-account invoke role (ARN + read-only external ID)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockOrgExternalId = ORG_EXTERNAL_ID;
+  });
 
-  it('renders optional "Invoke role ARN (cross-account)" and "External ID" inputs that do not block Next when left blank', async () => {
+  it('renders the optional "Invoke role ARN (cross-account)" input, which does not block Next when left blank', async () => {
     const user = userEvent.setup();
     renderWizard();
     await gotoConfigure(user);
 
-    // both optional cross-account fields are present in the invocation config
     expect(screen.getByLabelText(/invoke role arn/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/external id/i)).toBeInTheDocument();
 
-    // leaving them blank does not gate Step 4: a passing reachability test
-    // alone enables Next (the fields are optional — Next never blocks on them)
+    // a passing reachability test alone enables Next (the field is optional)
     svc.testImportedAgent.mockResolvedValue(testOk);
     await user.click(screen.getByRole('button', { name: /test connection/i }));
     await screen.findByText(/connection verified/i);
     expect(nextBtn()).not.toBeDisabled();
   });
 
-  it('threads a filled invoke role ARN + external ID into BOTH the Step-4 test-invoke and the importAgent input', async () => {
+  it('has no editable external ID input; the organisation id is shown read-only and masked', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+
+    expect(document.getElementById('invocation-external-id')).toBeNull();
+    const shown = screen.getByLabelText(/organisation external id/i);
+    expect(shown).toHaveAttribute('readonly');
+    expect(shown).toHaveAttribute('type', 'password');
+    expect(shown).toHaveValue(ORG_EXTERNAL_ID);
+  });
+
+  it('reveals the organisation id on request and does not let it be edited', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+
+    await user.click(screen.getByRole('button', { name: /show external id value/i }));
+    const shown = screen.getByLabelText(/organisation external id/i);
+    expect(shown).toHaveAttribute('type', 'text');
+
+    await user.type(shown, 'attempted-edit');
+    expect(shown).toHaveValue(ORG_EXTERNAL_ID);
+  });
+
+  it('tells a caller who cannot read the id that an admin issues it in Team > Organisations', async () => {
+    mockOrgExternalId = null;
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+
+    expect(screen.queryByLabelText(/organisation external id/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('org-external-id-unavailable')).toHaveTextContent(
+      /administrator.*team.*organisations/i,
+    );
+  });
+
+  it('threads a filled invoke role ARN into BOTH the Step-4 test-invoke and the importAgent input, with no external id', async () => {
     const user = userEvent.setup();
     renderWizard();
     await gotoConfigure(user);
 
     const invokeArn = 'arn:aws:iam::444455556666:role/citadel-invoke';
-    const externalId = 'citadel-ext-12345';
     await user.type(screen.getByLabelText(/invoke role arn/i), invokeArn);
-    await user.type(screen.getByLabelText(/external id/i), externalId);
 
-    // the Step-4 Test connection must carry them so a cross-account target is
-    // reachable before activation
     svc.testImportedAgent.mockResolvedValue(testOk);
     await user.click(screen.getByRole('button', { name: /test connection/i }));
     await waitFor(() => expect(svc.testImportedAgent).toHaveBeenCalledTimes(1));
-    expect(svc.testImportedAgent.mock.calls[0][0]).toEqual(
-      expect.objectContaining({
-        invocationRoleArn: invokeArn,
-        invocationExternalId: externalId,
-      }),
-    );
+    const testInput = svc.testImportedAgent.mock.calls[0][0];
+    expect(testInput).toEqual(expect.objectContaining({ invocationRoleArn: invokeArn }));
+    expect('invocationExternalId' in testInput).toBe(false);
 
-    // …and the eventual import must carry them too
     await screen.findByText(/connection verified/i);
     await user.click(nextBtn());
     await screen.findByRole('button', { name: /register agent/i });
@@ -883,15 +917,12 @@ describe('ImportAgentWizard — Step 4 cross-account invoke role (ARN + external
     svc.importAgent.mockResolvedValue(successResult);
     await user.click(screen.getByRole('button', { name: /register agent/i }));
     await waitFor(() => expect(svc.importAgent).toHaveBeenCalledTimes(1));
-    expect(svc.importAgent.mock.calls[0][0]).toEqual(
-      expect.objectContaining({
-        invocationRoleArn: invokeArn,
-        invocationExternalId: externalId,
-      }),
-    );
+    const importInput = svc.importAgent.mock.calls[0][0];
+    expect(importInput).toEqual(expect.objectContaining({ invocationRoleArn: invokeArn }));
+    expect('invocationExternalId' in importInput).toBe(false);
   });
 
-  it('omits invocationRoleArn + invocationExternalId (undefined) in BOTH inputs when left blank', async () => {
+  it('omits invocationRoleArn (undefined) in BOTH inputs when left blank', async () => {
     const user = userEvent.setup();
     renderWizard();
     await gotoConfigure(user);
@@ -899,12 +930,7 @@ describe('ImportAgentWizard — Step 4 cross-account invoke role (ARN + external
     svc.testImportedAgent.mockResolvedValue(testOk);
     await user.click(screen.getByRole('button', { name: /test connection/i }));
     await waitFor(() => expect(svc.testImportedAgent).toHaveBeenCalledTimes(1));
-    expect(
-      svc.testImportedAgent.mock.calls[0][0].invocationRoleArn,
-    ).toBeUndefined();
-    expect(
-      svc.testImportedAgent.mock.calls[0][0].invocationExternalId,
-    ).toBeUndefined();
+    expect(svc.testImportedAgent.mock.calls[0][0].invocationRoleArn).toBeUndefined();
 
     await screen.findByText(/connection verified/i);
     await user.click(nextBtn());
@@ -914,25 +940,43 @@ describe('ImportAgentWizard — Step 4 cross-account invoke role (ARN + external
     await user.click(screen.getByRole('button', { name: /register agent/i }));
     await waitFor(() => expect(svc.importAgent).toHaveBeenCalledTimes(1));
     expect(svc.importAgent.mock.calls[0][0].invocationRoleArn).toBeUndefined();
-    expect(
-      svc.importAgent.mock.calls[0][0].invocationExternalId,
-    ).toBeUndefined();
+  });
+
+  it('never writes the organisation id to the console', async () => {
+    const spies = [
+      jest.spyOn(console, 'log').mockImplementation(() => {}),
+      jest.spyOn(console, 'warn').mockImplementation(() => {}),
+      jest.spyOn(console, 'error').mockImplementation(() => {}),
+    ];
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+    await user.click(screen.getByRole('button', { name: /show external id value/i }));
+
+    const logged = JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map(String)));
+    expect(logged).not.toContain(ORG_EXTERNAL_ID);
+    spies.forEach((spy) => spy.mockRestore());
   });
 });
 
 describe('ImportAgentWizard — Step 1 cross-account discovery (SCAN)', () => {
-  beforeEach(() => jest.clearAllMocks());
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockOrgExternalId = ORG_EXTERNAL_ID;
+  });
 
   const discoveryArn = 'arn:aws:iam::444455556666:role/citadel-discovery-readonly';
-  const discoveryExt = 'citadel-ext-scan-1';
 
-  it('renders optional "Discovery role ARN" + "External ID" inputs in the SCAN sub-form that do not block Next when blank', async () => {
+  it('renders the optional "Discovery role ARN" input and the read-only organisation id, with no editable external ID input', async () => {
     const user = userEvent.setup();
     renderWizard();
 
-    // present in the default SCAN sub-form
     expect(screen.getByLabelText(/discovery role arn/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/external id/i)).toBeInTheDocument();
+    expect(document.getElementById('discovery-external-id')).toBeNull();
+    const shown = screen.getByLabelText(/organisation external id/i);
+    expect(shown).toHaveAttribute('readonly');
+    expect(shown).toHaveAttribute('type', 'password');
+    expect(shown).toHaveValue(ORG_EXTERNAL_ID);
 
     // blank discovery fields never gate Step 1 — region alone enables Next
     expect(nextBtn()).toBeDisabled();
@@ -940,7 +984,17 @@ describe('ImportAgentWizard — Step 1 cross-account discovery (SCAN)', () => {
     expect(nextBtn()).not.toBeDisabled();
   });
 
-  it('threads a filled discovery role + external id into BOTH discoverAgents (scan) and describeAgentCandidate (describe)', async () => {
+  it('tells a caller who cannot read the id that an admin issues it in Team > Organisations', () => {
+    mockOrgExternalId = null;
+    renderWizard();
+
+    expect(screen.queryByLabelText(/organisation external id/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('org-external-id-unavailable')).toHaveTextContent(
+      /administrator.*team.*organisations/i,
+    );
+  });
+
+  it('threads a filled discovery role into BOTH discoverAgents (scan) and describeAgentCandidate (describe), with no external id', async () => {
     const user = userEvent.setup();
     svc.discoverAgents.mockResolvedValue([candidate]);
     svc.describeAgentCandidate.mockResolvedValue(descriptor);
@@ -948,21 +1002,19 @@ describe('ImportAgentWizard — Step 1 cross-account discovery (SCAN)', () => {
 
     await user.type(screen.getByLabelText(/aws region/i), 'us-east-1');
     await user.type(screen.getByLabelText(/discovery role arn/i), discoveryArn);
-    await user.type(screen.getByLabelText(/external id/i), discoveryExt);
     await user.click(nextBtn());
 
-    // the scan carries the discovery role + external id
     await waitFor(() => expect(svc.discoverAgents).toHaveBeenCalledTimes(1));
-    expect(svc.discoverAgents.mock.calls[0][0]).toEqual(
+    const scanInput = svc.discoverAgents.mock.calls[0][0];
+    expect(scanInput).toEqual(
       expect.objectContaining({
         source: 'SCAN',
         region: 'us-east-1',
         discoveryRoleArn: discoveryArn,
-        discoveryExternalId: discoveryExt,
       }),
     );
+    expect('discoveryExternalId' in scanInput).toBe(false);
 
-    // describing a scanned candidate forwards the same values
     await screen.findByText('Orders Agent');
     await user.click(screen.getByRole('button', { name: /orders agent/i }));
     await user.click(nextBtn());
@@ -970,10 +1022,11 @@ describe('ImportAgentWizard — Step 1 cross-account discovery (SCAN)', () => {
     await waitFor(() =>
       expect(svc.describeAgentCandidate).toHaveBeenCalledTimes(1),
     );
-    expect(svc.describeAgentCandidate).toHaveBeenCalledWith('ref-orders-1', {
-      discoveryRoleArn: discoveryArn,
-      discoveryExternalId: discoveryExt,
-    });
+    expect(svc.describeAgentCandidate.mock.calls[0]).toEqual([
+      'ref-orders-1',
+      { discoveryRoleArn: discoveryArn },
+    ]);
+    expect('discoveryExternalId' in svc.describeAgentCandidate.mock.calls[0][1]).toBe(false);
   });
 
   it('omits discovery fields from discoverAgents and the describe call when left blank', async () => {
@@ -988,7 +1041,7 @@ describe('ImportAgentWizard — Step 1 cross-account discovery (SCAN)', () => {
     await waitFor(() => expect(svc.discoverAgents).toHaveBeenCalledTimes(1));
     const scanInput = svc.discoverAgents.mock.calls[0][0];
     expect(scanInput.discoveryRoleArn).toBeUndefined();
-    expect(scanInput.discoveryExternalId).toBeUndefined();
+    expect('discoveryExternalId' in scanInput).toBe(false);
 
     await screen.findByText('Orders Agent');
     await user.click(screen.getByRole('button', { name: /orders agent/i }));
@@ -1069,5 +1122,29 @@ describe('ImportAgentWizard — Tier-3 AI-assisted proposal on the register-succ
       undefined,
     );
     expect(await screen.findByText(/appear here once ready/i)).toBeInTheDocument();
+  });
+
+  it('proposes with the discovery role ARN and no external id when a cross-account role was used', async () => {
+    const user = userEvent.setup();
+    const discoveryArn = 'arn:aws:iam::444455556666:role/citadel-discovery-readonly';
+    renderWizard();
+    await user.type(screen.getByLabelText(/discovery role arn/i), discoveryArn);
+    await gotoRegister(user);
+
+    svc.importAgent.mockResolvedValue(successResult);
+    await user.click(screen.getByRole('button', { name: /register agent/i }));
+    svc.proposeAgentManifestTier3.mockResolvedValue({ requestId: 'req-1', status: 'PENDING' });
+    await user.click(
+      await screen.findByRole('button', { name: /propose manifest \(tier-3/i }),
+    );
+
+    await waitFor(() => expect(svc.proposeAgentManifestTier3).toHaveBeenCalledTimes(1));
+    expect(svc.proposeAgentManifestTier3.mock.calls[0]).toEqual([
+      'ref-orders-1',
+      { discoveryRoleArn: discoveryArn },
+    ]);
+    expect(Object.keys(svc.proposeAgentManifestTier3.mock.calls[0][1])).toEqual([
+      'discoveryRoleArn',
+    ]);
   });
 });

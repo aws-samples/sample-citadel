@@ -12,6 +12,7 @@ import type {
   ReactNode,
 } from 'react';
 import type { OrgEnforcementModeControlProps } from '@/components/governance/OrgEnforcementModeControl';
+import type { OrgExternalIdControlProps } from '@/components/governance/OrgExternalIdControl';
 
 jest.mock('@/components/ui/card', () => ({
   Card: ({ children, className }: { children?: ReactNode; className?: string }) => (
@@ -97,6 +98,16 @@ jest.mock('@/components/governance/OrgEnforcementModeControl', () => ({
         {`apply-${props.org.orgId}`}
       </button>
     </div>
+  ),
+}));
+
+jest.mock('@/components/governance/OrgExternalIdControl', () => ({
+  OrgExternalIdControl: (props: OrgExternalIdControlProps) => (
+    <div
+      data-testid={`external-id-control-${props.org.orgId}`}
+      data-admin={String(props.isAdmin)}
+      data-name={props.org.name}
+    />
   ),
 }));
 
@@ -243,5 +254,42 @@ describe('Team page — organisation enforcement mode control', () => {
     await waitFor(() =>
       expect(toast.success).toHaveBeenCalledWith('Enforcement mode updated for Default'),
     );
+  });
+});
+
+describe('Team page — organisation external id control', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockIsAdmin = true;
+    mockGovernanceMode = { enforce: 'shadow' };
+    mockUserManagement.listUsers.mockResolvedValue(mockUsers);
+    mockUserManagement.listAvailableRoles.mockResolvedValue(['admin', 'developer', 'viewer']);
+    mockUserManagement.listOrganizations.mockResolvedValue(mockOrgs as never);
+  });
+
+  test('renders one control per organisation row for an admin', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    expect(screen.getByTestId('external-id-control-org-1')).toHaveAttribute('data-admin', 'true');
+    expect(screen.getByTestId('external-id-control-org-2')).toHaveAttribute('data-name', 'Acme');
+  });
+
+  test('sits beside the enforcement mode control in the same row', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    const mode = screen.getByTestId('mode-control-org-1');
+    const externalId = screen.getByTestId('external-id-control-org-1');
+    expect(externalId.parentElement).toBe(mode.parentElement);
+  });
+
+  test('does not offer Manage Organizations, and so no control, to a non-admin', async () => {
+    mockIsAdmin = false;
+    render(<Team />);
+    await waitFor(() => expect(mockUserManagement.listOrganizations).toHaveBeenCalled());
+    await act(async () => {});
+
+    expect(screen.queryByTestId('external-id-control-org-1')).not.toBeInTheDocument();
   });
 });

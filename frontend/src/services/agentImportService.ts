@@ -46,19 +46,12 @@ const discoverAgentsQuery = `
 
 // `describeAgentCandidate` returns the AWSJSON scalar (a JSON string), so the
 // operation has no sub-selection set. The optional cross-account discovery
-// variables are nullable — omitting them from the variables object leaves the
-// backend's same-account describe path unchanged (back-compat).
+// role variable is nullable — omitting it from the variables object leaves the
+// backend's same-account describe path unchanged (back-compat). There is no
+// external id variable: the platform presents the organisation's own id.
 const describeAgentCandidateQuery = `
-  query DescribeAgentCandidate(
-    $ref: String!
-    $discoveryRoleArn: String
-    $discoveryExternalId: String
-  ) {
-    describeAgentCandidate(
-      ref: $ref
-      discoveryRoleArn: $discoveryRoleArn
-      discoveryExternalId: $discoveryExternalId
-    )
+  query DescribeAgentCandidate($ref: String!, $discoveryRoleArn: String) {
+    describeAgentCandidate(ref: $ref, discoveryRoleArn: $discoveryRoleArn)
   }
 `;
 
@@ -133,19 +126,12 @@ const proposedManifestSelection = `
 
 // Tier-3 ASYNC manifest-proposal REQUEST. Returns only { requestId, status };
 // the proposed manifest lands later on the DRAFT record's `proposedManifest`.
-// The optional cross-account discovery variables are nullable — omitting them
-// leaves the same-account signal-gathering path unchanged (back-compat).
+// The optional cross-account discovery role variable is nullable — omitting it
+// leaves the same-account signal-gathering path unchanged (back-compat). There
+// is no external id variable: the platform presents the organisation's own id.
 const proposeAgentManifestTier3Mutation = `
-  mutation ProposeAgentManifestTier3(
-    $ref: String!
-    $discoveryRoleArn: String
-    $discoveryExternalId: String
-  ) {
-    proposeAgentManifestTier3(
-      ref: $ref
-      discoveryRoleArn: $discoveryRoleArn
-      discoveryExternalId: $discoveryExternalId
-    ) {
+  mutation ProposeAgentManifestTier3($ref: String!, $discoveryRoleArn: String) {
+    proposeAgentManifestTier3(ref: $ref, discoveryRoleArn: $discoveryRoleArn) {
       requestId
       status
     }
@@ -348,24 +334,18 @@ export const agentImportService = {
    * payload throws a clear error.
    *
    * For a cross-account SCAN-discovered candidate, pass the same read-only
-   * discovery role + external ID used for the scan via `opts`; they are sent as
-   * query variables only when present (existing same-account callers omit them
-   * entirely — back-compat).
+   * discovery role used for the scan via `opts`; it is sent as a query variable
+   * only when present (existing same-account callers omit it entirely —
+   * back-compat). The external id is the organisation's and is added by the
+   * platform, so it is never a client input.
    */
   async describeAgentCandidate(
     ref: string,
-    opts?: { discoveryRoleArn?: string; discoveryExternalId?: string }
+    opts?: { discoveryRoleArn?: string }
   ): Promise<AgentCapabilityDescriptor> {
     try {
-      const variables: {
-        ref: string;
-        discoveryRoleArn?: string;
-        discoveryExternalId?: string;
-      } = { ref };
+      const variables: { ref: string; discoveryRoleArn?: string } = { ref };
       if (opts?.discoveryRoleArn) variables.discoveryRoleArn = opts.discoveryRoleArn;
-      if (opts?.discoveryExternalId) {
-        variables.discoveryExternalId = opts.discoveryExternalId;
-      }
 
       const response = await serverService.query<{ describeAgentCandidate: string }>(
         describeAgentCandidateQuery,
@@ -452,23 +432,17 @@ export const agentImportService = {
    * status }` ('PENDING' on a successful enqueue) — it never mutates the record.
    *
    * For a cross-account SCAN-discovered candidate, pass the same read-only
-   * discovery role + external ID via `opts`; they are sent as variables only
-   * when present (same-account callers omit them — back-compat).
+   * discovery role via `opts`; it is sent as a variable only when present
+   * (same-account callers omit it — back-compat). The external id is the
+   * organisation's and is added by the platform.
    */
   async proposeAgentManifestTier3(
     ref: string,
-    opts?: { discoveryRoleArn?: string; discoveryExternalId?: string }
+    opts?: { discoveryRoleArn?: string }
   ): Promise<Tier3ProposalResult> {
     try {
-      const variables: {
-        ref: string;
-        discoveryRoleArn?: string;
-        discoveryExternalId?: string;
-      } = { ref };
+      const variables: { ref: string; discoveryRoleArn?: string } = { ref };
       if (opts?.discoveryRoleArn) variables.discoveryRoleArn = opts.discoveryRoleArn;
-      if (opts?.discoveryExternalId) {
-        variables.discoveryExternalId = opts.discoveryExternalId;
-      }
 
       const response = await serverService.mutate<{
         proposeAgentManifestTier3: Tier3ProposalResult;

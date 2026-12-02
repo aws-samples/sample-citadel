@@ -114,7 +114,7 @@ describe('Tier3ProposalPanel — propose (no proposal yet)', () => {
     ).toBeInTheDocument();
   });
 
-  it('forwards cross-account discovery opts (discoveryRoleArn/discoveryExternalId) into the proposal request', async () => {
+  it('forwards the cross-account discoveryRoleArn into the proposal request, with no external id', async () => {
     const user = userEvent.setup();
     svc.proposeAgentManifestTier3.mockResolvedValue(enqueued);
     render(
@@ -122,7 +122,6 @@ describe('Tier3ProposalPanel — propose (no proposal yet)', () => {
         agentId="agent-new-1"
         reference="ref-xacct"
         discoveryRoleArn="arn:aws:iam::444455556666:role/citadel-discovery-readonly"
-        discoveryExternalId="citadel-ext-scan-1"
       />,
     );
 
@@ -135,7 +134,6 @@ describe('Tier3ProposalPanel — propose (no proposal yet)', () => {
     );
     expect(svc.proposeAgentManifestTier3).toHaveBeenCalledWith('ref-xacct', {
       discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-      discoveryExternalId: 'citadel-ext-scan-1',
     });
   });
 

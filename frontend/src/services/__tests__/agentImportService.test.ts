@@ -97,12 +97,11 @@ describe('agentImportService', () => {
       ).rejects.toThrow('AccessDenied: tagging scan');
     });
 
-    it('forwards cross-account discovery fields (discoveryRoleArn/discoveryExternalId) verbatim in the input', async () => {
+    it('forwards the cross-account discoveryRoleArn verbatim in the input', async () => {
       const input: DiscoverAgentsInput = {
         source: 'SCAN',
         region: 'us-west-2',
         discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-        discoveryExternalId: 'citadel-ext-scan-1',
       };
       query.mockResolvedValue({ discoverAgents: [] });
 
@@ -172,12 +171,11 @@ describe('agentImportService', () => {
       ).rejects.toThrow('NotFound: ref');
     });
 
-    it('sends discoveryRoleArn/discoveryExternalId as query variables when provided (cross-account describe)', async () => {
+    it('sends discoveryRoleArn as a query variable when provided (cross-account describe)', async () => {
       query.mockResolvedValue({ describeAgentCandidate: JSON.stringify(descriptor) });
 
       const result = await agentImportService.describeAgentCandidate('ref-xacct', {
         discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-        discoveryExternalId: 'citadel-ext-scan-1',
       });
 
       expect(query).toHaveBeenCalledWith(
@@ -185,10 +183,19 @@ describe('agentImportService', () => {
         {
           ref: 'ref-xacct',
           discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-          discoveryExternalId: 'citadel-ext-scan-1',
         }
       );
       expect(result).toEqual(descriptor);
+    });
+
+    it('declares no external id variable: the organisation id is minted by the platform', async () => {
+      query.mockResolvedValue({ describeAgentCandidate: JSON.stringify(descriptor) });
+
+      await agentImportService.describeAgentCandidate('ref-xacct', {
+        discoveryRoleArn: 'arn:aws:iam::444455556666:role/r',
+      });
+
+      expect(query.mock.calls[0][0]).not.toMatch(/externalid/i);
     });
 
     it('omits discovery variables entirely when no opts are passed (back-compat: variables are exactly { ref })', async () => {
@@ -199,18 +206,14 @@ describe('agentImportService', () => {
       expect(query.mock.calls[0][1]).toEqual({ ref: 'ref-plain' });
     });
 
-    it('only sends the provided discovery values, omitting blank ones', async () => {
+    it('omits a blank discoveryRoleArn', async () => {
       query.mockResolvedValue({ describeAgentCandidate: JSON.stringify(descriptor) });
 
       await agentImportService.describeAgentCandidate('ref-partial', {
-        discoveryRoleArn: 'arn:aws:iam::444455556666:role/r',
-        discoveryExternalId: '',
+        discoveryRoleArn: '',
       });
 
-      expect(query.mock.calls[0][1]).toEqual({
-        ref: 'ref-partial',
-        discoveryRoleArn: 'arn:aws:iam::444455556666:role/r',
-      });
+      expect(query.mock.calls[0][1]).toEqual({ ref: 'ref-partial' });
     });
   });
 
@@ -408,31 +411,40 @@ describe('agentImportService — Tier-3 manifest proposal', () => {
       expect(result).toEqual({ requestId: 'req-1', status: 'PENDING' });
     });
 
-    it('forwards discoveryRoleArn/discoveryExternalId as variables when provided (cross-account)', async () => {
+    it('forwards discoveryRoleArn as a variable when provided (cross-account)', async () => {
       mutate.mockResolvedValue({
         proposeAgentManifestTier3: { requestId: 'req-2', status: 'PENDING' },
       });
 
       await agentImportService.proposeAgentManifestTier3('ref-xacct', {
         discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-        discoveryExternalId: 'citadel-ext-scan-1',
       });
 
       expect(mutate.mock.calls[0][1]).toEqual({
         ref: 'ref-xacct',
         discoveryRoleArn: 'arn:aws:iam::444455556666:role/citadel-discovery-readonly',
-        discoveryExternalId: 'citadel-ext-scan-1',
       });
     });
 
-    it('omits blank discovery values (variables are exactly { ref })', async () => {
+    it('declares no external id variable: the organisation id is minted by the platform', async () => {
+      mutate.mockResolvedValue({
+        proposeAgentManifestTier3: { requestId: 'req-2', status: 'PENDING' },
+      });
+
+      await agentImportService.proposeAgentManifestTier3('ref-xacct', {
+        discoveryRoleArn: 'arn:aws:iam::444455556666:role/r',
+      });
+
+      expect(mutate.mock.calls[0][0]).not.toMatch(/externalid/i);
+    });
+
+    it('omits a blank discoveryRoleArn (variables are exactly { ref })', async () => {
       mutate.mockResolvedValue({
         proposeAgentManifestTier3: { requestId: 'req-3', status: 'PENDING' },
       });
 
       await agentImportService.proposeAgentManifestTier3('ref-plain', {
         discoveryRoleArn: '',
-        discoveryExternalId: undefined,
       });
 
       expect(mutate.mock.calls[0][1]).toEqual({ ref: 'ref-plain' });

@@ -164,4 +164,61 @@ describe('userManagementService organisations', () => {
       ).rejects.toThrow('Not authorized');
     });
   });
+
+  describe('issueOrganizationExternalId', () => {
+    const ID = 'Zk3-example-external-id-0123456789ab';
+
+    it('queries organizationExternalId with the org id and returns the id', async () => {
+      mockQuery.mockResolvedValue({ organizationExternalId: ID });
+
+      const result = await userManagementService.issueOrganizationExternalId('org-1');
+
+      expect(result).toBe(ID);
+      expect(mockQuery.mock.calls[0][0]).toContain('organizationExternalId(orgId: $orgId)');
+      expect(mockQuery.mock.calls[0][1]).toEqual({ orgId: 'org-1' });
+    });
+
+    it('validates against the backend schema', async () => {
+      mockQuery.mockResolvedValue({ organizationExternalId: ID });
+      await userManagementService.issueOrganizationExternalId('org-1');
+
+      expect(validationMessages(mockQuery.mock.calls[0][0])).toEqual([]);
+    });
+
+    it('rejects when the server returns no id', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockResolvedValue({ organizationExternalId: null });
+
+      await expect(userManagementService.issueOrganizationExternalId('org-1')).rejects.toThrow(
+        'No external id was returned',
+      );
+    });
+
+    it('rethrows the server error so the caller can show it', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockRejectedValue(new Error('Not authorized'));
+
+      await expect(userManagementService.issueOrganizationExternalId('org-1')).rejects.toThrow(
+        'Not authorized',
+      );
+    });
+
+    it('never logs the id', async () => {
+      const spies = [
+        jest.spyOn(console, 'log').mockImplementation(() => {}),
+        jest.spyOn(console, 'info').mockImplementation(() => {}),
+        jest.spyOn(console, 'warn').mockImplementation(() => {}),
+        jest.spyOn(console, 'error').mockImplementation(() => {}),
+      ];
+      mockQuery.mockResolvedValue({ organizationExternalId: ID });
+      await userManagementService.issueOrganizationExternalId('org-1');
+      mockQuery.mockResolvedValue({ organizationExternalId: null });
+      await userManagementService
+        .issueOrganizationExternalId('org-1')
+        .catch(() => undefined);
+
+      const logged = JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map(String)));
+      expect(logged).not.toContain(ID);
+    });
+  });
 });

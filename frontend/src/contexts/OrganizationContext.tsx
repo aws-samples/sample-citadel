@@ -8,7 +8,27 @@ interface OrganizationContextType {
   currentUser: User | null;
   isAdmin: boolean;
   canApproveExecutions: boolean;
+  /**
+   * The caller's own organisation's STS external id. Admin only: the server
+   * refuses everyone else, so this stays null for them (and while it loads or
+   * if the request fails). Read-only display; admins issue it in Team.
+   */
+  organizationExternalId: string | null;
   loading: boolean;
+}
+
+// Resolves to null on any failure so the app keeps working without the id. The
+// id is never logged, not even on failure: only the error message is.
+async function fetchOrganizationExternalId(organization: string): Promise<string | null> {
+  try {
+    return await userManagementService.issueOrganizationExternalId(organization);
+  } catch (error) {
+    console.error(
+      'OrganizationContext: Failed to load the organization external id:',
+      error instanceof Error ? error.message : 'unknown error'
+    );
+    return null;
+  }
 }
 
 export const OrganizationContext = createContext<OrganizationContextType | undefined>(undefined);
@@ -17,6 +37,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
   const [selectedOrganization, setSelectedOrganization] = useState<string | null>(null);
   const [organizations, setOrganizations] = useState<string[]>([]);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [organizationExternalId, setOrganizationExternalId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -46,6 +67,11 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
 
       const isUserAdmin = userProfile.role === 'admin';
       console.log('OrganizationContext: Is admin?', isUserAdmin);
+
+      if (isUserAdmin && userProfile.organization) {
+        // Not awaited: the id is display-only and must not delay the app load.
+        void fetchOrganizationExternalId(userProfile.organization).then(setOrganizationExternalId);
+      }
 
       if (isUserAdmin) {
         // Admin: Get all organizations from the organization table
@@ -98,6 +124,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         currentUser,
         isAdmin,
         canApproveExecutions: !!canApproveExecutions,
+        organizationExternalId,
         loading,
       }}
     >
