@@ -784,12 +784,7 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Capability source: Tier 0 — the Registry manifest may already be present.
 - Invocation: `AGENTCORE_RUNTIME` via `bedrock-agentcore` `InvokeAgentRuntime`. This is the path already wired in `agent-message-handler`.
 - Gotchas: an AgentCore agent imported from another account is still external — `ownership = 'external'` applies even though the substrate is the same one Citadel uses natively.
-- Invoke identity: the adapter never reaches a runtime as the platform on a tenant's say-so. `importAgent` applies these rules (`utils/agentcore-runtime-identity.ts`; the descriptor rules live in `validateAgentCoreRuntimeIdentity`, `lambda/agent-config-resolver.ts`):
-  - `invocation.target` must be a runtime ARN (`arn:<partition>:bedrock-agentcore:<region>:<account>:runtime/<id>`).
-  - A non-admin must supply a cross-account `invocationRoleArn` whose account equals the runtime ARN's account. The ARN's region must equal the role ARN's region when it carries one (IAM role ARNs normally do not) or the deployment region.
-  - An admin may import a runtime in the platform account (`ACCOUNT_ID`) without a role. That import, and only that one, stamps `invocation.platformTargetApproval` (`target`, `approvedBy`, `approvedAt`) on the record. The marker is server-stamped: a client-supplied one is rejected, a replace re-derives it, and the admin `testImportedAgent` / `probeAgentCandidate` paths stamp it on their transient descriptor.
-  - At invoke time the adapter uses vended invoke-role credentials, or the platform identity when the marker is valid for exactly the record's current target and that target is in the platform account, and otherwise refuses.
-  - **Legacy records.** A record imported before the marker has neither vended credentials nor a marker. It keeps invoking, and each use emits the `AgentCoreRuntimeLegacyPlatformInvoke` metric (namespace `Citadel/Authz`, dimension `Protocol`), until the `AGENTCORE_RUNTIME_LEGACY_CUTOFF` environment variable (ISO date, set with `-c agentcoreRuntimeLegacyCutoff=<date>` at deploy; unset by default) is in the past. After that the invoke refuses and says to re-import. A marker that is present but does not match the record's target is refused regardless of the cutoff. An unparseable cutoff fails the deploy (and is treated as unset at runtime, with a warning). To migrate a record, re-import it: with an invoke role in the runtime's account, or, for a platform runtime, as an admin.
+- Invoke identity: see [Invoke identity (AgentCore runtimes, Lambda functions, Bedrock agents)](#invoke-identity-agentcore-runtimes-lambda-functions-bedrock-agents). `invocation.target` must be a runtime ARN (`arn:<partition>:bedrock-agentcore:<region>:<account>:runtime/<id>`).
 
 ### Bedrock Agents (classic)
 
@@ -797,6 +792,7 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Capability source: Tier 0 — action-group OpenAPI/function schemas plus the agent's instructions.
 - Invocation: `BEDROCK_AGENT` via `bedrock-agent-runtime` `InvokeAgent` (or `InvokeFlow`).
 - Gotchas: import the ALIAS, not the draft — the draft is mutable and unversioned. Bedrock Agents are workflow-like: they orchestrate action groups and knowledge bases. Citadel imports the agent as a unit; it does not re-fabricate the action groups.
+- Invoke identity: see [Invoke identity (AgentCore runtimes, Lambda functions, Bedrock agents)](#invoke-identity-agentcore-runtimes-lambda-functions-bedrock-agents). `invocation.target` must be the `<agentId>/<agentAliasId>` handle; it carries no account, so the account and region the record claims (`invocation.account`/`region`, `origin.account`/`region`, an alias ARN in `origin.sourceArn`) are checked against the invoke role or the platform account.
 
 ### Lambda and variants
 
@@ -804,6 +800,7 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Capability source: Tier 1 — env vars, tags, description, resource policy, event-source mappings, Function URL. Tier 3 when the contract is opaque.
 - Invocation: `LAMBDA_INVOKE` via `lambda` `Invoke` (RequestResponse = sync, Event = async), gated by SigV4 plus the function's resource policy.
 - Gotchas: standard, managed, durable/long-running, and Firecracker microVM Lambdas all collapse to "invoke a function ARN". The only modeling difference is timeout and statefulness, which selects `sync` vs `async_callback`. A long-running Lambda must be imported as `async_callback` or invocations will time out.
+- Invoke identity: see [Invoke identity (AgentCore runtimes, Lambda functions, Bedrock agents)](#invoke-identity-agentcore-runtimes-lambda-functions-bedrock-agents). `invocation.target` must be a full function ARN (`arn:<partition>:lambda:<region>:<account>:function:<name>`); a bare function name or partial ARN names no account and is refused at import.
 
 ### ECS
 
@@ -826,6 +823,16 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Invocation: `HTTP_ENDPOINT`.
 - Gotchas: reachability is the hard part. A private instance needs the VPC-attached prober. Treat EC2 as the canonical opaque case.
 
+### Invoke identity (AgentCore runtimes, Lambda functions, Bedrock agents)
+
+An imported `AGENTCORE_RUNTIME`, `LAMBDA_INVOKE` or `BEDROCK_AGENT` agent is never reached as the platform on a tenant's say-so. One rule covers all three (`utils/import-invoke-identity.ts`; the descriptor rules live in `validateImportInvokeIdentity`, `lambda/agent-config-resolver.ts`). `importAgent` applies it:
+
+- A non-admin must supply a cross-account `invocationRoleArn` whose account equals the target's account. The target's region must equal the role ARN's region when it carries one (IAM role ARNs normally do not) or the deployment region.
+- An admin may import a target in the platform account (`ACCOUNT_ID`) without a role. That import, and only that one, stamps `invocation.platformTargetApproval` (`target`, `approvedBy`, `approvedAt`) on the record. The marker is server-stamped: a client-supplied one is rejected, a replace re-derives it, and the admin `testImportedAgent` / `probeAgentCandidate` paths stamp it on their transient descriptor.
+- At invoke time the adapter uses vended invoke-role credentials, or the platform identity when the marker is valid for exactly the record's current target and that target is in the platform account, and otherwise refuses.
+
+**Legacy records.** A record imported before the marker has neither vended credentials nor a marker. It keeps invoking, and each use emits the `AgentCoreRuntimeLegacyPlatformInvoke` metric (namespace `Citadel/Authz`, dimension `Protocol`: `AGENTCORE_RUNTIME`, `LAMBDA_INVOKE` or `BEDROCK_AGENT`; the name predates the Lambda and Bedrock protocols and is kept so existing dashboards keep working), until the `IMPORT_INVOKE_LEGACY_CUTOFF` environment variable (ISO date, set with `-c importInvokeLegacyCutoff=<date>` at deploy; unset by default) is in the past. One cutoff covers all three protocols. The earlier names `AGENTCORE_RUNTIME_LEGACY_CUTOFF` and `-c agentcoreRuntimeLegacyCutoff` are still honoured when the new ones are unset, and now apply to all three protocols too. After the cutoff the invoke refuses and says to re-import. A marker that is present but does not match the record's target is refused regardless of the cutoff. An unparseable cutoff fails the deploy (and is treated as unset at runtime, with a warning). To migrate a record, re-import it: with an invoke role in the target's account, or, for a platform target, as an admin.
+
 ### Other substrates
 
 | Substrate | Discovery API | Capability source | Invocation protocol | Gotchas |
@@ -841,6 +848,8 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 
 ### Walkthrough 1: Import a Lambda agent (paste ARN, same account)
 
+A same-account import without an invoke role needs the admin role: only an admin may approve a platform-account function (see [Invoke identity](#invoke-identity-agentcore-runtimes-lambda-functions-bedrock-agents)). An architect supplies a cross-account invoke role instead.
+
 1. Operator opens the Import Wizard and pastes the function ARN.
 2. The Lambda adapter `discover()` confirms the ARN, then `describe()` runs Tier 1: `GetFunctionConfiguration`, `ListTags`, `GetPolicy`, `ListFunctionUrlConfigs`. Env keys and tags hint at the contract.
 3. The contract is opaque, so Tier 3 proposes an `inputSchema`/`outputSchema` from the description and a sample payload. Fields carry confidence scores.
@@ -850,6 +859,8 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 7. Governance attests (ADR, trust-path analysis). The operator activates, which submits the record for approval (PENDING_APPROVAL); registry auto-approval when configured, or an admin decision, moves it to APPROVED (active).
 
 ### Walkthrough 2: Import a Bedrock Agent (alias)
+
+The same applies: an architect needs an invoke role in the agent's account; only an admin may import a platform-account agent without one.
 
 1. Operator selects "scan account", choosing a role and region.
 2. The Bedrock Agent adapter `discover()` runs `ListAgents` then `ListAgentAliases`. The wizard lists aliases, not drafts.

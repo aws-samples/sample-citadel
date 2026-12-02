@@ -59,7 +59,10 @@ import {
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
 import { parsePublicHttpsUrl, UrlRejectedError } from "../utils/url-safety";
-import { evaluateAgentCoreRuntimeImport } from "../utils/agentcore-runtime-identity";
+import {
+  evaluateImportInvokeIdentity,
+  isImportInvokeProtocol,
+} from "../utils/import-invoke-identity";
 import {
   isReservedWorkflowNodeId,
   RESERVED_WORKFLOW_NODE_IDS,
@@ -2415,13 +2418,14 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * callers (and the UI) can pinpoint exactly what is wrong. Accepts `unknown`
  * and narrows internally — never throws on malformed input.
  *
- * CIT-477: `invocation.platformTargetApproval` is a server-stamped marker and
- * is rejected whenever a client supplies it. When `caller` is given, an
- * AGENTCORE_RUNTIME target is also checked against the invoke-identity rules
- * (see utils/agentcore-runtime-identity.ts): a non-admin needs a cross-account
- * invoke role in the runtime's account; an admin may import a platform-account
- * runtime without one, reported as `platformTargetApproved`. Without `caller`
- * (manifest candidates, which register nothing) only the structural rules run.
+ * CIT-477/CIT-487: `invocation.platformTargetApproval` is a server-stamped
+ * marker and is rejected whenever a client supplies it. When `caller` is given,
+ * an AGENTCORE_RUNTIME, LAMBDA_INVOKE or BEDROCK_AGENT target is also checked
+ * against the invoke-identity rules (see utils/import-invoke-identity.ts): a
+ * non-admin needs a cross-account invoke role in the target's account; an admin
+ * may import a platform-account target without one, reported as
+ * `platformTargetApproved`. Without `caller` (manifest candidates, which
+ * register nothing) only the structural rules run.
  */
 export function validateImportDescriptor(
   descriptor: unknown,
@@ -2431,7 +2435,7 @@ export function validateImportDescriptor(
   errors: string[];
   /**
    * True when `caller` is an admin importing a platform-account AgentCore
-   * runtime without an invoke role. The import path stamps the server-side
+   * runtime, Lambda function or Bedrock agent without an invoke role. The import path stamps the server-side
    * approval marker from this; nothing else may.
    */
   platformTargetApproved?: boolean;
@@ -2500,7 +2504,7 @@ export function validateImportDescriptor(
   }
 
   if (caller) {
-    const identity = validateAgentCoreRuntimeIdentity(descriptor, caller);
+    const identity = validateImportInvokeIdentity(descriptor, caller);
     errors.push(...identity.errors);
     platformTargetApproved = identity.platformTargetApproved;
   }
@@ -2515,13 +2519,15 @@ export function validateImportDescriptor(
 }
 
 /**
- * CIT-477 invoke-identity rules for an AGENTCORE_RUNTIME import descriptor
- * (see utils/agentcore-runtime-identity.ts). Other protocols pass untouched.
- * Split out of {@link validateImportDescriptor} so the import path can run it
- * AFTER its authentication/authorization gates: an unprivileged caller must be
- * told "access denied", not which identity rules a descriptor would hit.
+ * CIT-477/CIT-487 invoke-identity rules for an import descriptor whose protocol
+ * falls back to the platform identity (AGENTCORE_RUNTIME, LAMBDA_INVOKE,
+ * BEDROCK_AGENT; see utils/import-invoke-identity.ts). Other protocols pass
+ * untouched. Split out of {@link validateImportDescriptor} so the import path
+ * can run it AFTER its authentication/authorization gates: an unprivileged
+ * caller must be told "access denied", not which identity rules a descriptor
+ * would hit.
  */
-export function validateAgentCoreRuntimeIdentity(
+export function validateImportInvokeIdentity(
   descriptor: unknown,
   caller: { isAdmin: boolean },
 ): { valid: boolean; errors: string[]; platformTargetApproved: boolean } {
@@ -2529,23 +2535,30 @@ export function validateAgentCoreRuntimeIdentity(
   const invocation = isPlainObject(root.invocation)
     ? root.invocation
     : undefined;
+  const protocol = invocation?.protocol;
   const target = invocation?.target;
   if (
-    invocation?.protocol !== "AGENTCORE_RUNTIME" ||
+    !invocation ||
+    !isImportInvokeProtocol(protocol) ||
     typeof target !== "string" ||
     target.trim() === ""
   ) {
     return { valid: true, errors: [], platformTargetApproved: false };
   }
+  const origin = isPlainObject(root.origin) ? root.origin : undefined;
   // The flat invocationRoleArn wins over a nested roleArn, the same order
   // importAgent stamps them onto the persisted block.
-  const verdict = evaluateAgentCoreRuntimeImport({
+  const verdict = evaluateImportInvokeIdentity({
+    protocol,
     invocation: {
       target,
       roleArn:
         nonBlankString(root.invocationRoleArn) ??
         nonBlankString(invocation.roleArn),
+      account: invocation.account,
+      region: invocation.region,
     },
+    origin,
     isAdmin: caller.isAdmin,
     platformAccountId: process.env.ACCOUNT_ID,
     deploymentRegion: process.env.AWS_REGION || "ap-southeast-2",

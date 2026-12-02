@@ -250,12 +250,13 @@ export interface AgentInvocationBlock {
    */
   analysisRoleArn?: string;
   /**
-   * AGENTCORE_RUNTIME only. Server-stamped record that an administrator
-   * approved invoking exactly {@link target} (a runtime in the platform
-   * account) with the platform identity. Never accepted from client input
-   * (the import validator rejects it); stamped only in the admin import path.
-   * Without it, and without vended invoke-role credentials, the adapter
-   * refuses (legacy records: see `utils/agentcore-runtime-identity.ts`).
+   * AGENTCORE_RUNTIME, LAMBDA_INVOKE and BEDROCK_AGENT only. Server-stamped
+   * record that an administrator approved invoking exactly {@link target} (a
+   * runtime or function in the platform account, or a Bedrock agent handle)
+   * with the platform identity. Never accepted from client input (the import
+   * validator rejects it); stamped only in the admin import path. Without it,
+   * and without vended invoke-role credentials, the adapter refuses (legacy
+   * records: see `utils/import-invoke-identity.ts`).
    */
   platformTargetApproval?: {
     target: string;

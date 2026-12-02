@@ -51,6 +51,7 @@ import {
   emitArnRefused,
   parseArn as parseArnSafety,
 } from "../../utils/arn-safety";
+import { authorizeImportInvoke } from "../../utils/import-invoke-identity";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 
@@ -79,8 +80,10 @@ export interface LambdaInvokeAdapterDeps {
   /**
    * Cross-account invoke-role credentials (Phase 2, agent-import). When set,
    * invoke() builds its data-plane LambdaClient with these credentials instead
-   * of the handler's own identity. Absent ⇒ the default provider chain
-   * (same-account behaviour, byte-identical to today).
+   * of the handler's own identity. Absent ⇒ invoke() refuses, unless the record
+   * carries a valid server-stamped admin approval for its platform-account
+   * target (then the default provider chain is used) or predates that marker
+   * (legacy window, see utils/import-invoke-identity.ts).
    */
   credentialProvider?: AdapterCredentialProvider;
 }
@@ -102,6 +105,16 @@ export class LambdaInvokeAdapter implements AgentSourceAdapter {
     descriptor: AgentCapabilityDescriptor,
   ): Promise<InvokeResponse> {
     const { target, region, mode } = descriptor.invocation;
+
+    // CIT-487: never fall back to the platform identity on a tenant's say-so.
+    // Throws unless vended credentials, an admin approval of exactly this
+    // target, or the legacy window apply. Runs before any transport is built.
+    authorizeImportInvoke({
+      protocol: "LAMBDA_INVOKE",
+      invocation: descriptor.invocation,
+      hasVendedCredentials: this.deps.credentialProvider !== undefined,
+      platformAccountId: process.env.ACCOUNT_ID,
+    });
 
     // CIT-254 H11: validate invocationTarget before invoking.
     // - If no cross-account credentials are provided, the target must be a

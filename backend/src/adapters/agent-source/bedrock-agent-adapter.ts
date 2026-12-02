@@ -59,6 +59,7 @@ import {
   vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
+import { authorizeImportInvoke } from "../../utils/import-invoke-identity";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 const MODULE_NAME = "@aws-sdk/client-bedrock-agent-runtime";
@@ -90,8 +91,10 @@ export interface BedrockAgentAdapterDeps {
   /**
    * Cross-account invoke-role credentials (Phase 2, agent-import). When set,
    * invoke() builds its lazily-loaded BedrockAgentRuntimeClient with these
-   * credentials instead of the handler's own identity. Absent ⇒ the default
-   * provider chain (same-account behaviour, byte-identical to today).
+   * credentials instead of the handler's own identity. Absent ⇒ invoke()
+   * refuses, unless the record carries a valid server-stamped admin approval for
+   * its platform-account target (then the default provider chain is used) or
+   * predates that marker (legacy window, see utils/import-invoke-identity.ts).
    */
   credentialProvider?: AdapterCredentialProvider;
 }
@@ -128,6 +131,17 @@ export class BedrockAgentAdapter implements AgentSourceAdapter {
     descriptor: AgentCapabilityDescriptor,
   ): Promise<InvokeResponse> {
     const { target, region } = descriptor.invocation;
+
+    // CIT-487: never fall back to the platform identity on a tenant's say-so.
+    // Throws unless vended credentials, an admin approval of exactly this
+    // target, or the legacy window apply. Runs before the SDK is loaded.
+    authorizeImportInvoke({
+      protocol: "BEDROCK_AGENT",
+      invocation: descriptor.invocation,
+      hasVendedCredentials: this.deps.credentialProvider !== undefined,
+      platformAccountId: process.env.ACCOUNT_ID,
+    });
+
     const slash = target.indexOf("/");
     const agentId = slash >= 0 ? target.slice(0, slash) : target;
     const agentAliasId = slash >= 0 ? target.slice(slash + 1) : "TSTALIASID";

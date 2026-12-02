@@ -38,7 +38,7 @@ import { createOrUpsertApiKeyProvider } from "../utils/credential-provider-manag
 import {
   getRegistryService,
   validateImportDescriptor,
-  validateAgentCoreRuntimeIdentity,
+  validateImportInvokeIdentity,
 } from "./agent-config-resolver";
 import { RegistryThrottledError } from "../services/registry-service";
 import { createADR } from "./adr-resolver";
@@ -69,9 +69,10 @@ import {
 } from "../services/agent-discovery";
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import {
-  evaluateAgentCoreRuntimeImport,
+  evaluateImportInvokeIdentity,
+  isImportInvokeProtocol,
   stampPlatformTargetApproval,
-} from "../utils/agentcore-runtime-identity";
+} from "../utils/import-invoke-identity";
 import {
   assumeRoleCredentials,
   isCrossAccountRoleArn,
@@ -875,18 +876,22 @@ function callerIdOf(event: ImportAgentEvent): string {
 /**
  * Test-invoke / probe counterpart of the import-time approval. The caller has
  * already passed the same-account admin gate; when the invocation is a
- * platform-account AgentCore runtime reached without a cross-account role, mark
- * the transient descriptor so the adapter may use the platform identity for
- * exactly this target. Never persisted, never from client input.
+ * platform-account AgentCore runtime, Lambda function or Bedrock agent reached
+ * without a cross-account role, mark the transient descriptor so the adapter
+ * may use the platform identity for exactly this target. Never persisted, never
+ * from client input.
  */
 function approveAdminPlatformTestTarget(
   invocation: AgentInvocationBlock,
+  origin: AgentOrigin | undefined,
   event: ImportAgentEvent,
 ): void {
-  if (invocation.protocol !== "AGENTCORE_RUNTIME") return;
+  if (!isImportInvokeProtocol(invocation.protocol)) return;
   if (!isAdminFromEvent(event)) return;
-  const verdict = evaluateAgentCoreRuntimeImport({
+  const verdict = evaluateImportInvokeIdentity({
+    protocol: invocation.protocol,
     invocation,
+    origin,
     isAdmin: true,
     platformAccountId: process.env.ACCOUNT_ID,
     deploymentRegion: process.env.AWS_REGION || "ap-southeast-2",
@@ -1259,8 +1264,8 @@ export async function importAgent(
   // 1. Validate the import descriptor (invocation + origin). Reused from the
   //    agent-config resolver so import and create stay in lock-step.
   //    (CIT-477: also rejects a client-supplied platform-target approval. The
-  //    AgentCore runtime invoke-identity rules run below, after the caller's
-  //    org and role gates.)
+  //    invoke-identity rules for AgentCore runtimes, Lambda functions and
+  //    Bedrock agents run below, after the caller's org and role gates.)
   const validation = validateImportDescriptor(input);
   if (!validation.valid) {
     throw new Error(
@@ -1298,10 +1303,11 @@ export async function importAgent(
     );
   }
 
-  // CIT-477: which identity may invoke an AgentCore runtime. A non-admin needs
-  // a cross-account invoke role in the runtime's account; only an admin may
-  // approve a platform-account runtime (stamped onto the record below).
-  const identity = validateAgentCoreRuntimeIdentity(input, {
+  // CIT-477/CIT-487: which identity may invoke an AgentCore runtime, Lambda
+  // function or Bedrock agent. A non-admin needs a cross-account invoke role in
+  // the target's account; only an admin may approve a platform-account target
+  // (stamped onto the record below).
+  const identity = validateImportInvokeIdentity(input, {
     isAdmin: isAdminFromEvent(event),
   });
   if (!identity.valid) {
@@ -1311,7 +1317,12 @@ export async function importAgent(
   // Build the typed descriptor blocks. validateImportDescriptor confirmed
   // protocol ∈ enum and target is a non-empty string; preserve the customer's
   // invocation block verbatim. Ownership is force-set to 'external'.
-  const invocation = root.invocation as unknown as AgentInvocationBlock;
+  // Copied so the server-side stamps below (invoke role, platform-target
+  // approval) never land on the caller's object: a second import of the same
+  // object would otherwise carry our own marker and be refused as client-supplied.
+  const invocation: AgentInvocationBlock = {
+    ...(root.invocation as unknown as AgentInvocationBlock),
+  };
   // Optional operator-supplied TARGET-account read-only ANALYSIS role. When the
   // caller provides it at import time, stamp it onto the invocation block so the
   // later activation cross-account trust-path (which reads invocation.analysisRoleArn)
@@ -1372,10 +1383,11 @@ export async function importAgent(
       ? normaliseTags(root.tags)
       : undefined;
   const createdBy = callerIdOf(event);
-  // CIT-477: the ONLY place the platform-target approval marker is written for
-  // a persisted record, and only after the validator established the caller is
-  // an admin importing a platform-account runtime (a client-supplied marker was
-  // rejected there). It binds the approval to exactly this target.
+  // CIT-477/CIT-487: the ONLY place the platform-target approval marker is
+  // written for a persisted record, and only after the validator established
+  // the caller is an admin importing a platform-account target (a
+  // client-supplied marker was rejected there). It binds the approval to
+  // exactly this target.
   if (identity.platformTargetApproved) {
     stampPlatformTargetApproval(invocation, createdBy);
   }
@@ -2482,7 +2494,11 @@ export async function testImportedAgent(
     // Build the candidate's invocation descriptor first so its (possibly
     // cross-account) invocation.roleArn is available to select the registry.
     const descriptor = buildTestInvocationDescriptor(flat, Boolean(rawSecret));
-    approveAdminPlatformTestTarget(descriptor.invocation, event);
+    approveAdminPlatformTestTarget(
+      descriptor.invocation,
+      descriptor.origin,
+      event,
+    );
     // Cross-account-aware: a cross-account invocation.roleArn assumes the
     // operator-supplied invoke role (externalId-gated) and builds the registry
     // with the assumed credentials; otherwise it is the current same-account
@@ -2658,11 +2674,12 @@ export async function probeAgentCandidate(
   // The operator-supplied invocation block (carries the optional invoke role).
   // Built BEFORE describe so the same role governs the static describe and the
   // dry-run; rejects a client-supplied external id before any AWS call.
-  const probeInvocation = buildTestInvocationDescriptor(
+  const probeCandidate = buildTestInvocationDescriptor(
     flat,
     Boolean(rawSecret),
-  ).invocation;
-  approveAdminPlatformTestTarget(probeInvocation, event);
+  );
+  const probeInvocation = probeCandidate.invocation;
+  approveAdminPlatformTestTarget(probeInvocation, probeCandidate.origin, event);
 
   // One registry for BOTH the static describe() and the dry-run. A cross-account
   // roleArn is assumed FIRST (org-minted externalId) and the adapters are built
