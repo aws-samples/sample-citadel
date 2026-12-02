@@ -3126,5 +3126,17 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // fix(authz): role gate (utils/write-gate.ts, "project" category) on
+    // sendMessage. Reads the enforcement-mode parameter owned by BackendStack,
+    // read-only and scoped to that one parameter (same statement as the
+    // project resolver above). Confirmed via `npm run split:gates`.
+    {
+      effect: "Allow",
+      actions: ["ssm:GetParameter"],
+      resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+      ],
+      conditionKeys: [],
+    },
   ],
 };

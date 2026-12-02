@@ -87,7 +87,20 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // utils/org-membership.ts. That module reads USER_POOL_ID for a Cognito
   // username→sub identity mapping fallback path (resolveSubFromUsername),
   // which returns null when the var is unset — a documented, safe no-op.
-  "intake-consent-resolver": new Set(["USER_POOL_ID"]),
+  //
+  // intake-consent-resolver also reaches utils/write-gate.ts (role gate on
+  // recordIntakeConsent). REGISTRY_ID is read only by the gate's workflow
+  // branch (the app ACL lookup); this handler only ever calls
+  // assertWriteAllowed("project", ...), which never enters it (same
+  // unused-sibling attribution as project-resolver above). ENVIRONMENT is the
+  // emf.ts default dimension, which the gate bypasses by passing explicit
+  // dimensions, plus the same types/index.ts type-only-import false positive
+  // documented for conversation-resolver below.
+  "intake-consent-resolver": new Set([
+    "USER_POOL_ID",
+    "REGISTRY_ID",
+    "ENVIRONMENT",
+  ]),
 
   // conversation-resolver's agent organization check (assertAgentOrgAccess)
   // now gets REGISTRY_ID and the GetRegistryRecord grant from ProjectsStack

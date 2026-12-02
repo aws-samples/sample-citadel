@@ -58,6 +58,12 @@ process.env.SESSION_MEMORY_TABLE = "test-session-memory";
 process.env.PROJECTS_TABLE = "test-projects";
 process.env.CONVERSATIONS_TABLE = "test-conversations";
 
+// The role gate has its own suite (intake-consent-resolver-role-gate.test.ts);
+// these tests exercise the handler's own behaviour with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler, CONSENT_TTL_SECONDS } from "../intake-consent-resolver";
 import type { AppSyncResolverEvent } from "aws-lambda";
 

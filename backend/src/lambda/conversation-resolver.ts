@@ -31,6 +31,7 @@ import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { v4 as uuidv4 } from "uuid";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import { assertProjectAccess } from "../utils/project-access";
+import { assertWriteAllowed } from "../utils/write-gate";
 import { RegistryService } from "../services/registry-service";
 import { ALL_ORGS } from "../utils/org-constants";
 
@@ -284,6 +285,16 @@ async function sendMessage(event: AppSyncEvent) {
   // project-resolver.ts's getProject enforces. Fail closed on any
   // identity/lookup failure.
   await assertProjectAccess(projectId, userId, event);
+  // Role gate (utils/write-gate.ts, "project" category): sending an intake
+  // message stores a USER_INPUT row and dispatches it to the project's agents,
+  // so it needs project:update (project_manager, architect, admin), the same
+  // grant as uploading a document. Staged by the role-gate mode: shadow and
+  // permissive log and proceed, strict throws. sendMessageToAgent delegates
+  // here, so it is covered too.
+  await assertWriteAllowed("project", event, {
+    action: "update",
+    projectId,
+  });
   await assertAgentOrgAccess(projectId, message.agentId);
 
   console.log("Sending message:", {

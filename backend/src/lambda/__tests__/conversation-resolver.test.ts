@@ -24,6 +24,12 @@ jest.mock("../../utils/project-access", () => ({
   ProjectAccessDeniedError: class ProjectAccessDeniedError extends Error {},
 }));
 
+// The role gate has its own suite (conversation-resolver-role-gate.test.ts);
+// these tests exercise the handler's own behaviour with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../conversation-resolver";
 import { ProjectAccessDeniedError } from "../../utils/project-access";
 
