@@ -123,6 +123,7 @@ import {
   AppLockContentionError,
   AppLockLostError,
   withAppLock,
+  type HeldAppLock,
 } from "../utils/app-manifest-lock";
 import {
   upsertAppMeta,
@@ -807,10 +808,17 @@ interface ManifestWritePlan<C> {
  * through the acquire budget, or is lost before the write, it throws
  * {@link AppManifestConflictError}. Errors from steps 1 to 3 propagate as-is.
  *
- * Scope: the lock only excludes other writers that take it. Status writes
- * (`updateResourceStatus`, `submitForApproval`, `decideRecord`) do not, and
- * keep their own `expectedStatus` guard; `plan` must re-derive anything
- * status-dependent from the fresh record.
+ * Scope: the lock excludes other writers that take it, and that is every
+ * writer of the app's `customDescriptorContent`: this function, and the
+ * workflow-binding mirror (`bindWorkflowToApp` / `unbindWorkflowFromApp`
+ * hold the lock across re-authorization, the DynamoDB write and the mirror;
+ * the reconciler and other binding callers take it inside the mirror).
+ * Status writes (`updateResourceStatus`, `submitForApproval`,
+ * `decideRecord`) do not take it because they do not write the descriptor:
+ * they call the registry's status APIs, which change only the record
+ * status, so they cannot lose a manifest edit or restore an access grant.
+ * They keep their own `expectedStatus` guard, and `plan` must re-derive
+ * anything status-dependent from the fresh record.
  */
 async function commitManifestMutation<C = undefined>(opts: {
   appId: string;
@@ -820,51 +828,57 @@ async function commitManifestMutation<C = undefined>(opts: {
   ) => ManifestWritePlan<C> | Promise<ManifestWritePlan<C>>;
 }): Promise<{ record: RegistryRecord; context: C }> {
   const { appId, access, plan } = opts;
+  return withManifestLock(appId, async (lock) => {
+    const record = await getRegistryService().getResource("agent", appId);
+    if (!record) {
+      throw new Error("App not found");
+    }
+    if (access) {
+      await assertManifestAccess(appId, record, access.event, access.role);
+    }
+
+    const planned = await plan(record);
+    const content = writeManifestMutation(record, planned.mutate);
+
+    // Renews the lock if planning ate into its lifetime; throws
+    // AppLockLostError if another writer has taken over.
+    await lock.ensureHeld();
+
+    const updated = await getRegistryService().updateResource("agent", appId, {
+      ...(planned.name !== undefined && { name: planned.name }),
+      ...(planned.description !== undefined && {
+        description: planned.description,
+      }),
+      customMetadata: content,
+    });
+    return { record: updated, context: planned.context };
+  });
+}
+
+/**
+ * Runs `fn` while holding the app's manifest lock and maps lock failures to
+ * {@link AppManifestConflictError}: contention (another writer held the lock
+ * through the whole acquire budget) and loss (the lock expired and was taken
+ * over before `fn` finished, surfaced by `lock.ensureHeld()`). Any other
+ * error from `fn` propagates unchanged. The lock is released (owner
+ * conditional) before this returns or throws.
+ */
+async function withManifestLock<T>(
+  appId: string,
+  fn: (lock: HeldAppLock) => Promise<T>,
+): Promise<T> {
   try {
-    return await withAppLock(
-      getDocClient(),
-      APPS_TABLE,
-      appId,
-      async (lock) => {
-        const record = await getRegistryService().getResource("agent", appId);
-        if (!record) {
-          throw new Error("App not found");
-        }
-        if (access) {
-          await assertManifestAccess(appId, record, access.event, access.role);
-        }
-
-        const planned = await plan(record);
-        const content = writeManifestMutation(record, planned.mutate);
-
-        // Renews the lock if planning ate into its lifetime; throws
-        // AppLockLostError if another writer has taken over.
-        await lock.ensureHeld();
-
-        const updated = await getRegistryService().updateResource(
-          "agent",
-          appId,
-          {
-            ...(planned.name !== undefined && { name: planned.name }),
-            ...(planned.description !== undefined && {
-              description: planned.description,
-            }),
-            customMetadata: content,
-          },
-        );
-        return { record: updated, context: planned.context };
-      },
-    );
+    return await withAppLock(getDocClient(), APPS_TABLE, appId, fn);
   } catch (err) {
     if (err instanceof AppLockContentionError) {
-      console.warn("commitManifestMutation: manifest lock held, giving up", {
+      console.warn("withManifestLock: manifest lock held, giving up", {
         appId,
         attempts: err.attempts,
       });
       throw new AppManifestConflictError(appId, err.attempts);
     }
     if (err instanceof AppLockLostError) {
-      console.warn("commitManifestMutation: manifest lock lost before write", {
+      console.warn("withManifestLock: manifest lock lost before write", {
         appId,
       });
       throw new AppManifestConflictError(appId, 1);
@@ -2601,21 +2615,58 @@ async function bindWorkflowToApp(
   userId: string,
   event?: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  if (event !== undefined) {
-    await assertManifestAccess(appId, record, event, "editor");
-  }
-
-  // CIT-286: delegate to the binding service which performs an atomic
-  // TransactWrite (workflow.appId + #META.workflowIds) + registry mirror.
-  await bindingServiceBind(getBindingDeps(), appId, workflowId, { userId });
+  const record = await runWorkflowBindingUnderLock(appId, event, (deps, lock) =>
+    bindingServiceBind(deps, appId, workflowId, { userId }, { heldLock: lock }),
+  );
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
   return projectAgentAppNormalized(updated ?? record);
+}
+
+/**
+ * Shared body of bindWorkflowToApp / unbindWorkflowFromApp (CIT-462 part B,
+ * decision 0c1463eb). Both end in a registry mirror that rewrites the whole
+ * manifest, so the caller's authorization must be decided on the same fresh
+ * read that the write is built from:
+ *
+ *   1. a cheap pre-lock read + role check turns away callers with no access
+ *      before they can take (and hold) the app's lock;
+ *   2. under the lock, the record is read again and the role is re-checked,
+ *      so a caller revoked while waiting for the lock is refused with no
+ *      binding write;
+ *   3. `run` does the DynamoDB transaction and the registry mirror under
+ *      that same lock (the mirror receives it instead of re-acquiring).
+ *
+ * Throws {@link AppManifestConflictError} when the lock cannot be taken.
+ * Returns the record read under the lock (fallback for the projection).
+ */
+async function runWorkflowBindingUnderLock(
+  appId: string,
+  event: unknown,
+  run: (deps: BindingServiceDeps, lock: HeldAppLock) => Promise<void>,
+): Promise<RegistryRecord> {
+  const preRecord = await getRegistryService().getResource("agent", appId);
+  if (!preRecord) {
+    throw new Error("App not found");
+  }
+  if (event !== undefined) {
+    await assertManifestAccess(appId, preRecord, event, "editor");
+  }
+
+  return withManifestLock(appId, async (lock) => {
+    const record = await getRegistryService().getResource("agent", appId);
+    if (!record) {
+      throw new Error("App not found");
+    }
+    if (event !== undefined) {
+      await assertManifestAccess(appId, record, event, "editor");
+    }
+    // CIT-286: the binding service performs an atomic TransactWrite
+    // (workflow.appId + #META.workflowIds) followed by the registry mirror.
+    await run(getBindingDeps(), lock);
+    return record;
+  });
 }
 
 // `event` is OPTIONAL and gates on 'editor' when present (finding
@@ -2627,18 +2678,15 @@ async function unbindWorkflowFromApp(
   userId: string,
   event?: unknown,
 ): Promise<unknown> {
-  const record = await getRegistryService().getResource("agent", appId);
-  if (!record) {
-    throw new Error("App not found");
-  }
-  if (event !== undefined) {
-    await assertManifestAccess(appId, record, event, "editor");
-  }
-
-  // CIT-286: delegate to the binding service which performs an atomic
-  // TransactWrite (clear workflow.appId + remove from #META.workflowIds)
-  // + registry mirror.
-  await bindingServiceUnbind(getBindingDeps(), appId, workflowId, { userId });
+  const record = await runWorkflowBindingUnderLock(appId, event, (deps, lock) =>
+    bindingServiceUnbind(
+      deps,
+      appId,
+      workflowId,
+      { userId },
+      { heldLock: lock },
+    ),
+  );
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);

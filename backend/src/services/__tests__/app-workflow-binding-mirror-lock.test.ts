@@ -19,6 +19,10 @@ import {
   type RegistryLike,
   type RegistryRecordLike,
 } from "../../services/app-workflow-binding";
+import {
+  AppLockLostError,
+  type HeldAppLock,
+} from "../../utils/app-manifest-lock";
 import { FakeAppsTable } from "../../lambda/__tests__/fixtures/fake-apps-table";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -190,5 +194,32 @@ describe("mirrorToRegistry per-app lock", () => {
       (a) => typeof a[0] === "string" && a[0].includes("mirrorToRegistry"),
     );
     expect(call![1]).toHaveProperty("operation", "updateResource");
+  });
+
+  it("mirrors under a lock the caller already holds, without taking the lock again", async () => {
+    const reg = new FakeRegistry({ workflowIds: [], version: 1 }, table);
+    const ensureHeld = jest.fn().mockResolvedValue(undefined);
+    const heldLock: HeldAppLock = { token: "caller-token", ensureHeld };
+
+    await bind(makeDeps(reg), APP_ID, WF_ID, { userId: "u1" }, { heldLock });
+
+    expect(table.log.filter((l) => l.startsWith("put:"))).toEqual([]);
+    expect(ensureHeld).toHaveBeenCalledTimes(1);
+    expect(reg.manifest.workflowIds).toEqual([WF_ID]);
+  });
+
+  it("does not write, and does not retry, when a caller-held lock was lost", async () => {
+    const reg = new FakeRegistry({ workflowIds: [], version: 1 }, table);
+    const ensureHeld = jest
+      .fn()
+      .mockRejectedValue(new AppLockLostError(APP_ID));
+    const heldLock: HeldAppLock = { token: "caller-token", ensureHeld };
+
+    await expect(
+      bind(makeDeps(reg), APP_ID, WF_ID, { userId: "u1" }, { heldLock }),
+    ).resolves.toBeUndefined();
+
+    expect(ensureHeld).toHaveBeenCalledTimes(1);
+    expect(reg.updateInputs).toHaveLength(0);
   });
 });

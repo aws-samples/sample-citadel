@@ -289,6 +289,29 @@ function commitMutationAccessRoles(
 }
 
 /**
+ * bindWorkflowToApp / unbindWorkflowFromApp delegate their gate to
+ * `runWorkflowBindingUnderLock(appId, event, run)`, which pins the role to
+ * "editor" (verified separately below). A handler is gated through it when
+ * it passes the bare `event` identifier as the second argument.
+ */
+function passesEventToLockedBinding(body: ts.Block): boolean {
+  let found = false;
+  walk(body, (n) => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "runWorkflowBindingUnderLock"
+    ) {
+      const second = n.arguments[1];
+      if (second && ts.isIdentifier(second) && second.text === "event") {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+/**
  * Ops verified to call an assertManifestAccess/assertManifestOwnerAccess
  * gate inside their handler function body before any mutating side effect.
  * `requiredRole` documents which role the call site pins (for humans
@@ -432,17 +455,21 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
         const fnBody = functionBody(fn);
         const direct = GATE_CALL_RE.test(fnBody.getText(sf));
         const viaCommit = commitMutationAccessRoles(fnBody, sf);
-        expect(direct || viaCommit.includes(meta.requiredRole)).toBe(true);
+        const viaLockedBinding =
+          meta.requiredRole === "editor" && passesEventToLockedBinding(fnBody);
+        expect(
+          direct || viaCommit.includes(meta.requiredRole) || viaLockedBinding,
+        ).toBe(true);
       });
     },
   );
 
   describe("commitManifestMutation applies the gate it is handed", () => {
-    test("its body calls assertManifestAccess with the caller-supplied event and role, inside the withAppLock callback after the fresh read", () => {
+    test("its body calls assertManifestAccess with the caller-supplied event and role, inside the withManifestLock callback after the fresh read", () => {
       const fn = findTopLevelFunction(sf, "commitManifestMutation");
       const calls = collectCalls(functionBody(fn), sf);
       expect(calls.some((c) => c.callee === "assertManifestAccess")).toBe(true);
-      // Inside the function passed to withAppLock (so the role is checked
+      // Inside the function passed to withManifestLock (so the role is checked
       // against the record read under the lock), and after the getResource
       // call that read it.
       let gatePos = -1;
@@ -452,7 +479,7 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
         if (
           ts.isCallExpression(n) &&
           ts.isIdentifier(n.expression) &&
-          n.expression.text === "withAppLock"
+          n.expression.text === "withManifestLock"
         ) {
           const callback = n.arguments.find(
             (arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg),
@@ -499,6 +526,79 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
         const text = functionBody(findTopLevelFunction(sf, name)).getText(sf);
         expect(text).toMatch(/commitManifestMutation\s*\(/);
         expect(text).not.toMatch(/\.updateResource\s*\(/);
+      }
+    });
+
+    test("withManifestLock is the only place the resolver takes the lock, and it maps contention and loss to AppManifestConflictError", () => {
+      const fn = findTopLevelFunction(sf, "withManifestLock");
+      const text = functionBody(fn).getText(sf);
+      expect(text).toMatch(/withAppLock\s*\(/);
+      expect(text).toMatch(/AppLockContentionError/);
+      expect(text).toMatch(/AppLockLostError/);
+      expect(text).toMatch(/new AppManifestConflictError/);
+      const other = sf.statements.filter(
+        (st) =>
+          ts.isFunctionDeclaration(st) &&
+          st.name?.text !== "withManifestLock" &&
+          /\bwithAppLock\s*\(/.test(st.getText(sf)),
+      );
+      expect(other).toEqual([]);
+    });
+  });
+
+  describe("runWorkflowBindingUnderLock authorizes on the read taken under the lock", () => {
+    test("it checks the editor role before the lock (fail-fast) and again, after a fresh read, inside the withManifestLock callback", () => {
+      const fn = findTopLevelFunction(sf, "runWorkflowBindingUnderLock");
+      const body = functionBody(fn);
+      const gates: Array<{ pos: number; role: string; underLock: boolean }> =
+        [];
+      let lockPos = -1;
+      let underLockReadPos = -1;
+      walk(body, (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "withManifestLock"
+        ) {
+          lockPos = n.getStart(sf);
+        }
+      });
+      walk(body, (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "assertManifestAccess"
+        ) {
+          const role = n.arguments[3];
+          gates.push({
+            pos: n.getStart(sf),
+            role: role && ts.isStringLiteral(role) ? role.text : "",
+            underLock: lockPos > -1 && n.getStart(sf) > lockPos,
+          });
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "getResource" &&
+          lockPos > -1 &&
+          n.getStart(sf) > lockPos &&
+          underLockReadPos < 0
+        ) {
+          underLockReadPos = n.getStart(sf);
+        }
+      });
+      expect(lockPos).toBeGreaterThan(-1);
+      expect(gates.map((g) => g.role)).toEqual(["editor", "editor"]);
+      expect(gates[0].underLock).toBe(false);
+      expect(gates[1].underLock).toBe(true);
+      expect(underLockReadPos).toBeGreaterThan(-1);
+      expect(gates[1].pos).toBeGreaterThan(underLockReadPos);
+    });
+
+    test("bindWorkflowToApp and unbindWorkflowFromApp hand the lock to the binding service, so the mirror does not take it again", () => {
+      for (const name of ["bindWorkflowToApp", "unbindWorkflowFromApp"]) {
+        const text = functionBody(findTopLevelFunction(sf, name)).getText(sf);
+        expect(text).toMatch(/heldLock:\s*lock/);
       }
     });
   });
