@@ -429,6 +429,141 @@ describe("listOrganizations — sentinel rows and log hygiene", () => {
   });
 });
 
+describe("listOrganizations — sibling rows and paging (CIT-506)", () => {
+  const secretId = "ext-id-SECRET-fedcba9876543210";
+  const orgA = {
+    orgId: "11111111-1111-1111-1111-111111111111",
+    name: "Org A",
+    createdAt: "2024-01-01T00:00:00Z",
+  };
+  const orgB = {
+    orgId: "22222222-2222-2222-2222-222222222222",
+    name: "Org B",
+    createdAt: "2024-01-01T00:00:00Z",
+  };
+  // Sibling rows as the table can hold them, including ones WITHOUT an
+  // itemType: only the `<PREFIX>#` key shape identifies them.
+  const siblingsWithItemType = [
+    { orgId: "NAME#Org A", itemType: "name_reservation", name: "Org A" },
+    { orgId: "NAME#Gone", itemType: "name_tombstone", name: "Gone" },
+    { orgId: "TAG_POLICY#Org A", itemType: "tag_policy", policy: {} },
+    {
+      orgId: "EXTERNAL_ID#Org A",
+      itemType: "org_external_id",
+      externalId: secretId,
+    },
+  ];
+  const siblingsWithoutItemType = [
+    { orgId: "NAME#Org A", name: "Org A", reservedOrgId: orgA.orgId },
+    { orgId: `TAG_POLICY#${orgA.orgId}`, policy: { version: 1 } },
+    { orgId: "EXTERNAL_ID#Org A", name: "Org A", externalId: secretId },
+  ];
+
+  function adminEvent() {
+    cognitoMock
+      .on(AdminListGroupsForUserCommand, { Username: "admin-user" })
+      .resolves({ Groups: [{ GroupName: "admin" }] });
+    return buildEvent("listOrganizations", {
+      username: "admin-user",
+      claims: { "cognito:groups": ["admin"] },
+    });
+  }
+
+  function memberEvent() {
+    cognitoMock
+      .on(AdminListGroupsForUserCommand, { Username: "alice" })
+      .resolves({ Groups: [{ GroupName: "developer" }] });
+    return buildEvent("listOrganizations", {
+      username: "alice",
+      "custom:organization": "Org A",
+    });
+  }
+
+  async function loggedWhile(run: () => Promise<unknown>): Promise<string> {
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map(
+      (m) => jest.spyOn(console, m).mockImplementation(() => undefined),
+    );
+    try {
+      await run();
+      return spies
+        .flatMap((spy) => spy.mock.calls)
+        .map((args) => args.map((a) => JSON.stringify(a)).join(" "))
+        .join("\n");
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  }
+
+  test.each([
+    ["with itemType", siblingsWithItemType],
+    ["without itemType", siblingsWithoutItemType],
+  ])("admin sees only real organisations (siblings %s)", async (_l, rows) => {
+    dynamoMock.on(ScanCommand).resolves({ Items: [orgA, ...rows, orgB] });
+
+    const result = (await handler(adminEvent())) as OrganizationResult[];
+
+    expect(result.map((o) => o.orgId)).toEqual([orgA.orgId, orgB.orgId]);
+  });
+
+  test.each([
+    ["with itemType", siblingsWithItemType],
+    ["without itemType", siblingsWithoutItemType],
+  ])(
+    "non-admin sees exactly one row for their org (siblings %s)",
+    async (_l, rows) => {
+      dynamoMock.on(ScanCommand).resolves({ Items: [...rows, orgA, orgB] });
+
+      const result = (await handler(memberEvent())) as OrganizationResult[];
+
+      expect(result.map((o) => o.orgId)).toEqual([orgA.orgId]);
+    },
+  );
+
+  test.each([
+    ["admin", adminEvent],
+    ["non-admin", memberEvent],
+  ])("%s listing never logs the external id", async (_l, build) => {
+    dynamoMock.on(ScanCommand).resolves({
+      Items: [orgA, ...siblingsWithItemType, ...siblingsWithoutItemType, orgB],
+    });
+    const event = build();
+
+    const logged = await loggedWhile(() => handler(event));
+
+    expect(logged).not.toContain(secretId);
+  });
+
+  test("asks DynamoDB to drop rows that carry an itemType", async () => {
+    dynamoMock.on(ScanCommand).resolves({ Items: [orgA] });
+
+    await handler(adminEvent());
+
+    expect(dynamoMock.commandCalls(ScanCommand)[0].args[0].input).toMatchObject(
+      { FilterExpression: "attribute_not_exists(itemType)" },
+    );
+  });
+
+  test("follows LastEvaluatedKey, including pages the filter emptied", async () => {
+    const key1 = { orgId: "k1" };
+    const key2 = { orgId: "k2" };
+    dynamoMock
+      .on(ScanCommand)
+      .resolvesOnce({ Items: [], LastEvaluatedKey: key1 })
+      .resolvesOnce({ Items: [orgA], LastEvaluatedKey: key2 })
+      .resolvesOnce({ Items: [orgB] });
+
+    const result = (await handler(adminEvent())) as OrganizationResult[];
+
+    expect(result.map((o) => o.orgId)).toEqual([orgA.orgId, orgB.orgId]);
+    const calls = dynamoMock.commandCalls(ScanCommand);
+    expect(calls.map((c) => c.args[0].input.ExclusiveStartKey)).toEqual([
+      undefined,
+      key1,
+      key2,
+    ]);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // listAvailableRoles — must read identity but stays global
 // ---------------------------------------------------------------------------
