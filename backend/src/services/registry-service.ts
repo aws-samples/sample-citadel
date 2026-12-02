@@ -225,6 +225,19 @@ export interface AgentInvocationBlock {
    * role must trust Citadel and is gated by {@link externalId}.
    */
   analysisRoleArn?: string;
+  /**
+   * AGENTCORE_RUNTIME only. Server-stamped record that an administrator
+   * approved invoking exactly {@link target} (a runtime in the platform
+   * account) with the platform identity. Never accepted from client input
+   * (the import validator rejects it); stamped only in the admin import path.
+   * Without it, and without vended invoke-role credentials, the adapter
+   * refuses (legacy records: see `utils/agentcore-runtime-identity.ts`).
+   */
+  platformTargetApproval?: {
+    target: string;
+    approvedBy: string;
+    approvedAt: string;
+  };
 }
 
 /**

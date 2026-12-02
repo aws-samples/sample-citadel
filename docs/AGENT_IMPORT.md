@@ -783,6 +783,12 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Capability source: Tier 0 — the Registry manifest may already be present.
 - Invocation: `AGENTCORE_RUNTIME` via `bedrock-agentcore` `InvokeAgentRuntime`. This is the path already wired in `agent-message-handler`.
 - Gotchas: an AgentCore agent imported from another account is still external — `ownership = 'external'` applies even though the substrate is the same one Citadel uses natively.
+- Invoke identity: the adapter never reaches a runtime as the platform on a tenant's say-so. `importAgent` applies these rules (`utils/agentcore-runtime-identity.ts`; the descriptor rules live in `validateAgentCoreRuntimeIdentity`, `lambda/agent-config-resolver.ts`):
+  - `invocation.target` must be a runtime ARN (`arn:<partition>:bedrock-agentcore:<region>:<account>:runtime/<id>`).
+  - A non-admin must supply a cross-account `invocationRoleArn` whose account equals the runtime ARN's account. The ARN's region must equal the role ARN's region when it carries one (IAM role ARNs normally do not) or the deployment region.
+  - An admin may import a runtime in the platform account (`ACCOUNT_ID`) without a role. That import, and only that one, stamps `invocation.platformTargetApproval` (`target`, `approvedBy`, `approvedAt`) on the record. The marker is server-stamped: a client-supplied one is rejected, a replace re-derives it, and the admin `testImportedAgent` / `probeAgentCandidate` paths stamp it on their transient descriptor.
+  - At invoke time the adapter uses vended invoke-role credentials, or the platform identity when the marker is valid for exactly the record's current target and that target is in the platform account, and otherwise refuses.
+  - **Legacy records.** A record imported before the marker has neither vended credentials nor a marker. It keeps invoking, and each use emits the `AgentCoreRuntimeLegacyPlatformInvoke` metric (namespace `Citadel/Authz`, dimension `Protocol`), until the `AGENTCORE_RUNTIME_LEGACY_CUTOFF` environment variable (ISO date, set with `-c agentcoreRuntimeLegacyCutoff=<date>` at deploy; unset by default) is in the past. After that the invoke refuses and says to re-import. A marker that is present but does not match the record's target is refused regardless of the cutoff. An unparseable cutoff fails the deploy (and is treated as unset at runtime, with a warning). To migrate a record, re-import it: with an invoke role in the runtime's account, or, for a platform runtime, as an admin.
 
 ### Bedrock Agents (classic)
 

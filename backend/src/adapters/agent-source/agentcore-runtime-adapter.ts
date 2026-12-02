@@ -41,6 +41,7 @@ import {
   vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
+import { authorizeAgentCoreRuntimeInvoke } from "../../utils/agentcore-runtime-identity";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 
@@ -68,8 +69,10 @@ export interface AgentCoreRuntimeAdapterDeps {
   /**
    * Cross-account invoke-role credentials (Phase 2, agent-import). When set,
    * invoke() builds its data-plane BedrockAgentCoreClient with these credentials
-   * instead of the handler's own identity. Absent ⇒ the default provider chain
-   * (same-account behaviour, byte-identical to today).
+   * instead of the handler's own identity. Absent ⇒ invoke() refuses, unless the
+   * record carries a valid server-stamped admin approval for its platform-account
+   * target (then the default provider chain is used) or predates that marker
+   * (legacy window, see utils/agentcore-runtime-identity.ts).
    */
   credentialProvider?: AdapterCredentialProvider;
 }
@@ -91,6 +94,15 @@ export class AgentCoreRuntimeAdapter implements AgentSourceAdapter {
     descriptor: AgentCapabilityDescriptor,
   ): Promise<InvokeResponse> {
     const { target, region } = descriptor.invocation;
+
+    // CIT-477: never fall back to the platform identity on a tenant's say-so.
+    // Throws unless vended credentials, an admin approval of exactly this
+    // target, or the legacy window apply. Runs before any transport is built.
+    authorizeAgentCoreRuntimeInvoke({
+      invocation: descriptor.invocation,
+      hasVendedCredentials: this.deps.credentialProvider !== undefined,
+      platformAccountId: process.env.ACCOUNT_ID,
+    });
 
     const payload = JSON.stringify({
       prompt: req.prompt,

@@ -94,6 +94,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { buildImportDiscoveryPolicy } from "../src/utils/agent-import-policy";
+import { agentcoreRuntimeLegacyCutoffEnv } from "./agentcore-runtime-legacy-cutoff";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 
@@ -359,6 +360,9 @@ export class RegistryStack extends cdk.Stack {
           // and the governance enforcement mode.
           ORGANIZATIONS_TABLE: props.organisationTable.tableName,
           ENVIRONMENT: props.environment,
+          // Legacy window for the test-invoke / probe adapter path
+          // (utils/agentcore-runtime-identity.ts); unset by default.
+          ...agentcoreRuntimeLegacyCutoffEnv(this),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AgentImportResolverFunctionLogs", {
