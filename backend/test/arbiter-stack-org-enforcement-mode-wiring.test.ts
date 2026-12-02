@@ -1,7 +1,7 @@
 /**
  * CIT-217 slice 2: the arbiter Lambdas that load governance state (worker,
- * step runner, supervisor) read an organisation's enforcement-mode override
- * from the organisation table.
+ * step runner, supervisor, workflow timeout watchdog) read an organisation's
+ * enforcement-mode override from the organisation table.
  *
  * The organisation table also holds `EXTERNAL_ID#<name>` rows whose
  * `externalId` attribute is a per-tenant STS secret, so a table-wide read
@@ -35,6 +35,7 @@ const GOVERNED_FUNCTIONS = [
   "WorkerAgentWrapper",
   "StepRunnerFunction",
   "SupervisorAgent",
+  "WorkflowTimeoutWatchdogFunction",
 ];
 // Mirrors _ORG_RESERVATION_ATTRIBUTES + _ORG_ROW_ATTRIBUTES in
 // arbiter/governance/hierarchy.py.

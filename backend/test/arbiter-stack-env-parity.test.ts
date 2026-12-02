@@ -368,19 +368,16 @@ const TARGETS: Target[] = [
     // release tables, governance SSM parameters) that the watchdog role
     // deliberately lacks (least-privilege decision a41e12a6; the Step Runner
     // test pins dynamodb:Query as NOT granted), so this is a design change
-    // tracked as a follow-up, not a one-line env fix.
+    // tracked as a follow-up, not a one-line env fix. ORGANIZATIONS_TABLE is
+    // wired (CIT-217 slice 2); the per-org override is read only while the
+    // deployment mode is below strict, so it stays unused here until
+    // ENVIRONMENT and the SSM grant are wired.
     knownGaps: {
       AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
       APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
       ENVIRONMENT: "governance mode SSM path; role has no ssm grant",
       RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
-      // hierarchy.py reads an org's enforcement override only when
-      // ORGANIZATIONS_TABLE is set; the watchdog role has no grant on the
-      // organisation table, so it applies the deployment values (its mode
-      // already resolves fail-closed to strict without ENVIRONMENT).
-      ORGANIZATIONS_TABLE:
-        "per-org enforcement override read; role has no grant",
     },
   },
 ];

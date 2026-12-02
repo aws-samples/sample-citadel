@@ -88,8 +88,8 @@ _mode_retry_after: dict[str, float] = {}
 # could not be resolved and the resolver failed closed or served a
 # last-known-good value". Dimension ``Reason``: environment_unset |
 # ssm_error | invalid_value | org_read_error (the per-organisation override
-# row could not be read; the resolver served the last-known-good override or,
-# without one, the deployment mode).
+# row could not be read; the resolver used the deployment mode, never a stale
+# override).
 _METRIC_NAMESPACE = "Citadel/Workflows"
 _METRIC_UNRESOLVED = "GovernanceModeUnresolved"
 # Emitted once per (Kind, Reason) per state load when a policy row fails
@@ -853,8 +853,9 @@ class _OrgOverride:
 
 _NO_ORG_OVERRIDE = _OrgOverride()
 
-# Maps org NAME to (override, loaded_at). Holds ONLY successful reads, so an
-# entry is always a last-known-good value even once it has expired.
+# Maps org NAME to (override, loaded_at). Holds ONLY successful reads. A failed
+# read evicts the entry: the read-error floor is the deployment mode, so an
+# expired override is never served again.
 _org_override_cache: dict[str, tuple[_OrgOverride, float]] = {}
 
 # Maps org NAME to the time before which a failed read is not retried.
@@ -928,11 +929,13 @@ def _get_org_override(org_id: Any, force_reload: bool = False) -> _OrgOverride:
 
     An unresolved org (``None``, empty, or not a string) has no override, so
     the caller uses the deployment values. Successful reads are cached for
-    ``_MODE_CACHE_TTL_SECONDS``. A failed read serves the last-known-good
-    override (stale-on-error: an override can only tighten, so keeping it
-    during an outage never loosens anything) or, with none, "not set" (the
-    deployment mode), emits ``GovernanceModeUnresolved`` (Reason
-    ``org_read_error``) and is retried after ``_MODE_FAILURE_RETRY_TTL_SECONDS``.
+    ``_MODE_CACHE_TTL_SECONDS``. A failed read yields "not set", so the caller
+    floors at the deployment mode, exactly as ``resolveEnforcementModeForOrg``
+    in ``backend/src/utils/governance-flag.ts`` does: a previously read
+    override is evicted and never served stale. The failure is logged and
+    emitted once as ``GovernanceModeUnresolved`` (Reason ``org_read_error``),
+    and the read is retried after ``_MODE_FAILURE_RETRY_TTL_SECONDS`` (calls
+    inside that window return "not set" without logging again).
     """
     if not isinstance(org_id, str) or not org_id:
         return _NO_ORG_OVERRIDE
@@ -955,30 +958,26 @@ def _get_org_override(org_id: Any, force_reload: bool = False) -> _OrgOverride:
         return _NO_ORG_OVERRIDE
 
     now = time.time()
-    last_known_good = _org_override_cache.get(org_id)
+    cached = _org_override_cache.get(org_id)
 
     if not force_reload:
-        if last_known_good is not None:
-            override, loaded_at = last_known_good
+        if cached is not None:
+            override, loaded_at = cached
             if now - loaded_at < _MODE_CACHE_TTL_SECONDS:
                 return override
         retry_after = _org_override_retry_after.get(org_id)
         if retry_after is not None and now < retry_after:
-            return last_known_good[0] if last_known_good else _NO_ORG_OVERRIDE
+            return _NO_ORG_OVERRIDE
 
     try:
         override = _load_org_override(org_id)
     except Exception as error:  # any read failure: IAM, throttling, network, config
+        _org_override_cache.pop(org_id, None)
         _org_override_retry_after[org_id] = now + _MODE_FAILURE_RETRY_TTL_SECONDS
         logger.warning(
             "Failed to read the enforcement override of organisation %r; using "
-            "%s; retrying in %ds. Error: %s",
+            "the deployment mode; retrying in %ds. Error: %s",
             org_id,
-            (
-                "the last-known-good override"
-                if last_known_good
-                else "the deployment mode"
-            ),
             _MODE_FAILURE_RETRY_TTL_SECONDS,
             error,
             extra={
@@ -987,7 +986,7 @@ def _get_org_override(org_id: Any, force_reload: bool = False) -> _OrgOverride:
             },
         )
         _emit_unresolved_metric("org_read_error")
-        return last_known_good[0] if last_known_good else _NO_ORG_OVERRIDE
+        return _NO_ORG_OVERRIDE
 
     _org_override_cache[org_id] = (override, now)
     _org_override_retry_after.pop(org_id, None)
@@ -1215,7 +1214,7 @@ def load_governance_state(
             org enforcement modes and the earliest of the deployment and org
             grandfathering cutoffs. ``None``, empty or an unknown name uses the
             deployment values (decision 43b0b1bb), as does an unreadable org
-            row (stale override first, see ``_get_org_override``).
+            row (see ``_get_org_override``).
 
     Returns:
         A ``GovernanceState`` snapshot, including the resolved
