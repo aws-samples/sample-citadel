@@ -12,7 +12,7 @@ import {
 const APPSYNC_ENDPOINT = process.env.APPSYNC_ENDPOINT!;
 const AWS_REGION = process.env.AWS_REGION || "us-east-1";
 
-const publishChatterMutation = `
+export const publishChatterMutation = `
   mutation PublishChatter($input: AgentChatterInput!) {
     publishChatter(input: $input) {
       id

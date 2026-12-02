@@ -1233,9 +1233,35 @@ describe("RegistryStack — live membership + subscription invalidation (CIT-463
     expect(tpl).toContain("$util.toJson($ctx.result)");
   });
 
-  test("onFabricationEvent does not replace the implicit orgId argument filter (no explicit subscription filter)", () => {
+  test("onFabricationEvent's response template sets an explicit orgId data filter from the subscription argument", () => {
     const tpl = resolverFor(template, "Subscription", "onFabricationEvent")
       .ResponseMappingTemplate as string;
-    expect(tpl).not.toContain("setSubscriptionFilter");
+    expect(tpl).toContain("$extensions.setSubscriptionFilter(");
+    expect(tpl).toMatch(/"filterGroup":\s*\[/);
+    expect(tpl).toMatch(
+      /"fieldName":\s*"orgId",\s*"operator":\s*"eq",\s*"value":\s*\$ctx\.args\.orgId/,
+    );
+  });
+
+  test("onFabricationEvent keeps both the data filter and the invalidation filter, data filter first, result last", () => {
+    const tpl = resolverFor(template, "Subscription", "onFabricationEvent")
+      .ResponseMappingTemplate as string;
+    const data = tpl.indexOf("$extensions.setSubscriptionFilter(");
+    const inval = tpl.indexOf("$extensions.setSubscriptionInvalidationFilter(");
+    const result = tpl.indexOf("$util.toJson($ctx.result)");
+    expect(data).toBeGreaterThanOrEqual(0);
+    expect(inval).toBeGreaterThan(data);
+    expect(result).toBeGreaterThan(inval);
+  });
+
+  test("onFabricationEvent's data filter does not key on the caller's sub (that is the invalidation filter's field)", () => {
+    const tpl = resolverFor(template, "Subscription", "onFabricationEvent")
+      .ResponseMappingTemplate as string;
+    const dataBlock = tpl.slice(
+      tpl.indexOf("$extensions.setSubscriptionFilter("),
+      tpl.indexOf("$extensions.setSubscriptionInvalidationFilter("),
+    );
+    expect(dataBlock).not.toContain("userSub");
+    expect(dataBlock).not.toContain("$ctx.identity");
   });
 });

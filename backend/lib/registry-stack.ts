@@ -1111,11 +1111,25 @@ export class RegistryStack extends cdk.Stack {
         fabricationEventSubscriptionAuthorizerFunction,
       );
 
-    // CIT-463: register an invalidation filter on the caller's sub, matching
-    // onChatter's authorizer in projects-stack.ts, so the projects-owned
+    // Subscription.onFabricationEvent response template, matching onChatter
+    // in projects-stack.ts: an explicit enhanced data filter on orgId (the
+    // FabricationEvent type's org field is orgId, selected by the
+    // publishFabricationEvent mutation in
+    // src/lambda/fabrication-event-handler.ts and guarded by
+    // subscription-publisher-selection-sets.test.ts), then the CIT-463
+    // invalidation filter on the caller's sub so the projects-owned
     // invalidateUserSubscriptions mutation can force-close this subscription
     // too.
     const ON_FABRICATION_EVENT_RESPONSE_MAPPING = `
+$extensions.setSubscriptionFilter({
+  "filterGroup": [{
+    "filters": [{
+      "fieldName": "orgId",
+      "operator": "eq",
+      "value": $ctx.args.orgId
+    }]
+  }]
+})
 $extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
   "userSub": { "eq": $ctx.identity.sub }
 }))
