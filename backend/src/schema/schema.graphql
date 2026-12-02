@@ -341,6 +341,13 @@ type Mutation {
   connectIntegration(integrationId: ID!): Integration
   disconnectIntegration(integrationId: ID!): Integration
   publishFabricationEvent(input: FabricationEventInput!): FabricationEvent @aws_iam
+  # CIT-463: closes an open onChatter/onFabricationEvent subscription for one
+  # user (invalidation, not fan-out data) when their membership changes.
+  # IAM-only per the AppSync guidance on invalidation mutations ("treat
+  # mutations used to invalidate subscription connections as administrative
+  # operations"). Returns the sub it invalidated so callers can confirm the
+  # mutation ran; there is no entity to read back.
+  invalidateUserSubscriptions(sub: ID!): InvalidateUserSubscriptionsResult @aws_iam
   createDataStore(input: CreateDataStoreInput!): DataStore
   updateDataStore(input: UpdateDataStoreInput!): DataStore
   deleteDataStore(dataStoreId: ID!): DeleteDataStoreResult
@@ -1214,6 +1221,11 @@ type FabricationQueueItem {
   submittedAt: AWSDateTime!
   errorMessage: String
   metadata: AWSJSON
+}
+
+# CIT-463 invalidateUserSubscriptions result.
+type InvalidateUserSubscriptionsResult {
+  sub: ID!
 }
 
 type FabricationEvent {

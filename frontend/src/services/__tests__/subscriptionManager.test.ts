@@ -71,7 +71,11 @@ describe('SubscriptionManager', () => {
       expect(serverService.subscribe).toHaveBeenCalledWith(
         query,
         variables,
-        expect.any(Function)
+        expect.any(Function),
+        expect.objectContaining({
+          onError: expect.any(Function),
+          onComplete: expect.any(Function),
+        })
       );
     });
 

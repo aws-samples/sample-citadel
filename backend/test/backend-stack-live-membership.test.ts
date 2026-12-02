@@ -1,0 +1,137 @@
+/**
+ * Live-membership CDK wiring (CIT-463; utils/live-authz.ts,
+ * utils/live-membership-mode.ts):
+ *   - BackendStack owns a SEPARATE enforcement-mode SSM parameter
+ *     (/citadel/authz/live-membership/<env>), seeded 'shadow', distinct from
+ *     the role-gate parameter so the two flip independently.
+ *   - The user-management resolver gets LIVE_MEMBERSHIP_PARAMETER, a read of
+ *     only that parameter, and read+write (GetItem and UpdateItem) on the
+ *     UserOrgMembership table: the caller check reads the row and every
+ *     revocation raises `revokedBefore` on it.
+ *
+ * In-process synth, same pattern as backend-stack-role-gate.test.ts.
+ */
+import * as cdk from "aws-cdk-lib";
+import { Template } from "aws-cdk-lib/assertions";
+import * as fs from "fs";
+import * as path from "path";
+import { scaffoldBackendAssetDirs } from "./helpers/scaffold-stub-assets";
+
+scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
+
+const EXTRA_ASSET_DIRS = [
+  path.resolve(__dirname, "../src/lambda/seed-admin-user"),
+  path.resolve(__dirname, "../src/lambda/seed-organizations"),
+];
+for (const dir of EXTRA_ASSET_DIRS) {
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+}
+
+import { BackendStack } from "../lib/backend-stack";
+
+jest.setTimeout(60000);
+
+const PARAM_NAME = "/citadel/authz/live-membership/test";
+const HANDLER = "user-management-resolver.handler";
+
+type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+let resources: Record<string, { Type: string; Properties?: Json }>;
+
+beforeAll(() => {
+  const app = new cdk.App();
+  const stack = new BackendStack(app, "LiveMembershipStack", {
+    environment: "test",
+    env: { account: "123456789012", region: "us-east-1" },
+  });
+  resources = Template.fromStack(stack).toJSON().Resources;
+});
+
+function functionByHandler(handler: string): {
+  logicalId: string;
+  props: Json;
+} {
+  const hit = Object.entries(resources).find(
+    ([, r]) =>
+      r.Type === "AWS::Lambda::Function" && r.Properties?.Handler === handler,
+  );
+  if (!hit) throw new Error(`no function with handler ${handler}`);
+  return { logicalId: hit[0], props: hit[1].Properties as Json };
+}
+
+function roleStatements(fn: { props: Json }): Json[] {
+  const roleRef = fn.props.Role["Fn::GetAtt"][0] as string;
+  const out: Json[] = [];
+  for (const r of Object.values(resources)) {
+    if (r.Type !== "AWS::IAM::Policy") continue;
+    const roles = (r.Properties?.Roles ?? []) as Array<{ Ref?: string }>;
+    if (!roles.some((x) => x.Ref === roleRef)) continue;
+    out.push(...(r.Properties?.PolicyDocument.Statement as Json[]));
+  }
+  return out;
+}
+
+function actionsOf(stmt: Json): string[] {
+  return Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
+}
+
+function membershipTableLogicalId(): string {
+  const hit = Object.entries(resources).find(
+    ([, r]) =>
+      r.Type === "AWS::DynamoDB::Table" &&
+      r.Properties?.TableName === "citadel-user-org-membership-test",
+  );
+  if (!hit) throw new Error("no UserOrgMembership table");
+  return hit[0];
+}
+
+describe("live-membership CDK wiring", () => {
+  test("creates the enforcement-mode parameter seeded at shadow", () => {
+    const param = Object.values(resources).find(
+      (r) =>
+        r.Type === "AWS::SSM::Parameter" && r.Properties?.Name === PARAM_NAME,
+    );
+    expect(param).toBeDefined();
+    expect(param?.Properties?.Value).toBe("shadow");
+    expect(param?.Properties?.Type).toBe("String");
+  });
+
+  test("the live-membership parameter is not the role-gate parameter", () => {
+    const names = Object.values(resources)
+      .filter((r) => r.Type === "AWS::SSM::Parameter")
+      .map((r) => r.Properties?.Name);
+    expect(names).toContain("/citadel/authz/role-gate/test");
+    expect(names).toContain(PARAM_NAME);
+  });
+
+  test("the user-management resolver names the parameter and the membership table", () => {
+    const env = functionByHandler(HANDLER).props.Environment.Variables;
+    expect(env.LIVE_MEMBERSHIP_PARAMETER).toBe(PARAM_NAME);
+    expect(env.USER_ORG_MEMBERSHIP_TABLE).toBeDefined();
+    expect(env.ENVIRONMENT).toBe("test");
+  });
+
+  test("the user-management resolver can read only the live-membership parameter from SSM", () => {
+    const ssm = roleStatements(functionByHandler(HANDLER)).filter((s) =>
+      actionsOf(s).includes("ssm:GetParameter"),
+    );
+    expect(ssm).toHaveLength(1);
+    const resource = JSON.stringify(ssm[0].Resource);
+    expect(resource).toContain("parameter/citadel/authz/live-membership/test");
+    expect(resource).not.toContain("*");
+    expect(actionsOf(ssm[0])).toEqual(["ssm:GetParameter"]);
+  });
+
+  test.each(["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:PutItem"])(
+    "the user-management resolver is granted %s on the membership table",
+    (action) => {
+      const tableId = membershipTableLogicalId();
+      const granted = roleStatements(functionByHandler(HANDLER)).some(
+        (s) =>
+          actionsOf(s).includes(action) &&
+          JSON.stringify(s.Resource).includes(tableId),
+      );
+      expect(granted).toBe(true);
+    },
+  );
+});

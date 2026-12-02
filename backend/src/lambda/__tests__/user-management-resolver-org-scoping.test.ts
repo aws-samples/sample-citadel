@@ -41,7 +41,11 @@ import {
   ListGroupsCommand,
   AdminSetUserPasswordCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
-import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  ScanCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 const cognitoMock = mockClient(CognitoIdentityProviderClient);
@@ -49,6 +53,7 @@ const dynamoMock = mockClient(DynamoDBDocumentClient);
 
 process.env.USER_POOL_ID = "test-pool";
 process.env.ORGANISATION_TABLE = "test-orgs";
+process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
 import { handler } from "../user-management-resolver";
 
@@ -456,6 +461,13 @@ describe("adminResetUserPassword / adminResendInvitation — no temp password in
       .on(AdminListGroupsForUserCommand, { Username: "admin-user" })
       .resolves({ Groups: [{ GroupName: "admin" }] });
     cognitoMock.on(AdminSetUserPasswordCommand).resolves({});
+    // adminResetUserPassword resolves the target's sub for the revocation
+    // watermark (CIT-463) before it resets anything.
+    cognitoMock.on(AdminGetUserCommand, { Username: "bob" }).resolves({
+      Username: "bob",
+      UserAttributes: [{ Name: "sub", Value: "bob-sub" }],
+    });
+    dynamoMock.on(UpdateCommand).resolves({});
   });
 
   test("adminResetUserPassword response never contains the temp password", async () => {

@@ -79,6 +79,7 @@ describe("tag-policy enforcement — ORGANIZATIONS_TABLE wiring + grants", () =>
       adrsTable: backendStack.adrsTable,
       organisationTable: backendStack.organisationTable,
       projectsTable: backendStack.projectsTable,
+      userOrgMembershipTable: backendStack.userOrgMembershipTable,
     });
 
     const gatewayStack = new GatewayStack(app, "TestGatewayTagPolicy", {

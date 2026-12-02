@@ -715,6 +715,11 @@ export class ProjectsStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           USER_POOL_ID: props.userPool.userPoolId,
+          // Live membership check (CIT-463, utils/live-authz-core.ts) — this
+          // resolver is always strict and reads the membership row, not
+          // Cognito; USER_ORG_MEMBERSHIP_TABLE replaces the AdminGetUser
+          // grant below.
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -728,12 +733,11 @@ export class ProjectsStack extends cdk.Stack {
       },
     );
 
-    chatterSubscriptionAuthorizerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["cognito-idp:AdminGetUser"],
-        resources: [props.userPool.userPoolArn],
-      }),
+    // CIT-463: cognito-idp:AdminGetUser was unused dead weight (the
+    // authorizer never called it) and is replaced by the DynamoDB read the
+    // live membership check actually makes.
+    props.userOrgMembershipTable.grantReadData(
+      chatterSubscriptionAuthorizerFunction,
     );
 
     const chatterSubscriptionAuthorizerDataSource = makeLambdaDataSource(
@@ -741,11 +745,88 @@ export class ProjectsStack extends cdk.Stack {
       chatterSubscriptionAuthorizerFunction,
     );
 
-    makeResolver(
+    // CIT-463: register an invalidation filter on the caller's sub alongside
+    // the default passthrough response, so invalidateUserSubscriptions
+    // (below) can force-close this subscription when membership changes.
+    // AWS documents an invalidation filter alongside an explicit
+    // setSubscriptionFilter. It does NOT state that the implicit orgId
+    // argument filter stays active when only an invalidation filter is set,
+    // so no explicit subscription filter is added here (it could change
+    // delivery) and the dev-env smoke test must confirm tenancy still holds:
+    // publish for org B and assert an org A subscriber receives nothing.
+    const ON_CHATTER_RESPONSE_MAPPING = `
+$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
+  "userSub": { "eq": $ctx.identity.sub }
+}))
+$util.toJson($ctx.result)`;
+
+    const onChatterResolver = new appsyncCfn.CfnResolver(
+      this,
       "OnChatterSubscriptionAuthorizerResolver",
-      "Subscription",
-      "onChatter",
+      {
+        apiId: props.appSyncApi.apiId,
+        typeName: "Subscription",
+        fieldName: "onChatter",
+        dataSourceName: chatterSubscriptionAuthorizerDataSource.attrName,
+        requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
+        responseMappingTemplate: ON_CHATTER_RESPONSE_MAPPING,
+      },
+    );
+    onChatterResolver.addResourceDependency(
       chatterSubscriptionAuthorizerDataSource,
+    );
+
+    // CIT-463: IAM-only invalidation mutation (user-management-resolver.ts
+    // calls it after writing the revocation watermark). NONE data source —
+    // same "publish + fanout" shape as governance-stack.ts's
+    // publishGovernanceEvent, except the response template calls
+    // invalidateSubscriptions instead of echoing a payload for fan-out. AWS
+    // docs: "treat mutations used to invalidate subscription connections as
+    // administrative operations" — @aws_iam on the schema field is that
+    // restriction.
+    const invalidateUserSubscriptionsDataSource = new appsyncCfn.CfnDataSource(
+      this,
+      "InvalidateUserSubscriptionsNoneDataSource",
+      {
+        apiId: props.appSyncApi.apiId,
+        name: "InvalidateUserSubscriptionsNoneDataSource",
+        type: "NONE",
+        description:
+          "Passthrough data source for the invalidateUserSubscriptions mutation (CIT-463).",
+      },
+    );
+
+    const invalidateUserSubscriptionsResolver = new appsyncCfn.CfnResolver(
+      this,
+      "InvalidateUserSubscriptionsResolver",
+      {
+        apiId: props.appSyncApi.apiId,
+        typeName: "Mutation",
+        fieldName: "invalidateUserSubscriptions",
+        dataSourceName: invalidateUserSubscriptionsDataSource.attrName,
+        requestMappingTemplate: `{
+  "version": "2017-02-28",
+  "payload": { "sub": $util.toJson($ctx.args.sub) }
+}`,
+        // Both onChatter (owned by this stack) and onFabricationEvent
+        // (owned by RegistryStack) are invalidated by ONE call to this
+        // mutation, since AppSync resolvers are per-(type,field), not
+        // per-owning-stack, and a mutation can only live in one place. Two
+        // calls, well under the documented 5-per-request limit.
+        responseMappingTemplate: `
+$extensions.invalidateSubscriptions({
+  "subscriptionField": "onChatter",
+  "payload": { "userSub": $ctx.args.sub }
+})
+$extensions.invalidateSubscriptions({
+  "subscriptionField": "onFabricationEvent",
+  "payload": { "userSub": $ctx.args.sub }
+})
+$util.toJson($ctx.result)`,
+      },
+    );
+    invalidateUserSubscriptionsResolver.addResourceDependency(
+      invalidateUserSubscriptionsDataSource,
     );
 
     // EventBridge rule for agent chatter — narrowed (chatter-producer

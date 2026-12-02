@@ -167,6 +167,17 @@ function createFixture(app: cdk.App) {
     userPoolName: "citadel-test-pool",
   });
 
+  const userOrgMembershipTable = new dynamodb.Table(
+    backendStack,
+    "UserOrgMembershipTable",
+    {
+      tableName: "citadel-user-org-membership-test",
+      partitionKey: { name: "sub", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    },
+  );
+
   return {
     appSyncApi,
     agentEventBus,
@@ -179,6 +190,7 @@ function createFixture(app: cdk.App) {
     organisationTable,
     projectsTable,
     userPool,
+    userOrgMembershipTable,
   };
 }
 
@@ -1150,5 +1162,80 @@ describe("RegistryStack — CIT-125 slice A shared async DLQ shape", () => {
 
   test("shared async DLQ carries the design queue shape (14d retention, SQS-managed SSE, enforceSSL policy)", () => {
     assertSharedAsyncDlqShape(template, "registry");
+  });
+});
+
+type AnyJson = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+function authorizerRoleActions(template: Template): string[] {
+  const fns = template.findResources("AWS::Lambda::Function", {
+    Properties: { Handler: "chatter-subscription-authorizer.handler" },
+  });
+  const [fn] = Object.values(fns) as AnyJson[];
+  const roleRef = fn.Properties.Role["Fn::GetAtt"][0] as string;
+  const policies = template.findResources("AWS::IAM::Policy");
+  return Object.values(policies)
+    .filter((p) =>
+      JSON.stringify((p as AnyJson).Properties.Roles ?? []).includes(roleRef),
+    )
+    .flatMap((p) => (p as AnyJson).Properties.PolicyDocument.Statement)
+    .flatMap((s: AnyJson) => ([] as string[]).concat(s.Action));
+}
+
+function authorizerEnv(template: Template): AnyJson {
+  const fns = template.findResources("AWS::Lambda::Function", {
+    Properties: { Handler: "chatter-subscription-authorizer.handler" },
+  });
+  const [fn] = Object.values(fns) as AnyJson[];
+  return fn.Properties.Environment.Variables;
+}
+
+function resolverFor(template: Template, type: string, field: string): AnyJson {
+  const hits = Object.values(
+    template.findResources("AWS::AppSync::Resolver", {
+      Properties: { TypeName: type, FieldName: field },
+    }),
+  ) as AnyJson[];
+  expect(hits).toHaveLength(1);
+  return hits[0].Properties;
+}
+
+describe("RegistryStack — live membership + subscription invalidation (CIT-463)", () => {
+  let template: Template;
+  beforeAll(() => {
+    ({ template } = createTestStack());
+  });
+
+  test("the authorizer reads the membership row: env names the table, role has dynamodb:GetItem", () => {
+    expect(authorizerEnv(template).USER_ORG_MEMBERSHIP_TABLE).toBeDefined();
+    expect(authorizerRoleActions(template)).toContain("dynamodb:GetItem");
+  });
+
+  test("the authorizer role no longer holds the dead cognito-idp:AdminGetUser grant", () => {
+    expect(authorizerRoleActions(template)).not.toContain(
+      "cognito-idp:AdminGetUser",
+    );
+  });
+
+  test("the authorizer role is read-only on the membership table (no write action)", () => {
+    const writes = authorizerRoleActions(template).filter((a) =>
+      /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
+    );
+    expect(writes).toEqual([]);
+  });
+
+  test("onFabricationEvent's response template sets the invalidation filter on the caller's sub and still returns the result", () => {
+    const tpl = resolverFor(template, "Subscription", "onFabricationEvent")
+      .ResponseMappingTemplate as string;
+    expect(tpl).toContain("$extensions.setSubscriptionInvalidationFilter(");
+    expect(tpl).toContain("$util.transform.toSubscriptionFilter(");
+    expect(tpl).toMatch(/"userSub":\s*\{\s*"eq":\s*\$ctx\.identity\.sub\s*\}/);
+    expect(tpl).toContain("$util.toJson($ctx.result)");
+  });
+
+  test("onFabricationEvent does not replace the implicit orgId argument filter (no explicit subscription filter)", () => {
+    const tpl = resolverFor(template, "Subscription", "onFabricationEvent")
+      .ResponseMappingTemplate as string;
+    expect(tpl).not.toContain("setSubscriptionFilter");
   });
 });

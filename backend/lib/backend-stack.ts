@@ -1200,6 +1200,23 @@ export class BackendStack extends cdk.Stack {
     });
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
 
+    // Live-membership enforcement mode for privileged resolvers
+    // (utils/live-authz.ts, CIT-463). A SEPARATE parameter from the role gate
+    // so the two rollouts flip independently. Seeded 'shadow': a caller whose
+    // token no longer matches the UserOrgMembership row, or predates its
+    // revokedBefore watermark, is logged and counted but allowed. An operator
+    // moves it to 'strict' once the LiveAuthzDenied metric shows no
+    // legitimate caller denied. The subscription authorizer does NOT read it:
+    // that check is always strict.
+    const liveMembershipParameterName = `/citadel/authz/live-membership/${props.environment}`;
+    new ssm.StringParameter(this, "LiveMembershipModeParam", {
+      parameterName: liveMembershipParameterName,
+      stringValue: "shadow",
+      description:
+        "Live-membership enforcement mode for privileged resolvers: permissive | shadow | strict",
+    });
+    const liveMembershipParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${liveMembershipParameterName}`;
+
     // Governance-ledger audit rows (utils/governance-ledger-writer.ts).
     // The ledger table is owned by ArbiterStack, instantiated AFTER this
     // stack, so a construct reference would be a cyclic stack dependency:
@@ -1576,6 +1593,11 @@ export class BackendStack extends cdk.Stack {
           // Authoritative user↔org store written by assignUserRole
           // (decision 00d40a31).
           USER_ORG_MEMBERSHIP_TABLE: userOrgMembershipTable.tableName,
+          // Mode of the live-membership check on the caller (CIT-463).
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName,
+          // Dimension of the LiveAuthzDenied metric (utils/emf.ts); unset
+          // would label it with the default "dev".
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1945,7 +1967,16 @@ export class BackendStack extends cdk.Stack {
 
     // Grant DynamoDB permissions to user management function
     organisationTable.grantReadData(userManagementResolverFunction);
+    // Read+write: assignUserRole puts the row, every sign-out path raises its
+    // revokedBefore watermark (UpdateItem), and the caller check gets it.
     userOrgMembershipTable.grantReadWriteData(userManagementResolverFunction);
+    userManagementResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [liveMembershipParameterArn],
+      }),
+    );
 
     // Organization Management Resolver
     const organizationResolverFunction = new lambda.Function(
@@ -2524,6 +2555,28 @@ export class BackendStack extends cdk.Stack {
         ],
       }),
     );
+
+    // CIT-463: the two Lambdas that change or sweep a user's membership call
+    // the IAM-only invalidateUserSubscriptions mutation (utils/
+    // appsync-publish.ts) to close that user's open onChatter /
+    // onFabricationEvent streams. The API is created after these functions,
+    // so the endpoint is added here. appsync:GraphQL is scoped to that one
+    // field, the same shape as the fan-out grant above.
+    for (const fn of [
+      userManagementResolverFunction,
+      organizationResolverFunction,
+    ]) {
+      fn.addEnvironment("APPSYNC_ENDPOINT", this.appSyncApi.graphqlUrl);
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["appsync:GraphQL"],
+          resources: [
+            `${this.appSyncApi.arn}/types/Mutation/fields/invalidateUserSubscriptions`,
+          ],
+        }),
+      );
+    }
 
     // Fan-out failure observability: the fan-out Lambda emits a best-effort
     // Citadel/Workflows FanoutPublishFailure metric whenever a publish fails

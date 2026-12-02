@@ -55,10 +55,10 @@ describe('SubscriptionManager — composite subscription keying', () => {
 
     expect(serverService.subscribe).toHaveBeenCalledTimes(2);
     expect(serverService.subscribe).toHaveBeenNthCalledWith(
-      1, query, { projectId: 'proj-A' }, expect.any(Function),
+      1, query, { projectId: 'proj-A' }, expect.any(Function), expect.any(Object),
     );
     expect(serverService.subscribe).toHaveBeenNthCalledWith(
-      2, query, { projectId: 'proj-B' }, expect.any(Function),
+      2, query, { projectId: 'proj-B' }, expect.any(Function), expect.any(Object),
     );
   });
 

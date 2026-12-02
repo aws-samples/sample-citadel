@@ -1,4 +1,5 @@
 import { summarizeAppSyncEvent } from "../utils/redact-auth";
+import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import {
   deriveRoles,
   isAdminFromEvent,
@@ -445,13 +446,29 @@ async function sweepMembershipRows(
           },
         }),
       );
-      const unprocessed =
-        result?.UnprocessedItems?.[USER_ORG_MEMBERSHIP_TABLE]?.length ?? 0;
+      const leftOver =
+        result?.UnprocessedItems?.[USER_ORG_MEMBERSHIP_TABLE] ?? [];
+      const unprocessed = leftOver.length;
       if (unprocessed > 0) {
         console.error(
           `${unprocessed} membership row(s) for "${orgName}" (orgId ${orgId}) were left unprocessed by BatchWriteItem; sweep manually.`,
         );
       }
+      // CIT-463: a user whose row is gone is no longer a member, so close
+      // any onChatter/onFabricationEvent stream they still hold. Only subsubs
+      // whose row was actually deleted; a row left behind is still a
+      // membership. Best-effort: the subscribe-time live check refuses a
+      // resubscribe either way.
+      const notDeleted = new Set(
+        leftOver
+          .map((r) => r.DeleteRequest?.Key?.sub)
+          .filter((v): v is string => typeof v === "string"),
+      );
+      await invalidateSweptSubs(
+        chunk.filter((sub) => !notDeleted.has(sub)),
+        orgName,
+        orgId,
+      );
     } catch (error: unknown) {
       console.error(
         `Could not delete membership rows ${JSON.stringify(chunk)} for "${orgName}" (orgId ${orgId}); sweep manually.`,
@@ -459,6 +476,28 @@ async function sweepMembershipRows(
       );
     }
   }
+}
+
+/**
+ * Best-effort invalidation of the open streams of users whose membership row
+ * was just swept (CIT-463). Never throws.
+ */
+async function invalidateSweptSubs(
+  subs: string[],
+  orgName: string,
+  orgId: string,
+): Promise<void> {
+  const outcomes = await Promise.allSettled(
+    subs.map((sub) => invalidateUserSubscriptions(sub)),
+  );
+  outcomes.forEach((outcome, i) => {
+    if (outcome.status === "rejected") {
+      console.error(
+        `Could not invalidate subscriptions for swept sub ${subs[i]} (org "${orgName}", orgId ${orgId}).`,
+        outcome.reason,
+      );
+    }
+  });
 }
 
 async function deleteOrganization(

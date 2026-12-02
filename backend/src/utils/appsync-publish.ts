@@ -92,3 +92,76 @@ export async function publishAppStatusEvent(
     console.error("AppSync publishAppStatusEvent error (non-fatal):", error);
   }
 }
+
+/**
+ * Calls the invalidateUserSubscriptions AppSync mutation (CIT-463) to force
+ * -close a user's open onChatter/onFabricationEvent subscriptions after a
+ * membership change. @aws_iam on the schema field, so this signs with the
+ * caller's own execution-role credentials (the same SigV4 pattern as
+ * publishAppStatusEvent above). Best-effort: a failure here must never
+ * block or roll back the role/org change that triggered it — the live
+ * membership check (utils/live-authz-core.ts) at subscribe time is the
+ * fail-closed backstop for a subscriber this call fails to reach.
+ */
+export async function invalidateUserSubscriptions(sub: string): Promise<void> {
+  if (!APPSYNC_ENDPOINT) {
+    console.warn(
+      "APPSYNC_ENDPOINT not configured, skipping invalidateUserSubscriptions",
+    );
+    return;
+  }
+
+  const mutation = `
+    mutation InvalidateUserSubscriptions($sub: ID!) {
+      invalidateUserSubscriptions(sub: $sub) {
+        sub
+      }
+    }
+  `;
+
+  const body = JSON.stringify({ query: mutation, variables: { sub } });
+
+  try {
+    const url = new URL(APPSYNC_ENDPOINT);
+
+    const request = new HttpRequest({
+      method: "POST",
+      hostname: url.hostname,
+      path: url.pathname,
+      headers: {
+        "Content-Type": "application/json",
+        host: url.hostname,
+      },
+      body,
+    });
+
+    const signer = new SignatureV4({
+      credentials: defaultProvider(),
+      region: AWS_REGION,
+      service: "appsync",
+      sha256: Sha256,
+    });
+
+    const signed = await signer.sign(request);
+
+    const response = await fetch(APPSYNC_ENDPOINT, {
+      method: "POST",
+      headers: signed.headers as Record<string, string>,
+      body,
+    });
+
+    if (!response.ok) {
+      const text = await response.text();
+      console.error(
+        "AppSync invalidateUserSubscriptions failed:",
+        response.status,
+        text,
+      );
+    }
+  } catch (error) {
+    console.error(
+      "AppSync invalidateUserSubscriptions error (non-fatal):",
+      error,
+    );
+  }
+}

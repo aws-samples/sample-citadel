@@ -38,6 +38,8 @@ interface SubscriptionState {
   reconnectAttempts: number;
   reconnectTimer: NodeJS.Timeout | null;
   maxReconnectAttempts: number;
+  /** When the current backend stream was opened (ms epoch). */
+  connectedAt: number;
 }
 
 /**
@@ -107,6 +109,11 @@ class SubscriptionManager implements SubscriptionManagerInterface {
   private readonly MAX_RECONNECT_ATTEMPTS = 5;
   private readonly INITIAL_RECONNECT_DELAY_MS = 1000; // 1 second
   private readonly MAX_RECONNECT_DELAY_MS = 30000; // 30 seconds
+  // A stream that stayed up at least this long before the server ended it
+  // (e.g. a membership-change invalidation) earns a fresh reconnect budget,
+  // so a long session is not exhausted by occasional legitimate resubscribes
+  // while a stream that dies at once still hits MAX_RECONNECT_ATTEMPTS.
+  private readonly STABLE_CONNECTION_MS = 30000;
 
   private constructor() {
     this.subscriptions = new Map();
@@ -207,6 +214,10 @@ class SubscriptionManager implements SubscriptionManagerInterface {
             // Emit error event to local subscribers
             this.emitSubscriptionError(eventType, error as Error, state?.reconnectAttempts || 0, subscriptionKey);
           }
+        },
+        {
+          onError: (error: unknown) => this.handleStreamError(subscriptionKey, error),
+          onComplete: () => this.handleStreamComplete(subscriptionKey),
         }
       );
 
@@ -248,6 +259,7 @@ class SubscriptionManager implements SubscriptionManagerInterface {
           reconnectAttempts: 0,
           reconnectTimer: null,
           maxReconnectAttempts: this.MAX_RECONNECT_ATTEMPTS,
+          connectedAt: Date.now(),
         };
         this.subscriptions.set(subscriptionKey, state);
       } else {
@@ -257,6 +269,7 @@ class SubscriptionManager implements SubscriptionManagerInterface {
           backendUnsubscribe();
         };
         state.isActive = true;
+        state.connectedAt = Date.now();
         state.subscriptionQuery = subscriptionQuery;
         state.variables = variables;
         state.transformer = transformer;
@@ -545,6 +558,110 @@ class SubscriptionManager implements SubscriptionManagerInterface {
 
     // Emit error event to local subscribers (Requirement 3.3)
     eventBus.emit(EVENT_TYPES.SUBSCRIPTION_ERROR, errorEvent);
+  }
+
+  /**
+   * True when a stream error is an authorization refusal (expired or revoked
+   * session, wrong organisation, or the subscription authorizer's own
+   * refusal). Retrying cannot fix these; matching too much only stops the
+   * retries, which is the safe direction.
+   */
+  private isAuthorizationError(error: unknown): boolean {
+    const pattern =
+      /unauthori[sz]ed|not authori[sz]ed|access denied|forbidden|CrossOrgSubscriptionError|permission denied/i;
+    const e = error as
+      | { name?: unknown; message?: unknown; errors?: unknown }
+      | null
+      | undefined;
+    const texts: string[] = [];
+    if (typeof error === 'string') texts.push(error);
+    if (typeof e?.name === 'string') texts.push(e.name);
+    if (typeof e?.message === 'string') texts.push(e.message);
+    if (Array.isArray(e?.errors)) {
+      for (const item of e.errors as Array<{ errorType?: unknown; message?: unknown }>) {
+        if (typeof item?.errorType === 'string') texts.push(item.errorType);
+        if (typeof item?.message === 'string') texts.push(item.message);
+      }
+    }
+    return texts.some((t) => pattern.test(t));
+  }
+
+  /**
+   * An established stream failed. An authorization refusal stops the
+   * subscription for good (no retry loop against a denial); anything else
+   * goes through the bounded backoff.
+   */
+  private handleStreamError(subscriptionKey: string, error: unknown): void {
+    const state = this.subscriptions.get(subscriptionKey);
+    if (!state || !state.isActive) {
+      return;
+    }
+
+    if (this.isAuthorizationError(error)) {
+      this.stopAfterAuthorizationFailure(subscriptionKey, error);
+      return;
+    }
+
+    this.reconnectAfterStreamEnd(subscriptionKey);
+  }
+
+  /**
+   * The server ended the stream without an error: the backend invalidates a
+   * user's streams when their membership changes. Resubscribing runs the
+   * subscription authorizer again, which refuses a user who no longer
+   * belongs.
+   */
+  private handleStreamComplete(subscriptionKey: string): void {
+    const state = this.subscriptions.get(subscriptionKey);
+    if (!state || !state.isActive) {
+      return;
+    }
+    this.reconnectAfterStreamEnd(subscriptionKey);
+  }
+
+  private reconnectAfterStreamEnd(subscriptionKey: string): void {
+    const state = this.subscriptions.get(subscriptionKey);
+    if (!state) {
+      return;
+    }
+    if (Date.now() - state.connectedAt >= this.STABLE_CONNECTION_MS) {
+      state.reconnectAttempts = 0;
+    }
+    this.scheduleReconnection(subscriptionKey);
+  }
+
+  private stopAfterAuthorizationFailure(subscriptionKey: string, error: unknown): void {
+    const state = this.subscriptions.get(subscriptionKey);
+    if (!state) {
+      return;
+    }
+
+    if (state.reconnectTimer) {
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+    }
+    if (state.backendUnsubscribe) {
+      try {
+        state.backendUnsubscribe();
+      } catch (unsubscribeError) {
+        console.error(
+          `[SubscriptionManager] Error cleaning up refused subscription for ${state.eventType}:`,
+          unsubscribeError
+        );
+      }
+      state.backendUnsubscribe = null;
+    }
+    // Inactive but kept, like the max-attempts stop, so an explicit
+    // re-initialisation (a fresh user action) can try again.
+    state.isActive = false;
+
+    const reason = new Error(
+      `Subscription refused: not authorized (${
+        error instanceof Error ? error.message : 'authorization error'
+      })`
+    );
+    subscriptionLogger.trackReconnectionFailure(state.eventType, reason);
+    this.emitSubscriptionError(state.eventType, reason, state.reconnectAttempts, subscriptionKey);
   }
 
   /**

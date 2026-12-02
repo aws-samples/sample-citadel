@@ -155,6 +155,7 @@ const registryStack = new RegistryStack(
     adrsTable: backendStack.adrsTable,
     organisationTable: backendStack.organisationTable,
     projectsTable: backendStack.projectsTable,
+    userOrgMembershipTable: backendStack.userOrgMembershipTable,
   },
 );
 registryStack.addStackDependency(backendStack);

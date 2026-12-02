@@ -173,11 +173,13 @@ describe("chatter tenancy surface — gate enumeration (publish + subscribe + wi
       expect(stack).toContain('"chatter-subscription-authorizer.handler"');
       // …exposed as a data source…
       expect(stack).toContain("ChatterSubscriptionAuthorizer");
-      // …and attached to Subscription.onChatter via makeResolver. Pin the
-      // exact (typeName, fieldName, dataSource) triple in argument order so
-      // rewiring onChatter to a different data source fails here.
+      // …and attached to Subscription.onChatter. CIT-463 replaced the
+      // makeResolver passthrough with a CfnResolver so its response template
+      // can register the invalidation filter; the (typeName, fieldName,
+      // dataSource) triple is still pinned so rewiring onChatter to a
+      // different data source fails here.
       const resolverRe =
-        /makeResolver\(\s*"OnChatterSubscriptionAuthorizerResolver",\s*"Subscription",\s*"onChatter",\s*chatterSubscriptionAuthorizerDataSource,?\s*\)/;
+        /new appsyncCfn\.CfnResolver\(\s*this,\s*"OnChatterSubscriptionAuthorizerResolver",\s*\{[^}]*?typeName:\s*"Subscription",\s*fieldName:\s*"onChatter",\s*dataSourceName:\s*chatterSubscriptionAuthorizerDataSource\.attrName,/s;
       expect(resolverRe.test(stack)).toBe(true);
     });
 
