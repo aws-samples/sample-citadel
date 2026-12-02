@@ -96,12 +96,43 @@ describe("live-membership CDK wiring", () => {
     expect(param?.Properties?.Type).toBe("String");
   });
 
-  test("the live-membership parameter is not the role-gate parameter", () => {
-    const names = Object.values(resources)
-      .filter((r) => r.Type === "AWS::SSM::Parameter")
-      .map((r) => r.Properties?.Name);
-    expect(names).toContain("/citadel/authz/role-gate/test");
-    expect(names).toContain(PARAM_NAME);
+  describe("the role-gate parameter is a separate create-only seed", () => {
+    const ROLE_GATE_PARAM = "/citadel/authz/role-gate/test";
+
+    function seedCall(which: "Create" | "Update" | "Delete"): Json | undefined {
+      const hit = Object.values(resources).find(
+        (r) =>
+          r.Type === "Custom::AWS" &&
+          JSON.stringify(r.Properties?.Create ?? "").includes(ROLE_GATE_PARAM),
+      );
+      if (!hit) throw new Error("no custom resource seeds the role-gate param");
+      const raw = hit.Properties?.[which];
+      if (raw === undefined) return undefined;
+      return JSON.parse(
+        typeof raw === "string" ? raw : JSON.stringify(raw),
+      ) as Json;
+    }
+
+    test("the template holds no CloudFormation-managed role-gate parameter", () => {
+      const names = Object.values(resources)
+        .filter((r) => r.Type === "AWS::SSM::Parameter")
+        .map((r) => r.Properties?.Name);
+      expect(names).not.toContain(ROLE_GATE_PARAM);
+      expect(names).toContain(PARAM_NAME);
+    });
+
+    test("a Create call puts the role-gate parameter with Overwrite=false", () => {
+      expect(seedCall("Create")).toMatchObject({
+        service: "SSM",
+        action: "putParameter",
+        parameters: { Name: ROLE_GATE_PARAM, Overwrite: false },
+      });
+    });
+
+    test("the seed defines no Update or Delete call", () => {
+      expect(seedCall("Update")).toBeUndefined();
+      expect(seedCall("Delete")).toBeUndefined();
+    });
   });
 
   test("the user-management resolver names the parameter and the membership table", () => {
