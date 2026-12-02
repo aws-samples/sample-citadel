@@ -23,9 +23,11 @@ interface Tier3ProposalPanelProps {
    * accepted state. The panel NEVER fetches on mount.
    */
   proposedManifest?: ProposedManifest | null;
-  /** Optional cross-account discovery role threaded into the proposal request. */
+  /**
+   * Optional cross-account discovery role threaded into the proposal request.
+   * The external id is the organisation's and is added by the platform.
+   */
   discoveryRoleArn?: string;
-  discoveryExternalId?: string;
   /** Notified after a successful accept with the updated record. */
   onAccepted?: (record: AgentImportRecord) => void;
 }
@@ -48,7 +50,6 @@ export function Tier3ProposalPanel({
   reference,
   proposedManifest = null,
   discoveryRoleArn,
-  discoveryExternalId,
   onAccepted,
 }: Tier3ProposalPanelProps) {
   const [proposal, setProposal] = useState<ProposedManifest | null>(proposedManifest);
@@ -80,12 +81,9 @@ export function Tier3ProposalPanel({
     setPhase('proposing');
     setError(null);
     try {
-      const opts: { discoveryRoleArn?: string; discoveryExternalId?: string } = {};
-      if (discoveryRoleArn) opts.discoveryRoleArn = discoveryRoleArn;
-      if (discoveryExternalId) opts.discoveryExternalId = discoveryExternalId;
       await agentImportService.proposeAgentManifestTier3(
         reference,
-        Object.keys(opts).length > 0 ? opts : undefined,
+        discoveryRoleArn ? { discoveryRoleArn } : undefined,
       );
       setProposal(null);
       setPhase('pending');

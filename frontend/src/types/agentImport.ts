@@ -71,17 +71,12 @@ export interface DiscoverAgentsInput {
   manifest?: Record<string, unknown>;
   /**
    * Optional read-only IAM role ARN in the *target* AWS account that Citadel
-   * assumes (presenting `discoveryExternalId`) to SCAN/DESCRIBE a cross-account
-   * target. Operator-supplied for cross-account discovery; omitted for
+   * assumes (presenting the organisation's external id, which the platform adds
+   * itself) to SCAN/DESCRIBE a cross-account target. Operator-supplied for cross-account discovery; omitted for
    * same-account scans. Distinct from the import-time `invocationRoleArn`
    * (cross-account invoke) and `invocationAnalysisRoleArn` (trust-path analysis).
    */
   discoveryRoleArn?: string;
-  /**
-   * Optional external ID Citadel presents when assuming `discoveryRoleArn`.
-   * Only meaningful for cross-account discovery whose role trust policy requires it.
-   */
-  discoveryExternalId?: string;
 }
 
 /**
@@ -185,17 +180,13 @@ export interface ImportAgentInput {
   invocationAnalysisRoleArn?: string;
   /**
    * Optional IAM role ARN in the *target* AWS account that Citadel assumes
-   * (presenting `invocationExternalId`) to INVOKE a cross-account agent. The
-   * role must trust Citadel and require the external ID. Distinct from the
+   * (presenting the organisation's external id, which the platform adds itself)
+   * to INVOKE a cross-account agent. The role must trust Citadel and require
+   * the organisation's external ID. Distinct from the
    * read-only `invocationAnalysisRoleArn` (activation trust-path analysis only).
    * Operator-supplied; omitted for same-account targets.
    */
   invocationRoleArn?: string;
-  /**
-   * Optional external ID Citadel presents when assuming `invocationRoleArn`.
-   * Only meaningful for cross-account targets whose role trust policy requires it.
-   */
-  invocationExternalId?: string;
   region?: string;
   account?: string;
   sourceArn?: string;
@@ -234,13 +225,11 @@ export interface TestImportedAgentInput {
   invocationSecret?: string;
   invocationMode?: string;
   /**
-   * Optional cross-account invoke role ARN (assumed while presenting
-   * `invocationExternalId`) so a pre-activation test-invoke can reach a
+   * Optional cross-account invoke role ARN (assumed while presenting the
+   * organisation's external id) so a pre-activation test-invoke can reach a
    * cross-account target. Mirrors `ImportAgentInput.invocationRoleArn`.
    */
   invocationRoleArn?: string;
-  /** Optional external ID presented when assuming `invocationRoleArn`. */
-  invocationExternalId?: string;
   region?: string;
   account?: string;
   prompt?: string;

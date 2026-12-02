@@ -1005,13 +1005,10 @@ input DiscoverAgentsInput {
   manifest: AWSJSON
   # Optional CROSS-ACCOUNT SCAN: a READ-ONLY discovery role in the TARGET
   # account that Citadel assumes (externalId-gated) to run the tag scan there.
-  # The role's trust policy must allow Citadel + the external id. Absent ⇒
-  # same-account scan under Citadel's own identity.
+  # The role's trust policy must allow Citadel + the caller organisation's
+  # external id, which the platform presents; the client never supplies one.
+  # Absent ⇒ same-account scan under Citadel's own identity.
   discoveryRoleArn: String
-  # Rejected when set: the STS ExternalId presented when assuming
-  # discoveryRoleArn is the organisation's, minted by the platform
-  # (confused-deputy guard). Kept so existing clients still validate.
-  discoveryExternalId: String
 }
 
 # Flat discovered-agent candidate (provenance flattened from the internal
