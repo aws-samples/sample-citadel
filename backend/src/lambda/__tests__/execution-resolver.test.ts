@@ -2,6 +2,14 @@
  * Unit tests for execution-resolver Lambda
  * Uses aws-sdk-client-mock for DynamoDB, EventBridge, Cognito
  */
+// The role gate has its own suites (utils/__tests__/write-gate.test.ts and
+// execution-resolver-role-gate.test.ts). With no ROLE_GATE_PARAMETER the gate
+// fails closed to strict, so this suite stubs it and tests only resolver
+// behaviour.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import {
   DynamoDBDocumentClient,
   GetCommand,

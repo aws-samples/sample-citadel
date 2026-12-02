@@ -432,9 +432,9 @@ async function listExecutions(
  * throws, shadow/permissive log and proceed. Running, cancelling and resuming
  * a workflow mutate the app's runtime state, so they take the same rule as a
  * workflow update: app editor (or admin) for an app-bound row, registry:update
- * for an org-level one. The action (run | cancel | resume) lets the gate keep
- * org-level rows in shadow under strict (write-gate.ts, CIT-473 carve-out). Placed at dispatch inside each write function, after
- * the tenant check and before the first write or event.
+ * for an org-level one, with no exception under strict. Placed at dispatch
+ * inside each write function, after the tenant check and before the first
+ * write or event.
  */
 async function gateExecutionWrite(
   event: ExecutionResolverEvent,

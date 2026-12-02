@@ -15,16 +15,6 @@
  * mutation proceeds; in strict it throws. An unresolved mode reads as strict
  * (role-gate-mode.ts). Only call this from client-facing dispatch;
  * service-to-service callers must not be gated.
- *
- * Shadow carve-out (decision 8163f418, CIT-473): while the global mode is
- * strict, running, cancelling and resuming an ORG-LEVEL workflow (appId null)
- * stays in shadow, because developer and project_manager hold no
- * registry:update and strict would lock them out of the 18 published
- * org-level workflows until the permission model is decided. A carved-out
- * denial is logged and counted exactly like a shadow would-block, with
- * `carveOut` on the log line and a `CarveOut` metric dimension, and the write
- * proceeds. Every other operation is enforced. To remove the carve-out, empty
- * `ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS`.
  */
 import { createAuthContext, hasPermission } from "./auth";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
@@ -45,18 +35,6 @@ export type WriteAction =
   | "run"
   | "cancel"
   | "resume";
-
-/**
- * Org-level workflow actions that stay in shadow while the global mode is
- * strict. Empty this array to remove the carve-out (one constant).
- */
-export const ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS: readonly WriteAction[] = [
-  "run",
-  "cancel",
-  "resume",
-];
-/** Value of the `carveOut` log field and the `CarveOut` metric dimension. */
-export const ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL = "org_level_execution";
 
 export interface WriteGateRow {
   action: WriteAction;
@@ -89,14 +67,6 @@ function getRegistryService(): RegistryService {
 /** Test-only: drop the cached registry client. */
 export function __resetWriteGateForTest(): void {
   registryServiceInstance = null;
-}
-
-function isCarvedOut(kind: WriteKind, row: WriteGateRow): boolean {
-  return (
-    kind === "workflow" &&
-    !row.appId &&
-    ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS.includes(row.action)
-  );
 }
 
 function isCreateLike(action: WriteAction): boolean {
@@ -203,7 +173,6 @@ export async function assertWriteAllowed(
   if (!denial) return;
 
   const mode = await getRoleGateMode();
-  const carvedOut = mode === "strict" && isCarvedOut(kind, row);
   const field = fieldOf(event);
   const auth = createAuthContext(event);
   console.warn(
@@ -215,9 +184,6 @@ export async function assertWriteAllowed(
       roles: auth.roles,
       reason: denial.reason,
       mode,
-      ...(carvedOut
-        ? { carveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL, enforced: false }
-        : {}),
     }),
   );
   emitMetrics({
@@ -226,9 +192,8 @@ export async function assertWriteAllowed(
     dimensions: {
       Kind: kind,
       Field: field,
-      ...(carvedOut ? { CarveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL } : {}),
     },
   });
 
-  if (mode === "strict" && !carvedOut) throw denial.error;
+  if (mode === "strict") throw denial.error;
 }

@@ -5,8 +5,8 @@
  * Part 1 uses the REAL write-gate with the role-gate mode read from a mocked
  * SSM parameter: a read-only member (developer) is denied in strict on an
  * app-bound row and logged-then-allowed in shadow; a writer (architect)
- * succeeds. An ORG-LEVEL row is carved out: under strict a read-only member is
- * logged as a would-block and proceeds (CIT-473, write-gate.ts).
+ * succeeds. An ORG-LEVEL row takes the same rule: under strict a read-only
+ * member is refused before any write or event, and architect and admin pass.
  * Part 2 pins that cancel never rewrites a terminal run and emits nothing.
  * Which row the gate receives is pinned in
  * execution-resolver-role-gate-wiring.test.ts.
@@ -193,23 +193,34 @@ describe("execution-resolver role gate", () => {
       ]);
     });
 
-    test("strict: an org-level read-only member is carved out, logged as a would-block, and proceeds", async () => {
+    test("strict: an org-level read-only member is refused before any write or event", async () => {
       setMode("strict");
       seedRows({});
-      await expect(
-        invoke(makeEvent(field, args, READ_ONLY)),
-      ).resolves.toBeTruthy();
-      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
-      expect(deniedLogs(warn)).toEqual([
+      await expect(invoke(makeEvent(field, args, READ_ONLY))).rejects.toThrow(
+        /registry:update permission required/,
+      );
+      expect(sideEffects()).toBe(0);
+      const logs = deniedLogs(warn);
+      expect(logs).toEqual([
         expect.objectContaining({
           kind: "workflow",
           field,
           reason: "missing_permission:registry:update",
           mode: "strict",
-          carveOut: "org_level_execution",
-          enforced: false,
         }),
       ]);
+      expect(logs[0]).not.toHaveProperty("carveOut");
+      expect(logs[0]).not.toHaveProperty("enforced");
+    });
+
+    test("strict: an org-level admin succeeds and nothing is logged as denied", async () => {
+      setMode("strict");
+      seedRows({});
+      await expect(
+        invoke(makeEvent(field, args, ["admin"])),
+      ).resolves.toBeTruthy();
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
+      expect(deniedLogs(warn)).toHaveLength(0);
     });
 
     test("shadow: a read-only member is logged and the call proceeds", async () => {
