@@ -161,11 +161,16 @@ jest.mock("../../utils/credential-manager", () => ({
 // ── Mock external-id: the register hop checks the organisation's id resolves
 //    (fail closed) but never reads or stores a tenant-supplied one. ────────
 const mockResolveOrgExternalId = jest.fn();
+// The discovery hops (CIT-478) present the organisation's id through
+// resolveHopExternalId.
+const mockResolveHopExternalId = jest.fn();
 jest.mock("../../utils/external-id", () => ({
   __esModule: true,
   ...jest.requireActual("../../utils/external-id"),
   resolveOrgExternalId: (...args: unknown[]) =>
     mockResolveOrgExternalId(...args),
+  resolveHopExternalId: (...args: unknown[]) =>
+    mockResolveHopExternalId(...args),
 }));
 
 import {
@@ -299,6 +304,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockResolveOrgExternalId.mockReset();
   mockResolveOrgExternalId.mockResolvedValue("ORG-MINTED-ID");
+  mockResolveHopExternalId.mockReset();
+  mockResolveHopExternalId.mockResolvedValue("ORG-MINTED-ID");
   mockExtractOrgFromEvent.mockResolvedValue(ORG);
   // Discovery authz: deny by default each test (clearAllMocks preserves a
   // prior test's mockReturnValue, so re-establish the safe default here).
@@ -2028,7 +2035,7 @@ describe("handler — discoverAgents", () => {
     ]);
   });
 
-  it("SCAN threads discoveryRoleArn/discoveryExternalId into the tagScanDiscover scope", async () => {
+  it("SCAN threads discoveryRoleArn and the organisation-minted external id into the tagScanDiscover scope", async () => {
     const scannedArn = "arn:aws:lambda:us-east-1:222233334444:function:xacct";
     mockTagScanDiscover.mockResolvedValue([
       {
@@ -2052,7 +2059,6 @@ describe("handler — discoverAgents", () => {
         tagValue: "true",
         discoveryRoleArn:
           "arn:aws:iam::222233334444:role/citadel-readonly-discovery",
-        discoveryExternalId: "citadel-ext-scan-1",
       }),
     )) as FlatAgentCandidate[];
 
@@ -2062,7 +2068,7 @@ describe("handler — discoverAgents", () => {
       tagValue: "true",
       discoveryRoleArn:
         "arn:aws:iam::222233334444:role/citadel-readonly-discovery",
-      discoveryExternalId: "citadel-ext-scan-1",
+      discoveryExternalId: "ORG-MINTED-ID",
     });
     expect(res).toHaveLength(1);
     expect(res[0].account).toBe("222233334444");
@@ -2330,7 +2336,6 @@ describe("handler — discoverAgents authorization", () => {
       event.arguments.input = {
         source: "SCAN",
         discoveryRoleArn: "arn:aws:iam::111122223333:role/Same",
-        discoveryExternalId: "e",
       } as never;
       await expect(handler(event)).rejects.toThrow(/requires the admin role/i);
       expect(mockTagScanDiscover).not.toHaveBeenCalled();
@@ -2348,7 +2353,6 @@ describe("handler — discoverAgents authorization", () => {
       event.arguments.input = {
         source: "SCAN",
         discoveryRoleArn: "arn:aws:iam::999988887777:role/Discovery",
-        discoveryExternalId: "ext-1",
       } as never;
       await expect(handler(event)).resolves.toEqual([]);
       expect(mockTagScanDiscover).toHaveBeenCalledTimes(1);

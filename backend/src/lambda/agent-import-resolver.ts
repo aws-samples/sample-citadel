@@ -75,6 +75,7 @@ import {
   rejectClientExternalId,
   resolveHopExternalId,
   resolveOrgExternalId,
+  type ExternalIdHop,
 } from "../utils/external-id";
 import {
   vendImportCredentials,
@@ -719,7 +720,8 @@ export const handler = async (
         }
         // Optional CROSS-ACCOUNT describe (US-IMP Phase-2): when a discovery
         // role is supplied, the describe runs in the TARGET account under that
-        // assumed READ-ONLY role (externalId-gated); absent ⇒ same-account.
+        // assumed READ-ONLY role (presenting the organisation's minted external
+        // id); absent ⇒ same-account.
         const discoveryRoleArn = asNonEmptyString(
           event.arguments?.discoveryRoleArn,
         );
@@ -729,10 +731,17 @@ export const handler = async (
         if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
           requireAdminForPlatformIdentity(event, "describeAgentCandidate");
         }
+        // CIT-478: the id presented is the organisation's, never the client's.
+        const discoveryExternalId = await resolveDiscoveryExternalId(
+          event,
+          discoveryRoleArn,
+          event.arguments?.discoveryExternalId,
+          "import-describe",
+        );
         return await describeAgentCandidate(
           ref,
           discoveryRoleArn,
-          asNonEmptyString(event.arguments?.discoveryExternalId),
+          discoveryExternalId,
         );
       }
       default:
@@ -941,6 +950,32 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
 }
 
 /**
+ * The external id a discovery hop presents when it assumes `discoveryRoleArn`
+ * (CIT-478, CIT-406 slice 2): the caller organisation's id, minted by the
+ * platform. The tenant does not choose it, so a client-supplied
+ * `discoveryExternalId` is rejected the way {@link rejectClientExternalId}
+ * rejects it on the invoke, attest and test hops, with or without a role.
+ *
+ * Returns `undefined` when no role is supplied (a same-account hop assumes
+ * nothing). A discovery hop has no stored record, so there is no legacy id to
+ * honour: the organisation's id is always used, and the legacy cutoff and
+ * `ExternalIdLegacyUsed` metric stay with {@link resolveHopExternalId}. It
+ * fails closed (throws) when the organisation or its id cannot be resolved,
+ * before anything is assumed.
+ */
+async function resolveDiscoveryExternalId(
+  event: ImportAgentEvent,
+  discoveryRoleArn: string | undefined,
+  clientExternalId: unknown,
+  hop: ExternalIdHop,
+): Promise<string | undefined> {
+  rejectClientExternalId(asNonEmptyString(clientExternalId));
+  if (!discoveryRoleArn) return undefined;
+  const callerOrg = await extractOrgFromEvent(event);
+  return resolveHopExternalId({ org: callerOrg ?? "", hop });
+}
+
+/**
  * `discoverAgents` query: enumerate importable candidates by source.
  *   - SCAN     → Resource Groups Tagging API scan ({@link tagScanDiscover})
  *   - PASTE    → resolve a single pasted ARN/URL ref ({@link resolveSourceRef})
@@ -969,12 +1004,20 @@ async function discoverAgents(
       // (externalId-gated) and scans THERE; absent ⇒ same-account scan under
       // this Lambda's identity (unchanged).
       // TODO(agent-import): cross-account describe of scanned candidates
+      const discoveryRoleArn = asNonEmptyString(flat.discoveryRoleArn);
+      // CIT-478: the id presented is the organisation's, never the client's.
+      const discoveryExternalId = await resolveDiscoveryExternalId(
+        event,
+        discoveryRoleArn,
+        flat.discoveryExternalId,
+        "import-discover",
+      );
       const candidates = await tagScanDiscover({
         region: asNonEmptyString(flat.region),
         tagKey: asNonEmptyString(flat.tagKey),
         tagValue: asNonEmptyString(flat.tagValue),
-        discoveryRoleArn: asNonEmptyString(flat.discoveryRoleArn),
-        discoveryExternalId: asNonEmptyString(flat.discoveryExternalId),
+        discoveryRoleArn,
+        discoveryExternalId,
       });
       return candidates.map(toFlatCandidate);
     }
@@ -2750,9 +2793,10 @@ async function sendManifestProposalToFabricator(
  *
  * Authorization mirrors the discovery/attest gate: only `admin` or `architect`
  * may propose (it inspects the customer's account via the describe path). For a
- * CROSS-ACCOUNT candidate, supply `discoveryRoleArn` (+ `discoveryExternalId`):
- * a READ-ONLY role in the TARGET account assumed (externalId-gated) for the
- * signal-gathering describe.
+ * CROSS-ACCOUNT candidate, supply `discoveryRoleArn`: a READ-ONLY role in the
+ * TARGET account assumed for the signal-gathering describe, presenting the
+ * caller organisation's minted external id (CIT-478). A client-supplied
+ * `discoveryExternalId` (the 4th argument) is rejected.
  *
  * @returns `{ requestId, status: 'PENDING' }` on a successful enqueue.
  */
@@ -2760,7 +2804,7 @@ export async function proposeAgentManifestTier3(
   ref: string,
   event: ImportAgentEvent,
   discoveryRoleArn?: string,
-  discoveryExternalId?: string,
+  clientDiscoveryExternalId?: string,
   correlationId: string = uuidv4(),
 ): Promise<Tier3ProposalResult> {
   // 1. Authorization: admin OR architect only (same gate as discovery/attest).
@@ -2780,8 +2824,16 @@ export async function proposeAgentManifestTier3(
   //    candidate describeAgentCandidate assumes the supplied READ-ONLY discovery
   //    role (externalId-gated) so the describe runs in the target account. We
   //    additionally allow-list ONLY safe fields into the enqueued signals.
+  //    CIT-478: the id presented is the organisation's. The 4th argument is the
+  //    client's `discoveryExternalId`; it is rejected, never forwarded.
+  const orgExternalId = await resolveDiscoveryExternalId(
+    event,
+    discoveryRoleArn,
+    clientDiscoveryExternalId,
+    "import-propose",
+  );
   const descriptor = JSON.parse(
-    await describeAgentCandidate(ref, discoveryRoleArn, discoveryExternalId),
+    await describeAgentCandidate(ref, discoveryRoleArn, orgExternalId),
   ) as DescribedDescriptor;
   const signals = buildTier3ProposalSignals(ref, descriptor);
 

@@ -135,6 +135,15 @@ jest.mock("../../utils/trust-path", () => {
   };
 });
 
+// ── external-id: the id presented on the discovery hop is the organisation's
+//    (CIT-478). ─────────────────────────────────────────────────────────────
+const mockResolveHop = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: (...a: unknown[]) => mockResolveHop(...a),
+}));
+
 // ── Mock @aws-sdk/client-sqs: capture the SendMessageCommand input. ───────
 const mockSqsSend = jest.fn().mockResolvedValue({ MessageId: "m-1" });
 jest.mock("@aws-sdk/client-sqs", () => ({
@@ -292,6 +301,8 @@ beforeEach(() => {
     target: ARN,
   });
   mockDescribe.mockResolvedValue(describedWithSecret());
+  mockResolveHop.mockReset();
+  mockResolveHop.mockResolvedValue("ORG-MINTED-ID");
 });
 
 // ===========================================================================
@@ -403,11 +414,11 @@ describe("proposeAgentManifestTier3", () => {
       ARN,
       adminEvent,
       "arn:aws:iam::999988887777:role/citadel-discovery",
-      "ext-1",
     );
 
     expect(result.status).toBe("PENDING");
     expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
+    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe("ORG-MINTED-ID");
     expect(mockSqsSend).toHaveBeenCalledTimes(1);
   });
 

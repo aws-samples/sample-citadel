@@ -369,13 +369,13 @@ The import surface is served by `backend/src/lambda/agent-import-resolver.ts`, w
 
 | Operation | Kind | Signature (schema) | Behaviour |
 |-----------|------|--------------------|-----------|
-| `discoverAgents` | Query | `(input: DiscoverAgentsInput!): [AgentCandidate!]!` | Enumerate candidates by `SCAN` (Resource Groups Tagging API), `PASTE` (one ARN/URL), or `MANIFEST`; cross-account via `discoveryRoleArn` + `discoveryExternalId` |
-| `describeAgentCandidate` | Query | `(ref, discoveryRoleArn?, discoveryExternalId?): AWSJSON!` | Resolve a ref to a capability descriptor; substrate-keyed describe dispatch for ECS/EKS/EC2; cross-account read-only assume |
+| `discoverAgents` | Query | `(input: DiscoverAgentsInput!): [AgentCandidate!]!` | Enumerate candidates by `SCAN` (Resource Groups Tagging API), `PASTE` (one ARN/URL), or `MANIFEST`; cross-account via `discoveryRoleArn` (presents the organisation-minted external id) |
+| `describeAgentCandidate` | Query | `(ref, discoveryRoleArn?): AWSJSON!` | Resolve a ref to a capability descriptor; substrate-keyed describe dispatch for ECS/EKS/EC2; cross-account read-only assume |
 | `importAgent` | Mutation | `(input: ImportAgentInput!): ImportAgentResult!` | Register a DRAFT/inactive record, `origin.ownership='external'`; conflict `LINK`/`REPLACE`/`COPY`; raw secret → Secrets Manager (`secretRef` only on the record); system import ADR + authority grant + `pending` attestation |
 | `attestAgentImport` | Mutation | `(agentId: ID!): AgentConfig!` | Advance `governanceAttestation.status` `pending` → `attested` (idempotent) |
 | `testImportedAgent` | Mutation | `(input: TestImportedAgentInput!): ImportTestResult!` | Pre-activation test-invoke through the real adapters; transient secret; sanitized output; persists nothing; a failed invoke is a normal `{ ok:false, error }` |
 | `probeAgentCandidate` | Mutation | `(input: TestImportedAgentInput!): AWSJSON!` | Tier-2 sandboxed probe: static `describe()` + one guarded dry-run on gaps, merged conservatively at `confidence:'medium'` |
-| `proposeAgentManifestTier3` | Mutation | `(ref, discoveryRoleArn?, discoveryExternalId?): Tier3ProposalResult!` | Enqueue **secret-free** signals to the Fabricator; returns `{ requestId, status:'PENDING' }`; the LLM manifest returns async |
+| `proposeAgentManifestTier3` | Mutation | `(ref, discoveryRoleArn?): Tier3ProposalResult!` | Enqueue **secret-free** signals to the Fabricator; returns `{ requestId, status:'PENDING' }`; the LLM manifest returns async |
 | `acceptProposedManifestTier3` | Mutation | `(importId: String!): AgentConfig!` | Human-gated promotion of a `pending_review` proposed manifest into the trusted manifest; record STAYS DRAFT |
 | `probeImportReachability` | Mutation | `(importId: String!): ImportReachabilityResult!` | Backend best-effort probe; persists `customMetadata.reachability` only |
 | `publishImportToGateway` | Mutation | `(importId: String!): GatewayPublicationResult!` | MCP-only; gated on `attested` + `reachable`; creates an `mcpServer` gateway target; record STAYS DRAFT |
@@ -645,8 +645,9 @@ The same value goes on every role of that organisation (invoke, analysis, discov
 | Activation analysis role (`assumeAnalysisRoleClient`) | the record's organisation; legacy rule below |
 | `testImportedAgent` / `probeAgentCandidate` with a cross-account `invocationRoleArn` | the caller's organisation; a supplied `invocationExternalId` is rejected |
 | `importAgent` with a cross-account `invocationRoleArn` | must resolve (fail closed) before the record is written; a supplied id is rejected |
+| `discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3` with a `discoveryRoleArn` | the caller's organisation (`Hop` = `import-discover`, `import-describe`, `import-propose`); a supplied `discoveryExternalId` is rejected, with or without a role |
 
-Not covered yet: discovery and describe with a `discoveryRoleArn` (`discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3`) still take an operator-supplied `discoveryExternalId`. They run before any record exists and are a follow-up slice.
+The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` argument is kept in the GraphQL schema so existing clients still validate, but any non-empty value fails with `external id is minted by the platform`. Add the organisation's id to the discovery role's trust policy before using it.
 
 **Fail closed.** If the organisation does not exist (or its name was deleted), or no id has been issued, the hop throws and nothing is assumed. The lookup is cached for 60 seconds.
 
@@ -892,7 +893,7 @@ The wizard ships as `frontend/src/components/ImportAgentWizard.tsx` (mirroring `
 └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘
 ```
 
-1. Choose source: account tag scan (`SCAN`, with optional region/tagKey/tagValue and an optional cross-account read-only `discoveryRoleArn` + `discoveryExternalId`), paste an ARN/endpoint (`PASTE`), or upload a manifest (`MANIFEST`).
+1. Choose source: account tag scan (`SCAN`, with optional region/tagKey/tagValue and an optional cross-account read-only `discoveryRoleArn`; Citadel presents the organisation's external id), paste an ARN/endpoint (`PASTE`), or upload a manifest (`MANIFEST`).
 2. Select candidates: multi-select from the discovered list (scan mode) or confirm the single pasted reference. Selecting several drives a batch DRAFT import.
 3. Review/edit the inferred descriptor: name, categories, schemas, skills — annotated with `high`/`medium`/`low` confidence badges; low-confidence/thin descriptors surface the Tier-3 propose option.
 4. Configure invocation + test: protocol, target, auth mode (`NONE`/`SIGV4`/`API_KEY`/`BEARER`/`OAUTH2`/`COGNITO`), optional custom API-key header, a transient secret, sync/async mode, and optional cross-account `invocationRoleArn`/`analysisRoleArn` (the external id is the organisation's; the wizard's external-id input is replaced by a read-only value in the follow-up UI slice), then a pre-activation **test-invoke** (`testImportedAgent`) that actually reaches the target and returns a sanitized result without persisting anything.
