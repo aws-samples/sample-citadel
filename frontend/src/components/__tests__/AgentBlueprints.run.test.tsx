@@ -69,7 +69,7 @@ jest.mock('../RunWorkflowDialog', () => ({
 }));
 
 jest.mock('../../contexts/OrganizationContext', () => ({
-  useOrganization: () => ({ selectedOrganization: 'org-1', currentUser: { organization: 'org-1' } }),
+  useOrganization: () => ({ selectedOrganization: 'org-1', currentUser: { organization: 'org-1', role: 'architect' } }),
 }));
 
 jest.mock('../../services/workflowApiService', () => ({
