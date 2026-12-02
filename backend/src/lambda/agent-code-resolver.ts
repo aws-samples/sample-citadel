@@ -251,7 +251,16 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
   // Org gate (finding 1a9181a4) — BEFORE any S3 or DynamoDB access. Reads
   // require org membership only, no additional role (mirrors
   // getAgentConfigRegistry's read-side gate in agent-config-resolver.ts).
-  await assertAgentCodeAccess(agentId, event);
+  const rec = await assertAgentCodeAccess(agentId, event);
+
+  // Kind guard (mirrors updateAgentCode, CIT-483): apps share the Registry and
+  // its recordId namespace with agents, and getResource("agent", ...) accepts
+  // both, so an app record id must not resolve to an agent code key. Checked
+  // after the org gate so a cross-org caller learns nothing about the
+  // record's kind.
+  if (resolveKind(rec) !== "agent") {
+    throw new Error(`Access denied: agent ${agentId} not found`);
+  }
 
   try {
     // Get agent config from DynamoDB to retrieve filename
