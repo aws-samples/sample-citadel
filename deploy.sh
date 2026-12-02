@@ -466,6 +466,47 @@ ensure_api_key_pepper() {
   ok "API-key HMAC pepper created at $param_name"
 }
 
+# --- Warn when the role gate mode parameter is missing after a deploy ---
+# The role gate (backend/src/utils/role-gate-mode.ts) reads
+# /citadel/authz/role-gate/<env> and fails closed to 'strict' when it cannot,
+# refusing writes from roles without the permission. CDK seeds the parameter
+# only when absent, and a migration deploy can remove it (docs/RUNBOOKS.md,
+# "Role gate: flip to strict, roll back and metrics"). This check is read-only
+# (ssm get-parameter): it NEVER writes the parameter, because the right value
+# is the operator's call. It always returns 0 so a warning cannot fail a
+# deploy that already finished.
+warn_if_role_gate_parameter_missing() {
+  local param_name="/citadel/authz/role-gate/${ENVIRONMENT}"
+  local profile_flag=""
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+
+  log "Checking role gate mode parameter..."
+
+  local stderr_output
+  local rc=0
+  stderr_output=$(aws ssm get-parameter \
+    --name "$param_name" \
+    --region "$CDK_DEFAULT_REGION" \
+    $profile_flag \
+    2>&1 >/dev/null) || rc=$?
+
+  if [ $rc -eq 0 ]; then
+    ok "Role gate mode parameter present at $param_name"
+    return 0
+  fi
+
+  if echo "$stderr_output" | grep -q "ParameterNotFound"; then
+    warn "Role gate mode parameter $param_name is MISSING. Every role gate reads 'strict' and refuses writes from roles without the permission until it exists."
+    warn "Restore it with the value recorded before the deploy (shadow is the seed value for a new environment):"
+    warn "  aws ssm put-parameter --name $param_name --type String --value shadow --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+    warn "See docs/RUNBOOKS.md, citadel-role-gate-mode-unresolved."
+    return 0
+  fi
+
+  warn "Could not verify role gate mode parameter $param_name: $stderr_output"
+  return 0
+}
+
 # --- Classify a failed deploy attempt's captured output ---
 # Echoes "retry" if the failure looks like a CloudFormation-side transient
 # (worth a retry), or "fail-fast:<root-cause-line>" if the failure is a
@@ -1461,6 +1502,12 @@ case "$DEPLOY_MODE" in
   frontend) deploy_stack "citadel-frontend-$ENVIRONMENT" ;;
   single)   deploy_stack "$STACK_NAME" "true" ;;
 esac
+
+# Post-deploy: the role gate fails closed when its mode parameter is absent
+# (a migration deploy can remove it). Warn only; never write it here.
+if [ "$DEPLOY_MODE" = "all" ] || [ "$DEPLOY_MODE" = "backend" ]; then
+  warn_if_role_gate_parameter_missing
+fi
 
 # Post-deploy: CloudFront invalidation + verification
 if [ "$DEPLOY_MODE" = "all" ] || [ "$DEPLOY_MODE" = "frontend" ]; then

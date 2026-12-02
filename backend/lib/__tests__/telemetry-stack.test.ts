@@ -1098,8 +1098,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // TelemetryStack itself has zero pre-existing alarms — 6 are the
     // decision ab73ae1b platform-health alarms, the 7th (EvalDriftAlarm)
     // is Phase 3's drift-detection alarm (added independently), and the
-    // 8th (DlqNotEmptySharedAlarm) is CIT-125 slice A's shared-DLQ alarm.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 8);
+    // 8th (DlqNotEmptySharedAlarm) is CIT-125 slice A's shared-DLQ alarm,
+    // and the 9th (RoleGateModeUnresolvedAlarm) pages on an unreadable
+    // role gate mode parameter.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 9);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1239,12 +1241,90 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     });
   });
 
+  describe("A8 role-gate-mode-unresolved", () => {
+    const ALARM_NAME = "citadel-role-gate-mode-unresolved-test";
+
+    test("name, threshold, comparison, periods, datapoints, treatMissingData, summed Reason expression", () => {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: ALARM_NAME,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        DatapointsToAlarm: 1,
+        TreatMissingData: "notBreaching",
+        Metrics: Match.arrayWith([
+          Match.objectLike({
+            Expression:
+              "FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(not_cfg, 0)",
+            ReturnData: true,
+          }),
+        ]),
+      });
+    });
+
+    test.each(["ssm_error", "invalid_value", "not_configured"])(
+      "covers Reason=%s of Citadel/Authz RoleGateModeUnresolved with Sum over 5 minutes",
+      (reason) => {
+        const { template } = buildStack();
+        template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+          AlarmName: ALARM_NAME,
+          Metrics: Match.arrayWith([
+            Match.objectLike({
+              MetricStat: Match.objectLike({
+                Metric: Match.objectLike({
+                  Namespace: "Citadel/Authz",
+                  MetricName: "RoleGateModeUnresolved",
+                  Dimensions: [{ Name: "Reason", Value: reason }],
+                }),
+                Period: 300,
+                Stat: "Sum",
+              }),
+              ReturnData: false,
+            }),
+          ]),
+        });
+      },
+    );
+
+    test("covers exactly the three Reason values the reader emits", () => {
+      const { template } = buildStack();
+      const alarms = template.findResources("AWS::CloudWatch::Alarm");
+      const alarm = Object.values(alarms).find(
+        (r) => r.Properties?.AlarmName === ALARM_NAME,
+      );
+      expect(alarm).toBeDefined();
+      const reasons = (
+        alarm!.Properties?.Metrics as Array<{
+          MetricStat?: { Metric?: { Dimensions?: Array<{ Value: string }> } };
+        }>
+      )
+        .flatMap((m) => m.MetricStat?.Metric?.Dimensions ?? [])
+        .map((d) => d.Value)
+        .sort();
+      expect(reasons).toEqual(["invalid_value", "not_configured", "ssm_error"]);
+    });
+
+    test("action is the shared alarm topic and the description links the runbook section", () => {
+      const { template } = buildStack();
+      const alarms = template.findResources("AWS::CloudWatch::Alarm");
+      const alarm = Object.values(alarms).find(
+        (r) => r.Properties?.AlarmName === ALARM_NAME,
+      );
+      expect(alarm).toBeDefined();
+      expect((alarm!.Properties?.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(String(alarm!.Properties?.AlarmDescription)).toContain(
+        "docs/RUNBOOKS.md#citadel-role-gate-mode-unresolved",
+      );
+    });
+  });
+
   test("every new alarm's AlarmActions references props.alarmTopic ARN", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     // 6 platform-health alarms (decision ab73ae1b) + 1 Phase 3 eval-drift
-    // alarm + 1 CIT-125 slice A shared-DLQ alarm.
-    expect(Object.keys(alarms)).toHaveLength(8);
+    // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm.
+    expect(Object.keys(alarms)).toHaveLength(9);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1255,7 +1335,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6 are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8 are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1270,6 +1350,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     expect(byName["citadel-appsync-5xx-test"]).toBe("notBreaching");
     expect(byName["citadel-dlq-not-empty-test"]).toBe("notBreaching");
     expect(byName["citadel-cost-drift-high-test"]).toBe("notBreaching");
+    expect(byName["citadel-role-gate-mode-unresolved-test"]).toBe(
+      "notBreaching",
+    );
   });
 
   test("metric strings for A1/A2 equal the imported pinned constants (pinned-contract guard)", () => {

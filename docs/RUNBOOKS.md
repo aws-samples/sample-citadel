@@ -47,6 +47,7 @@ Telemetry
 - [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
+- [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 
 Procedures
 
@@ -754,6 +755,28 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the drift percentage, the unmatched models, and the catalog fix applied. The platform on-call engineer fixes the catalog; the cost owner decides whether published cost figures need correction.
 
+<a id="citadel-role-gate-mode-unresolved"></a>
+## citadel-role-gate-mode-unresolved
+
+**Symptom.** The sum of `Citadel/Authz RoleGateModeUnresolved` across the reasons `ssm_error`, `invalid_value` and `not_configured` was 1 or more in a 5 minute period. A role gate could not read its mode parameter `/citadel/authz/role-gate/<ENVIRONMENT>` and failed closed to `strict`. Writes to projects, workflows, tool configs and executions from roles without the permission are refused with `UnauthorizedError` or `Access denied` until the parameter is readable again. Missing data does not breach, because a healthy gate emits nothing.
+
+**First checks.**
+
+1. Check that the parameter exists: `aws ssm get-parameter --name /citadel/authz/role-gate/<ENVIRONMENT> --query Parameter.Value --output text`. `ParameterNotFound` is the usual cause after a deploy.
+2. Read the `Reason` dimension in the `Citadel/Authz` namespace. `ssm_error` covers `ParameterNotFound` and `AccessDeniedException`, `invalid_value` means the value is not `permissive`, `shadow` or `strict`, and `not_configured` means a Lambda has no `ROLE_GATE_PARAMETER` environment variable.
+3. Search the resolver log groups for the `role_gate_mode_unresolved` log line. It carries the reason, the parameter name and, for `ssm_error`, the raw SDK error.
+
+**Likely causes.**
+
+- The parameter is absent. A migration or first deploy of the seed-if-absent change removed it (see "Existing environments" in the role gate section below), or it was deleted by hand.
+- The parameter holds a value outside the allowlist.
+- The Lambda role lost its `ssm:GetParameter` grant on the parameter.
+- A function shipped without `ROLE_GATE_PARAMETER`.
+
+**Remediation.** Follow [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip). To restore a missing or invalid parameter, write the intended mode back, for example `aws ssm put-parameter --name /citadel/authz/role-gate/<ENVIRONMENT> --type String --value shadow --overwrite`; use the value recorded before the deploy when there is one. If the parameter is present and valid, restore the role's `ssm:GetParameter` grant or the `ROLE_GATE_PARAMETER` variable. The metric stops within one retry window (30 seconds per container) and the alarm returns to OK after the next 5 minute period with no datapoint.
+
+**Escalation.** Record the reason, how long the gate read `strict`, and which writes were refused in the window (`role_gate_denied` log lines with `"mode":"strict"`). The platform on-call engineer restores the parameter; the owner of the affected projects decides whether refused writes need to be re-run.
+
 <a id="role-gate-strict-flip"></a>
 ## Role gate: flip to strict, roll back and metrics
 
@@ -782,8 +805,8 @@ A warm Lambda container re-reads the parameter after its 300 second cache expire
 
 **Who may run org-level workflows under strict.** `startExecution`, `cancelExecution` and `resumeExecution` on an org-level workflow (no `appId`) need `registry:update`, which only `architect` and `admin` hold. A `developer` or `project_manager` who runs, cancels or resumes one is refused with `UnauthorizedError` once the mode is `strict`; there is no exception. Before the flip, check the `RoleGateDenied` series with `Field` set to those three fields to see who would be refused, and move those users to a role that holds the permission or run the workflow on their behalf. App-bound executions follow the app editor rule instead.
 
-**RoleGateModeUnresolved.** An unreadable parameter fails closed. A read error (`Reason=ssm_error`, including `ParameterNotFound` and `AccessDeniedException`), a missing or out-of-allowlist value (`Reason=invalid_value`) or an unset `ROLE_GATE_PARAMETER` (`Reason=not_configured`) makes the gate act as `strict` and emits `Citadel/Authz RoleGateModeUnresolved` with that reason plus one `role_gate_mode_unresolved` log line. The result is cached for 30 seconds before the next read, so a sustained fault produces about two points per minute per container, not one per call. Writes from roles without the permission are refused while it lasts. To fix: restore the parameter (`put-parameter` with the intended value), or restore the Lambda role's `ssm:GetParameter` grant, or set `ROLE_GATE_PARAMETER`; the metric stops within one retry window. No alarm is attached to this metric, so check it during every flip.
+**RoleGateModeUnresolved.** An unreadable parameter fails closed. A read error (`Reason=ssm_error`, including `ParameterNotFound` and `AccessDeniedException`), a missing or out-of-allowlist value (`Reason=invalid_value`) or an unset `ROLE_GATE_PARAMETER` (`Reason=not_configured`) makes the gate act as `strict` and emits `Citadel/Authz RoleGateModeUnresolved` with that reason plus one `role_gate_mode_unresolved` log line. The result is cached for 30 seconds before the next read, so a sustained fault produces about two points per minute per container, not one per call. Writes from roles without the permission are refused while it lasts. To fix: restore the parameter (`put-parameter` with the intended value), or restore the Lambda role's `ssm:GetParameter` grant, or set `ROLE_GATE_PARAMETER`; the metric stops within one retry window. The [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved) alarm pages when the sum of the three reasons reaches 1 in a 5 minute period; still confirm the metric is 0 before every flip.
 
-**Existing environments, first deploy of the seed-if-absent change.** Earlier templates managed the parameter as a CloudFormation `AWS::SSM::Parameter`. Removing that resource makes CloudFormation delete the parameter in the update's cleanup phase, after the seed step has found it present and skipped. Record the value before deploying (`aws ssm get-parameter ...`), and right after the deploy confirm the parameter exists; if it does not, recreate it with the recorded value (`aws ssm put-parameter --name ... --type String --value <recorded>`). Until then the gate reads `strict`, and warm containers keep their cached value for up to 5 minutes. New environments are not affected.
+**Existing environments, first deploy of the seed-if-absent change.** Earlier templates managed the parameter as a CloudFormation `AWS::SSM::Parameter`. Removing that resource makes CloudFormation delete the parameter in the update's cleanup phase, after the seed step has found it present and skipped. Record the value before deploying (`aws ssm get-parameter ...`), and right after the deploy confirm the parameter exists (`deploy.sh` does this read-only check after an all or backend-only deploy and prints a warning with the `put-parameter` command when the parameter is absent; it never writes it); if it does not, recreate it with the recorded value (`aws ssm put-parameter --name ... --type String --value <recorded>`). Until then the gate reads `strict`, and warm containers keep their cached value for up to 5 minutes. New environments are not affected.
 
 **Stack deletion.** The seed has no delete call, so deleting the backend stack leaves the parameter in place. Delete it by hand if the environment is being retired.

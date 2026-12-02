@@ -1471,6 +1471,143 @@ else
   fail "expected clean pass; rc=$clean_rc output=$clean_out"
 fi
 
+########################################
+# role gate parameter: read-only post-deploy check, warn only, never write
+########################################
+# Fake aws for the role gate checks. FAKE_RG_MODE selects the get-parameter
+# outcome (present | absent | denied); every call is appended to FAKE_AWS_LOG.
+# put-parameter is recorded in FAKE_PUT_CALLED so a test can prove it never ran.
+make_role_gate_fake_aws() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "ssm" ] && [ "$2" = "get-parameter" ]; then
+  case "${FAKE_RG_MODE:-present}" in
+    present) echo "shadow"; exit 0 ;;
+    absent)
+      echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: Parameter /citadel/authz/role-gate/test not found." >&2
+      exit 254 ;;
+    denied)
+      echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User is not authorized to perform: ssm:GetParameter" >&2
+      exit 254 ;;
+  esac
+fi
+if [ "$1" = "ssm" ] && [ "$2" = "put-parameter" ]; then
+  touch "${FAKE_PUT_CALLED:-/dev/null}"
+  exit 0
+fi
+exit 1
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log"
+  export FAKE_PUT_CALLED="$TMP_DIR/put-called"
+}
+
+strip_ansi() {
+  sed 's/\x1b\[[0-9;]*m//g'
+}
+
+section "role gate parameter: present -> no warning, one read-only get-parameter, no write"
+make_role_gate_fake_aws
+export FAKE_RG_MODE=present
+set +e
+rg_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_role_gate_parameter_missing 2>&1)
+rg_rc=$?
+set -e 2>/dev/null || true
+if [ $rg_rc -eq 0 ] && ! echo "$rg_out" | strip_ansi | grep -qi "missing\|put-parameter"; then
+  pass "present parameter: rc=0 and no warning printed"
+else
+  fail "expected rc=0 and no warning; rc=$rg_rc output=$rg_out"
+fi
+if grep -q "ssm get-parameter --name /citadel/authz/role-gate/test " "$TMP_DIR/aws-call-log"; then
+  pass "get-parameter called on /citadel/authz/role-gate/<env>"
+else
+  fail "expected get-parameter on /citadel/authz/role-gate/test; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+if [ ! -f "$TMP_DIR/put-called" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 1 ]; then
+  pass "only one aws call made and put-parameter never called"
+else
+  fail "expected exactly one read-only aws call; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+
+section "role gate parameter: absent -> warning with the exact put-parameter command, rc=0, no write"
+make_role_gate_fake_aws
+export FAKE_RG_MODE=absent
+set +e
+rg_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_role_gate_parameter_missing 2>&1)
+rg_rc=$?
+set -e 2>/dev/null || true
+rg_plain=$(echo "$rg_out" | strip_ansi)
+if [ $rg_rc -eq 0 ]; then
+  pass "absent parameter does not fail the deploy (rc=0)"
+else
+  fail "expected rc=0 for an absent parameter; rc=$rg_rc"
+fi
+if echo "$rg_plain" | grep -q "/citadel/authz/role-gate/test" && echo "$rg_plain" | grep -qi "strict"; then
+  pass "warning names the parameter and says the gate reads strict"
+else
+  fail "warning missing parameter name or strict note: $rg_plain"
+fi
+if echo "$rg_plain" | grep -qF -- "aws ssm put-parameter --name /citadel/authz/role-gate/test --type String --value shadow --region us-east-1"; then
+  pass "warning prints the exact put-parameter command"
+else
+  fail "exact put-parameter command not printed: $rg_plain"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter is never run automatically"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "role gate parameter: --profile is carried into both the read and the printed command"
+make_role_gate_fake_aws
+export FAKE_RG_MODE=absent
+set +e
+rg_out=$(AWS_PROFILE="citadel-test" PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_role_gate_parameter_missing 2>&1)
+rg_rc=$?
+set -e 2>/dev/null || true
+if grep -q -- "--profile citadel-test" "$TMP_DIR/aws-call-log" && echo "$rg_out" | strip_ansi | grep -qF -- "--region us-east-1 --profile citadel-test"; then
+  pass "profile used for the read and shown in the printed command"
+else
+  fail "profile not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null) output: $rg_out"
+fi
+
+section "role gate parameter: unreadable (AccessDenied) -> cannot-verify warning, no put command, rc=0"
+make_role_gate_fake_aws
+export FAKE_RG_MODE=denied
+set +e
+rg_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_role_gate_parameter_missing 2>&1)
+rg_rc=$?
+set -e 2>/dev/null || true
+rg_plain=$(echo "$rg_out" | strip_ansi)
+if [ $rg_rc -eq 0 ] && echo "$rg_plain" | grep -qi "could not verify" && ! echo "$rg_plain" | grep -q "put-parameter"; then
+  pass "AccessDenied: warns that it could not verify, prints no put command, rc=0"
+else
+  fail "expected cannot-verify warning without put command; rc=$rg_rc output=$rg_plain"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called on AccessDenied"
+else
+  fail "put-parameter was called on AccessDenied"
+fi
+unset FAKE_RG_MODE
+
+section "role gate parameter: main flow calls the check after the deploy case, for all and backend modes only"
+rg_case_end=$(grep -n '^esac$' "$DEPLOY_SH" | awk -F: '$1 > 1400 {print $1; exit}')
+rg_call_line=$(grep -n '^  warn_if_role_gate_parameter_missing$' "$DEPLOY_SH" | cut -d: -f1)
+rg_guard_line=$(grep -n 'DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$rg_case_end" ] && [ -n "$rg_call_line" ] && [ "$rg_call_line" -gt "$rg_case_end" ]; then
+  pass "check is called after the deploy case statement (line $rg_call_line > $rg_case_end)"
+else
+  fail "check not called after the deploy case; case end=$rg_case_end call=$rg_call_line"
+fi
+if [ -n "$rg_guard_line" ] && [ "$rg_guard_line" -lt "$rg_call_line" ]; then
+  pass "call is guarded by DEPLOY_MODE all|backend"
+else
+  fail "call is not guarded by an all|backend DEPLOY_MODE test; guard=$rg_guard_line call=$rg_call_line"
+fi
+
 # Summary
 ########################################
 echo ""

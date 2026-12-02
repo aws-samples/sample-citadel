@@ -2399,6 +2399,59 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // A8 — role-gate-mode-unresolved: the role gate (src/utils/role-gate-mode.ts)
+    // fails closed to 'strict' when /citadel/authz/role-gate/<env> cannot be
+    // read, and emits one Citadel/Authz RoleGateModeUnresolved (Count,
+    // Dimensions: [{Name: Reason}]) EMF metric per unresolved read, so the
+    // writes it refuses stop with no page. A metric only matches on its exact
+    // dimension set and alarms cannot SEARCH(), so the three Reason values the
+    // reader emits (ssm_error | invalid_value | not_configured) are summed
+    // with FILL(.., 0) in one metric-math alarm. A sustained fault emits
+    // about two points per minute per container (30 s retry TTL), so one
+    // datapoint in a 5 minute period is enough: Sum >= 1, missing data NOT
+    // breaching (a healthy gate emits nothing).
+    const roleGateModeUnresolvedMetric = (reason: string) =>
+      new cloudwatch.Metric({
+        namespace: "Citadel/Authz",
+        metricName: "RoleGateModeUnresolved",
+        dimensionsMap: { Reason: reason },
+        statistic: "Sum",
+        period: cdk.Duration.minutes(5),
+      });
+    const roleGateModeUnresolvedAlarm = new cloudwatch.Alarm(
+      this,
+      "RoleGateModeUnresolvedAlarm",
+      {
+        alarmName: `citadel-role-gate-mode-unresolved-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(not_cfg, 0)",
+          usingMetrics: {
+            ssm_err: roleGateModeUnresolvedMetric("ssm_error"),
+            invalid: roleGateModeUnresolvedMetric("invalid_value"),
+            not_cfg: roleGateModeUnresolvedMetric("not_configured"),
+          },
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The role gate mode parameter /citadel/authz/role-gate/<env> " +
+            "could not be read, so every gate is acting as 'strict' and " +
+            "refusing writes from roles without the permission. Check that " +
+            "the parameter exists, then re-put it per the role gate " +
+            "section of the runbook.",
+          "citadel-role-gate-mode-unresolved",
+        ),
+      },
+    );
+    roleGateModeUnresolvedAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // Platform Health Resolver — admin-only, read-only
     // Query.getPlatformAlarms (board task 4cc234d1, moved here from
     // BackendStack to satisfy the backend-stack-split removals-only
