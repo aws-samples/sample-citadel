@@ -650,8 +650,8 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     "EXTERNAL_ID_LEGACY_CUTOFF",
   ]),
   "seed-eval-suites/index": new Set([
-    // notifier-base.ts: `process.env.EVENT_BUS_NAME || "default"` — defaulted.
-    "EVENT_BUS_NAME",
+    // (EVENT_BUS_NAME is no longer listed: BackendStack sets it on this
+    // function, so notifier-base.ts's `|| "default"` fallback is not reached.)
     // Same types/index.ts type-only-import false positive as
     // organization-resolver above (definitions.ts imports eval-comparison
     // types only).

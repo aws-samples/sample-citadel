@@ -856,7 +856,7 @@ Each emitter sets `Source` and `DetailType` as shown. The six `governance.*` eve
 - Emitter: `backend/src/lambda/seed-eval-suites/index.ts`, `handleBlockedSuiteHeal`, called from the CloudFormation custom resource handler when a seed upgrade is refused for a suite that is not `DRAFT` or is referenced.
 - Payload: `{suiteId, suiteName, status, referenceCount, reason, seedVersion, attemptedSeedVersion}`, where `reason` is `not_draft`, `referenced` or `not_draft_and_referenced`.
 - Consumers: none yet (defined, not yet consumed); intended: operator notice that a seed upgrade was refused and the suite row was left untouched.
-- Delivery: a failed emit is caught and counted as a heal failure, and does not fail the custom resource.
+- Delivery: sent to the platform bus. `BackendStack` sets `EVENT_BUS_NAME` on the seed function and grants it `events:PutEvents` on that bus only. Before that wiring the event went to the account's default bus and the put was denied. A failed emit is caught and counted as a heal failure, and does not fail the custom resource.
 
 ### `governance.eval.baseline.designated`
 
