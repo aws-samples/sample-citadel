@@ -73,6 +73,7 @@ jest.mock("@aws-sdk/client-cognito-identity-provider", () => ({
 }));
 
 import { handler } from "../registry-agent-record-resolver";
+import { APP_LOCK_MAX_ATTEMPTS } from "../../utils/app-manifest-lock";
 
 type HandlerEvent = Parameters<typeof handler>[0];
 const invokeHandler = handler as (event: HandlerEvent) => Promise<unknown>;
@@ -337,7 +338,7 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
 
       await expect(
         invokeHandler(permissionEvent("perm-a", EDITOR_ID)),
-      ).rejects.toThrow(/Conflict/);
+      ).rejects.toThrow(/app_manifest_conflict:/);
 
       expect(table.get(LOCK_KEY)?.ownerToken).toBe("other-writer");
       expect(table.log.filter((l) => l.startsWith("delete:"))).toEqual([]);
@@ -365,7 +366,7 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
 
       await expect(
         invokeHandler(permissionEvent("perm-a", EDITOR_ID)),
-      ).rejects.toThrow(/Conflict/);
+      ).rejects.toThrow(/app_manifest_conflict:/);
 
       expect(permissionIds()).toEqual(["perm-x"]);
     });
@@ -451,7 +452,7 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
   });
 
   describe("contention exhaustion", () => {
-    test("a lock that stays held through the 3 attempts throws a conflict error and writes nothing", async () => {
+    test("a lock that stays held through every attempt throws a conflict error and writes nothing", async () => {
       seedLiveLock();
       instantBackoff();
 
@@ -463,11 +464,11 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
             EDITOR_ID,
           ),
         ),
-      ).rejects.toThrow(/Conflict: .*modified concurrently/);
+      ).rejects.toThrow(/app_manifest_conflict: .*modified concurrently/);
 
       expect(
         table.log.filter((l) => l === `put:${LOCK_KEY}:denied`),
-      ).toHaveLength(3);
+      ).toHaveLength(APP_LOCK_MAX_ATTEMPTS);
       expect(getUpdateResourceCallCount()).toBe(0);
       expect(manifestOf().authConfig).toBeNull();
     });
@@ -500,6 +501,112 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
       ).rejects.toThrow(/Throughput/);
 
       expect(getUpdateResourceCallCount()).toBe(0);
+    });
+  });
+
+  describe("access is checked before the lock is taken", () => {
+    const deniedWrites: Array<{ name: string; event: () => HandlerEvent }> = [
+      {
+        name: "setAppAuthConfig",
+        event: () =>
+          makeEvent(
+            "setAppAuthConfig",
+            { appId: APP_ID, authConfig: { type: "API_KEY" } },
+            VICTIM_ID,
+          ),
+      },
+      { name: "addAppComponent", event: () => permissionEvent("p", VICTIM_ID) },
+      {
+        name: "grantAppAccess",
+        event: () =>
+          makeEvent(
+            "grantAppAccess",
+            { appId: APP_ID, userId: VICTIM_ID, role: "owner" },
+            VICTIM_ID,
+          ),
+      },
+    ];
+
+    test.each(deniedWrites)(
+      "$name by a viewer is refused without touching the lock row",
+      async ({ event }) => {
+        await expect(invokeHandler(event())).rejects.toThrow(/Access denied/);
+
+        expect(table.log.filter((l) => l.includes(LOCK_KEY))).toEqual([]);
+        expect(getUpdateResourceCallCount()).toBe(0);
+      },
+    );
+
+    test("a caller without edit rights gets the access error, not a conflict, while another writer holds the lock", async () => {
+      seedLiveLock();
+      const sleeps = jest.spyOn(global, "setTimeout");
+
+      await expect(
+        invokeHandler(permissionEvent("p", VICTIM_ID)),
+      ).rejects.toThrow(/Access denied/);
+
+      // No acquire attempt, so no backoff sleep and no denied put either.
+      expect(table.log).toEqual([]);
+      expect(sleeps).not.toHaveBeenCalled();
+      expect(table.get(LOCK_KEY)?.ownerToken).toBe("other-writer");
+    });
+
+    test("an authorized editor still takes the lock and writes", async () => {
+      await invokeHandler(permissionEvent("perm-ok", EDITOR_ID));
+
+      expect(table.log.filter((l) => l === `put:${LOCK_KEY}:ok`)).toHaveLength(
+        1,
+      );
+      expect(permissionIds()).toContain("perm-ok");
+    });
+  });
+
+  describe("a conflict surfaces as a stable, retryable GraphQL error", () => {
+    type Rejection = Error & { code?: string; appId?: string };
+    const rejection = async (event: HandlerEvent): Promise<Rejection> => {
+      try {
+        await invokeHandler(event);
+      } catch (err) {
+        return err as Rejection;
+      }
+      throw new Error("expected the handler to reject");
+    };
+
+    test("lock contention carries errorType AppManifestConflictError, code APP_MANIFEST_CONFLICT and a stable message prefix", async () => {
+      seedLiveLock();
+      instantBackoff();
+
+      const err = await rejection(permissionEvent("perm-a", EDITOR_ID));
+
+      expect(err.name).toBe("AppManifestConflictError");
+      expect(err.code).toBe("APP_MANIFEST_CONFLICT");
+      expect(err.message).toMatch(/^app_manifest_conflict: /);
+      expect(err.appId).toBe(APP_ID);
+    });
+
+    test("a RegistryConflictError from the registry write maps to the same error", async () => {
+      setBeforeUpdateResourceHook(() => {
+        const e = new Error(
+          "Conflict: registry record app-1 was modified concurrently",
+        );
+        e.name = "RegistryConflictError";
+        throw e;
+      });
+
+      const err = await rejection(permissionEvent("perm-a", EDITOR_ID));
+
+      expect(err.name).toBe("AppManifestConflictError");
+      expect(err.code).toBe("APP_MANIFEST_CONFLICT");
+      expect(err.message).toMatch(/^app_manifest_conflict: /);
+      expect(permissionIds()).toEqual(["perm-x"]);
+      expect(table.get(LOCK_KEY)).toBeUndefined();
+    });
+
+    test("other errors are not rewritten into a conflict", async () => {
+      const err = await rejection(permissionEvent("perm-a", VICTIM_ID));
+
+      expect(err.name).not.toBe("AppManifestConflictError");
+      expect(err.message).toMatch(/Access denied/);
     });
   });
 
@@ -646,7 +753,7 @@ describe("app manifest writes are serialised with a per-app lock item", () => {
 
         await expect(
           invokeHandler(makeEvent(field, args(), caller)),
-        ).rejects.toThrow(/Conflict/);
+        ).rejects.toThrow(/app_manifest_conflict:/);
 
         expect(getUpdateResourceCallCount()).toBe(0);
       },

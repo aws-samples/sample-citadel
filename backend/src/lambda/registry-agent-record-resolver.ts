@@ -759,23 +759,58 @@ function writeManifestMutation(
 }
 
 /**
- * Thrown when a manifest write could not take the app's write lock because
- * another writer held it for every attempt, or when the lock was lost before
- * the write (expired and taken over). The message starts with `Conflict:` like
- * the other optimistic-lock errors in this resolver, so callers and the UI
- * treat it as "reload and try again".
+ * Stable error code of {@link AppManifestConflictError}. Part of the API: the
+ * frontend matches {@link APP_MANIFEST_CONFLICT_PREFIX} in the GraphQL error
+ * message, because its `server.ts` joins the messages and drops `errorType`.
+ */
+export const APP_MANIFEST_CONFLICT_CODE = "APP_MANIFEST_CONFLICT" as const;
+/** Message prefix clients match, like `tag_policy_violation:`. Do not change. */
+export const APP_MANIFEST_CONFLICT_PREFIX = "app_manifest_conflict:";
+
+/**
+ * Thrown when a manifest write conflicted with another writer: the app's
+ * write lock stayed held through the whole acquire budget, the lock was lost
+ * before the write (expired and taken over), or the registry answered
+ * ConflictException (`RegistryConflictError`). Nothing was written, so the
+ * caller can retry as is.
+ *
+ * Surfacing: AppSync reports a Lambda error with `errorType` = the error's
+ * `name` (`AppManifestConflictError`), and the message starts with
+ * {@link APP_MANIFEST_CONFLICT_PREFIX}. `code` is the stable machine value
+ * ({@link APP_MANIFEST_CONFLICT_CODE}) for in-process callers, in the same
+ * shape as `TagPolicyViolationError.code`.
  */
 export class AppManifestConflictError extends Error {
+  readonly code = APP_MANIFEST_CONFLICT_CODE;
   readonly appId: string;
   readonly attempts: number;
   constructor(appId: string, attempts: number) {
     super(
-      `Conflict: app ${appId} was modified concurrently (${attempts} attempt${attempts === 1 ? "" : "s"}). Please retry.`,
+      `${APP_MANIFEST_CONFLICT_PREFIX} app ${appId} was modified concurrently (${attempts} attempt${attempts === 1 ? "" : "s"}). Please retry.`,
     );
     this.name = "AppManifestConflictError";
     this.appId = appId;
     this.attempts = attempts;
   }
+}
+
+/**
+ * Maps the registry's typed write conflict to {@link AppManifestConflictError}
+ * so clients see one retryable error. Matched by `name` and not `instanceof`:
+ * tests mock registry-service without the class (see its doc comment).
+ */
+function toClientConflict(error: unknown): unknown {
+  if (error instanceof Error && error.name === "RegistryConflictError") {
+    const recordId = (error as { recordId?: unknown }).recordId;
+    console.warn("registry write conflict mapped to app manifest conflict", {
+      recordId,
+    });
+    return new AppManifestConflictError(
+      typeof recordId === "string" ? recordId : "unknown",
+      1,
+    );
+  }
+  return error;
 }
 
 /** What a manifest write wants to do to a freshly read record. */
@@ -796,8 +831,12 @@ interface ManifestWritePlan<C> {
  * other, and a stale copy could restore an access grant that an owner had just
  * revoked. The registry's `recordVersion` cannot fence this: it is a
  * client-set label, not compare-and-set. Writers therefore serialise on a
- * per-app lock item in the AppsTable (utils/app-manifest-lock.ts), and under
- * that lock this function:
+ * per-app lock item in the AppsTable (utils/app-manifest-lock.ts).
+ *
+ * Before the lock, when `access` is given, a pre-lock read + role check turns
+ * away callers without the required role, so they cannot take (and hold) the
+ * lock or burn its retry budget. That read is only a gate: nothing from it is
+ * used to build the write. Under the lock this function:
  *
  *   1. reads the record (always fresh: nothing read before the lock is
  *      trusted, because it may predate the previous holder's write);
@@ -833,6 +872,13 @@ async function commitManifestMutation<C = undefined>(opts: {
   ) => ManifestWritePlan<C> | Promise<ManifestWritePlan<C>>;
 }): Promise<{ record: RegistryRecord; context: C }> {
   const { appId, access, plan } = opts;
+  if (access) {
+    const preRecord = await getRegistryService().getResource("agent", appId);
+    if (!preRecord) {
+      throw new Error("App not found");
+    }
+    await assertManifestAccess(appId, preRecord, access.event, access.role);
+  }
   return withManifestLock(appId, async (lock) => {
     const record = await getRegistryService().getResource("agent", appId);
     if (!record) {
@@ -1545,7 +1591,7 @@ export const handler: AppSyncResolverHandler<
     }
   } catch (error) {
     console.error("Registry agent record resolver error:", error);
-    throw error;
+    throw toClientConflict(error);
   }
 };
 

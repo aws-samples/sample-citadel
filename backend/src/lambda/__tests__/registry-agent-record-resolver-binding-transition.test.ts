@@ -47,6 +47,14 @@ const ddbMock = mockClient(DynamoDBDocumentClient);
 // content in place, which would defeat the projection assertions here).
 const resolveRecordIdMock = jest.fn();
 const getResourceMock = jest.fn();
+
+/**
+ * The app is read twice per updateAgentBinding call: once for the pre-lock
+ * access check and once under the manifest lock. Queue both reads.
+ */
+function mockAppLookup(record: unknown): void {
+  getResourceMock.mockResolvedValueOnce(record).mockResolvedValueOnce(record);
+}
 const updateResourceMock = jest.fn();
 
 jest.mock("../../services/registry-service", () => {
@@ -354,7 +362,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       .mockRejectedValueOnce(
         new Error(`Registry record not found for agent: ${AGENT_NAME}`),
       );
-    getResourceMock.mockResolvedValueOnce({
+    mockAppLookup({
       recordId: APP_RECORD_ID,
       name: "Test App",
       status: "DRAFT",
@@ -403,7 +411,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       .mockRejectedValueOnce(
         new Error(`Registry record not found for agent: ${AGENT_NAME}`),
       );
-    getResourceMock.mockResolvedValueOnce({
+    mockAppLookup({
       recordId: APP_RECORD_ID,
       name: "Test App",
       status: "DRAFT",
@@ -456,7 +464,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       .mockRejectedValueOnce(
         new Error(`Registry record not found for agent: ${AGENT_NAME}`),
       );
-    getResourceMock.mockResolvedValueOnce({
+    mockAppLookup({
       recordId: APP_RECORD_ID,
       name: "Test App",
       status: "DRAFT",
