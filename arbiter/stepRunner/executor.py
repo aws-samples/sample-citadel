@@ -1950,9 +1950,24 @@ def approve_execution(
         if k != node_id and isinstance(v, dict)
     )
 
+    _names = {
+        '#nid': node_id,
+        '#status': 'status',
+        '#decidedBy': 'decidedBy',
+        '#decidedAt': 'decidedAt',
+        '#decision': 'decision',
+        '#resumeToken': 'resumeToken',
+        '#orgId': 'orgId',
+        '#pauseRequested': 'pauseRequested',
+        '#pausedAt': 'pausedAt',
+        '#pausedSeconds': 'pausedSeconds',
+    }
     _remove_clause = '#pauseRequested, #pausedAt'
     if not _has_other_undecided:
+        # DynamoDB rejects an alias that no expression references, so declare
+        # this one only on the branch whose REMOVE clause uses it.
         _remove_clause += ', #pendingApproval'
+        _names['#pendingApproval'] = 'pendingApproval'
 
     # Terminal executions are absorbing: this write sets the execution status
     # to running, so it must not run against a completed/failed/cancelled row.
@@ -1978,19 +1993,7 @@ def approve_execution(
                 'OR approvalRequests.#nid.#decision = :decision) '
                 f'AND {_not_terminal}'
             ),
-            ExpressionAttributeNames={
-                '#nid': node_id,
-                '#status': 'status',
-                '#decidedBy': 'decidedBy',
-                '#decidedAt': 'decidedAt',
-                '#decision': 'decision',
-                '#resumeToken': 'resumeToken',
-                '#orgId': 'orgId',
-                '#pauseRequested': 'pauseRequested',
-                '#pausedAt': 'pausedAt',
-                '#pausedSeconds': 'pausedSeconds',
-                '#pendingApproval': 'pendingApproval',
-            },
+            ExpressionAttributeNames=_names,
             ExpressionAttributeValues={
                 ':pending': 'pending',
                 ':awaiting': AWAITING_APPROVAL,
@@ -2129,7 +2132,6 @@ def _approve_execution_scoped(
         '#pauseRequested': 'pauseRequested',
         '#pausedAt': 'pausedAt',
         '#pausedSeconds': 'pausedSeconds',
-        '#pendingApproval': 'pendingApproval',
     }
     values = {
         ':decidedBy': decided_by,
@@ -2161,7 +2163,9 @@ def _approve_execution_scoped(
 
     remove_parts = ['#pauseRequested', '#pausedAt']
     if not _has_other_undecided:
+        # Declared only here: DynamoDB rejects an alias the expressions never use.
         remove_parts.append('#pendingApproval')
+        names['#pendingApproval'] = 'pendingApproval'
 
     update_expr = 'SET ' + ', '.join(set_parts) + ' REMOVE ' + ', '.join(remove_parts)
 
@@ -2294,9 +2298,24 @@ def deny_execution(
         if k != node_id and isinstance(v, dict)
     )
 
+    _names = {
+        '#nid': node_id,
+        '#status': 'status',
+        '#decidedBy': 'decidedBy',
+        '#decidedAt': 'decidedAt',
+        '#decision': 'decision',
+        '#resumeToken': 'resumeToken',
+        '#orgId': 'orgId',
+        '#pauseRequested': 'pauseRequested',
+        '#pausedAt': 'pausedAt',
+        '#pausedSeconds': 'pausedSeconds',
+    }
     _remove_clause = '#pauseRequested, #pausedAt'
     if not _has_other_undecided:
+        # DynamoDB rejects an alias that no expression references, so declare
+        # this one only on the branch whose REMOVE clause uses it.
         _remove_clause += ', #pendingApproval'
+        _names['#pendingApproval'] = 'pendingApproval'
 
     # A denial fails the node and so the execution: refuse it on an execution
     # that has already ended.
@@ -2320,19 +2339,7 @@ def deny_execution(
                 'OR approvalRequests.#nid.#decision = :decision) '
                 f'AND {_not_terminal}'
             ),
-            ExpressionAttributeNames={
-                '#nid': node_id,
-                '#status': 'status',
-                '#decidedBy': 'decidedBy',
-                '#decidedAt': 'decidedAt',
-                '#decision': 'decision',
-                '#resumeToken': 'resumeToken',
-                '#orgId': 'orgId',
-                '#pauseRequested': 'pauseRequested',
-                '#pausedAt': 'pausedAt',
-                '#pausedSeconds': 'pausedSeconds',
-                '#pendingApproval': 'pendingApproval',
-            },
+            ExpressionAttributeNames=_names,
             ExpressionAttributeValues={
                 ':awaiting': AWAITING_APPROVAL,
                 ':decidedBy': decided_by,
@@ -2453,8 +2460,23 @@ def _deny_execution_scoped(
     )
 
     remove_parts = ['#pauseRequested', '#pausedAt']
+    _names = {
+        '#ar': 'approvalRequests',
+        '#sentinel': EXECUTION_SENTINEL,
+        '#decidedBy': 'decidedBy',
+        '#decidedAt': 'decidedAt',
+        '#decision': 'decision',
+        '#pauseRequested': 'pauseRequested',
+        '#pausedAt': 'pausedAt',
+        '#pausedSeconds': 'pausedSeconds',
+        '#status': 'status',
+        '#orgId': 'orgId',
+        '#resumeToken': 'resumeToken',
+    }
     if not _has_other_undecided:
+        # Declared only here: DynamoDB rejects an alias the expressions never use.
         remove_parts.append('#pendingApproval')
+        _names['#pendingApproval'] = 'pendingApproval'
 
     # The checks above ran on an earlier read. Re-assert them in the write: a
     # concurrent approve or deny, a token rotation, or the execution ending in
@@ -2478,20 +2500,7 @@ def _deny_execution_scoped(
                 'AND (attribute_not_exists(#ar.#sentinel.#decision) '
                 'OR #ar.#sentinel.#decision = :undecided)'
             ),
-            ExpressionAttributeNames={
-                '#ar': 'approvalRequests',
-                '#sentinel': EXECUTION_SENTINEL,
-                '#decidedBy': 'decidedBy',
-                '#decidedAt': 'decidedAt',
-                '#decision': 'decision',
-                '#pauseRequested': 'pauseRequested',
-                '#pausedAt': 'pausedAt',
-                '#pausedSeconds': 'pausedSeconds',
-                '#pendingApproval': 'pendingApproval',
-                '#status': 'status',
-                '#orgId': 'orgId',
-                '#resumeToken': 'resumeToken',
-            },
+            ExpressionAttributeNames=_names,
             ExpressionAttributeValues={
                 ':decidedBy': decided_by,
                 ':decidedAt': now,
