@@ -17,6 +17,7 @@ import {
   RegistryRecord,
   AgentCustomMetadata,
 } from "../services/registry-service";
+import { resolveKind } from "../utils/citadel-kind";
 import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
@@ -381,6 +382,16 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
   // that constant's comment for why 'architect' was chosen over mere org
   // membership.
   const rec = await assertAgentCodeAccess(agentId, event, REQUIRED_WRITE_ROLE);
+
+  // Kind guard (CIT-483): apps share the Registry and its recordId namespace
+  // with agents, and getResource("agent", ...) accepts both. Without this, an
+  // architect who has no editor access to an app could send it back to DRAFT
+  // through invalidateApprovalForCodeChange below. Checked after the org/role
+  // gate so a cross-org caller learns nothing about the record's kind, and
+  // reported as not-found like assertAgentCodeAccess does for a missing record.
+  if (resolveKind(rec) !== "agent") {
+    throw new Error(`Access denied: agent ${agentId} not found`);
+  }
 
   try {
     // Get agent config from DynamoDB to retrieve filename
