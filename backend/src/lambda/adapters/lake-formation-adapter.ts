@@ -1,3 +1,4 @@
+import { S3Client, GetBucketTaggingCommand } from "@aws-sdk/client-s3";
 import {
   LakeFormationClient,
   RegisterResourceCommand,
@@ -22,6 +23,18 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  identifierGuard,
+  preflightOwnedResource,
+} from "./resource-preflight";
+import {
+  ResourceOwnershipError,
+  emitOwnershipRefused,
+} from "./resource-ownership";
+
+const S3_BUCKET_NAME = identifierGuard(/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/);
+const S3_LOCATION_ARN = /^arn:aws:s3:::([^/]+)(?:\/[^*?\s]*)?$/;
 
 export class LakeFormationAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -51,11 +64,58 @@ export class LakeFormationAdapter implements ConnectorAdapter {
     return new LakeFormationClient({ credentials });
   }
 
-  requiredPolicies(
+  /**
+   * Platform-role S3 client for the ownership preflight (CIT-456): reads the
+   * tags of the S3 location a Lake Formation datastore registers. Uses the
+   * resolver Lambda's own GetBucketTagging grant (citadel-* buckets only).
+   */
+  private platformTagClient(): S3Client {
+    return new S3Client({});
+  }
+
+  /**
+   * Ownership preflight. A Lake Formation datastore registers an existing S3
+   * location (`resourceArn`), in every provision mode, so the bucket must exist
+   * and carry this organisation's `citadel:orgId` tag. A missing or malformed
+   * ARN is refused.
+   */
+  async preflight(
     config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const arn = config.resourceArn;
+    const bucket =
+      typeof arn === "string" ? S3_LOCATION_ARN.exec(arn)?.[1] : undefined;
+    if (!S3_BUCKET_NAME(bucket)) {
+      emitOwnershipRefused("LakeFormation", "preflight");
+      throw new ResourceOwnershipError("resource");
+    }
+    await preflightOwnedResource({
+      label: "LakeFormation",
+      identifier: bucket,
+      isValid: S3_BUCKET_NAME,
+      // The location always names an existing bucket, even for CREATE_NEW.
+      ctx: { ...ctx, provisionMode: "CONNECT_EXISTING" },
+      // Platform S3 reads are limited to citadel-* buckets, which is the
+      // tenant bucket namespace (S3Adapter), so the org tag alone decides.
+      platformNamesAreTenantNames: true,
+      readTags: async (name) => {
+        const out = await this.platformTagClient().send(
+          new GetBucketTaggingCommand({ Bucket: name }),
+        );
+        return out.TagSet ?? [];
+      },
+    });
+  }
+
+  requiredPolicies(
+    _config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
+    // Lake Formation actions do not support resource-level scoping, so the
+    // connect grant cannot name the registered location; it depends on no
+    // tenant-supplied value and is limited to the one read the connector makes.
     const resourceArn = `arn:aws:lakeformation:${region}:${accountId}:*`;
 
     return {
@@ -71,10 +131,7 @@ export class LakeFormationAdapter implements ConnectorAdapter {
       ],
       connect: [
         {
-          actions: [
-            "lakeformation:GetDataLakeSettings",
-            "lakeformation:ListPermissions",
-          ],
+          actions: ["lakeformation:GetDataLakeSettings"],
           resources: [resourceArn],
         },
       ],

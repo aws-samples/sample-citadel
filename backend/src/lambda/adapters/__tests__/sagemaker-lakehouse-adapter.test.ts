@@ -50,7 +50,7 @@ describe("SageMakerLakehouseAdapter", () => {
       ]);
     });
 
-    it("returns connect policies for sagemaker:DescribeFeatureGroup, sagemaker:GetRecord, sagemaker:PutRecord", () => {
+    it("returns a describe-only connect policy (no record data-plane actions)", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -59,8 +59,6 @@ describe("SageMakerLakehouseAdapter", () => {
       expect(policies.connect).toHaveLength(1);
       expect(policies.connect[0].actions).toEqual([
         "sagemaker:DescribeFeatureGroup",
-        "sagemaker:GetRecord",
-        "sagemaker:PutRecord",
       ]);
     });
 

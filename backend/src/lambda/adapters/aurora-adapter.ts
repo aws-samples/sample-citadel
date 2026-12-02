@@ -3,6 +3,7 @@ import {
   CreateDBClusterCommand,
   DeleteDBClusterCommand,
   DescribeDBClustersCommand,
+  ListTagsForResourceCommand,
 } from "@aws-sdk/client-rds";
 import {
   ConnectorAdapter,
@@ -22,6 +23,14 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  RDS_CLUSTER_ID,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class AuroraAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -56,12 +65,53 @@ export class AuroraAdapter implements ConnectorAdapter {
     return new RDSClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): RDSClient {
+    return new RDSClient({});
+  }
+
+  /**
+   * Ownership preflight: the cluster must be named, exist in this account and
+   * region, and carry this organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope("Aurora", ctx);
+    await preflightOwnedResource({
+      label: "Aurora",
+      identifier: config.dbClusterIdentifier,
+      isValid: RDS_CLUSTER_ID,
+      ctx,
+      readTags: async (id) => {
+        const out = await this.platformTagClient().send(
+          new ListTagsForResourceCommand({
+            ResourceName: `arn:aws:rds:${region}:${accountId}:cluster:${id}`,
+          }),
+        );
+        return toOwnershipTags(out.TagList);
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const clusterArn = `arn:aws:rds:${region}:${accountId}:cluster:${config.dbClusterIdentifier ?? "*"}`;
+    const identifier = validIdentifier(
+      config,
+      "dbClusterIdentifier",
+      RDS_CLUSTER_ID,
+    );
+    const clusterArn = identifier
+      ? `arn:aws:rds:${region}:${accountId}:cluster:${identifier}`
+      : undefined;
 
     return {
       provision: [
@@ -75,12 +125,14 @@ export class AuroraAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: ["rds:DescribeDBClusters"],
-          resources: [clusterArn],
-        },
-      ],
+      connect: clusterArn
+        ? [
+            {
+              actions: ["rds:DescribeDBClusters"],
+              resources: [clusterArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -92,6 +144,9 @@ export class AuroraAdapter implements ConnectorAdapter {
     const identifier =
       (config.dbClusterIdentifier as string | undefined) ??
       `citadel-aurora-${this.engine}-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this cluster rather than needing a wildcard.
+    config.dbClusterIdentifier = identifier;
     const engineName =
       this.engine === "postgres" ? "aurora-postgresql" : "aurora-mysql";
 

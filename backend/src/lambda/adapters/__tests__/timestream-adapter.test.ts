@@ -57,7 +57,7 @@ describe("TimestreamAdapter", () => {
       expect(policies.provision[0].resources).toEqual(["*"]);
     });
 
-    it("returns connect policies for DescribeDatabase, DescribeTable, WriteRecords, Select", () => {
+    it("returns the one read the connector makes (DescribeDatabase)", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -66,9 +66,6 @@ describe("TimestreamAdapter", () => {
       expect(policies.connect).toHaveLength(1);
       expect(policies.connect[0].actions).toEqual([
         "timestream:DescribeDatabase",
-        "timestream:DescribeTable",
-        "timestream:WriteRecords",
-        "timestream:Select",
       ]);
     });
 

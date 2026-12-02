@@ -32,6 +32,8 @@ const PLATFORM_CLIENT_ALLOWLIST: Record<string, string> = {
     "CIT-298: S3 preflight bucket ownership check (GetBucketTagging + HeadBucket) — runs under datastore-resolver Lambda direct S3 grants on citadel-* buckets before any scoped role is vended",
   platformBedrockProvisionClient:
     "Continuum C3 (PR-2): Bedrock CreateKnowledgeBase control-plane provisioning — runs under datastore-resolver Lambda's tag/region-constrained grants, never the tenant-assumable citadel-ds-<id> role",
+  platformTagClient:
+    "CIT-456: read-only tag/describe call for the ownership preflight of the Aurora/DocumentDB/Neptune/Redshift/ElastiCache/Timestream/Keyspaces/OpenSearch/S3 Tables/SageMaker/Lake Formation adapters — runs under datastore-resolver Lambda's read-only tag grants before any scoped role is vended, never the tenant-assumable citadel-ds-<id> role",
   platformProvisionClient:
     "Continuum C3 (PR-2): DynamoDB/RDS control-plane provisioning (CreateTable/DeleteTable/CreateDBInstance/DeleteDBInstance/TagResource/AddTagsToResource) — runs under datastore-resolver Lambda's tag/region-constrained grants, never the tenant-assumable citadel-ds-<id> role",
 };
@@ -102,6 +104,23 @@ describe("adapter-ambient-client guard", () => {
     });
   }
 
+  it("every adapter that defines platformTagClient uses it only for the preflight tag read", () => {
+    for (const file of adapterFiles) {
+      const content = fs.readFileSync(path.join(ADAPTER_DIR, file), "utf-8");
+      if (!content.includes("private platformTagClient(")) continue;
+      // Each use is inside `preflight`, i.e. before a scoped role exists.
+      const uses = content.match(/this\.platformTagClient\(\)/g) ?? [];
+      expect(uses.length).toBeGreaterThan(0);
+      const preflightBody = content.slice(content.indexOf("async preflight("));
+      const beforePreflight = content.slice(
+        0,
+        content.indexOf("async preflight("),
+      );
+      expect(beforePreflight).not.toMatch(/this\.platformTagClient\(\)/);
+      expect(preflightBody).toMatch(/this\.platformTagClient\(\)/);
+    }
+  });
+
   it("platformClient allowlist covers only documented control-plane functions", () => {
     // Ensure every allowlisted method actually exists in the codebase
     const kbContent = fs.readFileSync(
@@ -120,8 +139,29 @@ describe("adapter-ambient-client guard", () => {
       path.join(ADAPTER_DIR, "rds-adapter.ts"),
       "utf-8",
     );
-    const allContent =
-      kbContent + "\n" + s3Content + "\n" + dynamoContent + "\n" + rdsContent;
+    const preflightAdapters = [
+      "aurora",
+      "documentdb",
+      "neptune",
+      "redshift",
+      "elasticache",
+      "timestream",
+      "keyspaces",
+      "opensearch",
+      "s3-tables",
+      "sagemaker-feature-store",
+      "sagemaker-lakehouse",
+      "lake-formation",
+    ].map((n) =>
+      fs.readFileSync(path.join(ADAPTER_DIR, `${n}-adapter.ts`), "utf-8"),
+    );
+    const allContent = [
+      kbContent,
+      s3Content,
+      dynamoContent,
+      rdsContent,
+      ...preflightAdapters,
+    ].join("\n");
     for (const method of Object.keys(PLATFORM_CLIENT_ALLOWLIST)) {
       expect(allContent).toContain(`private ${method}(`);
     }

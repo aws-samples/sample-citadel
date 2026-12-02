@@ -22,6 +22,13 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  REDSHIFT_CLUSTER_ID,
+  preflightOwnedResource,
+  validIdentifier,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class RedshiftAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -51,13 +58,55 @@ export class RedshiftAdapter implements ConnectorAdapter {
     return new RedshiftClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): RedshiftClient {
+    return new RedshiftClient({});
+  }
+
+  /**
+   * Ownership preflight: the cluster must be named, exist, and carry this
+   * organisation's `citadel:orgId` tag. DescribeClusters returns the tags
+   * inline, so no separate tag-read grant is needed.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    await preflightOwnedResource({
+      label: "Redshift",
+      identifier: config.clusterIdentifier,
+      isValid: REDSHIFT_CLUSTER_ID,
+      ctx,
+      readTags: async (id) => {
+        const out = await this.platformTagClient().send(
+          new DescribeClustersCommand({ ClusterIdentifier: id }),
+        );
+        const cluster = out.Clusters?.[0];
+        if (!cluster || cluster.ClusterIdentifier !== id) {
+          throw new Error("cluster not found");
+        }
+        return toOwnershipTags(cluster.Tags);
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const identifier = config.clusterIdentifier ?? "*";
-    const clusterArn = `arn:aws:redshift:${region}:${accountId}:cluster:${identifier}`;
+    const identifier = validIdentifier(
+      config,
+      "clusterIdentifier",
+      REDSHIFT_CLUSTER_ID,
+    );
+    const clusterArn = identifier
+      ? `arn:aws:redshift:${region}:${accountId}:cluster:${identifier}`
+      : undefined;
 
     return {
       provision: [
@@ -82,12 +131,14 @@ export class RedshiftAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: ["redshift:DescribeClusters"],
-          resources: [clusterArn],
-        },
-      ],
+      connect: clusterArn
+        ? [
+            {
+              actions: ["redshift:DescribeClusters"],
+              resources: [clusterArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -99,6 +150,9 @@ export class RedshiftAdapter implements ConnectorAdapter {
     const identifier =
       (config.clusterIdentifier as string | undefined) ??
       `citadel-redshift-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this resource rather than needing a wildcard.
+    config.clusterIdentifier = identifier;
 
     const masterUsername = credentials?.masterUsername as string | undefined;
     const masterPassword = credentials?.masterPassword as string | undefined;

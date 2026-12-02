@@ -3,6 +3,7 @@ import {
   CreateKeyspaceCommand,
   DeleteKeyspaceCommand,
   GetKeyspaceCommand,
+  ListTagsForResourceCommand,
 } from "@aws-sdk/client-keyspaces";
 import {
   ConnectorAdapter,
@@ -22,6 +23,14 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  KEYSPACE_NAME,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class KeyspacesAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -51,13 +60,59 @@ export class KeyspacesAdapter implements ConnectorAdapter {
     return new KeyspacesClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): KeyspacesClient {
+    return new KeyspacesClient({});
+  }
+
+  /**
+   * Ownership preflight: the keyspace must be named, exist in this account and
+   * region, and carry this organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope("Keyspaces", ctx);
+    await preflightOwnedResource({
+      label: "Keyspaces",
+      identifier: config.keyspaceName,
+      isValid: KEYSPACE_NAME,
+      ctx,
+      readTags: async (id) => {
+        const tags: Array<{ key?: string; value?: string }> = [];
+        let nextToken: string | undefined;
+        for (let page = 0; page < 20; page++) {
+          const out = await this.platformTagClient().send(
+            new ListTagsForResourceCommand({
+              resourceArn: `arn:aws:cassandra:${region}:${accountId}:/keyspace/${id}/`,
+              nextToken,
+            }),
+          );
+          tags.push(...(out.tags ?? []));
+          nextToken = out.nextToken;
+          if (!nextToken) return toOwnershipTags(tags);
+        }
+        throw new Error("too many tag pages");
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const keyspaceName = config.keyspaceName ?? "*";
-    const keyspaceArn = `arn:aws:cassandra:${region}:${accountId}:/keyspace/${keyspaceName}`;
+    const keyspaceName = validIdentifier(config, "keyspaceName", KEYSPACE_NAME);
+    // The documented keyspace ARN ends in a slash; list both spellings so the
+    // grant matches whichever form IAM evaluates. Both name this one keyspace.
+    const keyspaceArn = keyspaceName
+      ? `arn:aws:cassandra:${region}:${accountId}:/keyspace/${keyspaceName}`
+      : undefined;
 
     return {
       provision: [
@@ -66,12 +121,15 @@ export class KeyspacesAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: ["cassandra:Select", "cassandra:Modify"],
-          resources: [keyspaceArn],
-        },
-      ],
+      connect: keyspaceArn
+        ? [
+            {
+              // GetKeyspace needs only Select; the connector never writes.
+              actions: ["cassandra:Select"],
+              resources: [keyspaceArn, `${keyspaceArn}/`],
+            },
+          ]
+        : [],
     };
   }
 
@@ -83,6 +141,9 @@ export class KeyspacesAdapter implements ConnectorAdapter {
     const keyspaceName =
       (config.keyspaceName as string | undefined) ??
       `citadel-keyspaces-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this resource rather than needing a wildcard.
+    config.keyspaceName = keyspaceName;
 
     try {
       const result = await client.send(

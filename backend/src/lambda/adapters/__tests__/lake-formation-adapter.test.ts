@@ -50,7 +50,7 @@ describe("LakeFormationAdapter", () => {
       expect(policies.provision[0].resources).toEqual(["*"]);
     });
 
-    it("returns connect policies for lakeformation read actions", () => {
+    it("returns the single read the connector makes (GetDataLakeSettings)", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -59,7 +59,6 @@ describe("LakeFormationAdapter", () => {
       expect(policies.connect).toHaveLength(1);
       expect(policies.connect[0].actions).toEqual([
         "lakeformation:GetDataLakeSettings",
-        "lakeformation:ListPermissions",
       ]);
       expect(policies.connect[0].resources).toEqual([
         "arn:aws:lakeformation:us-east-1:123456789012:*",

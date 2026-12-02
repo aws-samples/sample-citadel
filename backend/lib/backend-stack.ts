@@ -3655,6 +3655,94 @@ export class BackendStack extends cdk.Stack {
       true,
     );
 
+    // CIT-456: ownership-preflight reads for the remaining AWS datastore types
+    // (Aurora, DocumentDB, Neptune, Redshift, ElastiCache, Timestream,
+    // Keyspaces, S3 Tables, SageMaker). Each adapter's preflight reads the tags
+    // of the one resource a tenant named, with the platform role, BEFORE any
+    // tenant-assumable role is minted, and refuses a resource that is missing,
+    // untagged or tagged for another organisation. These are read-only and are
+    // bounded to this account and region. Like the DynamoDB ListTagsOfResource
+    // grant above they are deliberately NOT conditioned on a resource tag: the
+    // adapter must be able to read the tags of a resource that carries the
+    // wrong ones (or none) in order to refuse it, and a tag read exposes no
+    // data. No tag-write action is granted. OpenSearch Serverless and S3 buckets
+    // are covered by the existing aoss and s3:GetBucketTagging grants.
+    const partition = cdk.Aws.PARTITION;
+    const acctRegion = `${this.region}:${this.account}`;
+    const preflightTagReads: Array<{ actions: string[]; resource: string }> = [
+      {
+        // Aurora, DocumentDB and Neptune all authorise under the rds: prefix.
+        actions: ["rds:ListTagsForResource"],
+        resource: `arn:${partition}:rds:${acctRegion}:cluster:*`,
+      },
+      {
+        // DescribeClusters returns the cluster's tags inline.
+        actions: ["redshift:DescribeClusters"],
+        resource: `arn:${partition}:redshift:${acctRegion}:cluster:*`,
+      },
+      {
+        actions: ["elasticache:ListTagsForResource"],
+        resource: `arn:${partition}:elasticache:${acctRegion}:cluster:*`,
+      },
+      {
+        actions: ["timestream:ListTagsForResource"],
+        resource: `arn:${partition}:timestream:${acctRegion}:database/*`,
+      },
+      {
+        actions: ["cassandra:Select", "cassandra:ListTagsForResource"],
+        resource: `arn:${partition}:cassandra:${acctRegion}:/keyspace/*`,
+      },
+      {
+        actions: ["s3tables:ListTagsForResource"],
+        resource: `arn:${partition}:s3tables:${acctRegion}:bucket/*`,
+      },
+      {
+        actions: ["sagemaker:ListTags"],
+        resource: `arn:${partition}:sagemaker:${acctRegion}:feature-group/*`,
+      },
+    ];
+    for (const { actions, resource } of preflightTagReads) {
+      dataStoreResolverFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions,
+          resources: [resource],
+        }),
+      );
+    }
+    // The Timestream SDK discovers its regional endpoint first; that action
+    // supports no resource-level scoping.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["timestream:DescribeEndpoints"],
+        resources: ["*"],
+      }),
+    );
+    NagSuppressions.addResourceSuppressions(
+      dataStoreResolverFunction.role!,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "CIT-456: read-only ownership-preflight tag reads for the AWS datastore " +
+            "adapters. The concrete resource identifier is tenant-supplied and only " +
+            "known at runtime, so each grant is a per-service ARN pattern bounded to " +
+            "this account and region; the adapter's preflight verifies the named " +
+            "resource's citadel:orgId tag in code before any tenant-assumable role is " +
+            "minted. timestream:DescribeEndpoints supports no resource-level scoping.",
+          appliesTo: [
+            "Resource::*",
+            ...preflightTagReads.flatMap(({ resource }) => [
+              `Resource::${resource}`,
+              `Resource::${resource.replace(cdk.Aws.PARTITION, "<AWS::Partition>")}`,
+            ]),
+          ],
+        },
+      ],
+      true,
+    );
+
     // DataStore AppSync data source and resolvers
     const dataStoreLambdaDataSource = this.appSyncApi.addLambdaDataSource(
       "DataStoreLambdaDataSource",

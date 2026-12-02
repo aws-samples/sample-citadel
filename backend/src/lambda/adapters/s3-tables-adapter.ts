@@ -3,6 +3,7 @@ import {
   CreateTableBucketCommand,
   GetTableBucketCommand,
   ListTablesCommand,
+  ListTagsForResourceCommand,
 } from "@aws-sdk/client-s3tables";
 import {
   ConnectorAdapter,
@@ -22,6 +23,33 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  S3_TABLE_BUCKET_NAME,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+} from "./resource-preflight";
+
+/**
+ * A table bucket ARN is accepted only when it names a bucket in the platform's
+ * own account and region. The grant and the tag read are rebuilt from the
+ * parsed name, never from the tenant's string.
+ */
+function tableBucketArnGuard(
+  accountId: string,
+  region: string,
+): (value: unknown) => value is string {
+  return (value: unknown): value is string => {
+    if (typeof value !== "string") return false;
+    const m = /^arn:aws:s3tables:([a-z0-9-]+):(\d{12}):bucket\/([^/]+)$/.exec(
+      value,
+    );
+    return (
+      !!m && m[1] === region && m[2] === accountId && S3_TABLE_BUCKET_NAME(m[3])
+    );
+  };
+}
 
 export class S3TablesAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -51,12 +79,65 @@ export class S3TablesAdapter implements ConnectorAdapter {
     return new S3TablesClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): S3TablesClient {
+    return new S3TablesClient({});
+  }
+
+  /**
+   * Ownership preflight: the table bucket must be named by an ARN in this
+   * account and region, exist, and carry this organisation's `citadel:orgId`
+   * tag. CREATE_NEW names the new bucket with `tableBucketName` instead.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope("S3Tables", ctx);
+    if (ctx.provisionMode === "CREATE_NEW") {
+      await preflightOwnedResource({
+        label: "S3Tables",
+        identifier: config.tableBucketName,
+        isValid: S3_TABLE_BUCKET_NAME,
+        ctx,
+        readTags: async () => [],
+      });
+      return;
+    }
+    await preflightOwnedResource({
+      label: "S3Tables",
+      identifier: config.tableBucketARN,
+      isValid: tableBucketArnGuard(accountId, region),
+      ctx,
+      readTags: async (arn) => {
+        const out = await this.platformTagClient().send(
+          new ListTagsForResourceCommand({ resourceArn: arn }),
+        );
+        return Object.entries(out.tags ?? {}).map(([Key, Value]) => ({
+          Key,
+          Value,
+        }));
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
+    // Provision statements are platform-only create verbs (the bucket does not
+    // exist yet). The connect grant names the one bucket the tenant connected.
     const bucketArn = `arn:aws:s3tables:${region}:${accountId}:bucket/*`;
+    const tableBucketArn = validIdentifier(
+      config,
+      "tableBucketARN",
+      tableBucketArnGuard(accountId, region),
+    );
 
     return {
       provision: [
@@ -69,16 +150,16 @@ export class S3TablesAdapter implements ConnectorAdapter {
           resources: [bucketArn],
         },
       ],
-      connect: [
-        {
-          actions: [
-            "s3tables:GetTableBucket",
-            "s3tables:GetTable",
-            "s3tables:ListTables",
-          ],
-          resources: [bucketArn],
-        },
-      ],
+      // The connector reads the bucket and lists its tables; GetTable is not
+      // called and the grant covers only the named bucket.
+      connect: tableBucketArn
+        ? [
+            {
+              actions: ["s3tables:GetTableBucket", "s3tables:ListTables"],
+              resources: [tableBucketArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -100,6 +181,8 @@ export class S3TablesAdapter implements ConnectorAdapter {
         result.arn ??
         `arn:aws:s3tables:${config.region ?? "us-east-1"}:${config.accountId ?? "000000000000"}:bucket/${bucketName}`;
 
+      // Record the bucket ARN so the connect grant can name this bucket.
+      config.tableBucketARN = resourceArn;
       return { resourceArn };
     } catch (error) {
       const err = error as SdkError;

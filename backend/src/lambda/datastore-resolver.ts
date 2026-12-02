@@ -118,6 +118,19 @@ interface UpdateDataStoreInput {
 const IMMUTABLE_RESOURCE_CONFIG_KEYS = [
   "tableName",
   "dbInstanceIdentifier",
+  // CIT-456: the other AWS types that name an existing resource. Re-pointing
+  // one of these would move the datastore (and its role grant) to a resource
+  // that was never preflighted.
+  "dbClusterIdentifier",
+  "clusterIdentifier",
+  "cacheClusterId",
+  "databaseName",
+  "keyspaceName",
+  "collectionName",
+  "collectionId",
+  "featureGroupName",
+  "tableBucketARN",
+  "tableBucketName",
 ] as const;
 
 /**
@@ -917,6 +930,8 @@ async function createDataStore(
         dataStoreId,
         orgId: callerOrgId,
         provisionMode: input.provisionMode,
+        accountId,
+        region,
       });
     }
 
@@ -1214,6 +1229,34 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ? JSON.parse(existing.config)
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
+    // CIT-456: a config change must still name a resource this organisation
+    // owns. The resource keys are pinned above, so this re-proves ownership of
+    // the recorded resource (and of any non-pinned resource key, e.g. an S3
+    // bucket name) against what is about to be stored. Updates that carry no
+    // config (rename, description, usage) do not run it.
+    const updateAdapter = getAdapter(existing.type);
+    if (updateAdapter.preflight) {
+      const { accountId, region } = await policyManager.getAccountContext();
+      await updateAdapter.preflight(
+        {
+          ...parsedConfig,
+          dataStoreId,
+          orgId: existing.orgId,
+        },
+        {
+          dataStoreId,
+          orgId: existing.orgId as string,
+          // An update, like a connect, acts on a resource that already exists:
+          // the recorded CREATE_NEW mode would make the preflight refuse the
+          // `citadel-*` identifier the platform generated for this record. The
+          // CONNECT_EXISTING check accepts a platform name only when the
+          // resource's tags name this datastore and organisation.
+          provisionMode: "CONNECT_EXISTING",
+          accountId,
+          region,
+        },
+      );
+    }
     // CIT-406: the external id is minted by the platform. A legacy record may
     // re-send its own stored id unchanged; nothing else is accepted.
     if (parsedConfig.externalId !== recordedConfig.externalId) {
@@ -1431,11 +1474,6 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
 
     // Set up scoped credentials if needed
     const { accountId, region } = await policyManager.getAccountContext();
-    const policies = adapter.requiredPolicies(
-      config,
-      accountId,
-      region,
-    ).connect;
     let scopedCredentials: ScopedCredentials | undefined;
 
     // C2: preflight ownership check BEFORE creating any IAM role, run
@@ -1448,8 +1486,18 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
         dataStoreId,
         orgId: existing.orgId as string,
         provisionMode: "CONNECT_EXISTING",
+        accountId,
+        region,
       });
     }
+
+    // Built AFTER the preflight: it may resolve identifiers (an OpenSearch
+    // collection name to its id) that the grant is derived from.
+    const policies = adapter.requiredPolicies(
+      config,
+      accountId,
+      region,
+    ).connect;
 
     if (policies.length > 0) {
       // CIT-254 C12: validate crossAccountRoleArn at connect time + trust-path probe
@@ -1663,6 +1711,42 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
   // Set up scoped credentials if needed
   let scopedCredentials: ScopedCredentials | undefined;
   const { accountId, region } = await policyManager.getAccountContext();
+
+  // CIT-456: the same ownership preflight connect runs, BEFORE any scoped role
+  // is assumed. It also resolves identifiers (e.g. an OpenSearch collection
+  // name to its id) that the grant is built from. A refusal is reported as a
+  // failed test, not thrown: reads of the record (get/list/stats) never run
+  // the preflight, so an existing datastore stays visible.
+  if (adapter.preflight) {
+    config.dataStoreId = dataStoreId;
+    config.orgId = existing.orgId;
+    try {
+      await adapter.preflight(config, {
+        dataStoreId,
+        orgId: existing.orgId as string,
+        // Same as connect: the resource exists, so the tags decide (see
+        // updateDataStore). The recorded CREATE_NEW mode must not be used.
+        provisionMode: "CONNECT_EXISTING",
+        accountId,
+        region,
+      });
+    } catch (error) {
+      console.warn("testDataStoreConnection: preflight refused", {
+        dataStoreId,
+        type: existing.type,
+        error: error instanceof Error ? error.name : "unknown",
+      });
+      return {
+        success: false,
+        message:
+          error instanceof Error
+            ? error.message
+            : "Resource ownership verification failed",
+        details: null,
+      };
+    }
+  }
+
   const policies = adapter.requiredPolicies(config, accountId, region).connect;
 
   if (policies.length > 0) {

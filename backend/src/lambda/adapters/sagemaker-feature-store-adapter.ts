@@ -2,6 +2,7 @@ import {
   SageMakerClient,
   CreateFeatureGroupCommand,
   DescribeFeatureGroupCommand,
+  ListTagsCommand,
   type FeatureDefinition,
   type OnlineStoreConfig,
   type OfflineStoreConfig,
@@ -24,6 +25,14 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  SAGEMAKER_FEATURE_GROUP_NAME,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class SageMakerFeatureStoreAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -53,12 +62,62 @@ export class SageMakerFeatureStoreAdapter implements ConnectorAdapter {
     return new SageMakerClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): SageMakerClient {
+    return new SageMakerClient({});
+  }
+
+  /**
+   * Ownership preflight: the feature group must be named, exist in this
+   * account and region, and carry this organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope(
+      "SageMaker Feature Store",
+      ctx,
+    );
+    await preflightOwnedResource({
+      label: "SageMaker Feature Store",
+      identifier: config.featureGroupName,
+      isValid: SAGEMAKER_FEATURE_GROUP_NAME,
+      ctx,
+      readTags: async (id) => {
+        const arn = `arn:aws:sagemaker:${region}:${accountId}:feature-group/${id}`;
+        const tags: Array<{ Key?: string; Value?: string }> = [];
+        let nextToken: string | undefined;
+        for (let page = 0; page < 20; page++) {
+          const out = await this.platformTagClient().send(
+            new ListTagsCommand({ ResourceArn: arn, NextToken: nextToken }),
+          );
+          tags.push(...(out.Tags ?? []));
+          nextToken = out.NextToken;
+          if (!nextToken) return toOwnershipTags(tags);
+        }
+        throw new Error("too many tag pages");
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const featureGroupArn = `arn:aws:sagemaker:${region}:${accountId}:feature-group/*`;
+    const featureGroupName = validIdentifier(
+      config,
+      "featureGroupName",
+      SAGEMAKER_FEATURE_GROUP_NAME,
+    );
+    const featureGroupArn = featureGroupName
+      ? `arn:aws:sagemaker:${region}:${accountId}:feature-group/${featureGroupName}`
+      : undefined;
 
     return {
       provision: [
@@ -67,20 +126,22 @@ export class SageMakerFeatureStoreAdapter implements ConnectorAdapter {
             "sagemaker:CreateFeatureGroup",
             "sagemaker:DescribeFeatureGroup",
           ],
-          resources: [featureGroupArn],
-        },
-      ],
-      connect: [
-        {
-          actions: [
-            "sagemaker:DescribeFeatureGroup",
-            "sagemaker:GetRecord",
-            "sagemaker:PutRecord",
-            "sagemaker:BatchGetRecord",
+          // The feature group does not exist yet at provision time.
+          resources: [
+            `arn:aws:sagemaker:${region}:${accountId}:feature-group/*`,
           ],
-          resources: [featureGroupArn],
         },
       ],
+      // The connector only describes the feature group. The Get/Put record
+      // data-plane actions are not used by it and are not granted.
+      connect: featureGroupArn
+        ? [
+            {
+              actions: ["sagemaker:DescribeFeatureGroup"],
+              resources: [featureGroupArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -92,6 +153,9 @@ export class SageMakerFeatureStoreAdapter implements ConnectorAdapter {
     const featureGroupName =
       (config.featureGroupName as string | undefined) ??
       `citadel-feature-store-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this resource rather than needing a wildcard.
+    config.featureGroupName = featureGroupName;
 
     try {
       const result = await client.send(

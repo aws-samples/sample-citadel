@@ -53,7 +53,7 @@ describe("SageMakerFeatureStoreAdapter", () => {
       ]);
     });
 
-    it("returns connect policies including sagemaker:BatchGetRecord", () => {
+    it("returns a describe-only connect policy (no record data-plane actions)", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -62,9 +62,6 @@ describe("SageMakerFeatureStoreAdapter", () => {
       expect(policies.connect).toHaveLength(1);
       expect(policies.connect[0].actions).toEqual([
         "sagemaker:DescribeFeatureGroup",
-        "sagemaker:GetRecord",
-        "sagemaker:PutRecord",
-        "sagemaker:BatchGetRecord",
       ]);
     });
 

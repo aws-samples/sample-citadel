@@ -4,6 +4,7 @@ import {
   CreateTableCommand,
   DeleteDatabaseCommand,
   DescribeDatabaseCommand,
+  ListTagsForResourceCommand,
   type RetentionProperties,
 } from "@aws-sdk/client-timestream-write";
 import {
@@ -24,6 +25,14 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  TIMESTREAM_DATABASE_NAME,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class TimestreamAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -53,12 +62,53 @@ export class TimestreamAdapter implements ConnectorAdapter {
     return new TimestreamWriteClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): TimestreamWriteClient {
+    return new TimestreamWriteClient({});
+  }
+
+  /**
+   * Ownership preflight: the database must be named, exist in this account and
+   * region, and carry this organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope("Timestream", ctx);
+    await preflightOwnedResource({
+      label: "Timestream",
+      identifier: config.databaseName,
+      isValid: TIMESTREAM_DATABASE_NAME,
+      ctx,
+      readTags: async (id) => {
+        const out = await this.platformTagClient().send(
+          new ListTagsForResourceCommand({
+            ResourceARN: `arn:aws:timestream:${region}:${accountId}:database/${id}`,
+          }),
+        );
+        return toOwnershipTags(out.Tags);
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const databaseArn = `arn:aws:timestream:${region}:${accountId}:database/${config.databaseName ?? "*"}`;
+    const databaseName = validIdentifier(
+      config,
+      "databaseName",
+      TIMESTREAM_DATABASE_NAME,
+    );
+    const databaseArn = databaseName
+      ? `arn:aws:timestream:${region}:${accountId}:database/${databaseName}`
+      : undefined;
 
     return {
       provision: [
@@ -73,17 +123,17 @@ export class TimestreamAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: [
-            "timestream:DescribeDatabase",
-            "timestream:DescribeTable",
-            "timestream:WriteRecords",
-            "timestream:Select",
-          ],
-          resources: [databaseArn],
-        },
-      ],
+      // The connector only describes the database. Table-level
+      // DescribeTable/WriteRecords/Select were never reachable through a
+      // database ARN and nothing in the connector calls them.
+      connect: databaseArn
+        ? [
+            {
+              actions: ["timestream:DescribeDatabase"],
+              resources: [databaseArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -95,6 +145,9 @@ export class TimestreamAdapter implements ConnectorAdapter {
     const databaseName =
       (config.databaseName as string | undefined) ??
       `citadel-timestream-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this resource rather than needing a wildcard.
+    config.databaseName = databaseName;
 
     try {
       const dbResult = await client.send(

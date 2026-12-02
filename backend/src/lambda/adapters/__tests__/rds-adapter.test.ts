@@ -100,6 +100,25 @@ describe("RdsAdapter", () => {
       );
     });
 
+    it("stamps the organisation and datastore ownership tags on a generated citadel-* instance, so a later test or update can prove it is this datastore's", async () => {
+      mockSend.mockResolvedValueOnce({ DBInstance: {} });
+      const generated: Record<string, unknown> = {
+        dataStoreId: "ds-1",
+        orgId: "org-1",
+      };
+      await postgresAdapter.provision(generated, creds);
+      expect(generated.dbInstanceIdentifier).toMatch(/^citadel-postgres-\d+$/);
+      expect(CreateDBInstanceCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          DBInstanceIdentifier: generated.dbInstanceIdentifier,
+          Tags: expect.arrayContaining([
+            { Key: "citadel:orgId", Value: "org-1" },
+            { Key: "citadel:dataStoreId", Value: "ds-1" },
+          ]),
+        }),
+      );
+    });
+
     it("uses mysql engine for mysql adapter", async () => {
       mockSend.mockResolvedValueOnce({ DBInstance: {} });
       await mysqlAdapter.provision(config, creds);
