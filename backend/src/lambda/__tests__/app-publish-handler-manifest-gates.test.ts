@@ -298,6 +298,7 @@ describe("publishApp reads agent bindings from registry manifest", () => {
       name: "Agent A",
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
         orgId: APP_ORG,
       }),
     });
@@ -305,6 +306,7 @@ describe("publishApp reads agent bindings from registry manifest", () => {
       name: "Agent B",
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
         orgId: APP_ORG,
       }),
     });

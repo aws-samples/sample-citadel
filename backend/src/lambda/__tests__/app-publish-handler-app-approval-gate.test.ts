@@ -185,6 +185,10 @@ describe("publishApp: app registry-approval gate (CIT-481)", () => {
     seedMockRegistry("agent", "agent-1", {
       name: "agent-1",
       status: "APPROVED",
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
+        orgId: PUBLISH_APP_ORG,
+      }),
     });
     mockGetGovernanceEnforce.mockReset();
     mockGetGovernanceEnforce.mockResolvedValue("strict");

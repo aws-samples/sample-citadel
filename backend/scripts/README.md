@@ -113,6 +113,30 @@ Flags: `--registry-id` (required), `--apps-table` (required), `--region` (or
 between registry and DynamoDB calls). Exit code 1 when any record was refused or
 any error occurred. Re-running is safe: stamped records are skipped.
 
+## scan-cross-org-agent-bindings
+
+Read-only scan (CIT-486 follow-up). There is no `--apply`, and the script
+imports no write command. It lists app agent bindings that point at an agent
+outside the app's organisation, which the bind-time guard
+(`assertAgentBindableToApp`) did not check for bindings made before it shipped.
+`publishApp` now re-checks every binding, so a listed app cannot publish until
+the binding is fixed.
+
+```bash
+npx ts-node --project tsconfig.scripts.json scripts/scan-cross-org-agent-bindings.ts \
+  --registry-id <id> --agents-table <legacy-agents-table>
+```
+
+Flags: `--registry-id` (required), `--agents-table` (optional legacy agents
+table; without it, bindings to legacy agents are reported as `unresolved`),
+`--region`, `--delay-ms` (default 250).
+
+Output is a count per class plus one `appId=... agentId=... <reason>` line per
+finding. Organisation values are never printed. Classes: `ok`, `cross-org`,
+`agent-no-org`, `not-agent`, `ambiguous`, `legacy-cross-org`, `legacy-no-org`,
+`unresolved`, `app-org-unknown`. The exit code is 1 only when a registry read
+failed; findings alone exit 0.
+
 ## resync-datastore-roles
 
 Re-issues the scoped IAM inline policy for each S3 datastore's `citadel-ds-{id}` role **and** backfills Citadel ownership tags on the S3 buckets. After the S3 adapter's `requiredPolicies` was tightened to scope `DeleteBucket`/`DeleteObject` to the specific bucket ARN (instead of `*`), existing roles still carry the old wildcard grants. Additionally, the new tag-based adoption guard requires `citadel:dataStoreId` + `citadel:orgId` tags on every bucket — existing buckets created before the guard have none.

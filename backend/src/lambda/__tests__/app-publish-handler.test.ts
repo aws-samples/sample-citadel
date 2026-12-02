@@ -123,6 +123,28 @@ function seedOwnerApp(
       },
     }),
   });
+  seedBoundAgents(
+    (manifestOverrides.agentBindings as { agentId: string }[] | undefined) ?? [
+      { agentId: "agent-1" },
+    ],
+  );
+}
+
+/**
+ * Publish re-runs the bind-time guard (CIT-486) for every binding, so each
+ * bound agent must be an agent record in the app's organisation.
+ */
+function seedBoundAgents(bindings: { agentId: string }[]) {
+  for (const { agentId } of bindings) {
+    seedMockRegistry("agent", agentId, {
+      name: agentId,
+      status: "APPROVED",
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
+        orgId: PUBLISH_APP_ORG,
+      }),
+    });
+  }
 }
 
 // ── Mocks ───────────────────────────────────────────────────

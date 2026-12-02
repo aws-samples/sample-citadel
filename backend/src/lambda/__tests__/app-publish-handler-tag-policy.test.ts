@@ -135,6 +135,7 @@ function seedAgentWithTags(
     name: agentId,
     status,
     customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
       orgId: APP_ORG,
       tags,
     }),
@@ -146,6 +147,7 @@ function seedAgentWithoutTags(agentId: string, status = "APPROVED") {
     name: agentId,
     status,
     customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
       orgId: APP_ORG,
     }),
   });

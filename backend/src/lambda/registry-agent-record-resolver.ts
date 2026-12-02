@@ -1232,7 +1232,7 @@ function readAppOrgId(record: RegistryRecord): string | undefined {
  * Cross-org and unknown ids answer with the same not-found message, so the
  * mutation cannot be used to probe which agent ids exist in other tenants.
  */
-async function assertAgentBindableToApp(
+export async function assertAgentBindableToApp(
   agentId: unknown,
   appRecord: RegistryRecord,
 ): Promise<void> {
