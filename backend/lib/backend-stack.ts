@@ -1391,27 +1391,21 @@ export class BackendStack extends cdk.Stack {
     // parameter or denied read can never hard-fail an activation.
     this.agentEventBus.grantPutEventsTo(agentConfigResolverFunction);
 
-    // CIT-244: ListSource metric emission (best-effort, no resource scoping).
+    // CIT-244: ListSource metric emission (best-effort). PutMetricData has no
+    // resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to the one namespace
+    // the handler writes through the CloudWatch API: Citadel/Resolvers
+    // (ListSource, agent-config-resolver.ts). TrustPathAttestMismatch and
+    // UrlRefused are EMF log lines and need no IAM.
     agentConfigResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
-      }),
-    );
-    NagSuppressions.addResourceSuppressions(
-      agentConfigResolverFunction.role!,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "resolver narrows the call to the Citadel/Resolvers namespace " +
-            "(ListSource metric, CIT-244).",
-          appliesTo: ["Resource::*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Resolvers" },
         },
-      ],
-      true,
+      }),
     );
 
     agentConfigResolverFunction.addToRolePolicy(
@@ -1540,27 +1534,20 @@ export class BackendStack extends cdk.Stack {
     integrationsTable.grantReadData(toolConfigResolverFunction);
     // dataStoresTable grant is deferred — see after DataStoresTable declaration.
 
-    // CIT-244: ListSource metric emission (best-effort, no resource scoping).
+    // CIT-244: ListSource metric emission (best-effort). PutMetricData has no
+    // resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to the one namespace
+    // the handler writes: Citadel/Resolvers (both PutMetricDataCommand calls
+    // in tool-config-resolver.ts).
     toolConfigResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
-      }),
-    );
-    NagSuppressions.addResourceSuppressions(
-      toolConfigResolverFunction.role!,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "resolver narrows the call to the Citadel/Resolvers namespace " +
-            "(ListSource metric, CIT-244).",
-          appliesTo: ["Resource::*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Resolvers" },
         },
-      ],
-      true,
+      }),
     );
 
     // Tag-policy enforcement: governance enforcement mode (same SSM grant
@@ -2461,28 +2448,21 @@ export class BackendStack extends cdk.Stack {
     // The resolver emits a best-effort NodeColdStart metric (once per
     // container lifetime) into the Citadel/Workflows namespace — the same
     // namespace/metric-emission shape as the arbiter worker's node-level
-    // metrics. PutMetricData has no resource-level scoping; the call is
-    // narrowed to that namespace in code.
+    // metrics — and, through requireCallerOrg (utils/auth-event.ts), an
+    // OrgUnresolved metric into Citadel/Resolvers. PutMetricData has no
+    // resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to those two.
     executionResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
-      }),
-    );
-    NagSuppressions.addResourceSuppressions(
-      executionResolverFunction.role!,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "resolver narrows the call to the Citadel/Workflows namespace " +
-            "(NodeColdStart cold-start metric).",
-          appliesTo: ["Resource::*"],
+        conditions: {
+          StringEquals: {
+            "cloudwatch:namespace": ["Citadel/Workflows", "Citadel/Resolvers"],
+          },
         },
-      ],
-      true,
+      }),
     );
 
     // AppSync GraphQL API — schema deferred to the L1 escape hatch below so
@@ -2608,28 +2588,18 @@ export class BackendStack extends cdk.Stack {
     // Fan-out failure observability: the fan-out Lambda emits a best-effort
     // Citadel/Workflows FanoutPublishFailure metric whenever a publish fails
     // (non-2xx HTTP status OR a 200 carrying a GraphQL `errors` array).
-    // PutMetricData has no resource-level scoping; the call is narrowed to the
-    // Citadel/Workflows namespace in code.
+    // PutMetricData has no resource-level scoping, so Resource must be "*";
+    // the cloudwatch:namespace condition narrows the grant to Citadel/Workflows,
+    // the only namespace the fan-out writes.
     this.workflowProgressFanoutFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["cloudwatch:PutMetricData"],
         resources: ["*"],
-      }),
-    );
-    NagSuppressions.addResourceSuppressions(
-      this.workflowProgressFanoutFunction.role!,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "cloudwatch:PutMetricData has no resource-level scoping; the " +
-            "workflow-progress-fanout Lambda narrows the call to the " +
-            "Citadel/Workflows namespace (FanoutPublishFailure metric).",
-          appliesTo: ["Resource::*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Workflows" },
         },
-      ],
-      true,
+      }),
     );
 
     // Alarm on the fan-out publish-failure metric so GraphQL-level publish
