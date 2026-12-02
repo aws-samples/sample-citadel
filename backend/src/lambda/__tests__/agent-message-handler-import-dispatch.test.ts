@@ -175,6 +175,9 @@ beforeAll(async () => {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  // These tests model a record with no vended credentials and no platform-target
+  // approval. That is refused by default, so opt into the grace period.
+  process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2099-01-01T00:00:00Z";
   delete process.env.IMPORT_ENABLED;
   process.env.REGISTRY_ID = "reg-1";
   resetCaches();
@@ -330,6 +333,49 @@ describe("LAMBDA_INVOKE dispatch", () => {
       input: Record<string, unknown>;
     };
     expect(cmd.input.InvocationType).toBe("Event");
+  });
+});
+
+describe("import invoke identity: refused by default, opt-in grace period", () => {
+  const lambdaRecord = () =>
+    recordWithInvocation({
+      protocol: "LAMBDA_INVOKE",
+      target: "arn:aws:lambda:us-east-1:123456789012:function:imported-agent",
+      auth: { mode: "NONE" },
+      mode: "sync",
+    });
+
+  it("refuses a default-credential LAMBDA_INVOKE record when no cutoff is set, and never calls Lambda", async () => {
+    delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
+    delete process.env.AGENTCORE_RUNTIME_LEGACY_CUTOFF;
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(lambdaRecord());
+
+    await Promise.resolve(handler(makeEvent())).catch(() => undefined);
+
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+    expect(mockSsmSend).not.toHaveBeenCalled();
+    expect(mockAgentCoreSend).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the cutoff is in the past", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2020-01-01T00:00:00Z";
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(lambdaRecord());
+
+    await Promise.resolve(handler(makeEvent())).catch(() => undefined);
+
+    expect(mockLambdaSend).not.toHaveBeenCalled();
+  });
+
+  it("invokes the same record during a grace period (future cutoff)", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2099-01-01T00:00:00Z";
+    process.env.IMPORT_ENABLED = "true";
+    mockGetResource.mockResolvedValue(lambdaRecord());
+
+    await handler(makeEvent());
+
+    expect(mockLambdaSend).toHaveBeenCalledTimes(1);
   });
 });
 

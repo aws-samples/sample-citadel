@@ -164,19 +164,19 @@ const KNOWN_GAPS: Classified[] = [
     "*",
     "*",
     "EXTERNAL_ID_LEGACY_CUTOFF",
-    "Optional ISO date in utils/external-id.ts; unset means no cutoff (records with a legacy stored external id keep working).",
+    "Optional ISO date in utils/external-id.ts; unset, blank, unparseable or past means refused (records with a legacy stored external id are refused unless a future date opts into a grace period).",
   ),
   ...classify(
     "*",
     "*",
     "IMPORT_INVOKE_LEGACY_CUTOFF",
-    "Optional ISO date in utils/import-invoke-identity.ts (CDK context importInvokeLegacyCutoff, or the CIT-477 context agentcoreRuntimeLegacyCutoff); unset means imported AgentCore runtimes, Lambda functions and Bedrock agents that predate the platform-target approval keep invoking, each use counted by a metric. Handlers that only import the module for its import-time rules never read it.",
+    "Optional ISO date in utils/import-invoke-identity.ts (CDK context importInvokeLegacyCutoff, or the CIT-477 context agentcoreRuntimeLegacyCutoff); unset, blank, unparseable or past means imported AgentCore runtimes, Lambda functions and Bedrock agents that predate the platform-target approval are refused; a future date opts into a grace period during which they keep invoking, each use counted by a metric. Handlers that only import the module for its import-time rules never read it.",
   ),
   ...classify(
     "*",
     "*",
     "AGENTCORE_RUNTIME_LEGACY_CUTOFF",
-    "The CIT-477 name of IMPORT_INVOKE_LEGACY_CUTOFF, still read by utils/import-invoke-identity.ts when the new variable is unset. CDK no longer sets it; an operator may still set it by hand.",
+    "The CIT-477 name of IMPORT_INVOKE_LEGACY_CUTOFF, still read by utils/import-invoke-identity.ts when the new variable is blank. CDK no longer sets it; an operator may still set it by hand.",
   ),
   ...classify(
     "governance",

@@ -4,8 +4,8 @@
  * The data-plane client is built with vended invoke-role credentials, or - only
  * for a record carrying a valid server-stamped admin approval for exactly this
  * target - the default chain (the platform identity). With neither it refuses.
- * A record that predates the marker keeps working through the legacy window
- * (AGENTCORE_RUNTIME_LEGACY_CUTOFF + a metric) and refuses after the cutoff.
+ * A record that predates the marker is refused by default; a future
+ * AGENTCORE_RUNTIME_LEGACY_CUTOFF opts into a grace period (with a metric).
  */
 const mockSend = jest.fn();
 jest.mock("@aws-sdk/client-bedrock-agentcore", () => ({
@@ -160,7 +160,18 @@ describe("AgentCoreRuntimeAdapter.invoke identity", () => {
     ).rejects.toBeInstanceOf(AgentCoreRuntimeIdentityError);
   });
 
-  it("lets a legacy record through before the cutoff and counts it", async () => {
+  it("refuses a default-credential invoke when no cutoff is set (refused by default), without building a client", async () => {
+    const adapter = new AgentCoreRuntimeAdapter();
+    await expect(adapter.invoke(req, descriptor())).rejects.toBeInstanceOf(
+      AgentCoreRuntimeIdentityError,
+    );
+    expect(clientCtor()).not.toHaveBeenCalled();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
+  });
+
+  it("lets a legacy record through during a grace period (future cutoff) and counts it", async () => {
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
     const adapter = new AgentCoreRuntimeAdapter();
     const out = await adapter.invoke(req, descriptor());
     expect(out.output).toBe("ok");

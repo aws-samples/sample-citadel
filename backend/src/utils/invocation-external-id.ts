@@ -9,8 +9,8 @@
  * Since org-minted ids, NEW imports store no id at all: the hop presents the
  * organisation's id. Records imported before that carry the id in Secrets
  * Manager (`externalIdRef`) or inline in `invocation.externalId`;
- * {@link hydrateInvocationExternalId} honours those (legacy rule) until the
- * cutoff.
+ * {@link hydrateInvocationExternalId} refuses those (legacy rule) unless
+ * EXTERNAL_ID_LEGACY_CUTOFF names a future date (an opt-in grace period).
  */
 import type { AgentInvocationBlock } from "../services/registry-service";
 import { resolveHopExternalId, type ExternalIdHop } from "./external-id";
@@ -24,13 +24,13 @@ export { redactInvocationExternalIdFromConfig } from "./invocation-redact";
  *
  * The id is the organisation's, minted by the platform
  * ({@link resolveHopExternalId}). A record imported before that carries its own
- * id (stored reference first, inline value second); it is used, with the
- * `ExternalIdLegacyUsed` metric, until EXTERNAL_ID_LEGACY_CUTOFF and refused
- * after it. A block that names no role to assume is returned as is.
+ * id (stored reference first, inline value second); it is refused unless
+ * EXTERNAL_ID_LEGACY_CUTOFF names a future date, and during that grace period
+ * it is used with the `ExternalIdLegacyUsed` metric. A block that names no role to assume is returned as is.
  *
  * @throws when a reference exists but the org is unknown or the secret cannot
  *   be read, when the organisation's id cannot be resolved, or when a legacy id
- *   is past the cutoff (fail closed: never assume a role without its external
+ *   is refused (no cutoff, or past it; fail closed: never assume a role without its external
  *   id).
  */
 export async function hydrateInvocationExternalId(

@@ -239,7 +239,8 @@ describe("resolveHopExternalId (legacy rule)", () => {
     expect(emfLines()).toHaveLength(0);
   });
 
-  it("uses the stored legacy id and emits ExternalIdLegacyUsed when no cutoff is set", async () => {
+  it("uses the stored legacy id and emits ExternalIdLegacyUsed during a grace period", async () => {
+    process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
     const got = await resolveHopExternalId({
       org: "acme",
       hop: "datastore",
@@ -316,18 +317,81 @@ describe("resolveHopExternalId (legacy rule)", () => {
     expect(emfLines()[0].Hop).toBe("import-describe");
   });
 
-  it("treats an unparseable cutoff as unset (legacy keeps working) and warns", async () => {
+  it.each([
+    ["unset", undefined],
+    ["empty", ""],
+    ["blank", "   "],
+  ])(
+    "refuses a stored id when the cutoff is %s (refused by default) and emits no metric",
+    async (_label, value) => {
+      if (value === undefined) delete process.env.EXTERNAL_ID_LEGACY_CUTOFF;
+      else process.env.EXTERNAL_ID_LEGACY_CUTOFF = value;
+      const warn = jest
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      await expect(
+        resolveHopExternalId({
+          org: "acme",
+          hop: "datastore",
+          legacyId: "tenant-old-id",
+        }),
+      ).rejects.toThrow(OrgExternalIdError);
+      expect(emfLines()).toHaveLength(0);
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a stored id when the cutoff is unparseable, and warns once naming the variable", async () => {
     process.env.EXTERNAL_ID_LEGACY_CUTOFF = "next tuesday";
     const warn = jest
       .spyOn(console, "warn")
       .mockImplementation(() => undefined);
-    const got = await resolveHopExternalId({
-      org: "acme",
-      hop: "datastore",
-      legacyId: "tenant-old-id",
-    });
-    expect(got).toBe("tenant-old-id");
-    expect(warn).toHaveBeenCalled();
+    await expect(
+      resolveHopExternalId({
+        org: "acme",
+        hop: "datastore",
+        legacyId: "tenant-old-id",
+      }),
+    ).rejects.toThrow(/re-attest/i);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain(
+      "EXTERNAL_ID_LEGACY_CUTOFF",
+    );
+    expect(emfLines()).toHaveLength(0);
+  });
+
+  it("a record without a stored id is unaffected by an unset or unparseable cutoff", async () => {
+    const minted = await resolveOrgExternalId("acme", { mint: true });
+    expect(await resolveHopExternalId({ org: "acme", hop: "datastore" })).toBe(
+      minted,
+    );
+    process.env.EXTERNAL_ID_LEGACY_CUTOFF = "next tuesday";
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    expect(await resolveHopExternalId({ org: "acme", hop: "datastore" })).toBe(
+      minted,
+    );
+  });
+
+  it("allows the stored id again at the boundary instant minus one and refuses at it (grace period end)", async () => {
+    const at = Date.parse("2027-03-01T00:00:00Z");
+    process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2027-03-01T00:00:00Z";
+    const now = jest.spyOn(Date, "now");
+    now.mockReturnValue(at - 1);
+    await expect(
+      resolveHopExternalId({
+        org: "acme",
+        hop: "datastore",
+        legacyId: "tenant-old-id",
+      }),
+    ).resolves.toBe("tenant-old-id");
+    now.mockReturnValue(at);
+    await expect(
+      resolveHopExternalId({
+        org: "acme",
+        hop: "datastore",
+        legacyId: "tenant-old-id",
+      }),
+    ).rejects.toThrow(OrgExternalIdError);
   });
 
   it("fails closed when there is no stored id and the organisation is unknown", async () => {

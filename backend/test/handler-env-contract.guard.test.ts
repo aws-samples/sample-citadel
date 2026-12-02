@@ -586,7 +586,8 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // logger, which reads LOG_LEVEL with an "INFO" default.
     "LOG_LEVEL",
     // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
-    // (CDK context externalIdLegacyCutoff); unset means no cutoff.
+    // (CDK context externalIdLegacyCutoff); unset means legacy ids are refused;
+    // a future date is an opt-in grace period.
     "EXTERNAL_ID_LEGACY_CUTOFF",
     // utils/import-invoke-identity.ts is imported for the import-time
     // identity rules; only the invoke-time gate (agent-message-handler,
@@ -616,13 +617,14 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // when unset rather than failing. Additive feature, not required.
     "REGISTRY_ID",
     // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
-    // (CDK context externalIdLegacyCutoff); unset means no cutoff.
+    // (CDK context externalIdLegacyCutoff); unset means legacy ids are refused;
+    // a future date is an opt-in grace period.
     "EXTERNAL_ID_LEGACY_CUTOFF",
     // utils/import-invoke-identity.ts: IMPORT_INVOKE_LEGACY_CUTOFF is an
     // optional ISO date (CDK context importInvokeLegacyCutoff, or the CIT-477
-    // context agentcoreRuntimeLegacyCutoff); unset keeps records that predate
-    // the platform-target approval invoking, and every such invoke is counted
-    // by a metric. The module also reads the CIT-477 variable name
+    // context agentcoreRuntimeLegacyCutoff); unset refuses records that predate
+    // the platform-target approval, and a future date is an opt-in grace
+    // period in which every such invoke is counted by a metric. The module also reads the CIT-477 variable name
     // AGENTCORE_RUNTIME_LEGACY_CUTOFF, which CDK no longer sets.
     "IMPORT_INVOKE_LEGACY_CUTOFF",
     "AGENTCORE_RUNTIME_LEGACY_CUTOFF",

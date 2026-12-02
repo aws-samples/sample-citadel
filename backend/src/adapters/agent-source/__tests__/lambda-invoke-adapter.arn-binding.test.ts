@@ -62,8 +62,13 @@ describe("CIT-254 H11 — LambdaInvokeAdapter.invoke ARN binding", () => {
 
   beforeAll(() => {
     process.env.AWS_ACCOUNT_ID = PLATFORM;
+    // The ARN-binding rules run after the identity gate. These records carry
+    // no vended credentials and no approval, which is refused by default, so
+    // opt into the grace period to reach the binding checks.
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2099-01-01T00:00:00Z";
   });
   afterAll(() => {
+    delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
     if (originalAccountId !== undefined) {
       process.env.AWS_ACCOUNT_ID = originalAccountId;
     } else {

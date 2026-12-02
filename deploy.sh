@@ -20,6 +20,15 @@
 #   --no-verify          Skip post-deploy health checks
 #   --admin-email <addr>  Admin email for initial user (overrides ADMIN_EMAIL env var)
 #   --help               Show this help message
+#
+# Environment:
+#   EXTERNAL_ID_LEGACY_CUTOFF    ISO date. Opt-in grace period for stored
+#                                (tenant-chosen) external ids; passed to synth
+#                                as -c externalIdLegacyCutoff. Unset = refused.
+#   IMPORT_INVOKE_LEGACY_CUTOFF  ISO date. Opt-in grace period for imported
+#                                agents with no vended credentials and no
+#                                platform-target approval; passed to synth as
+#                                -c importInvokeLegacyCutoff. Unset = refused.
 
 set -euo pipefail
 
@@ -185,6 +194,41 @@ cdk_provenance_context() {
   echo "--context gitSha=${GIT_FULL_SHA:-unknown} --context gitRef=${GIT_BRANCH:-unknown}"
 }
 
+# --- Legacy cutoff grace periods ---
+# The backend refuses legacy external ids and default-credential import invokes
+# unless a grace period is opted into with an ISO date. The date reaches the
+# Lambdas through CDK context, which is baked at synth, so it is passed only
+# there and only when the operator set the environment variable:
+#   EXTERNAL_ID_LEGACY_CUTOFF  -> -c externalIdLegacyCutoff
+#   IMPORT_INVOKE_LEGACY_CUTOFF -> -c importInvokeLegacyCutoff
+# Unset or blank adds nothing, so the safe default (refuse) holds. The value is
+# restricted to ISO-date characters because cdk_synth_once builds its command
+# as a string; CDK itself still fails the synth on a value that is not a date.
+# Sets LEGACY_CUTOFF_CONTEXT (global) and returns 1 on a malformed value.
+LEGACY_CUTOFF_CONTEXT=""
+build_legacy_cutoff_context() {
+  LEGACY_CUTOFF_CONTEXT=""
+  local pair var key value
+  for pair in \
+    "EXTERNAL_ID_LEGACY_CUTOFF:externalIdLegacyCutoff" \
+    "IMPORT_INVOKE_LEGACY_CUTOFF:importInvokeLegacyCutoff"; do
+    var="${pair%%:*}"
+    key="${pair#*:}"
+    value="${!var:-}"
+    # trim surrounding whitespace; a blank value means "not set"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    [ -z "$value" ] && continue
+    if [[ ! "$value" =~ ^[0-9A-Za-z:.+-]+$ ]]; then
+      err "$var must be an ISO date such as 2027-03-01T00:00:00Z (got an unusable value)"
+      return 1
+    fi
+    warn "Legacy grace period on: $var=$value (legacy records are accepted until then)"
+    LEGACY_CUTOFF_CONTEXT="$LEGACY_CUTOFF_CONTEXT -c $key=$value"
+  done
+  return 0
+}
+
 # --- CDK synth once (perf: avoid redundant synthesis) ---
 # Synthesises the entire CDK app into backend/cdk.out ONCE. Every subsequent
 # cdk invocation (diff, list, deploy) passes `--app cdk.out` to reuse the
@@ -203,6 +247,11 @@ cdk_synth_once() {
   synth_cmd="$synth_cmd $(cdk_provenance_context)"
   local admin_email="${ADMIN_EMAIL_ARG:-${ADMIN_EMAIL:-}}"
   [ -n "$admin_email" ] && synth_cmd="$synth_cmd -c adminEmail=$admin_email"
+  if ! build_legacy_cutoff_context; then
+    popd > /dev/null
+    exit 1
+  fi
+  synth_cmd="$synth_cmd$LEGACY_CUTOFF_CONTEXT"
 
   log "Running: $synth_cmd"
   local synth_output

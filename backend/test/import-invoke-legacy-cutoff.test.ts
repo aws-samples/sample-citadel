@@ -104,7 +104,7 @@ describe("importInvokeLegacyCutoffEnv", () => {
 });
 
 describe("BackendStack: import invoke legacy cutoff", () => {
-  it("is unset by default on the message handler", () => {
+  it("is unset by default on the message handler (default-credential invokes are refused)", () => {
     const template = synth();
     const env = lambdaEnv(template, "agent-message-handler.handler");
     expect(env.IMPORT_INVOKE_LEGACY_CUTOFF).toBeUndefined();

@@ -668,8 +668,9 @@ async function listAvailableDataSources(orgId: string, usage?: string) {
  * The external id is minted by Citadel per organisation, never chosen by the
  * tenant. `mode: "new"` (create) rejects a client-supplied `config.externalId`.
  * `mode: "existing"` (connect, test) honours the id stored on a record created
- * before org-minted ids, until EXTERNAL_ID_LEGACY_CUTOFF (see
- * {@link resolveHopExternalId}). Returns `undefined` for same-account / absent.
+ * before org-minted ids only during an opt-in grace period set by
+ * EXTERNAL_ID_LEGACY_CUTOFF (see {@link resolveHopExternalId}); otherwise it is
+ * refused. Returns `undefined` for same-account / absent.
  * Fails closed (ValidationError) when the organisation's id cannot be resolved.
  */
 async function validateCrossAccountConfig(

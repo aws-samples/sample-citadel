@@ -226,28 +226,37 @@ export function rejectClientExternalId(
   }
 }
 
-type CutoffState = "unset" | "future" | "past";
+/**
+ * Whether the legacy (tenant-chosen) external id is still accepted.
+ *
+ * Refused by default: an unset, blank or unparseable
+ * `EXTERNAL_ID_LEGACY_CUTOFF`, or one that is in the past, refuses. Only a
+ * valid future ISO date opens a grace period, ending at that date. An
+ * unparseable value refuses (a typo must not widen access) and logs one
+ * warning so the operator sees why.
+ */
+type CutoffState = "refused" | "grace";
 
 function legacyCutoffState(now: number = Date.now()): CutoffState {
   const raw = process.env.EXTERNAL_ID_LEGACY_CUTOFF;
-  if (!raw || raw.trim() === "") return "unset";
+  if (!raw || raw.trim() === "") return "refused";
   const at = Date.parse(raw);
   if (Number.isNaN(at)) {
-    // A typo must not cut every legacy record off; surface it instead.
     console.warn(
-      "EXTERNAL_ID_LEGACY_CUTOFF is not a valid ISO date; treating it as unset",
+      "EXTERNAL_ID_LEGACY_CUTOFF is not a valid ISO date; legacy external ids are refused",
     );
-    return "unset";
+    return "refused";
   }
-  return now >= at ? "past" : "future";
+  return now >= at ? "refused" : "grace";
 }
 
 /**
  * The external id to present on one cross-account hop.
  *
  * `legacyId` is the id stored on a record created before org-minted ids. When
- * present it is used (with the `ExternalIdLegacyUsed` metric) until the
- * cutoff, and refused after it. Otherwise the organisation's id is used.
+ * present it is refused unless `EXTERNAL_ID_LEGACY_CUTOFF` names a future
+ * date (an opt-in grace period); during that period it is used and counted by
+ * the `ExternalIdLegacyUsed` metric. Otherwise the organisation's id is used.
  */
 export async function resolveHopExternalId(args: {
   org: string;
@@ -259,7 +268,7 @@ export async function resolveHopExternalId(args: {
       ? args.legacyId
       : undefined;
   if (legacy) {
-    if (legacyCutoffState() === "past") {
+    if (legacyCutoffState() === "refused") {
       throw new OrgExternalIdError(
         "This record uses a tenant-chosen external id, which is no longer accepted. Re-attest the record so it uses the organization's external id.",
       );

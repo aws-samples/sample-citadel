@@ -182,6 +182,7 @@ function makeConnectEvent(
 describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    delete process.env.EXTERNAL_ID_LEGACY_CUTOFF;
     __resetExternalIdCacheForTests();
     orgIdIssued = true;
     mockDynamoSend.mockImplementation(
@@ -273,7 +274,9 @@ describe("CIT-254 C12 — datastore-resolver ARN binding", () => {
     });
 
     // --- Positive: stored config with externalId ---
-    it("accepts a stored crossAccountRoleArn when a legacy record carries its own externalId", async () => {
+    it("accepts a stored crossAccountRoleArn when a legacy record carries its own externalId (grace period)", async () => {
+      // A stored legacy id is refused by default; a future cutoff opts in.
+      process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
       jest.spyOn(global, "setTimeout").mockImplementation(((fn: () => void) => {
         fn();
         return 0 as unknown as NodeJS.Timeout;

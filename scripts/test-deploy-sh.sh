@@ -1312,6 +1312,120 @@ else
 fi
 
 ########################################
+# Legacy cutoff grace periods: env pass-through at synth only
+########################################
+# EXTERNAL_ID_LEGACY_CUTOFF / IMPORT_INVOKE_LEGACY_CUTOFF are refused-by-default
+# switches in the backend. deploy.sh bakes CDK context at synth, so it must
+# translate the env vars to -c flags there, and only when they are set.
+run_synth_with_cutoffs() {
+  # $1 = EXTERNAL_ID_LEGACY_CUTOFF (or "<unset>"), $2 = IMPORT_INVOKE_LEGACY_CUTOFF (or "<unset>")
+  local ext="$1" imp="$2"
+  reset_fakes
+  write_fake_git
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+exit 0
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  cat > "$FAKE_BIN/npx" <<FAKE_NPX_EOF
+#!/bin/bash
+echo "\$*" >> "$TMP_DIR/cutoff-npx-log"
+exit 0
+FAKE_NPX_EOF
+  chmod +x "$FAKE_BIN/npx"
+  rm -f "$TMP_DIR/cutoff-npx-log"
+  mkdir -p "$TMP_DIR/backend"
+  (
+    cd "$TMP_DIR" || exit 1
+    # cdk_synth_once exits on a malformed cutoff; do not let that fire the
+    # harness cleanup trap and wipe TMP_DIR mid-run.
+    trap - EXIT
+    export PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log"
+    unset EXTERNAL_ID_LEGACY_CUTOFF IMPORT_INVOKE_LEGACY_CUTOFF
+    [ "$ext" != "<unset>" ] && export EXTERNAL_ID_LEGACY_CUTOFF="$ext"
+    [ "$imp" != "<unset>" ] && export IMPORT_INVOKE_LEGACY_CUTOFF="$imp"
+    capture_git_info >/dev/null 2>&1
+    cdk_synth_once >/dev/null 2>&1
+    deploy_stack "citadel-backend-test" </dev/null >/dev/null 2>&1
+  ) || true # a malformed cutoff makes the subshell exit 1; deploy.sh's set -e is live here
+  CUTOFF_SYNTH_LINE=$(grep '^cdk synth' "$TMP_DIR/cutoff-npx-log" 2>/dev/null | head -1 || true)
+  CUTOFF_DEPLOY_LINE=$(grep '^cdk deploy' "$TMP_DIR/cutoff-npx-log" 2>/dev/null | head -1 || true)
+}
+
+section "legacy cutoffs: neither env var set -> synth carries no cutoff context (refused by default)"
+run_synth_with_cutoffs "<unset>" "<unset>"
+if [ -z "$CUTOFF_SYNTH_LINE" ]; then
+  fail "no 'cdk synth' invocation recorded"
+else
+  if echo "$CUTOFF_SYNTH_LINE" | grep -q "externalIdLegacyCutoff"; then
+    fail "synth passes externalIdLegacyCutoff although EXTERNAL_ID_LEGACY_CUTOFF is unset: $CUTOFF_SYNTH_LINE"
+  else
+    pass "synth omits externalIdLegacyCutoff when EXTERNAL_ID_LEGACY_CUTOFF is unset"
+  fi
+  if echo "$CUTOFF_SYNTH_LINE" | grep -q "importInvokeLegacyCutoff"; then
+    fail "synth passes importInvokeLegacyCutoff although IMPORT_INVOKE_LEGACY_CUTOFF is unset: $CUTOFF_SYNTH_LINE"
+  else
+    pass "synth omits importInvokeLegacyCutoff when IMPORT_INVOKE_LEGACY_CUTOFF is unset"
+  fi
+fi
+
+section "legacy cutoffs: empty or blank env vars are treated as unset"
+run_synth_with_cutoffs "" "   "
+if [ -n "$CUTOFF_SYNTH_LINE" ] && ! echo "$CUTOFF_SYNTH_LINE" | grep -q "LegacyCutoff"; then
+  pass "empty/blank cutoff env vars add no -c flag"
+else
+  fail "empty/blank cutoff env vars must add no -c flag: $CUTOFF_SYNTH_LINE"
+fi
+
+section "legacy cutoffs: both env vars set -> synth receives both -c flags with the exact date"
+run_synth_with_cutoffs "2027-03-01T00:00:00Z" "2027-04-01T00:00:00Z"
+if echo "$CUTOFF_SYNTH_LINE" | grep -q -- "-c externalIdLegacyCutoff=2027-03-01T00:00:00Z"; then
+  pass "synth receives -c externalIdLegacyCutoff=<EXTERNAL_ID_LEGACY_CUTOFF>"
+else
+  fail "synth missing -c externalIdLegacyCutoff=2027-03-01T00:00:00Z: $CUTOFF_SYNTH_LINE"
+fi
+if echo "$CUTOFF_SYNTH_LINE" | grep -q -- "-c importInvokeLegacyCutoff=2027-04-01T00:00:00Z"; then
+  pass "synth receives -c importInvokeLegacyCutoff=<IMPORT_INVOKE_LEGACY_CUTOFF>"
+else
+  fail "synth missing -c importInvokeLegacyCutoff=2027-04-01T00:00:00Z: $CUTOFF_SYNTH_LINE"
+fi
+if [ -n "$CUTOFF_DEPLOY_LINE" ] && ! echo "$CUTOFF_DEPLOY_LINE" | grep -q "LegacyCutoff"; then
+  pass "cdk deploy does not repeat the cutoff context (baked at synth)"
+else
+  fail "cdk deploy must not carry the cutoff context: $CUTOFF_DEPLOY_LINE"
+fi
+
+section "legacy cutoffs: only one env var set -> only its own -c flag"
+run_synth_with_cutoffs "2027-03-01T00:00:00Z" "<unset>"
+if echo "$CUTOFF_SYNTH_LINE" | grep -q -- "-c externalIdLegacyCutoff=2027-03-01T00:00:00Z" \
+  && ! echo "$CUTOFF_SYNTH_LINE" | grep -q "importInvokeLegacyCutoff"; then
+  pass "only externalIdLegacyCutoff is passed when only EXTERNAL_ID_LEGACY_CUTOFF is set"
+else
+  fail "expected only externalIdLegacyCutoff: $CUTOFF_SYNTH_LINE"
+fi
+run_synth_with_cutoffs "<unset>" "2027-04-01T00:00:00Z"
+if echo "$CUTOFF_SYNTH_LINE" | grep -q -- "-c importInvokeLegacyCutoff=2027-04-01T00:00:00Z" \
+  && ! echo "$CUTOFF_SYNTH_LINE" | grep -q "externalIdLegacyCutoff"; then
+  pass "only importInvokeLegacyCutoff is passed when only IMPORT_INVOKE_LEGACY_CUTOFF is set"
+else
+  fail "expected only importInvokeLegacyCutoff: $CUTOFF_SYNTH_LINE"
+fi
+
+section "legacy cutoffs: a value that could inject cdk arguments is refused before synth runs"
+run_synth_with_cutoffs "2027-03-01 --app evil" "<unset>"
+if [ -z "$CUTOFF_SYNTH_LINE" ]; then
+  pass "a cutoff value containing whitespace stops the deploy before cdk synth"
+else
+  fail "cdk synth must not run with a malformed cutoff: $CUTOFF_SYNTH_LINE"
+fi
+run_synth_with_cutoffs "<unset>" 'x;touch$IFS/tmp/pwn'
+if [ -z "$CUTOFF_SYNTH_LINE" ]; then
+  pass "a cutoff value with shell metacharacters stops the deploy before cdk synth"
+else
+  fail "cdk synth must not run with a malformed cutoff: $CUTOFF_SYNTH_LINE"
+fi
+
+########################################
 ########################################
 # E23-d: check_tree_state refuses non-ignored untracked files; --allow-untracked overrides
 ########################################

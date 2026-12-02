@@ -4,9 +4,9 @@
  * The lazily-loaded BedrockAgentRuntimeClient is built with vended invoke-role
  * credentials, or - only for a record carrying a valid server-stamped admin
  * approval for exactly this target - the default chain (the platform
- * identity). With neither it refuses. A record that predates the marker keeps
- * working through the legacy window (IMPORT_INVOKE_LEGACY_CUTOFF + a metric)
- * and refuses after the cutoff.
+ * identity). With neither it refuses. A record that predates the marker is
+ * refused by default; a future IMPORT_INVOKE_LEGACY_CUTOFF opts into a grace
+ * period (with a metric).
  */
 const mockSend = jest.fn();
 jest.mock(
@@ -94,6 +94,7 @@ const clientCtor = (): jest.Mock =>
     .BedrockAgentRuntimeClient as jest.Mock;
 
 const PAST = "2020-01-01T00:00:00Z";
+const FUTURE = "2099-01-01T00:00:00Z";
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -182,7 +183,29 @@ describe("BedrockAgentAdapter.invoke identity", () => {
     );
   });
 
-  it("lets a legacy record through before the cutoff and counts it under its protocol", async () => {
+  it("refuses a default-credential invoke when no cutoff is set (refused by default), without loading the SDK", async () => {
+    const adapter = new BedrockAgentAdapter();
+    await expect(adapter.invoke(req, descriptor())).rejects.toBeInstanceOf(
+      ImportInvokeIdentityError,
+    );
+    expect(clientCtor()).not.toHaveBeenCalled();
+    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
+  });
+
+  it("refuses a default-credential invoke when the cutoff is unparseable", async () => {
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "soon";
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const adapter = new BedrockAgentAdapter();
+    await expect(adapter.invoke(req, descriptor())).rejects.toBeInstanceOf(
+      ImportInvokeIdentityError,
+    );
+    expect(mockSend).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("lets a legacy record through during a grace period (future cutoff) and counts it under its protocol", async () => {
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = FUTURE;
     const adapter = new BedrockAgentAdapter();
     const out = await adapter.invoke(req, descriptor());
     expect(out.output).toBe("ok");
