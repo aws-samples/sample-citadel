@@ -149,6 +149,18 @@ function stubLadderPredecessor(
     });
 }
 
+/**
+ * Default every pointer-table read to "no pointer". promoteEnvironmentReleasePointer
+ * reads the target pointer BEFORE adjacency and the gate (CIT-482), so a test
+ * that refuses early still needs that read to resolve. Call BEFORE any
+ * specific-key stub (the last matching behavior wins).
+ */
+function stubNoPointers(): void {
+  ddbMock
+    .on(GetCommand, { TableName: POINTERS_TABLE })
+    .resolves({ Item: undefined });
+}
+
 /** Satisfy adjacency for a promotion into EITHER STAGING or PROD by
  * stubbing BOTH the DEV and STAGING predecessor keys to `releaseId`. A
  * PROD promote reads only STAGING, a STAGING promote reads only DEV, so
@@ -924,6 +936,115 @@ describe("promoteEnvironmentReleasePointer — moving an existing pointer", () =
   });
 });
 
+describe("promoteEnvironmentReleasePointer — pointer read precedes the quality gate (CIT-482)", () => {
+  const architect = authContextFor("architect");
+  const PROD_KEY = {
+    orgId: "org-1",
+    agentTargetId_environment: "agent-1#PROD",
+  };
+
+  function prodPointer(releaseId: string, version: number) {
+    return {
+      orgId: "org-1",
+      agentTargetId: "agent-1",
+      environment: "PROD",
+      releaseId,
+      previousReleaseId: null,
+      promotedAt: "2026-01-01T00:00:00.000Z",
+      promotedBy: "user-architect-old",
+      version,
+    };
+  }
+
+  test("a promotion that lands during the gate does not become the lock baseline: the write carries the version read BEFORE the gate", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-agent-releases-test" })
+      .resolves({ Item: release({ releaseId: "release-2" }) });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-environment-release-pointers-test",
+        Key: PROD_KEY,
+      })
+      .resolves({ Item: prodPointer("release-1", 1) });
+    stubLadderSatisfied("release-2");
+    ddbMock.on(TransactWriteCommand).resolves({});
+    jest
+      .spyOn(releaseGateEvidence, "resolveReleaseGateEvidence")
+      .mockImplementation(async () => {
+        // A competing promotion commits while the gate is evaluating.
+        ddbMock
+          .on(GetCommand, {
+            TableName: "citadel-environment-release-pointers-test",
+            Key: PROD_KEY,
+          })
+          .resolves({ Item: prodPointer("release-9", 2) });
+        return { ok: true, inputs: passingInputs() };
+      });
+
+    await promoteEnvironmentReleasePointer(
+      {
+        agentTargetId: "agent-1",
+        environment: "PROD",
+        releaseId: "release-2",
+      },
+      architect,
+      "org-1",
+    );
+
+    const transactInput = ddbMock.commandCalls(TransactWriteCommand)[0].args[0]
+      .input as {
+      TransactItems: { Put: { TableName: string; [k: string]: unknown } }[];
+    };
+    const putCall = transactInput.TransactItems.map((t) => t.Put).find(
+      (p) => p.TableName === "citadel-environment-release-pointers-test",
+    )!;
+    expect(putCall.ExpressionAttributeValues).toMatchObject({
+      ":expectedVersion": 1,
+    });
+  });
+
+  test("the pointer is read before the gate evidence is resolved", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-agent-releases-test" })
+      .resolves({ Item: release({ releaseId: "release-2" }) });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-environment-release-pointers-test",
+        Key: PROD_KEY,
+      })
+      .resolves({ Item: prodPointer("release-1", 1) });
+    stubLadderSatisfied("release-2");
+    ddbMock.on(TransactWriteCommand).resolves({});
+    let pointerReadsBeforeGate = -1;
+    jest
+      .spyOn(releaseGateEvidence, "resolveReleaseGateEvidence")
+      .mockImplementation(async () => {
+        pointerReadsBeforeGate = ddbMock
+          .commandCalls(GetCommand)
+          .filter(
+            (c) =>
+              c.args[0].input.TableName ===
+                "citadel-environment-release-pointers-test" &&
+              (c.args[0].input.Key as { agentTargetId_environment?: string })
+                .agentTargetId_environment === "agent-1#PROD",
+          ).length;
+        return { ok: true, inputs: passingInputs() };
+      });
+
+    await promoteEnvironmentReleasePointer(
+      {
+        agentTargetId: "agent-1",
+        environment: "PROD",
+        releaseId: "release-2",
+      },
+      architect,
+      "org-1",
+    );
+
+    expect(pointerReadsBeforeGate).toBe(1);
+  });
+});
+
 describe("getCurrentEnvironmentReleasePointer", () => {
   test("returns null when nothing has been promoted yet", async () => {
     ddbMock.on(GetCommand).resolves({ Item: undefined });
@@ -1054,6 +1175,7 @@ describe("validateReleaseGate — decision ada70113 (per-org promotion policy)",
     ddbMock
       .on(GetCommand, { TableName: "citadel-agent-releases-test" })
       .resolves({ Item: release() });
+    stubNoPointers();
     stubLadderSatisfied();
     jest
       .spyOn(promotionPolicyStore, "resolvePromotionPolicy")
@@ -1202,6 +1324,7 @@ describe("validateReleaseGate — decision ada70113 (per-org promotion policy)",
           policy: { taskSuccessMin: "0.99" },
         },
       });
+    stubNoPointers();
     stubLadderSatisfied();
     const evidenceSpy = jest.spyOn(
       releaseGateEvidence,
@@ -2129,6 +2252,7 @@ describe("promoteEnvironmentReleasePointer — ladder adjacency (G1, consensus d
   }
 
   test("STAGING promotion is refused with PromotionLadderError when DEV's current pointer references a DIFFERENT release", async () => {
+    stubNoPointers();
     stubAgentRelease("release-1");
     stubPredecessorPointer("DEV", "release-OTHER");
     const evidenceSpy = jest.spyOn(
@@ -2155,6 +2279,7 @@ describe("promoteEnvironmentReleasePointer — ladder adjacency (G1, consensus d
   });
 
   test("STAGING promotion is refused when DEV has no pointer at all", async () => {
+    stubNoPointers();
     stubAgentRelease("release-1");
     stubPredecessorPointer("DEV", null);
 
@@ -2173,6 +2298,7 @@ describe("promoteEnvironmentReleasePointer — ladder adjacency (G1, consensus d
   });
 
   test("PROD promotion is refused when STAGING's current pointer references a different release", async () => {
+    stubNoPointers();
     stubAgentRelease("release-1");
     stubPredecessorPointer("STAGING", "release-OTHER");
 

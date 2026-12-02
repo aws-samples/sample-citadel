@@ -192,4 +192,88 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
     );
     expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
   });
+
+  // CIT-483: the agent mutator must not reach an app record. An architect
+  // without app editor access could otherwise send an APPROVED app back to
+  // DRAFT through the approval invalidation above.
+  describe("CIT-483 — non-agent records are rejected before approval invalidation", () => {
+    function mockRecordWithMeta(
+      status: string,
+      meta: Record<string, unknown>,
+    ): void {
+      registryMock.on(GetRegistryRecordCommand).resolves({
+        recordId: "a1",
+        name: "a1",
+        status,
+        descriptors: { custom: { data: JSON.stringify(meta) } },
+      });
+    }
+
+    test("explicit citadelKind=app record: rejected, app is NOT demoted and no code is written", async () => {
+      mockRecordWithMeta("APPROVED", {
+        ...META,
+        citadelKind: "app",
+        appId: "a1",
+      });
+      mockUpdateResult("DRAFT");
+      jest.spyOn(console, "error").mockImplementation(() => {});
+
+      await expect(handler(makeEvent())).rejects.toThrow(/not found/);
+
+      expect(
+        registryMock.commandCalls(UpdateRegistryRecordCommand),
+      ).toHaveLength(0);
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+      expect(dynamoMock.commandCalls(GetCommand)).toHaveLength(0);
+    });
+
+    test("legacy app record (no citadelKind, shape-inferred via manifest.agentBindings): rejected", async () => {
+      mockRecordWithMeta("PENDING_APPROVAL", {
+        ...META,
+        manifest: { agentBindings: [] },
+      });
+      mockUpdateResult("DRAFT");
+      jest.spyOn(console, "error").mockImplementation(() => {});
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      await expect(handler(makeEvent())).rejects.toThrow(/not found/);
+
+      expect(
+        registryMock.commandCalls(UpdateRegistryRecordCommand),
+      ).toHaveLength(0);
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
+    });
+
+    test("explicit citadelKind=agent record still invalidates approval and writes the code", async () => {
+      mockRecordWithMeta("APPROVED", { ...META, citadelKind: "agent" });
+      mockUpdateResult("DRAFT");
+
+      await handler(makeEvent());
+
+      expect(
+        registryMock.commandCalls(UpdateRegistryRecordCommand),
+      ).toHaveLength(1);
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+    });
+
+    test("the org gate still runs first: a cross-org caller on an app record gets the org denial, not a kind signal", async () => {
+      mockRecordWithMeta("APPROVED", {
+        ...META,
+        citadelKind: "app",
+        orgId: "org-other",
+      });
+      jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const err = await handler(makeEvent()).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).not.toMatch(/not found/);
+
+      expect(
+        registryMock.commandCalls(UpdateRegistryRecordCommand),
+      ).toHaveLength(0);
+    });
+  });
 });

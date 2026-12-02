@@ -31,7 +31,6 @@ import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { v4 as uuidv4 } from "uuid";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import { assertProjectAccess } from "../utils/project-access";
-import { extractOrgFromEvent } from "../utils/auth-event";
 import { RegistryService } from "../services/registry-service";
 import { ALL_ORGS } from "../utils/org-constants";
 
@@ -308,6 +307,20 @@ async function sendMessage(event: AppSyncEvent) {
     }
   }
 
+  // The organisation stamped on the dispatched event is the PROJECT's, read
+  // server-side (CIT-485), never the caller's: an admin can pass the project
+  // access gate from another organisation, and the downstream consumers key
+  // tenancy off this value. Fail closed BEFORE anything is stored or
+  // dispatched when it cannot be resolved (missing table, missing row, or a
+  // legacy project with no organisation).
+  const projectOrg = await lookupProjectOrganization(projectId);
+  if (!projectOrg) {
+    console.error("Refusing message: project organization is unresolved", {
+      projectId,
+    });
+    throw new Error("Project organization could not be resolved");
+  }
+
   // The client chooses the message text, never its type. sendMessage is the
   // end-user entry point, so every message it stores is USER_INPUT; the other
   // types are written by server-side paths (publishConversationMessage, agent
@@ -385,16 +398,11 @@ async function sendMessage(event: AppSyncEvent) {
       // whose `runId` parameter is REQUIRED — a future refactor that drops
       // `runId` here fails `tsc`, not just a runtime check.
       //
-      // orgId (chatter-producer stamping fix): the caller's own
-      // custom:organization claim, read via the same extractOrgFromEvent
-      // helper assertProjectAccess uses for the access check above.
+      // orgId (chatter-producer stamping fix): the PROJECT's organisation,
+      // resolved and checked above via lookupProjectOrganization.
       // chatter-publisher.ts refuses to publish any EventBridge detail
       // lacking orgId, so every message.sent_to_agent event was being
-      // dropped before this fix. Best-effort — a caller with no
-      // resolvable org claim (stale token, API-key auth) omits the key
-      // rather than inventing a value; the dispatch itself still proceeds
-      // since access was already granted by assertProjectAccess above.
-      const callerOrgId = await extractOrgFromEvent(event);
+      // dropped before this fix.
       const dispatchContext = buildDispatchContext({
         runId,
         projectId,
@@ -404,7 +412,7 @@ async function sendMessage(event: AppSyncEvent) {
         userId,
         timestamp: messageRecord.timestamp,
         metadata: parsedMetadata,
-        ...(callerOrgId && { orgId: callerOrgId }),
+        orgId: projectOrg,
       });
 
       await eventBridgeClient.send(
