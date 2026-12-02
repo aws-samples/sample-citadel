@@ -7,6 +7,7 @@
  * agent-config-resolver-registry-crud.test.ts.
  */
 import * as fc from "fast-check";
+import { parseLambdaFunctionArn } from "../../utils/import-invoke-identity";
 
 // ── Mock RegistryService ────────────────────────────────────────────────
 const mockCreateResource = jest.fn();
@@ -1908,6 +1909,9 @@ describe("handler", () => {
 });
 
 // ── Property: idempotence under onConflict="link" ───────────────────────
+/** Valid Lambda function name: 1-64 characters of [A-Za-z0-9_-]. */
+const lambdaFunctionNameArb = fc.stringMatching(/^[A-Za-z0-9_-]{1,64}$/);
+
 describe("importAgent — idempotence property", () => {
   beforeEach(() => {
     mockIsAdminFromEvent.mockReturnValue(true);
@@ -1917,7 +1921,11 @@ describe("importAgent — idempotence property", () => {
     await fc.assert(
       fc.asyncProperty(
         fc.record({
-          token: fc.string({ minLength: 4, maxLength: 10 }),
+          // A valid Lambda function name: [A-Za-z0-9_-]{1,64}. An arbitrary
+          // string (e.g. ":    ") is not a valid function ARN, so
+          // validateImportDescriptor would reject it before the idempotence
+          // path under test is reached.
+          token: lambdaFunctionNameArb,
           name: fc.constantFrom("Alpha", "Beta", "Gamma"),
         }),
         async ({ token, name }) => {
@@ -1984,7 +1992,48 @@ describe("importAgent — idempotence property", () => {
           expect(mockCreateResource).toHaveBeenCalledTimes(1);
         },
       ),
-      { numRuns: 25 },
+      {
+        numRuns: 25,
+        // FC_SEED pins the run so a failure can be replayed (or varied).
+        ...(process.env.FC_SEED ? { seed: Number(process.env.FC_SEED) } : {}),
+      },
+    );
+  });
+
+  // Regression (CIT-501): fast-check once shrank the old arbitrary-string
+  // token to ":    ". The ARN built from it has an empty function name, which
+  // validateImportDescriptor must reject before any registry write.
+  it("rejects a Lambda ARN built from the shrunk token ':    ' without creating", async () => {
+    const arn = "arn:aws:lambda:us-east-1:111122223333:function::    ";
+    const input = validInput({
+      invocation: {
+        protocol: "LAMBDA_INVOKE",
+        target: arn,
+        auth: { mode: "SIGV4" },
+        mode: "sync",
+      },
+      origin: {
+        sourceArn: arn,
+        substrate: "lambda",
+        discoveredAt: "d",
+        ownership: "external",
+      },
+      onConflict: "link",
+    });
+
+    await expect(importAgent(input, eventWithOrg)).rejects.toThrow(
+      /Lambda function ARN/,
+    );
+    expect(mockCreateResource).not.toHaveBeenCalled();
+  });
+
+  it("generates only function names that the Lambda ARN parser accepts", () => {
+    fc.assert(
+      fc.property(lambdaFunctionNameArb, (token) => {
+        const arn = `arn:aws:lambda:us-east-1:111122223333:function:${token}`;
+        expect(parseLambdaFunctionArn(arn)?.functionName).toBe(token);
+      }),
+      { numRuns: 100 },
     );
   });
 });
