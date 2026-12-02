@@ -221,11 +221,103 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
     expect(Object.keys(resolvers)).toHaveLength(40);
   });
 
-  test("defines exactly 7 AppSync Lambda data sources", () => {
+  // CIT-515: the EventBridge-target Lambda returns void for an AppSync
+  // invocation (no detail-type), which left the mutation result null so
+  // onFabricationEvent subscribers received nothing. The mutation is a
+  // fanout-only publisher, so it is served by a NONE data source that echoes
+  // the (schema-validated, orgId: ID!) input, like publishGovernanceEvent.
+  describe("Mutation.publishFabricationEvent fanout resolver (CIT-515)", () => {
+    function publishResolver(): {
+      Properties: Record<string, unknown>;
+    } {
+      const resolvers = template.findResources("AWS::AppSync::Resolver", {
+        Properties: {
+          TypeName: "Mutation",
+          FieldName: "publishFabricationEvent",
+        },
+      });
+      const ids = Object.keys(resolvers);
+      expect(ids).toHaveLength(1);
+      return resolvers[ids[0]] as { Properties: Record<string, unknown> };
+    }
+
+    test("is served by a NONE-type data source, not a Lambda data source", () => {
+      const dataSourceRef = publishResolver().Properties.DataSourceName as {
+        "Fn::GetAtt": [string, string];
+      };
+      const dsLogicalId = dataSourceRef["Fn::GetAtt"][0];
+      const dataSources = template.findResources("AWS::AppSync::DataSource");
+      expect(dataSources[dsLogicalId]).toBeDefined();
+      expect(
+        (dataSources[dsLogicalId] as { Properties: { Type: string } })
+          .Properties.Type,
+      ).toBe("NONE");
+    });
+
+    test("request template echoes the input as the payload", () => {
+      const request = publishResolver().Properties
+        .RequestMappingTemplate as string;
+      expect(request).toContain('"payload": $util.toJson($ctx.args.input)');
+      expect(request).not.toContain("Invoke");
+    });
+
+    test("response template returns the echoed result for subscription fanout", () => {
+      expect(publishResolver().Properties.ResponseMappingTemplate).toBe(
+        "$util.toJson($ctx.result)",
+      );
+    });
+
+    test("the EventBridge-target Lambda is not an AppSync data source", () => {
+      const fns = template.findResources("AWS::Lambda::Function", {
+        Properties: { Handler: "fabrication-event-handler.handler" },
+      });
+      expect(Object.keys(fns)).toHaveLength(1);
+      const dataSources = template.findResources("AWS::AppSync::DataSource", {
+        Properties: { Type: "AWS_LAMBDA" },
+      });
+      const fnId = Object.keys(fns)[0];
+      for (const ds of Object.values(dataSources)) {
+        const arn = JSON.stringify(
+          (ds as { Properties: { LambdaConfig: unknown } }).Properties
+            .LambdaConfig,
+        );
+        expect(arn).not.toContain(fnId);
+      }
+    });
+
+    test("the schema keeps the mutation @aws_iam-only with orgId required", () => {
+      const schema = readFileSync(
+        path.join(__dirname, "..", "src", "schema", "schema.graphql"),
+        "utf-8",
+      );
+      const line = schema
+        .split("\n")
+        .find((l) => l.includes("publishFabricationEvent("));
+      expect(line).toBeDefined();
+      expect(line).toContain("@aws_iam");
+      expect(line).not.toContain("@aws_cognito_user_pools");
+      expect(schema).toMatch(/input FabricationEventInput \{[^}]*\borgId: ID!/);
+    });
+
+    test("the handler keeps its IAM grant to publish the mutation", () => {
+      template.hasResourceProperties("AWS::IAM::Policy", {
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Action: "appsync:GraphQL",
+              Resource: Match.anyValue(),
+            }),
+          ]),
+        },
+      });
+    });
+  });
+
+  test("defines exactly 6 AppSync Lambda data sources", () => {
     const dataSources = template.findResources("AWS::AppSync::DataSource", {
       Properties: Match.objectLike({ Type: "AWS_LAMBDA" }),
     });
-    expect(Object.keys(dataSources)).toHaveLength(7);
+    expect(Object.keys(dataSources)).toHaveLength(6);
   });
 
   const expectedFields: Array<[string, string]> = [
@@ -1063,8 +1155,9 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
         }),
       }),
     });
-    // 7 data sources => 7 appsync-assumable roles.
-    expect(Object.keys(roles)).toHaveLength(7);
+    // 6 Lambda data sources => 6 appsync-assumable roles (the NONE-type
+    // FabricationEventNoneDataSource has no service role).
+    expect(Object.keys(roles)).toHaveLength(6);
   });
 
   describe("agent-code-resolver org/role gate wiring (finding 1a9181a4)", () => {

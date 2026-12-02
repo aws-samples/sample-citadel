@@ -1070,16 +1070,45 @@ export class RegistryStack extends cdk.Stack {
       }),
     );
 
-    const fabricationEventLambdaDataSource = makeLambdaDataSource(
-      "FabricationEvent",
-      fabricationEventHandlerFunction,
+    // CIT-515: publishFabricationEvent is a fanout-only mutation. It was
+    // served by fabricationEventHandlerFunction, which is the EventBridge
+    // target: invoked as an AppSync resolver the event has no detail-type,
+    // so the handler returned void, the mutation result was null and
+    // onFabricationEvent subscribers received nothing. A NONE-type data
+    // source echoes the schema-validated input (orgId is `ID!`, so an
+    // org-less event is rejected before the resolver runs) as the result,
+    // the same shape as governance-stack.ts's publishGovernanceEvent. The
+    // mutation stays @aws_iam-only in the schema; the handler still holds
+    // its appsync:GraphQL grant to call it.
+    const fabricationEventNoneDataSource = new appsyncCfn.CfnDataSource(
+      this,
+      "FabricationEventNoneDataSource",
+      {
+        apiId: props.appSyncApi.apiId,
+        name: "FabricationEventNoneDataSource",
+        type: "NONE",
+        description:
+          "Passthrough data source for the publishFabricationEvent fanout mutation (CIT-515).",
+      },
     );
 
-    makeResolver(
+    const publishFabricationEventResolver = new appsyncCfn.CfnResolver(
+      this,
       "PublishFabricationEventResolver",
-      "Mutation",
-      "publishFabricationEvent",
-      fabricationEventLambdaDataSource,
+      {
+        apiId: props.appSyncApi.apiId,
+        typeName: "Mutation",
+        fieldName: "publishFabricationEvent",
+        dataSourceName: fabricationEventNoneDataSource.attrName,
+        requestMappingTemplate: `{
+  "version": "2017-02-28",
+  "payload": $util.toJson($ctx.args.input)
+}`,
+        responseMappingTemplate: `$util.toJson($ctx.result)`,
+      },
+    );
+    publishFabricationEventResolver.addResourceDependency(
+      fabricationEventNoneDataSource,
     );
 
     // Wave-2a tenancy (finding 87a171ad section A): connect-time

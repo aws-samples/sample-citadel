@@ -112,14 +112,6 @@ const DOCUMENTED_EXEMPTIONS: ReadonlyMap<string, string> = new Map([
       "how chatter-subscription-authorizer is pinned in the chatter guard.",
   ],
   [
-    "fabrication-event-handler",
-    "IAM-only publisher: Mutation.publishFabricationEvent is @aws_iam in " +
-      "the schema (pinned below) with no end-user access; doubles as the " +
-      "EventBridge fabrication-event consumer. The subscription it feeds " +
-      "(onFabricationEvent) is connect-gated by the shared " +
-      "chatter-subscription-authorizer (pinned in the chatter guard).",
-  ],
-  [
     "intake-consent-resolver",
     "Single-handler Lambda (no dispatch switch to enumerate): " +
       "Mutation.recordIntakeConsent is the only field, " +
@@ -164,7 +156,6 @@ const DOCUMENTED_EXEMPTIONS: ReadonlyMap<string, string> = new Map([
 /** Mutations whose IAM-only schema directive an exemption reason relies on. */
 const IAM_ONLY_SCHEMA_PINS: Record<string, string> = {
   "assessment-completion-resolver": "publishAssessmentCompletion",
-  "fabrication-event-handler": "publishFabricationEvent",
 };
 
 interface DiscoveryResult {
