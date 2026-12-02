@@ -20,6 +20,7 @@ import { agentConfigService, type AgentConfig } from '../services/agentConfigSer
 import { useWorkflowPersistence } from '../hooks/useWorkflowPersistence';
 import { useExecutionSubscription } from '../hooks/useExecutionSubscription';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { canRunOrgLevelWorkflow, isOrgLevelWorkflow } from '../utils/orgWorkflowRoleGate';
 import { mapExecutionToNodeStatus } from '../services/mapExecutionToNodeStatus';
 import { workflowAutosaveStorageKey } from '../utils/userScopedStorage';
 
@@ -57,9 +58,18 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
   const [isPublishing, setIsPublishing] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
+  // Owning app of the open workflow. Null for a canvas-created or org-level
+  // workflow; set when an app workflow is opened by id.
+  const [workflowAppId, setWorkflowAppId] = useState<string | null>(null);
 
   const { currentUser, canApproveExecutions } = useOrganization();
   const orgId = currentUser?.organization || null;
+  // Run and Cancel on an organisation-level workflow need registry update
+  // permission (architect or admin); the server enforces it, this only
+  // disables the controls up front. App-level workflows are unaffected.
+  const orgLevelActionsDisabled =
+    isOrgLevelWorkflow(workflowAppId) &&
+    !canRunOrgLevelWorkflow(currentUser?.role ? [currentUser.role] : []);
   const orgMissingMessage = 'Your account has no organisation; ask an admin to assign one';
   // Namespaced by the signed-in user so a different user on the same browser
   // never restores this user's unsaved canvas draft. Falls back to a fixed
@@ -275,6 +285,7 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
         nameRef.current = wf.name || nameRef.current;
         skipNextSaveRef.current = true;
         setWorkflowId(wf.workflowId);
+        setWorkflowAppId(typeof wf.appId === 'string' && wf.appId ? wf.appId : null);
         setWorkflowStatus(wf.status === 'PUBLISHED' ? 'PUBLISHED' : 'DRAFT');
         setNodes(loadedNodes);
         setEdges(loadedEdges);
@@ -679,6 +690,7 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
             onCancel={handleCancel}
             executionId={executionId}
             canApproveExecutions={canApproveExecutions}
+            orgLevelActionsDisabled={orgLevelActionsDisabled}
             onPause={handlePause}
             onApprove={handleApprove}
             onDeny={handleDeny}

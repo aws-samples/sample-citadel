@@ -171,6 +171,8 @@ Three entry points start a run:
 
 All paths call `startExecution(workflowId, input)`, which requires the workflow to be `PUBLISHED` and returns an execution in `pending`. The optional `input` is an `AWSJSON` payload recorded on the execution and shown in the execution detail sheet; root nodes currently receive no payload.
 
+Running, cancelling or resuming an organisation-level workflow (one that is not bound to an app) requires registry update permission, which the architect and admin roles hold (`backend/src/utils/write-gate.ts`). On the canvas, a user without one of those roles sees Run and Cancel disabled for such a workflow, with the tooltip "Organisation-level workflows can be run by architects and admins"; the workflow, its history and its execution status stay visible. Workflows bound to an app follow the app's own editor role instead, and the server enforces both rules whatever the UI shows.
+
 ### Live progress
 
 Seven progress event types stream to the UI while a run is in flight:

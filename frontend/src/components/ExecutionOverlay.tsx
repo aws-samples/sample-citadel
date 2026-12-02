@@ -11,6 +11,7 @@
 import { useState, useEffect } from 'react';
 import { Button } from './ui/button';
 import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
+import { ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE } from '../utils/orgWorkflowRoleGate';
 
 export interface NodeResultEntry {
   status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'unreachable';
@@ -26,6 +27,12 @@ export interface ExecutionOverlayProps {
   onCancel: () => void;
   executionId: string | null;
   canApproveExecutions?: boolean;
+  /**
+   * True for an organisation-level workflow (no app) when the signed-in user
+   * lacks registry update permission. Run and Cancel stay visible but are
+   * disabled with an explanatory tooltip. App-level workflows leave it unset.
+   */
+  orgLevelActionsDisabled?: boolean;
   onPause?: (executionId: string) => void;
   onApprove?: (executionId: string) => void;
   onDeny?: (executionId: string) => void;
@@ -81,6 +88,7 @@ export function ExecutionOverlay({
   onCancel,
   executionId,
   canApproveExecutions = false,
+  orgLevelActionsDisabled = false,
   onPause,
   onApprove,
   onDeny,
@@ -105,7 +113,7 @@ export function ExecutionOverlay({
     return () => clearTimeout(timer);
   }, [isTerminal]);
 
-  const runDisabled = workflowStatus === 'DRAFT' || isRunning;
+  const runDisabled = orgLevelActionsDisabled || workflowStatus === 'DRAFT' || isRunning;
   const hasNodes = Object.keys(nodeResults).length > 0;
 
   const runButton = (
@@ -121,9 +129,24 @@ export function ExecutionOverlay({
     </Button>
   );
 
-  const runTooltipContent = workflowStatus === 'DRAFT'
-    ? 'Publish the workflow to run it'
-    : null;
+  const cancelButton = (
+    <Button
+      type="button"
+      variant="destructive"
+      size="sm"
+      onClick={onCancel}
+      disabled={orgLevelActionsDisabled}
+      className="text-foreground disabled:cursor-not-allowed"
+    >
+      Cancel
+    </Button>
+  );
+
+  const runTooltipContent = orgLevelActionsDisabled
+    ? ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE
+    : workflowStatus === 'DRAFT'
+      ? 'Publish the workflow to run it'
+      : null;
 
   return (
     <div
@@ -144,15 +167,16 @@ export function ExecutionOverlay({
         )}
 
         {isRunning && (
-          <Button
-            type="button"
-            variant="destructive"
-            size="sm"
-            onClick={onCancel}
-            className="text-foreground"
-          >
-            Cancel
-          </Button>
+          orgLevelActionsDisabled ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span>{cancelButton}</span>
+              </TooltipTrigger>
+              <TooltipContent>{ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE}</TooltipContent>
+            </Tooltip>
+          ) : (
+            cancelButton
+          )
         )}
 
         {isRunning && canApproveExecutions && executionId && onPause && (

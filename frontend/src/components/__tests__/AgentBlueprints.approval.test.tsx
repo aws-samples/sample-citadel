@@ -102,8 +102,21 @@ const flush = async () => {
   });
 };
 
-/** Helper: build canvas, publish, start execution, return subscription callback. */
-async function buildAndRun() {
+const ARCHITECT_CONTEXT = {
+  selectedOrganization: 'org-1',
+  currentUser: { organization: 'org-1', role: 'architect' },
+  canApproveExecutions: true,
+};
+
+/**
+ * Helper: build canvas, publish, start execution, return subscription callback.
+ * Running an org-level workflow needs registry update permission, so a test
+ * for a role without it passes `startedBy`: that context runs the workflow,
+ * then the test's own context is restored and the canvas re-rendered.
+ */
+async function buildAndRun(opts: { startedBy?: typeof ARCHITECT_CONTEXT } = {}) {
+  const testContext = mockUseOrganization();
+  if (opts.startedBy) mockUseOrganization.mockReturnValue(opts.startedBy);
   (workflowApiService.createWorkflow as jest.Mock).mockResolvedValue({
     workflowId: 'wf-1',
     status: 'DRAFT',
@@ -127,7 +140,7 @@ async function buildAndRun() {
     },
   );
 
-  render(<AgentBlueprints />);
+  const { rerender } = render(<AgentBlueprints />);
   fireEvent.click(screen.getByTestId('add-node'));
   await act(async () => { jest.advanceTimersByTime(2000); });
   await flush();
@@ -141,6 +154,12 @@ async function buildAndRun() {
   // Confirm from the dialog
   fireEvent.click(screen.getByTestId('run-dialog-confirm'));
   await flush();
+
+  if (opts.startedBy) {
+    mockUseOrganization.mockReturnValue(testContext);
+    rerender(<AgentBlueprints />);
+    await flush();
+  }
 
   return capturedCallback;
 }
@@ -276,7 +295,7 @@ describe('AgentBlueprints approval wiring', () => {
     });
 
     it('does not show Pause when execution is running', async () => {
-      const cb = await buildAndRun();
+      const cb = await buildAndRun({ startedBy: ARCHITECT_CONTEXT });
       emitStatus(cb, 'running');
       await flush();
 
@@ -284,7 +303,7 @@ describe('AgentBlueprints approval wiring', () => {
     });
 
     it('does not show Approve/Deny when execution is awaiting_approval', async () => {
-      const cb = await buildAndRun();
+      const cb = await buildAndRun({ startedBy: ARCHITECT_CONTEXT });
       emitStatus(cb, 'awaiting_approval');
       await flush();
 
