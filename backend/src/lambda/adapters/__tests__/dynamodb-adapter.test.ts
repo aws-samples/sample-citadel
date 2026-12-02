@@ -97,6 +97,19 @@ describe("DynamoDBAdapter", () => {
       );
     });
 
+    it("stamps the organisation and datastore ownership tags on the new table", async () => {
+      mockSend.mockResolvedValueOnce({});
+      await adapter.provision(config, MOCK_SCOPED_CREDENTIALS);
+      expect(CreateTableCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          Tags: expect.arrayContaining([
+            { Key: "citadel:orgId", Value: "org-1" },
+            { Key: "citadel:dataStoreId", Value: "ds-1" },
+          ]),
+        }),
+      );
+    });
+
     it('uses default partition key "pk" and no sort key when sortKey not provided', async () => {
       mockSend.mockResolvedValueOnce({});
       await adapter.provision(config, MOCK_SCOPED_CREDENTIALS);

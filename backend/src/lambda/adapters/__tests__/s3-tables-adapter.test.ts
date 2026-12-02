@@ -57,7 +57,7 @@ describe("S3TablesAdapter", () => {
       ]);
     });
 
-    it("returns connect policies for s3tables actions", () => {
+    it("returns connect policies for the connector's s3tables actions on the named bucket", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
@@ -66,12 +66,9 @@ describe("S3TablesAdapter", () => {
       expect(policies.connect).toHaveLength(1);
       expect(policies.connect[0].actions).toEqual([
         "s3tables:GetTableBucket",
-        "s3tables:GetTable",
         "s3tables:ListTables",
       ]);
-      expect(policies.connect[0].resources).toEqual([
-        "arn:aws:s3tables:us-east-1:123456789012:bucket/*",
-      ]);
+      expect(policies.connect[0].resources).toEqual([config.tableBucketARN]);
     });
   });
 

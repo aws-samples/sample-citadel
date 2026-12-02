@@ -112,11 +112,14 @@ export class RdsAdapter implements ConnectorAdapter {
 
   /**
    * Ownership preflight, run with the platform role BEFORE any IAM role is
-   * minted. Mirrors DynamoDBAdapter.preflight: plain names only (no
-   * wildcards/ARNs, and a missing identifier is refused because the connect
-   * policy would otherwise widen to `db:*`), never the platform namespace
-   * `citadel-*`, and for CONNECT_EXISTING the instance must carry the
-   * caller organisation's `citadel:orgId` tag.
+   * minted. Plain names only (no wildcards/ARNs, and a missing identifier is
+   * refused because the connect policy would otherwise widen to `db:*`).
+   *
+   * - CREATE_NEW: the name must not take the platform namespace `citadel-*`.
+   * - CONNECT_EXISTING: the instance must carry the caller organisation's
+   *   `citadel:orgId` tag. A `citadel-*` name is accepted only when the tags
+   *   also name this very datastore, i.e. the instance Citadel provisioned for
+   *   it (provision() stamps both tags and generates such a name).
    */
   async preflight(
     config: Record<string, unknown>,
@@ -127,10 +130,11 @@ export class RdsAdapter implements ConnectorAdapter {
 
     // CREATE_NEW may omit the identifier: provision() generates one.
     if (identifier === undefined && isCreate) return;
-    if (!isSafeResourceName(identifier) || isPlatformResourceName(identifier)) {
-      this.refuse("preflight");
+    if (!isSafeResourceName(identifier)) this.refuse("preflight");
+    if (isCreate) {
+      if (isPlatformResourceName(identifier)) this.refuse("preflight");
+      return;
     }
-    if (isCreate) return;
 
     let tags: OwnershipTag[];
     try {
@@ -141,7 +145,8 @@ export class RdsAdapter implements ConnectorAdapter {
     } catch {
       this.refuse("preflight");
     }
-    if (!tagsMatchOrg(tags, ctx.orgId)) {
+    if (tagsMatchDatastore(tags, ctx.dataStoreId, ctx.orgId)) return;
+    if (isPlatformResourceName(identifier) || !tagsMatchOrg(tags, ctx.orgId)) {
       this.refuse("preflight");
     }
   }

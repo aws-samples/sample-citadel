@@ -33,41 +33,41 @@ describe("NeptuneAdapter", () => {
   });
 
   describe("requiredPolicies", () => {
-    it("returns provision policies with neptune-db and rds actions", () => {
+    it("returns provision policies with rds actions only (no neptune-db:*)", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
         "us-east-1",
       );
-      expect(policies.provision).toHaveLength(2);
-      expect(policies.provision[0].actions).toEqual(["neptune-db:*"]);
-      expect(policies.provision[0].resources).toEqual(["*"]);
-      expect(policies.provision[1].actions).toEqual([
+      expect(policies.provision).toHaveLength(1);
+      expect(policies.provision[0].actions).toEqual([
         "rds:CreateDBCluster",
         "rds:DeleteDBCluster",
         "rds:DescribeDBClusters",
       ]);
-      expect(policies.provision[1].resources).toEqual(["*"]);
+      expect(policies.provision[0].resources).toEqual(["*"]);
     });
 
-    it("returns connect policies with neptune-db and rds actions", () => {
+    it("returns a connect policy for rds:DescribeDBClusters on the named cluster only", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
         "us-east-1",
       );
-      expect(policies.connect).toHaveLength(2);
-      expect(policies.connect[0].actions).toEqual(["neptune-db:*"]);
-      expect(policies.connect[1].actions).toEqual(["rds:DescribeDBClusters"]);
+      expect(policies.connect).toHaveLength(1);
+      expect(policies.connect[0].actions).toEqual(["rds:DescribeDBClusters"]);
+      expect(policies.connect[0].resources).toEqual([
+        "arn:aws:rds:us-east-1:123456789012:cluster:my-neptune-cluster",
+      ]);
     });
 
-    it("uses wildcard when dbClusterIdentifier is not in config", () => {
+    it("grants nothing when dbClusterIdentifier is not in config (never widens to *)", () => {
       const policies = adapter.requiredPolicies(
         {},
         "123456789012",
         "us-west-2",
       );
-      expect(policies.provision[1].resources).toEqual(["*"]);
+      expect(policies.connect).toEqual([]);
     });
   });
 

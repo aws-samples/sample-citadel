@@ -4,6 +4,7 @@ import {
   CreateSecurityPolicyCommand,
   DeleteCollectionCommand,
   BatchGetCollectionCommand,
+  ListTagsForResourceCommand,
 } from "@aws-sdk/client-opensearchserverless";
 import {
   ConnectorAdapter,
@@ -23,6 +24,19 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  AOSS_COLLECTION_ID,
+  AOSS_COLLECTION_NAME,
+  PreflightContext,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
+import {
+  ResourceOwnershipError,
+  emitOwnershipRefused,
+} from "./resource-ownership";
 
 export class OpenSearchAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -52,12 +66,103 @@ export class OpenSearchAdapter implements ConnectorAdapter {
     return new OpenSearchServerlessClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own aoss read grants
+   * (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): OpenSearchServerlessClient {
+    return new OpenSearchServerlessClient({});
+  }
+
+  /**
+   * Ownership preflight. A collection is addressed by name or by id; IAM
+   * authorises on the id, so the platform resolves the named collection to its
+   * id, proves it exists in this account and region and carries this
+   * organisation's `citadel:orgId` tag, and records the resolved id in config.
+   * The connect grant is then built from that id, never from the name.
+   *
+   * CREATE_NEW: an id is assigned by AWS at create, so a caller-supplied id is
+   * refused; a supplied name must be well formed and outside `citadel-*`.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const refuse = (): never => {
+      emitOwnershipRefused("OpenSearch", "preflight");
+      throw new ResourceOwnershipError("resource");
+    };
+    const { accountId, region } = requirePlatformScope("OpenSearch", ctx);
+    const name = config.collectionName;
+    const id = config.collectionId;
+
+    if (ctx.provisionMode === "CREATE_NEW") {
+      if (id !== undefined) refuse();
+      await preflightOwnedResource({
+        label: "OpenSearch",
+        identifier: name,
+        isValid: AOSS_COLLECTION_NAME,
+        ctx,
+        readTags: async () => [],
+      });
+      return;
+    }
+
+    if (name !== undefined && !AOSS_COLLECTION_NAME(name)) refuse();
+    if (id !== undefined && !AOSS_COLLECTION_ID(id)) refuse();
+    if (name === undefined && id === undefined) refuse();
+
+    let resolvedId: string | undefined;
+    await preflightOwnedResource({
+      label: "OpenSearch",
+      identifier: id ?? name,
+      isValid: (v): v is string => typeof v === "string",
+      ctx,
+      readTags: async () => {
+        const client = this.platformTagClient();
+        const found = await client.send(
+          new BatchGetCollectionCommand(
+            id !== undefined
+              ? { ids: [id as string] }
+              : { names: [name as string] },
+          ),
+        );
+        const detail = found.collectionDetails?.[0];
+        if (
+          !detail?.id ||
+          detail.arn !==
+            `arn:aws:aoss:${region}:${accountId}:collection/${detail.id}` ||
+          (id !== undefined && detail.id !== id) ||
+          (name !== undefined && detail.name !== name)
+        ) {
+          throw new Error("collection not found");
+        }
+        const tagged = await client.send(
+          new ListTagsForResourceCommand({ resourceArn: detail.arn }),
+        );
+        resolvedId = detail.id;
+        return toOwnershipTags(tagged.tags);
+      },
+    });
+    // Every later policy build and API call uses the verified id.
+    config.collectionId = resolvedId;
+  }
+
   requiredPolicies(
-    _config: Record<string, unknown>,
+    config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
+    // Connect grants name the one collection, by id. Provision statements
+    // describe platform-only create verbs for a collection that does not exist
+    // yet and are never minted onto the tenant-assumable role.
     const collectionArn = `arn:aws:aoss:${region}:${accountId}:collection/*`;
+    const collectionId = validIdentifier(
+      config,
+      "collectionId",
+      AOSS_COLLECTION_ID,
+    );
 
     return {
       provision: [
@@ -79,12 +184,19 @@ export class OpenSearchAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: ["aoss:BatchGetCollection", "aoss:APIAccessAll"],
-          resources: [collectionArn],
-        },
-      ],
+      // The connector only reads the collection's details. No
+      // `aoss:APIAccessAll`: it is the collection's whole data plane and the
+      // connector never calls it.
+      connect: collectionId
+        ? [
+            {
+              actions: ["aoss:BatchGetCollection"],
+              resources: [
+                `arn:aws:aoss:${region}:${accountId}:collection/${collectionId}`,
+              ],
+            },
+          ]
+        : [],
     };
   }
 
@@ -162,6 +274,12 @@ export class OpenSearchAdapter implements ConnectorAdapter {
         new CreateCollectionCommand({ name, type }),
       );
 
+      // Record what AWS assigned so the connect grant can name this collection.
+      config.collectionName = name;
+      if (result.createCollectionDetail?.id) {
+        config.collectionId = result.createCollectionDetail.id;
+      }
+
       const arn =
         result.createCollectionDetail?.arn ??
         `arn:aws:aoss:${config.region ?? "us-east-1"}:${config.accountId ?? "000000000000"}:collection/${name}`;
@@ -192,12 +310,14 @@ export class OpenSearchAdapter implements ConnectorAdapter {
     credentials?: Record<string, unknown>,
   ): Promise<void> {
     const client = this.makeClient(credentials, "connect");
-    const names = config.collectionName
-      ? [config.collectionName as string]
-      : undefined;
+    // BatchGetCollection takes names OR ids, never both. The verified id wins.
     const ids = config.collectionId
       ? [config.collectionId as string]
       : undefined;
+    const names =
+      !ids && config.collectionName
+        ? [config.collectionName as string]
+        : undefined;
 
     try {
       const response = await client.send(
@@ -267,12 +387,14 @@ export class OpenSearchAdapter implements ConnectorAdapter {
     credentials?: Record<string, unknown>,
   ): Promise<ConnectionTestResult> {
     const client = this.makeClient(credentials, "testConnection");
-    const names = config.collectionName
-      ? [config.collectionName as string]
-      : undefined;
+    // BatchGetCollection takes names OR ids, never both. The verified id wins.
     const ids = config.collectionId
       ? [config.collectionId as string]
       : undefined;
+    const names =
+      !ids && config.collectionName
+        ? [config.collectionName as string]
+        : undefined;
 
     try {
       const response = await client.send(

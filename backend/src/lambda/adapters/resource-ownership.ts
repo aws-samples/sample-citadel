@@ -28,7 +28,7 @@ const SAFE_RESOURCE_NAME = /^[A-Za-z0-9_.-]{1,255}$/;
 
 /** Opaque refusal: the message deliberately leaks nothing about the target. */
 export class ResourceOwnershipError extends ProvisioningError {
-  constructor(resource: "table" | "instance") {
+  constructor(resource: "table" | "instance" | "resource") {
     super(`Resource ownership verification failed (${resource})`);
     this.name = "ResourceOwnershipError";
   }

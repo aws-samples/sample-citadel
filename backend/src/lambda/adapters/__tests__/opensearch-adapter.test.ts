@@ -73,20 +73,26 @@ describe("OpenSearchAdapter", () => {
       ]);
     });
 
-    it("returns connect policies for BatchGetCollection and APIAccessAll", () => {
+    it("returns a connect policy for BatchGetCollection on the resolved collection id only (no APIAccessAll)", () => {
+      const policies = adapter.requiredPolicies(
+        { ...config, collectionId: "abc123def456" },
+        "123456789012",
+        "us-east-1",
+      );
+      expect(policies.connect).toHaveLength(1);
+      expect(policies.connect[0].actions).toEqual(["aoss:BatchGetCollection"]);
+      expect(policies.connect[0].resources).toEqual([
+        "arn:aws:aoss:us-east-1:123456789012:collection/abc123def456",
+      ]);
+    });
+
+    it("grants nothing until preflight has resolved the collection id", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
         "us-east-1",
       );
-      expect(policies.connect).toHaveLength(1);
-      expect(policies.connect[0].actions).toEqual([
-        "aoss:BatchGetCollection",
-        "aoss:APIAccessAll",
-      ]);
-      expect(policies.connect[0].resources).toEqual([
-        "arn:aws:aoss:us-east-1:123456789012:collection/*",
-      ]);
+      expect(policies.connect).toEqual([]);
     });
   });
 

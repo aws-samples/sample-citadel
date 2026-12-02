@@ -48,17 +48,14 @@ describe("KeyspacesAdapter", () => {
       expect(policies.provision[0].resources).toEqual(["*"]);
     });
 
-    it("returns connect policies for cassandra:Select, cassandra:Modify", () => {
+    it("returns a read-only connect policy: cassandra:Select on the named keyspace", () => {
       const policies = adapter.requiredPolicies(
         config,
         "123456789012",
         "us-east-1",
       );
       expect(policies.connect).toHaveLength(1);
-      expect(policies.connect[0].actions).toEqual([
-        "cassandra:Select",
-        "cassandra:Modify",
-      ]);
+      expect(policies.connect[0].actions).toEqual(["cassandra:Select"]);
     });
 
     it("uses wildcard when keyspaceName is not in config", () => {

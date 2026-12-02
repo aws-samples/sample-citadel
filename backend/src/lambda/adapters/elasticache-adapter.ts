@@ -3,6 +3,7 @@ import {
   CreateCacheClusterCommand,
   DeleteCacheClusterCommand,
   DescribeCacheClustersCommand,
+  ListTagsForResourceCommand,
 } from "@aws-sdk/client-elasticache";
 import {
   ConnectorAdapter,
@@ -22,6 +23,14 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import {
+  PreflightContext,
+  ELASTICACHE_CLUSTER_ID,
+  preflightOwnedResource,
+  validIdentifier,
+  requirePlatformScope,
+  toOwnershipTags,
+} from "./resource-preflight";
 
 export class ElastiCacheAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -51,13 +60,53 @@ export class ElastiCacheAdapter implements ConnectorAdapter {
     return new ElastiCacheClient({ credentials });
   }
 
+  /**
+   * Platform-role client for the ownership preflight (CIT-456). Runs BEFORE
+   * any scoped role exists, using the resolver Lambda's own read-only tag
+   * grant (backend-stack.ts); never the tenant-assumable citadel-ds-<id> role.
+   */
+  private platformTagClient(): ElastiCacheClient {
+    return new ElastiCacheClient({});
+  }
+
+  /**
+   * Ownership preflight: the cache cluster must be named, exist in this
+   * account and region, and carry this organisation's `citadel:orgId` tag.
+   */
+  async preflight(
+    config: Record<string, unknown>,
+    ctx: PreflightContext,
+  ): Promise<void> {
+    const { accountId, region } = requirePlatformScope("ElastiCache", ctx);
+    await preflightOwnedResource({
+      label: "ElastiCache",
+      identifier: config.cacheClusterId,
+      isValid: ELASTICACHE_CLUSTER_ID,
+      ctx,
+      readTags: async (id) => {
+        const out = await this.platformTagClient().send(
+          new ListTagsForResourceCommand({
+            ResourceName: `arn:aws:elasticache:${region}:${accountId}:cluster:${id}`,
+          }),
+        );
+        return toOwnershipTags(out.TagList);
+      },
+    });
+  }
+
   requiredPolicies(
     config: Record<string, unknown>,
     accountId: string,
     region: string,
   ): RequiredPolicies {
-    const identifier = config.cacheClusterId ?? "*";
-    const clusterArn = `arn:aws:elasticache:${region}:${accountId}:cluster:${identifier}`;
+    const identifier = validIdentifier(
+      config,
+      "cacheClusterId",
+      ELASTICACHE_CLUSTER_ID,
+    );
+    const clusterArn = identifier
+      ? `arn:aws:elasticache:${region}:${accountId}:cluster:${identifier}`
+      : undefined;
 
     return {
       provision: [
@@ -74,12 +123,14 @@ export class ElastiCacheAdapter implements ConnectorAdapter {
           resources: ["*"],
         },
       ],
-      connect: [
-        {
-          actions: ["elasticache:DescribeCacheClusters"],
-          resources: [clusterArn],
-        },
-      ],
+      connect: clusterArn
+        ? [
+            {
+              actions: ["elasticache:DescribeCacheClusters"],
+              resources: [clusterArn],
+            },
+          ]
+        : [],
     };
   }
 
@@ -91,6 +142,9 @@ export class ElastiCacheAdapter implements ConnectorAdapter {
     const identifier =
       (config.cacheClusterId as string | undefined) ??
       `citadel-redis-${Date.now()}`;
+    // Persist the identifier actually used (it may have been generated) so the
+    // connect grant names this resource rather than needing a wildcard.
+    config.cacheClusterId = identifier;
 
     // Retry up to 3 times for transient IAM propagation errors
     const maxRetries = 3;

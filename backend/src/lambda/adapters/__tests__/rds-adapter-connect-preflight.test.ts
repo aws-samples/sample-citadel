@@ -1,6 +1,7 @@
 /**
- * RdsAdapter.preflight (CONNECT_EXISTING): refuses platform names, wildcards,
- * a missing identifier and instances without the organisation ownership tag.
+ * RdsAdapter.preflight (CONNECT_EXISTING): refuses wildcards, a missing
+ * identifier, instances without the organisation ownership tag, and a
+ * platform name unless the tags name this very datastore.
  */
 import { RDSClient, DescribeDBInstancesCommand } from "@aws-sdk/client-rds";
 import { mockClient } from "aws-sdk-client-mock";
@@ -8,12 +9,12 @@ import { RdsAdapter } from "../rds-adapter";
 
 const rdsMock = mockClient(RDSClient);
 
-function mockInstance(tagMap: Record<string, string>) {
+function mockInstance(tagMap: Record<string, string>, id = "tenant-db") {
   rdsMock.on(DescribeDBInstancesCommand).resolves({
     DBInstances: [
       {
-        DBInstanceIdentifier: "tenant-db",
-        DBInstanceArn: "arn:aws:rds:us-east-1:123456789012:db:tenant-db",
+        DBInstanceIdentifier: id,
+        DBInstanceArn: `arn:aws:rds:us-east-1:123456789012:db:${id}`,
         TagList: Object.entries(tagMap).map(([Key, Value]) => ({ Key, Value })),
       },
     ],
@@ -41,9 +42,42 @@ describe("RdsAdapter connect preflight", () => {
       ).resolves.toBeUndefined();
     });
 
-    it("refuses a platform instance named citadel-* without calling AWS", async () => {
+    it("refuses a platform instance named citadel-* that does not name this datastore", async () => {
+      mockInstance({ "citadel:orgId": "org-1" }, "citadel-core");
       await expect(
         adapter.preflight!({ dbInstanceIdentifier: "citadel-core" }, ctx),
+      ).rejects.toThrow(/ownership/i);
+    });
+
+    it("refuses a platform instance named citadel-* provisioned for another datastore", async () => {
+      mockInstance(
+        { "citadel:orgId": "org-1", "citadel:dataStoreId": "ds-other" },
+        "citadel-core",
+      );
+      await expect(
+        adapter.preflight!({ dbInstanceIdentifier: "citadel-core" }, ctx),
+      ).rejects.toThrow(/ownership/i);
+    });
+
+    it("allows a platform-named instance whose tags name this datastore and organisation", async () => {
+      mockInstance(
+        { "citadel:orgId": "org-1", "citadel:dataStoreId": "ds-1" },
+        "citadel-postgres-1700",
+      );
+      await expect(
+        adapter.preflight!(
+          { dbInstanceIdentifier: "citadel-postgres-1700" },
+          ctx,
+        ),
+      ).resolves.toBeUndefined();
+    });
+
+    it("still refuses a platform name on CREATE_NEW (a new resource may not take the platform namespace)", async () => {
+      await expect(
+        adapter.preflight!(
+          { dbInstanceIdentifier: "citadel-core" },
+          { ...ctx, provisionMode: "CREATE_NEW" },
+        ),
       ).rejects.toThrow(/ownership/i);
       expect(rdsMock.calls()).toHaveLength(0);
     });

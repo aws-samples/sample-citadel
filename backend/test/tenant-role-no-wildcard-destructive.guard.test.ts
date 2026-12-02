@@ -25,6 +25,18 @@ import { DynamoDBAdapter } from "../src/lambda/adapters/dynamodb-adapter";
 import { RdsAdapter } from "../src/lambda/adapters/rds-adapter";
 import { KnowledgeBaseAdapter } from "../src/lambda/adapters/knowledge-base-adapter";
 import { S3Adapter } from "../src/lambda/adapters/s3-adapter";
+import { AuroraAdapter } from "../src/lambda/adapters/aurora-adapter";
+import { DocumentDBAdapter } from "../src/lambda/adapters/documentdb-adapter";
+import { NeptuneAdapter } from "../src/lambda/adapters/neptune-adapter";
+import { RedshiftAdapter } from "../src/lambda/adapters/redshift-adapter";
+import { ElastiCacheAdapter } from "../src/lambda/adapters/elasticache-adapter";
+import { TimestreamAdapter } from "../src/lambda/adapters/timestream-adapter";
+import { KeyspacesAdapter } from "../src/lambda/adapters/keyspaces-adapter";
+import { OpenSearchAdapter } from "../src/lambda/adapters/opensearch-adapter";
+import { S3TablesAdapter } from "../src/lambda/adapters/s3-tables-adapter";
+import { SageMakerFeatureStoreAdapter } from "../src/lambda/adapters/sagemaker-feature-store-adapter";
+import { SageMakerLakehouseAdapter } from "../src/lambda/adapters/sagemaker-lakehouse-adapter";
+import { LakeFormationAdapter } from "../src/lambda/adapters/lake-formation-adapter";
 import type { ConnectorAdapter, PolicyStatement } from "../src/adapters/base";
 
 const ACCOUNT_ID = "123456789012";
@@ -39,6 +51,82 @@ interface AdapterCase {
 }
 
 const CASES: AdapterCase[] = [
+  // CIT-456: every other AWS datastore type, built from a named resource.
+  ...(
+    [
+      [
+        "AuroraAdapter(postgres)",
+        new AuroraAdapter("postgres"),
+        { dbClusterIdentifier: "tenant-aurora" },
+      ],
+      [
+        "AuroraAdapter(mysql)",
+        new AuroraAdapter("mysql"),
+        { dbClusterIdentifier: "tenant-aurora" },
+      ],
+      [
+        "DocumentDBAdapter",
+        new DocumentDBAdapter(),
+        { dbClusterIdentifier: "tenant-docdb" },
+      ],
+      [
+        "NeptuneAdapter",
+        new NeptuneAdapter(),
+        { dbClusterIdentifier: "tenant-neptune" },
+      ],
+      [
+        "RedshiftAdapter",
+        new RedshiftAdapter(),
+        { clusterIdentifier: "tenant-rs" },
+      ],
+      [
+        "ElastiCacheAdapter",
+        new ElastiCacheAdapter(),
+        { cacheClusterId: "tenant-cache" },
+      ],
+      [
+        "TimestreamAdapter",
+        new TimestreamAdapter(),
+        { databaseName: "tenant-db" },
+      ],
+      [
+        "KeyspacesAdapter",
+        new KeyspacesAdapter(),
+        { keyspaceName: "tenant_ks" },
+      ],
+      [
+        "OpenSearchAdapter",
+        new OpenSearchAdapter(),
+        { collectionId: "abc123def456" },
+      ],
+      [
+        "S3TablesAdapter",
+        new S3TablesAdapter(),
+        {
+          tableBucketARN: `arn:aws:s3tables:${REGION}:${ACCOUNT_ID}:bucket/tenant-tables`,
+        },
+      ],
+      [
+        "SageMakerFeatureStoreAdapter",
+        new SageMakerFeatureStoreAdapter(),
+        { featureGroupName: "tenant-fg" },
+      ],
+      [
+        "SageMakerLakehouseAdapter",
+        new SageMakerLakehouseAdapter(),
+        { featureGroupName: "tenant-fg" },
+      ],
+      [
+        "LakeFormationAdapter",
+        new LakeFormationAdapter(),
+        { resourceArn: "arn:aws:s3:::citadel-lake" },
+      ],
+    ] as Array<[string, ConnectorAdapter, Record<string, unknown>]>
+  ).map(([name, adapter, sampleConfig]): AdapterCase => ({
+    name,
+    adapter,
+    sampleConfig,
+  })),
   {
     name: "DynamoDBAdapter",
     adapter: new DynamoDBAdapter(),
@@ -87,6 +175,21 @@ function assertNoWildcardDestructive(
 }
 
 describe("tenant-assumable role invariant (Continuum C3)", () => {
+  for (const { name, adapter, sampleConfig } of CASES) {
+    it(`${name}.requiredPolicies().connect carries no wildcard action (neptune-db:*, sagemaker:*, ...)`, () => {
+      const { connect } = adapter.requiredPolicies(
+        sampleConfig,
+        ACCOUNT_ID,
+        REGION,
+      );
+      for (const stmt of connect) {
+        for (const action of stmt.actions) {
+          expect(action).not.toMatch(/\*/);
+        }
+      }
+    });
+  }
+
   for (const { name, adapter, sampleConfig } of CASES) {
     it(`${name}.requiredPolicies().connect has no Delete*/Create* action and no "*" resource`, () => {
       const policies = adapter.requiredPolicies(

@@ -147,10 +147,19 @@ export interface ConnectorAdapter {
    * should allow that case.
    *
    * @param config  The parsed datastore/integration config
-   * @param ctx     Platform context: { dataStoreId, orgId, provisionMode }
+   * @param ctx     Platform context: { dataStoreId, orgId, provisionMode,
+   *                accountId, region }. accountId and region are the
+   *                platform's own; adapters that build a resource ARN use
+   *                them instead of anything from tenant config.
    */
   preflight?(
     config: Record<string, unknown>,
-    ctx: { dataStoreId: string; orgId: string; provisionMode?: string },
+    ctx: {
+      dataStoreId: string;
+      orgId: string;
+      provisionMode?: string;
+      accountId?: string;
+      region?: string;
+    },
   ): Promise<void>;
 }
