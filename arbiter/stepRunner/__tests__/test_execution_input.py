@@ -212,9 +212,12 @@ class TestExecutionInputDelivery:
         # Execution should have been marked as failed
         exec_table = mock_executor['executions_table']
         # Find the update_item call that sets status to 'failed'
+        # Match on the written status value, not on a substring of the call:
+        # every execution-status write also carries the not-terminal guard
+        # values (':blocked1': 'failed'), which are not a failure write.
         failure_calls = [
             c for c in exec_table.update_item.call_args_list
-            if ':status' in str(c) and "'failed'" in str(c)
+            if c.kwargs.get('ExpressionAttributeValues', {}).get(':status') == 'failed'
         ]
         assert len(failure_calls) >= 1, "Expected execution to be marked as failed"
         fail_call = failure_calls[0]

@@ -237,3 +237,46 @@ class TestGovernanceSmell:
         for fc in (FC.VALIDATION, FC.INDETERMINATE, FC.APPROVAL_ABSENT,
                    FC.TRANSIENT, FC.THROTTLE, FC.TIMEOUT, FC.UNKNOWN):
             assert ft.is_governance_smell_on_retry(fc) is False, fc
+
+
+# ---------------------------------------------------------------------------
+# approval_denied: a human approver's settled DENY (Continuum 01a22962c94f73)
+# ---------------------------------------------------------------------------
+
+
+class TestApprovalDeniedClass:
+    """``deny_execution`` fails the parked node with the error string
+    ``approval_denied`` or ``approval_denied:<reason>``. Before the fix the
+    string classified UNKNOWN, so an author's ``retryableErrors`` could
+    re-dispatch a node an approver had denied. It is a settled governance
+    DENY: policy-denied, never retryable."""
+
+    def test_bare_token_is_policy_denied(self):
+        assert ft.classify("approval_denied") is FC.POLICY_DENIED
+
+    def test_token_with_reason_suffix_is_policy_denied(self):
+        assert ft.classify("approval_denied:too risky") is FC.POLICY_DENIED
+
+    def test_token_with_empty_reason_is_policy_denied(self):
+        assert ft.classify("approval_denied:") is FC.POLICY_DENIED
+
+    def test_reason_containing_colons_is_policy_denied(self):
+        assert ft.classify("approval_denied:a:b:c") is FC.POLICY_DENIED
+
+    def test_is_never_auto_retryable_and_forbidden_by_taxonomy(self):
+        assert ft.is_auto_retryable(ft.classify("approval_denied")) is False
+        assert ft.is_retry_forbidden_by_taxonomy("approval_denied") is True
+        assert ft.is_retry_forbidden_by_taxonomy("approval_denied:no") is True
+
+    def test_is_a_governance_smell_when_a_retry_list_names_it(self):
+        assert ft.is_governance_smell_on_retry(ft.classify("approval_denied:no")) is True
+
+    def test_near_miss_prefix_is_not_swept_in(self):
+        # Boundary: the token must end at the end of the string or at ':'.
+        assert ft.classify("approval_denied_by_timeout") is FC.UNKNOWN
+        assert ft.classify("my_approval_denied") is FC.UNKNOWN
+        assert ft.classify("approval-denied") is FC.UNKNOWN
+
+    def test_approval_required_stays_human_grantable(self):
+        # The absent-approval class must not be affected by the new token.
+        assert ft.classify("ApprovalRequiredError") is FC.APPROVAL_ABSENT
