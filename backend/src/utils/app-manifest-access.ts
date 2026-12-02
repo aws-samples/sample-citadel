@@ -49,6 +49,12 @@ export function readAppManifest(
  * `requiredRole` (or higher) in `access`, or is the recorded creator of an
  * app that has no explicit owner entry yet (implicit creator-owner, kept for
  * apps created before owner entries were populated).
+ *
+ * The implicit creator-owner applies only while the creator has NO entry of
+ * their own in `access`. An entry, whatever role it holds, is the creator's
+ * explicit grant: a creator demoted to editor/viewer (or holding an entry with
+ * an unrecognised role) gets exactly that role, and must not regain owner
+ * through the fallback just because no other user is an owner.
  */
 export function callerMeetsAppRole(
   manifest: AppManifestAcl,
@@ -67,8 +73,14 @@ export function callerMeetsAppRole(
   const hasAnyOwnerEntry = Object.values(manifest.access ?? {}).some(
     (entry) => entry?.role === "owner",
   );
+  // Own-property check: an inherited name such as "constructor" is not an
+  // entry, but a present key (even with a null value) is.
+  const callerHasExplicitEntry =
+    !!manifest.access &&
+    Object.prototype.hasOwnProperty.call(manifest.access, callerId);
   const isImplicitCreatorOwner =
     !hasAnyOwnerEntry &&
+    !callerHasExplicitEntry &&
     !!manifest.createdBy &&
     manifest.createdBy === callerId;
 
