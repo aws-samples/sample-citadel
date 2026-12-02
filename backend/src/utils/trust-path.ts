@@ -245,6 +245,27 @@ export interface FetchTrustPathHopResult {
   inlinePolicyFound: boolean;
   /** Contextual notes accumulated during the fetch (non-fatal conditions). */
   notes: string[];
+  /**
+   * True when `requireArnMatch` was set and the role IAM resolved by name is
+   * not the role named by the caller's ARN. Always false without the option.
+   */
+  arnMismatch: boolean;
+  /**
+   * The ARN IAM returned for the role (`null` when GetRole failed or returned
+   * none). Only populated when `requireArnMatch` was set.
+   */
+  resolvedRoleArn: string | null;
+}
+
+export interface FetchTrustPathHopOptions {
+  /**
+   * IAM looks a role up by NAME inside the account the client runs in, so a
+   * same-named role in another account answers the call just as well. When set,
+   * the ARN IAM returns must equal `arn` exactly (account, path and name);
+   * otherwise the hop is refused (`roleFound:false`, `arnMismatch:true`) and
+   * nothing about the resolved role is projected or read further.
+   */
+  requireArnMatch?: boolean;
 }
 
 /**
@@ -259,26 +280,48 @@ export async function fetchTrustPathHop(
   arn: string,
   scope: string,
   inlinePolicyName: string = TRUST_PATH_INLINE_POLICY_NAME,
+  options: FetchTrustPathHopOptions = {},
 ): Promise<FetchTrustPathHopResult> {
   const notes: string[] = [];
   const name = roleNameFromArn(arn);
 
   let trustPolicyPrincipals: string[] = [];
   let roleFound = true;
+  let arnMismatch = false;
+  let resolvedRoleArn: string | null = null;
   try {
     const roleOut: GetRoleCommandOutput = await iamClient.send(
       new GetRoleCommand({ RoleName: name }),
     );
-    const trustPolicyEncoded = roleOut.Role?.AssumeRolePolicyDocument;
-    // IAM may URL-encode the trust policy — decode if it doesn't already
-    // look like raw JSON.
-    const trustPolicyJson =
-      typeof trustPolicyEncoded === "string" && trustPolicyEncoded.length > 0
-        ? trustPolicyEncoded.trim().startsWith("{")
-          ? trustPolicyEncoded
-          : decodeURIComponent(trustPolicyEncoded)
-        : undefined;
-    trustPolicyPrincipals = parseTrustPolicyPrincipals(trustPolicyJson);
+    if (options.requireArnMatch) {
+      resolvedRoleArn = roleOut.Role?.Arn ?? null;
+      if (resolvedRoleArn !== arn) {
+        // A same-named role in another account (or another path) answered.
+        // Refuse it: none of its trust policy or policies describe the role the
+        // import record names. Fail closed when IAM returned no ARN.
+        arnMismatch = true;
+        roleFound = false;
+        notes.push(
+          `Role resolved as ${resolvedRoleArn ?? "<none>"}, not the recorded ${arn}`,
+        );
+        console.warn("getTrustPath: resolved role ARN differs from recorded", {
+          recordedArn: arn,
+          resolvedArn: resolvedRoleArn,
+        });
+      }
+    }
+    if (!arnMismatch) {
+      const trustPolicyEncoded = roleOut.Role?.AssumeRolePolicyDocument;
+      // IAM may URL-encode the trust policy — decode if it doesn't already
+      // look like raw JSON.
+      const trustPolicyJson =
+        typeof trustPolicyEncoded === "string" && trustPolicyEncoded.length > 0
+          ? trustPolicyEncoded.trim().startsWith("{")
+            ? trustPolicyEncoded
+            : decodeURIComponent(trustPolicyEncoded)
+          : undefined;
+      trustPolicyPrincipals = parseTrustPolicyPrincipals(trustPolicyJson);
+    }
   } catch (err) {
     roleFound = false;
     notes.push(`Role ${arn} not found`);
@@ -339,6 +382,8 @@ export async function fetchTrustPathHop(
     roleFound,
     inlinePolicyFound,
     notes,
+    arnMismatch,
+    resolvedRoleArn,
   };
 }
 
@@ -739,6 +784,17 @@ export interface TrustPathResult {
   clean: boolean;
   /** Present only when {@link ComputeTrustPathDeps.attestFromIam} was requested. */
   iam?: IamInspectionResult;
+  /** Present only when {@link ComputeTrustPathDeps.bindRoleArn} was requested. */
+  roleArnBinding?: RoleArnBinding;
+}
+
+/** The pair of role ARNs a bound trust-path check compared. */
+export interface RoleArnBinding {
+  /** The ARN recorded on the import record. */
+  recordedRoleArn: string;
+  /** The ARN IAM returned for the role it resolved by name (`null`: none). */
+  resolvedRoleArn: string | null;
+  matched: boolean;
 }
 
 export interface ComputeTrustPathDeps {
@@ -757,6 +813,14 @@ export interface ComputeTrustPathDeps {
    * no extra IAM calls.
    */
   attestFromIam?: { claims?: ManifestPermissionClaims };
+  /**
+   * Bind the check to `roleArn`: IAM resolves a role by name inside the
+   * account the client runs in, so the ARN of the role it returns must equal
+   * `roleArn` exactly. A different ARN (a same-named decoy in another account)
+   * is refused with a `role-arn-mismatch` finding and none of its policies are
+   * read. Off by default so existing callers behave unchanged.
+   */
+  bindRoleArn?: boolean;
 }
 
 /** An action is over-broad when it is `*` or a service-wide `<svc>:*`. */
@@ -775,6 +839,12 @@ function collectHopFindings(
   findings: string[],
 ): void {
   const { hop, roleFound } = result;
+  if (result.arnMismatch) {
+    findings.push(
+      `role-arn-mismatch: recorded ${hop.arn}, resolved ${result.resolvedRoleArn ?? "<none>"}`,
+    );
+    return;
+  }
   if (!roleFound) {
     // The expected role does not exist / is unreadable — treat as drift.
     findings.push(`role-not-found: ${hop.arn}`);
@@ -829,6 +899,7 @@ export async function computeTrustPath(
     roleArn,
     deps.scope ?? "role",
     deps.inlinePolicyName,
+    { requireArnMatch: deps.bindRoleArn === true },
   );
   hops.push(primary.hop);
   notes.push(...primary.notes);
@@ -849,12 +920,21 @@ export async function computeTrustPath(
     collectHopFindings(cross, findings);
   }
 
+  const roleArnBinding: RoleArnBinding | undefined = deps.bindRoleArn
+    ? {
+        recordedRoleArn: roleArn,
+        resolvedRoleArn: primary.resolvedRoleArn,
+        matched: primary.roleFound && !primary.arnMismatch,
+      }
+    : undefined;
+
   let iam: IamInspectionResult | undefined;
   if (deps.attestFromIam) {
     iam = await inspectForAttestation(
       iamClient,
       roleArn,
       primary.roleFound,
+      primary.arnMismatch,
       deps.attestFromIam.claims ?? {
         declared: false,
         actions: [],
@@ -870,6 +950,7 @@ export async function computeTrustPath(
     findings,
     clean: findings.length === 0,
     ...(iam ? { iam } : {}),
+    ...(roleArnBinding ? { roleArnBinding } : {}),
   };
 }
 
@@ -881,12 +962,18 @@ async function inspectForAttestation(
   iamClient: IAMClient,
   roleArn: string,
   roleFound: boolean,
+  arnMismatch: boolean,
   claims: ManifestPermissionClaims,
   findings: string[],
 ): Promise<IamInspectionResult> {
   if (!roleFound) {
-    // role-not-found is already a finding; there is nothing to read.
-    return { status: "error", discrepancies: [], error: "role-not-found" };
+    // role-not-found (or role-arn-mismatch) is already a finding; there is
+    // nothing to read, and a refused role's policies are never read.
+    return {
+      status: "error",
+      discrepancies: [],
+      error: arnMismatch ? "role-arn-mismatch" : "role-not-found",
+    };
   }
   try {
     const effective = await inspectRoleEffectivePermissions(iamClient, roleArn);

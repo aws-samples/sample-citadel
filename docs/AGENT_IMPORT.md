@@ -775,6 +775,7 @@ IAM permissions required by the inspecting identity:
 
 - Same-account roles are read by the platform's `agent-config-resolver` role, which already holds these actions (see `backend/lib/backend-stack.ts`, including the `aws:policy/*` read).
 - Cross-account roles are read through the operator-supplied `analysisRoleArn`. That role must trust Citadel with the external ID and **must carry the permissions above**. If it lacks any of them the inspection fails with a message naming the missing action (for example `not allowed iam:ListAttachedRolePolicies`), nothing is attested, and the record stays `pending` for manual attestation.
+- The attestation is bound to the invoke-role ARN recorded on the import record (`invocation.roleArn`). IAM looks a role up by name inside the account the client runs in, so the check refuses when `analysisRoleArn` is in a different account than that ARN (`analysis-account-mismatch`, no STS call) and when the ARN IAM returns for the role differs from the recorded one (`role-arn-mismatch`, no policy is read). Both ARNs are stored on `governanceAttestation.trustPath` as `roleArnCompared` and `resolvedRoleArn`. This applies to every invoke protocol, since the role comes from `invocation.roleArn`.
 - Scope the analysis role's `Resource` to the agent execution role, not `*`, and grant no write action.
 
 (Interrogation rounds and composition contracts remain project-keyed governance artefacts and are not part of the import path; an import is governed via the ADR + authority unit + attestation + activation gate above.)
