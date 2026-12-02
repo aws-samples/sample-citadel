@@ -30,8 +30,6 @@ jest.mock("../../services/registry-service", () => ({
 import {
   assertWriteAllowed,
   __resetWriteGateForTest,
-  ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS,
-  ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
   type WriteAction,
 } from "../write-gate";
 import { __resetRoleGateModeForTest } from "../role-gate-mode";
@@ -334,54 +332,76 @@ describe("assertWriteAllowed", () => {
     });
   });
 
-  describe("org-level execution carve-out", () => {
-    const CARVED: WriteAction[] = ["run", "cancel", "resume"];
+  describe("org-level execution under strict", () => {
+    const EXECUTION_ACTIONS: WriteAction[] = ["run", "cancel", "resume"];
 
-    test("the carve-out names exactly run, cancel and resume", () => {
-      expect([...ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS].sort()).toEqual(
-        [...CARVED].sort(),
-      );
-    });
-
-    test.each(CARVED)(
-      "strict: an org-level %s by a developer proceeds as a would-block",
+    test.each(EXECUTION_ACTIONS)(
+      "strict: an org-level %s by a developer is refused and logged as enforced",
       async (action) => {
         await expect(
           assertWriteAllowed("workflow", ev(["developer"], "startExecution"), {
             action,
             appId: null,
           }),
-        ).resolves.toBeUndefined();
+        ).rejects.toThrow(
+          `UnauthorizedError: registry:update permission required to ${action} a workflow`,
+        );
         const logs = deniedLogs(warn);
         expect(logs).toHaveLength(1);
-        expect(logs[0]).toMatchObject({
+        expect(logs[0]).toEqual({
           event: "role_gate_denied",
           kind: "workflow",
           field: "startExecution",
+          userId: "user-1",
+          roles: ["developer"],
           reason: "missing_permission:registry:update",
           mode: "strict",
-          carveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
-          enforced: false,
         });
       },
     );
 
-    test("strict: the carved-out denial metric carries a CarveOut dimension", async () => {
-      await assertWriteAllowed(
-        "workflow",
-        ev(["project_manager"], "cancelExecution"),
-        { action: "cancel", appId: null },
-      );
+    test.each(EXECUTION_ACTIONS)(
+      "strict: an org-level %s by a project_manager is refused",
+      async (action) => {
+        await expect(
+          assertWriteAllowed("workflow", ev(["project_manager"]), {
+            action,
+            appId: null,
+          }),
+        ).rejects.toThrow("UnauthorizedError");
+      },
+    );
+
+    test.each(EXECUTION_ACTIONS)(
+      "strict: an org-level %s is allowed for architect and admin with no denial",
+      async (action) => {
+        for (const role of ["architect", "admin"]) {
+          await expect(
+            assertWriteAllowed("workflow", ev([role]), { action, appId: null }),
+          ).resolves.toBeUndefined();
+        }
+        expect(deniedLogs(warn)).toEqual([]);
+        expect(deniedMetrics()).toEqual([]);
+      },
+    );
+
+    test("strict: the refused denial metric carries only Kind and Field", async () => {
+      await expect(
+        assertWriteAllowed(
+          "workflow",
+          ev(["project_manager"], "cancelExecution"),
+          { action: "cancel", appId: null },
+        ),
+      ).rejects.toThrow("UnauthorizedError");
       const metrics = deniedMetrics();
       expect(metrics).toHaveLength(1);
       expect(metrics[0].dimensions).toEqual({
         Kind: "workflow",
         Field: "cancelExecution",
-        CarveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
       });
     });
 
-    test("strict: an app-bound run is still enforced", async () => {
+    test("strict: an app-bound run by a viewer is still refused", async () => {
       getResourceMock.mockResolvedValue(
         manifestRecord({
           orgId: "org-1",
@@ -394,68 +414,25 @@ describe("assertWriteAllowed", () => {
           appId: "app-1",
         }),
       ).rejects.toThrow("requires editor role for app app-1");
-      expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
-      expect(deniedMetrics()[0].dimensions).toEqual({
-        Kind: "workflow",
-        Field: "startExecution",
-      });
     });
 
-    test.each([
-      "create",
-      "import",
-      "update",
-      "delete",
-      "publish",
-    ] as WriteAction[])(
-      "strict: an org-level workflow %s is still enforced",
-      async (action) => {
-        await expect(
-          assertWriteAllowed("workflow", ev(["developer"], "updateWorkflow"), {
-            action,
-            appId: null,
-          }),
-        ).rejects.toThrow("UnauthorizedError");
-        expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
-      },
-    );
-
-    test("strict: project and tool writes are still enforced", async () => {
-      await expect(
-        assertWriteAllowed("tool", ev(["developer"]), { action: "update" }),
-      ).rejects.toThrow("UnauthorizedError");
-      await expect(
-        assertWriteAllowed("project", ev(["developer"]), { action: "create" }),
-      ).rejects.toThrow("UnauthorizedError");
-    });
-
-    test("strict: an authorized org-level run emits no denial", async () => {
-      await assertWriteAllowed("workflow", ev(["architect"]), {
-        action: "run",
-        appId: null,
-      });
-      expect(deniedLogs(warn)).toEqual([]);
-      expect(deniedMetrics()).toEqual([]);
-    });
-
-    test("shadow: no CarveOut dimension, because the mode already proceeds", async () => {
+    test("shadow: an org-level run by a developer is only logged", async () => {
       setMode("shadow");
-      await assertWriteAllowed(
-        "workflow",
-        ev(["developer"], "startExecution"),
-        {
+      await expect(
+        assertWriteAllowed("workflow", ev(["developer"], "startExecution"), {
           action: "run",
           appId: null,
-        },
-      );
-      expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toHaveLength(1);
+      expect(deniedLogs(warn)[0]).toMatchObject({ mode: "shadow" });
       expect(deniedMetrics()[0].dimensions).toEqual({
         Kind: "workflow",
         Field: "startExecution",
       });
     });
 
-    test("an unresolved parameter reads as strict and the carve-out still holds", async () => {
+    test("an unresolved parameter reads as strict and refuses an org-level resume", async () => {
       ssmMock.reset();
       ssmMock.on(GetParameterCommand).rejects(new Error("ssm down"));
       await expect(
@@ -463,11 +440,37 @@ describe("assertWriteAllowed", () => {
           action: "resume",
           appId: null,
         }),
-      ).resolves.toBeUndefined();
-      expect(deniedLogs(warn)[0]).toMatchObject({
-        mode: "strict",
-        carveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
-      });
+      ).rejects.toThrow("UnauthorizedError");
+      expect(deniedLogs(warn)[0]).toMatchObject({ mode: "strict" });
+    });
+  });
+
+  describe("strict: other org-level and non-workflow writes", () => {
+    test.each([
+      "create",
+      "import",
+      "update",
+      "delete",
+      "publish",
+    ] as WriteAction[])(
+      "an org-level workflow %s is refused",
+      async (action) => {
+        await expect(
+          assertWriteAllowed("workflow", ev(["developer"], "updateWorkflow"), {
+            action,
+            appId: null,
+          }),
+        ).rejects.toThrow("UnauthorizedError");
+      },
+    );
+
+    test("project and tool writes are refused", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "update" }),
+      ).rejects.toThrow("UnauthorizedError");
+      await expect(
+        assertWriteAllowed("project", ev(["developer"]), { action: "create" }),
+      ).rejects.toThrow("UnauthorizedError");
     });
   });
 });

@@ -29,6 +29,11 @@ import {
 } from "@aws-sdk/client-eventbridge";
 import { mockClient } from "aws-sdk-client-mock";
 
+// The role gate has its own suites; with no ROLE_GATE_PARAMETER it fails
+// closed to strict, so this suite stubs it and tests only runId handling.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("msg-uuid-123") }));
 jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
