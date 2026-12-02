@@ -555,6 +555,12 @@ async function listAvailableRoles(
     .sort();
 }
 
+const ORG_ENFORCEMENT_MODES: readonly string[] = [
+  "permissive",
+  "shadow",
+  "strict",
+];
+
 async function listOrganizations(event: UserManagementResolverEvent) {
   requireCallerUsername(event); // fail closed on absent identity
   const callerIsAdmin = isAdminFromEvent(event);
@@ -620,6 +626,19 @@ async function listOrganizations(event: UserManagementResolverEvent) {
         name: item.name || item.orgId,
         description: item.description,
         createdAt: createdAt,
+        // Per-organisation governance override: admin-only. A value outside
+        // the allowlist projects as null (the enforcement read path ignores
+        // it too), so the UI never shows a mode that is not in force.
+        enforcementMode:
+          callerIsAdmin &&
+          typeof item.enforcementMode === "string" &&
+          ORG_ENFORCEMENT_MODES.includes(item.enforcementMode)
+            ? item.enforcementMode
+            : null,
+        enforcementEffectiveAt:
+          callerIsAdmin && typeof item.enforcementEffectiveAt === "string"
+            ? item.enforcementEffectiveAt
+            : null,
       };
     });
 }

@@ -76,6 +76,23 @@ describe("writeAuditRow", () => {
     expect(item.ttl as number).toBeGreaterThan(item.timestamp as number);
   });
 
+  test("accepts the org-enforcement-mode scope and stores it as scope_evaluated", async () => {
+    ddbMock.on(PutCommand).resolves({});
+    await writeAuditRow(
+      input({
+        scope: "org-enforcement-mode",
+        requestingAgent: "org-enforcement-mode",
+        targetAgent: "acme",
+        orgId: "acme",
+        workflowId: "AUDIT#org-enforcement-mode#org-uuid",
+      }),
+    );
+    const item = putItem();
+    expect(item.scope_evaluated).toBe("org-enforcement-mode");
+    expect(item.workflowId).toBe("AUDIT#org-enforcement-mode#org-uuid");
+    expect(item.orgId).toBe("acme");
+  });
+
   test("never emits the snake_case duplicates of the camelCase key-schema attributes", async () => {
     ddbMock.on(PutCommand).resolves({});
     await writeAuditRow(input());

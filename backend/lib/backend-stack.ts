@@ -1963,6 +1963,9 @@ export class BackendStack extends cdk.Stack {
           // deleteOrganization sweeps membership rows for the deleted org
           // via the orgName-index GSI (decision 00d40a31).
           USER_ORG_MEMBERSHIP_TABLE: userOrgMembershipTable.tableName,
+          // setOrganizationEnforcementMode writes one governance-ledger
+          // audit row (utils/governance-ledger-writer.ts).
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "OrganizationResolverFunctionLogs", {
@@ -1975,6 +1978,9 @@ export class BackendStack extends cdk.Stack {
     // Grant DynamoDB permissions to organization management function
     organisationTable.grantReadWriteData(organizationResolverFunction);
     userOrgMembershipTable.grantReadWriteData(organizationResolverFunction);
+
+    // Append-only ledger: PutItem only, no grantWriteData.
+    organizationResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
 
     // Grant Cognito ListUsers for orphan-user verification before
     // deleteOrganization. Scoped to the user pool ARN — least privilege.
