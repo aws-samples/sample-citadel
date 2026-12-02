@@ -167,6 +167,12 @@ const KNOWN_GAPS: Classified[] = [
     "Optional ISO date in utils/external-id.ts; unset means no cutoff (records with a legacy stored external id keep working).",
   ),
   ...classify(
+    "*",
+    "*",
+    "AGENTCORE_RUNTIME_LEGACY_CUTOFF",
+    "Optional ISO date in utils/agentcore-runtime-identity.ts (CDK context agentcoreRuntimeLegacyCutoff); unset means imported AgentCore runtimes that predate the platform-target approval keep invoking, each use counted by a metric. Handlers that only import the module for its import-time rules never read it.",
+  ),
+  ...classify(
     "governance",
     "eval-conversation-worker",
     "ORGANIZATIONS_TABLE",

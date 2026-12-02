@@ -120,6 +120,15 @@ jest.mock("../../utils/trust-path", () => {
   };
 });
 
+// ── external-id: the id presented on a discovery hop is the caller
+//    organisation's (CIT-478); the value is EXTERNAL_ID below. ──────────────
+const mockResolveHop = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: (...a: unknown[]) => mockResolveHop(...a),
+}));
+
 import { handler, _resetRegistryService } from "../agent-import-resolver";
 
 // ── Fixtures ────────────────────────────────────────────────────────────
@@ -191,6 +200,8 @@ beforeEach(() => {
     substrate === "ecs" ? { describe: mockEcsDescribe } : undefined,
   );
   mockAssumeRoleCredentials.mockReset();
+  mockResolveHop.mockReset();
+  mockResolveHop.mockResolvedValue(EXTERNAL_ID);
 });
 
 afterAll(() => {
@@ -277,7 +288,6 @@ describe("describeAgentCandidate — ECS substrate dispatch", () => {
       describeEvent({
         ref: ECS_REF,
         discoveryRoleArn: DISCOVERY_ROLE,
-        discoveryExternalId: EXTERNAL_ID,
       }),
     );
 
@@ -321,7 +331,6 @@ describe("describeAgentCandidate — ECS substrate dispatch", () => {
       describeEvent({
         ref: ECS_REF,
         discoveryRoleArn: DISCOVERY_ROLE,
-        discoveryExternalId: EXTERNAL_ID,
       }),
     );
 

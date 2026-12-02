@@ -17,10 +17,11 @@ type Query {
   # and NOT org-filtered.
   discoverAgents(input: DiscoverAgentsInput!): [AgentCandidate!]!
   # `describeAgentCandidate` resolves one ref to a capability descriptor. For a
-  # CROSS-ACCOUNT candidate, also supply discoveryRoleArn (+ discoveryExternalId):
-  # a READ-ONLY role in the TARGET account that Citadel assumes (with the external
-  # id) so the describe's List/Get calls run there. The role must trust Citadel
-  # and the external id. Absent ⇒ same-account describe under the caller identity.
+  # CROSS-ACCOUNT candidate, also supply discoveryRoleArn: a READ-ONLY role in
+  # the TARGET account that Citadel assumes, presenting the caller organisation's
+  # minted external id, so the describe's List/Get calls run there. The role must
+  # trust Citadel and that id. discoveryExternalId is rejected (the id is minted
+  # by the platform). Absent ⇒ same-account describe under the caller identity.
   describeAgentCandidate(
     ref: String!
     discoveryRoleArn: String
@@ -260,9 +261,10 @@ type Mutation {
   # ASYNC and is parked on the DRAFT record as proposedManifest (pending review)
   # by the result handler — this request NEVER mutates the record and NEVER
   # enqueues a secret VALUE. Default Cognito auth; the resolver enforces the
-  # admin/architect role. For a CROSS-ACCOUNT candidate, supply discoveryRoleArn
-  # (+ discoveryExternalId): a READ-ONLY role in the TARGET account assumed
-  # (externalId-gated) for the signal-gathering describe.
+  # admin/architect role. For a CROSS-ACCOUNT candidate, supply discoveryRoleArn:
+  # a READ-ONLY role in the TARGET account assumed, presenting the caller
+  # organisation's minted external id, for the signal-gathering describe.
+  # discoveryExternalId is rejected (the id is minted by the platform).
   proposeAgentManifestTier3(
     ref: String!
     discoveryRoleArn: String
@@ -991,9 +993,9 @@ enum DiscoverySource {
 }
 
 # SCAN uses region/tagKey/tagValue; PASTE uses ref; MANIFEST uses manifest.
-# For a CROSS-ACCOUNT scan, also supply discoveryRoleArn (+ discoveryExternalId):
-# a read-only role in the TARGET account that Citadel assumes (with the external
-# id) to tag-scan there. The role must trust Citadel and the external id.
+# For a CROSS-ACCOUNT scan, also supply discoveryRoleArn: a read-only role in the
+# TARGET account that Citadel assumes, presenting the caller organisation's
+# minted external id, to tag-scan there. The role must trust Citadel and that id.
 input DiscoverAgentsInput {
   source: DiscoverySource!
   region: String
@@ -1006,8 +1008,9 @@ input DiscoverAgentsInput {
   # The role's trust policy must allow Citadel + the external id. Absent ⇒
   # same-account scan under Citadel's own identity.
   discoveryRoleArn: String
-  # STS ExternalId forwarded when assuming discoveryRoleArn (confused-deputy
-  # guard). The discovery role's trust policy must require this external id.
+  # Rejected when set: the STS ExternalId presented when assuming
+  # discoveryRoleArn is the organisation's, minted by the platform
+  # (confused-deputy guard). Kept so existing clients still validate.
   discoveryExternalId: String
 }
 

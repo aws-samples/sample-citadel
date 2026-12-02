@@ -328,6 +328,9 @@ guidance:
    (`PENDING_APPROVAL`); registry auto-approval when configured, or an admin
    decision, makes it `APPROVED`, and only then does the app-level
    **Publish** button appear.
+   The `publishApp` mutation enforces the same rule server-side: it refuses
+   any app whose registry record is not `APPROVED` (or whose status cannot be
+   read) before provisioning anything.
 4. **Publish**, then **Confirm Publish** — this returns the endpoint URL and
    the API key, which is shown only once.
 5. After publishing, the **API Dashboard** appears in the app.

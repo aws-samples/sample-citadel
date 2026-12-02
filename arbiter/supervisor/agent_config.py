@@ -5,9 +5,16 @@ import re
 from typing import Any
 import boto3
 
+from common.dynamo_pagination import paginate_pages
+
 CONFIG_TABLE = os.environ.get('AGENT_CONFIG_TABLE')
 APPS_TABLE = os.environ.get('APPS_TABLE')
 dynamodb = boto3.resource('dynamodb')
+
+# Hard backstop on the catalogue scan. A scan page is at most 1 MB, so this is
+# far above any real catalogue; hitting it raises rather than returning a
+# silently incomplete tool list.
+_CATALOGUE_MAX_PAGES = 1000
 
 # Needed because DDB likes to throw decimals in
 def parse_decimals(data: Any) -> Any:
@@ -144,8 +151,25 @@ def _prepare_agent_config(item: dict):
 def load_config_from_dynamodb(org_id: str | None = None):
     print(CONFIG_TABLE)
     table = dynamodb.Table(CONFIG_TABLE)
-    response = table.scan()
-    items = response['Items']
+    # Read EVERY page before filtering: the table is shared across
+    # organisations, so one scan page can hold none of this organisation's
+    # agents even when it owns many (CIT-480). There is no organisation index
+    # on the table, so a bounded full scan is the only complete read.
+    items = []
+    pages = 0
+    for page in paginate_pages(
+        table.scan, max_pages=_CATALOGUE_MAX_PAGES, raise_on_cap=True
+    ):
+        pages += 1
+        items.extend(page.get('Items', []))
+    # Counts only; never agent names or content.
+    print(json.dumps({
+        'level': 'INFO',
+        'component': 'SupervisorAgentConfig',
+        'action': 'agent_catalogue_pages_read',
+        'pages': pages,
+        'itemsRead': len(items),
+    }))
     configs = []
     skipped_missing_config = 0
     for item in items:

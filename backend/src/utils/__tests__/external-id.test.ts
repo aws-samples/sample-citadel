@@ -296,6 +296,26 @@ describe("resolveHopExternalId (legacy rule)", () => {
     );
   });
 
+  it.each(["import-discover", "import-describe", "import-propose"] as const)(
+    "the %s hop has no stored id: it presents the organisation's id after the cutoff and emits no legacy metric",
+    async (hop) => {
+      process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2000-01-01T00:00:00Z";
+      const minted = await resolveOrgExternalId("acme", { mint: true });
+      expect(await resolveHopExternalId({ org: "acme", hop })).toBe(minted);
+      expect(emfLines()).toHaveLength(0);
+    },
+  );
+
+  it("a legacy id on a discovery hop is counted under its own Hop dimension", async () => {
+    process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
+    await resolveHopExternalId({
+      org: "acme",
+      hop: "import-describe",
+      legacyId: "tenant-old-id",
+    });
+    expect(emfLines()[0].Hop).toBe("import-describe");
+  });
+
   it("treats an unparseable cutoff as unset (legacy keeps working) and warns", async () => {
     process.env.EXTERNAL_ID_LEGACY_CUTOFF = "next tuesday";
     const warn = jest

@@ -369,13 +369,13 @@ The import surface is served by `backend/src/lambda/agent-import-resolver.ts`, w
 
 | Operation | Kind | Signature (schema) | Behaviour |
 |-----------|------|--------------------|-----------|
-| `discoverAgents` | Query | `(input: DiscoverAgentsInput!): [AgentCandidate!]!` | Enumerate candidates by `SCAN` (Resource Groups Tagging API), `PASTE` (one ARN/URL), or `MANIFEST`; cross-account via `discoveryRoleArn` + `discoveryExternalId` |
-| `describeAgentCandidate` | Query | `(ref, discoveryRoleArn?, discoveryExternalId?): AWSJSON!` | Resolve a ref to a capability descriptor; substrate-keyed describe dispatch for ECS/EKS/EC2; cross-account read-only assume |
+| `discoverAgents` | Query | `(input: DiscoverAgentsInput!): [AgentCandidate!]!` | Enumerate candidates by `SCAN` (Resource Groups Tagging API), `PASTE` (one ARN/URL), or `MANIFEST`; cross-account via `discoveryRoleArn` (presents the organisation-minted external id) |
+| `describeAgentCandidate` | Query | `(ref, discoveryRoleArn?): AWSJSON!` | Resolve a ref to a capability descriptor; substrate-keyed describe dispatch for ECS/EKS/EC2; cross-account read-only assume |
 | `importAgent` | Mutation | `(input: ImportAgentInput!): ImportAgentResult!` | Register a DRAFT/inactive record, `origin.ownership='external'`; conflict `LINK`/`REPLACE`/`COPY`; raw secret → Secrets Manager (`secretRef` only on the record); system import ADR + authority grant + `pending` attestation |
 | `attestAgentImport` | Mutation | `(agentId: ID!): AgentConfig!` | Advance `governanceAttestation.status` `pending` → `attested` (idempotent) |
 | `testImportedAgent` | Mutation | `(input: TestImportedAgentInput!): ImportTestResult!` | Pre-activation test-invoke through the real adapters; transient secret; sanitized output; persists nothing; a failed invoke is a normal `{ ok:false, error }` |
 | `probeAgentCandidate` | Mutation | `(input: TestImportedAgentInput!): AWSJSON!` | Tier-2 sandboxed probe: static `describe()` + one guarded dry-run on gaps, merged conservatively at `confidence:'medium'` |
-| `proposeAgentManifestTier3` | Mutation | `(ref, discoveryRoleArn?, discoveryExternalId?): Tier3ProposalResult!` | Enqueue **secret-free** signals to the Fabricator; returns `{ requestId, status:'PENDING' }`; the LLM manifest returns async |
+| `proposeAgentManifestTier3` | Mutation | `(ref, discoveryRoleArn?): Tier3ProposalResult!` | Enqueue **secret-free** signals to the Fabricator; returns `{ requestId, status:'PENDING' }`; the LLM manifest returns async |
 | `acceptProposedManifestTier3` | Mutation | `(importId: String!): AgentConfig!` | Human-gated promotion of a `pending_review` proposed manifest into the trusted manifest; record STAYS DRAFT |
 | `probeImportReachability` | Mutation | `(importId: String!): ImportReachabilityResult!` | Backend best-effort probe; persists `customMetadata.reachability` only |
 | `publishImportToGateway` | Mutation | `(importId: String!): GatewayPublicationResult!` | MCP-only; gated on `attested` + `reachable`; creates an `mcpServer` gateway target; record STAYS DRAFT |
@@ -645,8 +645,9 @@ The same value goes on every role of that organisation (invoke, analysis, discov
 | Activation analysis role (`assumeAnalysisRoleClient`) | the record's organisation; legacy rule below |
 | `testImportedAgent` / `probeAgentCandidate` with a cross-account `invocationRoleArn` | the caller's organisation; a supplied `invocationExternalId` is rejected |
 | `importAgent` with a cross-account `invocationRoleArn` | must resolve (fail closed) before the record is written; a supplied id is rejected |
+| `discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3` with a `discoveryRoleArn` | the caller's organisation (`Hop` = `import-discover`, `import-describe`, `import-propose`); a supplied `discoveryExternalId` is rejected, with or without a role |
 
-Not covered yet: discovery and describe with a `discoveryRoleArn` (`discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3`) still take an operator-supplied `discoveryExternalId`. They run before any record exists and are a follow-up slice.
+The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` argument is kept in the GraphQL schema so existing clients still validate, but any non-empty value fails with `external id is minted by the platform`. Add the organisation's id to the discovery role's trust policy before using it.
 
 **Fail closed.** If the organisation does not exist (or its name was deleted), or no id has been issued, the hop throws and nothing is assumed. The lookup is cached for 60 seconds.
 
@@ -783,6 +784,12 @@ Network reachability is the largest hidden cost, and it is handled honestly. The
 - Capability source: Tier 0 — the Registry manifest may already be present.
 - Invocation: `AGENTCORE_RUNTIME` via `bedrock-agentcore` `InvokeAgentRuntime`. This is the path already wired in `agent-message-handler`.
 - Gotchas: an AgentCore agent imported from another account is still external — `ownership = 'external'` applies even though the substrate is the same one Citadel uses natively.
+- Invoke identity: the adapter never reaches a runtime as the platform on a tenant's say-so. `importAgent` applies these rules (`utils/agentcore-runtime-identity.ts`; the descriptor rules live in `validateAgentCoreRuntimeIdentity`, `lambda/agent-config-resolver.ts`):
+  - `invocation.target` must be a runtime ARN (`arn:<partition>:bedrock-agentcore:<region>:<account>:runtime/<id>`).
+  - A non-admin must supply a cross-account `invocationRoleArn` whose account equals the runtime ARN's account. The ARN's region must equal the role ARN's region when it carries one (IAM role ARNs normally do not) or the deployment region.
+  - An admin may import a runtime in the platform account (`ACCOUNT_ID`) without a role. That import, and only that one, stamps `invocation.platformTargetApproval` (`target`, `approvedBy`, `approvedAt`) on the record. The marker is server-stamped: a client-supplied one is rejected, a replace re-derives it, and the admin `testImportedAgent` / `probeAgentCandidate` paths stamp it on their transient descriptor.
+  - At invoke time the adapter uses vended invoke-role credentials, or the platform identity when the marker is valid for exactly the record's current target and that target is in the platform account, and otherwise refuses.
+  - **Legacy records.** A record imported before the marker has neither vended credentials nor a marker. It keeps invoking, and each use emits the `AgentCoreRuntimeLegacyPlatformInvoke` metric (namespace `Citadel/Authz`, dimension `Protocol`), until the `AGENTCORE_RUNTIME_LEGACY_CUTOFF` environment variable (ISO date, set with `-c agentcoreRuntimeLegacyCutoff=<date>` at deploy; unset by default) is in the past. After that the invoke refuses and says to re-import. A marker that is present but does not match the record's target is refused regardless of the cutoff. An unparseable cutoff fails the deploy (and is treated as unset at runtime, with a warning). To migrate a record, re-import it: with an invoke role in the runtime's account, or, for a platform runtime, as an admin.
 
 ### Bedrock Agents (classic)
 
@@ -892,7 +899,7 @@ The wizard ships as `frontend/src/components/ImportAgentWizard.tsx` (mirroring `
 └──────────┘     └──────────┘     └──────────┘     └──────────┘     └──────────┘
 ```
 
-1. Choose source: account tag scan (`SCAN`, with optional region/tagKey/tagValue and an optional cross-account read-only `discoveryRoleArn` + `discoveryExternalId`), paste an ARN/endpoint (`PASTE`), or upload a manifest (`MANIFEST`).
+1. Choose source: account tag scan (`SCAN`, with optional region/tagKey/tagValue and an optional cross-account read-only `discoveryRoleArn`; Citadel presents the organisation's external id), paste an ARN/endpoint (`PASTE`), or upload a manifest (`MANIFEST`).
 2. Select candidates: multi-select from the discovered list (scan mode) or confirm the single pasted reference. Selecting several drives a batch DRAFT import.
 3. Review/edit the inferred descriptor: name, categories, schemas, skills — annotated with `high`/`medium`/`low` confidence badges; low-confidence/thin descriptors surface the Tier-3 propose option.
 4. Configure invocation + test: protocol, target, auth mode (`NONE`/`SIGV4`/`API_KEY`/`BEARER`/`OAUTH2`/`COGNITO`), optional custom API-key header, a transient secret, sync/async mode, and optional cross-account `invocationRoleArn`/`analysisRoleArn` (the external id is the organisation's; the wizard's external-id input is replaced by a read-only value in the follow-up UI slice), then a pre-activation **test-invoke** (`testImportedAgent`) that actually reaches the target and returns a sanitized result without persisting anything.

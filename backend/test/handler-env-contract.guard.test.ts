@@ -588,6 +588,10 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
     // (CDK context externalIdLegacyCutoff); unset means no cutoff.
     "EXTERNAL_ID_LEGACY_CUTOFF",
+    // utils/agentcore-runtime-identity.ts is imported for the import-time
+    // identity rules; only the invoke-time gate (agent-message-handler,
+    // agent-import-resolver) reads AGENTCORE_RUNTIME_LEGACY_CUTOFF.
+    "AGENTCORE_RUNTIME_LEGACY_CUTOFF",
   ]),
   "tool-config-resolver": new Set([
     "AWS_REGION",
@@ -612,6 +616,11 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // utils/external-id.ts: EXTERNAL_ID_LEGACY_CUTOFF is an optional ISO date
     // (CDK context externalIdLegacyCutoff); unset means no cutoff.
     "EXTERNAL_ID_LEGACY_CUTOFF",
+    // utils/agentcore-runtime-identity.ts: AGENTCORE_RUNTIME_LEGACY_CUTOFF is
+    // an optional ISO date (CDK context agentcoreRuntimeLegacyCutoff); unset
+    // keeps records that predate the platform-target approval invoking, and
+    // every such invoke is counted by a metric.
+    "AGENTCORE_RUNTIME_LEGACY_CUTOFF",
   ]),
   // seed-eval-suites/index.ts and organization-resolver.ts both import
   // "../types" (a barrel module). types/index.ts re-exports TYPES ONLY
