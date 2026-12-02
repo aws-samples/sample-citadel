@@ -15,7 +15,7 @@ interface FabricationEventDetail {
   orgId?: string;
 }
 
-const publishFabricationEventMutation = `
+export const publishFabricationEventMutation = `
   mutation PublishFabricationEvent($input: FabricationEventInput!) {
     publishFabricationEvent(input: $input) {
       type

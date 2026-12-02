@@ -745,16 +745,33 @@ export class ProjectsStack extends cdk.Stack {
       chatterSubscriptionAuthorizerFunction,
     );
 
-    // CIT-463: register an invalidation filter on the caller's sub alongside
-    // the default passthrough response, so invalidateUserSubscriptions
-    // (below) can force-close this subscription when membership changes.
-    // AWS documents an invalidation filter alongside an explicit
-    // setSubscriptionFilter. It does NOT state that the implicit orgId
-    // argument filter stays active when only an invalidation filter is set,
-    // so no explicit subscription filter is added here (it could change
-    // delivery) and the dev-env smoke test must confirm tenancy still holds:
-    // publish for org B and assert an org A subscriber receives nothing.
+    // Subscription.onChatter response template: an explicit enhanced data
+    // filter on orgId, then the CIT-463 invalidation filter, then the
+    // passthrough result.
+    //
+    // Data filter: AppSync's implicit argument filter on orgId is the only
+    // thing that scoped this stream to one organisation before, and AWS does
+    // not document it as a tenancy control. setSubscriptionFilter states the
+    // isolation in the template. orgId is a field of AgentChatterMessage and
+    // is selected by the publishChatter mutation in
+    // src/lambda/chatter-publisher.ts (guarded by
+    // subscription-publisher-selection-sets.test.ts); an enhanced filter can
+    // only match fields that are in the mutation result.
+    //
+    // Invalidation filter (CIT-463): registers the caller's sub so
+    // invalidateUserSubscriptions (below) can force-close this subscription
+    // when membership changes. AWS documents it alongside an explicit
+    // setSubscriptionFilter.
     const ON_CHATTER_RESPONSE_MAPPING = `
+$extensions.setSubscriptionFilter({
+  "filterGroup": [{
+    "filters": [{
+      "fieldName": "orgId",
+      "operator": "eq",
+      "value": $ctx.args.orgId
+    }]
+  }]
+})
 $extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
   "userSub": { "eq": $ctx.identity.sub }
 }))
