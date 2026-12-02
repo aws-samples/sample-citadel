@@ -728,6 +728,39 @@ def _load_execution(execution_id: str) -> dict:
     return resp.get('Item', {})
 
 
+# Terminal execution statuses are ABSORBING: once an execution is completed,
+# failed or cancelled it never changes status again. A late node completion, a
+# duplicate delivery, or a handler acting on a stale read must not turn it back
+# into running (Continuum 01a22962c92271). Every execution-level status write
+# below carries a ConditionExpression built from ``_status_guard`` so the table
+# enforces this, not only the earlier read.
+TERMINAL_EXECUTION_STATUSES = ('completed', 'failed', 'cancelled')
+
+
+def _status_guard(
+    blocked: tuple[str, ...] = TERMINAL_EXECUTION_STATUSES,
+) -> tuple[str, dict]:
+    """Return ``(condition, values)`` refusing a write while the execution's
+    ``status`` is any of ``blocked``.
+
+    The condition is a flat ``AND`` chain, so it composes with another clause
+    by ``AND`` alone; wrap it in parentheses before combining it with ``OR``.
+    It references the ``#status`` alias, which the caller must map
+    to ``'status'`` in its ``ExpressionAttributeNames`` (DynamoDB rejects an
+    unused alias, so only call this where ``#status`` is declared and used).
+    Value placeholders are ``:blocked0``, ``:blocked1``, ... and are merged into
+    the caller's ``ExpressionAttributeValues``.
+    """
+    values = {f':blocked{i}': status for i, status in enumerate(blocked)}
+    condition = ' AND '.join(f'#status <> {key}' for key in values)
+    return condition, values
+
+
+def _is_conditional_check_failed(exc: ClientError) -> bool:
+    """True when ``exc`` is DynamoDB refusing a conditional write."""
+    return exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
+
+
 def _parse_definition(workflow: dict) -> dict:
     """Parse the workflow definition JSON string."""
     defn = workflow.get('definition', '{}')
@@ -763,12 +796,32 @@ def start_execution(execution_id: str, workflow_id: str) -> None:
 
     # Update execution status to running
     now = _now_iso()
-    _executions_table.update_item(
-        Key={'executionId': execution_id},
-        UpdateExpression='SET #status = :status, #startedAt = :startedAt',
-        ExpressionAttributeNames={'#status': 'status', '#startedAt': 'startedAt'},
-        ExpressionAttributeValues={':status': 'running', ':startedAt': now},
-    )
+    _not_terminal, _not_terminal_values = _status_guard()
+    try:
+        _executions_table.update_item(
+            Key={'executionId': execution_id},
+            UpdateExpression='SET #status = :status, #startedAt = :startedAt',
+            ConditionExpression=_not_terminal,
+            ExpressionAttributeNames={'#status': 'status', '#startedAt': 'startedAt'},
+            ExpressionAttributeValues={
+                ':status': 'running', ':startedAt': now, **_not_terminal_values,
+            },
+        )
+    except ClientError as exc:
+        if _is_conditional_check_failed(exc):
+            # The execution reached a terminal state after the read above
+            # (e.g. cancelled before it started): do not revive it.
+            _log_event(
+                'execution_start_refused',
+                executionId=execution_id, workflowId=workflow_id,
+                reason='terminal_execution',
+            )
+            return
+        _logger.error(
+            'start_execution: running write failed for execution=%s: %s',
+            execution_id, exc,
+        )
+        raise
 
     # Publish workflow.started event. run_id kwarg is omitted entirely
     # (not passed as None) when the execution row carries no runId, so a
@@ -800,20 +853,36 @@ def start_execution(execution_id: str, workflow_id: str) -> None:
         try:
             execution_input = json.loads(raw_input) if isinstance(raw_input, str) else raw_input
         except (json.JSONDecodeError, TypeError) as exc:
-            _executions_table.update_item(
-                Key={'executionId': execution_id},
-                UpdateExpression='SET #status = :status, #error = :error, #completedAt = :completedAt',
-                ExpressionAttributeNames={
-                    '#status': 'status',
-                    '#error': 'error',
-                    '#completedAt': 'completedAt',
-                },
-                ExpressionAttributeValues={
-                    ':status': 'failed',
-                    ':error': f'Invalid execution input JSON: {exc}',
-                    ':completedAt': _now_iso(),
-                },
-            )
+            try:
+                _executions_table.update_item(
+                    Key={'executionId': execution_id},
+                    UpdateExpression='SET #status = :status, #error = :error, #completedAt = :completedAt',
+                    ConditionExpression=_not_terminal,
+                    ExpressionAttributeNames={
+                        '#status': 'status',
+                        '#error': 'error',
+                        '#completedAt': 'completedAt',
+                    },
+                    ExpressionAttributeValues={
+                        ':status': 'failed',
+                        ':error': f'Invalid execution input JSON: {exc}',
+                        ':completedAt': _now_iso(),
+                        **_not_terminal_values,
+                    },
+                )
+            except ClientError as write_exc:
+                if not _is_conditional_check_failed(write_exc):
+                    _logger.error(
+                        'start_execution: invalid-input failure write failed for '
+                        'execution=%s: %s', execution_id, write_exc,
+                    )
+                    raise
+                _log_event(
+                    'execution_start_refused',
+                    executionId=execution_id, workflowId=workflow_id,
+                    reason='terminal_execution',
+                )
+                return
             _log_event(
                 'execution_input_invalid',
                 executionId=execution_id,
@@ -1197,6 +1266,11 @@ def invoke_node(
     # completion-advance, resume, or watchdog reconcile) drives it — replacing
     # the previous unconditional SET, which let both racing dispatchers send
     # (latent double-dispatch of convergence nodes).
+    #
+    # The same write also refuses to dispatch into a terminal execution: a
+    # caller holding a stale row (a late completion racing a failure or a
+    # cancel) must not start another agent in an execution that has ended.
+    _not_terminal, _not_terminal_values = _status_guard()
     try:
         _dispatch_write = _executions_table.update_item(
             Key={'executionId': execution_id},
@@ -1205,7 +1279,7 @@ def invoke_node(
                 'nodeResults.#nid.#startedAt = :startedAt '
                 'ADD nodeResults.#nid.#gen :one'
             ),
-            ConditionExpression='nodeResults.#nid.#status = :pending',
+            ConditionExpression=f'nodeResults.#nid.#status = :pending AND {_not_terminal}',
             ExpressionAttributeNames={
                 '#nid': node_id,
                 '#status': 'status',
@@ -1226,14 +1300,16 @@ def invoke_node(
                 ':startedAt': now,
                 ':pending': 'pending',
                 ':one': 1,
+                **_not_terminal_values,
             },
             ReturnValues='UPDATED_NEW',
         )
     except ClientError as exc:
         if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
-            # Another dispatcher already moved this node out of 'pending' —
-            # dispatch is exactly-once, so skip the node.started event and the
-            # SQS send entirely. Not an error: this is the guard doing its job.
+            # Another dispatcher already moved this node out of 'pending', or
+            # the execution is terminal — dispatch is exactly-once, so skip the
+            # node.started event and the SQS send entirely. Not an error: this
+            # is the guard doing its job.
             _log_event(
                 'node_dispatch_skipped_not_pending',
                 executionId=execution_id,
@@ -1368,6 +1444,21 @@ def handle_node_completion(
     """
     execution = _load_execution(execution_id)
     if not execution:
+        return
+
+    # Terminal states are absorbing. A completion that arrives after the
+    # execution has completed, failed or been cancelled (a slow worker, or a
+    # duplicate delivery) is dropped: advancing would run schedule_frontier,
+    # which would dispatch more agents into an ended execution. One structured
+    # line records the drop; nothing is written.
+    if execution.get('status') in TERMINAL_EXECUTION_STATUSES:
+        _log_event(
+            'node_completion_dropped_terminal_execution',
+            executionId=execution_id,
+            workflowId=execution.get('workflowId', ''),
+            nodeId=node_id,
+            status=execution.get('status'),
+        )
         return
 
     workflow = _load_workflow_for_execution(execution)
@@ -1635,6 +1726,19 @@ def schedule_frontier(execution, workflow, *, default_input=None) -> list:
     """
     execution_id = execution['executionId']
     workflow_id = execution.get('workflowId', '')
+
+    # Terminal states are absorbing: never dispatch into, or write the status
+    # of, an execution that has ended. This guards the row the caller passed;
+    # the conditioned writes below guard against it going stale mid-call.
+    if execution.get('status') in TERMINAL_EXECUTION_STATUSES:
+        _log_event(
+            'schedule_frontier_skipped_terminal_execution',
+            executionId=execution_id,
+            workflowId=workflow_id,
+            status=execution.get('status'),
+        )
+        return []
+
     definition = _parse_definition(workflow)
     nodes = definition.get('nodes', [])
     edges = definition.get('edges', [])
@@ -1732,14 +1836,17 @@ def schedule_frontier(execution, workflow, *, default_input=None) -> list:
         else:
             # Ensure the execution stays running — never regresses to
             # pending between node dispatches.  The conditional write
-            # is a no-op when the status is already 'running'.
+            # is a no-op when the status is already 'running', and is refused
+            # when the execution is terminal (a late completion must not turn
+            # a failed or cancelled execution back into running).
+            _not_terminal, _not_terminal_values = _status_guard()
             try:
                 _executions_table.update_item(
                     Key={'executionId': execution_id},
                     UpdateExpression='SET #status = :running',
-                    ConditionExpression='#status <> :running',
+                    ConditionExpression=f'#status <> :running AND {_not_terminal}',
                     ExpressionAttributeNames={'#status': 'status'},
-                    ExpressionAttributeValues={':running': 'running'},
+                    ExpressionAttributeValues={':running': 'running', **_not_terminal_values},
                 )
             except ClientError as exc:
                 if exc.response.get('Error', {}).get('Code') != 'ConditionalCheckFailedException':
@@ -1838,6 +1945,9 @@ def approve_execution(
     if not _has_other_undecided:
         _remove_clause += ', #pendingApproval'
 
+    # Terminal executions are absorbing: this write sets the execution status
+    # to running, so it must not run against a completed/failed/cancelled row.
+    _not_terminal, _not_terminal_values = _status_guard()
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
@@ -1856,7 +1966,8 @@ def approve_execution(
                 'AND #orgId = :org '
                 'AND (attribute_not_exists(approvalRequests.#nid.#decision) '
                 'OR approvalRequests.#nid.#decision = :undecided '
-                'OR approvalRequests.#nid.#decision = :decision)'
+                'OR approvalRequests.#nid.#decision = :decision) '
+                f'AND {_not_terminal}'
             ),
             ExpressionAttributeNames={
                 '#nid': node_id,
@@ -1882,6 +1993,7 @@ def approve_execution(
                 ':undecided': None,
                 ':running': 'running',
                 ':pausedSeconds': _new_paused_seconds,
+                **_not_terminal_values,
             },
         )
     except ClientError as exc:
@@ -2044,16 +2156,47 @@ def _approve_execution_scoped(
 
     update_expr = 'SET ' + ', '.join(set_parts) + ' REMOVE ' + ', '.join(remove_parts)
 
+    # The checks above ran on an earlier read. Re-assert them in the write so a
+    # decision, a token rotation, a cancel, or a node that moved on in between
+    # makes this a refusal instead of a blind overwrite (Continuum
+    # 01a22962c9607b): the execution is not terminal, the token and org still
+    # match, the request is still undecided (or already approved: idempotent
+    # retry), and every node we are about to flip is still awaiting approval.
+    _not_terminal, _not_terminal_values = _status_guard()
+    names.update({'#orgId': 'orgId', '#resumeToken': 'resumeToken'})
+    values.update({
+        ':org': org_id,
+        ':token': resume_token,
+        ':undecided': None,
+        ':awaiting': AWAITING_APPROVAL,
+        **_not_terminal_values,
+    })
+    conditions = [
+        _not_terminal,
+        '#orgId = :org',
+        '#ar.#sentinel.#resumeToken = :token',
+        '(attribute_not_exists(#ar.#sentinel.#decision) '
+        'OR #ar.#sentinel.#decision = :undecided '
+        'OR #ar.#sentinel.#decision = :approved)',
+    ]
+    for i in range(len(still_parked)):
+        conditions.append(f'nodeResults.#sn{i}.#status = :awaiting')
+
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
             UpdateExpression=update_expr,
+            ConditionExpression=' AND '.join(conditions),
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
         )
     except ClientError as exc:
-        if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
-            _log_event('approve_execution_noop', executionId=execution_id, nodeId=EXECUTION_SENTINEL)
+        if _is_conditional_check_failed(exc):
+            _log_event(
+                'approve_execution_noop',
+                executionId=execution_id, nodeId=EXECUTION_SENTINEL,
+                reason='condition_failed',
+            )
             return False
         _logger.error(
             '_approve_execution_scoped: write failed for execution=%s: %s',
@@ -2146,6 +2289,9 @@ def deny_execution(
     if not _has_other_undecided:
         _remove_clause += ', #pendingApproval'
 
+    # A denial fails the node and so the execution: refuse it on an execution
+    # that has already ended.
+    _not_terminal, _not_terminal_values = _status_guard()
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
@@ -2162,7 +2308,8 @@ def deny_execution(
                 'AND #orgId = :org '
                 'AND (attribute_not_exists(approvalRequests.#nid.#decision) '
                 'OR approvalRequests.#nid.#decision = :undecided '
-                'OR approvalRequests.#nid.#decision = :decision)'
+                'OR approvalRequests.#nid.#decision = :decision) '
+                f'AND {_not_terminal}'
             ),
             ExpressionAttributeNames={
                 '#nid': node_id,
@@ -2186,6 +2333,7 @@ def deny_execution(
                 ':org': org_id,
                 ':undecided': None,
                 ':pausedSeconds': _new_paused_seconds,
+                **_not_terminal_values,
             },
         )
     except ClientError as exc:
@@ -2299,6 +2447,11 @@ def _deny_execution_scoped(
     if not _has_other_undecided:
         remove_parts.append('#pendingApproval')
 
+    # The checks above ran on an earlier read. Re-assert them in the write: a
+    # concurrent approve or deny, a token rotation, or the execution ending in
+    # between makes this a refusal (no node is failed, no event is published)
+    # instead of overwriting the other decision (Continuum 01a22962c9607b).
+    _not_terminal, _not_terminal_values = _status_guard()
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
@@ -2308,6 +2461,13 @@ def _deny_execution_scoped(
                 '#ar.#sentinel.#decision = :denied, '
                 '#pausedSeconds = :pausedSeconds '
                 'REMOVE ' + ', '.join(remove_parts)
+            ),
+            ConditionExpression=(
+                f'{_not_terminal} '
+                'AND #orgId = :org '
+                'AND #ar.#sentinel.#resumeToken = :token '
+                'AND (attribute_not_exists(#ar.#sentinel.#decision) '
+                'OR #ar.#sentinel.#decision = :undecided)'
             ),
             ExpressionAttributeNames={
                 '#ar': 'approvalRequests',
@@ -2319,15 +2479,29 @@ def _deny_execution_scoped(
                 '#pausedAt': 'pausedAt',
                 '#pausedSeconds': 'pausedSeconds',
                 '#pendingApproval': 'pendingApproval',
+                '#status': 'status',
+                '#orgId': 'orgId',
+                '#resumeToken': 'resumeToken',
             },
             ExpressionAttributeValues={
                 ':decidedBy': decided_by,
                 ':decidedAt': now,
                 ':denied': 'denied',
                 ':pausedSeconds': _new_paused_seconds,
+                ':org': org_id,
+                ':token': resume_token,
+                ':undecided': None,
+                **_not_terminal_values,
             },
         )
     except ClientError as exc:
+        if _is_conditional_check_failed(exc):
+            _log_event(
+                'deny_execution_noop',
+                executionId=execution_id, nodeId=EXECUTION_SENTINEL,
+                reason='condition_failed',
+            )
+            return False
         _logger.error(
             '_deny_execution_scoped: write failed for execution=%s: %s',
             execution_id, exc,
@@ -2474,6 +2648,21 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
     if not execution:
         return
 
+    # Terminal states are absorbing: a failure arriving after the execution
+    # completed or was cancelled must not turn it into 'failed' or schedule a
+    # retry. (An execution that is already 'failed' still records a second
+    # parallel node's own failure below; the status write refuses only
+    # completed and cancelled.)
+    if execution.get('status') in ('completed', 'cancelled'):
+        _log_event(
+            'node_failure_dropped_terminal_execution',
+            executionId=execution_id,
+            workflowId=execution.get('workflowId', ''),
+            nodeId=node_id,
+            status=execution.get('status'),
+        )
+        return
+
     workflow = _load_workflow_for_execution(execution)
     if not workflow:
         return
@@ -2539,16 +2728,39 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
         backoff = calculate_backoff(retry_count, backoff_base, backoff_max)
         new_retry_count = retry_count + 1
 
-        _executions_table.update_item(
-            Key={'executionId': execution_id},
-            UpdateExpression='SET nodeResults.#nid.#rc = :rc, nodeResults.#nid.#status = :status',
-            ExpressionAttributeNames={
-                '#nid': node_id,
-                '#rc': 'retryCount',
-                '#status': 'status',
-            },
-            ExpressionAttributeValues={':rc': new_retry_count, ':status': 'pending'},
-        )
+        # Never schedule a retry into an execution that has ended since the
+        # read above (the node would be reset to pending with nothing left to
+        # dispatch it, and the retrying event would be a lie).
+        _not_terminal, _not_terminal_values = _status_guard()
+        try:
+            _executions_table.update_item(
+                Key={'executionId': execution_id},
+                UpdateExpression='SET nodeResults.#nid.#rc = :rc, nodeResults.#nid.#status = :status',
+                ConditionExpression=_not_terminal,
+                ExpressionAttributeNames={
+                    '#nid': node_id,
+                    '#rc': 'retryCount',
+                    '#status': 'status',
+                },
+                ExpressionAttributeValues={
+                    ':rc': new_retry_count, ':status': 'pending', **_not_terminal_values,
+                },
+            )
+        except ClientError as exc:
+            if _is_conditional_check_failed(exc):
+                _log_event(
+                    'node_failure_dropped_terminal_execution',
+                    executionId=execution_id,
+                    workflowId=execution.get('workflowId', ''),
+                    nodeId=node_id,
+                    reason='retry_refused',
+                )
+                return
+            _logger.error(
+                'handle_node_failure: retry write failed for execution=%s node=%s: %s',
+                execution_id, node_id, exc,
+            )
+            raise
 
         events.publish_node_retrying(
             execution_id=execution_id,
@@ -2579,22 +2791,44 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
         # crashing the handler on every retry and stranding the execution in
         # status=running. Both statuses ARE meant to persist; the alias was the
         # only defect.)
-        _executions_table.update_item(
-            Key={'executionId': execution_id},
-            UpdateExpression='SET nodeResults.#nid.#status = :nstatus, nodeResults.#nid.#error = :error, #status = :estatus, #failedAt = :failedAt',
-            ExpressionAttributeNames={
-                '#nid': node_id,
-                '#status': 'status',
-                '#failedAt': 'failedAt',
-                '#error': 'error',
-            },
-            ExpressionAttributeValues={
-                ':nstatus': 'failed',
-                ':error': error,
-                ':estatus': 'failed',
-                ':failedAt': now,
-            },
-        )
+        _not_completed_or_cancelled, _blocked_values = _status_guard(('completed', 'cancelled'))
+        try:
+            _executions_table.update_item(
+                Key={'executionId': execution_id},
+                UpdateExpression='SET nodeResults.#nid.#status = :nstatus, nodeResults.#nid.#error = :error, #status = :estatus, #failedAt = :failedAt',
+                ConditionExpression=_not_completed_or_cancelled,
+                ExpressionAttributeNames={
+                    '#nid': node_id,
+                    '#status': 'status',
+                    '#failedAt': 'failedAt',
+                    '#error': 'error',
+                },
+                ExpressionAttributeValues={
+                    ':nstatus': 'failed',
+                    ':error': error,
+                    ':estatus': 'failed',
+                    ':failedAt': now,
+                    **_blocked_values,
+                },
+            )
+        except ClientError as exc:
+            if _is_conditional_check_failed(exc):
+                # The execution completed or was cancelled after the read
+                # above. Do not flip it to failed, publish workflow.failed, or
+                # start a compensation unwind for it.
+                _log_event(
+                    'node_failure_dropped_terminal_execution',
+                    executionId=execution_id,
+                    workflowId=execution.get('workflowId', ''),
+                    nodeId=node_id,
+                    reason='failure_write_refused',
+                )
+                return
+            _logger.error(
+                'handle_node_failure: failure write failed for execution=%s node=%s: %s',
+                execution_id, node_id, exc,
+            )
+            raise
 
         # NOTE: workflow.node.failed is NOT re-emitted here. Like completion,
         # this handler is triggered BY that event (the worker is its sole
@@ -3150,9 +3384,17 @@ def cancel_execution(execution_id: str) -> None:
     """Cancel a running execution.
 
     1. Load execution from DynamoDB
-    2. Update execution status → cancelled
-    3. Mark all pending/running nodes as cancelled
+    2. Update execution status → cancelled, only while it is not already
+       terminal (conditional write); a lost race is a refusal: nothing is
+       written and no event is published
+    3. Mark the nodes still pending/running as cancelled (each write is
+       conditioned on that node's status, so a node that completed in between
+       keeps its result)
     4. Publish workflow.failed event with cancellation reason
+
+    The execution status is written FIRST so that, once cancelled, a late node
+    completion is dropped (terminal states are absorbing) instead of
+    dispatching more agents while the node writes are still in flight.
     """
     execution = _load_execution(execution_id)
     if not execution:
@@ -3161,23 +3403,63 @@ def cancel_execution(execution_id: str) -> None:
     now = _now_iso()
     node_results = execution.get('nodeResults', {})
 
-    # Mark all pending/running nodes as cancelled
+    # Update execution status to cancelled — the decision point. completed,
+    # failed and cancelled are absorbing, so the write is refused on any of
+    # them (cancelling a cancelled execution is an idempotent refusal and does
+    # not re-publish the event).
+    _not_terminal, _not_terminal_values = _status_guard()
+    try:
+        _executions_table.update_item(
+            Key={'executionId': execution_id},
+            UpdateExpression='SET #status = :status, #completedAt = :completedAt',
+            ConditionExpression=_not_terminal,
+            ExpressionAttributeNames={'#status': 'status', '#completedAt': 'completedAt'},
+            ExpressionAttributeValues={
+                ':status': 'cancelled', ':completedAt': now, **_not_terminal_values,
+            },
+        )
+    except ClientError as exc:
+        if _is_conditional_check_failed(exc):
+            _log_event(
+                'cancel_execution_refused',
+                executionId=execution_id,
+                workflowId=execution.get('workflowId', ''),
+                status=execution.get('status'),
+                reason='terminal_execution',
+            )
+            return
+        _logger.error(
+            'cancel_execution: status write failed for execution=%s: %s',
+            execution_id, exc,
+        )
+        raise
+
+    # Mark the nodes that are still pending/running as cancelled. Each write is
+    # conditioned on the node still being pending/running, so a node that
+    # completed after the read keeps its result.
     for nid, nr in node_results.items():
         if nr.get('status') in ('pending', 'running'):
-            _executions_table.update_item(
-                Key={'executionId': execution_id},
-                UpdateExpression='SET nodeResults.#nid.#status = :status',
-                ExpressionAttributeNames={'#nid': nid, '#status': 'status'},
-                ExpressionAttributeValues={':status': 'cancelled'},
-            )
-
-    # Update execution status to cancelled
-    _executions_table.update_item(
-        Key={'executionId': execution_id},
-        UpdateExpression='SET #status = :status, #completedAt = :completedAt',
-        ExpressionAttributeNames={'#status': 'status', '#completedAt': 'completedAt'},
-        ExpressionAttributeValues={':status': 'cancelled', ':completedAt': now},
-    )
+            try:
+                _executions_table.update_item(
+                    Key={'executionId': execution_id},
+                    UpdateExpression='SET nodeResults.#nid.#status = :status',
+                    ConditionExpression='nodeResults.#nid.#status IN (:pending, :running)',
+                    ExpressionAttributeNames={'#nid': nid, '#status': 'status'},
+                    ExpressionAttributeValues={
+                        ':status': 'cancelled', ':pending': 'pending', ':running': 'running',
+                    },
+                )
+            except ClientError as exc:
+                if not _is_conditional_check_failed(exc):
+                    _logger.error(
+                        'cancel_execution: node write failed for execution=%s node=%s: %s',
+                        execution_id, nid, exc,
+                    )
+                    raise
+                _log_event(
+                    'cancel_node_skipped_moved_on',
+                    executionId=execution_id, nodeId=nid,
+                )
 
     events.publish_workflow_failed(
         execution_id=execution_id,
@@ -3212,6 +3494,14 @@ def handle_pause_requested(
     ``schedule_frontier`` parks the next frontier when it materialises.
 
     When the feature flag is off the handler logs and returns (no-op).
+
+    The park writes are conditioned on what the decision above was based on:
+    the execution is not terminal, each node to park is still ``pending``
+    (a node dispatched since the read must not be parked), and the
+    ``__execution__`` request is still undecided (append) or absent / already
+    decided (create). A lost race is a refusal (``pause_requested_refused``
+    log, no event), never an exception; the ``pauseRequested`` marker stays, so
+    ``schedule_frontier`` still parks the next frontier.
     """
     if not APPROVAL_GATE_ENABLED:
         _logger.info(
@@ -3226,6 +3516,17 @@ def handle_pause_requested(
 
     workflow_id = execution.get('workflowId', '')
     node_results = execution.get('nodeResults', {})
+
+    # Terminal states are absorbing: nothing is left to pause.
+    if execution.get('status') in TERMINAL_EXECUTION_STATUSES:
+        _log_event(
+            'pause_requested_refused',
+            executionId=execution_id,
+            workflowId=workflow_id,
+            status=execution.get('status'),
+            reason='terminal_execution',
+        )
+        return
 
     pending_nodes = [
         nid for nid, nr in node_results.items()
@@ -3283,14 +3584,39 @@ def handle_pause_requested(
 
         update_expr = 'SET ' + ', '.join(set_parts) + ' REMOVE #pauseRequested'
 
+        # Append only while the request is still there and undecided, the
+        # execution is live, and every node we park is still pending.
+        _not_terminal, _not_terminal_values = _status_guard()
+        names['#decision'] = 'decision'
+        values[':undecided'] = None
+        values[':pending'] = 'pending'
+        values.update(_not_terminal_values)
+        conditions = [
+            _not_terminal,
+            '(attribute_not_exists(#ar.#sentinel.#decision) '
+            'OR #ar.#sentinel.#decision = :undecided)',
+        ]
+        conditions.extend(
+            f'nodeResults.#pn{i}.#status = :pending' for i in range(len(pending_nodes))
+        )
+
         try:
             _executions_table.update_item(
                 Key={'executionId': execution_id},
                 UpdateExpression=update_expr,
+                ConditionExpression=' AND '.join(conditions),
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
             )
         except ClientError as exc:
+            if _is_conditional_check_failed(exc):
+                _log_event(
+                    'pause_requested_refused',
+                    executionId=execution_id,
+                    workflowId=workflow_id,
+                    reason='condition_failed',
+                )
+                return
             _logger.error(
                 'handle_pause_requested: append write failed for '
                 'execution=%s: %s', execution_id, exc,
@@ -3344,24 +3670,65 @@ def handle_pause_requested(
 
         update_expr = 'SET ' + ', '.join(set_parts) + ' REMOVE #pauseRequested'
 
-        # Ensure approvalRequests map exists
+        _not_terminal, _not_terminal_values = _status_guard()
+
+        # Ensure approvalRequests map exists (not on a terminal execution).
         try:
             _executions_table.update_item(
                 Key={'executionId': execution_id},
                 UpdateExpression='SET approvalRequests = if_not_exists(approvalRequests, :emptyMap)',
-                ExpressionAttributeValues={':emptyMap': {}},
+                ConditionExpression=_not_terminal,
+                ExpressionAttributeNames={'#status': 'status'},
+                ExpressionAttributeValues={':emptyMap': {}, **_not_terminal_values},
             )
-        except ClientError:
-            pass
+        except ClientError as exc:
+            if _is_conditional_check_failed(exc):
+                _log_event(
+                    'pause_requested_refused',
+                    executionId=execution_id,
+                    workflowId=workflow_id,
+                    reason='terminal_execution',
+                )
+                return
+            _logger.error(
+                'handle_pause_requested: approvalRequests map write failed '
+                'for execution=%s: %s', execution_id, exc,
+            )
+            return
+
+        # Create a fresh request only while the execution is live, no
+        # undecided __execution__ request has appeared since the read, and
+        # every node we park is still pending.
+        names['#decision'] = 'decision'
+        values[':undecided'] = None
+        values[':pending'] = 'pending'
+        values.update(_not_terminal_values)
+        conditions = [
+            _not_terminal,
+            '(attribute_not_exists(#ar.#sentinel) '
+            'OR #ar.#sentinel.#decision <> :undecided)',
+        ]
+        conditions.extend(
+            f'nodeResults.#pn{i}.#status = :pending' for i in range(len(pending_nodes))
+        )
 
         try:
             _executions_table.update_item(
                 Key={'executionId': execution_id},
                 UpdateExpression=update_expr,
+                ConditionExpression=' AND '.join(conditions),
                 ExpressionAttributeNames=names,
                 ExpressionAttributeValues=values,
             )
         except ClientError as exc:
+            if _is_conditional_check_failed(exc):
+                _log_event(
+                    'pause_requested_refused',
+                    executionId=execution_id,
+                    workflowId=workflow_id,
+                    reason='condition_failed',
+                )
+                return
             _logger.error(
                 'handle_pause_requested: park write failed for '
                 'execution=%s: %s', execution_id, exc,
