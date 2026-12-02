@@ -987,7 +987,7 @@ export const REMOVAL_ALLOWLIST: AllowlistEntry[] = [
   {
     logicalId: "AgenticAIApiFabricationEventLambdaDataSourceCE69D09B",
     justification:
-      "DataSource for moved publishFabricationEvent resolver; recreated as FabricationEventLambdaDataSource in CitadelRegistryStack.",
+      "DataSource for moved publishFabricationEvent resolver; replaced in CitadelRegistryStack by the NONE-type FabricationEventNoneDataSource (CIT-515).",
   },
   {
     logicalId:
@@ -1363,10 +1363,16 @@ const MOVED_RESOLVERS_DEV: MovedResolverMapping[] = [
     fieldKey: "Query.getFabricatorQueue",
     satelliteStackName: "citadel-registry-dev",
   },
-  {
-    fieldKey: "Mutation.publishFabricationEvent",
-    satelliteStackName: "citadel-registry-dev",
-  },
+  // Mutation.publishFabricationEvent is deliberately NOT listed (CIT-515):
+  // it moved to citadel-registry-dev with the rest of this group, but its
+  // data source then changed from the EventBridge-target Lambda (which
+  // returned void when AppSync invoked it, so the mutation result was null
+  // and onFabricationEvent subscribers received nothing) to a NONE-type
+  // echo, FabricationEventNoneDataSource. Rail 7 compares moved resolvers
+  // byte-for-byte with the baseline, so a deliberate behaviour fix cannot be
+  // listed here. Rail 3 still pins that the field exists in exactly one
+  // stack, and registry-stack.test.ts pins the NONE data source and the
+  // echo templates.
   { fieldKey: "Query.getApp", satelliteStackName: "citadel-registry-dev" },
   { fieldKey: "Query.listApps", satelliteStackName: "citadel-registry-dev" },
   {
