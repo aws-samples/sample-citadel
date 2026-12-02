@@ -20,6 +20,13 @@ jest.mock("../../utils/project-access", () => ({
   ProjectAccessDeniedError: class ProjectAccessDeniedError extends Error {},
 }));
 
+// The role gate has its own suites (utils/__tests__/write-gate.test.ts and the
+// *-role-gate*.test.ts files). With no ROLE_GATE_PARAMETER the gate now fails
+// closed to strict, so this suite stubs it and tests only resolver behaviour.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../document-upload-resolver";
 
 type HandlerEvent = Parameters<typeof handler>[0];

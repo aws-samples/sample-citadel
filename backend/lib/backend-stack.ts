@@ -8,6 +8,7 @@ import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as cr from "aws-cdk-lib/custom-resources";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
 import * as cw_actions from "aws-cdk-lib/aws-cloudwatch-actions";
 import * as sns from "aws-cdk-lib/aws-sns";
@@ -1186,19 +1187,45 @@ export class BackendStack extends cdk.Stack {
     // (backend-stack-split phase 2, decision 30e6d067).
 
     // Role-gate enforcement mode for project / workflow / tool writes
-    // (utils/write-gate.ts). Seeded at 'shadow': denials are logged and
-    // counted but the write proceeds. An operator moves it to 'strict' once
-    // the RoleGateDenied metric shows no legitimate callers being denied.
-    // Consumers (this stack's workflow and tool-config resolvers, and the
-    // projects stack's project resolver) reference it by deterministic name.
+    // (utils/write-gate.ts). Seeded at 'shadow' ONLY WHEN ABSENT (decision
+    // 78894f36): a Create-only custom resource calls ssm:PutParameter with
+    // Overwrite=false and tolerates ParameterAlreadyExists, and defines no
+    // Update or Delete call. The template deliberately holds no
+    // AWS::SSM::Parameter for it, because CloudFormation reapplies a managed
+    // parameter's full property set (Value included) on any property change
+    // and would silently revert an operator's `strict`. The operator flips the
+    // mode with `aws ssm put-parameter --overwrite` (docs/RUNBOOKS.md,
+    // "Role gate: flip to strict"). An unreadable parameter reads as strict
+    // (utils/role-gate-mode.ts), so the seed matters for new environments only.
+    // Consumers (this stack's workflow, tool-config and execution resolvers,
+    // and the projects stack's project resolver) reference it by
+    // deterministic name.
     const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
-    new ssm.StringParameter(this, "RoleGateModeParam", {
-      parameterName: roleGateParameterName,
-      stringValue: "shadow",
-      description:
-        "Role-gate enforcement mode for project, workflow and tool writes: permissive | shadow | strict",
-    });
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
+    new cr.AwsCustomResource(this, "RoleGateModeSeed", {
+      onCreate: {
+        service: "SSM",
+        action: "putParameter",
+        parameters: {
+          Name: roleGateParameterName,
+          Value: "shadow",
+          Type: "String",
+          Overwrite: false,
+          Description:
+            "Role-gate enforcement mode for project, workflow and tool writes: permissive | shadow | strict",
+        },
+        physicalResourceId: cr.PhysicalResourceId.of(roleGateParameterName),
+        ignoreErrorCodesMatching: "ParameterAlreadyExists",
+      },
+      policy: cr.AwsCustomResourcePolicy.fromStatements([
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:PutParameter"],
+          resources: [roleGateParameterArn],
+        }),
+      ]),
+      installLatestAwsSdk: false,
+    });
 
     // Live-membership enforcement mode for privileged resolvers
     // (utils/live-authz.ts, CIT-463). A SEPARATE parameter from the role gate

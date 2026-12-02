@@ -18,6 +18,13 @@
  * with ZERO DynamoDB writes/deletes recorded; same-org succeeds; fail closed
  * on absent identity, unresolvable org, missing row, row without orgId.
  */
+// The role gate has its own suites (utils/__tests__/write-gate.test.ts and the
+// *-role-gate*.test.ts files). With no ROLE_GATE_PARAMETER the gate now fails
+// closed to strict, so this suite stubs it and tests only resolver behaviour.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import {
   DynamoDBDocumentClient,
   GetCommand,

@@ -1950,16 +1950,41 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "OrganizationLambdaDataSource; admin-only, same gate as " +
       "Query.organizationExternalId.",
   },
-  // Role gate enforcement-mode SSM parameter (utils/write-gate.ts). Owned by
-  // BackendStack and consumed by the workflow and tool-config resolvers
-  // there and by the project resolver in CitadelProjectsStack. Logical ID
-  // confirmed via a live `bash scripts/split-gates.sh dev` run.
+  // Role gate enforcement-mode seed (utils/write-gate.ts, decision 78894f36).
+  // The parameter /citadel/authz/role-gate/<env> is no longer a
+  // CloudFormation-managed AWS::SSM::Parameter (CFN reapplies a managed
+  // parameter's Value on any property change and would revert an operator's
+  // `strict`). BackendStack instead seeds it ONLY WHEN ABSENT through an
+  // AwsCustomResource (Create-only ssm:PutParameter, Overwrite=false,
+  // ParameterAlreadyExists ignored, no Update/Delete call). The parameter is
+  // consumed by the workflow, tool-config and execution resolvers here and by
+  // the project resolver in CitadelProjectsStack. Logical IDs confirmed via a
+  // live `bash scripts/split-gates.sh dev` run. The legacy
+  // RoleGateModeParamB1A0BC29 entry is gone: that resource was removed.
   {
-    logicalId: "RoleGateModeParamB1A0BC29",
+    logicalId: "RoleGateModeSeed5DFCDF9E",
     justification:
-      "Role-gate enforcement mode (permissive|shadow|strict) for project, " +
-      "workflow and tool writes; seeded at shadow. Additive SSM parameter, " +
-      "no existing resource changes.",
+      "Seed-if-absent custom resource for the role-gate mode parameter: " +
+      "Create-only PutParameter with Overwrite=false, so a deploy never " +
+      "changes an existing value. Additive.",
+  },
+  {
+    logicalId: "RoleGateModeSeedCustomResourcePolicy5D1925B1",
+    justification:
+      "Inline policy of the AwsCustomResource singleton role: " +
+      "ssm:PutParameter on the one role-gate parameter ARN, no wildcard.",
+  },
+  {
+    logicalId: "AWS679f53fac002430cb0da5b7982bd2287ServiceRoleC1EA0FF2",
+    justification:
+      "Service role of the CDK AwsCustomResource singleton Lambda that runs " +
+      "the role-gate seed. Framework-owned (nag-suppressed in bin/app.ts).",
+  },
+  {
+    logicalId: "AWS679f53fac002430cb0da5b7982bd22872D164C4C",
+    justification:
+      "CDK AwsCustomResource singleton Lambda that runs the role-gate seed. " +
+      "Framework-owned, no application code (nag-suppressed in bin/app.ts).",
   },
   // Live membership check enforcement-mode SSM parameter (CIT-463,
   // utils/live-membership-mode.ts). Separate from the role gate so the two

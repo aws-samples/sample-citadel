@@ -48,6 +48,10 @@ Telemetry
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 
+Procedures
+
+- [Role gate: flip to strict, roll back, carve-out and metrics](#role-gate-strict-flip)
+
 ## Shared Lambda error triage
 
 Several alarms below watch `AWS/Lambda Errors` for one function. Use this query in CloudWatch Logs Insights against the function's log group (`/aws/lambda/<function name>`; the function name is the `FunctionName` dimension on the alarm) and then return to the alarm's section:
@@ -749,3 +753,37 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 3. If drift is a billing lag artefact, wait one more window before changing anything; note it in the incident record.
 
 **Escalation.** Record the drift percentage, the unmatched models, and the catalog fix applied. The platform on-call engineer fixes the catalog; the cost owner decides whether published cost figures need correction.
+
+<a id="role-gate-strict-flip"></a>
+## Role gate: flip to strict, roll back, carve-out and metrics
+
+This is a procedure, not an alarm. It covers the SSM parameter `/citadel/authz/role-gate/<ENVIRONMENT>` that stages enforcement of the project, workflow, tool-config and execution write gate (`backend/src/utils/write-gate.ts`; model in [GOVERNANCE_POLICY_MODEL.md section 5.4](GOVERNANCE_POLICY_MODEL.md#54-role-gate-mode-write-authorization)). Values are `permissive`, `shadow` and `strict`. Only `strict` refuses a write; the other two log and count the denial and let the write proceed.
+
+**What a deploy does.** CDK seeds `shadow` only when the parameter is absent and never overwrites an existing value. A new environment starts in `shadow`. Changing the mode is an operator action with `aws ssm put-parameter`, recorded in the parameter history and CloudTrail. No code change or redeploy is needed.
+
+**Before the flip.**
+
+1. Read the current value: `aws ssm get-parameter --name /citadel/authz/role-gate/dev --query Parameter.Value --output text`.
+2. Check the would-block evidence over a window with real write traffic. In CloudWatch namespace `Citadel/Authz`, query `RoleGateDenied` for each `Kind` and `Field`. A denial counted on the plain `Kind, Field` series is one that strict will refuse. CloudWatch keeps `Kind, Field` and `Kind, Field, CarveOut` as separate series, so query both. Cross-check with a Logs Insights filter on `role_gate_denied` in the workflow, execution, tool-config, project and document-upload resolver log groups.
+3. Confirm `RoleGateModeUnresolved` is 0. A non-zero count means a gate could not read the parameter and is already acting as `strict` (see the metric section below).
+4. Treat zero denials as evidence only if the window contained gated writes. A quiet environment proves nothing.
+
+**Flip to strict.**
+
+```bash
+aws ssm put-parameter \
+  --name /citadel/authz/role-gate/dev \
+  --type String --value strict --overwrite
+```
+
+A warm Lambda container re-reads the parameter after its 300 second cache expires, and a cold container reads it at once, so allow up to 5 minutes. Confirm with `aws ssm get-parameter` and by checking that new `role_gate_denied` log lines carry `"mode":"strict"` and that refused writes return `UnauthorizedError` or `Access denied`.
+
+**Roll back.** Write the previous value with the same command and `--value shadow` (or `permissive`). It takes effect within 5 minutes. Rolling back by parameter needs SSM to be readable; while it is not, every gate reads `strict` (see below).
+
+**The org-level execution carve-out (CIT-473).** While the mode is `strict`, `startExecution`, `cancelExecution` and `resumeExecution` on an org-level workflow (no `appId`) stay in shadow. They need `registry:update`, which `developer` and `project_manager` lack, and strict would block them from the published org-level workflows until the permission model is decided. A carved-out denial writes the normal `role_gate_denied` log line with `"carveOut":"org_level_execution"` and `"enforced":false`, and counts `RoleGateDenied` with an added `CarveOut=org_level_execution` dimension; the call then proceeds. Every other operation, including app-bound executions, is enforced. To end the carve-out once the permission model is settled, empty `ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS` in `backend/src/utils/write-gate.ts` and deploy.
+
+**RoleGateModeUnresolved.** An unreadable parameter fails closed. A read error (`Reason=ssm_error`, including `ParameterNotFound` and `AccessDeniedException`), a missing or out-of-allowlist value (`Reason=invalid_value`) or an unset `ROLE_GATE_PARAMETER` (`Reason=not_configured`) makes the gate act as `strict` and emits `Citadel/Authz RoleGateModeUnresolved` with that reason plus one `role_gate_mode_unresolved` log line. The result is cached for 30 seconds before the next read, so a sustained fault produces about two points per minute per container, not one per call. Writes from roles without the permission are refused while it lasts (the carve-out still applies). To fix: restore the parameter (`put-parameter` with the intended value), or restore the Lambda role's `ssm:GetParameter` grant, or set `ROLE_GATE_PARAMETER`; the metric stops within one retry window. No alarm is attached to this metric, so check it during every flip.
+
+**Existing environments, first deploy of the seed-if-absent change.** Earlier templates managed the parameter as a CloudFormation `AWS::SSM::Parameter`. Removing that resource makes CloudFormation delete the parameter in the update's cleanup phase, after the seed step has found it present and skipped. Record the value before deploying (`aws ssm get-parameter ...`), and right after the deploy confirm the parameter exists; if it does not, recreate it with the recorded value (`aws ssm put-parameter --name ... --type String --value <recorded>`). Until then the gate reads `strict`, and warm containers keep their cached value for up to 5 minutes. New environments are not affected.
+
+**Stack deletion.** The seed has no delete call, so deleting the backend stack leaves the parameter in place. Delete it by hand if the environment is being retired.

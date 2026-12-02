@@ -3,8 +3,10 @@
  * resumeExecution) and the cancel status condition.
  *
  * Part 1 uses the REAL write-gate with the role-gate mode read from a mocked
- * SSM parameter: a read-only member (developer) is denied in strict and
- * logged-then-allowed in shadow; a writer (architect) succeeds.
+ * SSM parameter: a read-only member (developer) is denied in strict on an
+ * app-bound row and logged-then-allowed in shadow; a writer (architect)
+ * succeeds. An ORG-LEVEL row is carved out: under strict a read-only member is
+ * logged as a would-block and proceeds (CIT-473, write-gate.ts).
  * Part 2 pins that cancel never rewrites a terminal run and emits nothing.
  * Which row the gate receives is pinned in
  * execution-resolver-role-gate-wiring.test.ts.
@@ -35,6 +37,13 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 jest.mock("../../utils/emf", () => ({ emitMetrics: jest.fn() }));
+
+const getResourceMock = jest.fn();
+jest.mock("../../services/registry-service", () => ({
+  RegistryService: jest.fn().mockImplementation(() => ({
+    getResource: (...args: unknown[]) => getResourceMock(...args),
+  })),
+}));
 
 import { handler, __resetColdStartForTest } from "../execution-resolver";
 import { __resetRoleGateModeForTest } from "../../utils/role-gate-mode";
@@ -145,6 +154,16 @@ describe("execution-resolver role gate", () => {
     process.env.WORKFLOWS_TABLE = "citadel-workflows-test";
     process.env.EVENT_BUS_NAME = "citadel-agents-test";
     process.env.ROLE_GATE_PARAMETER = GATE_PARAM;
+    process.env.REGISTRY_ID = "reg-1";
+    getResourceMock.mockReset().mockResolvedValue({
+      recordId: "app-1",
+      customDescriptorContent: JSON.stringify({
+        manifest: {
+          orgId: "org-1",
+          access: { "user-123": { role: "viewer" } },
+        },
+      }),
+    });
     warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     jest.spyOn(console, "error").mockImplementation(() => undefined);
@@ -152,23 +171,43 @@ describe("execution-resolver role gate", () => {
 
   afterEach(() => {
     delete process.env.ROLE_GATE_PARAMETER;
+    delete process.env.REGISTRY_ID;
     jest.restoreAllMocks();
   });
 
   describe.each(FIELDS)("%s", (field, args) => {
-    test("strict: a read-only member is denied before any write or event", async () => {
+    test("strict: an app-bound read-only member is denied before any write or event", async () => {
       setMode("strict");
-      seedRows({});
+      seedRows({ workflow: { appId: "app-1" }, execution: { appId: "app-1" } });
       await expect(invoke(makeEvent(field, args, READ_ONLY))).rejects.toThrow(
-        /registry:update permission required/,
+        /requires editor role for app app-1/,
       );
       expect(sideEffects()).toBe(0);
       expect(deniedLogs(warn)).toEqual([
         expect.objectContaining({
           kind: "workflow",
           field,
+          reason: "app_role_insufficient",
+          mode: "strict",
+        }),
+      ]);
+    });
+
+    test("strict: an org-level read-only member is carved out, logged as a would-block, and proceeds", async () => {
+      setMode("strict");
+      seedRows({});
+      await expect(
+        invoke(makeEvent(field, args, READ_ONLY)),
+      ).resolves.toBeTruthy();
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
+      expect(deniedLogs(warn)).toEqual([
+        expect.objectContaining({
+          kind: "workflow",
+          field,
           reason: "missing_permission:registry:update",
           mode: "strict",
+          carveOut: "org_level_execution",
+          enforced: false,
         }),
       ]);
     });

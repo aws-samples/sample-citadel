@@ -115,18 +115,21 @@ describe("execution-resolver role gate wiring", () => {
     seed({ workflow: { appId: "app-9" } });
     await invoke(makeEvent("startExecution", START));
     expect(gateMock).toHaveBeenCalledWith("workflow", expect.anything(), {
-      action: "update",
+      action: "run",
       appId: "app-9",
     });
   });
 
-  test.each(["cancelExecution", "resumeExecution"])(
-    "%s gates against the execution's app",
-    async (field) => {
+  test.each([
+    ["cancelExecution", "cancel"],
+    ["resumeExecution", "resume"],
+  ])(
+    "%s gates against the execution's app with action %s",
+    async (field, action) => {
       seed({ execution: { appId: "app-4" } });
       await invoke(makeEvent(field, BY_ID));
       expect(gateMock).toHaveBeenCalledWith("workflow", expect.anything(), {
-        action: "update",
+        action,
         appId: "app-4",
       });
     },
@@ -138,7 +141,7 @@ describe("execution-resolver role gate wiring", () => {
       seed({ execution: { appId } });
       await invoke(makeEvent("cancelExecution", BY_ID));
       expect(gateMock).toHaveBeenCalledWith("workflow", expect.anything(), {
-        action: "update",
+        action: "cancel",
         appId: null,
       });
     },

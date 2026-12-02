@@ -432,15 +432,17 @@ async function listExecutions(
  * throws, shadow/permissive log and proceed. Running, cancelling and resuming
  * a workflow mutate the app's runtime state, so they take the same rule as a
  * workflow update: app editor (or admin) for an app-bound row, registry:update
- * for an org-level one. Placed at dispatch inside each write function, after
+ * for an org-level one. The action (run | cancel | resume) lets the gate keep
+ * org-level rows in shadow under strict (write-gate.ts, CIT-473 carve-out). Placed at dispatch inside each write function, after
  * the tenant check and before the first write or event.
  */
 async function gateExecutionWrite(
   event: ExecutionResolverEvent,
   appId: unknown,
+  action: "run" | "cancel" | "resume",
 ): Promise<void> {
   await assertWriteAllowed("workflow", event, {
-    action: "update",
+    action,
     appId:
       typeof appId === "string" && appId !== "" && appId !== "undefined"
         ? appId
@@ -486,7 +488,7 @@ async function startExecution(
   }
 
   // Role gate: after the tenant check, before the execution row is written.
-  await gateExecutionWrite(event, workflow.appId);
+  await gateExecutionWrite(event, workflow.appId, "run");
 
   if (workflow.status !== "PUBLISHED") {
     throw new Error("Only published workflows can be executed");
@@ -585,7 +587,7 @@ async function cancelExecution(
   }
 
   // 2. Role gate: after the tenant check, before the write.
-  await gateExecutionWrite(event, existing.appId);
+  await gateExecutionWrite(event, existing.appId, "cancel");
 
   // 3. Only a live run can be cancelled. A completed/failed/cancelled run is
   //    final (eval verdicts and workflow.failed consumers read it); refuse
@@ -658,7 +660,7 @@ async function resumeExecution(
   }
 
   // Role gate: after the tenant check, before any event is emitted.
-  await gateExecutionWrite(event, existing.appId);
+  await gateExecutionWrite(event, existing.appId, "resume");
 
   // 2. Reject terminal states (decision O5): completed/cancelled/failed are
   //    not resumable. No event emitted; return the row unchanged.
