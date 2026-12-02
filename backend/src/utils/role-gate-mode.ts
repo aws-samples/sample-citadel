@@ -3,22 +3,26 @@
  *
  * Reads the SSM parameter named by `ROLE_GATE_PARAMETER`
  * (`/citadel/authz/role-gate/<ENVIRONMENT>`), whose value is one of
- * 'permissive' | 'shadow' | 'strict'. This is deliberately NOT the
- * governance flag: the role gate is a new control that must observe before it
- * enforces, so an unresolved read falls back to the last-known-good value or
- * 'shadow' (never 'strict'). Strict applies only when the parameter says so.
+ * 'permissive' | 'shadow' | 'strict'. The role gate fails closed (decision
+ * f647f92d): a read error, a missing or out-of-allowlist value, or an unset
+ * `ROLE_GATE_PARAMETER` resolves to 'strict', whatever an earlier read
+ * returned, so a broken configuration path can never silently relax the gate.
+ * The seed value ('shadow') is written by CDK only when the parameter is
+ * absent, so a missing parameter is an operational fault, not a mode.
  *
  * Every unresolved read emits `RoleGateModeUnresolved` (namespace
  * `Citadel/Authz`, dimension `Reason` = ssm_error | invalid_value |
- * not_configured). Successful reads are cached for 300 s; an unresolved read
- * is retried after 30 s.
+ * not_configured) and one structured `role_gate_mode_unresolved` log line.
+ * Successful reads are cached for 300 s; an unresolved read is cached for 30 s
+ * and retried after that, never per call.
  */
 import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
 import { emitMetrics } from "./emf";
 
 export type RoleGateMode = "permissive" | "shadow" | "strict";
 
-export const DEFAULT_ROLE_GATE_MODE: RoleGateMode = "shadow";
+/** Mode used whenever the parameter cannot be resolved (fail closed). */
+export const UNRESOLVED_ROLE_GATE_MODE: RoleGateMode = "strict";
 export const ROLE_GATE_CACHE_TTL_SECONDS = 300;
 export const ROLE_GATE_FAILURE_RETRY_TTL_SECONDS = 30;
 export const ROLE_GATE_METRIC_NAMESPACE = "Citadel/Authz";
@@ -28,8 +32,6 @@ interface CacheEntry {
   mode: RoleGateMode;
   loadedAt: number;
   degraded: boolean;
-  /** Last value from a SUCCESSFUL read (never a fallback). */
-  good?: RoleGateMode;
 }
 
 const cache = new Map<string, CacheEntry>();
@@ -57,9 +59,9 @@ function emitUnresolved(reason: Reason): void {
 }
 
 async function refresh(name: string): Promise<CacheEntry> {
-  const previous = cache.get(name);
   let value: string | undefined;
   let failure: Reason | null = null;
+  let errorMessage: string | undefined;
 
   if (!name) {
     failure = "not_configured";
@@ -69,27 +71,31 @@ async function refresh(name: string): Promise<CacheEntry> {
       value = resp.Parameter?.Value;
       if (!isValidMode(value)) failure = "invalid_value";
     } catch (err) {
-      console.warn(`role-gate-mode: SSM read failed for "${name}":`, err);
+      errorMessage = err instanceof Error ? err.message : String(err);
       failure = "ssm_error";
     }
   }
 
   let entry: CacheEntry;
   if (!failure && isValidMode(value)) {
-    entry = {
-      mode: value,
-      loadedAt: Date.now(),
-      degraded: false,
-      good: value,
-    };
+    entry = { mode: value, loadedAt: Date.now(), degraded: false };
   } else {
-    const good = previous?.good;
-    const mode = good ?? DEFAULT_ROLE_GATE_MODE;
+    const reason: Reason = failure ?? "invalid_value";
     console.warn(
-      `role-gate-mode: mode unresolved (${failure}); using "${mode}" (${good ? "last-known-good" : "default"}).`,
+      JSON.stringify({
+        event: "role_gate_mode_unresolved",
+        reason,
+        parameter: name,
+        mode: UNRESOLVED_ROLE_GATE_MODE,
+        ...(errorMessage ? { error: errorMessage } : {}),
+      }),
     );
-    emitUnresolved(failure ?? "invalid_value");
-    entry = { mode, loadedAt: Date.now(), degraded: true, good };
+    emitUnresolved(reason);
+    entry = {
+      mode: UNRESOLVED_ROLE_GATE_MODE,
+      loadedAt: Date.now(),
+      degraded: true,
+    };
   }
   cache.set(name, entry);
   return entry;

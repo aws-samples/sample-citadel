@@ -27,7 +27,13 @@ jest.mock("../../services/registry-service", () => ({
   })),
 }));
 
-import { assertWriteAllowed, __resetWriteGateForTest } from "../write-gate";
+import {
+  assertWriteAllowed,
+  __resetWriteGateForTest,
+  ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS,
+  ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
+  type WriteAction,
+} from "../write-gate";
 import { __resetRoleGateModeForTest } from "../role-gate-mode";
 
 const ssmMock = mockClient(SSMClient);
@@ -309,12 +315,12 @@ describe("assertWriteAllowed", () => {
       expect(deniedMetrics()).toEqual([]);
     });
 
-    test("unresolved mode behaves as shadow and emits RoleGateModeUnresolved", async () => {
+    test("unresolved mode fails closed to strict and emits RoleGateModeUnresolved", async () => {
       ssmMock.reset();
       ssmMock.on(GetParameterCommand).rejects(new Error("ssm down"));
       await expect(
         assertWriteAllowed("tool", ev(["developer"]), { action: "create" }),
-      ).resolves.toBeUndefined();
+      ).rejects.toThrow("UnauthorizedError");
       const unresolved = emitMetricsMock.mock.calls
         .map((c) => c[0])
         .filter((o) =>
@@ -324,6 +330,144 @@ describe("assertWriteAllowed", () => {
         );
       expect(unresolved).toHaveLength(1);
       expect(deniedLogs(warn)).toHaveLength(1);
+      expect(deniedLogs(warn)[0].mode).toBe("strict");
+    });
+  });
+
+  describe("org-level execution carve-out", () => {
+    const CARVED: WriteAction[] = ["run", "cancel", "resume"];
+
+    test("the carve-out names exactly run, cancel and resume", () => {
+      expect([...ORG_LEVEL_EXECUTION_CARVE_OUT_ACTIONS].sort()).toEqual(
+        [...CARVED].sort(),
+      );
+    });
+
+    test.each(CARVED)(
+      "strict: an org-level %s by a developer proceeds as a would-block",
+      async (action) => {
+        await expect(
+          assertWriteAllowed("workflow", ev(["developer"], "startExecution"), {
+            action,
+            appId: null,
+          }),
+        ).resolves.toBeUndefined();
+        const logs = deniedLogs(warn);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toMatchObject({
+          event: "role_gate_denied",
+          kind: "workflow",
+          field: "startExecution",
+          reason: "missing_permission:registry:update",
+          mode: "strict",
+          carveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
+          enforced: false,
+        });
+      },
+    );
+
+    test("strict: the carved-out denial metric carries a CarveOut dimension", async () => {
+      await assertWriteAllowed(
+        "workflow",
+        ev(["project_manager"], "cancelExecution"),
+        { action: "cancel", appId: null },
+      );
+      const metrics = deniedMetrics();
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].dimensions).toEqual({
+        Kind: "workflow",
+        Field: "cancelExecution",
+        CarveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
+      });
+    });
+
+    test("strict: an app-bound run is still enforced", async () => {
+      getResourceMock.mockResolvedValue(
+        manifestRecord({
+          orgId: "org-1",
+          access: { "user-1": { role: "viewer" } },
+        }),
+      );
+      await expect(
+        assertWriteAllowed("workflow", ev(["developer"], "startExecution"), {
+          action: "run",
+          appId: "app-1",
+        }),
+      ).rejects.toThrow("requires editor role for app app-1");
+      expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
+      expect(deniedMetrics()[0].dimensions).toEqual({
+        Kind: "workflow",
+        Field: "startExecution",
+      });
+    });
+
+    test.each([
+      "create",
+      "import",
+      "update",
+      "delete",
+      "publish",
+    ] as WriteAction[])(
+      "strict: an org-level workflow %s is still enforced",
+      async (action) => {
+        await expect(
+          assertWriteAllowed("workflow", ev(["developer"], "updateWorkflow"), {
+            action,
+            appId: null,
+          }),
+        ).rejects.toThrow("UnauthorizedError");
+        expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
+      },
+    );
+
+    test("strict: project and tool writes are still enforced", async () => {
+      await expect(
+        assertWriteAllowed("tool", ev(["developer"]), { action: "update" }),
+      ).rejects.toThrow("UnauthorizedError");
+      await expect(
+        assertWriteAllowed("project", ev(["developer"]), { action: "create" }),
+      ).rejects.toThrow("UnauthorizedError");
+    });
+
+    test("strict: an authorized org-level run emits no denial", async () => {
+      await assertWriteAllowed("workflow", ev(["architect"]), {
+        action: "run",
+        appId: null,
+      });
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(deniedMetrics()).toEqual([]);
+    });
+
+    test("shadow: no CarveOut dimension, because the mode already proceeds", async () => {
+      setMode("shadow");
+      await assertWriteAllowed(
+        "workflow",
+        ev(["developer"], "startExecution"),
+        {
+          action: "run",
+          appId: null,
+        },
+      );
+      expect(deniedLogs(warn)[0].carveOut).toBeUndefined();
+      expect(deniedMetrics()[0].dimensions).toEqual({
+        Kind: "workflow",
+        Field: "startExecution",
+      });
+    });
+
+    test("an unresolved parameter reads as strict and the carve-out still holds", async () => {
+      ssmMock.reset();
+      ssmMock.on(GetParameterCommand).rejects(new Error("ssm down"));
+      await expect(
+        assertWriteAllowed("workflow", ev(["developer"], "resumeExecution"), {
+          action: "resume",
+          appId: null,
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)[0]).toMatchObject({
+        mode: "strict",
+        carveOut: ORG_LEVEL_EXECUTION_CARVE_OUT_LABEL,
+      });
     });
   });
 });

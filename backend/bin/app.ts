@@ -628,6 +628,11 @@ if (app.node.tryGetContext("nag") !== "false") {
       backendStack,
       `/${backendStack.stackName}/LogRetentionaae0aa3c5b4d4f87b02d85b201efdd8a`,
     ],
+    // Singleton Lambda behind AwsCustomResource (RoleGateModeSeed).
+    [
+      backendStack,
+      `/${backendStack.stackName}/AWS679f53fac002430cb0da5b7982bd2287`,
+    ],
     [
       servicesStack,
       `/${servicesStack.stackName}/Custom::CDKBucketDeployment8693BB64968944B69AAFB0CC9EB8756C`,

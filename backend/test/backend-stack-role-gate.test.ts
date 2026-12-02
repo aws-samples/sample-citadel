@@ -1,6 +1,9 @@
 /**
  * Role gate CDK wiring (utils/write-gate.ts, utils/role-gate-mode.ts):
- *   - BackendStack owns the enforcement-mode SSM parameter, seeded 'shadow'.
+ *   - BackendStack owns the enforcement-mode SSM parameter, seeded 'shadow'
+ *     ONLY when absent (a Create-only custom resource, PutParameter with
+ *     Overwrite=false). The template holds no AWS::SSM::Parameter for it, so a
+ *     deploy can never rewrite an operator's value (decision 78894f36).
  *   - The workflow and tool-config resolver functions get ROLE_GATE_PARAMETER
  *     (ENVIRONMENT kept), and ssm:GetParameter scoped to that one parameter.
  *   - The workflow resolver also gets REGISTRY_ID and a registry record read
@@ -86,14 +89,95 @@ function grantsRoleGateParameter(stmts: Json[]): boolean {
 }
 
 describe("role gate CDK wiring", () => {
-  test("creates the enforcement-mode parameter seeded at shadow", () => {
-    const param = Object.values(resources).find(
-      (r) =>
-        r.Type === "AWS::SSM::Parameter" && r.Properties?.Name === PARAM_NAME,
-    );
-    expect(param).toBeDefined();
-    expect(param?.Properties?.Value).toBe("shadow");
-    expect(param?.Properties?.Type).toBe("String");
+  describe("seed-if-absent", () => {
+    function seedResource(): { logicalId: string; props: Json } {
+      const hit = Object.entries(resources).find(
+        ([, r]) =>
+          r.Type === "Custom::AWS" &&
+          JSON.stringify(r.Properties?.Create ?? "").includes(PARAM_NAME),
+      );
+      if (!hit) throw new Error("no custom resource seeds the role-gate param");
+      return { logicalId: hit[0], props: hit[1].Properties as Json };
+    }
+
+    function call(which: "Create" | "Update" | "Delete"): Json | undefined {
+      const raw = seedResource().props[which];
+      if (raw === undefined) return undefined;
+      return JSON.parse(
+        typeof raw === "string" ? raw : JSON.stringify(raw),
+      ) as Json;
+    }
+
+    test("the template has no CloudFormation-managed parameter that holds the value", () => {
+      const managed = Object.values(resources).filter(
+        (r) =>
+          r.Type === "AWS::SSM::Parameter" && r.Properties?.Name === PARAM_NAME,
+      );
+      expect(managed).toEqual([]);
+    });
+
+    test("a Create-only custom resource seeds shadow with Overwrite=false", () => {
+      const create = call("Create");
+      expect(create).toMatchObject({
+        service: "SSM",
+        action: "putParameter",
+        parameters: {
+          Name: PARAM_NAME,
+          Value: "shadow",
+          Type: "String",
+          Overwrite: false,
+        },
+      });
+    });
+
+    test("an existing parameter is tolerated, not an error and not overwritten", () => {
+      expect(call("Create")?.ignoreErrorCodesMatching).toBe(
+        "ParameterAlreadyExists",
+      );
+    });
+
+    test("updates and deletes never touch the parameter", () => {
+      expect(call("Update")).toBeUndefined();
+      expect(call("Delete")).toBeUndefined();
+    });
+
+    test("no seed call anywhere can overwrite the parameter", () => {
+      const calls = [call("Create"), call("Update"), call("Delete")].filter(
+        Boolean,
+      );
+      for (const c of calls) {
+        expect(c?.parameters?.Overwrite).not.toBe(true);
+      }
+    });
+
+    test("the seeding role can write only that one parameter", () => {
+      const puts = Object.values(resources)
+        .filter((r) => r.Type === "AWS::IAM::Policy")
+        .flatMap((r) => r.Properties?.PolicyDocument.Statement as Json[])
+        .filter(
+          (st) =>
+            actionsOf(st).includes("ssm:PutParameter") &&
+            JSON.stringify(st.Resource).includes("authz/role-gate"),
+        );
+      expect(puts).toHaveLength(1);
+      const resource = JSON.stringify(puts[0].Resource);
+      expect(resource).toContain("parameter/citadel/authz/role-gate/test");
+      expect(resource).not.toContain("*");
+      expect(actionsOf(puts[0])).toEqual(["ssm:PutParameter"]);
+    });
+
+    test("no resolver function can write the parameter", () => {
+      for (const handler of [
+        "workflow-resolver.handler",
+        "tool-config-resolver.handler",
+        "execution-resolver.handler",
+      ]) {
+        const writes = roleStatements(functionByHandler(handler)).some((st) =>
+          actionsOf(st).includes("ssm:PutParameter"),
+        );
+        expect(writes).toBe(false);
+      }
+    });
   });
 
   test.each([
