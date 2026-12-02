@@ -36,7 +36,13 @@ export const EXTERNAL_ID_CACHE_TTL_MS = 60_000;
 
 /** Which cross-account role hop is resolving an id (metric dimension). */
 export type ExternalIdHop =
-  "datastore" | "import-invoke" | "import-attest" | "import-test";
+  | "datastore"
+  | "import-invoke"
+  | "import-attest"
+  | "import-test"
+  | "import-discover"
+  | "import-describe"
+  | "import-propose";
 
 /** Thrown, fail closed, when no usable organisation id can be produced. */
 export class OrgExternalIdError extends Error {

@@ -339,7 +339,6 @@ describe("describeAgentCandidate — describes with the assumed role", () => {
           {
             ref: LAMBDA_REF,
             discoveryRoleArn: DISCOVERY_ROLE,
-            discoveryExternalId: "ext-1",
           },
           architectEvent.identity,
         ),
@@ -347,6 +346,7 @@ describe("describeAgentCandidate — describes with the assumed role", () => {
     ).rejects.toThrow(/stop-after-client-construction/);
 
     expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
+    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe("ORG-ID");
     expect(lambdaCtor()).toHaveBeenCalled();
     const cfg = lambdaCtor().mock.calls[0][0] as Record<string, unknown>;
     expect(cfg.credentials).toMatchObject({
@@ -365,7 +365,6 @@ describe("describeAgentCandidate — describes with the assumed role", () => {
           {
             ref: LAMBDA_REF,
             discoveryRoleArn: DISCOVERY_ROLE,
-            discoveryExternalId: "ext-1",
           },
           architectEvent.identity,
         ),

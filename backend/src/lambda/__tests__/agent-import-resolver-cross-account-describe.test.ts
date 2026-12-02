@@ -146,13 +146,22 @@ jest.mock("../../utils/trust-path", () => {
   };
 });
 
+// ── external-id: the id presented on a discovery hop is the caller
+//    organisation's (CIT-478); the value is EXTERNAL_ID below. ──────────────
+const mockResolveHop = jest.fn();
+jest.mock("../../utils/external-id", () => ({
+  __esModule: true,
+  ...jest.requireActual("../../utils/external-id"),
+  resolveHopExternalId: (...a: unknown[]) => mockResolveHop(...a),
+}));
+
 import { handler, _resetRegistryService } from "../agent-import-resolver";
 
 // ── Fixtures ────────────────────────────────────────────────────────────
 const ORG = "test-org-a";
 const TARGET_ACCOUNT = "999988887777";
 const DISCOVERY_ROLE = `arn:aws:iam::${TARGET_ACCOUNT}:role/CitadelDiscoveryReadOnly`;
-const EXTERNAL_ID = "ext-describe-1";
+const EXTERNAL_ID = "ext-describe-1"; // the organisation-minted id (mocked)
 const REF = `arn:aws:lambda:us-east-1:${TARGET_ACCOUNT}:function:imported`;
 const ASSUMED_KEY = "ASIA-DESCRIBE-ASSUMED";
 const ASSUMED_SECRET = "assumed-describe-secret-NEVER-LOG-0123456789";
@@ -232,6 +241,8 @@ beforeEach(() => {
   mockBuildRegistry.mockReturnValue({ resolve: mockResolve });
   mockDescribe.mockResolvedValue(descriptorFixture());
   mockAssumeRoleCredentials.mockReset();
+  mockResolveHop.mockReset();
+  mockResolveHop.mockResolvedValue(EXTERNAL_ID);
 });
 
 afterAll(() => {
@@ -244,7 +255,7 @@ afterAll(() => {
 describe("describeAgentCandidate — cross-account describe", () => {
   beforeEach(() => mockIsAdminFromEvent.mockReturnValue(true));
 
-  it("with discoveryRoleArn+discoveryExternalId: assumes the role, builds the registry with the assumed credentialProvider, describes, and returns the descriptor", async () => {
+  it("with discoveryRoleArn: assumes the role with the organisation-minted id, builds the registry with the assumed credentialProvider, describes, and returns the descriptor", async () => {
     mockAssumeRoleCredentials.mockResolvedValue(assumedOk());
     const descriptor = descriptorFixture();
     mockDescribe.mockResolvedValue(descriptor);
@@ -253,7 +264,6 @@ describe("describeAgentCandidate — cross-account describe", () => {
       describeEvent({
         ref: REF,
         discoveryRoleArn: DISCOVERY_ROLE,
-        discoveryExternalId: EXTERNAL_ID,
       }),
     )) as string;
 
@@ -277,7 +287,7 @@ describe("describeAgentCandidate — cross-account describe", () => {
     expect(JSON.parse(res)).toEqual(descriptor);
   });
 
-  it("passes a missing discoveryExternalId through to assumeRoleCredentials as undefined", async () => {
+  it("presents the organisation's id even though the request carries none", async () => {
     mockAssumeRoleCredentials.mockResolvedValue(assumedOk());
 
     await handler(
@@ -286,7 +296,7 @@ describe("describeAgentCandidate — cross-account describe", () => {
 
     expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
     expect(mockAssumeRoleCredentials.mock.calls[0][0]).toBe(DISCOVERY_ROLE);
-    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBeUndefined();
+    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe(EXTERNAL_ID);
     expect(crossAccountBuildDeps()?.credentialProvider).toMatchObject({
       accessKeyId: ASSUMED_KEY,
     });
@@ -316,7 +326,6 @@ describe("describeAgentCandidate — cross-account describe", () => {
         describeEvent({
           ref: REF,
           discoveryRoleArn: DISCOVERY_ROLE,
-          discoveryExternalId: EXTERNAL_ID,
         }),
       ),
     ).rejects.toThrow(/assume|accessdenied/i);
@@ -342,7 +351,6 @@ describe("describeAgentCandidate — cross-account describe", () => {
       describeEvent({
         ref: REF,
         discoveryRoleArn: DISCOVERY_ROLE,
-        discoveryExternalId: EXTERNAL_ID,
       }),
     );
 
@@ -372,7 +380,6 @@ describe("describeAgentCandidate — cross-account describe", () => {
           {
             ref: REF,
             discoveryRoleArn: DISCOVERY_ROLE,
-            discoveryExternalId: EXTERNAL_ID,
           },
           developerIdentity,
         ),
