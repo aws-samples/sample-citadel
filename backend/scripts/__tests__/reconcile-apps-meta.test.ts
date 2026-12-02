@@ -203,6 +203,22 @@ describe("classifyDrift", () => {
     expect(classifyDrift(undefined, makeMetaRow())).toBe("orphan");
   });
 
+  it("returns 'refused' when there is no projection, a meta row exists and the registry record was refused", () => {
+    expect(classifyDrift(null, makeMetaRow(), true)).toBe("refused");
+  });
+
+  it("returns 'orphan' when the registry-refused flag is false or omitted", () => {
+    expect(classifyDrift(null, makeMetaRow(), false)).toBe("orphan");
+    expect(classifyDrift(null, makeMetaRow())).toBe("orphan");
+  });
+
+  it("ignores the registry-refused flag when a projection exists", () => {
+    expect(classifyDrift(makeProjection(), null, true)).toBe("missing");
+    expect(classifyDrift(makeProjection(), makeMetaRow(), true)).toBe(
+      "in-sync",
+    );
+  });
+
   it("treats a numeric version on the meta row as equal to the same number on projection", () => {
     // DDB DocumentClient returns numbers as JS numbers; defensive coercion
     // also tolerates a stringified number on either side without flagging
@@ -535,6 +551,7 @@ describe("runReconciliation", () => {
       fixed: 0,
       errors: 0,
       refused: 0,
+      refusedMeta: 0,
       skippedNonApp: 0,
     });
   });
@@ -894,5 +911,141 @@ describe("runReconciliation (tenant isolation)", () => {
     const planned = loggedLines().filter((l) => /planned\b.*orgId=/.test(l));
     expect(planned.length).toBe(1);
     expect(planned[0]).toMatch(/app-1/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A #META row whose registry record was refused is 'refused', not 'orphan'.
+// ---------------------------------------------------------------------------
+
+describe("runReconciliation (refused records' #META rows)", () => {
+  const ORIGINAL_ENV = { ...process.env };
+  let logSpy: jest.SpyInstance;
+  let errSpy: jest.SpyInstance;
+
+  /** App record with no server-stamped orgId/createdBy: refused. */
+  const unstampedApp = (recordId: string) =>
+    makeAppRecord(recordId, {
+      citadelKind: "app",
+      manifest: { orgId: "org-A", createdBy: "user-a" },
+    });
+
+  /** App record whose manifest disagrees with the server stamp: refused. */
+  const mismatchedApp = (recordId: string) =>
+    makeAppRecord(recordId, {
+      citadelKind: "app",
+      orgId: "org-A",
+      createdBy: "user-a",
+      manifest: { orgId: "org-B", createdBy: "user-a" },
+    });
+
+  const scanReturns = (...appIds: string[]) =>
+    docClientMock.on(ScanCommand).resolves({
+      Items: appIds.map((appId) => ({ appId, sortId: "#META" })),
+    });
+
+  beforeEach(() => {
+    ddbMock.reset();
+    docClientMock.reset();
+    mockListResources.mockReset();
+    mockUpsertAppMeta.mockReset();
+    mockUpsertAppMeta.mockResolvedValue(true);
+    process.env = { ...ORIGINAL_ENV };
+    process.env.REGISTRY_ID = "reg-test";
+    process.env.APPS_TABLE = "citadel-apps-test";
+    process.env.AWS_REGION = "us-west-2";
+    docClientMock.on(GetCommand).resolves({});
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    errSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    errSpy.mockRestore();
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  const loggedLines = (): string[] =>
+    logSpy.mock.calls.map((c: unknown[]) => String(c[0]));
+
+  it("counts the #META row of a record refused for missing server fields as refused, not orphan", async () => {
+    mockListResources.mockResolvedValue([unstampedApp("app-unstamped")]);
+    scanReturns("app-unstamped");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.refused).toBe(1);
+    expect(summary.refusedMeta).toBe(1);
+    expect(summary.orphan).toBe(0);
+    expect(summary.scannedMeta).toBe(1);
+  });
+
+  it("does the same for a record refused for a manifest mismatch", async () => {
+    mockListResources.mockResolvedValue([mismatchedApp("app-forged")]);
+    scanReturns("app-forged");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.refusedMeta).toBe(1);
+    expect(summary.orphan).toBe(0);
+  });
+
+  it("still reports a #META row with no registry record as an orphan", async () => {
+    mockListResources.mockResolvedValue([unstampedApp("app-unstamped")]);
+    scanReturns("app-unstamped", "app-gone");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.refusedMeta).toBe(1);
+    expect(summary.orphan).toBe(1);
+  });
+
+  it("still reports the #META row of a non-app registry record as an orphan", async () => {
+    mockListResources.mockResolvedValue([
+      makeAppRecord("agent-1", { citadelKind: "agent", orgId: "org-A" }),
+    ]);
+    scanReturns("agent-1");
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.orphan).toBe(1);
+    expect(summary.refusedMeta).toBe(0);
+  });
+
+  it("logs the refused row as drift=refused and no drift=orphan line for it", async () => {
+    mockListResources.mockResolvedValue([unstampedApp("app-unstamped")]);
+    scanReturns("app-unstamped");
+
+    await runReconciliation({ apply: true });
+
+    const lines = loggedLines().filter((l) => l.includes("app-unstamped"));
+    expect(lines.some((l) => /drift=refused\b/.test(l))).toBe(true);
+    expect(lines.some((l) => /drift=orphan\b/.test(l))).toBe(false);
+  });
+
+  it("leaves the refused record's #META row alone: no write", async () => {
+    mockListResources.mockResolvedValue([unstampedApp("app-unstamped")]);
+    scanReturns("app-unstamped");
+
+    await runReconciliation({ apply: true });
+
+    expect(mockUpsertAppMeta).not.toHaveBeenCalled();
+  });
+
+  it("reports refused-meta in the CLI summary block", async () => {
+    mockListResources.mockResolvedValue([unstampedApp("app-unstamped")]);
+    scanReturns("app-unstamped");
+    process.argv = ["node", "reconcile-apps-meta.ts", "--apply"];
+    const { main } = await import("../reconcile-apps-meta");
+
+    await main();
+
+    const lines = loggedLines();
+    expect(lines.some((l) => /refused-meta:\s+1\b/.test(l))).toBe(true);
+    expect(lines.some((l) => /orphan:\s+0\b/.test(l))).toBe(true);
+    process.exitCode = 0;
   });
 });

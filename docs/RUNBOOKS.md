@@ -788,7 +788,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 1. Open the log group of `ReconcileAppsMetaScheduledFunction` and read the last `summary:` line. It carries `refused`, `errors`, `orphan`, `skippedNonApp` and `inSync` for the run.
 2. Find the refused records: filter the log group for `REFUSED`. Each line holds the app id and a reason code, never an org or user value. `server-fields-missing` means the record has no top-level `orgId` or `createdBy`. `manifest-mismatch` means the manifest disagrees with them.
 3. Find the errors: filter for `ERROR`. The lines name the step that failed (`Failed to list Registry agent records`, `GetItem failed`, `AppsTable scan failed`, `projection failed`).
-4. Compare with the `Orphan` series. A refused record's `#META` row is not an orphan; the row stays in place until the record is fixed.
+4. Compare with the `Orphan` series. The `#META` row of a refused record is not an orphan: it is logged as `drift=refused` and counted as `refusedMeta` in the summary line, and it stays in place until the record is fixed. `Orphan` counts rows with no Registry app record.
 
 **Likely causes.**
 

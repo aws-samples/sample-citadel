@@ -14,6 +14,11 @@
  *   - 'in-sync'  : Registry projection matches the `#META` row on the
  *                  comparison set. Other fields may differ silently.
  *   - 'orphan'   : `#META` row exists but no matching Registry record.
+ *   - 'refused'  : `#META` row exists and its Registry record exists but was
+ *                  refused (server-stamped orgId/createdBy absent, or the
+ *                  manifest disagrees with them). The row is not an orphan:
+ *                  it is reported separately and left alone until the
+ *                  record's identity fields are fixed.
  *
  * Tenant isolation (trust boundary):
  *   The nested `manifest` inside a registry record's descriptor is
@@ -80,7 +85,7 @@ import {
 // Pure logic helpers (exported for unit tests)
 // ---------------------------------------------------------------------------
 
-export type DriftKind = "missing" | "stale" | "in-sync" | "orphan";
+export type DriftKind = "missing" | "stale" | "in-sync" | "orphan" | "refused";
 
 /**
  * Comparison set: the fields that drive 'stale' classification. Matches
@@ -128,7 +133,9 @@ function fieldsEqual(_field: DriftField, a: unknown, b: unknown): boolean {
  * Classifies the drift state of an AppsTable `#META` row relative to the
  * projection derived from the matching Registry record.
  *
- *   - projection=null,  metaRow!=null → 'orphan'
+ *   - projection=null,  metaRow!=null → 'orphan', or 'refused' when
+ *     `registryRefused` is true (the Registry record exists but the
+ *     reconciler refused to project it)
  *   - projection!=null, metaRow=null  → 'missing'
  *   - both present, comparison field differs → 'stale'
  *   - both present, all comparison fields match → 'in-sync' (other fields
@@ -137,12 +144,14 @@ function fieldsEqual(_field: DriftField, a: unknown, b: unknown): boolean {
 export function classifyDrift(
   projection: AppMetaRow | null | undefined,
   metaRow: Partial<AppMetaRow> | null | undefined,
+  registryRefused = false,
 ): DriftKind {
   const haveProjection = projection != null;
   const haveMeta = metaRow != null;
 
   if (haveProjection && !haveMeta) return "missing";
-  if (!haveProjection && haveMeta) return "orphan";
+  if (!haveProjection && haveMeta)
+    return registryRefused ? "refused" : "orphan";
   if (!haveProjection && !haveMeta) return "in-sync"; // no-op pathological case
 
   const proj = projection as AppMetaRow;
@@ -468,6 +477,12 @@ interface Summary {
   errors: number;
   /** App records refused: forged/mismatched or unstamped identity fields. */
   refused: number;
+  /**
+   * `#META` rows whose Registry record exists but was refused. Counted here
+   * instead of in `orphan`, so a refused record is not also reported as a
+   * deleted one. Not added to `refused`, which counts records.
+   */
+  refusedMeta: number;
   /** Registry records skipped because their server-stamped kind is not app. */
   skippedNonApp: number;
 }
@@ -483,6 +498,7 @@ function emptySummary(): Summary {
     fixed: 0,
     errors: 0,
     refused: 0,
+    refusedMeta: 0,
     skippedNonApp: 0,
   };
 }
@@ -583,6 +599,7 @@ async function reconcileFromRegistry(
   apply: boolean,
   summary: Summary,
   seenAppIds: Set<string>,
+  refusedAppIds: Set<string>,
 ): Promise<void> {
   log("info", "--- Pass 1: Registry → AppsTable #META ---");
 
@@ -618,6 +635,7 @@ async function reconcileFromRegistry(
     if (plan.action === "refuse") {
       // Ids and reason code only: never echo caller-supplied org/user values.
       summary.refused++;
+      refusedAppIds.add(appId);
       log("error", `[agent] appId=${appId} REFUSED reason=${plan.reason}`);
       continue;
     }
@@ -704,6 +722,7 @@ async function reconcileFromMeta(
   tableName: string,
   summary: Summary,
   seenAppIds: Set<string>,
+  refusedAppIds: Set<string>,
 ): Promise<void> {
   log("info", "--- Pass 2: AppsTable #META → Registry ---");
 
@@ -716,6 +735,17 @@ async function reconcileFromMeta(
         continue;
       }
       if (seenAppIds.has(appId)) continue; // matched in Pass 1 already
+      // Pass 2 has no projection: the Registry record either does not exist
+      // (or is not an app) or was refused in Pass 1.
+      const drift = classifyDrift(null, item, refusedAppIds.has(appId));
+      if (drift === "refused") {
+        summary.refusedMeta++;
+        log(
+          "info",
+          `[agent] appId=${appId} drift=refused  in #META; Registry record exists but was refused (see REFUSED line above), row left as is`,
+        );
+        continue;
+      }
       summary.orphan++;
       log(
         "info",
@@ -755,6 +785,7 @@ export interface ReconciliationSummary {
   fixed: number;
   errors: number;
   refused: number;
+  refusedMeta: number;
   skippedNonApp: number;
 }
 
@@ -794,6 +825,7 @@ export async function runReconciliation(
 
   const summary = emptySummary();
   const seenAppIds = new Set<string>();
+  const refusedAppIds = new Set<string>();
 
   await reconcileFromRegistry(
     registry,
@@ -802,8 +834,15 @@ export async function runReconciliation(
     apply,
     summary,
     seenAppIds,
+    refusedAppIds,
   );
-  await reconcileFromMeta(docClient, appsTable, summary, seenAppIds);
+  await reconcileFromMeta(
+    docClient,
+    appsTable,
+    summary,
+    seenAppIds,
+    refusedAppIds,
+  );
 
   return {
     mode: dryRun ? "dry-run" : "apply",
@@ -816,6 +855,7 @@ export async function runReconciliation(
     fixed: summary.fixed,
     errors: summary.errors,
     refused: summary.refused,
+    refusedMeta: summary.refusedMeta,
     skippedNonApp: summary.skippedNonApp,
   };
 }
@@ -853,6 +893,7 @@ export async function main(): Promise<void> {
   }
   log("info", `errors:           ${summary.errors}`);
   log("info", `refused:          ${summary.refused}`);
+  log("info", `refused-meta:     ${summary.refusedMeta}`);
   log("info", `skipped-non-app:  ${summary.skippedNonApp}`);
   process.exitCode = exitCodeForSummary(summary);
 }
