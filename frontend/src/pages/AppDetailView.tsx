@@ -85,6 +85,11 @@ import { PageContainer } from '../components/PageContainer';
 import { ExecutionDetailSheet } from '../components/ExecutionDetailSheet';
 import { ExecutionDecisionDialog, ExecutionDecisionKind } from '../components/ExecutionDecisionDialog';
 import { normalizeExecutionStatus, isRunning, isAwaitingApproval } from '../lib/execution-status';
+import {
+  isAppManifestConflict,
+  APP_MANIFEST_CONFLICT_TITLE,
+  APP_MANIFEST_CONFLICT_DESCRIPTION,
+} from '../lib/app-manifest-conflict';
 import { RunWorkflowDialog } from '../components/RunWorkflowDialog';
 
 // ---- Types ----
@@ -880,6 +885,26 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
     }
   };
 
+  /**
+   * A manifest write that lost to another writer wrote nothing, so repeating
+   * it is safe. Offers a Retry action in a toast (visible above open dialogs)
+   * instead of failing the whole page. Returns true when it handled `err`.
+   */
+  const offerRetryOnConflict = (err: unknown, retry: () => Promise<void>): boolean => {
+    if (!isAppManifestConflict(err)) return false;
+    toast.error(APP_MANIFEST_CONFLICT_TITLE, {
+      description: APP_MANIFEST_CONFLICT_DESCRIPTION,
+      duration: 15000,
+      action: {
+        label: 'Retry',
+        onClick: () => {
+          void retry();
+        },
+      },
+    });
+    return true;
+  };
+
   const handleAddAgent = async (agentId: string) => {
     if (!app) return;
     try {
@@ -891,6 +916,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       setAddAgentDialogOpen(false);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleAddAgent(agentId))) return;
       const message = err instanceof Error ? err.message : 'Failed to add agent';
       setError(message);
     } finally {
@@ -904,6 +930,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       await appApiService.removeAppComponent(app.appId, 'agent', agentId);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleRemoveAgent(agentId))) return;
       const message = err instanceof Error ? err.message : 'Failed to remove agent';
       setError(message);
     }
@@ -928,6 +955,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       setEditingBinding(null);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleUpdateBinding())) return;
       const message = err instanceof Error ? err.message : 'Failed to update binding';
       setError(message);
     } finally {
@@ -979,6 +1007,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       setBindWorkflowDialogOpen(false);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleBindWorkflow(workflowId))) return;
       const message = err instanceof Error ? err.message : 'Failed to bind workflow';
       setError(message);
     } finally {
@@ -992,6 +1021,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       await appApiService.unbindWorkflowFromApp(app.appId, workflowId);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleUnbindWorkflow(workflowId))) return;
       const message = err instanceof Error ? err.message : 'Failed to unbind workflow';
       setError(message);
     }
@@ -1003,6 +1033,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       await appApiService.removeAppComponent(app.appId, 'permission', permissionId);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleRemovePermission(permissionId))) return;
       const message = err instanceof Error ? err.message : 'Failed to remove permission';
       setError(message);
     }
@@ -1036,10 +1067,23 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       setPermForm({ description: '', actions: '', resources: '' });
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleAddPermission())) return;
       const message = err instanceof Error ? err.message : 'Failed to add permission';
       setError(message);
     } finally {
       setAddingPerm(false);
+    }
+  };
+
+  const saveAdminEmail = async (email: string, currentValues: Record<string, unknown>) => {
+    if (!app) return;
+    try {
+      const newValues = { ...currentValues, adminEmail: email };
+      await appApiService.setAppConfigValues(app.appId, JSON.stringify(newValues), app.version);
+      await loadApp();
+    } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => saveAdminEmail(email, currentValues))) return;
+      console.error('Failed to save admin email:', err);
     }
   };
 
@@ -1052,6 +1096,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       setEditingConfigValues(false);
       await loadApp();
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => handleSaveConfigValues())) return;
       const message = err instanceof Error ? err.message : 'Failed to save config values';
       setConfigSaveError(message);
     } finally {
@@ -1246,6 +1291,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
         toast.success('Submitted for review');
       }
     } catch (err: unknown) {
+      if (offerRetryOnConflict(err, () => executeTransition())) return;
       const message = err instanceof Error ? err.message : 'Status transition failed';
       setTransitionError(message);
       if (pendingTransition.targetStatus === 'PENDING_APPROVAL') {
@@ -1618,13 +1664,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 if (e.key === 'Enter' && app) {
                   const email = (e.target as HTMLInputElement).value.trim();
                   if (!email) return;
-                  try {
-                    const newValues = { ...parsedValues, adminEmail: email };
-                    await appApiService.setAppConfigValues(app.appId, JSON.stringify(newValues), app.version);
-                    await loadApp();
-                  } catch (err: unknown) {
-                    console.error('Failed to save admin email:', err);
-                  }
+                  await saveAdminEmail(email, parsedValues);
                 }
               }}
               id="admin-email-input"
@@ -1636,13 +1676,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 const input = document.getElementById('admin-email-input') as HTMLInputElement;
                 const email = input?.value?.trim();
                 if (!email || !app) return;
-                try {
-                  const newValues = { ...parsedValues, adminEmail: email };
-                  await appApiService.setAppConfigValues(app.appId, JSON.stringify(newValues), app.version);
-                  await loadApp();
-                } catch (err: unknown) {
-                  console.error('Failed to save admin email:', err);
-                }
+                await saveAdminEmail(email, parsedValues);
               }}
             >
               Save
