@@ -85,10 +85,20 @@ describe("buildAgentCacheRecord — registry-approval denormalization", () => {
   });
 
   test("never defaults registryStatus to APPROVED when the source omits status entirely", () => {
-    const record = buildAgentCacheRecord("agent-2", { description: "desc" });
+    const record = buildAgentCacheRecord("agent-2", {
+      description: "desc",
+      customDescriptorContent: JSON.stringify({
+        config: {
+          name: "agent-2",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
+      }),
+    });
 
     // The internal `state` field DOES fail open to "active" (existing,
-    // unrelated behavior) — but registryStatus must not inherit that.
+    // unrelated behavior) — but registryStatus must not inherit that. The
+    // config is complete so the incomplete-config rule leaves state alone.
     expect(record.state).toBe("active");
     expect(record[REGISTRY_STATUS_FIELD]).toBeUndefined();
     expect(record).not.toHaveProperty(REGISTRY_STATUS_FIELD, "APPROVED");

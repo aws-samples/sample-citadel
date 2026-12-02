@@ -197,3 +197,37 @@ export function ensureAgentCacheRowContract<T extends object>(
   return out as Omit<T, keyof AgentCacheRowContractFields> &
     AgentCacheRowContractFields;
 }
+
+/**
+ * The rule PR #672 introduced for ensure-agent-config-rows, shared by every
+ * writer that projects a registry record into the agents table: a row whose
+ * config the supervisor cannot build a tool from (see
+ * {@link missingAgentConfigParts}) is never `active`, whatever the record's
+ * approval status. It becomes `state: "inactive"` with
+ * `configStatus: "incomplete"` and one WARN naming the agent and what is
+ * missing. A complete config is returned untouched.
+ *
+ * `missingAgentConfigParts` is called without a fallback name, so a config
+ * whose own `name` is blank is incomplete, as in the supervisor.
+ *
+ * Returns a copy; never mutates `row`. `source` prefixes the WARN so the
+ * log line identifies the writer.
+ */
+export function demoteIncompleteAgentConfig<
+  T extends { config?: unknown; state?: string; configStatus?: string },
+>(
+  row: T,
+  context: { source: string; agentId: string; registryStatus?: string },
+): T {
+  const missing = missingAgentConfigParts(parseAgentConfigObject(row.config));
+  if (missing.length === 0) return row;
+  console.warn(
+    `${context.source}: incomplete agent config for "${context.agentId}", projecting inactive`,
+    {
+      agentId: context.agentId,
+      registryStatus: context.registryStatus,
+      missing,
+    },
+  );
+  return { ...row, state: "inactive", configStatus: "incomplete" };
+}

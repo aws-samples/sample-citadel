@@ -3518,6 +3518,13 @@ describe("resyncProjectionForId — rebuilds the projection row via registry-syn
       customDescriptorContent: JSON.stringify({
         orgId: "SyntheticOrg",
         createdBy: "fabricator",
+        // Complete config: an incomplete one is projected inactive, which
+        // would mask the state comparison this test exercises.
+        config: {
+          name: "synthetic-agent",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
       }),
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),
@@ -3559,6 +3566,13 @@ describe("resyncProjectionForId — rebuilds the projection row via registry-syn
       customDescriptorContent: JSON.stringify({
         orgId: "SyntheticOrg",
         createdBy: "fabricator",
+        // Complete config: an incomplete one is projected inactive, which
+        // would mask the state comparison these tests exercise.
+        config: {
+          name: "synthetic-agent",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
       }),
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),
@@ -3603,6 +3617,13 @@ describe("resyncProjectionForId — rebuilds the projection row via registry-syn
       customDescriptorContent: JSON.stringify({
         orgId: "SyntheticOrg",
         createdBy: "fabricator",
+        // Complete config: an incomplete one is projected inactive, which
+        // would mask the state comparison these tests exercise.
+        config: {
+          name: "synthetic-agent",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
       }),
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),
@@ -3652,6 +3673,13 @@ describe("resyncProjectionForId — rebuilds the projection row via registry-syn
       customDescriptorContent: JSON.stringify({
         orgId: "SyntheticOrg",
         createdBy: "fabricator",
+        // Complete config: an incomplete one is projected inactive, which
+        // would mask the state comparison these tests exercise.
+        config: {
+          name: "synthetic-agent",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
       }),
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),
@@ -3693,6 +3721,13 @@ describe("resyncProjectionForId — rebuilds the projection row via registry-syn
       customDescriptorContent: JSON.stringify({
         orgId: "SyntheticOrg",
         createdBy: "fabricator",
+        // Complete config: an incomplete one is projected inactive, which
+        // would mask the state comparison these tests exercise.
+        config: {
+          name: "synthetic-agent",
+          description: "A complete agent config",
+          schema: { type: "object", properties: {} },
+        },
       }),
       createdAt: new Date("2026-01-01T00:00:00.000Z"),
       updatedAt: new Date("2026-01-02T00:00:00.000Z"),

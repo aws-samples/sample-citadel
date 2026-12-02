@@ -27,16 +27,15 @@ import {
   PutCommand,
 } from "@aws-sdk/lib-dynamodb";
 import {
-  buildAgentCacheRecord,
+  buildAgentCacheRecordBase,
   toInternalState,
   type AgentCacheRecord,
 } from "./registry-sync";
 import { getRegistryService } from "./agent-config-resolver";
 import { resolveKind } from "../utils/citadel-kind";
 import {
+  demoteIncompleteAgentConfig,
   ensureAgentCacheRowContract,
-  missingAgentConfigParts,
-  parseAgentConfigObject,
 } from "../utils/agent-config-contract";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -175,7 +174,7 @@ export async function ensureAgentConfigRows(
         continue;
       }
       // SAME row shape registry-sync writes for CREATED/UPDATED events…
-      let item: EnsuredAgentRow = buildAgentCacheRecord(agentId, {
+      let item: EnsuredAgentRow = buildAgentCacheRecordBase(agentId, {
         name: record.name,
         description: record.description,
         customDescriptorContent: record.customDescriptorContent ?? null,
@@ -204,18 +203,12 @@ export async function ensureAgentConfigRows(
       // the approval status says "approved", but dispatch would skip it.
       // Project it inactive and flag it so the gap is visible and the row
       // can be repaired; the activator only flips rows that exist, so it
-      // stays unchanged.
-      const missing = missingAgentConfigParts(
-        parseAgentConfigObject(item.config),
-      );
-      if (missing.length > 0) {
-        item.state = "inactive";
-        item.configStatus = "incomplete";
-        console.warn(
-          `ensureAgentConfigRows: incomplete agent config for "${agentId}", projecting inactive`,
-          { agentId, registryStatus: record.status, missing },
-        );
-      }
+      // stays unchanged. The rule is shared with registry-sync.
+      item = demoteIncompleteAgentConfig(item, {
+        source: "ensureAgentConfigRows",
+        agentId,
+        registryStatus: record.status,
+      });
 
       // Last step before the write: the row must satisfy the AgentConfig
       // non-null fields whatever the registry record carried.

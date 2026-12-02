@@ -121,6 +121,15 @@ describe("toInternalState — case-insensitive internal values", () => {
 // ---------------------------------------------------------------------------
 // (a) buildAgentCacheRecord must project state correctly for APPROVED records
 // ---------------------------------------------------------------------------
+// A config the supervisor can build a tool from. Incomplete configs are
+// projected inactive whatever the status (see registry-sync.test.ts), so the
+// state-derivation tests below need a complete one.
+const COMPLETE_CONFIG = {
+  name: "agent",
+  description: "A complete agent config",
+  schema: { type: "object", properties: {} },
+};
+
 describe("buildAgentCacheRecord — APPROVED descriptor state", () => {
   test("APPROVED record with descriptor state 'active' projects state as 'active'", () => {
     const resource = {
@@ -130,6 +139,7 @@ describe("buildAgentCacheRecord — APPROVED descriptor state", () => {
         categories: ["worker"],
         icon: "",
         state: "active",
+        config: COMPLETE_CONFIG,
         orgId: "org-es",
       }),
       createdAt: "2026-10-01T00:00:00.000Z",
@@ -148,6 +158,7 @@ describe("buildAgentCacheRecord — APPROVED descriptor state", () => {
         categories: [],
         icon: "",
         state: "APPROVED",
+        config: COMPLETE_CONFIG,
         orgId: "org-x",
       }),
       createdAt: "2026-10-01T00:00:00.000Z",
@@ -176,6 +187,7 @@ describe("handleGaUpsert — state projection + lastRegistryEventAt", () => {
         icon: "⚡",
         state: "active",
         orgId: "org-es",
+        config: COMPLETE_CONFIG,
         manifest: { name: "energy-price-forecaster" },
       }),
       createdAt: new Date("2026-09-01T00:00:00Z"),
@@ -313,6 +325,7 @@ describe("buildAgentProjectionRow — state derived from record.status", () => {
         categories: [],
         icon: "",
         state: "something_unknown",
+        config: COMPLETE_CONFIG,
         orgId: "org-y",
       }),
       createdAt: new Date("2026-10-01T00:00:00Z"),
@@ -366,6 +379,7 @@ describe("buildAgentProjectionRow — authoritative record.status overrides stal
         // Fabricator always writes 'inactive' at creation time (quarantine),
         // regardless of what the record status later becomes.
         state: "inactive",
+        config: COMPLETE_CONFIG,
         orgId: "org-fab",
       }),
       createdAt: new Date("2026-10-01T00:00:00Z"),

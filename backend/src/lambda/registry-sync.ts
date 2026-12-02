@@ -30,6 +30,7 @@ import {
 import type { RegistryRecord } from "../services/registry-service";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
+  demoteIncompleteAgentConfig,
   ensureAgentCacheRowContract,
   missingAgentConfigParts,
   parseAgentConfigObject,
@@ -592,10 +593,15 @@ export type ToolCacheRecord = {
 };
 
 /**
- * Builds a DynamoDB item for an agent cache record from the Registry event
- * resource payload.
+ * Builds the agent cache record from the Registry event resource payload
+ * WITHOUT the incomplete-config rule: `state` is whatever the descriptor
+ * says. Every writer must apply {@link demoteIncompleteAgentConfig} to the
+ * row it finally writes, after it has settled the row's `state`; callers that
+ * derive `state` from the record status themselves (buildAgentProjectionRow,
+ * ensureAgentConfigRows) use this builder so the rule runs once, on the final
+ * state, and logs one WARN. Everyone else uses {@link buildAgentCacheRecord}.
  */
-export function buildAgentCacheRecord(
+export function buildAgentCacheRecordBase(
   resourceId: string,
   resource: RegistryResourcePayload,
 ): AgentCacheRecord {
@@ -636,6 +642,26 @@ export function buildAgentCacheRecord(
       rawStatus !== undefined ? new Date().toISOString() : undefined,
     tags: meta.tags,
   });
+}
+
+/**
+ * Builds a DynamoDB item for an agent cache record from the Registry event
+ * resource payload. A config the supervisor cannot build a tool from is
+ * projected `inactive` with `configStatus: "incomplete"` and one WARN, never
+ * `active` (same rule as ensureAgentConfigRows, PR #672).
+ */
+export function buildAgentCacheRecord(
+  resourceId: string,
+  resource: RegistryResourcePayload,
+): AgentCacheRecord {
+  return demoteIncompleteAgentConfig(
+    buildAgentCacheRecordBase(resourceId, resource),
+    {
+      source: "registry-sync",
+      agentId: resourceId,
+      registryStatus: extractRawStatus(resource.customDescriptorContent),
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -705,7 +731,7 @@ export function buildAgentProjectionRow(
   record: RegistryRecord,
 ): AgentProjectionRow {
   const payload = recordToResourcePayload(record);
-  const base = buildAgentCacheRecord(record.recordId, payload);
+  const base = buildAgentCacheRecordBase(record.recordId, payload);
   const meta = deserializeCustomMetadata(
     record.customDescriptorContent ?? null,
     AGENT_METADATA_DEFAULTS,
@@ -745,9 +771,18 @@ export function buildAgentProjectionRow(
     row.orgUnknown = true;
   }
 
+  // The record status above can say "active", but a config the supervisor
+  // cannot build a tool from keeps the row inactive. Applied here, on the
+  // final state, so it runs once.
+  const guarded = demoteIncompleteAgentConfig(row, {
+    source: "registry-sync",
+    agentId: record.recordId,
+    registryStatus: record.status,
+  });
+
   // The state override above can only produce a known state, but re-apply the
   // contract on the final row so no later edit can emit a blank field.
-  return ensureAgentCacheRowContract(row);
+  return ensureAgentCacheRowContract(guarded);
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,6 +1063,7 @@ function isPresentNonEmpty(value: unknown): value is string {
 export function buildGaMergeFields(
   resourceType: ResourceType,
   record: RegistryRecord,
+  existing?: Record<string, unknown> | null,
 ): Record<string, unknown> {
   const now = new Date().toISOString();
   const skipped: string[] = [];
@@ -1120,6 +1156,35 @@ export function buildGaMergeFields(
   const mappedState = toInternalStateFromGaStatus(record.status);
   if (mappedState !== undefined) fields.state = mappedState;
 
+  // Config completeness (finding 2882699d, PR #672's rule): an agent whose
+  // effective config the supervisor cannot build a tool from is never
+  // active, whatever the record status says. The effective config is the one
+  // this merge writes, else the one already on the row. `existing` is the
+  // current row: null when absent (nothing to fall back to, so incomplete),
+  // undefined when it could not be read (completeness unknown, so the mapped
+  // state stands). Without this a row held inactive for an incomplete config
+  // flips back to active on the next sync.
+  const effectiveConfig =
+    fields.config !== undefined ? fields.config : existing?.config;
+  if (fields.config !== undefined || existing !== undefined) {
+    const guarded = demoteIncompleteAgentConfig<{
+      config: unknown;
+      state?: string;
+      configStatus?: string;
+    }>(
+      { config: effectiveConfig, state: mappedState },
+      {
+        source: "registry-sync",
+        agentId: record.recordId,
+        registryStatus: record.status,
+      },
+    );
+    if (guarded.configStatus !== undefined) {
+      fields.state = guarded.state;
+      fields.configStatus = guarded.configStatus;
+    }
+  }
+
   // registryStatus/registryRecordId/statusUpdatedAt: merge semantics apply
   // — SET only when the resolved record carries a present value. record.status
   // is a required string on RegistryRecord, so this branch is effectively
@@ -1191,6 +1256,10 @@ export function buildGaMergeDefaults(
   ) {
     values.configStatus = "incomplete";
   }
+
+  // The merge fields already carry configStatus when buildGaMergeFields
+  // flagged the config; the SET clause must name each attribute once.
+  if ("configStatus" in fields) delete values.configStatus;
 
   if (fields.name === undefined && !usableString(current.name)) {
     values.name = record.recordId;
@@ -1633,7 +1702,7 @@ export async function handleGaUpsert(
     }
   }
 
-  const fields = buildGaMergeFields(resourceType, record);
+  const fields = buildGaMergeFields(resourceType, record, existingRow);
 
   // Warn when the descriptor's sourceProjectId differs from an existing
   // cached value — the if_not_exists guard in the SET clause keeps the

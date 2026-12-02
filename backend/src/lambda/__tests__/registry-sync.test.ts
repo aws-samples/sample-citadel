@@ -14,7 +14,10 @@ import {
   PutCommand,
   DeleteCommand,
   UpdateCommand,
+  GetCommand,
 } from "@aws-sdk/lib-dynamodb";
+import * as fs from "fs";
+import * as path from "path";
 import { SQSClient, SendMessageCommand } from "@aws-sdk/client-sqs";
 import {
   CloudWatchClient,
@@ -44,6 +47,8 @@ import {
   toInternalState,
   deserializeCustomMetadata,
   buildAgentCacheRecord,
+  buildAgentProjectionRow,
+  buildGaMergeFields,
   buildToolCacheRecord,
   handleCreateOrUpdate,
   handleDelete,
@@ -126,7 +131,12 @@ function makeAgentResource(
         version: "1.0",
         description: "A test agent",
       },
-      config: { name: "TestAgent", filename: "test.py", schema: {} },
+      config: {
+        name: "TestAgent",
+        description: "A test agent",
+        filename: "test.py",
+        schema: { type: "object", properties: {} },
+      },
       createdBy: "user-1",
       sourceProjectId: "proj-1",
     }),
@@ -370,8 +380,9 @@ describe("buildAgentCacheRecord", () => {
     expect(record.agentId).toBe("agent-1");
     expect(record.config).toEqual({
       name: "TestAgent",
+      description: "A test agent",
       filename: "test.py",
-      schema: {},
+      schema: { type: "object", properties: {} },
     });
     expect(record.description).toBe(resource.description);
     expect(record.state).toBe("active");
@@ -398,7 +409,8 @@ describe("buildAgentCacheRecord", () => {
     expect(record.config).toBe("{}");
     expect(record.configStatus).toBe("incomplete");
     expect(record.description).toBe("desc");
-    expect(record.state).toBe("active");
+    // No config, so the incomplete-config rule keeps the row inactive.
+    expect(record.state).toBe("inactive");
     expect(record.categories).toEqual([]);
     expect(record.icon).toBe("");
     expect(record.appId).toBeUndefined();
@@ -1797,6 +1809,281 @@ describe("tags denormalization — GA merge path", () => {
     expect(input.UpdateExpression).toContain("#tags = :tags");
     expect(input.ExpressionAttributeValues![":tags"]).toEqual({
       dept: "engineering",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Incomplete agent config stays inactive (finding 2882699d, follows PR #672)
+// ---------------------------------------------------------------------------
+
+describe("incomplete agent config stays inactive during registry sync", () => {
+  const COMPLETE_CONFIG = {
+    name: "CompleteAgent",
+    description: "Does a well-defined job",
+    schema: { type: "object", properties: {} },
+  };
+  // Has a name and a schema but no description.
+  const INCOMPLETE_CONFIG = {
+    name: "HalfAgent",
+    filename: "half.py",
+    schema: {},
+  };
+
+  function descriptor(config: unknown, state = "APPROVED"): string {
+    return JSON.stringify({
+      categories: ["cat1"],
+      icon: "icon.png",
+      state,
+      orgId: "org-1",
+      ...(config === undefined ? {} : { config }),
+    });
+  }
+
+  function approvedRecord(config: unknown, state = "APPROVED"): RegistryRecord {
+    return {
+      recordId: "RecCfg00001",
+      name: "CfgAgent",
+      description: "Config completeness fixture",
+      status: "APPROVED",
+      customDescriptorContent: descriptor(config, state),
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+  }
+
+  function incompleteWarns(): unknown[][] {
+    return (console.warn as jest.Mock).mock.calls.filter(
+      (call) =>
+        typeof call[0] === "string" &&
+        call[0].includes("incomplete agent config"),
+    );
+  }
+
+  describe("buildAgentCacheRecord (event-driven path)", () => {
+    test("incomplete config projects inactive, flags configStatus incomplete and logs one WARN", () => {
+      const record = buildAgentCacheRecord("agent-inc", {
+        name: "CfgAgent",
+        description: "d",
+        customDescriptorContent: descriptor(INCOMPLETE_CONFIG),
+      });
+
+      expect(record.state).toBe("inactive");
+      expect(record.configStatus).toBe("incomplete");
+      const warns = incompleteWarns();
+      expect(warns).toHaveLength(1);
+      expect(JSON.stringify(warns[0])).toContain("agent-inc");
+      expect(JSON.stringify(warns[0])).toContain("description");
+    });
+
+    test("undefined config projects inactive, flags incomplete and logs one WARN", () => {
+      const record = buildAgentCacheRecord("agent-none", {
+        name: "CfgAgent",
+        description: "d",
+        customDescriptorContent: descriptor(undefined),
+      });
+
+      expect(record.state).toBe("inactive");
+      expect(record.configStatus).toBe("incomplete");
+      expect(incompleteWarns()).toHaveLength(1);
+    });
+
+    test("complete config still projects active with no incomplete flag or WARN", () => {
+      const record = buildAgentCacheRecord("agent-ok", {
+        name: "CfgAgent",
+        description: "d",
+        customDescriptorContent: descriptor(COMPLETE_CONFIG),
+      });
+
+      expect(record.state).toBe("active");
+      expect(record.configStatus).toBeUndefined();
+      expect(incompleteWarns()).toHaveLength(0);
+    });
+  });
+
+  describe("buildAgentProjectionRow (list projection written after the GA merge)", () => {
+    test("APPROVED record with incomplete config projects inactive with one WARN", () => {
+      const row = buildAgentProjectionRow(approvedRecord(INCOMPLETE_CONFIG));
+
+      expect(row.state).toBe("inactive");
+      expect(row.configStatus).toBe("incomplete");
+      expect(incompleteWarns()).toHaveLength(1);
+    });
+
+    test("APPROVED record with complete config projects active", () => {
+      const row = buildAgentProjectionRow(approvedRecord(COMPLETE_CONFIG));
+
+      expect(row.state).toBe("active");
+      expect(row.configStatus).toBeUndefined();
+      expect(incompleteWarns()).toHaveLength(0);
+    });
+  });
+
+  describe("buildGaMergeFields", () => {
+    test("APPROVED record with incomplete config merges inactive + configStatus incomplete with one WARN", () => {
+      const fields = buildGaMergeFields(
+        "agent",
+        approvedRecord(INCOMPLETE_CONFIG),
+      );
+
+      expect(fields.state).toBe("inactive");
+      expect(fields.configStatus).toBe("incomplete");
+      expect(incompleteWarns()).toHaveLength(1);
+    });
+
+    test("APPROVED record with complete config merges active and sets no configStatus", () => {
+      const fields = buildGaMergeFields(
+        "agent",
+        approvedRecord(COMPLETE_CONFIG),
+      );
+
+      expect(fields.state).toBe("active");
+      expect("configStatus" in fields).toBe(false);
+      expect(incompleteWarns()).toHaveLength(0);
+    });
+
+    test("a record already inactive for an incomplete config is not re-activated (record carries no config, existing row is incomplete)", () => {
+      const fields = buildGaMergeFields("agent", approvedRecord(undefined), {
+        config: "{}",
+        state: "inactive",
+        configStatus: "incomplete",
+      });
+
+      expect(fields.state).toBe("inactive");
+      expect(fields.configStatus).toBe("incomplete");
+    });
+
+    test("an absent existing row with no record config is incomplete, so inactive", () => {
+      const fields = buildGaMergeFields(
+        "agent",
+        approvedRecord(undefined),
+        null,
+      );
+
+      expect(fields.state).toBe("inactive");
+      expect(fields.configStatus).toBe("incomplete");
+    });
+
+    test("an existing row with a complete config keeps the mapped active state when the record carries no config", () => {
+      const fields = buildGaMergeFields("agent", approvedRecord(undefined), {
+        config: COMPLETE_CONFIG,
+        state: "inactive",
+      });
+
+      expect(fields.state).toBe("active");
+      expect("configStatus" in fields).toBe(false);
+    });
+
+    test("an unreadable existing row (undefined) leaves the mapped state alone", () => {
+      const fields = buildGaMergeFields("agent", approvedRecord(undefined));
+
+      expect(fields.state).toBe("active");
+      expect("configStatus" in fields).toBe(false);
+    });
+
+    test("tool merges are unaffected by agent config completeness", () => {
+      const fields = buildGaMergeFields("tool", approvedRecord(undefined));
+
+      expect(fields.state).toBe("active");
+      expect("configStatus" in fields).toBe(false);
+    });
+  });
+
+  describe("handler — GA merge", () => {
+    test("GA merge preserves inactive for an incomplete config (existing row inactive + incomplete)", async () => {
+      mockGetResource.mockResolvedValueOnce(approvedRecord(undefined));
+      ddbMock.on(GetCommand).resolves({
+        Item: { config: "{}", state: "inactive", configStatus: "incomplete" },
+      });
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await handler(makeGaApprovedEvent() as RegistryEvent);
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ExpressionAttributeValues![":state"]).toBe("inactive");
+      expect(input.ExpressionAttributeValues![":configStatus"]).toBe(
+        "incomplete",
+      );
+      // configStatus must be SET exactly once or DynamoDB rejects the
+      // overlapping document paths.
+      expect(
+        input.UpdateExpression!.match(/#configStatus = /g) ?? [],
+      ).toHaveLength(1);
+      expect(input.UpdateExpression!.match(/#state = /g) ?? []).toHaveLength(1);
+    });
+
+    test("GA merge writes inactive when the record config is incomplete and the row is currently active", async () => {
+      mockGetResource.mockResolvedValueOnce(approvedRecord(INCOMPLETE_CONFIG));
+      ddbMock.on(GetCommand).resolves({
+        Item: { config: COMPLETE_CONFIG, state: "active" },
+      });
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await handler(makeGaApprovedEvent() as RegistryEvent);
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ExpressionAttributeValues![":state"]).toBe("inactive");
+      expect(input.ExpressionAttributeValues![":configStatus"]).toBe(
+        "incomplete",
+      );
+    });
+
+    test("GA merge activates a record whose registry config is complete", async () => {
+      mockGetResource.mockResolvedValueOnce(approvedRecord(COMPLETE_CONFIG));
+      ddbMock.on(GetCommand).resolves({
+        Item: { config: "{}", state: "inactive", configStatus: "incomplete" },
+      });
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await handler(makeGaApprovedEvent() as RegistryEvent);
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ExpressionAttributeValues![":state"]).toBe("active");
+      expect(input.ExpressionAttributeValues![":configStatus"]).toBeUndefined();
+    });
+
+    test("the projection row written after the merge also keeps an incomplete config inactive", async () => {
+      mockGetResource.mockResolvedValueOnce(approvedRecord(undefined));
+      ddbMock.on(GetCommand).resolves({
+        Item: { config: "{}", state: "inactive", configStatus: "incomplete" },
+      });
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await handler(makeGaApprovedEvent() as RegistryEvent);
+
+      const projection = ddbMock
+        .commandCalls(UpdateCommand)
+        .map((c) => c.args[0].input)
+        .find((i) => i.UpdateExpression!.includes("#p_projectionVersion"));
+      expect(projection).toBeDefined();
+      expect(projection!.ExpressionAttributeValues![":p_state"]).toBe(
+        "inactive",
+      );
+    });
+  });
+
+  describe("shared helper", () => {
+    const lambdaDir = path.resolve(__dirname, "..");
+    const read = (file: string): string =>
+      fs.readFileSync(path.join(lambdaDir, file), "utf8");
+
+    test("registry-sync and ensure-agent-config-rows import the one helper from the util instead of copying it", () => {
+      for (const file of ["registry-sync.ts", "ensure-agent-config-rows.ts"]) {
+        const src = read(file);
+        expect(src).toMatch(
+          /import\s*\{[^}]*\bdemoteIncompleteAgentConfig\b[^}]*\}\s*from\s*"\.\.\/utils\/agent-config-contract"/,
+        );
+        expect(src).not.toMatch(/function\s+demoteIncompleteAgentConfig/);
+      }
+      // The inline copy of the rule PR #672 added is gone from the writer.
+      expect(read("ensure-agent-config-rows.ts")).not.toMatch(
+        /configStatus\s*=\s*"incomplete"/,
+      );
+      const util = fs.readFileSync(
+        path.resolve(lambdaDir, "../utils/agent-config-contract.ts"),
+        "utf8",
+      );
+      expect(util).toMatch(/export function demoteIncompleteAgentConfig/);
     });
   });
 });
