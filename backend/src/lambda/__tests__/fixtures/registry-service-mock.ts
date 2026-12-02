@@ -25,6 +25,38 @@ const records = new Map<string, MockRegistryRecord>();
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type MockDescriptor = Record<string, any>;
 
+/**
+ * Concurrency hooks (CIT-462 part B). `updateResource` first awaits the
+ * configured delay (so two in-flight writers genuinely interleave between
+ * their read and their write), then runs the hook, then writes.
+ */
+export interface UpdateResourceHookContext {
+  type: ResourceType;
+  id: string;
+  /** 1-based count of updateResource calls since resetMockRegistry. */
+  call: number;
+}
+let beforeUpdateResourceHook:
+  ((ctx: UpdateResourceHookContext) => void) | null = null;
+export function setBeforeUpdateResourceHook(
+  hook: ((ctx: UpdateResourceHookContext) => void) | null,
+): void {
+  beforeUpdateResourceHook = hook;
+}
+let updateResourceDelayMs = 0;
+export function setUpdateResourceDelayMs(ms: number): void {
+  updateResourceDelayMs = ms;
+}
+
+/** Current stored descriptor of a record (test assertions). */
+export function readMockDescriptor(
+  type: ResourceType,
+  id: string,
+): MockDescriptor {
+  const existing = records.get(`${type}:${id}`);
+  return JSON.parse(existing?.customDescriptorContent ?? "{}");
+}
+
 export function seedMockRegistry(
   resourceType: ResourceType,
   recordId: string,
@@ -40,87 +72,12 @@ export function seedMockRegistry(
 export function resetMockRegistry(): void {
   records.clear();
   beforeUpdateResourceHook = null;
+  updateResourceDelayMs = 0;
   listResourceSummariesCallCount = 0;
   getResourceCallCounts.clear();
   updateResourceCallCount = 0;
   updateResourceStatusCallCount = 0;
   deleteResourceCallCount = 0;
-}
-
-/**
- * Optimistic-concurrency model (CIT-462 part B). A record carries a
- * `recordVersion` string. `updateResource` mirrors the real service:
- *  - when the caller passes `expectedVersion` and it differs from the stored
- *    version, it throws a `RegistryConflictError`-named error and writes
- *    nothing;
- *  - every successful content write bumps the version;
- *  - `updateResourceStatus` / `submitForApproval` deliberately do NOT bump it
- *    (production code must not rely on status transitions moving the version).
- * A record seeded without a `recordVersion` and written without an
- * `expectedVersion` behaves exactly as before this model existed.
- */
-function nextVersion(current: string | undefined): string {
-  const n = Number(current);
-  return String((Number.isFinite(n) ? n : 0) + 1);
-}
-
-function mockConflictError(recordId: string): Error {
-  const err = new Error(
-    `Conflict: registry record ${recordId} was modified concurrently`,
-  );
-  err.name = "RegistryConflictError";
-  return err;
-}
-
-/**
- * Hook run at the start of every `updateResource`, BEFORE the version check.
- * Lets a test play the concurrent writer: change the stored record between
- * the resolver's read and its write (see `simulateConcurrentWrite`).
- */
-export interface UpdateResourceHookContext {
-  type: ResourceType;
-  id: string;
-  /** 1-based count of updateResource calls since resetMockRegistry. */
-  call: number;
-  expectedVersion: string | undefined;
-}
-let beforeUpdateResourceHook:
-  ((ctx: UpdateResourceHookContext) => void) | null = null;
-export function setBeforeUpdateResourceHook(
-  hook: ((ctx: UpdateResourceHookContext) => void) | null,
-): void {
-  beforeUpdateResourceHook = hook;
-}
-
-/**
- * A competing writer commits a change to the record's descriptor: `mutate`
- * edits the parsed descriptor in place, the record's version is bumped, and
- * nothing else (status, name) changes.
- */
-export function simulateConcurrentWrite(
-  type: ResourceType,
-  id: string,
-  mutate: (descriptor: MockDescriptor) => void,
-): void {
-  const existing = records.get(`${type}:${id}`);
-  if (!existing) throw new Error(`Record not found: ${type}:${id}`);
-  const descriptor = JSON.parse(existing.customDescriptorContent ?? "{}");
-  mutate(descriptor);
-  records.set(`${type}:${id}`, {
-    ...existing,
-    customDescriptorContent: JSON.stringify(descriptor),
-    recordVersion: nextVersion(existing.recordVersion),
-    updatedAt: new Date(),
-  });
-}
-
-/** Current stored descriptor of a record (test assertions). */
-export function readMockDescriptor(
-  type: ResourceType,
-  id: string,
-): MockDescriptor {
-  const existing = records.get(`${type}:${id}`);
-  return JSON.parse(existing?.customDescriptorContent ?? "{}");
 }
 
 /** Test-visible call counter: how many times listResourceSummaries() ran. */
@@ -314,20 +271,18 @@ export function getMockRegistryService() {
       input: UpdateResourceInput,
     ): Promise<RegistryRecord> {
       updateResourceCallCount += 1;
+      if (updateResourceDelayMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, updateResourceDelayMs),
+        );
+      }
       beforeUpdateResourceHook?.({
         type,
         id,
         call: updateResourceCallCount,
-        expectedVersion: input.expectedVersion,
       });
       const existing = records.get(`${type}:${id}`);
       if (!existing) throw new Error(`Record not found: ${type}:${id}`);
-      if (
-        input.expectedVersion !== undefined &&
-        input.expectedVersion !== existing.recordVersion
-      ) {
-        throw mockConflictError(id);
-      }
       const updated: MockRegistryRecord = {
         ...existing,
         ...(input.name !== undefined && { name: input.name }),
@@ -338,12 +293,6 @@ export function getMockRegistryService() {
           customDescriptorContent: input.customMetadata,
         }),
         recordId: id,
-        // Only versioned records move: unversioned seeds stay unversioned so
-        // tests written before the model keep seeing the records they seeded.
-        ...(input.expectedVersion !== undefined ||
-        existing.recordVersion !== undefined
-          ? { recordVersion: nextVersion(existing.recordVersion) }
-          : {}),
         updatedAt: new Date(),
       };
       records.set(`${type}:${id}`, updated);

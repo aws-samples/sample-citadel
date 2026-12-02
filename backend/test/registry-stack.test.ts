@@ -487,6 +487,41 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
     }
   });
 
+  // Per-app manifest lock (utils/app-manifest-lock.ts): every manifest write
+  // takes a conditional PutItem lock row on the AppsTable, may renew it with
+  // UpdateItem, and releases it with an owner-conditional DeleteItem.
+  test("registry-agent-record-resolver role can PutItem, UpdateItem and DeleteItem on the apps table (per-app manifest lock)", () => {
+    const fns = template.findResources("AWS::Lambda::Function", {
+      Properties: Match.objectLike({
+        Handler: "registry-agent-record-resolver.handler",
+      }),
+    });
+    const roleRef = (Object.values(fns)[0] as CfnLambdaFunctionResource)
+      .Properties?.Role?.["Fn::GetAtt"]?.[0];
+    expect(roleRef).toBeDefined();
+    const policies = template.findResources("AWS::IAM::Policy");
+    const appsActions = Object.values(policies)
+      .filter((p) =>
+        JSON.stringify((p as CfnIamPolicyResource).Properties?.Roles).includes(
+          roleRef as string,
+        ),
+      )
+      .flatMap(
+        (p) =>
+          (p as CfnIamPolicyResource).Properties?.PolicyDocument?.Statement ??
+          [],
+      )
+      .filter((st) => JSON.stringify(st.Resource ?? "").includes("AppsTable"))
+      .flatMap((st) => (Array.isArray(st.Action) ? st.Action : [st.Action]));
+    for (const action of [
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:DeleteItem",
+    ]) {
+      expect(appsActions).toContain(action);
+    }
+  });
+
   test("registry-agent-record-resolver role grants ssm:GetParameter on the governance enforcement parameters", () => {
     const fns = template.findResources("AWS::Lambda::Function", {
       Properties: Match.objectLike({

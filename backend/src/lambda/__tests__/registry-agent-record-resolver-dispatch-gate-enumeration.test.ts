@@ -438,26 +438,49 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
   );
 
   describe("commitManifestMutation applies the gate it is handed", () => {
-    test("its body calls assertManifestAccess with the caller-supplied event and role, on every attempt that re-reads", () => {
+    test("its body calls assertManifestAccess with the caller-supplied event and role, inside the withAppLock callback after the fresh read", () => {
       const fn = findTopLevelFunction(sf, "commitManifestMutation");
       const calls = collectCalls(functionBody(fn), sf);
       expect(calls.some((c) => c.callee === "assertManifestAccess")).toBe(true);
-      // Inside the retry loop (a `for` statement), not once before it.
-      let gateInLoop = false;
+      // Inside the function passed to withAppLock (so the role is checked
+      // against the record read under the lock), and after the getResource
+      // call that read it.
+      let gatePos = -1;
+      let readPos = -1;
+      let underLock = false;
       walk(functionBody(fn), (n) => {
-        if (ts.isForStatement(n)) {
-          walk(n.statement, (m) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "withAppLock"
+        ) {
+          const callback = n.arguments.find(
+            (arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg),
+          );
+          if (!callback) return;
+          underLock = true;
+          walk(callback, (m) => {
+            if (!ts.isCallExpression(m)) return;
             if (
-              ts.isCallExpression(m) &&
               ts.isIdentifier(m.expression) &&
               m.expression.text === "assertManifestAccess"
             ) {
-              gateInLoop = true;
+              gatePos = m.getStart(sf);
+            }
+            if (
+              ts.isPropertyAccessExpression(m.expression) &&
+              m.expression.name.text === "getResource" &&
+              readPos < 0
+            ) {
+              readPos = m.getStart(sf);
             }
           });
         }
       });
-      expect(gateInLoop).toBe(true);
+      expect(underLock).toBe(true);
+      expect(gatePos).toBeGreaterThan(-1);
+      expect(readPos).toBeGreaterThan(-1);
+      expect(gatePos).toBeGreaterThan(readPos);
     });
 
     test("every manifest-mutating GATED_OP handler writes through commitManifestMutation, never updateResource directly", () => {

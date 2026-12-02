@@ -57,6 +57,10 @@ import {
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
 import { CrossOrgAccessError } from "../utils/auth-event";
+import {
+  AppLockContentionError,
+  withAppLock,
+} from "../utils/app-manifest-lock";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -82,7 +86,7 @@ export interface RegistryLike {
   updateResource(
     type: string,
     id: string,
-    input: { customMetadata?: string; expectedVersion?: string },
+    input: { customMetadata?: string },
   ): Promise<RegistryRecordLike>;
 }
 
@@ -90,8 +94,6 @@ export interface RegistryRecordLike {
   recordId: string;
   name: string;
   customDescriptorContent?: string;
-  /** Registry `recordVersion` at read time; sent back as `expectedVersion`. */
-  recordVersion?: string;
 }
 
 export interface BindingContext {
@@ -193,38 +195,44 @@ async function mirrorToRegistry(
     /** Tracks which registry operation failed for structured logging. */
     let lastOperation: "getResource" | "updateResource" = "getResource";
     try {
-      const record = await deps.registryService!.getResource("agent", appId);
-      if (!record) return false;
+      // The mirror rewrites the whole manifest, so it takes the same per-app
+      // lock as the resolver's manifest writes (CIT-462 part B, decision
+      // 0c1463eb). Reading under the lock means a write built from a stale
+      // manifest (e.g. one that predates an access revocation) cannot
+      // restore the old `access` map.
+      return await withAppLock(
+        deps.docClient,
+        deps.appsTable,
+        appId,
+        async (lock) => {
+          const record = await deps.registryService!.getResource(
+            "agent",
+            appId,
+          );
+          if (!record) return false;
 
-      const updatedContent = writeManifestMutation(record, (m) => {
-        m.workflowIds = nextWorkflowIds;
-        m.version = ((m.version as number) ?? 1) + 1;
-      });
+          const updatedContent = writeManifestMutation(record, (m) => {
+            m.workflowIds = nextWorkflowIds;
+            m.version = ((m.version as number) ?? 1) + 1;
+          });
 
-      lastOperation = "updateResource";
-      // Send the version this read was based on, so a write built from a stale
-      // manifest (e.g. one that predates an access revocation) is refused
-      // instead of restoring the old `access` map. Do not rely on status
-      // transitions bumping the version; only content writes are guarded.
-      await deps.registryService!.updateResource("agent", appId, {
-        customMetadata: updatedContent,
-        ...(record.recordVersion
-          ? { expectedVersion: record.recordVersion }
-          : {}),
-      });
-      return true;
+          lastOperation = "updateResource";
+          await lock.ensureHeld();
+          await deps.registryService!.updateResource("agent", appId, {
+            customMetadata: updatedContent,
+          });
+          return true;
+        },
+      );
     } catch (err) {
-      // A version conflict means another writer won: the next iteration
-      // re-reads the fresh manifest and re-applies the workflowIds change,
-      // so retry immediately. Matched by name because the typed error lives
-      // in registry-service (importing it here risks a cycle, and tests mock
-      // that module).
-      if (
-        attempt < maxRetries &&
-        err instanceof Error &&
-        err.name === "RegistryConflictError"
-      ) {
-        continue;
+      if (err instanceof AppLockContentionError) {
+        // Best-effort mirror: the 6-hourly reconciler repairs drift, so do
+        // not stack a second retry budget on top of the lock's own.
+        console.warn("mirrorToRegistry: app manifest lock held, skipping", {
+          appId,
+          attempts: err.attempts,
+        });
+        return false;
       }
       if (attempt < maxRetries) {
         // Exponential backoff: 100ms, 200ms

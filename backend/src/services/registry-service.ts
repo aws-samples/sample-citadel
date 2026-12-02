@@ -72,12 +72,15 @@ export class RegistryThrottledError extends Error {
 
 /**
  * Thrown by `updateResource` when UpdateRegistryRecord answers
- * ConflictException: the record changed since the caller read it (or is
- * mid-update). `withRetry` does not retry it: repeating the same write with
- * the same stale `expectedVersion` can never succeed. The caller must re-read
- * the record, re-apply its change and write again (CIT-462 part B, decision
- * 6af3d3f1). Matched by `name` as well as `instanceof` so callers whose tests
- * mock this module without the class still recognise it.
+ * ConflictException: the record is mid-update or was changed by another
+ * writer. `withRetry` does not retry it: the caller decides whether to
+ * re-read and try again. Matched by `name` as well as `instanceof` so callers
+ * whose tests mock this module without the class still recognise it.
+ *
+ * Not a concurrency fence: the registry's `recordVersion` is a client-set
+ * label, not compare-and-set (CIT-462 part B, decision 0c1463eb), so app
+ * manifest writes serialise on a per-app lock item instead
+ * (utils/app-manifest-lock.ts).
  */
 export class RegistryConflictError extends Error {
   readonly recordId: string;
@@ -532,13 +535,6 @@ export interface RegistryRecord {
   createdAt?: Date;
   updatedAt?: Date;
   /**
-   * The registry's `recordVersion` for this record, as returned by
-   * GetRegistryRecord / UpdateRegistryRecord. Pass it back as
-   * `UpdateResourceInput.expectedVersion` to serialise read-modify-write
-   * cycles (see `updateResource`).
-   */
-  recordVersion?: string;
-  /**
    * Set by `updateResource` when the write itself (UpdateRegistryRecord)
    * succeeded but the post-write settle step (waitForStableState /
    * getResource) exhausted its retries — e.g. sustained throttling. The
@@ -701,14 +697,6 @@ export interface UpdateResourceInput {
   name?: string;
   description?: string;
   customMetadata?: string; // serialised JSON
-  /**
-   * The `recordVersion` the caller read the record at. Sent as
-   * `recordVersion` on UpdateRegistryRecord so a write based on a stale read
-   * is refused with a ConflictException (surfaced as
-   * {@link RegistryConflictError}) instead of overwriting a concurrent edit.
-   * Omit for last-writer-wins.
-   */
-  expectedVersion?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,7 +1070,6 @@ export class RegistryService {
         customDescriptorContent,
         createdAt: result.createdAt,
         updatedAt: result.updatedAt,
-        recordVersion: result.recordVersion,
       };
     } catch (err: unknown) {
       if (
@@ -1295,9 +1282,6 @@ export class RegistryService {
                     },
                   }
                 : undefined,
-            // Optimistic-concurrency token (CIT-462 part B): see
-            // UpdateResourceInput.expectedVersion.
-            recordVersion: input.expectedVersion,
           }),
         );
       } catch (err: unknown) {
@@ -1319,7 +1303,6 @@ export class RegistryService {
       customDescriptorContent: result.descriptors?.custom?.data,
       createdAt: result.createdAt,
       updatedAt: result.updatedAt,
-      recordVersion: result.recordVersion,
     };
 
     // GA moves a record through UPDATING before it settles on its final

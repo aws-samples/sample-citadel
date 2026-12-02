@@ -120,6 +120,11 @@ import {
 import { getAppMetrics as getAppMetricsImpl } from "./app-metrics-handler";
 import { callerMeetsAppRole } from "../utils/app-manifest-access";
 import {
+  AppLockContentionError,
+  AppLockLostError,
+  withAppLock,
+} from "../utils/app-manifest-lock";
+import {
   upsertAppMeta,
   updateAppMetaFields,
   deleteAppMeta,
@@ -747,23 +752,19 @@ function writeManifestMutation(
   return JSON.stringify(descriptor);
 }
 
-/** Max read-authorize-mutate-write attempts per manifest write (CIT-462 B). */
-const MANIFEST_WRITE_MAX_ATTEMPTS = 3;
-/** Linear backoff between attempts: 25 ms, 50 ms. */
-const MANIFEST_WRITE_RETRY_DELAY_MS = 25;
-
 /**
- * Thrown when a manifest write kept losing the race against concurrent
- * writers for every attempt. The message starts with `Conflict:` like the
- * other optimistic-lock errors in this resolver, so callers and the UI treat
- * it as "reload and try again".
+ * Thrown when a manifest write could not take the app's write lock because
+ * another writer held it for every attempt, or when the lock was lost before
+ * the write (expired and taken over). The message starts with `Conflict:` like
+ * the other optimistic-lock errors in this resolver, so callers and the UI
+ * treat it as "reload and try again".
  */
 export class AppManifestConflictError extends Error {
   readonly appId: string;
   readonly attempts: number;
   constructor(appId: string, attempts: number) {
     super(
-      `Conflict: app ${appId} was modified concurrently (${attempts} attempts). Please retry.`,
+      `Conflict: app ${appId} was modified concurrently (${attempts} attempt${attempts === 1 ? "" : "s"}). Please retry.`,
     );
     this.name = "AppManifestConflictError";
     this.appId = appId;
@@ -771,20 +772,7 @@ export class AppManifestConflictError extends Error {
   }
 }
 
-/**
- * True for a write refused because the record moved on since it was read.
- * Matched by name so it recognises the service's `RegistryConflictError`
- * without importing the class (suites that mock the service module do not
- * export it) and a raw SDK `ConflictException`.
- */
-function isManifestWriteConflict(err: unknown): boolean {
-  const name = err instanceof Error ? err.name : "";
-  return name === "RegistryConflictError" || name === "ConflictException";
-}
-
-let warnedUnversionedRecord = false;
-
-/** What one attempt of a manifest write wants to do to a freshly read record. */
+/** What a manifest write wants to do to a freshly read record. */
 interface ManifestWritePlan<C> {
   /** Edits a shallow clone of the fresh manifest (see writeManifestMutation). */
   mutate: (manifest: AgentAppManifest) => void;
@@ -797,100 +785,92 @@ interface ManifestWritePlan<C> {
 
 /**
  * The single write path for app manifest mutations (CIT-462 part B, decision
- * 6af3d3f1). Every manifest write is a read-modify-write of the whole
+ * 0c1463eb). Every manifest write is a read-modify-write of the whole
  * `customDescriptorContent`, so two concurrent writers used to overwrite each
  * other, and a stale copy could restore an access grant that an owner had just
- * revoked. Each attempt here:
+ * revoked. The registry's `recordVersion` cannot fence this: it is a
+ * client-set label, not compare-and-set. Writers therefore serialise on a
+ * per-app lock item in the AppsTable (utils/app-manifest-lock.ts), and under
+ * that lock this function:
  *
- *   1. reads the record (and its registry `recordVersion`);
+ *   1. reads the record (always fresh: nothing read before the lock is
+ *      trusted, because it may predate the previous holder's write);
  *   2. re-checks the caller's role against THAT record's manifest (`access`),
- *      so a caller revoked while the write was in flight is refused on retry;
+ *      so a caller revoked while waiting for the lock is refused;
  *   3. calls `plan(record)`, which validates against the fresh record and
  *      returns the mutation (and may throw);
- *   4. writes with `expectedVersion = record.recordVersion`. A write based on a
- *      stale read is refused by the registry (ConflictException ->
- *      RegistryConflictError) and the loop starts again from step 1.
+ *   4. writes, after making sure the lock has enough lifetime left.
  *
- * After MANIFEST_WRITE_MAX_ATTEMPTS conflicts it throws
- * {@link AppManifestConflictError}. Errors from steps 1 to 3 are never retried.
+ * The lock is released (owner-conditional) before this function returns, so
+ * post-write work in the caller (events, mirrors that take the lock
+ * themselves) runs outside it. When the lock stays held by someone else
+ * through the acquire budget, or is lost before the write, it throws
+ * {@link AppManifestConflictError}. Errors from steps 1 to 3 propagate as-is.
  *
- * What the version does NOT cover: status transitions. `updateResourceStatus`,
- * `submitForApproval` and `decideRecord` are not guaranteed to change
- * `recordVersion`, so a status change landing between the read and the write
- * is not detected by the version. Do not rely on a transition bumping it;
- * `plan` must re-derive anything status-dependent from the fresh record, and
- * status writes keep their own `expectedStatus` guard.
- *
- * `initial` lets a caller that has already read AND authorized a record (and
- * planned against it) hand it in for the first attempt, to avoid a second
- * read and role check. Later attempts always re-read and re-authorize.
- * A record the registry returns without a `recordVersion` is written without
- * a version check (last writer wins); that is logged once per process.
+ * Scope: the lock only excludes other writers that take it. Status writes
+ * (`updateResourceStatus`, `submitForApproval`, `decideRecord`) do not, and
+ * keep their own `expectedStatus` guard; `plan` must re-derive anything
+ * status-dependent from the fresh record.
  */
 async function commitManifestMutation<C = undefined>(opts: {
   appId: string;
   access?: { event: unknown; role: "viewer" | "editor" | "owner" };
-  initial?: RegistryRecord;
   plan: (
     record: RegistryRecord,
   ) => ManifestWritePlan<C> | Promise<ManifestWritePlan<C>>;
 }): Promise<{ record: RegistryRecord; context: C }> {
-  const { appId, access, initial, plan } = opts;
-  for (let attempt = 1; attempt <= MANIFEST_WRITE_MAX_ATTEMPTS; attempt++) {
-    const reused = attempt === 1 && initial !== undefined;
-    const record =
-      reused && initial
-        ? initial
-        : await getRegistryService().getResource("agent", appId);
-    if (!record) {
-      throw new Error("App not found");
-    }
-    if (access && !reused) {
-      await assertManifestAccess(appId, record, access.event, access.role);
-    }
+  const { appId, access, plan } = opts;
+  try {
+    return await withAppLock(
+      getDocClient(),
+      APPS_TABLE,
+      appId,
+      async (lock) => {
+        const record = await getRegistryService().getResource("agent", appId);
+        if (!record) {
+          throw new Error("App not found");
+        }
+        if (access) {
+          await assertManifestAccess(appId, record, access.event, access.role);
+        }
 
-    const planned = await plan(record);
-    const content = writeManifestMutation(record, planned.mutate);
+        const planned = await plan(record);
+        const content = writeManifestMutation(record, planned.mutate);
 
-    if (record.recordVersion === undefined && !warnedUnversionedRecord) {
-      warnedUnversionedRecord = true;
-      console.warn(
-        "commitManifestMutation: registry returned no recordVersion; manifest writes are last-writer-wins",
-        { appId },
-      );
-    }
+        // Renews the lock if planning ate into its lifetime; throws
+        // AppLockLostError if another writer has taken over.
+        await lock.ensureHeld();
 
-    try {
-      const updated = await getRegistryService().updateResource(
-        "agent",
-        appId,
-        {
-          ...(planned.name !== undefined && { name: planned.name }),
-          ...(planned.description !== undefined && {
-            description: planned.description,
-          }),
-          customMetadata: content,
-          expectedVersion: record.recordVersion,
-        },
-      );
-      return { record: updated, context: planned.context };
-    } catch (err) {
-      if (!isManifestWriteConflict(err)) {
-        throw err;
-      }
-      console.warn("commitManifestMutation: stale record version, retrying", {
-        appId,
-        attempt,
-        maxAttempts: MANIFEST_WRITE_MAX_ATTEMPTS,
-      });
-      if (attempt < MANIFEST_WRITE_MAX_ATTEMPTS) {
-        await new Promise((resolve) =>
-          setTimeout(resolve, MANIFEST_WRITE_RETRY_DELAY_MS * attempt),
+        const updated = await getRegistryService().updateResource(
+          "agent",
+          appId,
+          {
+            ...(planned.name !== undefined && { name: planned.name }),
+            ...(planned.description !== undefined && {
+              description: planned.description,
+            }),
+            customMetadata: content,
+          },
         );
-      }
+        return { record: updated, context: planned.context };
+      },
+    );
+  } catch (err) {
+    if (err instanceof AppLockContentionError) {
+      console.warn("commitManifestMutation: manifest lock held, giving up", {
+        appId,
+        attempts: err.attempts,
+      });
+      throw new AppManifestConflictError(appId, err.attempts);
     }
+    if (err instanceof AppLockLostError) {
+      console.warn("commitManifestMutation: manifest lock lost before write", {
+        appId,
+      });
+      throw new AppManifestConflictError(appId, 1);
+    }
+    throw err;
   }
-  throw new AppManifestConflictError(appId, MANIFEST_WRITE_MAX_ATTEMPTS);
 }
 
 /**
@@ -2013,8 +1993,8 @@ async function updateApp(
   await assertManifestAccess(input.appId, existing, event, "editor");
 
   // Every check between the read and the write lives here so the write path
-  // can re-run it against a freshly read record after a version conflict
-  // (see commitManifestMutation). The caller's editor role on `record` is
+  // can re-run it against the record read under the app's write lock (see
+  // commitManifestMutation). The caller's editor role on `record` is
   // checked by the caller of this function.
   const preflight = async (record: RegistryRecord) => {
     const existingManifest = readManifest(record);
@@ -2390,17 +2370,17 @@ async function updateApp(
 
   // Merge the input fields over the existing AgentApp projection, then run
   // through the factory so the Registry write goes through the canonical
-  // input-boundary projection rule. Planned per attempt: on a version
-  // conflict the record is re-read, re-authorized and re-planned (including
-  // the preflight above), and everything after the write uses the values of
-  // the attempt that landed. A status DECISION cannot appear on a retry
-  // path: decisions never write the manifest.
+  // input-boundary projection rule. Planned under the app's write lock
+  // against a record read after the lock was taken: the preflight above runs
+  // again on it, because the record read at the top of this function may
+  // predate the previous lock holder's write. A status DECISION can appear
+  // here only if the status moved while waiting for the lock; decisions never
+  // write the manifest, so that is reported as a conflict.
   const { record, context: written } = await commitManifestMutation({
     appId: input.appId,
     access: { event, role: "editor" },
-    initial: existing,
     plan: async (fresh) => {
-      const p = fresh === existing ? pre : await preflight(fresh);
+      const p = await preflight(fresh);
       if (p.isDecision) {
         throw new Error(
           `Conflict: app ${input.appId} status changed concurrently. Please retry.`,
@@ -2698,9 +2678,9 @@ export async function updateAgentBinding(
     throw new Error("ValidationError: an app cannot be bound as its own agent");
   }
 
-  // Everything below runs per attempt against a freshly read record, so a
-  // retry after a version conflict re-validates the binding (and the caller's
-  // editor role) instead of re-applying a stale decision.
+  // Everything below runs under the app's write lock against a record read
+  // after the lock was taken, so the binding (and the caller's editor role)
+  // is validated against the latest manifest.
   const { record: updated } = await commitManifestMutation({
     appId: input.appId,
     access: event !== undefined ? { event, role: "editor" } : undefined,
@@ -3182,7 +3162,7 @@ async function setAppConfigSchema(
     appId,
     access: { event, role: "editor" },
     plan: (record) => {
-      // Checked against the FRESH manifest on every attempt: a concurrent
+      // Checked against the manifest read under the lock: a concurrent
       // write that bumped the version makes the caller's `version` stale.
       if ((readManifest(record).version ?? 1) !== version) {
         throw new Error(

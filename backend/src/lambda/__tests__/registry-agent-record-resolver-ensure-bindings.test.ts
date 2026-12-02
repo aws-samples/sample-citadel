@@ -37,8 +37,11 @@ import {
   PutEventsCommand,
 } from "@aws-sdk/client-eventbridge";
 import { mockClient } from "aws-sdk-client-mock";
+import { installFakeAppsTable } from "./fixtures/fake-apps-table";
 
 const ebMock = mockClient(EventBridgeClient);
+// Manifest writes take a per-app lock row in the AppsTable (CIT-462 B).
+installFakeAppsTable();
 
 // ── Stateful in-memory registry ─────────────────────────────────────────────
 // The shared fixture's updateResource does not translate `customMetadata` →
@@ -376,11 +379,15 @@ describe("ensureAppAgentBindings", () => {
   test("gives up after the bounded retry budget and itemizes the failure", async () => {
     seedApp();
     seedFabricatedActiveAgent("agt000000001");
-    // More consecutive conflicts than the retry budget allows. Each binding
-    // write retries up to 3 times inside the manifest write path (CIT-462 B),
-    // and ensureAppAgentBindings wraps that in its own 3-attempt retry, so
-    // the budget is 3 x 3 = 9 consecutive conflicts.
-    updateFailureQueue = Array.from({ length: 10 }, () => conflictError());
+    // More consecutive conflicts than the retry budget allows.
+    updateFailureQueue = [
+      conflictError(),
+      conflictError(),
+      conflictError(),
+      conflictError(),
+      conflictError(),
+      conflictError(),
+    ];
 
     const result = await ensureAppAgentBindings(
       APP_ID,

@@ -1,11 +1,12 @@
 /**
- * RegistryService optimistic-write support (CIT-462 part B, decision 6af3d3f1).
+ * RegistryService conflict handling (CIT-462 part B, decision 0c1463eb).
  *
- *  - getResource surfaces the registry's `recordVersion`.
- *  - updateResource sends the caller's expected version as `recordVersion`.
- *  - A ConflictException from UpdateRegistryRecord becomes a typed
- *    RegistryConflictError, and withRetry does NOT retry it (a retry with the
- *    same stale version could never succeed).
+ *  - A ConditionalCheck-style ConflictException from UpdateRegistryRecord
+ *    becomes a typed RegistryConflictError, and withRetry does NOT retry it.
+ *  - updateResource sends no `recordVersion`: the registry treats it as a
+ *    client-set label, not compare-and-set, so it is not a concurrency fence.
+ *    App manifest writes serialise on a per-app lock instead
+ *    (utils/app-manifest-lock.ts).
  */
 
 import {
@@ -27,7 +28,7 @@ function conflict(): Error {
   return err;
 }
 
-describe("RegistryService record version", () => {
+describe("RegistryService conflict handling", () => {
   let service: RegistryService;
 
   beforeEach(() => {
@@ -43,46 +44,13 @@ describe("RegistryService record version", () => {
     jest.restoreAllMocks();
   });
 
-  it("getResource returns the registry recordVersion", async () => {
-    sdkMock.on(GetRegistryRecordCommand).resolves({
-      recordId: "app-1",
-      name: "App",
-      status: "DRAFT",
-      recordType: RecordType.CUSTOM,
-      recordVersion: "7",
-      descriptors: { custom: { data: MANIFEST_DESCRIPTOR } },
-    });
-
-    const record = await service.getResource("agent", "app-1");
-
-    expect(record?.recordVersion).toBe("7");
-  });
-
-  it("updateResource sends expectedVersion as recordVersion", async () => {
+  it("updateResource never sends recordVersion to UpdateRegistryRecord", async () => {
     sdkMock.on(UpdateRegistryRecordCommand).resolves({
       recordId: "app-1",
       name: "App",
       status: "DRAFT",
       recordVersion: "8",
       descriptors: { custom: { data: MANIFEST_DESCRIPTOR } },
-    });
-
-    const result = await service.updateResource("agent", "app-1", {
-      customMetadata: MANIFEST_DESCRIPTOR,
-      expectedVersion: "7",
-    });
-
-    const sent = sdkMock.commandCalls(UpdateRegistryRecordCommand)[0].args[0]
-      .input;
-    expect(sent.recordVersion).toBe("7");
-    expect(result.recordVersion).toBe("8");
-  });
-
-  it("updateResource omits recordVersion when no expectedVersion is given", async () => {
-    sdkMock.on(UpdateRegistryRecordCommand).resolves({
-      recordId: "app-1",
-      name: "App",
-      status: "DRAFT",
     });
 
     await service.updateResource("agent", "app-1", {
@@ -94,13 +62,27 @@ describe("RegistryService record version", () => {
     expect(sent.recordVersion).toBeUndefined();
   });
 
+  it("returned records do not surface the registry recordVersion", async () => {
+    sdkMock.on(GetRegistryRecordCommand).resolves({
+      recordId: "app-1",
+      name: "App",
+      status: "DRAFT",
+      recordType: RecordType.CUSTOM,
+      recordVersion: "7",
+      descriptors: { custom: { data: MANIFEST_DESCRIPTOR } },
+    });
+
+    const record = await service.getResource("agent", "app-1");
+
+    expect(record).not.toHaveProperty("recordVersion");
+  });
+
   it("maps ConflictException to RegistryConflictError and does not retry it", async () => {
     sdkMock.on(UpdateRegistryRecordCommand).rejects(conflict());
 
     await expect(
       service.updateResource("agent", "app-1", {
         customMetadata: MANIFEST_DESCRIPTOR,
-        expectedVersion: "7",
       }),
     ).rejects.toBeInstanceOf(RegistryConflictError);
 

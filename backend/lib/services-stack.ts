@@ -1579,6 +1579,18 @@ def handler(event, context):
           ],
         }),
       );
+      // Per-app manifest lock (utils/app-manifest-lock.ts): addAppComponent /
+      // updateAgentBinding run in this Lambda through ensureAppAgentBindings
+      // and take a conditional PutItem lock row on the AppsTable, renew it
+      // with UpdateItem (granted above) and release it with an
+      // owner-conditional DeleteItem. DeleteItem is granted on the apps table
+      // ONLY; without it the release fails and the lock lingers until expiry.
+      intakeOrchestrationResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["dynamodb:DeleteItem"],
+          resources: [tableArn(`citadel-apps-${props.environment}`)],
+        }),
+      );
       // intakeCreateApp idempotency guard: findAppBySourceProjectId scans
       // the AppsTable #META mirror for the session's sourceProjectId
       // before creating. Scoped to the apps table ONLY — the workflows
