@@ -404,9 +404,16 @@ def _emit_canary_assignment_metric(arm: str, workflow_id: str = '') -> None:
 
 
 def _check_release_gate(
-    agent_id: str, workflow_id: str, execution_id: str = ''
+    agent_id: str, workflow_id: str, execution_id: str = '',
+    org_id: str | None = None,
 ) -> tuple[bool, str | None]:
     """Evaluates the release-aware dispatch gate for one node dispatch.
+
+    ``org_id`` is the execution's organisation NAME. It decides only which
+    enforcement mode and grandfathering cutoff apply (the stricter of the
+    deployment values and that organisation's override, CIT-217 slice 2); an
+    unresolved org uses the deployment values. The pointer lookup below still
+    resolves releases for the single deployment org (``RELEASE_DEFAULT_ORG_ID``).
 
     Returns ``(refused, refusal_reason)``. ``refused`` is always False
     when ``RELEASE_DISPATCH_ENVIRONMENT`` is unset (the gate's own feature
@@ -435,11 +442,11 @@ def _check_release_gate(
         )
         return True, 'release_governance_package_unavailable'
 
-    state = load_governance_state()
+    state = load_governance_state(org_id=org_id) if org_id else load_governance_state()
     enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
 
-    org_id = os.environ.get('RELEASE_DEFAULT_ORG_ID') or ''
-    if not org_id:
+    release_org_id = os.environ.get('RELEASE_DEFAULT_ORG_ID') or ''
+    if not release_org_id:
         # Org id is unconfigured — refuse in strict, would_block in shadow,
         # without calling DynamoDB (no meaningful lookup can happen with an
         # empty partition key).
@@ -466,7 +473,7 @@ def _check_release_gate(
         return False, None
 
     release_result = resolve_release(
-        org_id=org_id,
+        org_id=release_org_id,
         agent_target_id=agent_id,
         environment=release_dispatch_environment,
         # D1: server-minted stickiness key = executionId (the stepRunner's
@@ -558,7 +565,7 @@ def _emit_approval_dispatch_metric(
         _logger.warning('approval-dispatch metric emit failed: %s', exc)
 
 
-def _load_approval_governance_state():
+def _load_approval_governance_state(org_id: str | None = None):
     """Patchable wrapper around ``load_governance_state()`` for the
     approval gate.
 
@@ -573,11 +580,12 @@ def _load_approval_governance_state():
     patches by default so ordinary stepRunner tests never touch real
     governance state at all.
     """
-    return load_governance_state()
+    return load_governance_state(org_id=org_id) if org_id else load_governance_state()
 
 
 def _check_approval_gate(
-    agent_id: str, workflow_id: str, execution_id: str = ''
+    agent_id: str, workflow_id: str, execution_id: str = '',
+    org_id: str | None = None,
 ) -> tuple[bool, str | None]:
     """Evaluates the record-approval dispatch gate for one node dispatch.
 
@@ -593,7 +601,8 @@ def _check_approval_gate(
     always constructed by the calling adapter).
 
     Resolves and decides using the SAME ``load_governance_state()``
-    snapshot (mode/effective_at) the release gate uses, read through the
+    snapshot (mode/effective_at, tightened by the execution's ``org_id``
+    when one is given, CIT-217 slice 2) the release gate uses, read through the
     patchable ``_load_approval_governance_state()`` wrapper above. That
     read is itself wrapped in try/except (finding: PR213 CI hang) — a
     governance-state read failure (real DDB error, or a misconfigured
@@ -615,7 +624,7 @@ def _check_approval_gate(
         return True, 'approval_governance_package_unavailable'
 
     try:
-        state = _load_approval_governance_state()
+        state = _load_approval_governance_state(org_id)
         enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
         effective_at = getattr(state, 'effective_at', None)
     except Exception as exc:  # noqa: BLE001 — a broken governance read must
@@ -1200,7 +1209,7 @@ def invoke_node(
     # drives) so the execution fails/advances cleanly rather than leaving
     # the node stranded in pending.
     _release_refused, _release_refusal_reason = _check_release_gate(
-        agent_id, workflow_id, execution_id
+        agent_id, workflow_id, execution_id, org_id=org_id
     )
     if _release_refused:
         handle_node_failure(execution_id, node_id, _release_refusal_reason)
@@ -1211,7 +1220,7 @@ def invoke_node(
     # mutation). Strict refusals write a terminal node failure the same
     # way.
     _approval_refused, _approval_refusal_reason = _check_approval_gate(
-        agent_id, workflow_id, execution_id
+        agent_id, workflow_id, execution_id, org_id=org_id
     )
     if _approval_refused:
         handle_node_failure(execution_id, node_id, _approval_refusal_reason)

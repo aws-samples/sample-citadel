@@ -211,6 +211,70 @@ class TestGovernanceSnapshotWiring:
         assert entry['DetailType'] == 'workflow.node.failed'
 
 
+class TestSnapshotOrganisationOrder:
+    """CIT-217 slice 2: the parent resolves the org BEFORE the snapshot, so the
+    snapshot carries the org's effective enforcement mode."""
+
+    def _run(self, execution_org):
+        calls = []
+        mock_events = MagicMock()
+        mock_events.put_events.return_value = {'FailedEntryCount': 0}
+
+        def _resolve(execution_id):
+            calls.append(('resolve_org', execution_id))
+            return execution_org
+
+        def _snapshot(execution_id, org_id=None):
+            calls.append(('snapshot', execution_id, org_id))
+            return None
+
+        with patch.dict('os.environ', _NODE_ENV):
+            with patch('boto3.resource'), patch('boto3.client', return_value=mock_events):
+                index = _fresh_index()
+                with patch.object(index, 'load_config_from_dynamodb',
+                                  return_value={'orgId': execution_org, 'config': {'filename': 'agent.py', 'credentialMode': 'none'}}), \
+                     patch.object(index, 'get_scoped_credentials', return_value=None), \
+                     patch.object(index, 'load_file_from_s3_into_tmp'), \
+                     patch.object(index, '_resolve_execution_org_id', side_effect=_resolve), \
+                     patch.object(index, '_prepare_governance_snapshot', side_effect=_snapshot), \
+                     patch.object(index, 'run_agent_in_subprocess', return_value='done'):
+                    index.process_event(_msg({}), {})
+        return calls
+
+    def test_org_is_resolved_before_the_snapshot_and_passed_to_it(self):
+        calls = self._run('acme')
+
+        snapshot_at = next(i for i, c in enumerate(calls) if c[0] == 'snapshot')
+        assert ('resolve_org', 'exec-1') in calls[:snapshot_at]
+        assert calls[snapshot_at] == ('snapshot', 'exec-1', 'acme')
+
+    def test_unresolved_org_reaches_the_snapshot_as_empty(self):
+        calls = self._run('')
+
+        assert ('snapshot', 'exec-1', '') in calls
+
+
+class TestPrepareGovernanceSnapshotForwardsOrg:
+    def test_org_id_reaches_the_constitution_gate_snapshot(self, tmp_path):
+        seen = {}
+
+        def _prepare(**kwargs):
+            seen.update(kwargs)
+            return '/tmp/x.pkl'
+
+        with patch.dict('os.environ', _NODE_ENV):
+            with patch('boto3.resource'), patch('boto3.client'):
+                index = _fresh_index()
+                import constitution_gate
+                with patch.object(constitution_gate, 'prepare_governance_snapshot', _prepare), \
+                     patch.object(index, '_begin_invocation_dir', return_value=str(tmp_path)):
+                    path = index._prepare_governance_snapshot('exec-1', 'acme')
+
+        assert path == '/tmp/x.pkl'
+        assert seen['execution_id'] == 'exec-1'
+        assert seen['org_id'] == 'acme'
+
+
 class TestEmptyAndUnknownConfiguration:
     """Empty config → byte-identical behaviour; unknown keys ignored."""
 

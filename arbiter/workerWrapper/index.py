@@ -261,7 +261,9 @@ except ImportError as e:  # pragma: no cover — deployment bundling gap, see mo
     }))
 
 
-def _check_approval_gate(agent_record: dict, agent_id: str) -> None:
+def _check_approval_gate(
+    agent_record: dict, agent_id: str, org_id: str | None = None,
+) -> None:
     """Second layer (defence in depth) beside the exec-spec gate: re-check
     the already-fetched agent record's registry approval status.
 
@@ -272,7 +274,11 @@ def _check_approval_gate(agent_record: dict, agent_id: str) -> None:
 
     Resolves + decides with the governance mode/effective_at loaded via
     ``load_governance_state()`` (module-level cached, same TTL/semantics
-    the supervisor and stepRunner choke points already rely on).
+    the supervisor and stepRunner choke points already rely on). ``org_id``
+    is the execution's (or dispatching orchestration's) organisation NAME:
+    when set, the mode is the stricter of the deployment mode and that
+    organisation's override, and the cutoff the earliest of the two
+    (CIT-217 slice 2). An unresolved org uses the deployment values.
 
     strict + refused -> raises ``RecordNotApprovedError`` (classify() maps
     it to APPROVAL_ABSENT). shadow/permissive -> log only when the
@@ -287,7 +293,7 @@ def _check_approval_gate(agent_record: dict, agent_id: str) -> None:
         )
 
     try:
-        state = load_governance_state()
+        state = load_governance_state(org_id=org_id) if org_id else load_governance_state()
         enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
         effective_at = getattr(state, 'effective_at', None)
         resolution = resolve_record_approval(agent_record)
@@ -1533,15 +1539,22 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
         print(f"Failed to invoke credential vender: {e}")
         raise CredentialRefusal(VEND_FAILED, agent_name) from e
 
-def _prepare_governance_snapshot(execution_id: str) -> str | None:
+def _prepare_governance_snapshot(
+    execution_id: str, org_id: str | None = None,
+) -> str | None:
     """Load the constitution gate's read-only evidence with the worker's role.
+
+    ``org_id`` is the execution's organisation, resolved by the caller before
+    this call so the snapshot carries that org's effective enforcement mode
+    (CIT-217 slice 2). An empty or missing org yields the deployment values.
 
     None (logged) leaves the subprocess to read live, which fails closed.
     """
     try:
         from constitution_gate import prepare_governance_snapshot
         return prepare_governance_snapshot(
-            execution_id=execution_id, directory=_begin_invocation_dir(),
+            execution_id=execution_id, org_id=org_id or None,
+            directory=_begin_invocation_dir(),
         )
     except Exception:  # noqa: BLE001 — subprocess falls back to a fail-closed live read
         print(json.dumps({
@@ -2539,7 +2552,7 @@ def _process_workflow_node(event, message_attributes=None):
             # Second layer (defence in depth), CIT-041 PR2: re-check registry
             # approval on the SAME already-fetched item, beside the exec-spec
             # gate below. Raises before any further dispatch work on refusal.
-            _check_approval_gate(agent, msg.agent_id)
+            _check_approval_gate(agent, msg.agent_id, _wf_exec_org)
             config = _parse_agent_config(config, agent_id=msg.agent_id, field_name='config')
 
             # A node's modelOverride gets the same enabled-model-catalog check
@@ -2644,9 +2657,13 @@ def _process_workflow_node(event, message_attributes=None):
             governance_outbox_path = None
             node_org_id = ''
             try:
-                governance_snapshot_path = _prepare_governance_snapshot(msg.execution_id)
-                governance_outbox_path = _prepare_governance_outbox()
+                # The org is resolved BEFORE the snapshot: the snapshot bakes
+                # in that org's effective enforcement mode (CIT-217 slice 2).
                 node_org_id = _resolve_execution_org_id(msg.execution_id)
+                governance_snapshot_path = _prepare_governance_snapshot(
+                    msg.execution_id, node_org_id,
+                )
+                governance_outbox_path = _prepare_governance_outbox()
                 extra_env = build_subprocess_env(
                     {},
                     model_override=model_override,
@@ -2866,7 +2883,7 @@ def process_event(event, context, message_attributes=None):
     # Second layer (defence in depth), CIT-041 PR2: re-check registry
     # approval on the SAME already-fetched item, beside the exec-spec gate
     # below. Raises before any further dispatch work on refusal.
-    _check_approval_gate(agent, agent_name)
+    _check_approval_gate(agent, agent_name, org_id)
 
     config = _parse_agent_config(config, agent_id=agent_name, field_name='config')
 

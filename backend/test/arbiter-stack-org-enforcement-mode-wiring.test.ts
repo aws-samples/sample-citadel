@@ -1,0 +1,348 @@
+/**
+ * CIT-217 slice 2: the arbiter Lambdas that load governance state (worker,
+ * step runner, supervisor) read an organisation's enforcement-mode override
+ * from the organisation table.
+ *
+ * The organisation table also holds `EXTERNAL_ID#<name>` rows whose
+ * `externalId` attribute is a per-tenant STS secret, so a table-wide read
+ * grant would let a compromised worker read other tenants' external ids. The
+ * grant is therefore GetItem only, restricted with `dynamodb:Attributes` to
+ * the five attributes the reader projects, and `Null: dynamodb:Attributes:
+ * false` makes a ProjectionExpression mandatory (with `ForAllValues` alone, a
+ * request that names no attributes would satisfy the condition).
+ */
+import * as cdk from "aws-cdk-lib";
+import { Template } from "aws-cdk-lib/assertions";
+import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
+import * as events from "aws-cdk-lib/aws-events";
+import * as lambda from "aws-cdk-lib/aws-lambda";
+import * as appsync from "aws-cdk-lib/aws-appsync";
+import { Bucket } from "aws-cdk-lib/aws-s3";
+import * as fs from "fs";
+import * as path from "path";
+import {
+  scaffoldBackendAssetDirs,
+  scaffoldArbiterStubs,
+} from "./helpers/scaffold-stub-assets";
+
+scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
+scaffoldArbiterStubs();
+
+import { ArbiterStack } from "../lib/arbiter-stack";
+
+const ORG_TABLE_NAME = "citadel-organisations-test";
+const GOVERNED_FUNCTIONS = [
+  "WorkerAgentWrapper",
+  "StepRunnerFunction",
+  "SupervisorAgent",
+];
+// Mirrors _ORG_RESERVATION_ATTRIBUTES + _ORG_ROW_ATTRIBUTES in
+// arbiter/governance/hierarchy.py.
+const ALLOWED_ATTRIBUTES = [
+  "enforcementEffectiveAt",
+  "enforcementMode",
+  "itemType",
+  "orgId",
+  "reservedOrgId",
+];
+
+function mockTable(
+  scope: cdk.Stack,
+  id: string,
+  tableName: string,
+  pk: string,
+): dynamodb.Table {
+  return new dynamodb.Table(scope, id, {
+    tableName,
+    partitionKey: { name: pk, type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    removalPolicy: cdk.RemovalPolicy.DESTROY,
+  });
+}
+
+function synth(withOrganisationTable: boolean): Template {
+  const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  const backendStack = new cdk.Stack(app, "MockBackendStackOrgMode", {
+    env: { account: "123456789012", region: "us-east-1" },
+  });
+  const agentEventBus = new events.EventBus(backendStack, "AgentEventBus", {
+    eventBusName: "citadel-agents-test",
+  });
+  const agentConfigTable = mockTable(
+    backendStack,
+    "AgentConfigTable",
+    "citadel-agents-test",
+    "agentId",
+  );
+  const codeBucket = new Bucket(backendStack, "CodeBucket", {
+    bucketName: "citadel-code-test",
+  });
+  const workflowsTable = mockTable(
+    backendStack,
+    "WorkflowsTable",
+    "citadel-workflows-test",
+    "workflowId",
+  );
+  const executionsTable = mockTable(
+    backendStack,
+    "ExecutionsTable",
+    "citadel-executions-test",
+    "executionId",
+  );
+  const executionSpecificationsTable = mockTable(
+    backendStack,
+    "ExecutionSpecificationsTable",
+    "citadel-execution-specifications-test",
+    "specId",
+  );
+  const fanoutFunction = new lambda.Function(backendStack, "FanoutFunction", {
+    runtime: lambda.Runtime.NODEJS_26_X,
+    handler: "workflow-progress-fanout.handler",
+    code: lambda.Code.fromAsset("dist/lambda"),
+    timeout: cdk.Duration.seconds(30),
+  });
+  const appSyncApi = new appsync.GraphqlApi(backendStack, "MockApi", {
+    name: "mock-api",
+    schema: appsync.SchemaFile.fromAsset(
+      path.resolve(__dirname, "../src/schema/schema.graphql"),
+    ),
+  });
+  const organisationTable = withOrganisationTable
+    ? dynamodb.Table.fromTableName(
+        backendStack,
+        "OrganisationTable",
+        ORG_TABLE_NAME,
+      )
+    : undefined;
+
+  const stack = new ArbiterStack(app, "TestArbiterStackOrgMode", {
+    environment: "test",
+    env: { account: "123456789012", region: "us-east-1" },
+    agentEventBus,
+    agentConfigTable,
+    codeBucket,
+    workflowsTable,
+    executionsTable,
+    fanoutFunction,
+    appSyncEndpoint: appSyncApi.graphqlUrl,
+    executionSpecificationsTable,
+    organisationTable,
+  });
+  return Template.fromStack(stack);
+}
+
+interface CfnPolicy {
+  Properties: {
+    Roles?: Array<{ Ref?: string }>;
+    PolicyDocument?: { Statement?: Statement[] };
+  };
+}
+
+interface CfnFunction {
+  Properties?: {
+    Role?: { Ref?: string; "Fn::GetAtt"?: [string, string] };
+    Environment?: { Variables?: Record<string, string> };
+  };
+}
+
+interface Statement {
+  Effect?: string;
+  Action?: string | string[];
+  Resource?: unknown;
+  Condition?: Record<string, Record<string, unknown>>;
+}
+
+type FunctionProps = NonNullable<CfnFunction["Properties"]>;
+
+function functionResource(
+  template: Template,
+  prefix: string,
+): { id: string; props: FunctionProps } {
+  const fns = template.findResources("AWS::Lambda::Function");
+  const match = Object.entries(fns).find(([id]) => id.startsWith(prefix));
+  if (!match) throw new Error(`no function with logical id prefix ${prefix}`);
+  return { id: match[0], props: (match[1] as CfnFunction).Properties ?? {} };
+}
+
+function roleLogicalId(props: FunctionProps): string {
+  const role = props.Role;
+  const id = role?.Ref ?? role?.["Fn::GetAtt"]?.[0];
+  if (!id) throw new Error("function has no role reference");
+  return id;
+}
+
+function policiesOf(template: Template): CfnPolicy[] {
+  return Object.values(
+    template.findResources("AWS::IAM::Policy"),
+  ) as unknown as CfnPolicy[];
+}
+
+function statementsFor(template: Template, prefix: string): Statement[] {
+  const { props } = functionResource(template, prefix);
+  const role = roleLogicalId(props);
+  const out: Statement[] = [];
+  for (const policy of policiesOf(template)) {
+    const p = policy.Properties;
+    if (!p.Roles?.some((r) => r.Ref === role)) continue;
+    out.push(...(p.PolicyDocument?.Statement ?? []));
+  }
+  return out;
+}
+
+const actionsOf = (s: Statement): string[] =>
+  Array.isArray(s.Action) ? s.Action : s.Action ? [s.Action] : [];
+
+const targetsOrgTable = (s: Statement): boolean =>
+  JSON.stringify(s.Resource ?? "").includes(`table/${ORG_TABLE_NAME}`);
+
+describe("ArbiterStack: per-organisation enforcement mode read access", () => {
+  describe("with the organisation table wired", () => {
+    let template: Template;
+    beforeAll(() => {
+      template = synth(true);
+    });
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s carries ORGANIZATIONS_TABLE",
+      (prefix) => {
+        const { props } = functionResource(template, prefix);
+        expect(props.Environment?.Variables?.ORGANIZATIONS_TABLE).toBe(
+          ORG_TABLE_NAME,
+        );
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s has exactly one statement on the organisation table: GetItem only",
+      (prefix) => {
+        const onOrgTable = statementsFor(template, prefix).filter(
+          targetsOrgTable,
+        );
+        expect(onOrgTable).toHaveLength(1);
+        expect(onOrgTable[0].Effect).toBe("Allow");
+        expect(actionsOf(onOrgTable[0])).toEqual(["dynamodb:GetItem"]);
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s grant targets the table ARN only (no index, no wildcard)",
+      (prefix) => {
+        const [stmt] = statementsFor(template, prefix).filter(targetsOrgTable);
+        const resource = JSON.stringify(stmt.Resource);
+        expect(resource).not.toContain("/index/");
+        expect(resource).not.toContain("*");
+        expect(Array.isArray(stmt.Resource)).toBe(false);
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s grant is restricted to the projected attributes, never externalId",
+      (prefix) => {
+        const [stmt] = statementsFor(template, prefix).filter(targetsOrgTable);
+        const condition = stmt.Condition ?? {};
+        const attributes = condition["ForAllValues:StringEquals"]?.[
+          "dynamodb:Attributes"
+        ] as string[];
+        expect([...attributes].sort()).toEqual(ALLOWED_ATTRIBUTES);
+        expect(attributes).not.toContain("externalId");
+        expect(JSON.stringify(stmt)).not.toContain("externalId");
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s grant makes a ProjectionExpression mandatory",
+      (prefix) => {
+        const [stmt] = statementsFor(template, prefix).filter(targetsOrgTable);
+        const condition = stmt.Condition ?? {};
+        // ForAllValues is vacuously true for a request naming no attributes;
+        // the Null test rejects that request.
+        expect(condition.Null).toEqual({ "dynamodb:Attributes": "false" });
+        expect(condition.StringEqualsIfExists).toEqual({
+          "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+        });
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s has no scan, query, batch or write action on the organisation table",
+      (prefix) => {
+        const actions = statementsFor(template, prefix)
+          .filter(targetsOrgTable)
+          .flatMap(actionsOf);
+        for (const forbidden of [
+          "dynamodb:Scan",
+          "dynamodb:Query",
+          "dynamodb:BatchGetItem",
+          "dynamodb:PutItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:*",
+        ]) {
+          expect(actions).not.toContain(forbidden);
+        }
+      },
+    );
+
+    test("the organisation table is not granted to any other arbiter function's role", () => {
+      const grantedRoles = new Set<string>();
+      for (const policy of policiesOf(template)) {
+        const p = policy.Properties;
+        const hits = (p.PolicyDocument?.Statement ?? []).some(targetsOrgTable);
+        if (hits) {
+          for (const r of p.Roles ?? []) {
+            if (r.Ref) grantedRoles.add(r.Ref);
+          }
+        }
+      }
+      const expected = new Set(
+        GOVERNED_FUNCTIONS.map((prefix) =>
+          roleLogicalId(functionResource(template, prefix).props),
+        ),
+      );
+      expect(grantedRoles).toEqual(expected);
+    });
+  });
+
+  describe("without the organisation table (test paths)", () => {
+    let template: Template;
+    beforeAll(() => {
+      template = synth(false);
+    });
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s carries no ORGANIZATIONS_TABLE",
+      (prefix) => {
+        const { props } = functionResource(template, prefix);
+        expect(
+          props.Environment?.Variables?.ORGANIZATIONS_TABLE,
+        ).toBeUndefined();
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s has no statement on the organisation table",
+      (prefix) => {
+        expect(
+          statementsFor(template, prefix).filter(targetsOrgTable),
+        ).toHaveLength(0);
+      },
+    );
+  });
+
+  test("the reader projects exactly the attributes the grant allows", () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, "../../arbiter/governance/hierarchy.py"),
+      "utf8",
+    );
+    const tuple = (name: string): string[] => {
+      const m = source.match(new RegExp(`${name} = \\(([^)]*)\\)`));
+      if (!m) throw new Error(`${name} not found in hierarchy.py`);
+      return [...m[1].matchAll(/"([A-Za-z]+)"/g)].map((x) => x[1]);
+    };
+    const projected = new Set([
+      ...tuple("_ORG_RESERVATION_ATTRIBUTES"),
+      ...tuple("_ORG_ROW_ATTRIBUTES"),
+    ]);
+    expect([...projected].sort()).toEqual(ALLOWED_ATTRIBUTES);
+  });
+});

@@ -272,6 +272,20 @@ export function computeSeedModuleDigest(seedConfigDir: string): string {
   return hash.digest("hex");
 }
 
+/**
+ * The only organisation-table attributes the arbiter Lambdas may read
+ * (CIT-217 slice 2). `externalId` (on `EXTERNAL_ID#<name>` rows) is absent on
+ * purpose. Mirrors `_ORG_RESERVATION_ATTRIBUTES` + `_ORG_ROW_ATTRIBUTES` in
+ * arbiter/governance/hierarchy.py.
+ */
+const ORG_ENFORCEMENT_READ_ATTRIBUTES = [
+  "orgId",
+  "itemType",
+  "reservedOrgId",
+  "enforcementMode",
+  "enforcementEffectiveAt",
+] as const;
+
 interface ArbiterStackProps extends cdk.StackProps {
   agentEventBus: events.EventBus;
   agentConfigTable: dynamodb.Table;
@@ -371,6 +385,19 @@ interface ArbiterStackProps extends cdk.StackProps {
    * (arbiterStack.addStackDependency(servicesStack)).
    */
   smokeEchoLambdaFunction?: lambda.Function;
+  /**
+   * The organisation table (owned by BackendStack). CIT-217 slice 2: the
+   * worker, step runner and supervisor read an organisation's per-org
+   * enforcement-mode override from its row at dispatch
+   * (`arbiter/governance/hierarchy.py`, `_load_org_override`). Each gets
+   * `ORGANIZATIONS_TABLE` plus one GetItem-only statement restricted to the
+   * attributes the reader projects: the table also holds `EXTERNAL_ID#<name>`
+   * rows whose `externalId` is a tenant STS secret, so `grantReadData` (which
+   * also grants Scan/Query on every attribute) must not be used. Optional so
+   * test paths synth without it; when absent no env or statement is added and
+   * the reader applies the deployment values.
+   */
+  organisationTable?: dynamodb.ITable;
 }
 
 export class ArbiterStack extends cdk.Stack {
@@ -546,6 +573,36 @@ export class ArbiterStack extends cdk.Stack {
       enforceSSL: true,
     });
 
+    // Per-organisation enforcement mode (CIT-217 slice 2): env + a GetItem-only
+    // statement restricted to the attributes the reader projects, so the
+    // `externalId` of an `EXTERNAL_ID#<name>` row can never be read. Keep
+    // ORG_ENFORCEMENT_READ_ATTRIBUTES in sync with `_ORG_RESERVATION_ATTRIBUTES`
+    // and `_ORG_ROW_ATTRIBUTES` in arbiter/governance/hierarchy.py (pinned by
+    // test/arbiter-stack-org-enforcement-mode-wiring.test.ts).
+    const grantOrgEnforcementRead = (fn: lambda.Function): void => {
+      const organisationTable = props.organisationTable;
+      if (!organisationTable) return;
+      fn.addEnvironment("ORGANIZATIONS_TABLE", organisationTable.tableName);
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:GetItem"],
+          resources: [organisationTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:Attributes": [...ORG_ENFORCEMENT_READ_ATTRIBUTES],
+            },
+            // ForAllValues is vacuously true when a request names no
+            // attributes; this makes a ProjectionExpression mandatory.
+            Null: { "dynamodb:Attributes": "false" },
+            StringEqualsIfExists: {
+              "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+            },
+          },
+        }),
+      );
+    };
+
     const supervisorLambda = makePythonFunction(this, "SupervisorAgent", {
       runtime: PYTHON_RUNTIME,
       architecture: LAMBDA_ARCHITECTURE,
@@ -650,6 +707,7 @@ export class ArbiterStack extends cdk.Stack {
       deadLetterQueue: arbiterAsyncDlq,
     });
 
+    grantOrgEnforcementRead(supervisorLambda);
     this.orchestrationTable.grantReadWriteData(supervisorLambda);
     props.agentEventBus.grantPutEventsTo(supervisorLambda);
     workerStateTable.grantReadWriteData(supervisorLambda);
@@ -1166,6 +1224,7 @@ export class ArbiterStack extends cdk.Stack {
       },
     );
 
+    grantOrgEnforcementRead(workerAgentWrapperLambda);
     props.agentEventBus.grantPutEventsTo(workerAgentWrapperLambda);
     props.agentConfigTable.grantReadData(workerAgentWrapperLambda);
     props.codeBucket.grantRead(workerAgentWrapperLambda);
@@ -2240,6 +2299,7 @@ export class ArbiterStack extends cdk.Stack {
       });
 
       // Least-privilege IAM per design 8.2
+      grantOrgEnforcementRead(stepRunnerFunction);
       props.executionsTable.grantReadWriteData(stepRunnerFunction);
       props.workflowsTable.grantReadData(stepRunnerFunction);
       props.agentConfigTable.grantReadData(stepRunnerFunction);
@@ -2754,12 +2814,15 @@ export class ArbiterStack extends cdk.Stack {
     // Citadel/Workflows GovernanceModeUnresolved (Count, Dimensions:
     // [{Name: Reason}]) metric per failed read:
     //   - arbiter/governance/hierarchy.py: Reason = environment_unset |
-    //     ssm_error | invalid_value (PutMetricData, granted to the
-    //     supervisor/worker/step-runner roles).
+    //     ssm_error | invalid_value | org_read_error (PutMetricData, granted
+    //     to the supervisor/worker/step-runner roles). org_read_error
+    //     (CIT-217 slice 2): a per-organisation enforcement override row
+    //     could not be read; the gate served the last-known-good override or
+    //     the deployment mode.
     //   - backend/src/utils/governance-flag.ts: Reason = ssm_error |
     //     invalid_value (EMF log line, no grant needed).
     // CloudWatch alarms cannot SEARCH(), and a metric only matches on its
-    // exact dimension set, so the three Reason values are summed with
+    // exact dimension set, so the four Reason values are summed with
     // FILL(.., 0) in one metric-math alarm. Same threshold shape as
     // FabricatorStalePendingClaimAlarm: Sum > 0 over 5 minutes, missing data
     // NOT_BREACHING, same shared `operationalAlarms` action wiring.
@@ -2776,11 +2839,12 @@ export class ArbiterStack extends cdk.Stack {
         alarmName: `citadel-governance-mode-unresolved-${props.environment}`,
         metric: new cloudwatch.MathExpression({
           expression:
-            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0)",
+            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(org_err, 0)",
           usingMetrics: {
             env_unset: governanceModeUnresolvedMetric("environment_unset"),
             ssm_err: governanceModeUnresolvedMetric("ssm_error"),
             invalid: governanceModeUnresolvedMetric("invalid_value"),
+            org_err: governanceModeUnresolvedMetric("org_read_error"),
           },
           period: cdk.Duration.minutes(5),
         }),
@@ -2793,8 +2857,11 @@ export class ArbiterStack extends cdk.Stack {
         alarmDescription: describeAlarm(
           "A governance enforcement mode (SSM enforce parameter) could " +
             "not be resolved and the gate fell back to last-known-good or " +
-            "'strict'. Check /citadel/governance/enforce/<env>, the reader's " +
-            "IAM grant, and ENVIRONMENT; see docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+            "'strict', or an organisation's enforcement override could not " +
+            "be read and the gate used the deployment mode. Check " +
+            "/citadel/governance/enforce/<env>, the reader's IAM grant, " +
+            "ENVIRONMENT and ORGANIZATIONS_TABLE; see " +
+            "docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
           "citadel-governance-mode-unresolved",
         ),
       }),

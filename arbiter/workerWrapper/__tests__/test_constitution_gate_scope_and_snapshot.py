@@ -250,3 +250,114 @@ class TestGovernanceSnapshot:
         assert 'CITADEL_GOVERNANCE_STATE_FILE' not in build_subprocess_env(
             {}, agent_id='a', execution_id='e',
         )
+
+
+class TestGovernanceSnapshotOrganisation:
+    """CIT-217 slice 2: the parent resolves the org's mode into the snapshot."""
+
+    @staticmethod
+    def _org_aware_state(registry_id=None, org_id=None):
+        # Deployment shadow; organisation 'acme' is tightened to strict.
+        return _state('strict' if org_id == 'acme' else 'shadow')
+
+    def _prepare(self, tmp_path, org_id, load_state_fn=None):
+        return prepare_governance_snapshot(
+            execution_id='exec-1', registry_id=None, org_id=org_id,
+            load_state_fn=load_state_fn or self._org_aware_state,
+            execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
+            directory=str(tmp_path),
+        )
+
+    def _gate_from_snapshot(self, path, monkeypatch):
+        import boto3
+        import governance.hierarchy as hierarchy
+
+        def _boom(*a, **k):
+            raise AssertionError('subprocess must not read DynamoDB')
+
+        monkeypatch.setattr(boto3, 'resource', _boom)
+        monkeypatch.setattr(hierarchy, 'load_governance_state', _boom)
+        monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
+        # 'echo' is declared; 'other' is outside the declared scope, so the
+        # engine does not PERMIT it and the mode decides the verdict.
+        monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
+        gate = build_constitution_gate_from_env('agent-1')
+        gate._write_finding_fn = MagicMock()
+        return gate
+
+    def test_org_id_is_passed_to_the_state_loader(self, tmp_path):
+        seen = {}
+
+        def _load(registry_id=None, org_id=None):
+            seen['org_id'] = org_id
+            return _state()
+
+        assert self._prepare(tmp_path, 'acme', load_state_fn=_load) is not None
+        assert seen == {'org_id': 'acme'}
+
+    @pytest.mark.parametrize('org_id', [None, ''])
+    def test_unresolved_org_calls_the_loader_without_an_org(self, tmp_path, org_id):
+        calls = []
+
+        def _load(registry_id=None):
+            calls.append(registry_id)
+            return _state()
+
+        assert self._prepare(tmp_path, org_id, load_state_fn=_load) is not None
+        assert calls == [None]
+
+    def test_snapshot_carries_the_org_effective_mode(self, tmp_path, monkeypatch):
+        path = self._prepare(tmp_path, 'acme')
+        gate = self._gate_from_snapshot(path, monkeypatch)
+
+        verdict = gate.evaluate('other', 'tu-1', {})
+
+        assert verdict.refuse is True
+
+    def test_snapshot_without_an_org_keeps_the_deployment_mode(
+        self, tmp_path, monkeypatch,
+    ):
+        path = self._prepare(tmp_path, None, load_state_fn=lambda registry_id=None: _state('shadow'))
+        gate = self._gate_from_snapshot(path, monkeypatch)
+
+        verdict = gate.evaluate('other', 'tu-1', {})
+
+        assert verdict.refuse is False
+        assert verdict.would_block is True
+
+    def test_snapshot_records_the_org_it_was_built_for(self, tmp_path):
+        import pickle
+
+        path = self._prepare(tmp_path, 'acme')
+
+        with open(path, 'rb') as fh:
+            assert pickle.loads(fh.read())['org_id'] == 'acme'
+
+    def test_tampered_org_snapshot_is_refused(self, tmp_path, monkeypatch):
+        from constitution_gate import SnapshotIntegrityError, _load_snapshot
+
+        path = self._prepare(tmp_path, 'acme')
+        digest = snapshot_sha256(path)
+        with open(path, 'ab') as fh:
+            fh.write(b'x')
+
+        with pytest.raises(SnapshotIntegrityError):
+            _load_snapshot(path, digest)
+
+    def test_default_loader_forwards_the_org(self, monkeypatch):
+        import governance.hierarchy as hierarchy
+        from constitution_gate import _default_load_state
+
+        captured = {}
+
+        def _fake(registry_id=None, force_reload=False, org_id=None):
+            captured.update(registry_id=registry_id, org_id=org_id)
+            return _state()
+
+        monkeypatch.setattr(hierarchy, 'load_governance_state', _fake)
+
+        _default_load_state(registry_id='app-1', org_id='acme')
+
+        assert captured == {'registry_id': 'app-1', 'org_id': 'acme'}

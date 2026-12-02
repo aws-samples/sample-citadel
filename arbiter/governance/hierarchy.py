@@ -12,9 +12,10 @@ Ported from the Agentic Fabric reference with Citadel-specific adaptations:
 
 * boto3 resource is constructed lazily (QB-013-1) rather than at import time,
   so tests can patch ``boto3.resource`` before the first call.
-* Cache is keyed by ``registry_id`` (or ``'__ALL__'`` when no filter is supplied)
-  because different callers may legitimately request different scopes of the
-  authority graph.
+* Cache is keyed by ``(registry_id, effective_enforcement_mode)``, with
+  ``registry_id`` ``'__ALL__'`` when no filter is supplied, because different
+  callers may legitimately request different scopes of the authority graph
+  and the loaders behave differently per mode (CIT-217 slice 2).
 * Missing table env vars produce a logged warning and an empty list for that
   domain — the loader must remain callable in partially-provisioned
   environments (AC 4).
@@ -28,7 +29,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 import boto3
@@ -85,7 +86,9 @@ _mode_retry_after: dict[str, float] = {}
 # CloudWatch namespace/metric for "the governance mode (or effective_at)
 # could not be resolved and the resolver failed closed or served a
 # last-known-good value". Dimension ``Reason``: environment_unset |
-# ssm_error | invalid_value.
+# ssm_error | invalid_value | org_read_error (the per-organisation override
+# row could not be read; the resolver served the last-known-good override or,
+# without one, the deployment mode).
 _METRIC_NAMESPACE = "Citadel/Workflows"
 _METRIC_UNRESOLVED = "GovernanceModeUnresolved"
 # Emitted once per (Kind, Reason) per state load when a policy row fails
@@ -95,6 +98,11 @@ _METRIC_POLICY_INVALID = "GovernancePolicyInvalid"
 
 # Once-per-cold-start guard so the "ENVIRONMENT not set" warning fires only once.
 _env_unset_warned: bool = False
+
+# Same guard for "ORGANIZATIONS_TABLE not set" (a function that is not wired to
+# read organisation overrides): one warning and one metric per cold start, not
+# one per dispatch.
+_org_table_unset_warned: bool = False
 
 # effective_at cache — same TTL/cache shape as the enforcement-mode cache
 # above (independent SSM parameter, same env-scoped cache key). Mirrors the
@@ -117,7 +125,26 @@ _effective_at_retry_after: dict[str, float] = {}
 # Per-cache-key TTL override for the four-table state cache: a state built
 # from a degraded (failed) mode/effective_at read must be re-resolved after
 # the failure retry TTL, not the 300 s success TTL.
-_cache_ttl_override: dict[str, float] = {}
+_cache_ttl_override: dict[tuple[str, str], float] = {}
+
+# Per-organisation override reader (CIT-217 slice 2). The organisation is
+# identified by NAME; the override lives on the organisation row, reached
+# through the ``NAME#<name>`` reservation row, like
+# ``loadOrgOverrideByName`` in ``backend/src/utils/governance-flag.ts``.
+_NAME_RESERVATION_KEY_PREFIX = "NAME#"
+_NAME_RESERVATION_ITEM_TYPE = "name_reservation"
+# The ONLY attributes the reader projects. The organisation table also holds
+# ``EXTERNAL_ID#<name>`` rows whose ``externalId`` must never be readable, so
+# the Lambda roles' GetItem grant is restricted to exactly these attributes
+# (``dynamodb:Attributes`` in ``backend/lib/arbiter-stack.ts``) and every
+# request must carry a ProjectionExpression. Keep both lists in sync.
+_ORG_RESERVATION_ATTRIBUTES = ("orgId", "itemType", "reservedOrgId")
+_ORG_ROW_ATTRIBUTES = (
+    "orgId",
+    "itemType",
+    "enforcementMode",
+    "enforcementEffectiveAt",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -166,8 +193,11 @@ class GovernanceState:
 # ---------------------------------------------------------------------------
 
 
-# Maps cache key (registry_id or _CACHE_KEY_ALL) to (state, loaded_at).
-_cache: dict[str, tuple[GovernanceState, float]] = {}
+# Maps cache key (registry_id or _CACHE_KEY_ALL, effective enforcement mode)
+# to (state, loaded_at). The mode is part of the key because the loaders fail
+# closed on defective policy rows only in strict: one entry must never serve a
+# state built under a different mode.
+_cache: dict[tuple[str, str], tuple[GovernanceState, float]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -784,22 +814,187 @@ def effective_grandfathering_cutoff(
     return dep
 
 
+@dataclass(frozen=True)
+class _OrgOverride:
+    """An organisation's enforcement override. ``None`` means "not set"."""
+
+    mode: str | None = None
+    effective_at: str | None = None
+
+
+_NO_ORG_OVERRIDE = _OrgOverride()
+
+# Maps org NAME to (override, loaded_at). Holds ONLY successful reads, so an
+# entry is always a last-known-good value even once it has expired.
+_org_override_cache: dict[str, tuple[_OrgOverride, float]] = {}
+
+# Maps org NAME to the time before which a failed read is not retried.
+_org_override_retry_after: dict[str, float] = {}
+
+
+def _get_org_row(table: Any, key: str, attributes: tuple[str, ...]) -> dict | None:
+    """GetItem one organisation-table row, projecting only ``attributes``.
+
+    The ProjectionExpression is mandatory: the IAM grant on this table allows
+    GetItem only when the request names attributes from the allow-list, so a
+    bare GetItem would be denied (and would otherwise expose the
+    ``externalId`` of an ``EXTERNAL_ID#`` row).
+    """
+    # Plain attribute names, no ExpressionAttributeNames aliases: the IAM
+    # ``dynamodb:Attributes`` condition then sees exactly the names listed in
+    # the grant. None of these is a DynamoDB reserved word.
+    response = table.get_item(
+        Key={"orgId": key},
+        ProjectionExpression=", ".join(attributes),
+    )
+    item = response.get("Item")
+    return item if isinstance(item, dict) else None
+
+
+def _load_org_override(org_name: str) -> _OrgOverride:
+    """Read an organisation's override: ``NAME#<name>`` reservation, then the row.
+
+    Mirrors ``loadOrgOverrideByName`` in ``backend/src/utils/governance-flag.ts``;
+    both are pinned by the ``orgRows`` section of
+    ``backend/test/fixtures/governance-org-mode-parity.json``. A tombstoned or
+    unknown name, a row that carries an ``itemType`` (it is not an organisation
+    row), an out-of-allowlist mode and a malformed cutoff each yield "not set".
+
+    Raises on a read failure or an unset ``ORGANIZATIONS_TABLE``; the caller
+    (``_get_org_override``) turns that into the fail-safe fallback.
+    """
+    # A literal name (not a constant) so the deployment env-parity guard in
+    # backend/test/arbiter-stack-env-parity.test.ts can see this read.
+    table_name = os.environ.get("ORGANIZATIONS_TABLE")
+    if not table_name:
+        raise RuntimeError("ORGANIZATIONS_TABLE is not set")
+    table = _get_dynamodb_resource().Table(table_name)
+
+    reservation = _get_org_row(
+        table, f"{_NAME_RESERVATION_KEY_PREFIX}{org_name}", _ORG_RESERVATION_ATTRIBUTES
+    )
+    if reservation is None or (
+        reservation.get("itemType") != _NAME_RESERVATION_ITEM_TYPE
+    ):
+        return _NO_ORG_OVERRIDE
+    reserved_org_id = reservation.get("reservedOrgId")
+    if not isinstance(reserved_org_id, str) or not reserved_org_id:
+        return _NO_ORG_OVERRIDE
+
+    row = _get_org_row(table, reserved_org_id, _ORG_ROW_ATTRIBUTES)
+    # A reservation, tombstone or policy row shares the table but is not an
+    # organisation row: it never carries an override.
+    if row is None or "itemType" in row:
+        return _NO_ORG_OVERRIDE
+    mode = row.get("enforcementMode")
+    cutoff = row.get("enforcementEffectiveAt")
+    return _OrgOverride(
+        mode=mode if isinstance(mode, str) and mode in _MODE_RANK else None,
+        effective_at=cutoff if _parse_cutoff(cutoff) is not None else None,
+    )
+
+
+def _get_org_override(org_id: Any, force_reload: bool = False) -> _OrgOverride:
+    """The cached override for an organisation NAME; never raises.
+
+    An unresolved org (``None``, empty, or not a string) has no override, so
+    the caller uses the deployment values. Successful reads are cached for
+    ``_MODE_CACHE_TTL_SECONDS``. A failed read serves the last-known-good
+    override (stale-on-error: an override can only tighten, so keeping it
+    during an outage never loosens anything) or, with none, "not set" (the
+    deployment mode), emits ``GovernanceModeUnresolved`` (Reason
+    ``org_read_error``) and is retried after ``_MODE_FAILURE_RETRY_TTL_SECONDS``.
+    """
+    if not isinstance(org_id, str) or not org_id:
+        return _NO_ORG_OVERRIDE
+
+    if not os.environ.get("ORGANIZATIONS_TABLE"):
+        # Not wired to read organisation overrides: the deployment values
+        # apply. Surface it once per cold start, never once per dispatch.
+        global _org_table_unset_warned  # noqa: PLW0603
+        if not _org_table_unset_warned:
+            _org_table_unset_warned = True
+            logger.warning(
+                "organisation enforcement overrides are not applied: "
+                "ORGANIZATIONS_TABLE is not set; using the deployment values",
+                extra={
+                    "governance_flag_defaulted": True,
+                    "governance_flag_defaulted_reason": "org_read_error",
+                },
+            )
+            _emit_unresolved_metric("org_read_error")
+        return _NO_ORG_OVERRIDE
+
+    now = time.time()
+    last_known_good = _org_override_cache.get(org_id)
+
+    if not force_reload:
+        if last_known_good is not None:
+            override, loaded_at = last_known_good
+            if now - loaded_at < _MODE_CACHE_TTL_SECONDS:
+                return override
+        retry_after = _org_override_retry_after.get(org_id)
+        if retry_after is not None and now < retry_after:
+            return last_known_good[0] if last_known_good else _NO_ORG_OVERRIDE
+
+    try:
+        override = _load_org_override(org_id)
+    except Exception as error:  # any read failure: IAM, throttling, network, config
+        _org_override_retry_after[org_id] = now + _MODE_FAILURE_RETRY_TTL_SECONDS
+        logger.warning(
+            "Failed to read the enforcement override of organisation %r; using "
+            "%s; retrying in %ds. Error: %s",
+            org_id,
+            (
+                "the last-known-good override"
+                if last_known_good
+                else "the deployment mode"
+            ),
+            _MODE_FAILURE_RETRY_TTL_SECONDS,
+            error,
+            extra={
+                "governance_flag_defaulted": True,
+                "governance_flag_defaulted_reason": "org_read_error",
+            },
+        )
+        _emit_unresolved_metric("org_read_error")
+        return last_known_good[0] if last_known_good else _NO_ORG_OVERRIDE
+
+    _org_override_cache[org_id] = (override, now)
+    _org_override_retry_after.pop(org_id, None)
+    return override
+
+
+def _with_org_cutoff(state: GovernanceState, override: _OrgOverride) -> GovernanceState:
+    """``state`` with the org grandfathering cutoff applied, on a copy.
+
+    The cached state is shared by every organisation, so it is never mutated.
+    The copy is shallow: the policy lists are shared and must be treated as
+    read-only (as they already are for every cache hit).
+    """
+    if override.effective_at is None:
+        return state
+    cutoff = effective_grandfathering_cutoff(state.effective_at, override.effective_at)
+    if cutoff == state.effective_at:
+        return state
+    return replace(state, effective_at=cutoff)
+
+
 def _resolve_enforcement_mode(
     force_reload: bool = False,
     org_override_supplier: Callable[[], str | None] | None = None,
 ) -> str:
     """Deployment enforcement mode, optionally tightened by an org override.
 
-    Slice 1 of the per-organisation mode: the optional
-    ``org_override_supplier`` returns the org's override (or ``None``) and the
-    result is the stricter of the two. A supplier that raises counts as no
-    override, so a failed org read floors at the deployment mode. The
-    supplier is not consulted when the deployment mode is already
-    ``strict``. The override is never written into the deployment cache.
-
-    No DynamoDB read of the organisation row happens in this module yet:
-    wiring a supplier from the parent or snapshot is slice 2. Without a
-    supplier this is exactly the deployment mode.
+    The optional ``org_override_supplier`` returns the org's override (or
+    ``None``) and the result is the stricter of the two. A supplier that
+    raises counts as no override, so a failed org read floors at the
+    deployment mode. The supplier is not consulted when the deployment mode is
+    already ``strict``. The override is never written into the deployment
+    cache. ``load_governance_state(org_id=...)`` does not use the supplier: it
+    combines this deployment mode with ``_get_org_override`` through
+    ``effective_enforcement_mode`` itself (so the org read also serves the
+    cutoff). Without a supplier this is exactly the deployment mode.
     """
     deployment = _resolve_deployment_enforcement_mode(force_reload=force_reload)
     if org_override_supplier is None or deployment == "strict":
@@ -817,10 +1012,13 @@ def _resolve_enforcement_mode(
 
 def __reset_mode_cache_for_test() -> None:
     """Clear the process-local enforcement-mode cache. Test-only helper."""
-    global _env_unset_warned  # noqa: PLW0603
+    global _env_unset_warned, _org_table_unset_warned  # noqa: PLW0603
     _mode_cache.clear()
     _mode_retry_after.clear()
+    _org_override_cache.clear()
+    _org_override_retry_after.clear()
     _env_unset_warned = False
+    _org_table_unset_warned = False
 
 
 def _is_valid_effective_at(value: Any) -> bool:
@@ -926,7 +1124,9 @@ def _resolve_effective_at(
     The optional ``org_cutoff_supplier`` returns the org's cutoff (or
     ``None``); the result is the earliest non-null of the two
     (``effective_grandfathering_cutoff``). A supplier that raises counts as no
-    org cutoff. Slice 1: no organisation-row read happens in this module.
+    org cutoff. ``load_governance_state`` applies the org cutoff itself, per
+    call and on a copy (``_with_org_cutoff``), so the shared cached state keeps
+    the deployment cutoff.
     """
     deployment = _resolve_deployment_effective_at(force_reload=force_reload)
     if org_cutoff_supplier is None:
@@ -970,6 +1170,7 @@ def __reset_effective_at_cache_for_test() -> None:
 def load_governance_state(
     registry_id: str | None = None,
     force_reload: bool = False,
+    org_id: str | None = None,
 ) -> GovernanceState:
     """Load the full governance state from DDB, applying the D2 app filter.
 
@@ -979,13 +1180,30 @@ def load_governance_state(
             The other three collections are always unfiltered.
         force_reload: When ``True``, bypasses the cache entry for this
             ``registry_id`` key and re-scans every table. Also forces a fresh
-            resolution of ``enforcement_mode``.
+            resolution of ``enforcement_mode`` and of the org override.
+        org_id: The organisation NAME (the tenancy key). When it resolves to
+            an override, the state carries the stricter of the deployment and
+            org enforcement modes and the earliest of the deployment and org
+            grandfathering cutoffs. ``None``, empty or an unknown name uses the
+            deployment values (decision 43b0b1bb), as does an unreadable org
+            row (stale override first, see ``_get_org_override``).
 
     Returns:
         A ``GovernanceState`` snapshot, including the resolved
-        ``enforcement_mode`` (see ``_resolve_enforcement_mode``).
+        ``enforcement_mode`` (see ``_resolve_enforcement_mode``). The result
+        may be the shared cached object: callers must not mutate it.
     """
-    cache_key = registry_id if registry_id is not None else _CACHE_KEY_ALL
+    registry_key = registry_id if registry_id is not None else _CACHE_KEY_ALL
+    org_override = _get_org_override(org_id, force_reload=force_reload)
+
+    # Resolve the mode first: the loaders fail closed on defective policy
+    # rows only when this resolved mode is 'strict', and it keys the cache.
+    # The stricter of the deployment and org mode; the org value is never
+    # written into the deployment cache.
+    enforcement_mode = effective_enforcement_mode(
+        _resolve_enforcement_mode(force_reload=force_reload), org_override.mode
+    )
+    cache_key = (registry_key, enforcement_mode)
     now = time.time()
 
     if not force_reload:
@@ -993,20 +1211,19 @@ def load_governance_state(
         if cached is not None:
             state, loaded_at = cached
             if now - loaded_at < _cache_ttl_override.get(cache_key, CACHE_TTL_SECONDS):
-                return state
+                return _with_org_cutoff(state, org_override)
 
     # Cache miss (or forced): drop the single entry and re-scan.
     _cache.pop(cache_key, None)
 
-    # Resolve the mode first: the loaders fail closed on defective policy
-    # rows only when this resolved mode is 'strict'.
-    enforcement_mode = _resolve_enforcement_mode(force_reload=force_reload)
     authority_units = _apply_registry_filter(
         _load_authority_units(enforcement_mode), registry_id
     )
     composition_contracts = _load_composition_contracts()
     case_law = _load_case_law(enforcement_mode)
     constitutional_layers = _load_constitutional_layers(enforcement_mode)
+    # The shared entry holds the DEPLOYMENT cutoff; each caller's org cutoff
+    # is applied to a copy on the way out.
     effective_at = _resolve_effective_at(force_reload=force_reload)
 
     loaded_at = time.time()
@@ -1037,7 +1254,7 @@ def load_governance_state(
         len(case_law),
         len(constitutional_layers),
     )
-    return state
+    return _with_org_cutoff(state, org_override)
 
 
 def __reset_hierarchy_cache_for_test() -> None:
@@ -1046,9 +1263,13 @@ def __reset_hierarchy_cache_for_test() -> None:
     Test-only helper. Safe to call from production code — the next request
     will simply re-scan the tables.
     """
+    global _org_table_unset_warned  # noqa: PLW0603
+    _org_table_unset_warned = False
     _cache.clear()
     _cache_ttl_override.clear()
     _mode_cache.clear()
     _mode_retry_after.clear()
     _effective_at_cache.clear()
     _effective_at_retry_after.clear()
+    _org_override_cache.clear()
+    _org_override_retry_after.clear()
