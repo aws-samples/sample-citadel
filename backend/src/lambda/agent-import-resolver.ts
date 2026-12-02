@@ -347,6 +347,21 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+/**
+ * Like {@link asNonEmptyString} but returns the TRIMMED value. Used for every
+ * ref, role ARN, protocol and auth mode that an authorization gate compares
+ * against a fixed string (`startsWith("arn:")`, `isCrossAccountRoleArn`,
+ * `=== "SIGV4"`): `resolveSourceRef` trims, so a gate that read the raw value
+ * could be skipped by leading whitespace while the described target was not.
+ * Trimming once at the point of entry keeps the gate and the action on the
+ * same string.
+ */
+function asTrimmedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((v) => typeof v === "string")
     ? (value as string[])
@@ -465,7 +480,7 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   const flat = isRecord(input) ? input : {};
 
   const auth: Record<string, unknown> = {
-    mode: asNonEmptyString(flat.invocationAuthMode) ?? "NONE",
+    mode: asTrimmedString(flat.invocationAuthMode) ?? "NONE",
   };
   const secretRef = asNonEmptyString(flat.invocationSecretRef);
   if (secretRef) auth.secretRef = secretRef;
@@ -521,7 +536,7 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   // Unlike a secret it is NOT sensitive (the role must trust Citadel and is
   // externalId-gated), so it is persisted verbatim; it is kept OFF the nested
   // invocation here so the flat→nested stamp stays single-sourced in importAgent.
-  const invocationAnalysisRoleArn = asNonEmptyString(
+  const invocationAnalysisRoleArn = asTrimmedString(
     flat.invocationAnalysisRoleArn,
   );
   if (invocationAnalysisRoleArn)
@@ -532,7 +547,7 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   // invocation.roleArn / invocation.externalId. Kept OFF the nested invocation
   // here so the flat→nested stamp stays single-sourced in importAgent. Neither is
   // sensitive (the role must trust Citadel and is externalId-gated).
-  const invocationRoleArn = asNonEmptyString(flat.invocationRoleArn);
+  const invocationRoleArn = asTrimmedString(flat.invocationRoleArn);
   if (invocationRoleArn) descriptor.invocationRoleArn = invocationRoleArn;
   const invocationExternalId = asNonEmptyString(flat.invocationExternalId);
   if (invocationExternalId)
@@ -670,7 +685,7 @@ export const handler = async (
         // mutations); the admin/architect authorization gate lives inside
         // proposeAgentManifestTier3.
         requireAuthenticated(event);
-        const ref = asNonEmptyString(event.arguments?.ref);
+        const ref = asTrimmedString(event.arguments?.ref);
         if (!ref) {
           throw new InvalidSourceRefError(
             "proposeAgentManifestTier3: ref is required",
@@ -679,7 +694,7 @@ export const handler = async (
         return await proposeAgentManifestTier3(
           ref,
           event,
-          asNonEmptyString(event.arguments?.discoveryRoleArn),
+          asTrimmedString(event.arguments?.discoveryRoleArn),
           asNonEmptyString(event.arguments?.discoveryExternalId),
           correlationId,
         );
@@ -718,7 +733,7 @@ export const handler = async (
       case "describeAgentCandidate": {
         requireAuthenticated(event);
         requireDiscoveryRole(event);
-        const ref = asNonEmptyString(event.arguments?.ref);
+        const ref = asTrimmedString(event.arguments?.ref);
         if (!ref) {
           throw new InvalidSourceRefError(
             "describeAgentCandidate: ref is required",
@@ -728,7 +743,7 @@ export const handler = async (
         // role is supplied, the describe runs in the TARGET account under that
         // assumed READ-ONLY role (presenting the organisation's minted external
         // id); absent ⇒ same-account.
-        const discoveryRoleArn = asNonEmptyString(
+        const discoveryRoleArn = asTrimmedString(
           event.arguments?.discoveryRoleArn,
         );
         requireAdminForSameAccountDescribe(
@@ -861,7 +876,8 @@ function requireDiscoveryRole(event: ImportAgentEvent): void {
  * closed to "same-account".
  */
 function isSameAccountRole(roleArn: string | undefined): boolean {
-  return !roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID);
+  const trimmed = roleArn?.trim();
+  return !trimmed || !isCrossAccountRoleArn(trimmed, process.env.ACCOUNT_ID);
 }
 
 /** The caller's stable identifier for provenance fields. */
@@ -945,7 +961,7 @@ function requireAdminForSameAccountDescribe(
   discoveryRoleArn: string | undefined,
   action: string,
 ): void {
-  if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
+  if (ref.trim().startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
     requireAdminForPlatformIdentity(event, action);
   }
 }
@@ -1056,7 +1072,7 @@ async function discoverAgents(
       // A same-account scan lists the PLATFORM account's resources under this
       // Lambda's identity: admin only. Architects scan through a cross-account
       // discovery role.
-      if (isSameAccountRole(asNonEmptyString(flat.discoveryRoleArn))) {
+      if (isSameAccountRole(asTrimmedString(flat.discoveryRoleArn))) {
         requireAdminForPlatformIdentity(event, "discoverAgents SCAN");
       }
       // Cross-account discovery: when discoveryRoleArn is supplied,
@@ -1064,7 +1080,7 @@ async function discoverAgents(
       // (externalId-gated) and scans THERE; absent ⇒ same-account scan under
       // this Lambda's identity (unchanged).
       // TODO(agent-import): cross-account describe of scanned candidates
-      const discoveryRoleArn = asNonEmptyString(flat.discoveryRoleArn);
+      const discoveryRoleArn = asTrimmedString(flat.discoveryRoleArn);
       // CIT-478: the id presented is the organisation's, never the client's.
       const discoveryExternalId = await resolveDiscoveryExternalId(
         event,
@@ -1082,7 +1098,7 @@ async function discoverAgents(
       return candidates.map(toFlatCandidate);
     }
     case "PASTE": {
-      const ref = asNonEmptyString(flat.ref);
+      const ref = asTrimmedString(flat.ref);
       if (!ref) {
         throw new InvalidSourceRefError(
           "discoverAgents: ref is required when source is PASTE",
@@ -1202,10 +1218,14 @@ function buildDescribeRegistry(
  * result-returning invoke paths); the assumed credentials are NEVER logged.
  */
 async function describeAgentCandidate(
-  ref: string,
-  discoveryRoleArn?: string,
+  rawRef: string,
+  rawDiscoveryRoleArn?: string,
   discoveryExternalId?: string,
 ): Promise<string> {
+  // Normalise once, before any comparison below (and before the source ref is
+  // resolved), so the admin gate and the describe act on the same string.
+  const ref = rawRef.trim();
+  const discoveryRoleArn = asTrimmedString(rawDiscoveryRoleArn);
   const { protocol, substrate, target } = resolveSourceRef(ref);
   const isArn = ref.startsWith("arn:");
   const arnFields = isArn ? parseArnFields(ref) : {};
@@ -1329,7 +1349,7 @@ export async function importAgent(
   // can assume it. Omitted ⇒ left unset (back-compat: existing imports unchanged).
   // Not a secret — the role must trust Citadel and is externalId-gated — so it is
   // persisted verbatim alongside the other invocation fields.
-  const analysisRoleArn = asNonEmptyString(root.invocationAnalysisRoleArn);
+  const analysisRoleArn = asTrimmedString(root.invocationAnalysisRoleArn);
   if (analysisRoleArn) {
     invocation.analysisRoleArn = analysisRoleArn;
   }
@@ -1344,7 +1364,7 @@ export async function importAgent(
   // the other invocation fields; the external id is NOT (see below).
   // (testImportedAgent/probe map these via buildTestInvocationDescriptor; this
   // is the record-persisting counterpart.)
-  const invokeRoleArn = asNonEmptyString(root.invocationRoleArn);
+  const invokeRoleArn = asTrimmedString(root.invocationRoleArn);
   if (invokeRoleArn) {
     invocation.roleArn = invokeRoleArn;
   }
@@ -2303,7 +2323,7 @@ function buildTestInvocationDescriptor(
   hasRawSecret: boolean,
 ): AgentCapabilityDescriptor {
   const auth: AgentInvocationBlock["auth"] = {
-    mode: (asNonEmptyString(flat.invocationAuthMode) ??
+    mode: (asTrimmedString(flat.invocationAuthMode) ??
       "NONE") as AgentInvocationAuthMode,
   };
   const authHeader = asNonEmptyString(flat.invocationAuthHeader);
@@ -2333,7 +2353,7 @@ function buildTestInvocationDescriptor(
   // cross-account target (isCrossAccountRoleArn vs ACCOUNT_ID) and assume it
   // (externalId-gated, via vendImportCredentials). Absent ⇒ same-account
   // behaviour, unchanged. Never a secret — the role must trust Citadel.
-  const roleArn = asNonEmptyString(flat.invocationRoleArn);
+  const roleArn = asTrimmedString(flat.invocationRoleArn);
   if (roleArn) invocation.roleArn = roleArn;
   // The external id is the organisation's, minted by the platform and applied
   // when the role is assumed (see buildInvokeRegistryFor); a tenant-supplied
@@ -2458,10 +2478,10 @@ export async function testImportedAgent(
   // Platform-identity gate (authorization, so it THROWS like the gate above):
   // without a cross-account invoke role the call would run as this Lambda.
   if (
-    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    isSameAccountRole(asTrimmedString(flat.invocationRoleArn)) &&
     invokeUsesPlatformIdentity(
-      asNonEmptyString(flat.invocationProtocol),
-      asNonEmptyString(flat.invocationAuthMode),
+      asTrimmedString(flat.invocationProtocol),
+      asTrimmedString(flat.invocationAuthMode),
     )
   ) {
     requireAdminForPlatformIdentity(event, "testImportedAgent");
@@ -2471,8 +2491,8 @@ export async function testImportedAgent(
 
   const start = Date.now();
   try {
-    const protocol = asNonEmptyString(flat.invocationProtocol);
-    const target = asNonEmptyString(flat.invocationTarget);
+    const protocol = asTrimmedString(flat.invocationProtocol);
+    const target = asTrimmedString(flat.invocationTarget);
     if (!protocol)
       throw new Error("testImportedAgent: invocationProtocol is required");
     if (!target)
@@ -2637,8 +2657,8 @@ export async function probeAgentCandidate(
   }
 
   const flat = isRecord(input) ? input : {};
-  const protocol = asNonEmptyString(flat.invocationProtocol);
-  const target = asNonEmptyString(flat.invocationTarget);
+  const protocol = asTrimmedString(flat.invocationProtocol);
+  const target = asTrimmedString(flat.invocationTarget);
   if (!protocol)
     throw new Error("probeAgentCandidate: invocationProtocol is required");
   if (!target)
@@ -2647,10 +2667,10 @@ export async function probeAgentCandidate(
   // Platform-identity gate: both the static describe and the dry-run invoke
   // run as this Lambda unless a cross-account invoke role is supplied.
   if (
-    isSameAccountRole(asNonEmptyString(flat.invocationRoleArn)) &&
+    isSameAccountRole(asTrimmedString(flat.invocationRoleArn)) &&
     invokeUsesPlatformIdentity(
       protocol,
-      asNonEmptyString(flat.invocationAuthMode),
+      asTrimmedString(flat.invocationAuthMode),
     )
   ) {
     requireAdminForPlatformIdentity(event, "probeAgentCandidate");
@@ -2894,12 +2914,15 @@ async function sendManifestProposalToFabricator(
  * @returns `{ requestId, status: 'PENDING' }` on a successful enqueue.
  */
 export async function proposeAgentManifestTier3(
-  ref: string,
+  rawRef: string,
   event: ImportAgentEvent,
-  discoveryRoleArn?: string,
+  rawDiscoveryRoleArn?: string,
   clientDiscoveryExternalId?: string,
   correlationId: string = uuidv4(),
 ): Promise<Tier3ProposalResult> {
+  // Normalise once, before the gates and the describe below compare them.
+  const ref = typeof rawRef === "string" ? rawRef.trim() : rawRef;
+  const discoveryRoleArn = asTrimmedString(rawDiscoveryRoleArn);
   // 1. Authorization: admin OR architect only (same gate as discovery/attest).
   if (!isAdminFromEvent(event) && !hasRoleFromEvent(event, "architect")) {
     throw new Error(
