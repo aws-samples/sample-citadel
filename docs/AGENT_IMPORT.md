@@ -624,16 +624,25 @@ The confused-deputy guard for every cross-account role Citadel assumes (the invo
 
 **Where an admin finds it.** An admin issues the id in the app under Team > Organisations (the Manage Organizations dialog). Each organisation row has an External ID control with an Issue button. The id is shown masked, with Reveal and Copy. Issuing is safe to repeat: if the organisation already has an id, the control shows that id and does not replace it. `createOrganization` also issues one when the organisation is created, so most organisations already have one, and Issue shows it. Behind the control is `Query.organizationExternalId(orgId)` (and the admin-only `Organization.externalId` field), which returns the id for an organisation, by name or UUID. It is admin-only by the AppSync directive and by `requireAdmin` in `organization-resolver.ts`. The first read mints the id. Concurrent first reads converge on one value because the write is conditional (`attribute_not_exists`). The id is not a secret, but it is never logged. Non-admins cannot read it, so the import wizard shows it read-only to an admin and tells everyone else to ask an administrator.
 
-**What the customer puts in the role's trust policy.** The role's trust policy needs an `sts:ExternalId` condition on the organisation's external id, copied from Team > Organisations. Use the id shown to admins:
+**What the customer puts in the role's trust policy.** The role's trust policy names the platform roles that assume it and carries an `sts:ExternalId` condition on the organisation's external id. The principals are the Lambda execution roles that run the cross-account hops, not the platform account root:
 
 ```json
 {
   "Effect": "Allow",
-  "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:root" },
+  "Principal": {
+    "AWS": [
+      "arn:aws:iam::<CITADEL_ACCOUNT_ID>:role/<HOP_ROLE_1>",
+      "arn:aws:iam::<CITADEL_ACCOUNT_ID>:role/<HOP_ROLE_2>"
+    ]
+  },
   "Action": "sts:AssumeRole",
   "Condition": { "StringEquals": { "sts:ExternalId": "<ORGANISATION_EXTERNAL_ID>" } }
 }
 ```
+
+Do not type the role ARNs from this page. Each deployment has its own, so an admin opens Team > Organisations, finds the organisation's External ID control and loads the Trust policy. It shows the policy with the real role ARNs and the organisation's id, ready to copy, and lists which role serves which hop. Trusting fewer roles is allowed: a role can trust only the roles of the hops that assume it (see Which hops use it below), and the panel's hop list shows which role serves which hop. Recreating a platform role (for example by deleting and redeploying a stack) changes its ARN, so re-apply the policy to every customer role after that.
+
+Behind the panel is `Query.organizationTrustPolicy(orgId: ID!)`, admin-only by the AppSync directive and by `requireAdmin` in `organization-resolver.ts`. It returns `orgId`, `externalId`, `principals { hop roleArn }` and `document` (the JSON policy: `Principal.AWS` is the sorted, de-duplicated role ARNs, `Action` is `sts:AssumeRole`, and the `StringEquals sts:ExternalId` condition is the organisation's id). It mints the id on first read like `organizationExternalId`. The role ARNs come from SSM parameters that each stack writes for the hop functions it owns, `/citadel/<env>/cross-account-hops/<hop>` for `datastore`, `import-invoke`, `import-attest`, `import-test`, `import-discover`, `import-describe` and `import-propose`. If any of them is missing the query fails and names the hop; it never returns a shorter principal list.
 
 The same value goes on every role of that organisation (invoke, analysis, discovery), including roles managed through StackSets or other IaC.
 
@@ -647,7 +656,7 @@ The same value goes on every role of that organisation (invoke, analysis, discov
 | `importAgent` with a cross-account `invocationRoleArn` | must resolve (fail closed) before the record is written; a supplied id is rejected |
 | `discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3` with a `discoveryRoleArn` | the caller's organisation (`Hop` = `import-discover`, `import-describe`, `import-propose`); a supplied `discoveryExternalId` is rejected, with or without a role |
 
-The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` field was removed from `DiscoverAgentsInput` because it could never carry a usable value. The `discoveryExternalId` arguments of `describeAgentCandidate` and `proposeAgentManifestTier3` are still in the GraphQL schema, and any non-empty value there fails with `external id is minted by the platform`. The import wizard sends none of these. Add the organisation's id to the discovery role's trust policy before using it.
+The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` field was removed from `DiscoverAgentsInput` because it could never carry a usable value. The `discoveryExternalId` arguments of `describeAgentCandidate` and `proposeAgentManifestTier3` are still in the GraphQL schema, and any non-empty value there fails with `external id is minted by the platform`. The import wizard sends none of these. Add the organisation's trust policy (Team > Organisations) to the discovery role before using it.
 
 **Fail closed.** If the organisation does not exist (or its name was deleted), or no id has been issued, the hop throws and nothing is assumed. The lookup is cached for 60 seconds.
 

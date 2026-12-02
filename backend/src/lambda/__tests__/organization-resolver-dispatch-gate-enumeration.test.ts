@@ -48,6 +48,8 @@ const ADMIN_GATED_OPS: Record<string, { fn: string }> = {
   // the customer's trust policy by an admin).
   organizationExternalId: { fn: "organizationExternalId" },
   externalId: { fn: "organizationExternalId" },
+  // Returns the id inside the trust policy document: same admin-only gate.
+  organizationTrustPolicy: { fn: "organizationTrustPolicy" },
 };
 
 /**

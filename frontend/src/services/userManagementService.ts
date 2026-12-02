@@ -99,6 +99,23 @@ const ORGANIZATION_EXTERNAL_ID = `
   }
 `;
 
+// Admin-only. Returns the trust policy for a customer role Citadel assumes:
+// the cross-account hop execution roles as principals plus the organisation's
+// external id. Like organizationExternalId it mints the id on first read.
+const ORGANIZATION_TRUST_POLICY = `
+  query OrganizationTrustPolicy($orgId: ID!) {
+    organizationTrustPolicy(orgId: $orgId) {
+      orgId
+      externalId
+      principals {
+        hop
+        roleArn
+      }
+      document
+    }
+  }
+`;
+
 const ADMIN_RESET_USER_PASSWORD = `
   mutation AdminResetUserPassword($userId: String!) {
     adminResetUserPassword(userId: $userId) {
@@ -203,6 +220,24 @@ export interface Organization {
    * selected by listOrganizations; present only after issueOrganizationExternalId.
    */
   externalId?: string | null;
+}
+
+/** A cross-account hop and the execution role that runs it. */
+export interface CrossAccountHopPrincipal {
+  hop: string;
+  roleArn: string;
+}
+
+/**
+ * The trust policy to attach to a customer role Citadel assumes. `document` is
+ * the JSON policy (principals are the hop roles, the condition is the
+ * organisation's external id).
+ */
+export interface OrganizationTrustPolicy {
+  orgId: string;
+  externalId: string;
+  principals: CrossAccountHopPrincipal[];
+  document: string;
 }
 
 export interface AdminCreateUserInput {
@@ -430,6 +465,29 @@ export const userManagementService = {
       return externalId;
     } catch (error: unknown) {
       console.error('Error issuing organization external id:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * The organisation's trust policy for a customer role. Admin only. Reads, and
+   * on first use mints, the organisation's external id, so calling it twice is
+   * safe. The server refuses when a hop's role ARN is not published; a policy
+   * with no principals or no document is treated as a failure here too. The id
+   * is never logged.
+   */
+  async getOrganizationTrustPolicy(orgId: string): Promise<OrganizationTrustPolicy> {
+    try {
+      const response = await serverService.query<{
+        organizationTrustPolicy: OrganizationTrustPolicy | null;
+      }>(ORGANIZATION_TRUST_POLICY, { orgId });
+      const policy = response.organizationTrustPolicy;
+      if (!policy || !policy.document || !policy.principals || policy.principals.length === 0) {
+        throw new Error('No trust policy was returned');
+      }
+      return policy;
+    } catch (error: unknown) {
+      console.error('Error loading organization trust policy:', error);
       throw error;
     }
   },

@@ -221,4 +221,94 @@ describe('userManagementService organisations', () => {
       expect(logged).not.toContain(ID);
     });
   });
+
+  describe('getOrganizationTrustPolicy', () => {
+    const ID = 'Zk3-example-external-id-0123456789ab';
+    const ROLE = 'arn:aws:iam::123456789012:role/DataStoreResolverRole';
+    const policy = {
+      orgId: 'org-1',
+      externalId: ID,
+      principals: [{ hop: 'datastore', roleArn: ROLE }],
+      document: '{"Version":"2012-10-17"}',
+    };
+
+    it('queries organizationTrustPolicy with the org id and returns the policy', async () => {
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: policy });
+
+      const result = await userManagementService.getOrganizationTrustPolicy('org-1');
+
+      expect(result).toEqual(policy);
+      expect(mockQuery.mock.calls[0][0]).toContain('organizationTrustPolicy(orgId: $orgId)');
+      expect(mockQuery.mock.calls[0][1]).toEqual({ orgId: 'org-1' });
+    });
+
+    it('selects the principals and the document', async () => {
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: policy });
+      await userManagementService.getOrganizationTrustPolicy('org-1');
+
+      const doc = mockQuery.mock.calls[0][0] as string;
+      expect(doc).toMatch(/principals\s*\{\s*hop\s+roleArn\s*\}/);
+      expect(doc).toContain('document');
+      expect(doc).toContain('externalId');
+    });
+
+    it('validates against the backend schema', async () => {
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: policy });
+      await userManagementService.getOrganizationTrustPolicy('org-1');
+
+      expect(validationMessages(mockQuery.mock.calls[0][0])).toEqual([]);
+    });
+
+    it('rejects when the server returns no policy', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: null });
+
+      await expect(userManagementService.getOrganizationTrustPolicy('org-1')).rejects.toThrow(
+        'No trust policy was returned',
+      );
+    });
+
+    it('rejects a policy with no principals instead of showing an empty list', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: { ...policy, principals: [] } });
+
+      await expect(userManagementService.getOrganizationTrustPolicy('org-1')).rejects.toThrow(
+        'No trust policy was returned',
+      );
+    });
+
+    it('rejects a policy with no document', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: { ...policy, document: '' } });
+
+      await expect(userManagementService.getOrganizationTrustPolicy('org-1')).rejects.toThrow(
+        'No trust policy was returned',
+      );
+    });
+
+    it('rethrows the server error so the caller can show it', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockQuery.mockRejectedValue(new Error('no execution role ARN is published for hop(s) datastore'));
+
+      await expect(userManagementService.getOrganizationTrustPolicy('org-1')).rejects.toThrow(
+        'no execution role ARN is published',
+      );
+    });
+
+    it('never logs the id', async () => {
+      const spies = [
+        jest.spyOn(console, 'log').mockImplementation(() => {}),
+        jest.spyOn(console, 'info').mockImplementation(() => {}),
+        jest.spyOn(console, 'warn').mockImplementation(() => {}),
+        jest.spyOn(console, 'error').mockImplementation(() => {}),
+      ];
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: policy });
+      await userManagementService.getOrganizationTrustPolicy('org-1');
+      mockQuery.mockResolvedValue({ organizationTrustPolicy: null });
+      await userManagementService.getOrganizationTrustPolicy('org-1').catch(() => undefined);
+
+      const logged = JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map(String)));
+      expect(logged).not.toContain(ID);
+    });
+  });
 });
