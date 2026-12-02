@@ -110,6 +110,9 @@ const ROLE_ARN = "arn:aws:iam::123456789012:role/imported-agent-role";
 const ANALYSIS_ROLE_ARN = "arn:aws:iam::999999999999:role/citadel-analysis";
 const CROSS_ROLE_ARN = "arn:aws:iam::999999999999:role/imported-agent-role";
 const DEPLOYMENT_ACCOUNT = "111111111111";
+const DECOY_ANALYSIS_ROLE_ARN =
+  "arn:aws:iam::222222222222:role/citadel-analysis";
+const DECOY_ROLE_ARN = "arn:aws:iam::222222222222:role/imported-agent-role";
 
 const EFFECTIVE = {
   roleArn: ROLE_ARN,
@@ -128,9 +131,20 @@ function tpResult(opts: {
   status?: "ok" | "denied" | "error";
   discrepancies?: string[];
   error?: string;
+  resolvedRoleArn?: string | null;
+  recordedRoleArn?: string;
 }) {
   const status = opts.status ?? "ok";
   return {
+    ...(opts.recordedRoleArn
+      ? {
+          roleArnBinding: {
+            recordedRoleArn: opts.recordedRoleArn,
+            resolvedRoleArn: opts.resolvedRoleArn ?? null,
+            matched: opts.resolvedRoleArn === opts.recordedRoleArn,
+          },
+        }
+      : {}),
     hops: [],
     notes: [],
     findings: opts.findings ?? [],
@@ -259,6 +273,7 @@ describe("activation trust-path attestation from IAM", () => {
     await handler(activateEvent());
 
     expect(mockComputeTrustPath).toHaveBeenCalledWith(ROLE_ARN, {
+      bindRoleArn: true,
       attestFromIam: {
         claims: {
           declared: true,
@@ -429,6 +444,7 @@ describe("activation trust-path attestation from IAM", () => {
     );
     expect(mockComputeTrustPath).toHaveBeenCalledWith(CROSS_ROLE_ARN, {
       iamClient: fakeIamClient,
+      bindRoleArn: true,
       attestFromIam: {
         claims: { declared: false, actions: [], resources: [] },
       },
@@ -468,5 +484,157 @@ describe("activation trust-path attestation from IAM", () => {
     const meta = persisted();
     expect(meta.governanceAttestation.attestedFrom).toBe("iam");
     expect(meta.governanceAttestation.trustPath.crossAccount).toBe(true);
+  });
+
+  test("same-account activation records the recorded ARN as the evidence compared", async () => {
+    mockGetResource
+      .mockResolvedValueOnce(importedRecord({ roleArn: ROLE_ARN }))
+      .mockResolvedValueOnce(approvedRecord());
+    mockComputeTrustPath.mockResolvedValue(
+      tpResult({ recordedRoleArn: ROLE_ARN, resolvedRoleArn: ROLE_ARN }),
+    );
+
+    await handler(activateEvent());
+
+    const trustPath = persisted().governanceAttestation.trustPath;
+    expect(persisted().governanceAttestation.status).toBe("attested");
+    expect(trustPath.roleArnCompared).toBe(ROLE_ARN);
+    expect(trustPath.resolvedRoleArn).toBe(ROLE_ARN);
+  });
+
+  test("cross-account: analysis role and invoke role in the same account passes and records both accounts' ARN", async () => {
+    process.env.ACCOUNT_ID = DEPLOYMENT_ACCOUNT;
+    mockAssumeAnalysisRoleClient.mockResolvedValue({ __brand: "x" });
+    mockGetResource
+      .mockResolvedValueOnce(
+        importedRecord({
+          roleArn: CROSS_ROLE_ARN,
+          analysisRoleArn: ANALYSIS_ROLE_ARN,
+          externalId: "ext-1",
+        }),
+      )
+      .mockResolvedValueOnce(approvedRecord());
+    mockComputeTrustPath.mockResolvedValue(
+      tpResult({
+        recordedRoleArn: CROSS_ROLE_ARN,
+        resolvedRoleArn: CROSS_ROLE_ARN,
+      }),
+    );
+
+    await handler(activateEvent());
+
+    const trustPath = persisted().governanceAttestation.trustPath;
+    expect(persisted().governanceAttestation.attestedFrom).toBe("iam");
+    expect(trustPath.roleArnCompared).toBe(CROSS_ROLE_ARN);
+    expect(trustPath.resolvedRoleArn).toBe(CROSS_ROLE_ARN);
+  });
+
+  test("cross-account: an analysis role in a DIFFERENT account than the invoke role is refused before any STS call or IAM read", async () => {
+    process.env.ACCOUNT_ID = DEPLOYMENT_ACCOUNT;
+    mockGetGovernanceEnforce.mockResolvedValue("permissive");
+    mockGetResource
+      .mockResolvedValueOnce(
+        importedRecord({
+          roleArn: CROSS_ROLE_ARN,
+          // The decoy account: holds a same-named role the operator controls.
+          analysisRoleArn: DECOY_ANALYSIS_ROLE_ARN,
+          externalId: "ext-1",
+        }),
+      )
+      .mockResolvedValueOnce(approvedRecord());
+
+    await handler(activateEvent());
+
+    expect(mockAssumeAnalysisRoleClient).not.toHaveBeenCalled();
+    expect(mockComputeTrustPath).not.toHaveBeenCalled();
+    const meta = persisted();
+    expect(meta.governanceAttestation.status).toBe("pending");
+    expect(meta.governanceAttestation.attestedFrom).toBeUndefined();
+    const trustPath = meta.governanceAttestation.trustPath;
+    expect(trustPath.clean).toBe(false);
+    expect(trustPath.crossAccount).toBe(true);
+    expect(trustPath.roleArnCompared).toBe(CROSS_ROLE_ARN);
+    expect(trustPath.findings).toEqual([
+      "analysis-account-mismatch: analysis role account 222222222222 differs from invoke role account 999999999999; manual attestation required",
+    ]);
+  });
+
+  test("cross-account: an unparseable analysis role ARN is refused the same way", async () => {
+    process.env.ACCOUNT_ID = DEPLOYMENT_ACCOUNT;
+    mockGetGovernanceEnforce.mockResolvedValue("permissive");
+    mockGetResource
+      .mockResolvedValueOnce(
+        importedRecord({
+          roleArn: CROSS_ROLE_ARN,
+          analysisRoleArn: "citadel-analysis",
+          externalId: "ext-1",
+        }),
+      )
+      .mockResolvedValueOnce(approvedRecord());
+
+    await handler(activateEvent());
+
+    expect(mockAssumeAnalysisRoleClient).not.toHaveBeenCalled();
+    expect(mockComputeTrustPath).not.toHaveBeenCalled();
+    expect(persisted().governanceAttestation.trustPath.findings[0]).toMatch(
+      /^analysis-account-mismatch: /,
+    );
+  });
+
+  test("strict: an analysis role in another account blocks activation before any write", async () => {
+    process.env.ACCOUNT_ID = DEPLOYMENT_ACCOUNT;
+    mockGetGovernanceEnforce.mockResolvedValue("strict");
+    mockGetResource.mockResolvedValue(
+      importedRecord({
+        roleArn: CROSS_ROLE_ARN,
+        analysisRoleArn: DECOY_ANALYSIS_ROLE_ARN,
+        externalId: "ext-1",
+      }),
+    );
+
+    await expect(handler(activateEvent())).rejects.toThrow(
+      "Activation blocked",
+    );
+    expect(mockAssumeAnalysisRoleClient).not.toHaveBeenCalled();
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(mockSubmitForApproval).not.toHaveBeenCalled();
+  });
+
+  test("the role resolved by IAM differs from the recorded ARN: refused, never attested, both ARNs recorded", async () => {
+    process.env.ACCOUNT_ID = DEPLOYMENT_ACCOUNT;
+    mockGetGovernanceEnforce.mockResolvedValue("permissive");
+    mockAssumeAnalysisRoleClient.mockResolvedValue({ __brand: "x" });
+    mockGetResource
+      .mockResolvedValueOnce(
+        importedRecord({
+          roleArn: CROSS_ROLE_ARN,
+          analysisRoleArn: ANALYSIS_ROLE_ARN,
+          externalId: "ext-1",
+        }),
+      )
+      .mockResolvedValueOnce(approvedRecord());
+    mockComputeTrustPath.mockResolvedValue(
+      tpResult({
+        status: "error",
+        recordedRoleArn: CROSS_ROLE_ARN,
+        resolvedRoleArn: DECOY_ROLE_ARN,
+        findings: [
+          `role-arn-mismatch: recorded ${CROSS_ROLE_ARN}, resolved ${DECOY_ROLE_ARN}`,
+        ],
+      }),
+    );
+
+    await handler(activateEvent());
+
+    const meta = persisted();
+    expect(meta.governanceAttestation.status).toBe("pending");
+    expect(meta.governanceAttestation.attestedBy).toBeUndefined();
+    const trustPath = meta.governanceAttestation.trustPath;
+    expect(trustPath.clean).toBe(false);
+    expect(trustPath.roleArnCompared).toBe(CROSS_ROLE_ARN);
+    expect(trustPath.resolvedRoleArn).toBe(DECOY_ROLE_ARN);
+    expect(trustPath.findings).toEqual([
+      `role-arn-mismatch: recorded ${CROSS_ROLE_ARN}, resolved ${DECOY_ROLE_ARN}`,
+    ]);
   });
 });

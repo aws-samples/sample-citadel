@@ -46,6 +46,7 @@ import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
   computeTrustPath,
+  accountIdFromArn,
   isCrossAccountRoleArn,
   assumeAnalysisRoleClient,
   extractManifestPermissionClaims,
@@ -80,6 +81,17 @@ interface TrustPathAttestationSummary {
    * byte-identically to Phase-1.
    */
   crossAccount?: boolean;
+  /**
+   * The invoke-role ARN recorded on the import record: the ARN the attestation
+   * was bound to. IAM resolves a role by name inside the account it runs in, so
+   * the check only counts when the role it returned has exactly this ARN.
+   */
+  roleArnCompared?: string;
+  /**
+   * The ARN IAM returned for the role it resolved. Absent when no lookup ran
+   * (refused before IAM) or the lookup returned none.
+   */
+  resolvedRoleArn?: string;
   /**
    * What the auto-attest rested on. 'iam': the role's real policies matched the
    * manifest claims. 'manifest': the policies disagreed with the manifest but
@@ -1031,8 +1043,10 @@ async function buildTrustPathAttestation(args: {
   existing: GovernanceAttestationWithTrustPath;
   tp: TrustPathResult;
   crossAccount: boolean;
+  /** The invoke-role ARN recorded on the import record. */
+  recordedRoleArn: string;
 }): Promise<GovernanceAttestationWithTrustPath> {
-  const { agentId, existing, tp, crossAccount } = args;
+  const { agentId, existing, tp, crossAccount, recordedRoleArn } = args;
   const checkedAt = new Date().toISOString();
   const findings = [...tp.findings];
   const iam = tp.iam;
@@ -1041,7 +1055,11 @@ async function buildTrustPathAttestation(args: {
 
   if (!iam) {
     findings.push("iam-inspection-unavailable: manual attestation required");
-  } else if (tp.clean && iam.status === "ok") {
+  } else if (
+    tp.clean &&
+    iam.status === "ok" &&
+    tp.roleArnBinding?.matched !== false
+  ) {
     if (discrepancies.length === 0) {
       attestedFrom = "iam";
     } else {
@@ -1072,6 +1090,10 @@ async function buildTrustPathAttestation(args: {
     checkedAt,
     clean: findings.length === 0,
     ...(crossAccount ? { crossAccount: true } : {}),
+    roleArnCompared: recordedRoleArn,
+    ...(tp.roleArnBinding?.resolvedRoleArn
+      ? { resolvedRoleArn: tp.roleArnBinding.resolvedRoleArn }
+      : {}),
     findings,
     ...(attestedFrom ? { attestedFrom } : {}),
     ...(iam ? { discrepancies } : {}),
@@ -1296,7 +1318,37 @@ export async function updateAgentConfigRegistry(
       // and the temporary credentials never reach this scope (the helper
       // encapsulates them) so they cannot be logged.
       const analysisRoleArn = importView.invocation?.analysisRoleArn;
-      if (typeof analysisRoleArn === "string" && analysisRoleArn.length > 0) {
+      // The analysis role is operator-supplied and IAM looks a role up by name
+      // inside the account the client runs in. An analysis role in any other
+      // account than the recorded invoke role's could answer for a same-named
+      // decoy, so refuse before assuming it.
+      const invokeAccountId = accountIdFromArn(invocationRoleArn);
+      const analysisAccountId = accountIdFromArn(analysisRoleArn);
+      if (
+        typeof analysisRoleArn === "string" &&
+        analysisRoleArn.length > 0 &&
+        analysisAccountId !== invokeAccountId
+      ) {
+        console.warn(
+          `agent-config-resolver: analysis role account differs from the invoke role account for ${input.agentId}; refusing the trust-path attestation`,
+        );
+        const summary: TrustPathAttestationSummary = {
+          checkedAt: new Date().toISOString(),
+          clean: false,
+          crossAccount: true,
+          roleArnCompared: invocationRoleArn,
+          findings: [
+            `analysis-account-mismatch: analysis role account ${analysisAccountId ?? "<unparseable>"} differs from invoke role account ${invokeAccountId ?? "<unparseable>"}; manual attestation required`,
+          ],
+        };
+        importAttestationToPersist = {
+          ...existingAttestation,
+          trustPath: summary,
+        };
+      } else if (
+        typeof analysisRoleArn === "string" &&
+        analysisRoleArn.length > 0
+      ) {
         try {
           // The organisation's minted external id; a record imported before
           // that keeps its stored id (Secrets Manager first, inline second)
@@ -1314,6 +1366,7 @@ export async function updateAgentConfigRegistry(
           );
           const tp = await computeTrustPath(invocationRoleArn, {
             iamClient: crossAccountIamClient,
+            bindRoleArn: true,
             attestFromIam: { claims: manifestPermissionClaims },
           });
           importAttestationToPersist = await buildTrustPathAttestation({
@@ -1321,6 +1374,7 @@ export async function updateAgentConfigRegistry(
             existing: existingAttestation,
             tp,
             crossAccount: true,
+            recordedRoleArn: invocationRoleArn,
           });
         } catch (err) {
           // Best-effort: never log credentials (none reach this scope — the
@@ -1335,6 +1389,7 @@ export async function updateAgentConfigRegistry(
             checkedAt: new Date().toISOString(),
             clean: false,
             crossAccount: true,
+            roleArnCompared: invocationRoleArn,
             findings: [
               "cross-account analysis-role assume failed; manual attestation required",
             ],
@@ -1349,6 +1404,7 @@ export async function updateAgentConfigRegistry(
           checkedAt: new Date().toISOString(),
           clean: false,
           crossAccount: true,
+          roleArnCompared: invocationRoleArn,
           findings: [
             "cross-account-role: automated trust-path unavailable; manual attestation required",
           ],
@@ -1361,6 +1417,7 @@ export async function updateAgentConfigRegistry(
     } else {
       try {
         const tp = await computeTrustPath(invocationRoleArn, {
+          bindRoleArn: true,
           attestFromIam: { claims: manifestPermissionClaims },
         });
         importAttestationToPersist = await buildTrustPathAttestation({
@@ -1368,6 +1425,7 @@ export async function updateAgentConfigRegistry(
           existing: existingAttestation,
           tp,
           crossAccount: false,
+          recordedRoleArn: invocationRoleArn,
         });
       } catch (err) {
         // Best-effort: leave the attestation 'pending' and let the gate govern.
