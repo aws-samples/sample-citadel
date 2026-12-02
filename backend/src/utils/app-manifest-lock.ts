@@ -43,10 +43,22 @@ export const APP_LOCK_SORT_VALUE = "LOCK";
 export const APP_LOCK_KEY_SUFFIX = "#LOCK";
 /** Lock lifetime. A holder that needs longer renews (see `ensureHeld`). */
 export const APP_LOCK_TTL_MS = 15_000;
-/** Total acquire attempts before giving up (first try + 2 retries). */
-export const APP_LOCK_MAX_ATTEMPTS = 3;
-/** Base of the linear backoff between acquire attempts. */
+/**
+ * Total acquire attempts before giving up (first try + 6 retries). With the
+ * backoff below the nominal wait is 200 + 400 + 800 + 1600 + 2000 + 2000 =
+ * 7 s, which covers a multi-second registry write (UpdateRegistryRecord plus
+ * its settle poll). It stays well inside the 30 s resolver timeout
+ * (registry-stack.ts), leaving a waiter room for its own read and write once
+ * it gets the lock. The earlier 3 attempts waited under 1 s, so a second
+ * writer saw a conflict whenever the first write was slow.
+ */
+export const APP_LOCK_MAX_ATTEMPTS = 7;
+/** Base of the exponential backoff between acquire attempts. */
 export const APP_LOCK_BACKOFF_BASE_MS = 200;
+/** Cap on a single backoff sleep. */
+export const APP_LOCK_BACKOFF_MAX_MS = 2_000;
+/** Share of a sleep that jitter may remove (never adds to the worst case). */
+const BACKOFF_JITTER_FRACTION = 0.25;
 /**
  * `ensureHeld` renews when less than this remains. A registry write can wait
  * up to ~10 s to settle, so a write must not start with less than that left.
@@ -89,6 +101,20 @@ export interface AppLockOptions {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   generateToken?: () => string;
+}
+
+/**
+ * Sleep before the next acquire attempt, after `attempt` failed tries:
+ * `base * 2^(attempt-1)` capped at `APP_LOCK_BACKOFF_MAX_MS`, shortened by up
+ * to 25% of random jitter so two losers do not retry in lockstep. Jitter only
+ * subtracts, so the nominal sum is the worst-case total wait.
+ */
+function backoffDelayMs(attempt: number, baseMs: number): number {
+  const nominal = Math.min(
+    APP_LOCK_BACKOFF_MAX_MS,
+    baseMs * 2 ** (attempt - 1),
+  );
+  return nominal * (1 - Math.random() * BACKOFF_JITTER_FRACTION);
 }
 
 function isConditionalCheckFailed(err: unknown): boolean {
@@ -220,7 +246,8 @@ export interface HeldAppLock {
 
 /**
  * Runs `fn` while holding the app's lock. Acquires with bounded retries
- * (linear backoff, `APP_LOCK_MAX_ATTEMPTS` tries) and throws
+ * (capped exponential backoff, `APP_LOCK_MAX_ATTEMPTS` tries, about 7 s in
+ * the worst case) and throws
  * {@link AppLockContentionError} when every attempt found a live holder.
  * Always releases (owner-conditional) when `fn` settles.
  */
@@ -241,9 +268,7 @@ export async function withAppLock<T>(
     held = await tryAcquireAppLock(client, tableName, appId, opts);
     if (held) break;
     if (attempt < maxAttempts) {
-      // Linear backoff with up to 50% jitter so two losers do not retry in
-      // lockstep.
-      await sleep(baseDelay * attempt * (1 + Math.random() * 0.5));
+      await sleep(backoffDelayMs(attempt, baseDelay));
     }
   }
   if (!held) {

@@ -510,6 +510,27 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
       expect(gatePos).toBeGreaterThan(readPos);
     });
 
+    test("it also checks the caller-supplied role before it takes the lock, so a caller without edit rights never holds it", () => {
+      const fn = findTopLevelFunction(sf, "commitManifestMutation");
+      let lockPos = -1;
+      const gatePositions: number[] = [];
+      walk(functionBody(fn), (n) => {
+        if (!ts.isCallExpression(n)) return;
+        if (ts.isIdentifier(n.expression)) {
+          if (n.expression.text === "withManifestLock") {
+            lockPos = n.getStart(sf);
+          }
+          if (n.expression.text === "assertManifestAccess") {
+            gatePositions.push(n.getStart(sf));
+          }
+        }
+      });
+      expect(lockPos).toBeGreaterThan(-1);
+      expect(gatePositions).toHaveLength(2);
+      expect(Math.min(...gatePositions)).toBeLessThan(lockPos);
+      expect(Math.max(...gatePositions)).toBeGreaterThan(lockPos);
+    });
+
     test("every manifest-mutating GATED_OP handler writes through commitManifestMutation, never updateResource directly", () => {
       const writers = [
         "updateApp",

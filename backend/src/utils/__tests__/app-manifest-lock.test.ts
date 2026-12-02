@@ -7,6 +7,7 @@ import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 import {
+  APP_LOCK_BACKOFF_MAX_MS,
   APP_LOCK_MAX_ATTEMPTS,
   APP_LOCK_SORT_VALUE,
   APP_LOCK_TTL_MS,
@@ -220,34 +221,120 @@ describe("withAppLock", () => {
     expect(table.get(LOCK_KEY)).toBeUndefined();
   });
 
-  test("contention exhaustion throws AppLockContentionError after the attempt budget and never runs fn", async () => {
-    table.seed({
-      appId: LOCK_KEY,
-      sortId: "LOCK",
-      ownerToken: "other",
-      expiresAtMs: Date.now() + 60_000,
+  describe("acquire retry budget", () => {
+    afterEach(() => {
+      jest.restoreAllMocks();
     });
-    const sleeps: number[] = [];
-    const fn = jest.fn();
 
-    await expect(
-      withAppLock(dc(), TABLE, APP, fn, {
+    // The resolver Lambda times out at 30 s (registry-stack.ts). A second
+    // writer may wait for a slow registry write (UpdateRegistryRecord plus its
+    // settle poll), but must keep room to run its own write afterwards.
+    const RESOLVER_TIMEOUT_MS = 30_000;
+
+    function seedOtherHolder(): void {
+      table.seed({
+        appId: LOCK_KEY,
+        sortId: "LOCK",
+        ownerToken: "other",
+        expiresAtMs: Date.now() + 60_000,
+      });
+    }
+
+    test("contention exhaustion throws AppLockContentionError after the attempt budget and never runs fn", async () => {
+      seedOtherHolder();
+      const sleeps: number[] = [];
+      const fn = jest.fn();
+
+      await expect(
+        withAppLock(dc(), TABLE, APP, fn, {
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      ).rejects.toBeInstanceOf(AppLockContentionError);
+
+      expect(fn).not.toHaveBeenCalled();
+      expect(
+        table.log.filter((l) => l.startsWith(`put:${LOCK_KEY}:denied`)),
+      ).toHaveLength(APP_LOCK_MAX_ATTEMPTS);
+      // Backoff happens between attempts only.
+      expect(sleeps).toHaveLength(APP_LOCK_MAX_ATTEMPTS - 1);
+      // The other holder's lock is untouched.
+      expect(table.get(LOCK_KEY)?.ownerToken).toBe("other");
+    });
+
+    test("the backoff doubles from the base and is capped per sleep", async () => {
+      seedOtherHolder();
+      jest.spyOn(Math, "random").mockReturnValue(0); // no jitter
+      const sleeps: number[] = [];
+
+      await expect(
+        withAppLock(dc(), TABLE, APP, jest.fn(), {
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      ).rejects.toBeInstanceOf(AppLockContentionError);
+
+      expect(sleeps).toEqual([200, 400, 800, 1600, 2000, 2000]);
+      expect(Math.max(...sleeps)).toBe(APP_LOCK_BACKOFF_MAX_MS);
+    });
+
+    test("jitter only shortens a sleep, so the worst case stays the nominal total", async () => {
+      seedOtherHolder();
+      jest.spyOn(Math, "random").mockReturnValue(0.999999);
+      const sleeps: number[] = [];
+
+      await expect(
+        withAppLock(dc(), TABLE, APP, jest.fn(), {
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        }),
+      ).rejects.toBeInstanceOf(AppLockContentionError);
+
+      const nominal = [200, 400, 800, 1600, 2000, 2000];
+      sleeps.forEach((ms, i) => {
+        expect(ms).toBeLessThanOrEqual(nominal[i]);
+        expect(ms).toBeGreaterThanOrEqual(nominal[i] * 0.7);
+      });
+    });
+
+    test("the worst-case total wait covers a multi-second registry write and stays well inside the resolver timeout", async () => {
+      seedOtherHolder();
+      jest.spyOn(Math, "random").mockReturnValue(0);
+      let waited = 0;
+
+      await expect(
+        withAppLock(dc(), TABLE, APP, jest.fn(), {
+          sleep: async (ms) => {
+            waited += ms;
+          },
+        }),
+      ).rejects.toBeInstanceOf(AppLockContentionError);
+
+      expect(waited).toBeGreaterThanOrEqual(6_000);
+      expect(waited).toBeLessThanOrEqual(RESOLVER_TIMEOUT_MS / 3);
+    });
+
+    test("a writer that waits out a ~3 s registry write gets the lock instead of a conflict", async () => {
+      jest.spyOn(Math, "random").mockReturnValue(0);
+      const first = await tryAcquireAppLock(dc(), TABLE, APP);
+      let waited = 0;
+
+      const out = await withAppLock(dc(), TABLE, APP, async () => "got-it", {
         sleep: async (ms) => {
-          sleeps.push(ms);
+          waited += ms;
+          // The holder's write finishes 3 s in.
+          if (waited >= 3_000) {
+            await releaseAppLock(dc(), TABLE, APP, first!.token);
+          }
         },
-      }),
-    ).rejects.toBeInstanceOf(AppLockContentionError);
+      });
 
-    expect(fn).not.toHaveBeenCalled();
-    expect(APP_LOCK_MAX_ATTEMPTS).toBe(3);
-    expect(
-      table.log.filter((l) => l.startsWith(`put:${LOCK_KEY}:denied`)),
-    ).toHaveLength(3);
-    // Backoff happens between attempts only: 2 sleeps, growing.
-    expect(sleeps).toHaveLength(2);
-    expect(sleeps[1]).toBeGreaterThan(sleeps[0]);
-    // The other holder's lock is untouched.
-    expect(table.get(LOCK_KEY)?.ownerToken).toBe("other");
+      expect(out).toBe("got-it");
+      expect(waited).toBe(3_000);
+    });
   });
 
   test("a crashed holder is healed: once its expiry passes the next writer proceeds", async () => {

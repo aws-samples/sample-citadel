@@ -267,7 +267,7 @@ describe.each(OPS)(
 
       await expect(
         invokeHandler(makeEvent(fieldName, EDITOR_ID)),
-      ).rejects.toThrow(/Conflict: .*modified concurrently/);
+      ).rejects.toThrow(/app_manifest_conflict: .*modified concurrently/);
 
       expect(lockHeldAtTransact).toEqual([]);
       expect(getUpdateResourceCallCount()).toBe(0);
