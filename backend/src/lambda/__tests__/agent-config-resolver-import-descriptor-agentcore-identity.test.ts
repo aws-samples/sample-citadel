@@ -64,7 +64,7 @@ describe("validateImportDescriptor: AGENTCORE_RUNTIME invoke identity", () => {
     const r = validateImportDescriptor(
       descriptor(
         { roleArn: roleArn(CUSTOMER) },
-        { invocationRoleArn: roleArn("555566667777") },
+        { invocationRoleArn: roleArn("222222222222") },
       ),
       asArchitect,
     );
