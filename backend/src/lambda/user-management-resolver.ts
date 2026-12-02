@@ -21,6 +21,11 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
 import { assertOrgNameExists } from "../utils/org-name";
+import { assertLiveAuthority } from "../utils/live-authz";
+import {
+  nextRevocationWatermark,
+  writeRevocationWatermark,
+} from "../utils/live-authz-core";
 import { redactingLogger } from "../utils/redact-auth";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
@@ -78,6 +83,75 @@ function invalidateGroupCache(username: string): void {
   groupCache.delete(username);
 }
 
+/**
+ * Resolves a target user's Cognito `sub` (the membership-table key) and
+ * current `custom:organization` attribute. Throws when `sub` cannot be
+ * resolved, so a caller can stop BEFORE changing anything it would then be
+ * unable to revoke.
+ */
+async function requireTarget(
+  userId: string,
+): Promise<{ sub: string; organization?: string }> {
+  const user = await cognitoClient.send(
+    new AdminGetUserCommand({ UserPoolId: USER_POOL_ID, Username: userId }),
+  );
+  const attrs = user?.UserAttributes ?? [];
+  const sub = attrs.find((a) => a.Name === "sub")?.Value;
+  if (!sub) {
+    throw new Error(
+      `Cannot revoke sessions: Cognito user ${userId} has no sub attribute`,
+    );
+  }
+  return {
+    sub,
+    organization: attrs.find((a) => a.Name === "custom:organization")?.Value,
+  };
+}
+
+/**
+ * Revokes the target's sessions (CIT-463): raise the `revokedBefore`
+ * watermark on the membership row FIRST, then AdminUserGlobalSignOut.
+ * AdminUserGlobalSignOut alone only stops refresh; an unexpired ID/access
+ * token keeps working at AppSync, and the watermark is what the live
+ * membership check refuses it on. If the watermark write fails the sign-out
+ * is still attempted (it narrows the exposure) and the write error is then
+ * rethrown, so the admin sees the failure and can retry; the retry is safe
+ * because the watermark only ever rises.
+ */
+async function revokeTargetSessions(
+  userId: string,
+  sub: string,
+  revokedBefore: number,
+): Promise<void> {
+  let watermarkError: unknown;
+  try {
+    await writeRevocationWatermark(sub, revokedBefore);
+  } catch (err) {
+    console.error("user-management: revocation watermark write failed", err);
+    watermarkError = err;
+  }
+  await cognitoClient.send(
+    new AdminUserGlobalSignOutCommand({
+      UserPoolId: USER_POOL_ID,
+      Username: userId,
+    }),
+  );
+  if (watermarkError) throw watermarkError;
+}
+
+/**
+ * Mutations that need a live (not claim-only) check on the CALLER: they all
+ * change who may do what, and they are the ones a stale admin token must not
+ * be able to run. Read-only fields stay claim-based.
+ */
+const LIVE_AUTHORITY_FIELDS: ReadonlySet<string> = new Set([
+  "adminCreateUser",
+  "assignUserRole",
+  "removeUserRole",
+  "adminResetUserPassword",
+  "adminResendInvitation",
+]);
+
 /** AppSync event slice this resolver reads: Cognito identity + arguments. */
 interface UserManagementResolverEvent {
   info: { fieldName: string };
@@ -126,6 +200,9 @@ export const handler = async (event: UserManagementResolverEvent) => {
   const fieldName = event.info.fieldName;
 
   try {
+    if (LIVE_AUTHORITY_FIELDS.has(fieldName)) {
+      await assertLiveAuthority(event);
+    }
     switch (fieldName) {
       case "listUsers":
         return await listUsers(event);
@@ -362,6 +439,13 @@ async function assignUserRole(
     await assertOrgNameExists(dynamoClient, ORGANISATION_TABLE, organization);
   }
 
+  // Resolve the target BEFORE any group change (CIT-463): the sub keys the
+  // revocation watermark, and a user whose sessions cannot be revoked must
+  // not be half-changed. The same response yields the current organisation.
+  const target = await requireTarget(userId);
+  const targetSub = target.sub;
+  const revokedBefore = nextRevocationWatermark();
+
   // Get current groups to remove user from old role
   const groupsResponse = await cognitoClient.send(
     new AdminListGroupsForUserCommand({
@@ -393,24 +477,12 @@ async function assignUserRole(
   // Update organization if provided: membership table FIRST (authoritative),
   // then the custom attribute (display/back-compat mirror).
   if (organization) {
-    // Detect a REAL organization change (Wave-3B design item 2): read the
-    // target's CURRENT custom:organization before writing the new value,
-    // using an exact string compare (no normalization — matches the
-    // canonical-name rule this codebase applies to every tenancy
-    // comparison; see auth-event.ts). The same AdminGetUser response also
-    // yields the target's Cognito `sub`, the membership-table key.
-    const currentUser = await cognitoClient.send(
-      new AdminGetUserCommand({
-        UserPoolId: USER_POOL_ID,
-        Username: userId,
-      }),
-    );
-    const previousOrg = currentUser.UserAttributes?.find(
-      (attr) => attr.Name === "custom:organization",
-    )?.Value;
-    const targetSub = currentUser.UserAttributes?.find(
-      (attr) => attr.Name === "sub",
-    )?.Value;
+    // Detect a REAL organization change (Wave-3B design item 2) against the
+    // target's CURRENT custom:organization (read with the sub above), using
+    // an exact string compare (no normalization — matches the canonical-name
+    // rule this codebase applies to every tenancy comparison; see
+    // auth-event.ts).
+    const previousOrg = target.organization;
 
     // decision 00d40a31 (option A): the UserOrgMembership table is the
     // AUTHORITATIVE source of the user's organization — the
@@ -420,11 +492,6 @@ async function assignUserRole(
     // (attribute says X, claim says nothing/other). If this write fails,
     // abort here: the attribute is not touched and the user is not signed
     // out, so their current (correct) claim keeps working.
-    if (!targetSub) {
-      throw new Error(
-        `Cannot assign organization: Cognito user ${userId} has no sub attribute`,
-      );
-    }
     if (!USER_ORG_MEMBERSHIP_TABLE) {
       throw new Error(
         "Cannot assign organization: USER_ORG_MEMBERSHIP_TABLE is not configured",
@@ -438,6 +505,10 @@ async function assignUserRole(
           orgName: organization,
           updatedAt: new Date().toISOString(),
           updatedBy: callerUsername,
+          // This Put replaces the whole row, so it must carry the
+          // watermark itself (CIT-463); the next revokeTargetSessions
+          // write is then a no-op rather than the only copy.
+          revokedBefore,
         },
       }),
     );
@@ -473,12 +544,7 @@ async function assignUserRole(
   // (cognito:groups). Sign out the target so the next login picks up the
   // new group membership. Also invalidate the target's group cache entry.
   invalidateGroupCache(userId);
-  await cognitoClient.send(
-    new AdminUserGlobalSignOutCommand({
-      UserPoolId: USER_POOL_ID,
-      Username: userId,
-    }),
-  );
+  await revokeTargetSessions(userId, targetSub, revokedBefore);
 
   redactingLogger.info(
     `Successfully assigned role ${role} and organization ${organization} to user ${userId}`,
@@ -510,6 +576,11 @@ async function removeUserRole(
     throw new Error("Only administrators can remove user roles");
   }
 
+  // Resolve the target BEFORE the change (CIT-463): its sub keys the
+  // revocation watermark.
+  const { sub: targetSub } = await requireTarget(userId);
+  const revokedBefore = nextRevocationWatermark();
+
   await cognitoClient.send(
     new AdminRemoveUserFromGroupCommand({
       UserPoolId: USER_POOL_ID,
@@ -520,14 +591,10 @@ async function removeUserRole(
 
   // Finding (b): Role removal invalidates the target's token claims
   // (cognito:groups). Sign out the target so the next login picks up the
-  // updated group membership. Also invalidate the target's group cache.
+  // updated group membership, and raise the watermark so the unexpired
+  // tokens are refused meanwhile. Also invalidate the target's group cache.
   invalidateGroupCache(userId);
-  await cognitoClient.send(
-    new AdminUserGlobalSignOutCommand({
-      UserPoolId: USER_POOL_ID,
-      Username: userId,
-    }),
-  );
+  await revokeTargetSessions(userId, targetSub, revokedBefore);
 
   return {
     success: true,
@@ -663,6 +730,11 @@ async function adminResetUserPassword(
   }
 
   try {
+    // Resolve the target before the reset (CIT-463): its sub keys the
+    // revocation watermark.
+    const { sub: targetSub } = await requireTarget(userId);
+    const revokedBefore = nextRevocationWatermark();
+
     // Generate a temporary password (user will be forced to change it on next login)
     const tempPassword = generateTemporaryPassword();
 
@@ -676,13 +748,10 @@ async function adminResetUserPassword(
     );
 
     // Revoke all existing sessions so the old password/tokens cannot be
-    // reused after the admin reset (finding a — session revocation).
-    await cognitoClient.send(
-      new AdminUserGlobalSignOutCommand({
-        UserPoolId: USER_POOL_ID,
-        Username: userId,
-      }),
-    );
+    // reused after the admin reset (finding a — session revocation). The
+    // watermark refuses the unexpired tokens that sign-out alone leaves
+    // working (CIT-463).
+    await revokeTargetSessions(userId, targetSub, revokedBefore);
 
     return {
       success: true,

@@ -62,6 +62,9 @@ export const SECURITY_MODE_REQUIRED: ReadonlyMap<string, readonly string[]> =
     // SSM parameter name of the role-gate mode; unset resolves to the default
     // mode instead of the deployed one.
     ["ROLE_GATE_PARAMETER", ["utils/role-gate-mode.ts"]],
+    // SSM parameter name of the live-membership mode; unset resolves to the
+    // default (shadow) instead of the deployed mode.
+    ["LIVE_MEMBERSHIP_PARAMETER", ["utils/live-membership-mode.ts"]],
     // JSON list the mode refresher walks; unset makes it a no-op, so
     // governance-aware functions keep a stale enforcement mode.
     ["GOVERNANCE_AWARE_FUNCTIONS", ["lambda/governance-mode-refresher.ts"]],

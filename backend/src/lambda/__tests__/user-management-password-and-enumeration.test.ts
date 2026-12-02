@@ -87,7 +87,17 @@ describe("adminResetUserPassword — revokes sessions after reset", () => {
   const body = extractFunctionBody(source, "adminResetUserPassword");
 
   test("calls AdminUserGlobalSignOutCommand after resetting the password", () => {
-    expect(body).toMatch(/AdminUserGlobalSignOutCommand/);
+    // The sign-out lives in revokeTargetSessions (CIT-463), which writes the
+    // revocation watermark first and then signs the user out.
+    expect(body).toMatch(/revokeTargetSessions\(/);
+    const revoke = extractFunctionBody(source, "revokeTargetSessions");
+    expect(revoke).toMatch(/AdminUserGlobalSignOutCommand/);
+    expect(revoke.indexOf("writeRevocationWatermark")).toBeGreaterThanOrEqual(
+      0,
+    );
+    expect(revoke.indexOf("writeRevocationWatermark")).toBeLessThan(
+      revoke.indexOf("AdminUserGlobalSignOutCommand"),
+    );
   });
 });
 
