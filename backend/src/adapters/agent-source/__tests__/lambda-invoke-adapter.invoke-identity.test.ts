@@ -205,7 +205,9 @@ describe("LambdaInvokeAdapter.invoke identity", () => {
   it("lets a legacy record through during a grace period (future cutoff) and counts it under its protocol", async () => {
     process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = FUTURE;
     const adapter = new LambdaInvokeAdapter();
-    const out = await adapter.invoke(req, descriptor());
+    // A legacy record on a platform-account function: the same-account ARN
+    // check (ACCOUNT_ID) still applies to default-credential invokes.
+    const out = await adapter.invoke(req, descriptor({ target: PLATFORM_FN }));
     expect(out.output).toBe("ok");
     expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
     expect(mockEmitMetrics).toHaveBeenCalledWith(

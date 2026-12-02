@@ -187,12 +187,6 @@ const KNOWN_GAPS: Classified[] = [
   ...classify(
     "registry",
     "agent-import-resolver",
-    "AWS_ACCOUNT_ID",
-    'lambda-invoke-adapter reads `?? ""` as a last-resort default for a value the caller normally passes.',
-  ),
-  ...classify(
-    "registry",
-    "agent-import-resolver",
     "AGENTCORE_GATEWAY_ID",
     "Resolved at runtime from GATEWAY_ID_PARAM via SSM and bridged into process.env before use (unknown at synth time).",
   ),

@@ -58,10 +58,10 @@ function makeSender(payload: string = '{"response":"ok"}'): CommandSender {
 }
 
 describe("CIT-254 H11 — LambdaInvokeAdapter.invoke ARN binding", () => {
-  const originalAccountId = process.env.AWS_ACCOUNT_ID;
+  const originalAccountId = process.env.ACCOUNT_ID;
 
   beforeAll(() => {
-    process.env.AWS_ACCOUNT_ID = PLATFORM;
+    process.env.ACCOUNT_ID = PLATFORM;
     // The ARN-binding rules run after the identity gate. These records carry
     // no vended credentials and no approval, which is refused by default, so
     // opt into the grace period to reach the binding checks.
@@ -70,9 +70,9 @@ describe("CIT-254 H11 — LambdaInvokeAdapter.invoke ARN binding", () => {
   afterAll(() => {
     delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
     if (originalAccountId !== undefined) {
-      process.env.AWS_ACCOUNT_ID = originalAccountId;
+      process.env.ACCOUNT_ID = originalAccountId;
     } else {
-      delete process.env.AWS_ACCOUNT_ID;
+      delete process.env.ACCOUNT_ID;
     }
   });
 
