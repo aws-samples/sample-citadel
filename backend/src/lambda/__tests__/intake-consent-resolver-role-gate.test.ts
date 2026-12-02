@@ -2,13 +2,14 @@
  * Role gate on recordIntakeConsent. These run the real write gate
  * (utils/write-gate.ts) against a mocked SSM mode parameter:
  *
- *   - strict : a caller without project:update is refused before the consent
+ *   - strict : a caller with no platform role is refused before the consent
  *              record is written (a consent record lets the intake agent run a
  *              privileged post-fabrication mutation);
  *   - shadow : the same caller is logged (`role_gate_denied`) and counted, and
  *              the record is written;
- *   - roles  : "project" write category, so project_manager, architect and
- *              admin pass; developer and unknown groups do not.
+ *   - roles  : "conversation" write kind, which every platform role holds
+ *              (admin, project_manager, architect, developer); unknown groups
+ *              and callers with no groups do not.
  *
  * The consent `projectId` argument can be an intake session id that is linked
  * to a project, so the gate must be given the RESOLVED project id.
@@ -139,20 +140,19 @@ describe("intake-consent-resolver role gate", () => {
     beforeEach(() => setMode("strict"));
 
     test.each([
-      ["developer", ["developer"]],
       ["a group the matrix does not know (viewer)", ["viewer"]],
       ["no groups", []],
     ])(
       "%s is refused and no consent record is written",
       async (_label, groups) => {
         await expect(handler(makeEvent(groups))).rejects.toThrow(
-          "UnauthorizedError: project:update permission required",
+          "UnauthorizedError: a platform role is required",
         );
         expect(putCalls()).toHaveLength(0);
       },
     );
 
-    test.each([["project_manager"], ["architect"], ["admin"]])(
+    test.each([["project_manager"], ["architect"], ["admin"], ["developer"]])(
       "%s may record consent",
       async (group) => {
         await expect(handler(makeEvent([group]))).resolves.toMatchObject({
@@ -175,7 +175,7 @@ describe("intake-consent-resolver role gate", () => {
     test("an unreadable mode parameter fails closed to strict", async () => {
       ssmMock.reset();
       ssmMock.on(GetParameterCommand).rejects(new Error("AccessDenied"));
-      await expect(handler(makeEvent(["developer"]))).rejects.toThrow(
+      await expect(handler(makeEvent(["viewer"]))).rejects.toThrow(
         "UnauthorizedError",
       );
       expect(putCalls()).toHaveLength(0);
@@ -202,25 +202,31 @@ describe("intake-consent-resolver role gate", () => {
   describe("shadow", () => {
     beforeEach(() => setMode("shadow"));
 
-    test("a developer's consent is logged and counted, then recorded", async () => {
-      await expect(handler(makeEvent(["developer"]))).resolves.toMatchObject({
+    test("a caller with no platform role is logged and counted, then recorded", async () => {
+      await expect(handler(makeEvent(["viewer"]))).resolves.toMatchObject({
         ok: true,
       });
       expect(putCalls()).toHaveLength(1);
       expect(deniedLogs(warn)).toEqual([
         expect.objectContaining({
-          kind: "project",
+          kind: "conversation",
           field: "recordIntakeConsent",
           userId: "user-1",
-          reason: "missing_permission:project:update",
+          reason: "missing_platform_role",
           mode: "shadow",
         }),
       ]);
       expect(emitMetricsMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          dimensions: { Kind: "project", Field: "recordIntakeConsent" },
+          dimensions: { Kind: "conversation", Field: "recordIntakeConsent" },
         }),
       );
+    });
+
+    test("a developer's consent logs nothing", async () => {
+      await handler(makeEvent(["developer"]));
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(emitMetricsMock).not.toHaveBeenCalled();
     });
 
     test("an architect's consent logs nothing", async () => {

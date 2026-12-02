@@ -177,15 +177,16 @@ export const handler = async (event: ConsentEvent): Promise<unknown> => {
     );
   }
 
-  // Role gate (utils/write-gate.ts, "project" category): a consent record lets
-  // the intake agent run a privileged post-fabrication mutation (activate
-  // agents, create an app, import a blueprint), so recording one needs
-  // project:update (project_manager, architect, admin). It runs after the org
-  // check so a cross-org caller keeps the org denial, and it gets the project
-  // the session is linked to. Staged by the role-gate mode: shadow and
-  // permissive log and proceed, strict throws.
-  await assertWriteAllowed("project", event, {
-    action: "update",
+  // Role gate (utils/write-gate.ts, "conversation" kind): a consent record
+  // lets the intake agent run a post-fabrication mutation (activate agents,
+  // create an app, import a blueprint). Every platform role (admin,
+  // project_manager, architect, developer) may record one; only a caller with
+  // none of them is refused. It runs after the org check so a cross-org caller
+  // keeps the org denial, and it gets the project the session is linked to for
+  // the tenant check. Staged by the role-gate mode: shadow and permissive log
+  // and proceed, strict throws.
+  await assertWriteAllowed("conversation", event, {
+    action: "write",
     projectId: resolvedProjectId,
   });
 
