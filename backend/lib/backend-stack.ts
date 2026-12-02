@@ -718,6 +718,7 @@ export class BackendStack extends cdk.Stack {
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
           APPS_TABLE: this.appsTable.tableName,
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.minutes(5),
         logGroup: new logs.LogGroup(
@@ -749,6 +750,22 @@ export class BackendStack extends cdk.Stack {
     // AppsTable read/write — required so the reconciler can scan #META rows
     // and upsert any missing ones via the existing apps-table-meta helper.
     this.appsTable.grantReadWriteData(reconcileAppsMetaScheduledFunction);
+
+    // Run-count metrics (publishAppsMetaReconcilerMetrics). PutMetricData has
+    // no resource-level scoping, so Resource must be "*"; the
+    // cloudwatch:namespace condition narrows the grant to the one namespace
+    // the handler writes: Citadel/Reconciler. The citadel-apps-meta-reconciler
+    // alarm in telemetry-stack.ts reads it.
+    reconcileAppsMetaScheduledFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Reconciler" },
+        },
+      }),
+    );
 
     // 6-hour EventBridge schedule. Pattern mirrors HealthCheckScheduleRule
     // in services-stack.ts (events.Schedule.rate + targets.LambdaFunction

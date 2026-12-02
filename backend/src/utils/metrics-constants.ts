@@ -108,3 +108,23 @@ export const METRIC_CHATTER_ORG_ID_MISSING = "ChatterOrgIdMissing";
 export const METRIC_NAMESPACE_BACKEND = "Citadel/Backend";
 export const METRIC_BEST_EFFORT_READ_FAILED = "BestEffortReadFailed";
 export const DIMENSION_SOURCE = "Source";
+
+/**
+ * Environment dimension shared by the scheduled-reconciler metrics. Low
+ * cardinality (one value per deployment), matching the Citadel/CostReconciler
+ * metrics.
+ */
+export const DIMENSION_ENVIRONMENT = "Environment";
+
+// ── Apps-meta reconciler (scheduled, every 6 hours) ─────────────────────
+// Per-run counts published by publishAppsMetaReconcilerMetrics
+// (src/utils/reconciler-metrics.ts) and read by the
+// citadel-apps-meta-reconciler alarm in lib/telemetry-stack.ts. All are
+// Count, dimensioned by Environment only. Import these constants at both
+// the emission and the alarm site; never retype the strings.
+export const METRIC_NAMESPACE_RECONCILER = "Citadel/Reconciler";
+export const METRIC_APPS_META_IN_SYNC = "InSync";
+export const METRIC_APPS_META_ORPHAN = "Orphan";
+export const METRIC_APPS_META_REFUSED = "Refused";
+export const METRIC_APPS_META_ERRORS = "Errors";
+export const METRIC_APPS_META_SKIPPED_NON_APP = "SkippedNonApp";

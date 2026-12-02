@@ -18,6 +18,9 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
+  METRIC_APPS_META_ERRORS,
+  METRIC_APPS_META_REFUSED,
+  METRIC_NAMESPACE_RECONCILER,
   METRIC_NAMESPACE,
   METRIC_NODE_COLD_START,
   METRIC_NODE_DURATION_MS,
@@ -2449,6 +2452,56 @@ export class TelemetryStack extends cdk.Stack {
       },
     );
     roleGateModeUnresolvedAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
+    // A9 — apps-meta-reconciler: the scheduled reconciler (BackendStack,
+    // every 6 hours) returns success even when it refused records or counted
+    // errors, so those counts are published as Citadel/Reconciler Refused and
+    // Errors (Count, Dimensions: [{Name: Environment}]) once per run. One run
+    // period is the 6 hour schedule interval; Sum >= 1 in it means the last
+    // run refused a record (possible forged or unstamped identity fields that
+    // need a human) or hit an error. FILL(.., 0) keeps the sum defined when
+    // only one of the two series has a datapoint. A run that throws publishes
+    // Errors=1 before re-throwing, so it alarms too. Missing data is NOT
+    // breaching: a run that never started publishes nothing, and its failed
+    // event lands in citadel-backend-async-dlq (citadel-dlq-not-empty).
+    const appsMetaReconcilerMetric = (metricName: string) =>
+      new cloudwatch.Metric({
+        namespace: METRIC_NAMESPACE_RECONCILER,
+        metricName,
+        dimensionsMap: { [DIMENSION_ENVIRONMENT]: props.environment },
+        statistic: "Sum",
+        period: cdk.Duration.hours(6),
+      });
+    const appsMetaReconcilerAlarm = new cloudwatch.Alarm(
+      this,
+      "AppsMetaReconcilerAlarm",
+      {
+        alarmName: `citadel-apps-meta-reconciler-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(refused, 0) + FILL(errors, 0)",
+          usingMetrics: {
+            refused: appsMetaReconcilerMetric(METRIC_APPS_META_REFUSED),
+            errors: appsMetaReconcilerMetric(METRIC_APPS_META_ERRORS),
+          },
+          period: cdk.Duration.hours(6),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The last apps-meta reconciler run refused one or more registry " +
+            "records or counted errors. Find the refused app ids and reason " +
+            "codes in the reconciler log group, then follow the runbook.",
+          "citadel-apps-meta-reconciler",
+        ),
+      },
+    );
+    appsMetaReconcilerAlarm.addAlarmAction(
       new cw_actions.SnsAction(props.alarmTopic),
     );
 

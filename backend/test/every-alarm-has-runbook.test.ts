@@ -164,7 +164,7 @@ describe("source guard: governance and telemetry alarms are routed through descr
           .match(/alarmDescription:\s*describeAlarm\(/g) ?? []
       ).length;
     expect(count("governance-stack.ts")).toBe(2);
-    expect(count("telemetry-stack.ts")).toBe(9);
+    expect(count("telemetry-stack.ts")).toBe(10);
   });
 });
 

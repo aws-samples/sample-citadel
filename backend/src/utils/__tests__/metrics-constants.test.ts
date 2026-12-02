@@ -15,6 +15,13 @@ import {
   UNIT_COUNT,
   DIMENSION_WORKFLOW_ID,
   DIMENSION_AGENT_ID,
+  DIMENSION_ENVIRONMENT,
+  METRIC_NAMESPACE_RECONCILER,
+  METRIC_APPS_META_IN_SYNC,
+  METRIC_APPS_META_ORPHAN,
+  METRIC_APPS_META_REFUSED,
+  METRIC_APPS_META_ERRORS,
+  METRIC_APPS_META_SKIPPED_NON_APP,
 } from "../metrics-constants";
 
 describe("metrics-constants — literal contract", () => {
@@ -40,5 +47,15 @@ describe("metrics-constants — literal contract", () => {
   test("dimension keys are pinned", () => {
     expect(DIMENSION_WORKFLOW_ID).toBe("WorkflowId");
     expect(DIMENSION_AGENT_ID).toBe("AgentId");
+  });
+
+  test("apps-meta reconciler namespace, metric names and dimension are pinned", () => {
+    expect(METRIC_NAMESPACE_RECONCILER).toBe("Citadel/Reconciler");
+    expect(METRIC_APPS_META_IN_SYNC).toBe("InSync");
+    expect(METRIC_APPS_META_ORPHAN).toBe("Orphan");
+    expect(METRIC_APPS_META_REFUSED).toBe("Refused");
+    expect(METRIC_APPS_META_ERRORS).toBe("Errors");
+    expect(METRIC_APPS_META_SKIPPED_NON_APP).toBe("SkippedNonApp");
+    expect(DIMENSION_ENVIRONMENT).toBe("Environment");
   });
 });

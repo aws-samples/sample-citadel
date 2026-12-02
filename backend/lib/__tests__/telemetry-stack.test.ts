@@ -1099,9 +1099,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // decision ab73ae1b platform-health alarms, the 7th (EvalDriftAlarm)
     // is Phase 3's drift-detection alarm (added independently), and the
     // 8th (DlqNotEmptySharedAlarm) is CIT-125 slice A's shared-DLQ alarm,
-    // and the 9th (RoleGateModeUnresolvedAlarm) pages on an unreadable
-    // role gate mode parameter.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 9);
+    // the 9th (RoleGateModeUnresolvedAlarm) pages on an unreadable
+    // role gate mode parameter, and the 10th (AppsMetaReconcilerAlarm)
+    // pages on a refusal or error in the apps-meta reconciler run.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 10);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1319,12 +1320,93 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     });
   });
 
+  describe("A9 apps-meta-reconciler", () => {
+    const ALARM_NAME = "citadel-apps-meta-reconciler-test";
+    // One run period: the reconciler runs every 6 hours.
+    const RUN_PERIOD_SECONDS = 6 * 60 * 60;
+
+    const findAlarm = () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      return alarm!;
+    };
+
+    test("name, threshold, comparison, periods, datapoints, treatMissingData, summed expression", () => {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: ALARM_NAME,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        DatapointsToAlarm: 1,
+        TreatMissingData: "notBreaching",
+        Metrics: Match.arrayWith([
+          Match.objectLike({
+            Expression: "FILL(refused, 0) + FILL(errors, 0)",
+            ReturnData: true,
+          }),
+        ]),
+      });
+    });
+
+    test.each([
+      ["Refused", "Refused"],
+      ["Errors", "Errors"],
+    ])(
+      "reads Citadel/Reconciler %s (Sum over one run period, Environment dimension)",
+      (metricName) => {
+        const { template } = buildStack();
+        template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+          AlarmName: ALARM_NAME,
+          Metrics: Match.arrayWith([
+            Match.objectLike({
+              MetricStat: Match.objectLike({
+                Metric: Match.objectLike({
+                  Namespace: "Citadel/Reconciler",
+                  MetricName: metricName,
+                  Dimensions: [{ Name: "Environment", Value: "test" }],
+                }),
+                Period: RUN_PERIOD_SECONDS,
+                Stat: "Sum",
+              }),
+              ReturnData: false,
+            }),
+          ]),
+        });
+      },
+    );
+
+    test("covers only Refused and Errors", () => {
+      const names = (
+        findAlarm().Properties?.Metrics as Array<{
+          MetricStat?: { Metric?: { MetricName?: string } };
+        }>
+      )
+        .map((m) => m.MetricStat?.Metric?.MetricName)
+        .filter(Boolean)
+        .sort();
+      expect(names).toEqual(["Errors", "Refused"]);
+    });
+
+    test("action is the shared alarm topic and the description links the runbook section", () => {
+      const alarm = findAlarm();
+      expect((alarm.Properties?.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(String(alarm.Properties?.AlarmDescription)).toContain(
+        "docs/RUNBOOKS.md#citadel-apps-meta-reconciler",
+      );
+    });
+  });
+
   test("every new alarm's AlarmActions references props.alarmTopic ARN", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     // 6 platform-health alarms (decision ab73ae1b) + 1 Phase 3 eval-drift
-    // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm.
-    expect(Object.keys(alarms)).toHaveLength(9);
+    // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
+    // + 1 apps-meta reconciler alarm.
+    expect(Object.keys(alarms)).toHaveLength(10);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1335,7 +1417,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8 are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9 are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1353,6 +1435,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     expect(byName["citadel-role-gate-mode-unresolved-test"]).toBe(
       "notBreaching",
     );
+    expect(byName["citadel-apps-meta-reconciler-test"]).toBe("notBreaching");
   });
 
   test("metric strings for A1/A2 equal the imported pinned constants (pinned-contract guard)", () => {

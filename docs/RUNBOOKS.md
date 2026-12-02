@@ -48,6 +48,7 @@ Telemetry
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
+- [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 
 Procedures
 
@@ -776,6 +777,28 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Remediation.** Follow [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip). To restore a missing or invalid parameter, write the intended mode back, for example `aws ssm put-parameter --name /citadel/authz/role-gate/<ENVIRONMENT> --type String --value shadow --overwrite`; use the value recorded before the deploy when there is one. If the parameter is present and valid, restore the role's `ssm:GetParameter` grant or the `ROLE_GATE_PARAMETER` variable. The metric stops within one retry window (30 seconds per container) and the alarm returns to OK after the next 5 minute period with no datapoint.
 
 **Escalation.** Record the reason, how long the gate read `strict`, and which writes were refused in the window (`role_gate_denied` log lines with `"mode":"strict"`). The platform on-call engineer restores the parameter; the owner of the affected projects decides whether refused writes need to be re-run.
+
+<a id="citadel-apps-meta-reconciler"></a>
+## citadel-apps-meta-reconciler
+
+**Symptom.** The sum of `Citadel/Reconciler Refused` and `Citadel/Reconciler Errors` (dimension `Environment`) was 1 or more over the 6 hour run period. The scheduled apps-meta reconciler (`ReconcileAppsMetaScheduledFunction`, every 6 hours) returns success even when it refused records or counted errors, so the Lambda error alarms do not fire. `Refused` counts app records whose server-stamped `orgId` or `createdBy` is absent, or whose manifest `orgId` or `createdBy` disagrees with the server-stamped value. Each refused record is not mirrored into the AppsTable `#META` mirror, so it does not appear in `listApps`. `Errors` counts failed registry listings, `#META` reads or writes and scans, and a run that threw publishes `Errors` = 1. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-backend-async-dlq` (see [citadel-dlq-not-empty](#citadel-dlq-not-empty)).
+
+**First checks.**
+
+1. Open the log group of `ReconcileAppsMetaScheduledFunction` and read the last `summary:` line. It carries `refused`, `errors`, `orphan`, `skippedNonApp` and `inSync` for the run.
+2. Find the refused records: filter the log group for `REFUSED`. Each line holds the app id and a reason code, never an org or user value. `server-fields-missing` means the record has no top-level `orgId` or `createdBy`. `manifest-mismatch` means the manifest disagrees with them.
+3. Find the errors: filter for `ERROR`. The lines name the step that failed (`Failed to list Registry agent records`, `GetItem failed`, `AppsTable scan failed`, `projection failed`).
+4. Compare with the `Orphan` series. A refused record's `#META` row is not an orphan; the row stays in place until the record is fixed.
+
+**Likely causes.**
+
+- `server-fields-missing`: an app created before `createApp` and intake stamped the identity fields. The owner-run `backend/scripts/backfill-app-record-identity.ts` stamps these (dry-run first).
+- `manifest-mismatch`: a forged or corrupted record. Treat it as a possible tenant-isolation event, do not stamp it, and escalate.
+- `Errors`: throttled or denied DynamoDB or registry calls, or a registry outage.
+
+**Remediation.** For `server-fields-missing`, run the backfill script's dry-run, review the planned set and its refusals, then apply it (see `backend/scripts/README.md`, section backfill-app-record-identity). Apps the backfill refuses (non-DRAFT apps) need their identity fields set by another route. For `Errors`, fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. The metric is published per run, so the alarm returns to OK after the next 6 hour period whose run has `refused` and `errors` at 0.
+
+**Escalation.** Record the refused app ids and reason codes. The platform on-call engineer owns the backfill and error causes. A `manifest-mismatch` goes to the security owner before any record is changed.
 
 <a id="role-gate-strict-flip"></a>
 ## Role gate: flip to strict, roll back and metrics
