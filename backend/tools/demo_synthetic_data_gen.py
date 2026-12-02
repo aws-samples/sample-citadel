@@ -673,7 +673,10 @@ class GovernanceDemoSeeder:
             self.case_ids.append(eid)
             item = {
                 "entryId": eid,
-                "pattern": {"agent": agent, "target": target},
+                "pattern": {
+                    "requesting_agent_id": agent,
+                    "target_agent_id": target,
+                },
                 "resolution": res,
                 "createdAt": _iso(now - timedelta(days=10 + i)),
                 "createdBy": "operator@workshop.demo",

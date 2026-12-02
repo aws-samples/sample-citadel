@@ -112,7 +112,10 @@ def test_encode_entry_produces_expected_row(fake_table: FakeTable) -> None:
 
     row = fake_table.items[entry_id]
     assert row["entryId"] == entry_id
-    assert row["pattern"] == {"agent": "payments-agent", "target": "fraud-agent"}
+    assert row["pattern"] == {
+        "requesting_agent_id": "payments-agent",
+        "target_agent_id": "fraud-agent",
+    }
     assert row["resolution"] == "deny"
     assert row["createdBy"] == "operator@acme.com"
     assert row["revoked"] is False
@@ -305,8 +308,8 @@ def test_round_trip_encode_list_verify(fake_table: FakeTable) -> None:
     assert verified is not None
     assert verified["entryId"] == eid
     assert verified["pattern"] == {
-        "agent": "payments-agent",
-        "target": "fraud-agent",
+        "requesting_agent_id": "payments-agent",
+        "target_agent_id": "fraud-agent",
     }
     assert verified["resolution"] == "deny"
     assert verified["precedence"] == 5
@@ -457,7 +460,10 @@ def test_property_encode_verify_round_trip(
         row = verify_entry(entry_id)
 
     assert row is not None
-    assert row["pattern"] == {"agent": agent, "target": target}
+    assert row["pattern"] == {
+        "requesting_agent_id": agent,
+        "target_agent_id": target,
+    }
     assert row["resolution"] == outcome
     assert row["createdBy"] == adjudicator
     assert row["revoked"] is False
@@ -487,11 +493,8 @@ def test_engine_case_law_fires_before_covering_unit_pipeline(
     )
     ddb_row = fake_table.items[entry_id]
 
-    # Build a DispatchRequest that carries the pattern keys in its context
-    # so the engine's ``_matches_pattern`` fallback
-    # (``request.context.get(key)``) can satisfy the match. The CLI writes
-    # patterns keyed by ``agent`` / ``target`` per spec; the engine reads
-    # pattern keys off request attrs first, then context.
+    # The request carries NO context: the pattern must match on the
+    # DispatchRequest's own fields, exactly as production dispatches do.
     request = DispatchRequest(
         requesting_agent_id="requester",
         target_agent_id="fraud-agent",
@@ -499,7 +502,6 @@ def test_engine_case_law_fires_before_covering_unit_pipeline(
         domain="payment",
         workflow_id="wf-1",
         agent_use_id="use-1",
-        context={"agent": "requester", "target": "fraud-agent"},
     )
 
     # Translate the CDK row into the CaseLawEntry shape via the hierarchy
@@ -544,3 +546,86 @@ def test_engine_revoked_case_law_is_dropped_at_load_time(
 
     entry = _case_law_from_item(ddb_row)
     assert entry is None
+
+
+# ---------------------------------------------------------------------------
+# CIT-465: a freshly encoded precedent must fire on a matching dispatch.
+# ---------------------------------------------------------------------------
+
+
+def _dispatch(requesting: str, target: str) -> DispatchRequest:
+    return DispatchRequest(
+        requesting_agent_id=requesting,
+        target_agent_id=target,
+        action_type="invoke_agent",
+        domain="payment",
+        workflow_id="wf-1",
+        agent_use_id="use-1",
+    )
+
+
+def _engine_for(row: dict[str, Any]) -> GovernanceEngine:
+    from arbiter.governance.hierarchy import _case_law_from_item
+
+    entry = _case_law_from_item(row)
+    assert entry is not None, "a freshly encoded row must pass the loader"
+    return GovernanceEngine(
+        authority_units=[],
+        composition_contracts=[],
+        case_law=[entry],
+        constitutional_layers=[],
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(o, id=f"outcome{i}")
+        for i, o in enumerate(case_law_admin._VALID_OUTCOMES)
+    ],
+)
+def test_freshly_encoded_precedent_fires_on_matching_dispatch(
+    fake_table: FakeTable, outcome: str
+) -> None:
+    entry_id = encode_entry(
+        agent="payments-agent",
+        target="fraud-agent",
+        outcome=outcome,
+        adjudicator="operator",
+        precedence=10,
+    )
+    engine = _engine_for(fake_table.items[entry_id])
+
+    finding = engine.evaluate(_dispatch("payments-agent", "fraud-agent"))
+
+    assert finding.decision == ArbitrationDecision(outcome)
+    assert finding.reason == f"case_law:{entry_id}"
+
+
+def test_freshly_encoded_precedent_ignores_a_different_target(
+    fake_table: FakeTable,
+) -> None:
+    entry_id = encode_entry(
+        agent="payments-agent",
+        target="fraud-agent",
+        outcome="deny",
+        adjudicator="operator",
+    )
+    engine = _engine_for(fake_table.items[entry_id])
+
+    finding = engine.evaluate(_dispatch("payments-agent", "ledger-agent"))
+
+    assert finding.reason != f"case_law:{entry_id}"
+
+
+def test_encoded_pattern_keys_are_all_dispatch_request_fields(
+    fake_table: FakeTable,
+) -> None:
+    import dataclasses
+
+    entry_id = encode_entry(
+        agent="a", target="b", outcome="deny", adjudicator="operator"
+    )
+    fields = {f.name for f in dataclasses.fields(DispatchRequest)}
+
+    assert set(fake_table.items[entry_id]["pattern"]) <= fields

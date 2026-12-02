@@ -29,14 +29,14 @@ A layer has a `layer_id`, `layer_type`, `applies_to`, a `rules` list, and a `par
 
 A rule is a dict with `field`, `operator` (default `eq`), and `value` (`arbiter/governance/engine.py:718-720`). The actual value is `request.context.get(field)` (`arbiter/governance/engine.py:721`). The six operators and the condition that marks a rule violated:
 
-| Operator | Violated when | Citation |
-| --- | --- | --- |
-| `eq` | `actual != expected` | `arbiter/governance/engine.py:724-725` |
-| `neq` | `actual == expected` | `arbiter/governance/engine.py:726-727` |
-| `exists` | `actual is None` | `arbiter/governance/engine.py:728-729` |
-| `not_exists` | `actual is not None` | `arbiter/governance/engine.py:730-731` |
-| `gt` | `actual is None` or `actual <= expected` | `arbiter/governance/engine.py:732-735` |
-| `lt` | `actual is None` or `actual >= expected` | `arbiter/governance/engine.py:736-739` |
+| Operator     | Violated when                            | Citation                               |
+| ------------ | ---------------------------------------- | -------------------------------------- |
+| `eq`         | `actual != expected`                     | `arbiter/governance/engine.py:724-725` |
+| `neq`        | `actual == expected`                     | `arbiter/governance/engine.py:726-727` |
+| `exists`     | `actual is None`                         | `arbiter/governance/engine.py:728-729` |
+| `not_exists` | `actual is not None`                     | `arbiter/governance/engine.py:730-731` |
+| `gt`         | `actual is None` or `actual <= expected` | `arbiter/governance/engine.py:732-735` |
+| `lt`         | `actual is None` or `actual >= expected` | `arbiter/governance/engine.py:736-739` |
 
 The first violated rule in the first violating layer produces a DENY with reason `constitutional_review:<layer_id>:invariant_violated:<field>`. The DENY keeps `scope_evaluated` and `contract_evaluated` from the permit it overrides (`arbiter/governance/engine.py:754-766`). With no layers loaded, the review returns `None` and nothing is overridden (`arbiter/governance/engine.py:713-714`).
 
@@ -48,6 +48,8 @@ A case-law entry has a `pattern` dict, a `resolution` (an `ArbitrationDecision`)
 
 A pattern matches when every key equals either an attribute of the request or, when the request has no such attribute, an entry in `request.context` (`arbiter/governance/engine.py:672-685`). The first matching entry wins (`arbiter/governance/engine.py:667-670`).
 
+The keys a pattern can use are the `DispatchRequest` fields (`requesting_agent_id`, `target_agent_id`, `action_type`, `domain`, `workflow_id`, `agent_use_id`) and the six context keys the dispatch sites emit (`audit.record_produced`, `scope.expansion_under_unconfirmed_state`, `audit_record_type`, `audit_record_id`, `run_id`, `trace_id`). The admin CLI `arbiter/governance/case_law_admin.py encode` writes `requesting_agent_id` and `target_agent_id`. Rows written before CIT-465 used `agent` and `target`, which name no request field, so they never fired. The loader skips any row with a key outside that set, in every enforcement mode, logs one WARNING per row (`reason=unknown_pattern_key`, with the replacement key for the two legacy names) and counts it in `GovernancePolicyInvalid` (`Kind=case_law`, `Reason=unknown_pattern_key`).
+
 The loader drops revoked rows, rows missing `entryId` or `resolution`, and rows whose `resolution` is not an `ArbitrationDecision` value (`arbiter/governance/hierarchy.py:325-345`). `precedence` is coerced with `int()` (`arbiter/governance/hierarchy.py:351`). It truncates a `Decimal` such as 2.5 to 2 and parses a numeric string such as `'7'` as 7. A value `int()` rejects (`None`, or a string such as `'2.5'` or `'high'`) becomes 0 (`arbiter/governance/hierarchy.py:350-353`). The engine never reads `scope_of_applicability` (`arbiter/governance/models.py:323`).
 
 ### 1.4 Composition contracts
@@ -58,12 +60,12 @@ Lookup tries the exact `(requesting_agent_id, target_agent_id)` pair first. If n
 
 `conflict_resolution` selects the arbitration pattern (`arbiter/governance/engine.py:323-367`):
 
-| Value | Pattern | Result | Citation |
-| --- | --- | --- | --- |
-| `HALT_AND_ESCALATE` | Deferred Authority | DENY if state unconfirmed; PERMIT if both parties have covering units; otherwise ESCALATE to `escalation_path` | `arbiter/governance/engine.py:371-422` |
-| `DEFAULT_DENY` | Unilateral Sovereignty | DENY if state unconfirmed; otherwise the party named in `authority_precedence` decides alone; a sovereign that is neither party yields DENY | `arbiter/governance/engine.py:426-487` |
-| `PRECEDENCE_RESOLUTION` | Rivalrous Claim | DENY if state unconfirmed; otherwise the named winner decides; no named winner yields DENY | `arbiter/governance/engine.py:491-565` |
-| any other value | Collaborative Composition | DENY if state unconfirmed; PERMIT if both parties permit; otherwise DENY | `arbiter/governance/engine.py:357-367`, `arbiter/governance/engine.py:569-617` |
+| Value                   | Pattern                   | Result                                                                                                                                      | Citation                                                                       |
+| ----------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| `HALT_AND_ESCALATE`     | Deferred Authority        | DENY if state unconfirmed; PERMIT if both parties have covering units; otherwise ESCALATE to `escalation_path`                              | `arbiter/governance/engine.py:371-422`                                         |
+| `DEFAULT_DENY`          | Unilateral Sovereignty    | DENY if state unconfirmed; otherwise the party named in `authority_precedence` decides alone; a sovereign that is neither party yields DENY | `arbiter/governance/engine.py:426-487`                                         |
+| `PRECEDENCE_RESOLUTION` | Rivalrous Claim           | DENY if state unconfirmed; otherwise the named winner decides; no named winner yields DENY                                                  | `arbiter/governance/engine.py:491-565`                                         |
+| any other value         | Collaborative Composition | DENY if state unconfirmed; PERMIT if both parties permit; otherwise DENY                                                                    | `arbiter/governance/engine.py:357-367`, `arbiter/governance/engine.py:569-617` |
 
 The enum has three members (`arbiter/governance/models.py:28-31`), and the loader maps an unknown stored value to `DEFAULT_DENY` (`arbiter/governance/hierarchy.py:295-300`). Collaborative Composition is therefore unreachable from loaded data.
 

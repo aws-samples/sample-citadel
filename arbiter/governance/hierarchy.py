@@ -47,6 +47,7 @@ from .models import (
 )
 from .policy_validation import (
     FAIL_CLOSED_KEY,
+    UNKNOWN_PATTERN_KEY,
     problem_code,
     validate_case_law,
     validate_layer_rules,
@@ -261,25 +262,46 @@ def _note_policy_defect(
     problems: list[str],
     enforcement_mode: str | None,
     tally: PolicyTally | None,
+    always_skip: bool = False,
 ) -> bool:
-    """Log a WARNING and tally the defect. Returns True when the mode is strict.
+    """Log a WARNING and tally the defect. Returns True when the row is dropped.
 
-    ``enforcement_mode`` is the mode resolved by ``load_governance_state``;
-    ``None`` (a loader called directly) behaves like a non-strict mode.
+    The row is dropped in strict mode, or in any mode when ``always_skip`` is
+    set (a defect that makes the row inert, such as a pattern key the engine
+    never matches). ``enforcement_mode`` is the mode resolved by
+    ``load_governance_state``; ``None`` (a loader called directly) behaves
+    like a non-strict mode.
+
+    The WARNING carries structured ``extra`` fields so log queries can filter
+    on ``governance_policy_invalid``, ``policy_kind``, ``policy_id`` and
+    ``policy_reason`` instead of parsing the message.
     """
     strict = enforcement_mode == "strict"
+    code = problem_code(problems[0])
+    if strict:
+        action = "fail_closed"
+    elif always_skip:
+        action = "skipped"
+    else:
+        action = "kept"
     logger.warning(
         "Governance policy row invalid (kind=%s id=%s mode=%s action=%s): %s",
         kind,
         ident,
         enforcement_mode,
-        "fail_closed" if strict else "kept",
+        action,
         "; ".join(problems),
+        extra={
+            "governance_policy_invalid": True,
+            "policy_kind": kind,
+            "policy_id": str(ident),
+            "policy_reason": code,
+        },
     )
     if tally is not None:
-        key = (kind, problem_code(problems[0]))
+        key = (kind, code)
         tally[key] = tally.get(key, 0) + 1
-    return strict
+    return strict or always_skip
 
 
 def _flush_policy_tally(tally: PolicyTally) -> None:
@@ -415,9 +437,16 @@ def _case_law_from_item(
         return None
     problems = validate_case_law(item)
     if problems and _note_policy_defect(
-        "case_law", case_id, problems, enforcement_mode, tally
+        "case_law",
+        case_id,
+        problems,
+        enforcement_mode,
+        tally,
+        always_skip=problem_code(problems[0]) == UNKNOWN_PATTERN_KEY,
     ):
         # Strict: an empty/unparsable pattern would match every request.
+        # Any mode: a row with a key the engine never matches is inert, so
+        # it is dropped rather than carried as dead policy.
         return None
     pattern = _maybe_json(item.get("pattern"), {}) or {}
     scope_of_applicability = _maybe_json(item.get("scopeOfApplicability"), {}) or {}

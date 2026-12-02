@@ -53,6 +53,12 @@
     {"name": "empty pattern matches every request", "input": {"entryId": "c1", "pattern": {}, "resolution": "PERMIT"}, "problems": ["empty_pattern"]},
     {"name": "missing pattern", "input": {"entryId": "c1", "resolution": "PERMIT"}, "problems": ["empty_pattern"]},
     {"name": "unparsable pattern string", "input": {"entryId": "c1", "pattern": "{nope", "resolution": "PERMIT"}, "problems": ["pattern_unparsable"]},
-    {"name": "pattern is a list", "input": {"entryId": "c1", "pattern": [1], "resolution": "PERMIT"}, "problems": ["pattern_not_object"]}
+    {"name": "pattern is a list", "input": {"entryId": "c1", "pattern": [1], "resolution": "PERMIT"}, "problems": ["pattern_not_object"]},
+    {"name": "engine keys requesting and target agent", "input": {"entryId": "c1", "pattern": {"requesting_agent_id": "a", "target_agent_id": "b"}, "resolution": "DENY"}, "problems": []},
+    {"name": "every dispatch request scalar field", "input": {"entryId": "c1", "pattern": {"requesting_agent_id": "a", "target_agent_id": "b", "action_type": "invoke_agent", "domain": "d", "workflow_id": "w", "agent_use_id": "u"}, "resolution": "DENY"}, "problems": []},
+    {"name": "dispatch context evidence key", "input": {"entryId": "c1", "pattern": {"audit.record_produced": false}, "resolution": "DENY"}, "problems": []},
+    {"name": "legacy agent and target keys", "input": {"entryId": "c1", "pattern": {"agent": "a", "target": "b"}, "resolution": "DENY"}, "problems": ["unknown_pattern_key"]},
+    {"name": "legacy keys in a JSON string pattern", "input": {"entryId": "c1", "pattern": "{\"agent\": \"a\", \"target\": \"b\"}", "resolution": "DENY"}, "problems": ["unknown_pattern_key"]},
+    {"name": "one unknown key next to a valid key", "input": {"entryId": "c1", "pattern": {"action_type": "invoke_agent", "tenant": "t"}, "resolution": "DENY"}, "problems": ["unknown_pattern_key"]}
   ]
 }
