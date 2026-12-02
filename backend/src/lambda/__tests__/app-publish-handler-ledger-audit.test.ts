@@ -127,7 +127,7 @@ function seedApp(
   seedMockRegistry("agent", APP_ID, {
     name: "Test App",
     description: "Test",
-    status: opts.status ?? "ACTIVE",
+    status: "APPROVED",
     customDescriptorContent: JSON.stringify({
       appId: APP_ID,
       manifest,

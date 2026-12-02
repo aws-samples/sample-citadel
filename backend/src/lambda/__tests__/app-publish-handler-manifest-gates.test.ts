@@ -133,7 +133,7 @@ function seedRegistryApp(
   };
   seedMockRegistry("agent", appId, {
     name: "Manifest Test App",
-    status: "ACTIVE",
+    status: "APPROVED",
     customDescriptorContent: JSON.stringify({ appId, manifest }),
   });
 }
