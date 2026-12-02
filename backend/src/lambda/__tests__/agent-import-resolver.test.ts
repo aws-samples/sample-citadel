@@ -220,6 +220,11 @@ const INVOKE_ROLE_ARN = "arn:aws:iam::111122223333:role/citadel-invoke";
 const INVOKE_EXTERNAL_ID = "ext-invoke-1";
 const CROSS_ACCOUNT_INVOKE_ROLE_ARN =
   "arn:aws:iam::999988887777:role/citadel-invoke-cross";
+// CIT-477: a runtime in the SAME account as CROSS_ACCOUNT_INVOKE_ROLE_ARN (and
+// in the deployment region), so a cross-account role passes the invoke-identity
+// rule that the role's account must match the runtime ARN's account.
+const CROSS_ACCOUNT_RUNTIME_ARN =
+  "arn:aws:bedrock-agentcore:us-east-1:999988887777:runtime/pay";
 const eventWithOrg = {
   identity: { claims: { "custom:organization": ORG }, sub: "user-1" },
 };
@@ -249,6 +254,20 @@ function validInput(overrides: Overrides = {}): Record<string, unknown> {
     categories: ["payments"],
     ...overrides,
   };
+}
+
+/** {@link validInput} targeting a runtime in the cross-account role's account. */
+function crossAccountInput(overrides: Overrides = {}): Record<string, unknown> {
+  return validInput({
+    invocation: {
+      protocol: "AGENTCORE_RUNTIME",
+      target: CROSS_ACCOUNT_RUNTIME_ARN,
+      auth: { mode: "SIGV4" },
+      mode: "sync",
+    },
+    invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN,
+    ...overrides,
+  });
 }
 
 /**
@@ -300,6 +319,11 @@ beforeEach(() => {
   process.env.REGISTRY_ENABLED = "true";
   process.env.REGISTRY_ID = "test-registry";
   process.env.AWS_REGION = "us-east-1";
+  // CIT-477: SOURCE_ARN is a runtime in this (platform) account, so the default
+  // fixtures import as an admin, who may approve a platform-account runtime
+  // without an invoke role. Non-admin behaviour is covered in
+  // agent-import-resolver-agentcore-identity.test.ts.
+  process.env.ACCOUNT_ID = "111122223333";
   _resetRegistryService();
   jest.clearAllMocks();
   mockResolveOrgExternalId.mockReset();
@@ -495,7 +519,9 @@ describe("importAgent — role gate (decision ff48d6f9, finding 234cda06)", () =
       }),
     );
 
-    const result = await importAgent(validInput(), eventWithOrg);
+    // An architect has no platform identity to lean on: the runtime must be
+    // reached through a cross-account invoke role in the runtime's account.
+    const result = await importAgent(crossAccountInput(), eventWithOrg);
 
     expect(result).toEqual(expect.objectContaining({ agentId: "rec-arch" }));
     expect(mockCreateResource).toHaveBeenCalledTimes(1);
@@ -1213,10 +1239,7 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
     try {
       created();
 
-      await importAgent(
-        validInput({ invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN }),
-        eventWithOrg,
-      );
+      await importAgent(crossAccountInput(), eventWithOrg);
 
       expect(mockResolveOrgExternalId).toHaveBeenCalledWith(ORG);
       expect(stampedInvocation()?.roleArn).toBe(CROSS_ACCOUNT_INVOKE_ROLE_ARN);
@@ -1238,10 +1261,7 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
       );
 
       await expect(
-        importAgent(
-          validInput({ invocationRoleArn: CROSS_ACCOUNT_INVOKE_ROLE_ARN }),
-          eventWithOrg,
-        ),
+        importAgent(crossAccountInput(), eventWithOrg),
       ).rejects.toThrow(/has not been issued/);
       expect(mockCreateResource).not.toHaveBeenCalled();
     } finally {

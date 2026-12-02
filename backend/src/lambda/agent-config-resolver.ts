@@ -59,6 +59,7 @@ import {
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
 import { parsePublicHttpsUrl, UrlRejectedError } from "../utils/url-safety";
+import { evaluateAgentCoreRuntimeImport } from "../utils/agentcore-runtime-identity";
 import {
   isReservedWorkflowNodeId,
   RESERVED_WORKFLOW_NODE_IDS,
@@ -2413,12 +2414,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Each missing/invalid field contributes a specific, field-naming error so
  * callers (and the UI) can pinpoint exactly what is wrong. Accepts `unknown`
  * and narrows internally — never throws on malformed input.
+ *
+ * CIT-477: `invocation.platformTargetApproval` is a server-stamped marker and
+ * is rejected whenever a client supplies it. When `caller` is given, an
+ * AGENTCORE_RUNTIME target is also checked against the invoke-identity rules
+ * (see utils/agentcore-runtime-identity.ts): a non-admin needs a cross-account
+ * invoke role in the runtime's account; an admin may import a platform-account
+ * runtime without one, reported as `platformTargetApproved`. Without `caller`
+ * (manifest candidates, which register nothing) only the structural rules run.
  */
-export function validateImportDescriptor(descriptor: unknown): {
+export function validateImportDescriptor(
+  descriptor: unknown,
+  caller?: { isAdmin: boolean },
+): {
   valid: boolean;
   errors: string[];
+  /**
+   * True when `caller` is an admin importing a platform-account AgentCore
+   * runtime without an invoke role. The import path stamps the server-side
+   * approval marker from this; nothing else may.
+   */
+  platformTargetApproved?: boolean;
 } {
   const errors: string[] = [];
+  let platformTargetApproved = false;
 
   const root = isPlainObject(descriptor) ? descriptor : {};
   const invocation = isPlainObject(root.invocation)
@@ -2474,7 +2493,75 @@ export function validateImportDescriptor(descriptor: unknown): {
     errors.push("origin.ownership is required and must be 'external'");
   }
 
-  return { valid: errors.length === 0, errors };
+  if (invocation && invocation.platformTargetApproval !== undefined) {
+    errors.push(
+      "invocation.platformTargetApproval is stamped by the platform and cannot be supplied",
+    );
+  }
+
+  if (caller) {
+    const identity = validateAgentCoreRuntimeIdentity(descriptor, caller);
+    errors.push(...identity.errors);
+    platformTargetApproved = identity.platformTargetApproved;
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    ...(platformTargetApproved && errors.length === 0
+      ? { platformTargetApproved: true }
+      : {}),
+  };
+}
+
+/**
+ * CIT-477 invoke-identity rules for an AGENTCORE_RUNTIME import descriptor
+ * (see utils/agentcore-runtime-identity.ts). Other protocols pass untouched.
+ * Split out of {@link validateImportDescriptor} so the import path can run it
+ * AFTER its authentication/authorization gates: an unprivileged caller must be
+ * told "access denied", not which identity rules a descriptor would hit.
+ */
+export function validateAgentCoreRuntimeIdentity(
+  descriptor: unknown,
+  caller: { isAdmin: boolean },
+): { valid: boolean; errors: string[]; platformTargetApproved: boolean } {
+  const root = isPlainObject(descriptor) ? descriptor : {};
+  const invocation = isPlainObject(root.invocation)
+    ? root.invocation
+    : undefined;
+  const target = invocation?.target;
+  if (
+    invocation?.protocol !== "AGENTCORE_RUNTIME" ||
+    typeof target !== "string" ||
+    target.trim() === ""
+  ) {
+    return { valid: true, errors: [], platformTargetApproved: false };
+  }
+  // The flat invocationRoleArn wins over a nested roleArn, the same order
+  // importAgent stamps them onto the persisted block.
+  const verdict = evaluateAgentCoreRuntimeImport({
+    invocation: {
+      target,
+      roleArn:
+        nonBlankString(root.invocationRoleArn) ??
+        nonBlankString(invocation.roleArn),
+    },
+    isAdmin: caller.isAdmin,
+    platformAccountId: process.env.ACCOUNT_ID,
+    deploymentRegion: process.env.AWS_REGION || "ap-southeast-2",
+  });
+  return {
+    valid: verdict.errors.length === 0,
+    errors: verdict.errors,
+    platformTargetApproved: verdict.platformApproved,
+  };
+}
+
+/** The trimmed string, or undefined when not a non-blank string. */
+function nonBlankString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== ""
+    ? value.trim()
+    : undefined;
 }
 
 // ─── Publish Agent Manifest ──────────────────────────────────
