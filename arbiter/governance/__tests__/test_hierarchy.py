@@ -144,7 +144,7 @@ def _case_law_row(case_id: str, precedence: int = 0) -> dict:
     # US-ARB-013: use CDK CaseLawTable field names.
     return {
         "entryId": case_id,
-        "pattern": {"k": "v"},
+        "pattern": {"action_type": "invoke_agent"},
         "resolution": ArbitrationDecision.DENY.value,
         "createdAt": "2023-11-14T22:13:20+00:00",
         "createdBy": "human-1",

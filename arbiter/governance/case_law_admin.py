@@ -5,7 +5,7 @@ Case-law admin CLI (US-ARB-013).
 Writes to and reads from the CDK ``CaseLawTable`` (US-ARB-002 schema):
 
     PK: entryId            (string, uuid4)
-    pattern                (map)
+    pattern                (map: requesting_agent_id, target_agent_id)
     resolution             (string: 'permit' | 'deny' | 'escalate' | 'halt')
     createdAt              (ISO-8601 string)
     createdBy              (string, adjudicator identity)
@@ -119,7 +119,13 @@ def encode_entry(
     entry_id = str(uuid.uuid4())
     item: dict[str, Any] = {
         "entryId": entry_id,
-        "pattern": {"agent": agent, "target": target},
+        # Keys are the ``DispatchRequest`` fields the engine matches
+        # (``GovernanceEngine._matches_pattern``). ``agent``/``target`` name no
+        # request field, so a row keyed by them would never fire (CIT-465).
+        "pattern": {
+            "requesting_agent_id": agent,
+            "target_agent_id": target,
+        },
         "resolution": outcome,
         "createdAt": _iso_now(),
         "createdBy": adjudicator,

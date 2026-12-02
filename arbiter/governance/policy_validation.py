@@ -22,6 +22,49 @@ from typing import Any
 RULE_OPERATORS: tuple[str, ...] = ("eq", "neq", "exists", "not_exists", "gt", "lt")
 NUMERIC_OPERATORS: tuple[str, ...] = ("gt", "lt")
 
+# Case-law pattern keys the engine can match (``GovernanceEngine._matches_pattern``
+# reads each key off the ``DispatchRequest`` first, then off ``request.context``).
+#
+# * ``DISPATCH_PATTERN_KEYS``: the scalar ``DispatchRequest`` fields
+#   (``arbiter/governance/models.py``). ``context`` and ``agent_input`` are
+#   dicts, so a scalar pattern value can never equal them.
+# * ``CONTEXT_PATTERN_KEYS``: the only keys the two dispatch sites put in
+#   ``DispatchRequest.context`` (``supervisor/index.py::_audit_evidence_context``
+#   and ``workerWrapper/constitution_gate.py::build_context``). Add a key here
+#   when a dispatch site starts emitting a new one.
+#
+# Any other key can never equal a request value, so a row that carries one
+# never fires. ``UNKNOWN_PATTERN_KEY`` is the stable problem code for it.
+DISPATCH_PATTERN_KEYS: frozenset[str] = frozenset(
+    {
+        "requesting_agent_id",
+        "target_agent_id",
+        "action_type",
+        "domain",
+        "workflow_id",
+        "agent_use_id",
+    }
+)
+CONTEXT_PATTERN_KEYS: frozenset[str] = frozenset(
+    {
+        "audit.record_produced",
+        "scope.expansion_under_unconfirmed_state",
+        "audit_record_type",
+        "audit_record_id",
+        "run_id",
+        "trace_id",
+    }
+)
+ENGINE_PATTERN_KEYS: frozenset[str] = DISPATCH_PATTERN_KEYS | CONTEXT_PATTERN_KEYS
+UNKNOWN_PATTERN_KEY = "unknown_pattern_key"
+
+# Keys the case-law admin CLI wrote before CIT-465. They name no request
+# field, so rows carrying them never fired. Maps each to the engine key.
+LEGACY_PATTERN_KEYS: dict[str, str] = {
+    "agent": "requesting_agent_id",
+    "target": "target_agent_id",
+}
+
 # Key the loader sets on a defective rule in strict mode; the engine treats a
 # flagged rule that still fails validation as a violation (deny).
 FAIL_CLOSED_KEY = "_fail_closed"
@@ -124,8 +167,24 @@ def validate_unit_row(item: Any) -> list[str]:
     return problems
 
 
+def unknown_pattern_keys(pattern: Any) -> list[str]:
+    """Sorted keys of ``pattern`` the engine can never match (empty when none)."""
+    if not isinstance(pattern, dict):
+        return []
+    return sorted(str(k) for k in pattern if k not in ENGINE_PATTERN_KEYS)
+
+
+def _describe_pattern_key(key: str) -> str:
+    replacement = LEGACY_PATTERN_KEYS.get(key)
+    return f"{key} (legacy; use {replacement})" if replacement else key
+
+
 def validate_case_law(row: Any) -> list[str]:
-    """Problems with a raw case-law row. An empty pattern matches every request."""
+    """Problems with a raw case-law row.
+
+    An empty pattern matches every request. A pattern with a key the engine
+    cannot match (``unknown_pattern_key``) never fires.
+    """
     if not isinstance(row, dict):
         return ["case_law_not_object"]
     pattern, err = _parse_json_object(row.get("pattern"))
@@ -135,4 +194,8 @@ def validate_case_law(row: Any) -> list[str]:
         return ["empty_pattern"]
     if not isinstance(pattern, dict):
         return ["pattern_not_object"]
+    unknown = unknown_pattern_keys(pattern)
+    if unknown:
+        detail = ", ".join(_describe_pattern_key(k) for k in unknown)
+        return [f"{UNKNOWN_PATTERN_KEY}: {detail}"]
     return []

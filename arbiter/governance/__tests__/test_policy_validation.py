@@ -308,7 +308,7 @@ def test_metric_failure_never_breaks_loading(monkeypatch: pytest.MonkeyPatch, cw
 
 
 def test_strict_skips_empty_pattern_case_law(monkeypatch: pytest.MonkeyPatch, cw: MagicMock) -> None:
-    state = _load(monkeypatch, "strict", case_law=[_case("empty", {}), _case("ok", {"k": "v"})])
+    state = _load(monkeypatch, "strict", case_law=[_case("empty", {}), _case("ok", {"action_type": "invoke_agent"})])
     assert [c.case_id for c in state.case_law] == ["ok"]
     assert [m["dims"] for m in _metric_calls(cw)] == [{"Kind": "case_law", "Reason": "empty_pattern"}]
 
@@ -317,10 +317,133 @@ def test_shadow_keeps_empty_pattern_case_law_and_emits_metric(
     monkeypatch: pytest.MonkeyPatch, cw: MagicMock, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
-        state = _load(monkeypatch, "shadow", case_law=[_case("empty", {}), _case("ok", {"k": "v"})])
+        state = _load(monkeypatch, "shadow", case_law=[_case("empty", {}), _case("ok", {"action_type": "invoke_agent"})])
     assert sorted(c.case_id for c in state.case_law) == ["empty", "ok"]
     assert any(r.levelno == logging.WARNING and "empty" in r.getMessage() for r in caplog.records)
     assert [m["dims"] for m in _metric_calls(cw)] == [{"Kind": "case_law", "Reason": "empty_pattern"}]
+
+
+# -- CIT-465: pattern keys the engine cannot match ---------------------------
+
+_LEGACY_PATTERN = {"agent": "payments-agent", "target": "fraud-agent"}
+_ENGINE_PATTERN = {
+    "requesting_agent_id": "payments-agent",
+    "target_agent_id": "fraud-agent",
+}
+
+
+def _unknown_key_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "unknown_pattern_key" in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("mode", ["strict", "shadow", "permissive"])
+def test_legacy_keyed_case_law_row_is_skipped_in_every_mode(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, mode: str
+) -> None:
+    state = _load(
+        monkeypatch,
+        mode,
+        case_law=[_case("legacy", _LEGACY_PATTERN), _case("ok", _ENGINE_PATTERN)],
+    )
+
+    assert [c.case_id for c in state.case_law] == ["ok"]
+
+
+def test_legacy_keyed_row_logs_one_structured_warning_naming_the_row(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        _load(monkeypatch, "shadow", case_law=[_case("legacy-1", _LEGACY_PATTERN)])
+
+    warnings = _unknown_key_warnings(caplog)
+    assert len(warnings) == 1
+    record = warnings[0]
+    assert "legacy-1" in record.getMessage()
+    assert "action=skipped" in record.getMessage()
+    assert record.governance_policy_invalid is True
+    assert record.policy_kind == "case_law"
+    assert record.policy_id == "legacy-1"
+    assert record.policy_reason == "unknown_pattern_key"
+
+
+def test_legacy_keyed_row_warning_names_the_replacement_keys(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        _load(monkeypatch, "shadow", case_law=[_case("legacy-1", _LEGACY_PATTERN)])
+
+    message = _unknown_key_warnings(caplog)[0].getMessage()
+    assert "requesting_agent_id" in message
+    assert "target_agent_id" in message
+
+
+def test_legacy_keyed_row_increments_the_policy_invalid_counter(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    _load(
+        monkeypatch,
+        "shadow",
+        case_law=[_case("l1", _LEGACY_PATTERN), _case("l2", {"agent": "x"})],
+    )
+
+    calls = [(m["dims"], m["value"]) for m in _metric_calls(cw)]
+    assert calls == [({"Kind": "case_law", "Reason": "unknown_pattern_key"}, 2)]
+
+
+def test_legacy_keyed_row_as_json_string_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(
+        monkeypatch, "shadow", case_law=[_case("legacy", json.dumps(_LEGACY_PATTERN))]
+    )
+
+    assert state.case_law == []
+
+
+def test_legacy_keyed_row_never_matches_but_does_not_stop_other_rows(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(
+        monkeypatch,
+        "strict",
+        case_law=[
+            _case("legacy", _LEGACY_PATTERN),
+            {**_case("deny-it", _ENGINE_PATTERN), "resolution": "deny"},
+        ],
+    )
+    engine = GovernanceEngine(
+        authority_units=[],
+        composition_contracts=[],
+        case_law=state.case_law,
+        constitutional_layers=[],
+    )
+    request = DispatchRequest(
+        workflow_id="w",
+        agent_use_id="u",
+        requesting_agent_id="payments-agent",
+        target_agent_id="fraud-agent",
+        action_type="invoke_agent",
+        domain="d",
+    )
+
+    finding = engine.evaluate(request)
+
+    assert finding.reason == "case_law:deny-it"
+
+
+def test_context_evidence_keys_are_not_flagged(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(
+        monkeypatch, "shadow", case_law=[_case("ctx", {"audit.record_produced": False})]
+    )
+
+    assert [c.case_id for c in state.case_law] == ["ctx"]
+    assert _metric_calls(cw) == []
 
 
 def _request(**context: Any) -> DispatchRequest:
