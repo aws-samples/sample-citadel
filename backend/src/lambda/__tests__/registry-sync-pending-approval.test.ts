@@ -93,6 +93,14 @@ function makeGaEvent(state: string, recordId: string, time: string): unknown {
   };
 }
 
+// Incomplete agent configs are projected inactive whatever the status, so the
+// records below carry one the supervisor can build a tool from.
+const COMPLETE_CONFIG = {
+  name: "PendingAgent",
+  description: "A complete agent config",
+  schema: { type: "object", properties: {} },
+};
+
 const pendingApprovalRecord: RegistryRecord = {
   recordId: "RecPending001",
   name: "PendingAgent",
@@ -102,6 +110,7 @@ const pendingApprovalRecord: RegistryRecord = {
     categories: ["worker"],
     icon: "",
     state: "PENDING_APPROVAL",
+    config: COMPLETE_CONFIG,
   }),
   createdAt: new Date("2026-01-01T00:00:00.000Z"),
   updatedAt: new Date("2026-01-01T00:00:01.000Z"),
@@ -116,6 +125,7 @@ const approvedRecord: RegistryRecord = {
     categories: ["worker"],
     icon: "",
     state: "APPROVED",
+    config: COMPLETE_CONFIG,
   }),
   createdAt: new Date("2026-01-01T00:00:00.000Z"),
   updatedAt: new Date("2026-01-01T00:00:02.000Z"),
