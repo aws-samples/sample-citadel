@@ -588,6 +588,36 @@ export async function publishApp(
     };
   }
 
+  // 2b. App approval gate (CIT-481) — the app's OWN registry record must be
+  // APPROVED before anything is provisioned. Without it a DRAFT or
+  // PENDING_APPROVAL app got a public endpoint and API key as soon as its
+  // bound agents were approved (step 3b checks the agents, not the app).
+  // APPROVED is the publish-ready status in the registry lifecycle (see
+  // docs/AGENT_APPS.md: Activate -> PENDING_APPROVAL -> APPROVED -> Publish);
+  // PUBLISHED lives only on the AppsTable metadata, never on the record.
+  // Unconditional (not governance-mode dependent) and fail-closed: an absent
+  // or non-string status is refused. Logs ids and the status value only.
+  const appRecordStatus: unknown = registryRecord.status;
+  if (typeof appRecordStatus !== "string" || appRecordStatus.length === 0) {
+    console.error("publishApp: app registry status unavailable, refusing", {
+      appId,
+      correlationId,
+    });
+    throw new Error(
+      `App ${appId} cannot be published: registry status unavailable`,
+    );
+  }
+  if (appRecordStatus !== "APPROVED") {
+    console.warn("publishApp: app registry record not approved, refusing", {
+      appId,
+      status: appRecordStatus,
+      correlationId,
+    });
+    throw new Error(
+      `App ${appId} is not approved for publish (status: ${appRecordStatus})`,
+    );
+  }
+
   // 3. Validate preconditions — derive agent bindings from the AUTHORITATIVE
   // source: the registry manifest (customDescriptorContent). The legacy
   // AppsTable AGENT# rows are never written by the canonical mutation paths
