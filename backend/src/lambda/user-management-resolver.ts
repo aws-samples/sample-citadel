@@ -638,6 +638,30 @@ const ORG_ENFORCEMENT_MODES: readonly string[] = [
   "strict",
 ];
 
+/** The fields of an organisations-table row that listOrganizations reads. */
+interface OrganisationRow {
+  orgId?: string;
+  name?: string;
+  description?: string;
+  createdAt?: string;
+  itemType?: string;
+  enforcementMode?: unknown;
+  enforcementEffectiveAt?: unknown;
+}
+
+/**
+ * True for a real organisation row of the organisations table. Sibling rows
+ * (`NAME#`, `TAG_POLICY#`, `EXTERNAL_ID#`) have an `itemType` and a `#` in
+ * their `orgId`; a real organisation has neither (its orgId is a UUID).
+ */
+function isOrganisationRow(item: OrganisationRow): boolean {
+  return (
+    item.itemType === undefined &&
+    typeof item.orgId === "string" &&
+    !item.orgId.includes("#")
+  );
+}
+
 async function listOrganizations(event: UserManagementResolverEvent) {
   requireCallerUsername(event); // fail closed on absent identity
   const callerIsAdmin = isAdminFromEvent(event);
@@ -645,11 +669,24 @@ async function listOrganizations(event: UserManagementResolverEvent) {
   // Cognito group retains cross-tenant visibility, preserved deliberately.
   const callerOrg = callerIsAdmin ? null : await requireCallerOrg(event);
 
-  const response = await dynamoClient.send(
-    new ScanCommand({
-      TableName: ORGANISATION_TABLE,
-    }),
-  );
+  // Page through the whole table: a Scan stops at 1 MB, and the sibling rows
+  // (up to three per organisation) would otherwise push real organisations
+  // off the first page. The FilterExpression is applied AFTER each page is
+  // read, so a page can come back empty with a LastEvaluatedKey: keep going
+  // until the key is absent rather than stopping at an empty page.
+  const rows: OrganisationRow[] = [];
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const page = await dynamoClient.send(
+      new ScanCommand({
+        TableName: ORGANISATION_TABLE,
+        FilterExpression: "attribute_not_exists(itemType)",
+        ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+      }),
+    );
+    rows.push(...((page.Items as OrganisationRow[] | undefined) || []));
+    startKey = page.LastEvaluatedKey;
+  } while (startKey);
 
   // RATIFIED decision 228b3cc8: the organisation NAME is canonical for the
   // `custom:organization` claim and every tenancy comparison in this
@@ -661,13 +698,16 @@ async function listOrganizations(event: UserManagementResolverEvent) {
   //
   // The table also holds sibling sentinel rows keyed off the org NAME
   // (`NAME#<name>` reservations/tombstones, `TAG_POLICY#<name>`,
-  // `EXTERNAL_ID#<name>`), every one of which carries an `itemType`. A real
-  // organisation row has none (the same shape `liveOrgName` in
-  // utils/external-id.ts and createOrganization's drift check rely on), so
-  // keep only rows WITHOUT an `itemType`. Rows are never logged raw: the
-  // sentinel rows carry the organisation's external id.
-  return (response.Items || [])
-    .filter((item) => item.itemType === undefined)
+  // `EXTERNAL_ID#<name>`). Every writer stamps them with an `itemType`, and a
+  // real organisation row has none (the same shape `liveOrgName` in
+  // utils/external-id.ts and createOrganization's drift check rely on), which
+  // is what the FilterExpression above keys on. The predicate below repeats
+  // that check and adds the key shape: a sibling row is always keyed
+  // `<PREFIX>#<...>` while a real orgId is a UUID, so a sibling row that lost
+  // its `itemType` is still excluded. Rows are never logged raw: the sibling
+  // rows carry the organisation's external id.
+  return rows
+    .filter(isOrganisationRow)
     .filter((item) => callerIsAdmin || item.name === callerOrg)
     .map((item) => {
       // Ensure createdAt is in proper ISO 8601 format for AppSync
