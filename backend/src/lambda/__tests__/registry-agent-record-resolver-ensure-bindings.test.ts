@@ -177,6 +177,7 @@ function seedFabricatedActiveAgent(recordId: string): void {
     status: "APPROVED",
     customDescriptorContent: JSON.stringify({
       citadelKind: "agent",
+      orgId: "org-1",
       categories: ["worker"],
       icon: "",
       state: "inactive",
@@ -193,6 +194,7 @@ function seedFabricatedDraftAgent(recordId: string): void {
     status: "DRAFT",
     customDescriptorContent: JSON.stringify({
       citadelKind: "agent",
+      orgId: "org-1",
       categories: ["worker"],
       state: "inactive",
       manifest: { name: recordId, tools: [] },

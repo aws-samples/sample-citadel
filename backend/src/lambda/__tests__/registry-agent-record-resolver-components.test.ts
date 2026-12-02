@@ -170,6 +170,7 @@ function seedTargetAgent(
     customDescriptorContent: JSON.stringify({
       state: opts.state ?? "active",
       citadelKind: "agent",
+      orgId: "org-1",
     }),
   });
 }
@@ -254,6 +255,7 @@ describe("registry-agent-record-resolver — addAppComponent", () => {
   describe('type "agent"', () => {
     test("emits app.component.added event with agent component detail", async () => {
       seedApp();
+      seedTargetAgent({ agentId: "agent-1" });
 
       await invokeHandler(
         makeEvent("addAppComponent", {
@@ -283,6 +285,7 @@ describe("registry-agent-record-resolver — addAppComponent", () => {
 
     test("accepts override fields without throwing", async () => {
       seedApp();
+      seedTargetAgent({ agentId: "agent-2" });
 
       const result = await invokeHandler(
         makeEvent("addAppComponent", {
@@ -455,6 +458,7 @@ describe("registry-agent-record-resolver — addAppComponent", () => {
   describe("return value", () => {
     test("returns app projection with agentBindings and permissions arrays present", async () => {
       seedApp();
+      seedTargetAgent({ agentId: "agent-1" });
 
       const result = await invokeHandler(
         makeEvent("addAppComponent", {
@@ -610,6 +614,7 @@ describe("registry-agent-record-resolver — updateAgentBinding", () => {
 
   test("throws when agent binding does not exist for the app", async () => {
     seedApp({ agentBindings: [] });
+    seedTargetAgent({ agentId: "agent-1" });
 
     await expect(
       invokeHandler(
@@ -636,6 +641,7 @@ describe("registry-agent-record-resolver — updateAgentBinding", () => {
 
   test("updates systemPromptAddition without throwing and emits event", async () => {
     seedAppWithBinding();
+    seedTargetAgent({ agentId: "agent-1" });
 
     const result = await invokeHandler(
       makeEvent("updateAgentBinding", {
@@ -719,6 +725,7 @@ describe("registry-agent-record-resolver — updateAgentBinding", () => {
 
   test("status change to DESIGN does not require target agent validation", async () => {
     seedAppWithBinding({ bindingStatus: "READY" });
+    seedTargetAgent({ agentId: "agent-1" });
 
     const result = await invokeHandler(
       makeEvent("updateAgentBinding", {
@@ -735,6 +742,7 @@ describe("registry-agent-record-resolver — updateAgentBinding", () => {
 
   test("returns full app projection with agentBindings present", async () => {
     seedAppWithBinding();
+    seedTargetAgent({ agentId: "agent-1" });
 
     const result = await invokeHandler(
       makeEvent("updateAgentBinding", {

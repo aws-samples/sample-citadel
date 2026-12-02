@@ -178,6 +178,10 @@ describe("updateAgentBinding — record-approval dispatch gate (registry-resolve
         recordId: AGENT_RECORD_ID,
         name: "agent",
         status: "PENDING_APPROVAL",
+        customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
+          orgId: "org-1",
+        }),
       };
     });
 
@@ -219,6 +223,10 @@ describe("updateAgentBinding — record-approval dispatch gate (registry-resolve
         recordId: AGENT_RECORD_ID,
         name: "agent",
         status: "PENDING_APPROVAL",
+        customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
+          orgId: "org-1",
+        }),
       };
     });
     const warnSpy = jest
@@ -263,7 +271,15 @@ describe("updateAgentBinding — record-approval dispatch gate (registry-resolve
           }),
         };
       }
-      return { recordId: AGENT_RECORD_ID, name: "agent", status: "APPROVED" };
+      return {
+        recordId: AGENT_RECORD_ID,
+        name: "agent",
+        status: "APPROVED",
+        customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
+          orgId: "org-1",
+        }),
+      };
     });
     const warnSpy = jest
       .spyOn(console, "warn")
@@ -334,7 +350,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
   test("strict + legacy row missing registryStatus throws approval_absent_missing_status, no bind write", async () => {
     mockGetGovernanceEnforce.mockResolvedValue("strict");
     ddbMock.on(GetCommand).resolves({
-      Item: { agentId: LEGACY_AGENT_NAME, state: "active" },
+      Item: { agentId: LEGACY_AGENT_NAME, state: "active", orgId: "org-1" },
     });
 
     await expect(
@@ -344,6 +360,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
         makeEvent({
           appId: APP_RECORD_ID,
           agentId: LEGACY_AGENT_NAME,
+          orgId: "org-1",
           status: "READY",
         }),
       ),
@@ -357,6 +374,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
     ddbMock.on(GetCommand).resolves({
       Item: {
         agentId: LEGACY_AGENT_NAME,
+        orgId: "org-1",
         state: "active",
         registryStatus: "APPROVED",
       },
@@ -368,6 +386,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
       makeEvent({
         appId: APP_RECORD_ID,
         agentId: LEGACY_AGENT_NAME,
+        orgId: "org-1",
         status: "READY",
       }),
     );
@@ -381,6 +400,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
     ddbMock.on(GetCommand).resolves({
       Item: {
         agentId: LEGACY_AGENT_NAME,
+        orgId: "org-1",
         state: "active",
         registryStatus: "DRAFT",
       },
@@ -395,6 +415,7 @@ describe("updateAgentBinding — record-approval dispatch gate (legacy-catalog f
       makeEvent({
         appId: APP_RECORD_ID,
         agentId: LEGACY_AGENT_NAME,
+        orgId: "org-1",
         status: "READY",
       }),
     );

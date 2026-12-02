@@ -251,6 +251,21 @@ function seedAppWithStaleDescriptorId(
   });
 }
 
+/** Seeds a same-org agent record so binding mutations pass the org guard. */
+function seedBindableAgent(agentId: string): void {
+  registryMock.__seed("agent", agentId, {
+    recordId: agentId,
+    name: agentId,
+    status: "APPROVED",
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
+      orgId: "org-1",
+    }),
+  });
+}
+
 /** Returns the UpdateCommand calls that hit the AppsTable #META row. */
 function metaUpdateCalls() {
   return ddbMock
@@ -423,6 +438,7 @@ describe("registry-agent-record-resolver — appId identity chain", () => {
     });
 
     test("updateAgentBinding", async () => {
+      seedBindableAgent("agent-x");
       seedAppWithStaleDescriptorId({
         agentBindings: [{ agentId: "agent-x", status: "DESIGN" }],
       });
@@ -439,6 +455,7 @@ describe("registry-agent-record-resolver — appId identity chain", () => {
     });
 
     test("addAppComponent", async () => {
+      seedBindableAgent("agent-y");
       seedAppWithStaleDescriptorId();
       const result = (await invokeHandler(
         makeEvent("addAppComponent", {
