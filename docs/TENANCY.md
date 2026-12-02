@@ -1,6 +1,6 @@
 # Organisation Model (Tenancy)
 
-Citadel is a multi-tenant platform. Every row in every table carries an `orgId` (or `organization`) attribute, and every read and write path enforces tenant isolation. There is no shared default organisation — an unresolvable org is a hard deny.
+Citadel is a multi-tenant platform. Every row in every table carries an `orgId` (or `organization`) attribute, and every read and write path enforces tenant isolation. There is no shared default organisation — for data access, an unresolvable org is a hard deny. The one exception is the governance enforcement mode, which falls back to the deployment mode (see [Per-organisation governance mode](#per-organisation-governance-mode)).
 
 ## Organisation source by caller type
 
@@ -12,7 +12,7 @@ Citadel is a multi-tenant platform. Every row in every table carries an `orgId` 
 
 ## Fail-closed rule
 
-If the caller's organisation cannot be resolved, the request is denied. There is no `"Default"` or `"default"` pooling organisation. The deny is implemented as `OrgUnresolvedError` (defined in `backend/src/utils/auth-event.ts`) and emits a `Citadel/Resolvers` → `OrgUnresolved` CloudWatch metric with a `resolver` dimension.
+If the caller's organisation cannot be resolved, the request is denied (this covers resolving the organisation that scopes data reads and writes; the governance enforcement mode is the exception described under [Per-organisation governance mode](#per-organisation-governance-mode)). There is no `"Default"` or `"default"` pooling organisation. The deny is implemented as `OrgUnresolvedError` (defined in `backend/src/utils/auth-event.ts`) and emits a `Citadel/Resolvers` → `OrgUnresolved` CloudWatch metric with a `resolver` dimension.
 
 This rule applies uniformly:
 
@@ -24,7 +24,9 @@ This rule applies uniformly:
 
 An organisation row can carry an `enforcementMode` override and an `enforcementEffectiveAt` cutoff, set by the admin-only `setOrganizationEnforcementMode` mutation. The effective mode is the stricter of the deployment mode and the org override, so an organisation can tighten governance but never loosen it, and a failed org read falls back to the deployment mode. Callers that hold the org name (the tenancy key) resolve the override through the org's `NAME#<name>` reservation row. See [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md) section 5.3.
 
-The arbiter Lambdas (worker, step runner, supervisor) apply the override at dispatch: `load_governance_state(org_id=<org name>)` in `arbiter/governance/hierarchy.py` reads the `NAME#<name>` reservation and the org row with attribute-restricted GetItem calls (the table also holds `EXTERNAL_ID#<name>` rows, whose `externalId` is never readable by these roles), caches the result for 300 seconds, and keys its state cache by `(registry id, effective mode)`. The worker resolves the execution's org before it builds the constitution gate snapshot, so the snapshot carries the org's effective mode and cutoff. An execution whose org cannot be resolved uses the deployment mode; it is not refused (decision 43b0b1bb).
+The arbiter Lambdas (worker, step runner, supervisor, workflow timeout watchdog) hold the organisation read grant and apply the override at dispatch: `load_governance_state(org_id=<org name>)` in `arbiter/governance/hierarchy.py` reads the `NAME#<name>` reservation and the org row with attribute-restricted GetItem calls (the table also holds `EXTERNAL_ID#<name>` rows, whose `externalId` is never readable by these roles), caches the result for 300 seconds, and keys its state cache by `(registry id, effective mode)`. The worker resolves the execution's org before it builds the constitution gate snapshot, so the snapshot carries the org's effective mode and cutoff. An execution whose org cannot be resolved (no name, an empty name, or a name with no live organisation) uses the deployment mode; it is not refused (decision 43b0b1bb).
+
+A failed read of the organisation row is handled the same way in both runtimes: the deployment mode applies, whatever an earlier read returned. The TypeScript reader (`backend/src/utils/governance-flag.ts`) and the Python reader (`_get_org_override` in `arbiter/governance/hierarchy.py`) never serve a previously read override after a failure, so an outage cannot keep an organisation's tightened mode in force. The Python reader logs the failure once, emits `GovernanceModeUnresolved` with `Reason=org_read_error`, and retries after 30 seconds without logging again. The watchdog has no `ENVIRONMENT` variable or SSM read grant, so its deployment mode resolves to `strict` and it does not consult the organisation override until those are wired; `strict` is already the strictest mode, so no organisation is loosened.
 
 ## Admin tier and cross-tenant role assignment (accepted risk)
 

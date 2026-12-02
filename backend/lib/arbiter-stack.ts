@@ -387,7 +387,8 @@ interface ArbiterStackProps extends cdk.StackProps {
   smokeEchoLambdaFunction?: lambda.Function;
   /**
    * The organisation table (owned by BackendStack). CIT-217 slice 2: the
-   * worker, step runner and supervisor read an organisation's per-org
+   * worker, step runner, supervisor and workflow timeout watchdog read an
+   * organisation's per-org
    * enforcement-mode override from its row at dispatch
    * (`arbiter/governance/hierarchy.py`, `_load_org_override`). Each gets
    * `ORGANIZATIONS_TABLE` plus one GetItem-only statement restricted to the
@@ -2516,6 +2517,16 @@ export class ArbiterStack extends cdk.Stack {
         },
       );
 
+      // Per-organisation enforcement mode (CIT-217 slice 2): the same
+      // ORGANIZATIONS_TABLE env and attribute-scoped GetItem grant as the
+      // worker, step runner and supervisor, so the governance reader the
+      // executor runs on a stalled-node re-dispatch can read an
+      // organisation's override. The watchdog still has no ENVIRONMENT and no
+      // SSM grant, so its deployment mode resolves to 'strict' and the
+      // override is not consulted until those are wired (see the knownGaps
+      // note in test/arbiter-stack-env-parity.test.ts).
+      grantOrgEnforcementRead(workflowTimeoutWatchdogFunction);
+
       // Least-privilege (decision O4/a41e12a6, reconciled — finding d037634b,
       // superseding a41e12a6's original text). SendMessage to the worker
       // queue ARN re-dispatches a stalled node; PutEvents on the shared bus
@@ -2817,8 +2828,7 @@ export class ArbiterStack extends cdk.Stack {
     //     ssm_error | invalid_value | org_read_error (PutMetricData, granted
     //     to the supervisor/worker/step-runner roles). org_read_error
     //     (CIT-217 slice 2): a per-organisation enforcement override row
-    //     could not be read; the gate served the last-known-good override or
-    //     the deployment mode.
+    //     could not be read; the gate used the deployment mode.
     //   - backend/src/utils/governance-flag.ts: Reason = ssm_error |
     //     invalid_value (EMF log line, no grant needed).
     // CloudWatch alarms cannot SEARCH(), and a metric only matches on its

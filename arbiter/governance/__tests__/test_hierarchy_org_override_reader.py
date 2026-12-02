@@ -1,7 +1,8 @@
 """Per-organisation enforcement mode at dispatch (CIT-217 slice 2, Python side).
 
 Covers the org-override reader in ``hierarchy.py`` (``NAME#`` reservation row,
-then the organisation row), the cache, stale-on-error, and
+then the organisation row), the cache, the read-error floor (the deployment
+mode, never a stale override), and
 ``load_governance_state(org_id=...)``: the state cache is keyed by
 ``(registry_id, effective_mode)`` and the per-org cutoff is applied on a copy
 so the shared cached state is never mutated.
@@ -326,7 +327,7 @@ def test_read_error_without_a_cached_value_yields_no_override(
     assert metrics == ["org_read_error"]
 
 
-def test_read_error_serves_the_stale_override(
+def test_read_error_floors_at_the_deployment_mode_not_the_stale_override(
     ddb: _FakeDynamo, clock: _Clock, metrics: list[str]
 ) -> None:
     ddb.add_org(
@@ -338,9 +339,72 @@ def test_read_error_serves_the_stale_override(
 
     override = hierarchy._get_org_override("acme")
 
-    assert override.mode == "strict"
-    assert override.effective_at == "2026-06-01T00:00:00Z"
+    assert (override.mode, override.effective_at) == (None, None)
     assert metrics == ["org_read_error"]
+
+
+def test_read_error_stays_at_the_floor_inside_the_retry_window(
+    ddb: _FakeDynamo, clock: _Clock, metrics: list[str]
+) -> None:
+    ddb.add_org("acme", enforcementMode="strict")
+    hierarchy._get_org_override("acme")
+    ddb.fail_reads = True
+    clock.now += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+    hierarchy._get_org_override("acme")
+    reads = ddb.org_reads()
+
+    clock.now += hierarchy._MODE_FAILURE_RETRY_TTL_SECONDS - 1
+    override = hierarchy._get_org_override("acme")
+
+    assert override.mode is None
+    assert ddb.org_reads() == reads
+    assert metrics == ["org_read_error"]
+
+
+def test_forced_reload_error_drops_a_fresh_override_to_the_floor(
+    ddb: _FakeDynamo, clock: _Clock
+) -> None:
+    ddb.add_org("acme", enforcementMode="strict")
+    assert hierarchy._get_org_override("acme").mode == "strict"
+    ddb.fail_reads = True
+
+    assert hierarchy._get_org_override("acme", force_reload=True).mode is None
+    assert hierarchy._get_org_override("acme").mode is None
+
+
+def test_read_error_is_logged_once_across_repeated_calls(
+    ddb: _FakeDynamo,
+    clock: _Clock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ddb.add_org("acme", enforcementMode="strict")
+    hierarchy._get_org_override("acme")
+    ddb.fail_reads = True
+    clock.now += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+
+    with caplog.at_level("WARNING", logger=hierarchy.logger.name):
+        for _ in range(5):
+            hierarchy._get_org_override("acme")
+
+    failures = [r for r in caplog.records if "enforcement override" in r.getMessage()]
+    assert len(failures) == 1
+    assert "deployment mode" in failures[0].getMessage()
+    assert "last-known-good" not in failures[0].getMessage()
+
+
+def test_recovery_after_a_read_error_restores_the_override(
+    ddb: _FakeDynamo, clock: _Clock
+) -> None:
+    ddb.add_org("acme", enforcementMode="strict")
+    hierarchy._get_org_override("acme")
+    ddb.fail_reads = True
+    clock.now += hierarchy._MODE_CACHE_TTL_SECONDS + 1
+    assert hierarchy._get_org_override("acme").mode is None
+
+    ddb.fail_reads = False
+    clock.now += hierarchy._MODE_FAILURE_RETRY_TTL_SECONDS + 1
+
+    assert hierarchy._get_org_override("acme").mode == "strict"
 
 
 def test_failed_read_is_retried_only_after_the_failure_retry_ttl(
@@ -417,6 +481,21 @@ def test_an_org_read_failure_uses_the_deployment_mode(
     _deployment(monkeypatch, "shadow")
     ddb.add_org("acme", enforcementMode="strict")
     ddb.fail_reads = True
+
+    state = load_governance_state(org_id="acme")
+
+    assert state.enforcement_mode == "shadow"
+    assert "org_read_error" in metrics
+
+
+def test_an_org_read_failure_after_a_good_strict_read_uses_the_deployment_mode(
+    ddb: _FakeDynamo, clock: _Clock, metrics: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deployment(monkeypatch, "shadow")
+    ddb.add_org("acme", enforcementMode="strict")
+    assert load_governance_state(org_id="acme").enforcement_mode == "strict"
+    ddb.fail_reads = True
+    clock.now += hierarchy._MODE_CACHE_TTL_SECONDS + 1
 
     state = load_governance_state(org_id="acme")
 

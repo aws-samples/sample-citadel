@@ -149,7 +149,7 @@ TypeScript consumers that hold the caller's org name use the override: tag-polic
 - `environment-release-pointer-resolver.ts` and `governance-ui-resolver.ts`: the mode is a property of the environment there, and the UI reports the deployment mode.
 - Grandfathering reads (`is-grandfathered.ts`, the `project-resolver.ts` bypass telemetry): `resolveEffectiveAtForOrg` exists but no consumer calls it yet.
 
-The arbiter has the pure functions and an optional supplier on `_resolve_enforcement_mode` and `_resolve_effective_at`. It does not read the organisation row: nothing supplies the override, so arbiter enforcement is unchanged. Wiring the parent or snapshot is slice 2.
+The arbiter has the pure functions and an optional supplier on `_resolve_enforcement_mode` and `_resolve_effective_at`. Slice 2 reads the organisation row at dispatch (`load_governance_state(org_id=...)`, see [TENANCY.md](TENANCY.md#per-organisation-governance-mode)). A failed read yields the deployment value in the arbiter as it does in TypeScript; the arbiter does not serve a previously read override after a failure.
 
 The mutation does not write a ledger row yet. A TODO in `setOrganizationEnforcementMode` points at the ledger writer in `feat/ledger-audit-rows-for-approvals-and-intake`.
 
