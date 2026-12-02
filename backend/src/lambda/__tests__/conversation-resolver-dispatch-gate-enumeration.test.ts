@@ -186,6 +186,51 @@ describe("conversation-resolver — dispatch enumeration completeness", () => {
     },
   );
 
+  describe("sendMessage role gate (assertWriteAllowed, 'project' category)", () => {
+    test('sendMessage calls assertWriteAllowed("project", event, ...) with the raw event', () => {
+      const body = functionBody(findTopLevelFunction(sf, "sendMessage"));
+      const gates = collectCalls(body, sf).filter(
+        (c) => c.callee === "assertWriteAllowed",
+      );
+      expect(gates.length).toBeGreaterThanOrEqual(1);
+      expect(
+        gates.some(
+          (c) =>
+            c.node.arguments[0]?.getText() === '"project"' &&
+            c.node.arguments[1]?.getText() === "event",
+        ),
+      ).toBe(true);
+    });
+
+    test("the role gate follows the tenant gate and precedes the first side-effect call (bite: ordering)", () => {
+      const body = functionBody(findTopLevelFunction(sf, "sendMessage"));
+      const calls = collectCalls(body, sf);
+      const roleGate = calls.filter((c) => c.callee === "assertWriteAllowed");
+      const tenantGate = calls.filter(
+        (c) => c.callee === "assertProjectAccess",
+      );
+      const effects = calls.filter((c) =>
+        SIDE_EFFECT_CALLEES.includes(c.callee),
+      );
+      expect(roleGate.length).toBeGreaterThanOrEqual(1);
+      expect(Math.min(...roleGate.map((c) => c.start))).toBeGreaterThan(
+        Math.min(...tenantGate.map((c) => c.start)),
+      );
+      expect(Math.min(...roleGate.map((c) => c.start))).toBeLessThan(
+        Math.min(...effects.map((c) => c.start)),
+      );
+    });
+
+    test("getConversationHistory (a read) is not role-gated", () => {
+      const body = functionBody(
+        findTopLevelFunction(sf, "getConversationHistory"),
+      );
+      expect(
+        collectCalls(body, sf).some((c) => c.callee === "assertWriteAllowed"),
+      ).toBe(false);
+    });
+  });
+
   describe.each(Object.entries(TRANSITIVELY_RECONCILED_OPS))(
     "TRANSITIVELY_RECONCILED_OPS['%s'] (inherits the delegate's gate)",
     (fieldName, meta) => {

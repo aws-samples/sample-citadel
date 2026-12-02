@@ -265,6 +265,11 @@ export class ProjectsStack extends cdk.Stack {
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
           REGISTRY_ID: registryId,
+          // Role gate (utils/write-gate.ts, "project" category on
+          // sendMessage): the parameter is owned by BackendStack and
+          // referenced here by deterministic name, as for the project
+          // resolver.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ConversationResolverFunctionLogs", {
@@ -300,6 +305,18 @@ export class ProjectsStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ["agent-registry:GetRegistryRecord"],
         resources: [registryArn, `${registryArn}/*`],
+      }),
+    );
+
+    // Role gate: read the enforcement-mode parameter only. The "project"
+    // category needs no registry read beyond the grant above.
+    conversationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
       }),
     );
 
@@ -1090,6 +1107,10 @@ $util.toJson($ctx.result)`,
           PROJECTS_TABLE: `citadel-projects-${props.environment}`,
           CONVERSATIONS_TABLE: `citadel-conversations-${props.environment}`,
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Role gate (utils/write-gate.ts, "project" category on
+          // recordIntakeConsent): the parameter is owned by BackendStack and
+          // referenced here by deterministic name.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(this, "IntakeConsentResolverFunctionLogs", {
@@ -1122,6 +1143,18 @@ $util.toJson($ctx.result)`,
 
     // Owner-org fallback (same pattern as intake-orchestration-resolver).
     props.userOrgMembershipTable.grantReadData(intakeConsentResolverFunction);
+
+    // Role gate: read the enforcement-mode parameter only. The gate's tenant
+    // check reads the project row, covered by the GetItem grant above.
+    intakeConsentResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
 
     const intakeConsentDataSource = makeLambdaDataSource(
       "IntakeConsent",

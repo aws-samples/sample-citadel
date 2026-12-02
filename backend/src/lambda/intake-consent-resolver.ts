@@ -27,6 +27,7 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { requireCallerOrg, OrgUnresolvedError } from "../utils/auth-event";
 import { lookupOwnerOrganization } from "../utils/org-membership";
+import { assertWriteAllowed } from "../utils/write-gate";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -100,10 +101,15 @@ async function findLinkedProjectId(sessionId: string): Promise<string | null> {
 }
 
 /**
- * Resolves the org for a given sessionId via project→org derivation,
- * mirroring intake-orchestration-resolver.ts:deriveSessionContext + resolveOrgId.
+ * Resolves the project and org for a given sessionId via project→org
+ * derivation, mirroring
+ * intake-orchestration-resolver.ts:deriveSessionContext + resolveOrgId.
+ * The project id is returned too: the role gate needs the project the session
+ * is linked to, which differs from `sessionId` for a linked intake session.
  */
-async function resolveSessionOrg(sessionId: string): Promise<string> {
+async function resolveSessionOrg(
+  sessionId: string,
+): Promise<{ projectId: string; orgId: string }> {
   const projectId = (await findLinkedProjectId(sessionId)) ?? sessionId;
 
   const project = await docClient.send(
@@ -116,7 +122,7 @@ async function resolveSessionOrg(sessionId: string): Promise<string> {
       ? (project.Item.organization as string)
       : null;
 
-  if (orgId) return orgId;
+  if (orgId) return { projectId, orgId };
 
   const owner =
     typeof project.Item?.owner === "string" && project.Item.owner.length > 0
@@ -125,7 +131,7 @@ async function resolveSessionOrg(sessionId: string): Promise<string> {
 
   if (owner) {
     const ownerOrg = await lookupOwnerOrganization(owner);
-    if (ownerOrg) return ownerOrg;
+    if (ownerOrg) return { projectId, orgId: ownerOrg };
   }
 
   throw new OrgUnresolvedError();
@@ -155,7 +161,8 @@ export const handler = async (event: ConsentEvent): Promise<unknown> => {
   // (fail-closed — org-less callers are denied) and the session's org from
   // the project linkage, then compare.
   const callerOrg = await requireCallerOrg(event, "IntakeConsentResolver");
-  const sessionOrg = await resolveSessionOrg(projectId);
+  const { projectId: resolvedProjectId, orgId: sessionOrg } =
+    await resolveSessionOrg(projectId);
 
   if (callerOrg !== sessionOrg) {
     log({
@@ -169,6 +176,18 @@ export const handler = async (event: ConsentEvent): Promise<unknown> => {
       "Access denied: session belongs to a different organization",
     );
   }
+
+  // Role gate (utils/write-gate.ts, "project" category): a consent record lets
+  // the intake agent run a privileged post-fabrication mutation (activate
+  // agents, create an app, import a blueprint), so recording one needs
+  // project:update (project_manager, architect, admin). It runs after the org
+  // check so a cross-org caller keeps the org denial, and it gets the project
+  // the session is linked to. Staged by the role-gate mode: shadow and
+  // permissive log and proceed, strict throws.
+  await assertWriteAllowed("project", event, {
+    action: "update",
+    projectId: resolvedProjectId,
+  });
 
   const now = Math.floor(Date.now() / 1000);
   const ttl = now + CONSENT_TTL_SECONDS;

@@ -87,7 +87,20 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // utils/org-membership.ts. That module reads USER_POOL_ID for a Cognito
   // username→sub identity mapping fallback path (resolveSubFromUsername),
   // which returns null when the var is unset — a documented, safe no-op.
-  "intake-consent-resolver": new Set(["USER_POOL_ID"]),
+  //
+  // intake-consent-resolver also reaches utils/write-gate.ts (role gate on
+  // recordIntakeConsent). REGISTRY_ID is read only by the gate's workflow
+  // branch (the app ACL lookup); this handler only ever calls
+  // assertWriteAllowed("project", ...), which never enters it (same
+  // unused-sibling attribution as project-resolver above). ENVIRONMENT is the
+  // emf.ts default dimension, which the gate bypasses by passing explicit
+  // dimensions, plus the same types/index.ts type-only-import false positive
+  // documented for conversation-resolver below.
+  "intake-consent-resolver": new Set([
+    "USER_POOL_ID",
+    "REGISTRY_ID",
+    "ENVIRONMENT",
+  ]),
 
   // conversation-resolver's agent organization check (assertAgentOrgAccess)
   // now gets REGISTRY_ID and the GetRegistryRecord grant from ProjectsStack
@@ -558,9 +571,18 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // tag-policy-check (CIT-216). EXTERNAL_ID_LEGACY_CUTOFF
   // (utils/external-id.ts): the datastore resolver sets it only when the
   // deploy context supplies one.
+  //
+  // It also imports utils/write-gate.ts (role gate on create/update/delete/
+  // connect), which reads PROJECTS_TABLE (project branch, via
+  // assertProjectAccess) and REGISTRY_ID (workflow branch, the app ACL
+  // lookup). The datastore resolver only ever calls
+  // assertWriteAllowed("datastore", ...), which enters neither branch
+  // (unused-sibling attribution, as for workflow-resolver above).
   "datastore-resolver": new Set([
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
     "EXTERNAL_ID_LEGACY_CUTOFF",
+    "PROJECTS_TABLE",
+    "REGISTRY_ID",
   ]),
   // gateway-registration-handler.ts DOES call buildLambdaTargetPayload /
   // buildSmithyTargetPayload / buildMCPServerTargetPayload, each of which

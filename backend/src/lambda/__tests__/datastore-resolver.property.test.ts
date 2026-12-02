@@ -1,3 +1,9 @@
+// The role gate has its own suite (datastore-resolver-role-gate.test.ts);
+// these tests exercise the handler's own behaviour with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import * as fc from "fast-check";
 
 // ---- Mock setup ----

@@ -1216,8 +1216,9 @@ export class BackendStack extends cdk.Stack {
     // mode with `aws ssm put-parameter --overwrite` (docs/RUNBOOKS.md,
     // "Role gate: flip to strict"). An unreadable parameter reads as strict
     // (utils/role-gate-mode.ts), so the seed matters for new environments only.
-    // Consumers (this stack's workflow, tool-config and execution resolvers,
-    // and the projects stack's project resolver) reference it by
+    // Consumers (this stack's workflow, tool-config, execution and datastore
+    // resolvers, and the projects stack's project, document-upload,
+    // conversation and intake-consent resolvers) reference it by
     // deterministic name.
     const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
@@ -3440,6 +3441,9 @@ export class BackendStack extends cdk.Stack {
           // tag-policy enforcement at create time (CIT-216).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
           ...externalIdLegacyCutoffEnv(this),
+          // Role gate (utils/write-gate.ts, "datastore" kind on
+          // create/update/delete/connect).
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3474,6 +3478,15 @@ export class BackendStack extends cdk.Stack {
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
         ],
+      }),
+    );
+
+    // Role gate: read the enforcement-mode parameter only.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
       }),
     );
 

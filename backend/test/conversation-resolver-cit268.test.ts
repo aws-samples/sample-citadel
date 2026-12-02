@@ -106,6 +106,12 @@ jest.mock("../src/utils/project-access", () => ({
   assertProjectAccess: jest.fn().mockResolvedValue(undefined),
 }));
 
+// The role gate has its own suite
+// (src/lambda/__tests__/conversation-resolver-role-gate.test.ts).
+jest.mock("../src/utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 // Set env vars before import.
 process.env.CONVERSATIONS_TABLE = "citadel-conversations-test";
 process.env.EVENT_BUS_NAME = "citadel-agent-bus-test";
