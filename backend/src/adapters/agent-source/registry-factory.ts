@@ -29,10 +29,12 @@ export interface AgentSourceRegistryDeps {
    * so they build their protocol SDK client with the assumed credentials rather
    * than the handler's identity (their control-plane/management clients, used
    * by discover/describe/healthCheck, use them too). It is also the identity the
-   * HTTP_ENDPOINT SIGV4 signer signs with. When omitted, those adapters use the
-   * default provider chain (same-account behaviour, byte-identical to today);
-   * HTTP_ENDPOINT then refuses SIGV4 for a cross-account role rather than sign
-   * as the platform. Not applied to MCP.
+   * HTTP_ENDPOINT SIGV4 signer signs with. When omitted, the three AWS-native
+   * adapters' invoke() refuses unless the record carries a server-stamped admin
+   * approval of its platform-account target or predates it (legacy window; see
+   * utils/import-invoke-identity.ts); their discover/describe/healthCheck use
+   * the default provider chain. HTTP_ENDPOINT refuses SIGV4 for a cross-account
+   * role rather than sign as the platform. Not applied to MCP.
    */
   credentialProvider?: AdapterCredentialProvider;
 }

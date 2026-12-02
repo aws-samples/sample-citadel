@@ -33,7 +33,7 @@ import {
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
-import { agentcoreRuntimeLegacyCutoffEnv } from "./agentcore-runtime-legacy-cutoff";
+import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
   computeSeedBlueprintFingerprint,
@@ -2605,10 +2605,11 @@ export class BackendStack extends cdk.Stack {
           // customer's invoke role (utils/external-id.ts).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
           ...externalIdLegacyCutoffEnv(this),
-          // Legacy window for imported AgentCore runtimes that carry neither
-          // vended credentials nor an admin approval of a platform-account
-          // target (utils/agentcore-runtime-identity.ts); unset by default.
-          ...agentcoreRuntimeLegacyCutoffEnv(this),
+          // Legacy window for imported AgentCore runtimes, Lambda functions and
+          // Bedrock agents that carry neither vended credentials nor an admin
+          // approval of a platform-account target
+          // (utils/import-invoke-identity.ts); unset by default.
+          ...importInvokeLegacyCutoffEnv(this),
         },
         timeout: cdk.Duration.minutes(15), // Max timeout for agent interactions (extraction can be slow)
         // Right-sized from the 128MB default (~1/12 vCPU): this handler does

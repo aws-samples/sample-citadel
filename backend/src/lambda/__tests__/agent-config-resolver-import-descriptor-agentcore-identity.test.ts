@@ -135,11 +135,13 @@ describe("validateImportDescriptor: AGENTCORE_RUNTIME invoke identity", () => {
     expect(r.platformTargetApproved).toBeFalsy();
   });
 
-  it("does not apply the rules to other protocols", () => {
+  it("does not apply the runtime rules to protocols that never use the platform identity", () => {
+    // LAMBDA_INVOKE and BEDROCK_AGENT have their own identity rules (CIT-487):
+    // agent-config-resolver-import-descriptor-invoke-identity.test.ts.
     const r = validateImportDescriptor(
       descriptor({
-        protocol: "LAMBDA_INVOKE",
-        target: `arn:aws:lambda:${REGION}:${PLATFORM}:function:f`,
+        protocol: "HTTP_ENDPOINT",
+        target: "https://agent.example.com/invoke",
       }),
       asArchitect,
     );
