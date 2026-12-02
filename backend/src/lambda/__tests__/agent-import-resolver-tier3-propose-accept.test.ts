@@ -172,9 +172,23 @@ const QUEUE_URL =
 /** A distinctive secret VALUE that must NEVER cross to the Fabricator or logs. */
 const SECRET_VALUE = "sk-live-DO-NOT-LEAK-9999-abcdef";
 
+const PLATFORM_ACCOUNT = "111122223333";
+const CROSS_ROLE = "arn:aws:iam::999988887777:role/citadel-discovery";
+const SAME_ACCOUNT_ROLE = `arn:aws:iam::${PLATFORM_ACCOUNT}:role/citadel-discovery`;
+const URL_REF = "https://agents.example.com/pay";
+
 const adminEvent = { identity: { sub: "admin-1" } };
 const architectEvent = { identity: { sub: "arch-1", username: "arch" } };
 const developerEvent = { identity: { sub: "dev-1" } };
+
+function assumedCreds() {
+  return {
+    accessKeyId: "AKIA",
+    secretAccessKey: "shh",
+    sessionToken: "tok",
+    expiration: new Date("2030-01-01T00:00:00.000Z"),
+  };
+}
 
 interface SqsSendInput {
   QueueUrl: string;
@@ -295,6 +309,7 @@ beforeEach(() => {
   _resetRegistryService();
   process.env.FABRICATOR_QUEUE_URL = QUEUE_URL;
   process.env.REGISTRY_ID = "test-registry";
+  process.env.ACCOUNT_ID = PLATFORM_ACCOUNT;
   mockResolveSourceRef.mockReturnValue({
     protocol: "HTTP_ENDPOINT",
     substrate: "http-endpoint",
@@ -303,6 +318,10 @@ beforeEach(() => {
   mockDescribe.mockResolvedValue(describedWithSecret());
   mockResolveHop.mockReset();
   mockResolveHop.mockResolvedValue("ORG-MINTED-ID");
+});
+
+afterAll(() => {
+  delete process.env.ACCOUNT_ID;
 });
 
 // ===========================================================================
@@ -324,8 +343,14 @@ describe("proposeAgentManifestTier3", () => {
     mockIsAdminFromEvent.mockReturnValue(false);
     mockHasRoleFromEvent.mockReturnValue(true); // architect
     mockExtractOrgFromEvent.mockResolvedValue(ORG);
+    mockAssumeRoleCredentials.mockResolvedValue(assumedCreds());
 
-    const result = await proposeAgentManifestTier3(ARN, architectEvent);
+    // An architect reaches the describe only through a cross-account role.
+    const result = await proposeAgentManifestTier3(
+      ARN,
+      architectEvent,
+      CROSS_ROLE,
+    );
 
     expect(result.status).toBe("PENDING");
     expect(typeof result.requestId).toBe("string");
@@ -440,6 +465,121 @@ describe("proposeAgentManifestTier3", () => {
         arguments: { ref: ARN },
       }),
     ).rejects.toThrow(/Unauthenticated/i);
+  });
+});
+
+// ===========================================================================
+// CIT-479: same-account describe under the platform identity is admin only
+// ===========================================================================
+describe("proposeAgentManifestTier3 platform-identity gate", () => {
+  const asArchitect = () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    mockExtractOrgFromEvent.mockResolvedValue(ORG);
+  };
+  const asAdmin = () => {
+    mockIsAdminFromEvent.mockReturnValue(true);
+    mockExtractOrgFromEvent.mockResolvedValue(ORG);
+  };
+
+  it("denies an architect an ARN ref with no discovery role, before any describe or enqueue", async () => {
+    asArchitect();
+
+    await expect(
+      proposeAgentManifestTier3(ARN, architectEvent),
+    ).rejects.toThrow(/platform identity.*requires the admin role/i);
+
+    expect(mockDescribe).not.toHaveBeenCalled();
+    expect(mockAssumeRoleCredentials).not.toHaveBeenCalled();
+    expect(mockSqsSend).not.toHaveBeenCalled();
+  });
+
+  it("names the action in the refusal", async () => {
+    asArchitect();
+
+    await expect(
+      proposeAgentManifestTier3(ARN, architectEvent),
+    ).rejects.toThrow(/proposeAgentManifestTier3/);
+  });
+
+  it("denies an architect whose discovery role is in the platform account", async () => {
+    asArchitect();
+
+    await expect(
+      proposeAgentManifestTier3(ARN, architectEvent, SAME_ACCOUNT_ROLE),
+    ).rejects.toThrow(/requires the admin role/i);
+
+    expect(mockAssumeRoleCredentials).not.toHaveBeenCalled();
+    expect(mockDescribe).not.toHaveBeenCalled();
+    expect(mockSqsSend).not.toHaveBeenCalled();
+  });
+
+  it("fails closed to same-account for an architect when ACCOUNT_ID is unknown", async () => {
+    delete process.env.ACCOUNT_ID;
+    asArchitect();
+
+    await expect(
+      proposeAgentManifestTier3(ARN, architectEvent, CROSS_ROLE),
+    ).rejects.toThrow(/requires the admin role/i);
+
+    expect(mockSqsSend).not.toHaveBeenCalled();
+  });
+
+  it("allows an architect through a cross-account discovery role", async () => {
+    asArchitect();
+    mockAssumeRoleCredentials.mockResolvedValue(assumedCreds());
+
+    const result = await proposeAgentManifestTier3(
+      ARN,
+      architectEvent,
+      CROSS_ROLE,
+    );
+
+    expect(result.status).toBe("PENDING");
+    expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
+    expect(mockSqsSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows an architect a URL ref (no AWS identity is used)", async () => {
+    asArchitect();
+
+    const result = await proposeAgentManifestTier3(URL_REF, architectEvent);
+
+    expect(result.status).toBe("PENDING");
+    expect(mockSqsSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows an admin an ARN ref with no discovery role", async () => {
+    asAdmin();
+
+    const result = await proposeAgentManifestTier3(ARN, adminEvent);
+
+    expect(result.status).toBe("PENDING");
+    expect(mockDescribe).toHaveBeenCalledTimes(1);
+    expect(mockSqsSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("is enforced on the GraphQL dispatch path as well", async () => {
+    asArchitect();
+
+    await expect(
+      handler({
+        info: { fieldName: "proposeAgentManifestTier3" },
+        arguments: { ref: ARN },
+        identity: { sub: "arch-1" },
+      }),
+    ).rejects.toThrow(/requires the admin role/i);
+
+    expect(mockSqsSend).not.toHaveBeenCalled();
+  });
+
+  it("still refuses a developer before the platform-identity check", async () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(false);
+
+    await expect(
+      proposeAgentManifestTier3(ARN, developerEvent),
+    ).rejects.toThrow(/requires the admin or architect role/i);
   });
 });
 

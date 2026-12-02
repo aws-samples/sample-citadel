@@ -725,12 +725,12 @@ export const handler = async (
         const discoveryRoleArn = asNonEmptyString(
           event.arguments?.discoveryRoleArn,
         );
-        // An ARN ref is described through AWS APIs; without a cross-account
-        // role that is the platform identity, so admin only. A URL ref makes
-        // no AWS call.
-        if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
-          requireAdminForPlatformIdentity(event, "describeAgentCandidate");
-        }
+        requireAdminForSameAccountDescribe(
+          event,
+          ref,
+          discoveryRoleArn,
+          "describeAgentCandidate",
+        );
         // CIT-478: the id presented is the organisation's, never the client's.
         const discoveryExternalId = await resolveDiscoveryExternalId(
           event,
@@ -888,6 +888,23 @@ function requireAdminForPlatformIdentity(
   throw new Error(
     `Unauthorized: ${action} in same-account mode runs under the platform identity and requires the admin role; supply a cross-account role (roleArn and externalId) instead`,
   );
+}
+
+/**
+ * Gate for every path that DESCRIBES a candidate ({@link describeAgentCandidate}
+ * and the Tier-3 proposal that reuses it). An ARN ref is described through AWS
+ * APIs; without a cross-account role that is the platform identity, so admin
+ * only. A URL ref makes no AWS call.
+ */
+function requireAdminForSameAccountDescribe(
+  event: ImportAgentEvent,
+  ref: string,
+  discoveryRoleArn: string | undefined,
+  action: string,
+): void {
+  if (ref.startsWith("arn:") && isSameAccountRole(discoveryRoleArn)) {
+    requireAdminForPlatformIdentity(event, action);
+  }
 }
 
 /** Maps an internal (origin-nested) {@link AgentCandidate} to the flat GraphQL shape. */
@@ -2792,7 +2809,9 @@ async function sendManifestProposalToFabricator(
  * record and NEVER enqueues/logs a secret VALUE.
  *
  * Authorization mirrors the discovery/attest gate: only `admin` or `architect`
- * may propose (it inspects the customer's account via the describe path). For a
+ * may propose (it inspects the customer's account via the describe path). A
+ * same-account ARN ref (no cross-account `discoveryRoleArn`) is described under
+ * the platform identity and is admin only (CIT-479). For a
  * CROSS-ACCOUNT candidate, supply `discoveryRoleArn`: a READ-ONLY role in the
  * TARGET account assumed for the signal-gathering describe, presenting the
  * caller organisation's minted external id (CIT-478). A client-supplied
@@ -2818,6 +2837,16 @@ export async function proposeAgentManifestTier3(
       "proposeAgentManifestTier3: ref is required",
     );
   }
+
+  // 1b. CIT-479: the describe below runs under this Lambda's identity unless a
+  //     cross-account role is supplied, so a same-account ARN is admin only,
+  //     the same gate the describeAgentCandidate dispatcher case applies.
+  requireAdminForSameAccountDescribe(
+    event,
+    ref,
+    discoveryRoleArn,
+    "proposeAgentManifestTier3",
+  );
 
   // 2. Gather SECRET-FREE signals by REUSING the describe path. describe()
   //    returns a capability descriptor (no secret VALUES); for a CROSS-ACCOUNT
