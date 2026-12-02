@@ -60,11 +60,13 @@ export async function storeCredentials(
   // Write-path URL validation: reject private-network URLs at storage time
   // (belt-and-suspenders with the runtime SSRF gate in connection-tester).
   // Only validates values that look like URLs (start with http:// or https://).
+  //
+  // Each URL is validated from the source it is persisted from: the configured
+  // URL (`config`) always, and a `credentials` URL only when the connector
+  // stores that field in the secret. A URL that is never persisted (for
+  // example a serverUrl in `credentials`) must not stand in for the one that is.
   const urlFields = ["baseUrl", "instanceUrl", "serverUrl", "discoveryUrl"];
-  for (const field of urlFields) {
-    const value =
-      (credentials as Record<string, unknown>)[field] ??
-      (config as Record<string, unknown>)[field];
+  const validateUrl = (field: string, value: unknown): void => {
     if (
       typeof value === "string" &&
       value.length > 0 &&
@@ -81,6 +83,12 @@ export async function storeCredentials(
           `Invalid endpoint for ${field}: ${err instanceof UrlRejectedError ? "Invalid endpoint" : (err as Error).message}`,
         );
       }
+    }
+  };
+  for (const field of urlFields) {
+    validateUrl(field, config[field]);
+    if (spec.authentication.fields.includes(field)) {
+      validateUrl(field, credentials[field]);
     }
   }
 
