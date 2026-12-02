@@ -390,9 +390,11 @@ function getDocClient(): DynamoDBDocumentClient {
 // directly throws (the SDK rejects non-recordIds), so the approval check
 // must follow this fallback rather than treating a lookup failure as
 // "not found -> skip".
-export async function getLegacyAgentRow(
-  agentId: string,
-): Promise<{ state: string; registryStatus?: string } | null> {
+export async function getLegacyAgentRow(agentId: string): Promise<{
+  state: string;
+  registryStatus?: string;
+  orgId?: string;
+} | null> {
   if (!AGENT_CONFIG_TABLE) return null;
   try {
     const result = await getDocClient().send(
@@ -405,6 +407,9 @@ export async function getLegacyAgentRow(
     return {
       state: result.Item.state || "active",
       registryStatus: result.Item[REGISTRY_STATUS_FIELD],
+      // Kept distinct when absent so tenant checks can fail closed.
+      orgId:
+        typeof result.Item.orgId === "string" ? result.Item.orgId : undefined,
     };
   } catch (err) {
     // Class 1 (fail-open guard): app-publish-handler skips the approval
@@ -1198,6 +1203,100 @@ function readRawManifestOrgId(record: RegistryRecord): string | undefined {
     return undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The organisation an app belongs to, read the way `projectAgentApp` projects
+ * it (manifest first, then the descriptor). `undefined` when neither carries
+ * a non-empty string, so callers can fail closed.
+ */
+function readAppOrgId(record: RegistryRecord): string | undefined {
+  const orgId = readManifest(record).orgId ?? parseDescriptor(record).orgId;
+  return typeof orgId === "string" && orgId.length > 0 ? orgId : undefined;
+}
+
+/**
+ * Binding guard shared by `addAppComponent` (agent) and `updateAgentBinding`
+ * (CIT-486). Runs inside `commitManifestMutation`'s plan, so it sees the app
+ * record read under the lock. The bound record must:
+ *
+ *   - be readable: a missing record, a lookup error other than not-found, or
+ *     a legacy row without an orgId all FAIL CLOSED;
+ *   - be of kind `agent` (not an app or tool);
+ *   - belong to the app's organisation or to the explicit `ALL_ORGS`
+ *     system-shared sentinel. A record with no orgId is neither.
+ *
+ * A legacy agent that lives only in the DynamoDB agents table has no Registry
+ * record (finding 8304fa1b); it is checked against its row's orgId instead.
+ * Cross-org and unknown ids answer with the same not-found message, so the
+ * mutation cannot be used to probe which agent ids exist in other tenants.
+ */
+async function assertAgentBindableToApp(
+  agentId: unknown,
+  appRecord: RegistryRecord,
+): Promise<void> {
+  const NOT_FOUND = "Agent not found in registry or legacy catalog";
+  if (typeof agentId !== "string" || agentId.length === 0) {
+    throw new Error("ValidationError: agentId is required");
+  }
+  const appOrgId = readAppOrgId(appRecord);
+  if (!appOrgId) {
+    console.error("assertAgentBindableToApp: app has no organisation", {
+      appId: appRecord.recordId,
+    });
+    throw new Error("ValidationError: the app's organisation is unknown");
+  }
+  const allowed = (agentOrgId: string | undefined): boolean =>
+    agentOrgId === appOrgId || isSystemOrg(agentOrgId);
+
+  const registry = getRegistryService();
+  let agentRecord: RegistryRecord | null = null;
+  try {
+    const targetRecordId = await registry.resolveRecordId("agent", agentId);
+    agentRecord = await registry.getResource("agent", targetRecordId);
+  } catch (err) {
+    if (err instanceof TypeMismatchError) {
+      throw new Error("ValidationError: only agents can be bound to an app");
+    }
+    if (err instanceof RecordResolutionTimeoutError) {
+      throw err;
+    }
+    if (!(err instanceof Error && /not found/i.test(err.message))) {
+      console.error("assertAgentBindableToApp: agent lookup failed", {
+        appId: appRecord.recordId,
+        agentId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw new Error("Agent could not be verified");
+    }
+  }
+
+  if (agentRecord) {
+    if (resolveKind(agentRecord) !== "agent") {
+      throw new Error("ValidationError: only agents can be bound to an app");
+    }
+    if (!allowed(readRawManifestOrgId(agentRecord))) {
+      console.warn("assertAgentBindableToApp: agent outside the app's org", {
+        appId: appRecord.recordId,
+        agentId,
+      });
+      throw new Error(NOT_FOUND);
+    }
+    return;
+  }
+
+  // No Registry record: only a legacy agents-table row can satisfy the bind.
+  // getLegacyAgentRow rethrows SDK/IAM errors, so a failed read fails closed.
+  const legacyRow = await getLegacyAgentRow(agentId);
+  if (!legacyRow || !allowed(legacyRow.orgId)) {
+    if (legacyRow) {
+      console.warn("assertAgentBindableToApp: legacy agent outside the org", {
+        appId: appRecord.recordId,
+        agentId,
+      });
+    }
+    throw new Error(NOT_FOUND);
   }
 }
 
@@ -2733,26 +2832,10 @@ export async function updateAgentBinding(
     appId: input.appId,
     access: event !== undefined ? { event, role: "editor" } : undefined,
     plan: async (record) => {
-      // Guard 2: bound agent must actually be an agent record, not an app/tool.
-      let agentRecord: RegistryRecord | null = null;
-      try {
-        const targetRecordId = await getRegistryService().resolveRecordId(
-          "agent",
-          input.agentId,
-        );
-        agentRecord = await getRegistryService().getResource(
-          "agent",
-          targetRecordId,
-        );
-      } catch {
-        // Resolution failure — fall through; the kind check below handles it
-        // gracefully (null agentRecord → agentKind defaults to 'agent' from
-        // resolveKind(null), which is permissive for legacy/unresolvable agents).
-      }
-      const agentKind = resolveKind(agentRecord);
-      if (agentKind !== "agent") {
-        throw new Error("ValidationError: only agents can be bound to an app");
-      }
+      // Guard 2 (CIT-486): the bound record must be readable, be an agent
+      // (not an app/tool) and belong to the app's organisation or ALL_ORGS.
+      // Checked against the app record read under the lock; fails closed.
+      await assertAgentBindableToApp(input.agentId, record);
 
       const manifest = readManifest(record);
       const bindings = manifest.agentBindings || [];
@@ -2948,6 +3031,8 @@ export async function addAppComponent(
 
         switch (component.type.toLowerCase()) {
           case "agent": {
+            // CIT-486: same guard as updateAgentBinding, under the same lock.
+            await assertAgentBindableToApp(data.agentId, record);
             // Creation-path catalog validation: a non-empty modelOverride supplied
             // at bind time must reference an enabled catalog model before we
             // persist. Absent/empty override → no validation (grandfathered; mirrors

@@ -147,7 +147,21 @@ function seedApp(): void {
     description: "agent",
     status: "APPROVED",
     customDescriptorContent: JSON.stringify({
+      // Registry agent records carry their tenant at the descriptor's top
+      // level (see readRawManifestOrgId); the binding org guard reads it.
+      orgId: APP_ORG,
       manifest: { orgId: APP_ORG },
+      state: "active",
+    }),
+  });
+  // A second same-org agent, bound by the addAppComponent (agent) case.
+  seedMockRegistry("agent", "agent-2", {
+    name: "Second Agent",
+    description: "agent",
+    status: "APPROVED",
+    customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
+      orgId: APP_ORG,
       state: "active",
     }),
   });

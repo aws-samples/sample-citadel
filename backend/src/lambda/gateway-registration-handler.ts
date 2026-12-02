@@ -54,6 +54,7 @@ import {
   buildSmithyTargetPayload,
   buildMCPServerTargetPayload,
   deprovisionCredentialProvider,
+  validateMcpServerUrl,
 } from "../utils/gateway-target-manager";
 import {
   annotateFromCarried,
@@ -363,6 +364,24 @@ async function registerMcpServer(detail: IntegrationEvent): Promise<void> {
     throw new Error(
       `Integration not found for connect: ${detail.integrationId}`,
     );
+  }
+
+  // Refuse a non-public serverUrl before any secret is read or a target is
+  // created. Only integration.config is consulted; a serverUrl carried in the
+  // stored credentials is never used.
+  try {
+    validateMcpServerUrl(integration.config);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(msg, { integrationId: detail.integrationId });
+    await updateIntegrationStatus(
+      detail.integrationId,
+      "CONNECTION_FAILED",
+      false,
+      undefined,
+      msg,
+    );
+    throw error;
   }
 
   const credentialProviderArn =

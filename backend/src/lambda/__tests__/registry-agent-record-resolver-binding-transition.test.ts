@@ -158,6 +158,7 @@ function activeAgentRecord(recordId: string) {
     customDescriptorContent: JSON.stringify({
       state: "active",
       citadelKind: "agent",
+      orgId: "org-1",
     }),
   };
 }
@@ -170,6 +171,7 @@ function inactiveAgentRecord(recordId: string) {
     customDescriptorContent: JSON.stringify({
       state: "draft",
       citadelKind: "agent",
+      orgId: "org-1",
     }),
   };
 }
@@ -391,7 +393,9 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
         TableName: "citadel-agents-test",
         Key: { agentId: AGENT_NAME },
       })
-      .resolves({ Item: { agentId: AGENT_NAME, state: "active" } });
+      .resolves({
+        Item: { agentId: AGENT_NAME, state: "active", orgId: "org-1" },
+      });
     resolveRecordIdMock
       .mockRejectedValueOnce(
         new Error(`Registry record not found for agent: ${AGENT_NAME}`),
@@ -442,7 +446,9 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
         TableName: "citadel-agents-test",
         Key: { agentId: AGENT_NAME },
       })
-      .resolves({ Item: { agentId: AGENT_NAME, state: "inactive" } });
+      .resolves({
+        Item: { agentId: AGENT_NAME, state: "inactive", orgId: "org-1" },
+      });
     resolveRecordIdMock
       .mockRejectedValueOnce(
         new Error(`Registry record not found for agent: ${AGENT_NAME}`),
@@ -490,16 +496,14 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       "../../services/registry-service",
     );
     seedAppWithBinding(AGENT_NAME);
-    // Kind guard gets a regular rejection (caught, falls through).
-    // READY gate gets the timeout error (propagated as-is).
+    // The org/kind guard resolves the agent normally (same-org agent record).
+    // The READY gate then gets the timeout error (propagated as-is).
     resolveRecordIdMock
-      .mockRejectedValueOnce(
-        new Error(`Registry record not found for agent: ${AGENT_NAME}`),
-      )
+      .mockResolvedValueOnce(AGENT_RECORD_ID)
       .mockRejectedValueOnce(
         new RecordResolutionTimeoutError("agent", AGENT_NAME),
       );
-    getResourceMock.mockResolvedValueOnce({
+    const appRecordWithBinding = {
       recordId: APP_RECORD_ID,
       name: "Test App",
       status: "DRAFT",
@@ -515,6 +519,11 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
           ],
         },
       }),
+    };
+
+    getResourceMock.mockImplementation(async (_type: string, id: string) => {
+      if (id === AGENT_RECORD_ID) return activeAgentRecord(AGENT_RECORD_ID);
+      return appRecordWithBinding;
     });
 
     await expect(
@@ -528,11 +537,12 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
         }),
       ),
     ).rejects.toBeInstanceOf(RecordResolutionTimeoutError);
-    // The agent getResource path must not be reached when resolution timed out.
+    // Only the org guard's lookup reaches the agent record; the READY gate's
+    // lookup is never reached when resolution timed out.
     const agentLookups = getResourceMock.mock.calls.filter(
       ([type, id]) => type === "agent" && id !== APP_RECORD_ID,
     );
-    expect(agentLookups).toHaveLength(0);
+    expect(agentLookups).toHaveLength(1);
   });
 
   test("surfaces the activation-gate error when getResource throws TypeMismatchError on the resolved agent", async () => {
@@ -542,6 +552,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
     // rather than a raw SDK validation error.
     seedAppWithBinding(AGENT_NAME);
     resolveRecordIdMock.mockResolvedValue(AGENT_RECORD_ID);
+    let agentReads = 0;
     getResourceMock.mockImplementation(async (_type: string, id: string) => {
       if (id === APP_RECORD_ID)
         return {
@@ -561,7 +572,10 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
             },
           }),
         };
-      // Agent lookup: always throws TypeMismatchError
+      // Agent lookups: the org guard's read succeeds, then the READY gate's
+      // read throws TypeMismatchError.
+      agentReads += 1;
+      if (agentReads === 1) return activeAgentRecord(AGENT_RECORD_ID);
       throw new TypeMismatchError(
         `Record ${id} exists but is not an agent (no manifest)`,
       );
@@ -633,6 +647,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       status: "APPROVED",
       customDescriptorContent: JSON.stringify({
         citadelKind: "agent",
+        orgId: "org-1",
         categories: ["worker"],
         state: "inactive", // stale — never updated by activation
         manifest: { name: "fabricated_agent", tools: [] },
@@ -709,6 +724,7 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
         customDescriptorContent: JSON.stringify({
           state: "active",
           citadelKind: "agent",
+          orgId: "org-1",
         }),
       };
     });
@@ -729,9 +745,9 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
   test("does not invoke resolveRecordId or agent getResource when the transition is not READY", async () => {
     // Updating a binding back to DESIGN (or editing a non-status field) is
     // a pure manifest mutation and must never touch the activation gate.
-    // However, the kind guard (CIT-247) DOES call resolveRecordId/getResource
-    // to verify the bound entity is an agent — that is independent of the
-    // READY gate.
+    // However, the kind/org guard (CIT-247, CIT-486) DOES call
+    // resolveRecordId/getResource to verify the bound entity is an agent of
+    // the app's organisation — that is independent of the READY gate.
     seedAppWithBinding(AGENT_NAME);
     resolveRecordIdMock.mockImplementation(async (_type, id) => id);
     getResourceMock.mockImplementation(async (_type: string, id: string) => {
@@ -753,10 +769,18 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
             },
           }),
         };
-      // Kind guard lookup for AGENT_NAME — return null (legacy agent, no
-      // registry record). resolveKind(null) returns 'agent' (permissive).
+      // Org/kind guard lookup for AGENT_NAME — null (legacy agent, no
+      // registry record); the legacy agents-table row below satisfies it.
       return null;
     });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-agents-test",
+        Key: { agentId: AGENT_NAME },
+      })
+      .resolves({
+        Item: { agentId: AGENT_NAME, state: "active", orgId: "org-1" },
+      });
 
     await invokeHandler(
       makeEvent("updateAgentBinding", {
@@ -768,8 +792,8 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       }),
     );
 
-    // The kind guard calls resolveRecordId, but the READY gate does NOT.
-    // Verify resolveRecordId was called exactly once (by the kind guard).
+    // The guard calls resolveRecordId, but the READY gate does NOT.
+    // Verify resolveRecordId was called exactly once (by the guard).
     expect(resolveRecordIdMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -822,29 +846,34 @@ describe("updateAgentBinding — modelOverride catalog validation", () => {
   // Seeds the app lookup (getResource call #1) with a single agent binding
   // that optionally already carries a stored modelOverride.
   function seedApp(existingModelOverride?: string) {
-    getResourceMock.mockResolvedValueOnce({
-      recordId: APP_RECORD_ID,
-      name: "Test App",
-      status: "DRAFT",
-      customDescriptorContent: JSON.stringify({
-        appId: APP_RECORD_ID,
-        manifest: {
-          orgId: "org-1",
-          createdBy: "user-123",
-          version: 1,
-          status: "DRAFT",
-          agentBindings: [
-            {
-              agentId: AGENT_RECORD_ID,
-              status: "DESIGN",
-              addedAt: "t",
-              ...(existingModelOverride !== undefined && {
-                modelOverride: existingModelOverride,
-              }),
-            },
-          ],
-        },
-      }),
+    // The bound agent is read by the org guard, so it must resolve too.
+    resolveRecordIdMock.mockImplementation(async (_type, id) => id);
+    getResourceMock.mockImplementation(async (_type: string, id: string) => {
+      if (id === AGENT_RECORD_ID) return activeAgentRecord(AGENT_RECORD_ID);
+      return {
+        recordId: APP_RECORD_ID,
+        name: "Test App",
+        status: "DRAFT",
+        customDescriptorContent: JSON.stringify({
+          appId: APP_RECORD_ID,
+          manifest: {
+            orgId: "org-1",
+            createdBy: "user-123",
+            version: 1,
+            status: "DRAFT",
+            agentBindings: [
+              {
+                agentId: AGENT_RECORD_ID,
+                status: "DESIGN",
+                addedAt: "t",
+                ...(existingModelOverride !== undefined && {
+                  modelOverride: existingModelOverride,
+                }),
+              },
+            ],
+          },
+        }),
+      };
     });
   }
 
