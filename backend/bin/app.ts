@@ -309,6 +309,12 @@ const arbiterStack = new ArbiterStack(app, `citadel-arbiter-${environment}`, {
   // agentReleasesTable/environmentReleasePointersTable prop doc comment).
   agentReleasesTable: backendStack.agentReleasesTable,
   environmentReleasePointersTable: backendStack.environmentReleasePointersTable,
+  // Per-organisation enforcement mode (CIT-217 slice 2): the worker, step
+  // runner and supervisor read an organisation's override from its row at
+  // dispatch. ArbiterStack grants GetItem only, restricted to five
+  // attributes so the `externalId` of EXTERNAL_ID# rows stays unreadable.
+  // BackendStack is instantiated first, so a construct reference is safe.
+  organisationTable: backendStack.organisationTable,
   // Smoke echo fixture invoke grant (board task 10c3bf48 Slice 2
   // follow-up): the seeded tool declares credentialMode: 'none', so the
   // worker invokes SmokeEchoLambdaFunction under its own execution role

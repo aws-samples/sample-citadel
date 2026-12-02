@@ -126,8 +126,10 @@ def constitution_denied_result(
     }
 
 
-def _default_load_state(registry_id: str | None = None):
+def _default_load_state(registry_id: str | None = None, org_id: str | None = None):
     from governance.hierarchy import load_governance_state
+    if org_id:
+        return load_governance_state(registry_id=registry_id, org_id=org_id)
     return load_governance_state(registry_id=registry_id)
 
 
@@ -149,6 +151,7 @@ def prepare_governance_snapshot(
     *,
     execution_id: str,
     registry_id: str | None = None,
+    org_id: str | None = None,
     load_state_fn: Callable[..., Any] | None = None,
     execution_lookup_fn: Callable[[str], dict | None] | None = None,
     directory: str | None = None,
@@ -156,11 +159,22 @@ def prepare_governance_snapshot(
     """Parent side: load the gate's read-only evidence with the worker's own
     credentials and write it to a private (0600) file for the subprocess.
 
+    ``org_id`` is the execution's organisation, resolved by the parent before
+    this call (CIT-217 slice 2). The state in the snapshot carries that org's
+    effective enforcement mode (the stricter of the deployment mode and the
+    org override) and cutoff, so the subprocess, which holds no credentials,
+    never resolves either itself. An unresolved org (``None`` or empty) is
+    loaded without an org and carries the deployment values.
+
     Returns the file path, or None when any read fails (logged). None leaves
     the subprocess to read live, which fails closed if it lacks access.
     """
     try:
-        state = (load_state_fn or _default_load_state)(registry_id=registry_id)
+        load_state = load_state_fn or _default_load_state
+        state_kwargs: dict[str, Any] = {'registry_id': registry_id}
+        if org_id:
+            state_kwargs['org_id'] = org_id
+        state = load_state(**state_kwargs)
         item = (execution_lookup_fn or _default_execution_lookup)(execution_id)
     except Exception:  # noqa: BLE001 — subprocess falls back to a live (fail-closed) read
         logger.error(
@@ -172,7 +186,7 @@ def prepare_governance_snapshot(
         prefix='citadel-governance-', suffix='.pkl', dir=directory,
     )
     try:
-        payload = pickle.dumps({'state': state, 'execution': item})
+        payload = pickle.dumps({'state': state, 'execution': item, 'org_id': org_id or None})
         with os.fdopen(fd, 'wb') as fh:
             fh.write(payload)
     except Exception:  # noqa: BLE001

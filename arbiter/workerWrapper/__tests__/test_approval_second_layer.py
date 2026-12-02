@@ -244,3 +244,98 @@ class TestSupervisorTaskPathSecondLayer:
                     index.process_event(dict(SUPERVISOR_MESSAGE), {})
 
         mock_run.assert_called_once()
+
+
+def _org_aware_state(**_ignored):
+    """Deployment shadow; organisation 'acme' is tightened to strict."""
+    def _load(registry_id=None, org_id=None, **_kw):
+        return _make_state('strict' if org_id == 'acme' else 'shadow')
+    return _load
+
+
+class TestPerOrganisationMode:
+    """CIT-217 slice 2: the second layer decides with the org's effective mode."""
+
+    def _run_node(self, execution_org):
+        mock_result = MagicMock(returncode=0, stdout=json.dumps({'response': 'done'}), stderr='')
+        mock_events = MagicMock()
+        mock_events.put_events.return_value = {'FailedEntryCount': 0}
+        load = MagicMock(side_effect=_org_aware_state())
+
+        with patch.dict('os.environ', _NODE_ENV):
+            with patch('boto3.resource'), patch('boto3.client', return_value=mock_events):
+                index = _fresh_index()
+                with patch.object(index, 'load_governance_state', load), \
+                     patch.object(index, '_resolve_execution_org_id',
+                                  return_value=execution_org), \
+                     patch.object(index, 'load_config_from_dynamodb',
+                                  return_value={
+                                      'config': {'filename': 'agent.py', 'credentialMode': 'none'},
+                                      'registryStatus': 'REJECTED',
+                                      'orgId': 'acme',
+                                  }), \
+                     patch.object(index, 'get_scoped_credentials', return_value=None), \
+                     patch.object(index, 'load_file_from_s3_into_tmp'), \
+                     patch_subprocess_run(return_value=mock_result):
+                    index.process_event(dict(NODE_MESSAGE), {})
+
+        return load, json.loads(mock_events.put_events.call_args.kwargs['Entries'][0]['Detail']), \
+            mock_events.put_events.call_args.kwargs['Entries'][0]['DetailType']
+
+    def test_org_strict_over_shadow_deployment_refuses_the_node(self):
+        load, detail, detail_type = self._run_node('acme')
+
+        assert detail_type == 'workflow.node.failed'
+        assert detail['error'] == 'RecordNotApprovedError'
+        assert any(c.kwargs.get('org_id') == 'acme' for c in load.call_args_list)
+
+    def test_unresolved_org_uses_the_deployment_mode(self):
+        load, _detail, detail_type = self._run_node('')
+
+        assert detail_type == 'workflow.node.completed'
+        assert all('org_id' not in c.kwargs for c in load.call_args_list)
+
+    def test_supervisor_task_path_passes_the_dispatch_orgs_id(self):
+        load = MagicMock(side_effect=_org_aware_state())
+        message = dict(SUPERVISOR_MESSAGE, orgId='acme')
+
+        with patch.dict('os.environ', _NODE_ENV):
+            with patch('boto3.resource'), patch('boto3.client'):
+                index = _fresh_index()
+                with patch.object(index, 'load_governance_state', load), \
+                     patch.object(index, 'load_config_from_dynamodb',
+                                  return_value={
+                                      'config': {'filename': 'agent.py', 'tools': []},
+                                      'registryStatus': 'REJECTED',
+                                      'orgId': 'acme',
+                                  }), \
+                     patch.object(index, 'get_scoped_credentials', return_value=None), \
+                     patch.object(index, 'load_file_from_s3_into_tmp'), \
+                     patch.object(index, 'run_agent_in_subprocess') as mock_run:
+                    with pytest.raises(index.RecordNotApprovedError):
+                        index.process_event(message, {})
+
+        mock_run.assert_not_called()
+        assert load.call_args.kwargs.get('org_id') == 'acme'
+
+    def test_supervisor_task_path_without_an_org_uses_the_deployment_mode(self):
+        load = MagicMock(side_effect=_org_aware_state())
+
+        with patch.dict('os.environ', _NODE_ENV):
+            with patch('boto3.resource'), patch('boto3.client'):
+                index = _fresh_index()
+                with patch.object(index, 'load_governance_state', load), \
+                     patch.object(index, 'load_config_from_dynamodb',
+                                  return_value={
+                                      'config': {'filename': 'agent.py', 'tools': [], 'credentialMode': 'none'},
+                                      'registryStatus': 'REJECTED',
+                                      'orgId': 'acme',
+                                  }), \
+                     patch.object(index, 'get_scoped_credentials', return_value=None), \
+                     patch.object(index, 'load_file_from_s3_into_tmp'), \
+                     patch.object(index, 'run_agent_in_subprocess', return_value='ok') as mock_run, \
+                     patch.object(index, 'post_task_complete'):
+                    index.process_event(dict(SUPERVISOR_MESSAGE), {})
+
+        mock_run.assert_called_once()
+        assert 'org_id' not in load.call_args.kwargs

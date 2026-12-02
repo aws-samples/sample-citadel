@@ -375,6 +375,12 @@ const TARGETS: Target[] = [
       ENVIRONMENT: "governance mode SSM path; role has no ssm grant",
       RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
+      // hierarchy.py reads an org's enforcement override only when
+      // ORGANIZATIONS_TABLE is set; the watchdog role has no grant on the
+      // organisation table, so it applies the deployment values (its mode
+      // already resolves fail-closed to strict without ENVIRONMENT).
+      ORGANIZATIONS_TABLE:
+        "per-org enforcement override read; role has no grant",
     },
   },
 ];
@@ -429,6 +435,14 @@ function synthArbiterStack(environment: string): Template {
     `citadel-agent-releases-${environment}`,
     "agentId",
   );
+  // CIT-217 slice 2: hierarchy.py reads ORGANIZATIONS_TABLE to resolve a
+  // per-organisation enforcement override, so every function that loads it
+  // must carry the env var.
+  const organisationTable = mkTable(
+    "OrganisationTable",
+    `citadel-organisations-${environment}`,
+    "orgId",
+  );
   const environmentReleasePointersTable = mkTable(
     "EnvironmentReleasePointersTable",
     `citadel-environment-release-pointers-${environment}`,
@@ -464,6 +478,7 @@ function synthArbiterStack(environment: string): Template {
     appsTable,
     agentReleasesTable,
     environmentReleasePointersTable,
+    organisationTable,
   });
   return Template.fromStack(stack);
 }

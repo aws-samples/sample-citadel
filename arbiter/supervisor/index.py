@@ -938,7 +938,15 @@ def governed_process_agent_call(
 
     # 1. Load governance state (with app-scoped filter per D2). Carries the
     #    persisted enforcement mode alongside the four authority tables.
-    state = load_governance_state(registry_id=app_id)
+    #    ``orgId`` is the orchestration row's server-derived organisation
+    #    (CIT-217 slice 2): the mode is then the stricter of the deployment
+    #    mode and that organisation's override. An orchestration without one
+    #    uses the deployment mode.
+    dispatch_org_id = orchestration.get('orgId')
+    if isinstance(dispatch_org_id, str) and dispatch_org_id:
+        state = load_governance_state(registry_id=app_id, org_id=dispatch_org_id)
+    else:
+        state = load_governance_state(registry_id=app_id)
     enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
 
     # 2. Build DispatchRequest. The orchestration dict uses

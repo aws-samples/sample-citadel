@@ -1,5 +1,5 @@
 {
-  "$comment": "Shared parity fixture for the per-organisation governance enforcement mode. Consumed by backend/test/governance-org-mode-parity.test.ts (TypeScript: effectiveEnforcementMode / effectiveGrandfatheringCutoff in backend/src/utils/governance-flag.ts) and arbiter/governance/__tests__/test_hierarchy_org_mode.py (Python: effective_enforcement_mode / effective_grandfathering_cutoff in arbiter/governance/hierarchy.py). Both runtimes must agree on every row. Mode order: permissive < shadow < strict; the org override can only tighten the deployment mode. Cutoff: the earliest non-null of the deployment and org cutoffs; an unresolved deployment cutoff stays unresolved (fail closed); an empty string counts as null.",
+  "$comment": "Shared parity fixture for the per-organisation governance enforcement mode. Consumed by backend/test/governance-org-mode-parity.test.ts (TypeScript: effectiveEnforcementMode / effectiveGrandfatheringCutoff in backend/src/utils/governance-flag.ts) and arbiter/governance/__tests__/test_hierarchy_org_mode.py (Python: effective_enforcement_mode / effective_grandfathering_cutoff in arbiter/governance/hierarchy.py). Both runtimes must agree on every row. Mode order: permissive < shadow < strict; the org override can only tighten the deployment mode. Cutoff: the earliest non-null of the deployment and org cutoffs; an unresolved deployment cutoff stays unresolved (fail closed); an empty string counts as null. The orgRows section pins how an organisation's DynamoDB rows (NAME# reservation, then the org row) are read into an override: it is consumed by the TypeScript loadOrgOverrideByName path and by the Python reader _load_org_override. The effective section pins the end-to-end result (deployment value + org row -> effective mode and cutoff) for both runtimes.",
   "unresolvedCutoff": "__EFFECTIVE_AT_UNRESOLVED__",
   "modes": [
     { "deployment": "permissive", "orgOverride": "permissive", "expected": "permissive" },
@@ -30,5 +30,142 @@
     { "deployment": "__EFFECTIVE_AT_UNRESOLVED__", "org": null, "expected": "__EFFECTIVE_AT_UNRESOLVED__" },
     { "deployment": "2026-05-15T00:00:00Z", "org": "not-a-date", "expected": "2026-05-15T00:00:00Z" },
     { "deployment": null, "org": "not-a-date", "expected": null }
+  ],
+  "orgRows": [
+    {
+      "name": "valid row with mode and cutoff",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "strict", "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": "strict",
+      "expectedCutoff": "2026-06-01T00:00:00Z"
+    },
+    {
+      "name": "shadow override without a cutoff",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "shadow" },
+      "expectedMode": "shadow",
+      "expectedCutoff": null
+    },
+    {
+      "name": "bogus mode is dropped but a valid cutoff is kept",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "STRICT", "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": null,
+      "expectedCutoff": "2026-06-01T00:00:00Z"
+    },
+    {
+      "name": "malformed cutoff is dropped but a valid mode is kept",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "shadow", "enforcementEffectiveAt": "not-a-date" },
+      "expectedMode": "shadow",
+      "expectedCutoff": null
+    },
+    {
+      "name": "row without override attributes",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1" },
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "row carrying an itemType is not an organisation row",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "itemType": "tombstone", "enforcementMode": "strict" },
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "tombstoned name reservation",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_tombstone", "reservedOrgId": "org-uuid-1" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "strict" },
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "reservation with an empty reservedOrgId",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "" },
+      "row": { "orgId": "org-uuid-1", "enforcementMode": "strict" },
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "reservation with a non-string reservedOrgId",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": 7 },
+      "row": null,
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "unknown name (no reservation row)",
+      "reservation": null,
+      "row": null,
+      "expectedMode": null,
+      "expectedCutoff": null
+    },
+    {
+      "name": "reservation pointing at a missing org row",
+      "reservation": { "orgId": "NAME#acme", "itemType": "name_reservation", "reservedOrgId": "org-uuid-1" },
+      "row": null,
+      "expectedMode": null,
+      "expectedCutoff": null
+    }
+  ],
+  "effective": [
+    {
+      "name": "permissive deployment tightened to strict by the org",
+      "deploymentMode": "permissive",
+      "deploymentCutoff": null,
+      "orgRow": { "enforcementMode": "strict", "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": "strict",
+      "expectedCutoff": "2026-06-01T00:00:00Z"
+    },
+    {
+      "name": "strict deployment is not loosened by a permissive org",
+      "deploymentMode": "strict",
+      "deploymentCutoff": "2026-05-15T00:00:00Z",
+      "orgRow": { "enforcementMode": "permissive", "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": "strict",
+      "expectedCutoff": "2026-05-15T00:00:00Z"
+    },
+    {
+      "name": "an earlier org cutoff wins under a strict deployment",
+      "deploymentMode": "strict",
+      "deploymentCutoff": "2026-06-01T00:00:00Z",
+      "orgRow": { "enforcementEffectiveAt": "2026-05-15T00:00:00Z" },
+      "expectedMode": "strict",
+      "expectedCutoff": "2026-05-15T00:00:00Z"
+    },
+    {
+      "name": "org without an override leaves both deployment values",
+      "deploymentMode": "shadow",
+      "deploymentCutoff": "2026-05-15T00:00:00Z",
+      "orgRow": {},
+      "expectedMode": "shadow",
+      "expectedCutoff": "2026-05-15T00:00:00Z"
+    },
+    {
+      "name": "no deployment cutoff takes the org cutoff",
+      "deploymentMode": "shadow",
+      "deploymentCutoff": null,
+      "orgRow": { "enforcementMode": "shadow", "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": "shadow",
+      "expectedCutoff": "2026-06-01T00:00:00Z"
+    },
+    {
+      "name": "offset forms compare by instant",
+      "deploymentMode": "shadow",
+      "deploymentCutoff": "2026-06-01T00:00:00Z",
+      "orgRow": { "enforcementEffectiveAt": "2026-06-01T00:00:00+02:00" },
+      "expectedMode": "shadow",
+      "expectedCutoff": "2026-06-01T00:00:00+02:00"
+    },
+    {
+      "name": "an unresolved deployment cutoff stays unresolved",
+      "deploymentMode": "shadow",
+      "deploymentCutoff": "__EFFECTIVE_AT_UNRESOLVED__",
+      "orgRow": { "enforcementEffectiveAt": "2026-06-01T00:00:00Z" },
+      "expectedMode": "shadow",
+      "expectedCutoff": "__EFFECTIVE_AT_UNRESOLVED__"
+    }
   ]
 }

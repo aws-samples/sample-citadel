@@ -249,13 +249,14 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 <a id="citadel-governance-mode-unresolved"></a>
 ## citadel-governance-mode-unresolved
 
-**Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error` and `invalid_value` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`. Agents may be blocked unexpectedly.
+**Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error`, `invalid_value` and `org_read_error` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`, or (`org_read_error`) it could not read an organisation's enforcement override and used the last known good override or the deployment mode. Agents may be blocked unexpectedly, or an organisation may be enforced at the deployment mode instead of its own stricter mode.
 
 **First checks.**
 
-1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, or the parameter holds an invalid value.
+1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, the parameter holds an invalid value, or the organisation row could not be read.
 2. Open the `/citadel/governance/enforce/...` SSM parameter for this deployment and confirm it holds one of `permissive`, `shadow`, `strict`.
 3. In the gate reader's Lambda log group (Supervisor or the governance gate functions), search for `GovernanceModeUnresolved` to see the raw error, typically `AccessDeniedException` or `ParameterNotFound`.
+4. For `org_read_error`, confirm `ORGANIZATIONS_TABLE` is set on the worker, step runner and supervisor, and that their roles still hold the attribute-restricted `dynamodb:GetItem` grant on the organisation table (the request must carry a `ProjectionExpression`; a bare GetItem is denied by design so `EXTERNAL_ID#` rows stay unreadable). The step-runner timeout watchdog has no such grant and always applies the deployment values.
 
 **Likely causes.**
 
@@ -263,6 +264,9 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 - The reader's IAM grant on the parameter or its KMS key was removed.
 - A deploy shipped without the `ENVIRONMENT` variable on the reader.
 - SSM throttling under a burst of gate evaluations.
+- The organisation-table grant or `ORGANIZATIONS_TABLE` env was removed, or the Python code deployed before the grant did (`org_read_error`).
+
+An organisation's own override reaches a warm Python Lambda up to 5 minutes after it is set (the reader caches it for 300 seconds, longer than the 60 seconds of the TypeScript resolvers). During an organisation-table outage the last override the container read keeps applying.
 
 **Remediation.** Follow [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md), specifically the Supervisor Dispatch Enforcement Mode section for the parameter contract and the Rollback Procedure if the fallback to `strict` is blocking work. Correct the parameter value or restore the IAM grant, then confirm the metric stops incrementing.
 

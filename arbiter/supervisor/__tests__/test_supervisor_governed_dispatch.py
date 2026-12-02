@@ -483,7 +483,65 @@ def test_app_id_is_forwarded_to_load_governance_state(monkeypatch):
             app_id="app-42",
         )
 
-    mock_load.assert_called_once_with(registry_id="app-42")
+    mock_load.assert_called_once_with(registry_id="app-42", org_id="org-test")
+
+
+class TestPerOrganisationMode:
+    """CIT-217 slice 2: the dispatch gate loads state for the orchestration's org."""
+
+    @staticmethod
+    def _org_aware_loader():
+        def _load(registry_id=None, org_id=None, **_kw):
+            return _make_state("strict" if org_id == "org-strict" else "shadow")
+        return MagicMock(side_effect=_load)
+
+    def _dispatch(self, monkeypatch, orchestration, loader):
+        monkeypatch.setattr(supervisor_mod, "_GOVERNANCE_AVAILABLE", True)
+        finding = _make_finding(
+            ArbitrationDecision.DENY, scope_evaluated="u-1", reason="no-coverage",
+        )
+        with patch.object(supervisor_mod, "load_governance_state", loader), \
+             patch.object(supervisor_mod, "GovernanceEngine") as MockEngine, \
+             patch.object(supervisor_mod, "write_finding"), \
+             patch.object(supervisor_mod, "process_agent_call",
+                          return_value={"ok": True}) as mock_dispatch:
+            MockEngine.return_value.evaluate.return_value = finding
+            result = supervisor_mod.governed_process_agent_call(
+                _AGENTS_CONFIG, orchestration, "agent-a", {"x": 1}, "use-1",
+            )
+        return result, mock_dispatch
+
+    def test_org_tightened_to_strict_blocks_under_a_shadow_deployment(self, monkeypatch):
+        loader = self._org_aware_loader()
+
+        result, mock_dispatch = self._dispatch(
+            monkeypatch, {"orchestrationId": "orch-1", "orgId": "org-strict"}, loader,
+        )
+
+        assert result["denied"] is True
+        mock_dispatch.assert_not_called()
+        loader.assert_called_once_with(registry_id=None, org_id="org-strict")
+
+    def test_other_org_keeps_the_deployment_mode(self, monkeypatch):
+        result, mock_dispatch = self._dispatch(
+            monkeypatch, {"orchestrationId": "orch-1", "orgId": "org-other"},
+            self._org_aware_loader(),
+        )
+
+        assert result == {"ok": True}
+        mock_dispatch.assert_called_once()
+
+    @pytest.mark.parametrize("org", [None, "", 7])
+    def test_unresolved_org_uses_the_deployment_mode(self, monkeypatch, org):
+        loader = self._org_aware_loader()
+        orchestration = {"orchestrationId": "orch-1"}
+        if org is not None:
+            orchestration["orgId"] = org
+
+        result, _ = self._dispatch(monkeypatch, orchestration, loader)
+
+        assert result == {"ok": True}
+        loader.assert_called_once_with(registry_id=None)
 
 
 # ---------------------------------------------------------------------------
