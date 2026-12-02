@@ -45,6 +45,7 @@ import {
   type ResolvedOauth2Endpoints,
 } from "./credential-provider-manager";
 import { discoverOAuthEndpoints } from "./oauth-metadata";
+import { emitUrlRefused, parsePublicHttpsUrl } from "./url-safety";
 
 // ────────────────────────────────────────────────────────────────────────
 // Public types
@@ -325,6 +326,38 @@ export function buildSmithyTargetPayload(
 }
 
 /**
+ * Validate the MCP server URL an AgentCore Gateway target will call.
+ *
+ * Reads `serverUrl` from the integration config only (never from credentials
+ * or secrets) and applies the same public-host rules as the other egress
+ * sites: https, no userinfo, allowed port, no private/loopback/link-local/
+ * metadata literal IP, no numeric IP encoding. The returned string is the
+ * caller's value unchanged, so the wire payload is not rewritten.
+ *
+ * @throws {Error} with an opaque message (the rejected URL is not echoed).
+ */
+export function validateMcpServerUrl(
+  config: Record<string, unknown> | null | undefined,
+): string {
+  const serverUrl = config?.serverUrl;
+  if (typeof serverUrl !== "string" || serverUrl.length === 0) {
+    throw new Error("MCP gateway target: config.serverUrl is required");
+  }
+  try {
+    // URL parsing trims surrounding whitespace, so a padded value would pass
+    // the check but reach the gateway with different bytes. Refuse it.
+    if (serverUrl !== serverUrl.trim()) {
+      throw new Error("whitespace");
+    }
+    parsePublicHttpsUrl(serverUrl);
+  } catch {
+    emitUrlRefused("gatewayTarget:mcpServer");
+    throw new Error("MCP gateway target: config.serverUrl is not allowed");
+  }
+  return serverUrl;
+}
+
+/**
  * Build an MCP_SERVER gateway-target payload using a pre-provisioned
  * credential-provider ARN. The caller (P2.A or `createTarget`) is responsible
  * for calling `provisionCredentialProvider` first.
@@ -338,7 +371,9 @@ export function buildSmithyTargetPayload(
 export function buildMCPServerTargetPayload(
   input: BuildTargetPayloadInput,
 ): CreateGatewayTargetCommandInput {
-  const config = input.config ?? {};
+  // serverUrl comes only from the integration config, and is validated here
+  // at target creation so no caller can skip the public-host check.
+  const serverUrl = validateMcpServerUrl(input.config);
 
   // The live AgentCore API accepts { serverUrl } for mcpServer targets, but
   // this SDK version declares a different McpServerTargetConfiguration shape.
@@ -346,7 +381,7 @@ export function buildMCPServerTargetPayload(
   const targetConfiguration = {
     mcp: {
       mcpServer: {
-        serverUrl: config.serverUrl as string,
+        serverUrl,
       },
     },
   } as unknown as CreateGatewayTargetCommandInput["targetConfiguration"];

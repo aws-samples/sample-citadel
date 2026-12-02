@@ -876,6 +876,131 @@ describe("gateway-registration-handler — registerMcpServer (2LO and 3LO)", () 
 });
 
 // ===========================================================================
+// 4b. registerMcpServer — gateway target URL is validated at creation (CIT-484)
+// ===========================================================================
+describe("gateway-registration-handler — registerMcpServer serverUrl validation", () => {
+  const oauthArn =
+    "arn:aws:bedrock-agentcore:us-east-1:123456789012:oauth2-credential-provider/integration-mcp-ssrf-oauth";
+
+  test("private config.serverUrl is refused even when the secret carries a public decoy serverUrl", async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "mcp-ssrf",
+          integrationType: "MCP_SERVER",
+          config: { serverUrl: "https://169.254.169.254/latest/meta-data" },
+          secretArn: SECRET_ARN,
+          credentialProviderArn: oauthArn,
+          credentialProviderType: "OAUTH2",
+        }),
+      ],
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+    secretsMock.on(GetSecretValueCommand).resolves({
+      SecretString: JSON.stringify({
+        grantType: "CLIENT_CREDENTIALS",
+        scopes: ["read:tools"],
+        clientId: "cid",
+        clientSecret: "csec",
+        serverUrl: "https://mcp.example.com",
+      }),
+    });
+
+    await expect(
+      handler(
+        makeEvent("integration.connect.requested", {
+          integrationId: "mcp-ssrf",
+          integrationType: "MCP_SERVER",
+          orgId: "org-1",
+          credentialProviderArn: oauthArn,
+          credentialProviderType: "OAUTH2",
+        }),
+      ),
+    ).rejects.toThrow(/serverUrl/i);
+
+    expect(bedrockMock.commandCalls(CreateGatewayTargetCommand).length).toBe(0);
+    const updates = ddbMock.commandCalls(UpdateCommand);
+    expect(updates.length).toBe(1);
+    const values = updates[0].args[0].input.ExpressionAttributeValues!;
+    expect(values[":status"]).toBe("CONNECTION_FAILED");
+    expect(JSON.stringify(values)).not.toContain("169.254.169.254");
+  });
+
+  test("a private serverUrl in the secret is ignored; the target uses config.serverUrl", async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "mcp-decoy",
+          integrationType: "MCP_SERVER",
+          config: { serverUrl: "https://mcp.example.com" },
+          secretArn: SECRET_ARN,
+          credentialProviderArn: oauthArn,
+          credentialProviderType: "OAUTH2",
+        }),
+      ],
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+    secretsMock.on(GetSecretValueCommand).resolves({
+      SecretString: JSON.stringify({
+        grantType: "CLIENT_CREDENTIALS",
+        scopes: [],
+        clientId: "cid",
+        clientSecret: "csec",
+        serverUrl: "https://10.0.0.5/internal",
+      }),
+    });
+    bedrockMock
+      .on(CreateGatewayTargetCommand)
+      .resolves({ targetId: "tgt-mcp-decoy" });
+
+    await handler(
+      makeEvent("integration.connect.requested", {
+        integrationId: "mcp-decoy",
+        integrationType: "MCP_SERVER",
+        orgId: "org-1",
+        credentialProviderArn: oauthArn,
+        credentialProviderType: "OAUTH2",
+      }),
+    );
+
+    const input = bedrockMock.commandCalls(CreateGatewayTargetCommand)[0]
+      .args[0].input as unknown as CreateTargetInput;
+    expect(input.targetConfiguration.mcp.mcpServer.serverUrl).toBe(
+      "https://mcp.example.com",
+    );
+  });
+
+  test("CUSTOM auth path also refuses a non-public config.serverUrl and marks CONNECTION_FAILED", async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "mcp-custom",
+          integrationType: "MCP_SERVER",
+          config: { serverUrl: "http://mcp.example.com" },
+        }),
+      ],
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+
+    await expect(
+      handler(
+        makeEvent("integration.connect.requested", {
+          integrationId: "mcp-custom",
+          integrationType: "MCP_SERVER",
+          orgId: "org-1",
+        }),
+      ),
+    ).rejects.toThrow(/serverUrl/i);
+
+    expect(bedrockMock.commandCalls(CreateGatewayTargetCommand).length).toBe(0);
+    expect(
+      ddbMock.commandCalls(UpdateCommand)[0].args[0].input
+        .ExpressionAttributeValues![":status"],
+    ).toBe("CONNECTION_FAILED");
+  });
+});
+
+// ===========================================================================
 // 5. handleDisconnect — strict ordering safety
 // ===========================================================================
 describe("gateway-registration-handler — handleDisconnect ordering", () => {

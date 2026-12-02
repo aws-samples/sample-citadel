@@ -466,6 +466,75 @@ describe("Gateway Target Manager - Unit Tests", () => {
       expect(apiKey.credentialPrefix).toBe("Bearer");
     });
 
+    describe("serverUrl public-host validation (CIT-484)", () => {
+      const build = (config: Record<string, unknown> | null | undefined) =>
+        buildMCPServerTargetPayload({ integrationId: "int-ssrf", config });
+
+      test.each([
+        ["loopback literal", "https://127.0.0.1/mcp"],
+        ["cloud metadata literal", "https://169.254.169.254/latest/meta-data"],
+        ["RFC1918 literal", "https://10.0.0.5/mcp"],
+        ["IPv6 loopback", "https://[::1]/mcp"],
+        ["decimal-encoded IPv4", "https://2130706433/mcp"],
+        ["plain http", "http://mcp.example.com"],
+        ["userinfo", "https://user:pw@mcp.example.com"],
+        ["disallowed port", "https://mcp.example.com:6379"],
+        ["not a URL", "not a url"],
+        ["leading whitespace", " https://mcp.example.com"],
+        ["trailing whitespace", "https://mcp.example.com "],
+      ])("rejects %s", (_label, serverUrl) => {
+        expect(() => build({ serverUrl })).toThrow(/serverUrl/i);
+      });
+
+      test.each([
+        ["missing", {}],
+        ["empty string", { serverUrl: "" }],
+        ["number", { serverUrl: 42 }],
+        ["object", { serverUrl: { href: "https://mcp.example.com" } }],
+        ["null config", null],
+        ["undefined config", undefined],
+      ])("rejects a %s serverUrl", (_label, config) => {
+        expect(() =>
+          build(config as Record<string, unknown> | null | undefined),
+        ).toThrow(/serverUrl/i);
+      });
+
+      test("rejection message does not echo the rejected URL", () => {
+        let message = "";
+        try {
+          build({ serverUrl: "https://10.1.2.3/secret-path" });
+        } catch (err) {
+          message = (err as Error).message;
+        }
+        expect(message).toMatch(/serverUrl/i);
+        expect(message).not.toContain("10.1.2.3");
+        expect(message).not.toContain("secret-path");
+      });
+
+      test("accepts a public https URL on 443 and the allowed 8443 port", () => {
+        expect(
+          build({ serverUrl: "https://mcp.example.com:8443/mcp" })
+            .targetConfiguration,
+        ).toEqual({
+          mcp: { mcpServer: { serverUrl: "https://mcp.example.com:8443/mcp" } },
+        });
+      });
+
+      test("reads serverUrl only from config, never from sibling fields", () => {
+        const payload = buildMCPServerTargetPayload({
+          integrationId: "int-ssrf",
+          config: { serverUrl: "https://mcp.example.com" },
+          // Extra, untyped fields a caller might smuggle in must be ignored.
+          ...({
+            credentials: { serverUrl: "https://decoy.example.com" },
+          } as object),
+        });
+        expect(payload.targetConfiguration).toEqual({
+          mcp: { mcpServer: { serverUrl: "https://mcp.example.com" } },
+        });
+      });
+    });
+
     test("OAUTH2 throws when oauthSettings is missing", () => {
       expect(() =>
         buildMCPServerTargetPayload({
