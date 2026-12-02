@@ -2,7 +2,8 @@
  * Org-minted external id on the datastore hops: createDataStore rejects a
  * client-supplied external id, and every cross-account hop (trust policy of
  * citadel-ds-*, customer-role assume) uses the organisation's id. Records
- * created before this keep their stored id until the legacy cutoff.
+ * created before this are refused by default; a future legacy cutoff is an
+ * opt-in grace period during which they keep their stored id.
  */
 
 // ---- Mock setup (same shape as sibling datastore-resolver-create.test.ts) ----
@@ -369,7 +370,24 @@ describe("CIT-406 datastore hops use the organisation's external id", () => {
       );
     });
 
-    it("legacy record before the cutoff: uses the stored id and emits ExternalIdLegacyUsed", async () => {
+    it("legacy record with no cutoff configured: refused by default with a re-attestation message", async () => {
+      installDynamo({
+        bucketName: "b",
+        crossAccountRoleArn: FOREIGN_ROLE,
+        externalId: "legacy-ext",
+      });
+      await expect(
+        handler(makeConnectEvent("existing-ds", {})),
+      ).rejects.toThrow(/re-attest/i);
+      expect(mockPolicyManager.ensureRole).not.toHaveBeenCalled();
+      expect(mockPolicyManager.assumeScopedRole).not.toHaveBeenCalled();
+      expect(
+        metricLines.filter((l) => l.includes("ExternalIdLegacyUsed")),
+      ).toHaveLength(0);
+    });
+
+    it("legacy record during a grace period (future cutoff): uses the stored id and emits ExternalIdLegacyUsed", async () => {
+      process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
       installDynamo({
         bucketName: "b",
         crossAccountRoleArn: FOREIGN_ROLE,

@@ -94,6 +94,9 @@ const bedrockRuntimeCtor = (): jest.Mock =>
 
 beforeEach(() => {
   jest.clearAllMocks();
+  // These tests model a record with no vended credentials and no platform-target
+  // approval. That is refused by default, so opt into the grace period.
+  process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2099-01-01T00:00:00Z";
   mockLambdaSend.mockResolvedValue({
     Payload: enc(JSON.stringify({ output: "lambda-out" })),
   });

@@ -5,8 +5,9 @@
  *   - the hops that read the id (datastore resolver, agent message handler)
  *     get ORGANIZATIONS_TABLE and a READ-ONLY grant on the organisations table
  *     (only the organisation resolver writes it);
- *   - EXTERNAL_ID_LEGACY_CUTOFF is unset by default and comes from the
- *     `externalIdLegacyCutoff` context when given (validated at synth).
+ *   - EXTERNAL_ID_LEGACY_CUTOFF is unset by default (legacy ids refused) and
+ *     comes from the `externalIdLegacyCutoff` context when given, as an
+ *     opt-in grace period (validated at synth).
  */
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
@@ -124,7 +125,7 @@ describe("BackendStack: organisation external id", () => {
     }
   });
 
-  test("the legacy cutoff is unset by default", () => {
+  test("the legacy cutoff is unset by default (legacy ids are refused)", () => {
     for (const handler of [
       "datastore-resolver.handler",
       "agent-message-handler.handler",

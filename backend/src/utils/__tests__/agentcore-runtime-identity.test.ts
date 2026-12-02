@@ -360,7 +360,22 @@ describe("authorizeAgentCoreRuntimeInvoke", () => {
     expect(() => authorize(inv, false)).toThrow(AgentCoreRuntimeIdentityError);
   });
 
-  it("allows a legacy record with the cutoff unset and counts it", () => {
+  it("refuses a legacy record with the cutoff unset (refused by default) and counts nothing", () => {
+    expect(() => authorize(block({ target: arn(CUSTOMER) }), false)).toThrow(
+      AgentCoreRuntimeIdentityError,
+    );
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
+  });
+
+  it("refuses a legacy record with a blank cutoff", () => {
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "  ";
+    expect(() => authorize(block({ target: arn(CUSTOMER) }), false)).toThrow(
+      AgentCoreRuntimeIdentityError,
+    );
+  });
+
+  it("allows a legacy record during a grace period (future cutoff) and counts it", () => {
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
     expect(authorize(block({ target: arn(CUSTOMER) }), false)).toBe("legacy");
     expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
     expect(mockEmitMetrics).toHaveBeenCalledWith(
@@ -376,19 +391,23 @@ describe("authorizeAgentCoreRuntimeInvoke", () => {
     );
   });
 
-  it("allows a legacy record before a future cutoff and counts it", () => {
-    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
-    expect(authorize(block(), false)).toBe("legacy");
-    expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
+  it("refuses a legacy record once the cutoff is in the past", () => {
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2020-01-01T00:00:00Z";
+    expect(() => authorize(block(), false)).toThrow(
+      AgentCoreRuntimeIdentityError,
+    );
   });
 
-  it("treats an unparseable cutoff as unset (a typo must not cut records off)", () => {
+  it("refuses on an unparseable cutoff and warns once", () => {
     const warn = jest
       .spyOn(console, "warn")
       .mockImplementation(() => undefined);
     process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "next tuesday";
-    expect(authorize(block(), false)).toBe("legacy");
-    expect(warn).toHaveBeenCalled();
+    expect(() => authorize(block(), false)).toThrow(
+      AgentCoreRuntimeIdentityError,
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
     warn.mockRestore();
   });
 

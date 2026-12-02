@@ -26,12 +26,13 @@
  * where the call really lands, and the claims must not contradict them.
  *
  * Legacy rule: a record imported before the marker existed carries neither
- * vended credentials nor a marker. It keeps working through the legacy window,
- * with a metric on every use, until the cutoff (ISO date, unset by default) has
- * passed; after that it refuses and points at re-import. One cutoff covers all
- * three protocols: `IMPORT_INVOKE_LEGACY_CUTOFF`, or the CIT-477 name
- * `AGENTCORE_RUNTIME_LEGACY_CUTOFF` when the new one is unset. Same shape as
- * `EXTERNAL_ID_LEGACY_CUTOFF` in `external-id.ts`. A record whose marker is
+ * vended credentials nor a marker. It is REFUSED by default and points at
+ * re-import. An operator can opt into a grace period by setting the cutoff to
+ * a future ISO date; until that date such a record keeps working, with a
+ * metric on every use. Unset, blank, unparseable and past values all refuse.
+ * One cutoff covers all three protocols: `IMPORT_INVOKE_LEGACY_CUTOFF`, or the
+ * CIT-477 name `AGENTCORE_RUNTIME_LEGACY_CUTOFF` when the new one is blank.
+ * Same semantics as `EXTERNAL_ID_LEGACY_CUTOFF` in `external-id.ts`. A record whose marker is
  * present but invalid is tampering, not a legacy record, and is always refused.
  */
 import type { AgentInvocationBlock } from "../services/registry-service";
@@ -392,7 +393,13 @@ export function hasValidPlatformTargetApproval(
 
 // ─── Legacy window ───────────────────────────────────────────
 
-type CutoffState = "unset" | "future" | "past";
+/**
+ * Whether the platform identity may still be used for a record with no vended
+ * credentials and no approval marker. Refused by default: an unset, blank,
+ * unparseable or past cutoff refuses; only a valid future ISO date opens a
+ * grace period. An unparseable value refuses and logs one warning.
+ */
+type CutoffState = "refused" | "grace";
 
 function configuredCutoff(): { name: string; raw: string } | undefined {
   const candidates: Array<[string, string | undefined]> = [
@@ -407,16 +414,16 @@ function configuredCutoff(): { name: string; raw: string } | undefined {
 
 function legacyCutoffState(now: number): CutoffState {
   const cutoff = configuredCutoff();
-  if (!cutoff) return "unset";
+  if (!cutoff) return "refused";
   const at = Date.parse(cutoff.raw);
   if (Number.isNaN(at)) {
-    // A typo must not cut every legacy record off; surface it instead.
+    // A typo must not widen access; refuse and surface it.
     console.warn(
-      `${cutoff.name} is not a valid ISO date; treating it as unset`,
+      `${cutoff.name} is not a valid ISO date; default-credential invokes are refused`,
     );
-    return "unset";
+    return "refused";
   }
-  return now >= at ? "past" : "future";
+  return now >= at ? "refused" : "grace";
 }
 
 // ─── Invoke-time rule ────────────────────────────────────────
@@ -451,7 +458,7 @@ export function authorizeImportInvoke(args: {
       `${protocol} invoke refused: the platform-target approval on this record does not match its target; re-import the agent`,
     );
   }
-  if (legacyCutoffState(args.now ?? Date.now()) === "past") {
+  if (legacyCutoffState(args.now ?? Date.now()) === "refused") {
     const noun = RULES[protocol].noun;
     throw fail(
       `${protocol} invoke refused: no invoke-role credentials were vended and no administrator approved a platform-account target for this record. Re-import the agent with an invoke role in the ${noun}'s account (or, for a platform ${noun}, have an administrator re-import it).`,

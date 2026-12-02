@@ -700,6 +700,9 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
   const ROLE_ARN = "arn:aws:iam::123456789012:role/imported-agent-role";
 
   beforeEach(() => {
+    // Some records here carry a stored, tenant-chosen external id. That is
+    // refused by default, so opt into the grace period.
+    process.env.EXTERNAL_ID_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
     process.env.REGISTRY_ENABLED = "true";
     process.env.REGISTRY_ID = "reg-123";
     process.env.ENVIRONMENT = "dev";
@@ -736,6 +739,7 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
   });
 
   afterEach(() => {
+    delete process.env.EXTERNAL_ID_LEGACY_CUTOFF;
     delete process.env.REGISTRY_ENABLED;
     delete process.env.REGISTRY_ID;
     delete process.env.ENVIRONMENT;

@@ -530,7 +530,25 @@ describe.each([
     expect(() => authorize(inv)).toThrow(/does not match its target/);
   });
 
-  it("allows a legacy record with the cutoff unset and counts it under its protocol", () => {
+  it.each([
+    ["unset", undefined],
+    ["empty", ""],
+    ["blank", "  "],
+  ])(
+    "refuses a no-credentials, no-marker invoke when the cutoff is %s (refused by default) and counts nothing",
+    (_label, value) => {
+      if (value !== undefined) {
+        process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = value;
+      }
+      expect(() => authorize(makeBlock())).toThrow(
+        new RegExp(`${protocol} invoke refused.*[Rr]e-import`),
+      );
+      expect(mockEmitMetrics).not.toHaveBeenCalled();
+    },
+  );
+
+  it("allows a legacy record during a grace period (future cutoff) and counts it under its protocol", () => {
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
     expect(authorize(makeBlock())).toBe("legacy");
     expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
     expect(mockEmitMetrics).toHaveBeenCalledWith(
@@ -545,12 +563,6 @@ describe.each([
         ],
       }),
     );
-  });
-
-  it("allows a legacy record before a future cutoff and counts it", () => {
-    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
-    expect(authorize(makeBlock())).toBe("legacy");
-    expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -583,14 +595,33 @@ describe("legacy cutoff: one cutoff for every import protocol", () => {
     expect(() => authorizeLambda()).toThrow(ImportInvokeIdentityError);
   });
 
-  it("treats an unparseable cutoff as unset and names the variable (a typo must not cut records off)", () => {
+  it("refuses on an unparseable cutoff and warns once, naming the variable", () => {
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
     process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "soon";
-    expect(authorizeLambda()).toBe("legacy");
+    expect(() => authorizeLambda()).toThrow(ImportInvokeIdentityError);
+    expect(warn).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining(IMPORT_INVOKE_LEGACY_CUTOFF_ENV),
     );
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
     warn.mockRestore();
+  });
+
+  it("an unparseable new name is not masked by a valid old name: it refuses (only a blank new name falls back)", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "soon";
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
+    expect(() => authorizeLambda()).toThrow(ImportInvokeIdentityError);
+    warn.mockRestore();
+  });
+
+  it("refuses by default when neither name is set", () => {
+    expect(() => authorizeLambda()).toThrow(ImportInvokeIdentityError);
+  });
+
+  it("honours a future date set under the old name as a grace period", () => {
+    process.env[AGENTCORE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
+    expect(authorizeLambda()).toBe("legacy");
   });
 
   it("honours an injected clock at the boundary", () => {

@@ -23,6 +23,15 @@ import type {
 
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
 
+// These tests invoke with the default credential chain and no platform-target
+// approval. That is refused by default, so opt into the legacy grace period.
+beforeEach(() => {
+  process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2099-01-01T00:00:00Z";
+});
+afterEach(() => {
+  delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
+});
+
 function descriptorFor(
   invocation: AgentInvocationBlock,
   name = "agent-under-test",
