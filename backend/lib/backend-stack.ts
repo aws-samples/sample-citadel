@@ -34,6 +34,8 @@ import {
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
+import { publishCrossAccountHop } from "./cross-account-hops";
+import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -1360,6 +1362,14 @@ export class BackendStack extends cdk.Stack {
     this.agentConfigTable.grantReadWriteData(agentConfigResolverFunction);
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(agentConfigResolverFunction);
+    // Attestation analysis-role hop: assumes the customer's role with the
+    // organisation's external id, so its role is a trust policy principal.
+    publishCrossAccountHop(
+      this,
+      props.environment,
+      "import-attest",
+      agentConfigResolverFunction,
+    );
     // Project-org reconciliation gate: read-only access to the projects
     // table (assertProjectOrgAccess only ever calls GetCommand).
     this.projectsTable.grantReadData(agentConfigResolverFunction);
@@ -2012,6 +2022,11 @@ export class BackendStack extends cdk.Stack {
           // setOrganizationEnforcementMode writes one governance-ledger
           // audit row (utils/governance-ledger-writer.ts).
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // organizationTrustPolicy reads the execution role ARN of every
+          // cross-account hop from SSM (children of this path).
+          CROSS_ACCOUNT_HOPS_PARAMETER_PATH: crossAccountHopsParameterPath(
+            props.environment,
+          ),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "OrganizationResolverFunctionLogs", {
@@ -2024,6 +2039,23 @@ export class BackendStack extends cdk.Stack {
     // Grant DynamoDB permissions to organization management function
     organisationTable.grantReadWriteData(organizationResolverFunction);
     userOrgMembershipTable.grantReadWriteData(organizationResolverFunction);
+
+    // organizationTrustPolicy: read the hop role ARNs, nothing else. Granted on
+    // the path and on its children, so the call is covered whichever of the
+    // two ARNs IAM evaluates for GetParametersByPath.
+    const crossAccountHopsPath = crossAccountHopsParameterPath(
+      props.environment,
+    );
+    organizationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParametersByPath"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${crossAccountHopsPath}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${crossAccountHopsPath}/*`,
+        ],
+      }),
+    );
 
     // Append-only ledger: PutItem only, no grantWriteData.
     organizationResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
@@ -2679,6 +2711,13 @@ export class BackendStack extends cdk.Stack {
     this.idempotencyTable.grantReadWriteData(agentMessageHandlerFunction);
     this.projectsTable.grantReadData(agentMessageHandlerFunction);
     organisationTable.grantReadData(agentMessageHandlerFunction);
+    // Imported-agent invoke hop (assumes the customer's invoke role).
+    publishCrossAccountHop(
+      this,
+      props.environment,
+      "import-invoke",
+      agentMessageHandlerFunction,
+    );
 
     // Grant permissions to read SSM parameters for agent configuration
     agentMessageHandlerFunction.addToRolePolicy(
@@ -3230,6 +3269,18 @@ export class BackendStack extends cdk.Stack {
       },
     );
 
+    // Admin-only: the trust policy a customer attaches to a role Citadel
+    // assumes (hop execution roles + the organisation's external id).
+    organizationLambdaDataSource.createResolver(
+      "OrganizationTrustPolicyResolver",
+      {
+        typeName: "Query",
+        fieldName: "organizationTrustPolicy",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
     organizationLambdaDataSource.createResolver(
       "OrganizationExternalIdFieldResolver",
       {
@@ -3391,6 +3442,13 @@ export class BackendStack extends cdk.Stack {
     //   - CIT-216: createDataStore loads the org tag policy (read-only) and
     //     the governance enforcement mode before it writes anything.
     organisationTable.grantReadData(dataStoreResolverFunction);
+    // Datastore hop (assumes the customer's role for cross-account stores).
+    publishCrossAccountHop(
+      this,
+      props.environment,
+      "datastore",
+      dataStoreResolverFunction,
+    );
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

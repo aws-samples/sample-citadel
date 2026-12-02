@@ -24,6 +24,7 @@ import {
   CognitoIdentityProviderClient,
   ListUsersCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
+import { GetParametersByPathCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { v4 as uuidv4 } from "uuid";
 import type { AuthContext } from "../types";
 import {
@@ -39,6 +40,12 @@ import {
   resolveOrgExternalId,
   revokeOrgExternalId,
 } from "../utils/external-id";
+import { isCrossAccountHop } from "../utils/cross-account-hops";
+import {
+  buildOrganizationTrustPolicy,
+  TrustPolicyError,
+  type OrganizationTrustPolicy,
+} from "../utils/trust-policy";
 
 const client = new DynamoDBClient({});
 // removeUndefinedValues: defensive guard so no undefined attribute can break
@@ -48,6 +55,7 @@ const docClient = DynamoDBDocumentClient.from(client, {
   marshallOptions: { removeUndefinedValues: true },
 });
 const cognitoClient = new CognitoIdentityProviderClient({});
+const ssmClient = new SSMClient({});
 
 const ORGANIZATIONS_TABLE = process.env.ORGANIZATIONS_TABLE || "";
 const USER_POOL_ID = process.env.USER_POOL_ID || "";
@@ -201,6 +209,13 @@ export const handler = async (
         requireAdmin(authContext, "read the organization external id");
         return await organizationExternalId(args.orgId);
       }
+      case "organizationTrustPolicy": {
+        // Admin-only, same gate as organizationExternalId (it returns the
+        // id). Gate BEFORE any SSM or DynamoDB call.
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "read the organization trust policy");
+        return await organizationTrustPolicy(args.orgId);
+      }
       case "externalId": {
         // `Organization.externalId` field resolver: same gate, parent org
         // taken from the AppSync source object.
@@ -247,6 +262,62 @@ export const handler = async (
 async function organizationExternalId(org: unknown): Promise<string> {
   return resolveOrgExternalId(typeof org === "string" ? org : "", {
     mint: true,
+  });
+}
+
+/**
+ * Execution role ARN of every cross-account hop, read from the SSM parameters
+ * the stacks publish under CROSS_ACCOUNT_HOPS_PARAMETER_PATH (one child per
+ * hop, named by the hop). Names that are not a known hop are ignored. Whether
+ * every hop is present is decided by the trust policy builder.
+ */
+async function readHopRoleArns(): Promise<Record<string, string>> {
+  const path = (process.env.CROSS_ACCOUNT_HOPS_PARAMETER_PATH ?? "").replace(
+    /\/+$/,
+    "",
+  );
+  if (path === "") {
+    throw new TrustPolicyError(
+      "organization trust policy unavailable: CROSS_ACCOUNT_HOPS_PARAMETER_PATH is not configured",
+    );
+  }
+  const roleArns: Record<string, string> = {};
+  let nextToken: string | undefined;
+  do {
+    const page = await ssmClient.send(
+      new GetParametersByPathCommand({ Path: path, NextToken: nextToken }),
+    );
+    for (const parameter of page.Parameters ?? []) {
+      const name = parameter.Name ?? "";
+      if (!name.startsWith(`${path}/`)) continue;
+      const hop = name.slice(path.length + 1);
+      if (isCrossAccountHop(hop) && parameter.Value) {
+        roleArns[hop] = parameter.Value;
+      }
+    }
+    nextToken = page.NextToken;
+  } while (nextToken);
+  return roleArns;
+}
+
+/**
+ * The trust policy a customer attaches to a role Citadel assumes: the hop
+ * execution roles as principals and the organisation's external id as the
+ * `sts:ExternalId` condition. The id is minted lazily by the same write-once
+ * path as `organizationExternalId`. A hop whose role ARN is not published is
+ * an error, never a shorter principal list. The id is never logged.
+ */
+async function organizationTrustPolicy(
+  org: unknown,
+): Promise<OrganizationTrustPolicy> {
+  // Hop roles first: a deployment problem must not cost a mint, and it needs
+  // no organisation.
+  const hopRoleArns = await readHopRoleArns();
+  const externalId = await organizationExternalId(org);
+  return buildOrganizationTrustPolicy({
+    orgId: typeof org === "string" ? org : "",
+    externalId,
+    hopRoleArns,
   });
 }
 

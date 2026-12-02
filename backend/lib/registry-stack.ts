@@ -95,6 +95,7 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { buildImportDiscoveryPolicy } from "../src/utils/agent-import-policy";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
+import { publishCrossAccountHop } from "./cross-account-hops";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 
@@ -375,6 +376,22 @@ export class RegistryStack extends cdk.Stack {
     );
 
     props.agentEventBus.grantPutEventsTo(agentImportResolverFunction);
+
+    // Cross-account hops this function runs: each assumes a customer role with
+    // the organisation's external id, so its role is a trust policy principal.
+    for (const hop of [
+      "import-test",
+      "import-discover",
+      "import-describe",
+      "import-propose",
+    ] as const) {
+      publishCrossAccountHop(
+        this,
+        props.environment,
+        hop,
+        agentImportResolverFunction,
+      );
+    }
 
     // SECURITY DISSENT VERBATIM CLAUSE: these Secrets Manager + STS
     // statements MUST remain byte-identical to the pre-split baseline

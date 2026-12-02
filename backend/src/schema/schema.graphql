@@ -162,6 +162,16 @@ type Query {
   # the organisation name or UUID.
   organizationExternalId(orgId: String!): String
     @aws_cognito_user_pools(cognito_groups: ["admin"])
+  # The trust policy a customer attaches to a role Citadel assumes: the
+  # execution roles of the cross-account hops as principals, and this
+  # organisation's external id as the sts:ExternalId condition. Admin-only (it
+  # contains the id); the authoritative gate is requireAdmin in
+  # organization-resolver.ts. Mints the id on first read, like
+  # organizationExternalId. Errors when a hop's role ARN is not published; it
+  # never returns a shorter principal list. `orgId` is the organisation name or
+  # UUID.
+  organizationTrustPolicy(orgId: ID!): OrganizationTrustPolicy!
+    @aws_cognito_user_pools(cognito_groups: ["admin"])
   # Admin-only platform alarm state (DLQ + SLO CloudWatch alarms). Read-only,
   # account-wide (no org scoping — platform signal, not tenant data). Gated
   # both by the directive (defence-in-depth) and, authoritatively, by
@@ -1175,6 +1185,22 @@ type Organization {
   # Query.organizationExternalId; resolved lazily, never returned in lists for
   # non-admin callers.
   externalId: String @aws_cognito_user_pools(cognito_groups: ["admin"])
+}
+
+# One cross-account hop and the execution role that runs it.
+type CrossAccountHopPrincipal {
+  hop: String!
+  roleArn: String!
+}
+
+type OrganizationTrustPolicy {
+  orgId: ID!
+  externalId: String!
+  # One entry per hop; hops that share a Lambda share a role ARN.
+  principals: [CrossAccountHopPrincipal!]!
+  # The JSON trust policy (Principal.AWS = the sorted, de-duplicated role
+  # ARNs, Action sts:AssumeRole, Condition StringEquals sts:ExternalId).
+  document: String!
 }
 
 type AssessmentCompletionEvent {

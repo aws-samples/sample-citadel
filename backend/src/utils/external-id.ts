@@ -27,6 +27,7 @@ import {
   PutCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { emitMetrics } from "./emf";
+import type { CrossAccountHop } from "./cross-account-hops";
 
 export const EXTERNAL_ID_MINTED_MESSAGE =
   "external id is minted by the platform";
@@ -34,15 +35,12 @@ export const EXTERNAL_ID_METRIC_NAMESPACE = "Citadel/Authz";
 export const EXTERNAL_ID_LEGACY_USED_METRIC = "ExternalIdLegacyUsed";
 export const EXTERNAL_ID_CACHE_TTL_MS = 60_000;
 
-/** Which cross-account role hop is resolving an id (metric dimension). */
-export type ExternalIdHop =
-  | "datastore"
-  | "import-invoke"
-  | "import-attest"
-  | "import-test"
-  | "import-discover"
-  | "import-describe"
-  | "import-propose";
+/**
+ * Which cross-account role hop is resolving an id (metric dimension). The
+ * catalogue lives in ./cross-account-hops so the stacks can publish the role
+ * ARN of every hop (the organisation trust policy names them).
+ */
+export type ExternalIdHop = CrossAccountHop;
 
 /** Thrown, fail closed, when no usable organisation id can be produced. */
 export class OrgExternalIdError extends Error {

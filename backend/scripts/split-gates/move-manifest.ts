@@ -1702,6 +1702,14 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "AgenticAIApiOrganizationExternalIdFieldResolver77C87706.",
   },
   {
+    logicalId: "Query.organizationTrustPolicy",
+    justification:
+      "Admin-only (directive + requireAdmin) organisation trust policy: the " +
+      "cross-account hop execution roles plus the organisation's STS " +
+      "external id. See ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiOrganizationTrustPolicyResolverDD073919.",
+  },
+  {
     logicalId: "Query.getPlatformAlarms",
     justification:
       "Board task 4cc234d1: admin-only, read-only platform alarm state. " +
@@ -1949,6 +1957,44 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "Organization.externalId field resolver on the existing " +
       "OrganizationLambdaDataSource; admin-only, same gate as " +
       "Query.organizationExternalId.",
+  },
+  // ═══════════════════════════════════════════════════════════════════════
+  // Organisation trust policy: the hop execution roles a customer trusts.
+  // One resolver addition on the existing OrganizationLambdaDataSource and
+  // one SSM parameter per hop whose Lambda stays in BackendStack (the four
+  // import hops run in CitadelRegistryStack and are published there). The
+  // organisation resolver also gains env CROSS_ACCOUNT_HOPS_PARAMETER_PATH
+  // and a ssm:GetParametersByPath grant scoped to that path and its
+  // children; both change an existing, unmoved function in place.
+  // ═══════════════════════════════════════════════════════════════════════
+  {
+    logicalId: "AgenticAIApiOrganizationTrustPolicyResolverDD073919",
+    justification:
+      "Query.organizationTrustPolicy on the existing " +
+      "OrganizationLambdaDataSource; admin-only, mints the organisation's " +
+      "external id on first read (same write-once path as " +
+      "Query.organizationExternalId).",
+  },
+  {
+    logicalId: "CrossAccountHopDatastoreParam0D282981",
+    justification:
+      "SSM parameter /citadel/<env>/cross-account-hops/datastore: the " +
+      "execution role ARN of the datastore resolver. CloudFormation-managed " +
+      "(derived value); read by organizationTrustPolicy.",
+  },
+  {
+    logicalId: "CrossAccountHopImportInvokeParam0DE3BEE7",
+    justification:
+      "SSM parameter /citadel/<env>/cross-account-hops/import-invoke: the " +
+      "execution role ARN of the agent message handler. CloudFormation-" +
+      "managed (derived value); read by organizationTrustPolicy.",
+  },
+  {
+    logicalId: "CrossAccountHopImportAttestParamB9F8CA29",
+    justification:
+      "SSM parameter /citadel/<env>/cross-account-hops/import-attest: the " +
+      "execution role ARN of the agent config resolver. CloudFormation-" +
+      "managed (derived value); read by organizationTrustPolicy.",
   },
   // Role gate enforcement-mode seed (utils/write-gate.ts, decision 78894f36).
   // The parameter /citadel/authz/role-gate/<env> is no longer a
