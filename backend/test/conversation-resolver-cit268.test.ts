@@ -44,10 +44,18 @@ jest.mock("@aws-sdk/lib-dynamodb", () => {
       this.input = input;
     }
   }
+  class MockGetCommand {
+    _type = "Get";
+    input: any;
+    constructor(input: any) {
+      this.input = input;
+    }
+  }
   return {
     DynamoDBDocumentClient: { from: () => ({ send: mockDdbSend }) },
     PutCommand: MockPutCommand,
     QueryCommand: MockQueryCommand,
+    GetCommand: MockGetCommand,
   };
 });
 
@@ -102,6 +110,7 @@ jest.mock("../src/utils/project-access", () => ({
 process.env.CONVERSATIONS_TABLE = "citadel-conversations-test";
 process.env.EVENT_BUS_NAME = "citadel-agent-bus-test";
 process.env.APPSYNC_ENDPOINT = "https://appsync.example.com/graphql";
+process.env.PROJECTS_TABLE = "citadel-projects-test";
 
 import { handler } from "../src/lambda/conversation-resolver";
 
@@ -129,8 +138,11 @@ describe("CIT-268: sendMessage dedupe + TURN_ACCEPTED", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     callOrder.length = 0;
-    // Default: DDB returns no items, EB succeeds.
-    mockDdbSend.mockResolvedValue({ Items: [] });
+    // Default: DDB returns no items (and the project row for the server-side
+    // organisation lookup, CIT-485), EB succeeds.
+    mockDdbSend.mockImplementation(async (cmd: any) =>
+      cmd._type === "Get" ? { Item: { organization: "org-1" } } : { Items: [] },
+    );
     mockEbSend.mockResolvedValue({});
     // fetch succeeds (TURN_ACCEPTED publish).
     mockFetch.mockResolvedValue({
@@ -175,34 +187,31 @@ describe("CIT-268: sendMessage dedupe + TURN_ACCEPTED", () => {
   });
 
   it("stores and dispatches when clientMessageId is new", async () => {
-    // Query returns empty, Put succeeds.
-    mockDdbSend
-      .mockResolvedValueOnce({ Items: [] }) // Query (dedup)
-      .mockResolvedValueOnce({}); // Put (store)
+    // Query (dedup) returns empty, project Get resolves, Put succeeds.
 
     const event = makeEvent({ clientMessageId: "client-msg-new" });
     const result = await handler(event);
 
     expect(result).toHaveProperty("id", "msg-uuid-001");
     expect(result).toHaveProperty("clientMessageId", "client-msg-new");
-    // Query + Put.
-    expect(mockDdbSend).toHaveBeenCalledTimes(2);
+    // Query + project Get + Put.
+    expect(mockDdbSend).toHaveBeenCalledTimes(3);
     expect(mockDdbSend.mock.calls[0][0]).toHaveProperty("_type", "Query");
-    expect(mockDdbSend.mock.calls[1][0]).toHaveProperty("_type", "Put");
+    expect(mockDdbSend.mock.calls[1][0]).toHaveProperty("_type", "Get");
+    expect(mockDdbSend.mock.calls[2][0]).toHaveProperty("_type", "Put");
     // EventBridge dispatch.
     expect(mockEbSend).toHaveBeenCalledTimes(1);
   });
 
   it("stores normally without clientMessageId (no dedup query)", async () => {
-    mockDdbSend.mockResolvedValueOnce({}); // Put
-
     const event = makeEvent(); // no clientMessageId
     const result = await handler(event);
 
     expect(result).toHaveProperty("id", "msg-uuid-001");
-    // Only Put, no Query.
-    expect(mockDdbSend).toHaveBeenCalledTimes(1);
-    expect(mockDdbSend.mock.calls[0][0]).toHaveProperty("_type", "Put");
+    // Project Get + Put, no dedup Query.
+    expect(mockDdbSend).toHaveBeenCalledTimes(2);
+    expect(mockDdbSend.mock.calls[0][0]).toHaveProperty("_type", "Get");
+    expect(mockDdbSend.mock.calls[1][0]).toHaveProperty("_type", "Put");
   });
 
   // ── TURN_ACCEPTED ordering ──────────────────────────────────────
@@ -213,6 +222,7 @@ describe("CIT-268: sendMessage dedupe + TURN_ACCEPTED", () => {
         callOrder.push("ddb-put");
         return {};
       }
+      if (cmd._type === "Get") return { Item: { organization: "org-1" } };
       return { Items: [] };
     });
 
@@ -237,8 +247,6 @@ describe("CIT-268: sendMessage dedupe + TURN_ACCEPTED", () => {
   });
 
   it("TURN_ACCEPTED publish failure does not block the mutation", async () => {
-    mockDdbSend.mockResolvedValueOnce({}); // Put
-
     mockFetch.mockResolvedValueOnce({
       ok: false,
       json: async () => ({ errors: [{ message: "AppSync down" }] }),

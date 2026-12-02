@@ -3,6 +3,7 @@
  */
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   PutCommand,
   QueryCommand,
 } from "@aws-sdk/lib-dynamodb";
@@ -48,11 +49,18 @@ describe("conversation-resolver", () => {
     assertProjectAccessMock.mockResolvedValue(undefined);
     process.env.CONVERSATIONS_TABLE = "test-conversations";
     process.env.EVENT_BUS_NAME = "test-event-bus";
+    process.env.PROJECTS_TABLE = "test-projects";
+    // sendMessage stamps the PROJECT's organisation on the dispatched event,
+    // read server-side from the projects table (CIT-485).
+    dynamoMock
+      .on(GetCommand)
+      .resolves({ Item: { id: "proj-1", organization: "acme-corp" } });
   });
 
   afterEach(() => {
     delete process.env.CONVERSATIONS_TABLE;
     delete process.env.EVENT_BUS_NAME;
+    delete process.env.PROJECTS_TABLE;
   });
 
   const makeEvent = (
@@ -155,12 +163,9 @@ describe("conversation-resolver", () => {
     });
   });
 
-  describe("sendMessage stamps orgId onto the dispatched EventBridge detail", () => {
-    test("message.sent_to_agent carries detail.orgId from the caller's custom:organization claim", async () => {
-      dynamoMock.on(PutCommand).resolves({});
-      eventBridgeMock.on(PutEventsCommand).resolves({});
-
-      await invoke<MessageResult>({
+  describe("sendMessage stamps the project organisation onto the dispatched EventBridge detail (CIT-485)", () => {
+    const sendEvent = (callerOrg?: string): HandlerEvent =>
+      ({
         info: { fieldName: "sendMessage" },
         arguments: {
           projectId: "proj-1",
@@ -173,15 +178,74 @@ describe("conversation-resolver", () => {
         identity: {
           sub: "user-123",
           username: "testuser",
-          "custom:organization": "acme-corp",
+          ...(callerOrg ? { "custom:organization": callerOrg } : {}),
         },
-      } as unknown as HandlerEvent);
+      }) as unknown as HandlerEvent;
 
+    function dispatchedDetail(): Record<string, unknown> {
       const calls = eventBridgeMock.commandCalls(PutEventsCommand);
       expect(calls).toHaveLength(1);
       const entry = calls[0].args[0].input.Entries?.[0];
-      const detail = JSON.parse(entry?.Detail ?? "{}");
-      expect(detail.orgId).toBe("acme-corp");
+      return JSON.parse(entry?.Detail ?? "{}");
+    }
+
+    test("message.sent_to_agent carries detail.orgId from the project's organisation", async () => {
+      dynamoMock.on(PutCommand).resolves({});
+      eventBridgeMock.on(PutEventsCommand).resolves({});
+
+      await invoke<MessageResult>(sendEvent("acme-corp"));
+
+      expect(dispatchedDetail().orgId).toBe("acme-corp");
+    });
+
+    test("a caller whose organisation differs from the project's (e.g. an admin) does not get their own org stamped", async () => {
+      dynamoMock.on(PutCommand).resolves({});
+      eventBridgeMock.on(PutEventsCommand).resolves({});
+
+      await invoke<MessageResult>(sendEvent("admin-home-org"));
+
+      expect(dispatchedDetail().orgId).toBe("acme-corp");
+    });
+
+    test("a caller with no organisation claim still gets the project's organisation stamped", async () => {
+      dynamoMock.on(PutCommand).resolves({});
+      eventBridgeMock.on(PutEventsCommand).resolves({});
+
+      await invoke<MessageResult>(sendEvent());
+
+      expect(dispatchedDetail().orgId).toBe("acme-corp");
+    });
+
+    test.each([
+      ["the project row has no organisation", { Item: { id: "proj-1" } }],
+      ["the project row is missing", { Item: undefined }],
+    ])(
+      "fails closed when %s: nothing is stored or dispatched",
+      async (_label, getResult) => {
+        dynamoMock.on(GetCommand).resolves(getResult);
+        dynamoMock.on(PutCommand).resolves({});
+        eventBridgeMock.on(PutEventsCommand).resolves({});
+
+        await expect(
+          invoke<MessageResult>(sendEvent("acme-corp")),
+        ).rejects.toThrow(/organization/i);
+
+        expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      },
+    );
+
+    test("fails closed when PROJECTS_TABLE is not configured", async () => {
+      delete process.env.PROJECTS_TABLE;
+      dynamoMock.on(PutCommand).resolves({});
+      eventBridgeMock.on(PutEventsCommand).resolves({});
+
+      await expect(
+        invoke<MessageResult>(sendEvent("acme-corp")),
+      ).rejects.toThrow(/organization/i);
+
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
     });
   });
 
