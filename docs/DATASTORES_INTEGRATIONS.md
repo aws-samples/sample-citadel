@@ -290,20 +290,22 @@ A data store may name a customer role with `config.crossAccountRoleArn`. A cross
 
 The external id is minted by Citadel, one per organisation, and is not chosen by the tenant. `createDataStore` rejects a supplied `config.externalId` with `external id is minted by the platform`, and `updateDataStore` rejects introducing or changing one. The id is read at hop time from the data store record's organisation (`utils/external-id.ts`, the `EXTERNAL_ID#<organisation name>` row in the organisations table, cached 60 seconds). If the organisation does not exist, or no id has been issued, the create/connect/test fails closed and no `citadel-ds-*` role is created.
 
-Trust policy to give the customer for the role named in `crossAccountRoleArn` (use the organisation's external id shown to admins, from `Query.organizationExternalId`):
+Trust policy to give the customer for the role named in `crossAccountRoleArn`. The principal is the datastore resolver's Lambda execution role (hop `datastore`), not the platform account root, and the condition is the organisation's external id:
 
 ```json
 {
   "Effect": "Allow",
-  "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:root" },
+  "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:role/<DATASTORE_RESOLVER_ROLE>" },
   "Action": "sts:AssumeRole",
   "Condition": { "StringEquals": { "sts:ExternalId": "<ORGANISATION_EXTERNAL_ID>" } }
 }
 ```
 
+Each deployment has its own role ARN, so do not type it from this page. An admin opens Team > Organisations, loads the Trust policy under the organisation's External ID control, and copies the live ARNs and id from there (the same policy lists every cross-account hop's role; a data store role needs only the `datastore` one). Recreating the platform role changes its ARN, so re-apply the policy afterwards. The query behind the panel is `Query.organizationTrustPolicy`; see [Organisation External Id](AGENT_IMPORT.md#organisation-external-id).
+
 Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `testDataStoreConnection`. Not covered: `disconnectDataStore`, `deleteDataStore` and the health monitor assume `citadel-ds-{id}` without the customer-role hop or an id; that behaviour predates this change and is unchanged. Integrations have no cross-account role hop today, so nothing changes for them.
 
-**Migration.** A data store created before org-minted ids keeps a stored `config.externalId`. **Citadel refuses such a data store by default**: connect and test fail and ask for re-attestation, and nothing is assumed. The refusal applies whenever `EXTERNAL_ID_LEGACY_CUTOFF` is unset, blank, unparseable or in the past. A cross-account data store therefore needs an organisation-minted id, which an admin issues for the organisation (the first admin read of `Query.organizationExternalId` mints it). To keep stored ids working for a limited time, opt into a grace period by setting `EXTERNAL_ID_LEGACY_CUTOFF` to a future ISO date in `backend/.env` or the shell when you run `./deploy.sh` (it reaches the synth as deploy context `externalIdLegacyCutoff`, and only when the variable is set). Until that date the stored id is used and each use emits the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). To migrate: add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then remove `externalId` from the data store's config so the next connect re-creates `citadel-ds-{id}` with the organisation's id. The admin UI that displays the id is slice 2 of this change; until then admins read it through the GraphQL query.
+**Migration.** A data store created before org-minted ids keeps a stored `config.externalId`. **Citadel refuses such a data store by default**: connect and test fail and ask for re-attestation, and nothing is assumed. The refusal applies whenever `EXTERNAL_ID_LEGACY_CUTOFF` is unset, blank, unparseable or in the past. A cross-account data store therefore needs an organisation-minted id, which an admin issues for the organisation (the first admin read of `Query.organizationExternalId` mints it). To keep stored ids working for a limited time, opt into a grace period by setting `EXTERNAL_ID_LEGACY_CUTOFF` to a future ISO date in `backend/.env` or the shell when you run `./deploy.sh` (it reaches the synth as deploy context `externalIdLegacyCutoff`, and only when the variable is set). Until that date the stored id is used and each use emits the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). To migrate: add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then remove `externalId` from the data store's config so the next connect re-creates `citadel-ds-{id}` with the organisation's id.
 
 ## Component Map
 

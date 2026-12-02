@@ -9,12 +9,21 @@
  * that, so "Issue" is also how an existing id is fetched. Nothing is read on
  * render: the id is only requested when the admin asks for it. It is shown
  * masked, with reveal and copy, and is never logged.
+ *
+ * Trust policy: the same admin can load the ready-to-paste IAM trust policy for
+ * a customer role. Its principals are the execution roles of the platform
+ * hops that assume customer roles (never the platform account root) and its
+ * condition is this id. Like the id, it is only requested on demand, and the
+ * id inside the displayed document follows the same mask and reveal toggle.
  */
 import { useEffect, useId, useState } from "react";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { userManagementService } from "../../services/userManagementService";
-import type { Organization } from "../../services/userManagementService";
+import type {
+  Organization,
+  OrganizationTrustPolicy,
+} from "../../services/userManagementService";
 import { cn } from "../ui/utils";
 
 export interface OrgExternalIdControlProps {
@@ -35,13 +44,23 @@ export function OrgExternalIdControl({
   const [copied, setCopied] = useState(false);
   const [issuing, setIssuing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [policy, setPolicy] = useState<OrganizationTrustPolicy | null>(null);
+  const [loadingPolicy, setLoadingPolicy] = useState(false);
+  const [policyCopied, setPolicyCopied] = useState(false);
   const headingId = useId();
+  const policyHeadingId = useId();
 
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 2000);
     return () => clearTimeout(timer);
   }, [copied]);
+
+  useEffect(() => {
+    if (!policyCopied) return;
+    const timer = setTimeout(() => setPolicyCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [policyCopied]);
 
   if (!isAdmin) return null;
 
@@ -71,6 +90,43 @@ export function OrgExternalIdControl({
       setError("Could not copy to the clipboard");
     }
   };
+
+  const handleLoadPolicy = async () => {
+    try {
+      setLoadingPolicy(true);
+      setError(null);
+      const loaded = await userManagementService.getOrganizationTrustPolicy(
+        org.orgId,
+      );
+      setPolicy(loaded);
+      // The policy carries the id, so the id is now issued and revealable.
+      setExternalId(loaded.externalId);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "";
+      setError(message || "Failed to load trust policy");
+    } finally {
+      setLoadingPolicy(false);
+    }
+  };
+
+  const handleCopyPolicy = async () => {
+    if (!policy) return;
+    try {
+      setError(null);
+      await navigator.clipboard.writeText(policy.document);
+      setPolicyCopied(true);
+    } catch {
+      // The clipboard error carries no useful detail; do not touch the policy.
+      setError("Could not copy to the clipboard");
+    }
+  };
+
+  // The copied text always holds the real id; only the display is masked.
+  const displayedDocument = policy
+    ? revealed
+      ? policy.document
+      : policy.document.split(policy.externalId).join(MASK)
+    : "";
 
   return (
     <div
@@ -148,6 +204,78 @@ export function OrgExternalIdControl({
         Add this id as the sts:ExternalId condition of the cross-account
         role&apos;s trust policy, as described in docs/AGENT_IMPORT.md.
       </p>
+
+      <section
+        className="flex flex-col gap-2"
+        aria-labelledby={policyHeadingId}
+        data-testid="org-trust-policy-section"
+      >
+        <div className="flex items-center gap-2 flex-wrap">
+          <span
+            id={policyHeadingId}
+            className="text-foreground font-medium text-sm"
+          >
+            Trust policy
+          </span>
+          {policy ? (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={`Copy trust policy for ${org.name}`}
+              onClick={() => void handleCopyPolicy()}
+            >
+              {policyCopied ? "Copied" : "Copy"}
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              aria-label={`Load trust policy for ${org.name}`}
+              onClick={() => void handleLoadPolicy()}
+              disabled={loadingPolicy}
+            >
+              {loadingPolicy ? "Loading…" : "Load"}
+            </Button>
+          )}
+        </div>
+
+        {policy && (
+          <>
+            <pre
+              className="p-2 rounded bg-muted text-foreground text-xs overflow-x-auto"
+              data-testid="org-trust-policy-document"
+            >
+              {displayedDocument}
+            </pre>
+            <ul
+              className="flex flex-col gap-1 text-xs"
+              data-testid="org-trust-policy-principals"
+            >
+              {policy.principals.map((principal) => (
+                <li
+                  key={principal.hop}
+                  className="flex gap-2 flex-wrap items-baseline"
+                >
+                  <span className="text-foreground font-medium">
+                    {principal.hop}
+                  </span>
+                  <code className="break-all text-muted-foreground">
+                    {principal.roleArn}
+                  </code>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+
+        <p
+          className="text-muted-foreground text-xs"
+          data-testid="org-trust-policy-note"
+        >
+          Recreating a platform role changes its ARN, so the policy must be
+          re-applied to every customer role that uses it.
+        </p>
+      </section>
 
       {error && (
         <p
