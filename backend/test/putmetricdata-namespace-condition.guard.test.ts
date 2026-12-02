@@ -403,6 +403,12 @@ describe("PutMetricData grants carry a cloudwatch:namespace condition", () => {
       ["Citadel/Workflows"],
     ],
     [
+      // Run counts published by publishAppsMetaReconcilerMetrics.
+      "ReconcileAppsMetaScheduledFunction",
+      "reconcile-apps-meta-scheduled-handler.handler",
+      ["Citadel/Reconciler"],
+    ],
+    [
       // Own metric (NodeColdStart) + requireCallerOrg's OrgUnresolved metric.
       "ExecutionResolver",
       "execution-resolver.handler",

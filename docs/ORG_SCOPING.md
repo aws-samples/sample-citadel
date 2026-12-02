@@ -225,6 +225,14 @@ classifies each record:
 | `missing`      | Registry record exists, no `#META` row                              | upserts the `#META` row |
 | `stale`        | both sides exist but `name` / `status` / `orgId` / `version` differ | logs only               |
 | `orphan`       | `#META` row exists, no Registry record                              | logs only               |
+| `refused`      | `#META` row exists, its Registry record exists but was refused      | logs only               |
+
+A record is refused when its server-stamped `orgId` or `createdBy` is absent,
+or when its manifest disagrees with them (rules in the header of
+`backend/scripts/reconcile-apps-meta.ts`). The
+`#META` row of a refused record is counted as `refused-meta` (`refusedMeta` in
+the run summary), not as `orphan`, so a record that exists is never reported as
+a deleted one. The record itself is counted in `refused`.
 
 `stale` and `orphan` stay log-only by design. They are admin-judgment cases:
 `stale` could mean the legacy row is intentionally newer; `orphan` could
