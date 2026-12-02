@@ -10,6 +10,9 @@
  *     for the app ACL.
  *   - The execution resolver (startExecution/cancelExecution/resumeExecution
  *     call the same gate) gets the same env and grants.
+ *   - The datastore resolver (create/update/delete/connect, "datastore" kind)
+ *     gets ROLE_GATE_PARAMETER and the same scoped read. It needs no
+ *     REGISTRY_ID: only the workflow kind reads the app ACL.
  *   - The project resolver (ProjectsStack) references the parameter by name.
  *
  * In-process synth, same pattern as backend-stack-kb-ownership-grant.test.ts.
@@ -171,6 +174,7 @@ describe("role gate CDK wiring", () => {
         "workflow-resolver.handler",
         "tool-config-resolver.handler",
         "execution-resolver.handler",
+        "datastore-resolver.handler",
       ]) {
         const writes = roleStatements(functionByHandler(handler)).some((st) =>
           actionsOf(st).includes("ssm:PutParameter"),
@@ -184,6 +188,7 @@ describe("role gate CDK wiring", () => {
     "workflow-resolver.handler",
     "tool-config-resolver.handler",
     "execution-resolver.handler",
+    "datastore-resolver.handler",
   ])("%s has ROLE_GATE_PARAMETER and ENVIRONMENT", (handler) => {
     const env = functionByHandler(handler).props.Environment.Variables;
     expect(env.ROLE_GATE_PARAMETER).toBe(PARAM_NAME);
@@ -194,6 +199,7 @@ describe("role gate CDK wiring", () => {
     "workflow-resolver.handler",
     "tool-config-resolver.handler",
     "execution-resolver.handler",
+    "datastore-resolver.handler",
   ])("%s can read only the role-gate parameter from SSM", (handler) => {
     expect(
       grantsRoleGateParameter(roleStatements(functionByHandler(handler))),

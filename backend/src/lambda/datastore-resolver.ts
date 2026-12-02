@@ -46,6 +46,7 @@ import {
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
+import { assertWriteAllowed, type WriteAction } from "../utils/write-gate";
 
 // --- Clients ---
 
@@ -281,6 +282,14 @@ async function requireEffectiveOrgId(event: AppSyncEvent): Promise<string> {
   return callerOrgId;
 }
 
+/** Mutation fields behind the role gate, and the action each one needs. */
+const DATASTORE_WRITE_ACTIONS: ReadonlyMap<string, WriteAction> = new Map([
+  ["createDataStore", "create"],
+  ["updateDataStore", "update"],
+  ["deleteDataStore", "delete"],
+  ["connectDataStore", "connect"],
+]);
+
 export async function handler(event: AppSyncEvent) {
   const sanitizedEvent = deepRedactSecrets(event);
   console.log(
@@ -291,6 +300,18 @@ export async function handler(event: AppSyncEvent) {
   const { fieldName } = event.info;
 
   try {
+    // Role gate (utils/write-gate.ts, "datastore" kind): the grants
+    // integration-resolver applies to integration writes. registry:create
+    // creates; registry:update updates, deletes and connects (there is no
+    // registry:delete grant). architect and admin hold them. Runs before any
+    // org lookup, Secrets Manager, IAM or DynamoDB access. Staged by the
+    // role-gate mode: shadow and permissive log and proceed, strict throws.
+    // disconnectDataStore and testDataStoreConnection are not gated here.
+    const gatedAction = DATASTORE_WRITE_ACTIONS.get(fieldName);
+    if (gatedAction) {
+      await assertWriteAllowed("datastore", event, { action: gatedAction });
+    }
+
     switch (fieldName) {
       case "listDataStores": {
         // Org scoping (finding f0ce2b00, high): fail closed, mirroring

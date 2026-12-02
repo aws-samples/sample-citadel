@@ -1,5 +1,5 @@
 /**
- * Role gate for project, workflow and tool write mutations.
+ * Role gate for project, workflow, tool and data store write mutations.
  *
  * `assertWriteAllowed(kind, event, row)` composes the existing tenant checks
  * with a role check:
@@ -9,6 +9,12 @@
  *               registry manifest, or admin. When it is null (org-level
  *               workflow), registry:create / registry:update.
  *   - tool    : registry:create / registry:update, as integration writes.
+ *   - datastore: the same grants as integration writes (integration-resolver's
+ *               requireRegistryWritePermission): registry:create to create,
+ *               registry:update to update, delete and connect (there is no
+ *               registry:delete grant). architect and admin hold them. It is
+ *               its own kind so a denial reads "... a data store" and the
+ *               RoleGateDenied `Kind` dimension separates it from tool configs.
  *
  * Enforcement is staged by `getRoleGateMode()`: in permissive and shadow a
  * denial is logged (`role_gate_denied`) and counted (`RoleGateDenied`) and the
@@ -24,7 +30,7 @@ import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
 import { RegistryService } from "../services/registry-service";
 
-export type WriteKind = "project" | "workflow" | "tool";
+export type WriteKind = "project" | "workflow" | "tool" | "datastore";
 export type WriteAction =
   | "create"
   | "update"
@@ -34,7 +40,8 @@ export type WriteAction =
   | "import"
   | "run"
   | "cancel"
-  | "resume";
+  | "resume"
+  | "connect";
 
 export interface WriteGateRow {
   action: WriteAction;
@@ -153,6 +160,12 @@ function evaluateTool(event: unknown, row: WriteGateRow): Denial | null {
   return checkPermission(event, permission, `${row.action} a tool config`);
 }
 
+function evaluateDatastore(event: unknown, row: WriteGateRow): Denial | null {
+  const permission =
+    row.action === "create" ? "registry:create" : "registry:update";
+  return checkPermission(event, permission, `${row.action} a data store`);
+}
+
 function fieldOf(event: unknown): string {
   const field = (event as { info?: { fieldName?: unknown } } | undefined)?.info
     ?.fieldName;
@@ -169,7 +182,9 @@ export async function assertWriteAllowed(
       ? await evaluateProject(event, row)
       : kind === "workflow"
         ? await evaluateWorkflow(event, row)
-        : evaluateTool(event, row);
+        : kind === "datastore"
+          ? evaluateDatastore(event, row)
+          : evaluateTool(event, row);
   if (!denial) return;
 
   const mode = await getRoleGateMode();

@@ -780,7 +780,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 <a id="role-gate-strict-flip"></a>
 ## Role gate: flip to strict, roll back and metrics
 
-This is a procedure, not an alarm. It covers the SSM parameter `/citadel/authz/role-gate/<ENVIRONMENT>` that stages enforcement of the project, workflow, tool-config, execution, intake message and consent record write gate (`backend/src/utils/write-gate.ts`; model in [GOVERNANCE_POLICY_MODEL.md section 5.4](GOVERNANCE_POLICY_MODEL.md#54-role-gate-mode-write-authorization)). Values are `permissive`, `shadow` and `strict`. Only `strict` refuses a write; the other two log and count the denial and let the write proceed.
+This is a procedure, not an alarm. It covers the SSM parameter `/citadel/authz/role-gate/<ENVIRONMENT>` that stages enforcement of the project, workflow, tool-config, execution, intake message, consent record and data store write gate (`backend/src/utils/write-gate.ts`; model in [GOVERNANCE_POLICY_MODEL.md section 5.4](GOVERNANCE_POLICY_MODEL.md#54-role-gate-mode-write-authorization)). Values are `permissive`, `shadow` and `strict`. Only `strict` refuses a write; the other two log and count the denial and let the write proceed.
 
 **What a deploy does.** CDK seeds `shadow` only when the parameter is absent and never overwrites an existing value. A new environment starts in `shadow`. Changing the mode is an operator action with `aws ssm put-parameter`, recorded in the parameter history and CloudTrail. No code change or redeploy is needed.
 

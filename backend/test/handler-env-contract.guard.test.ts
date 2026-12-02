@@ -571,9 +571,18 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // tag-policy-check (CIT-216). EXTERNAL_ID_LEGACY_CUTOFF
   // (utils/external-id.ts): the datastore resolver sets it only when the
   // deploy context supplies one.
+  //
+  // It also imports utils/write-gate.ts (role gate on create/update/delete/
+  // connect), which reads PROJECTS_TABLE (project branch, via
+  // assertProjectAccess) and REGISTRY_ID (workflow branch, the app ACL
+  // lookup). The datastore resolver only ever calls
+  // assertWriteAllowed("datastore", ...), which enters neither branch
+  // (unused-sibling attribution, as for workflow-resolver above).
   "datastore-resolver": new Set([
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
     "EXTERNAL_ID_LEGACY_CUTOFF",
+    "PROJECTS_TABLE",
+    "REGISTRY_ID",
   ]),
   // gateway-registration-handler.ts DOES call buildLambdaTargetPayload /
   // buildSmithyTargetPayload / buildMCPServerTargetPayload, each of which

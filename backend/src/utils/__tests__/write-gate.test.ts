@@ -33,6 +33,7 @@ import {
   type WriteAction,
 } from "../write-gate";
 import { __resetRoleGateModeForTest } from "../role-gate-mode";
+import { hasPermission } from "../auth";
 
 const ssmMock = mockClient(SSMClient);
 const PARAM = "/citadel/authz/role-gate/test";
@@ -259,6 +260,97 @@ describe("assertWriteAllowed", () => {
       await expect(
         assertWriteAllowed("tool", ev(["developer"]), { action: "delete" }),
       ).rejects.toThrow("registry:update permission required");
+    });
+  });
+
+  // Data store writes use the permissions integration-resolver's
+  // requireRegistryWritePermission applies to integrations: registry:create to
+  // create, registry:update to update, delete and connect (there is no
+  // registry:delete grant). Only architect and admin hold them.
+  describe("datastore (same roles as integration writes)", () => {
+    const ACTIONS: WriteAction[] = ["create", "update", "delete", "connect"];
+
+    test.each(ACTIONS)("architect may %s", async (action) => {
+      await expect(
+        assertWriteAllowed("datastore", ev(["architect"]), { action }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toEqual([]);
+    });
+
+    test.each(ACTIONS)("admin may %s", async (action) => {
+      await expect(
+        assertWriteAllowed("datastore", ev(["admin"]), { action }),
+      ).resolves.toBeUndefined();
+    });
+
+    test.each(
+      ACTIONS.flatMap((action) =>
+        [["developer"], ["project_manager"], ["viewer"], []].map((groups) => [
+          action,
+          groups,
+        ]),
+      ),
+    )("strict: %s by %j is refused", async (action, groups) => {
+      await expect(
+        assertWriteAllowed("datastore", ev(groups as string[]), {
+          action: action as WriteAction,
+        }),
+      ).rejects.toThrow("UnauthorizedError");
+    });
+
+    test("create needs registry:create and names a data store in the message", async () => {
+      await expect(
+        assertWriteAllowed("datastore", ev(["developer"]), {
+          action: "create",
+        }),
+      ).rejects.toThrow(
+        "UnauthorizedError: registry:create permission required to create a data store",
+      );
+    });
+
+    test.each(["update", "delete", "connect"] as WriteAction[])(
+      "%s needs registry:update",
+      async (action) => {
+        await expect(
+          assertWriteAllowed("datastore", ev(["developer"]), { action }),
+        ).rejects.toThrow(
+          `UnauthorizedError: registry:update permission required to ${action} a data store`,
+        );
+      },
+    );
+
+    test("the allowed roles are exactly the ones the integration gate allows", () => {
+      // integration-resolver.requireRegistryWritePermission checks
+      // hasPermission(registry:create | registry:update). Compare per role.
+      const roles = ["admin", "architect", "project_manager", "developer"];
+      const allowed = (permission: string) =>
+        roles.filter((r) =>
+          hasPermission({ userId: "u", groups: [r], roles: [r] }, permission),
+        );
+      expect(allowed("registry:create")).toEqual(["admin", "architect"]);
+      expect(allowed("registry:update")).toEqual(["admin", "architect"]);
+    });
+
+    test("shadow: a developer's create is logged with kind datastore and proceeds", async () => {
+      setMode("shadow");
+      await expect(
+        assertWriteAllowed("datastore", ev(["developer"], "createDataStore"), {
+          action: "create",
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toEqual([
+        expect.objectContaining({
+          kind: "datastore",
+          field: "createDataStore",
+          reason: "missing_permission:registry:create",
+          mode: "shadow",
+        }),
+      ]);
+      expect(emitMetricsMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          dimensions: { Kind: "datastore", Field: "createDataStore" },
+        }),
+      );
     });
   });
 

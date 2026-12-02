@@ -251,4 +251,53 @@ describe("datastore-resolver — dispatch enumeration completeness", () => {
       });
     },
   );
+  describe("role gate (assertWriteAllowed, 'datastore' kind)", () => {
+    // The mapping from field to action. A field absent here is not role-gated.
+    const ROLE_GATED_ACTIONS: Record<string, string> = {
+      createDataStore: "create",
+      updateDataStore: "update",
+      deleteDataStore: "delete",
+      connectDataStore: "connect",
+    };
+
+    test('handler calls assertWriteAllowed("datastore", event, ...) with the raw event, before the dispatch switch (bite: ordering)', () => {
+      const gates = collectCalls(handlerBody, sf).filter(
+        (c) => c.callee === "assertWriteAllowed",
+      );
+      expect(gates).toHaveLength(1);
+      expect(gates[0].node.arguments[0]?.getText(sf)).toBe('"datastore"');
+      expect(gates[0].node.arguments[1]?.getText(sf)).toBe("event");
+      const switchStart = findDispatchSwitch(handlerBody).getStart(sf);
+      expect(gates[0].start).toBeLessThan(switchStart);
+    });
+
+    test("the gated fields and their actions are exactly the four mutations the integration resolver gates with registry:create / registry:update", () => {
+      const m = source.match(
+        /DATASTORE_WRITE_ACTIONS[^=]*=\s*new Map\(\[([\s\S]*?)\]\);/,
+      );
+      expect(m).not.toBeNull();
+      const entries = Object.fromEntries(
+        [...(m as RegExpMatchArray)[1].matchAll(/\["(\w+)",\s*"(\w+)"\]/g)].map(
+          (e) => [e[1], e[2]],
+        ),
+      );
+      expect(entries).toEqual(ROLE_GATED_ACTIONS);
+    });
+
+    test.each(Object.keys(ROLE_GATED_ACTIONS))(
+      "%s is a dispatch case (the gate map names no stale field)",
+      (field) => {
+        expect(caseNames).toContain(field);
+      },
+    );
+
+    test.each([
+      "listDataStores",
+      "getDataStore",
+      "getDataStoreStats",
+      "listAvailableDataSources",
+    ])("read field %s is not role-gated", (field) => {
+      expect(Object.keys(ROLE_GATED_ACTIONS)).not.toContain(field);
+    });
+  });
 });

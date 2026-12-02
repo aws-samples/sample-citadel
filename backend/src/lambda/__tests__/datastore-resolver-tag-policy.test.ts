@@ -13,6 +13,12 @@ process.env.HEALTH_MONITOR_ROLE_PARAM = "";
 
 // ── mocks: tag-policy-check ────────────────────────────────────────────
 const mockEnforceTagPolicy = jest.fn();
+// The role gate has its own suite (datastore-resolver-role-gate.test.ts);
+// these tests exercise the handler's own behaviour with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 jest.mock("../tag-policy-check", () => ({
   __esModule: true,
   enforceTagPolicy: mockEnforceTagPolicy,
