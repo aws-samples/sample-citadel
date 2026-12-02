@@ -576,19 +576,22 @@ async function deleteOrganization(
 ): Promise<UserManagementResponse> {
   console.log("Deleting organization:", orgId);
 
-  // 1. Existence check (preserved from prior behaviour, runs FIRST so a
-  //    missing-org request short-circuits before any Cognito call).
-  const existingOrgs = await docClient.send(
-    new ScanCommand({
+  // 1. Existence check (runs FIRST so a missing-org request short-circuits
+  //    before any Cognito call). A key lookup on the table's partition key:
+  //    a filtered Scan reads one 1 MB page per call, so on a large table the
+  //    org row could sit on a later page and be reported as missing. The table
+  //    also holds `NAME#<name>` reservation and tombstone rows (itemType set);
+  //    those are not organisations and must not be deleted through this path.
+  const orgRow = await docClient.send(
+    new GetCommand({
       TableName: ORGANIZATIONS_TABLE,
-      FilterExpression: "orgId = :orgId",
-      ExpressionAttributeValues: {
-        ":orgId": orgId,
-      },
+      Key: { orgId },
     }),
   );
+  const existingOrg = orgRow.Item as
+    { name?: string; itemType?: string } | undefined;
 
-  if (!existingOrgs.Items || existingOrgs.Items.length === 0) {
+  if (!existingOrg || existingOrg.itemType !== undefined) {
     throw new Error(`Organization with ID "${orgId}" not found`);
   }
 
@@ -599,7 +602,7 @@ async function deleteOrganization(
   //    resolvers). The orphan-user check below must therefore compare against
   //    the org NAME; comparing against the orgId (a generated UUID) would never
   //    match and would silently bypass the guard (Issue #19).
-  const orgName = (existingOrgs.Items[0] as { name?: string }).name;
+  const orgName = existingOrg.name;
   if (!orgName) {
     // Fail closed: without the name we cannot correlate users to this org.
     throw new Error(

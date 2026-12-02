@@ -14,6 +14,15 @@ import { PolicyManager } from "../../utils/policy-manager";
 export const NO_RESPONSE_TEXT = "Agent processing completed (no response text)";
 
 /**
+ * The platform's own AWS account id: `ACCOUNT_ID`, the variable every import
+ * path reads. Returns undefined when it is unset or empty, so callers cannot
+ * mistake "" for an account.
+ */
+export function getPlatformAccountId(): string | undefined {
+  return process.env.ACCOUNT_ID || undefined;
+}
+
+/**
  * A minimal "send a command" surface. Real AWS SDK clients satisfy this
  * structurally; tests inject a `{ send: jest.fn() }` double. Adapters call the
  * concrete client's typed `send` on the production path and only use this type

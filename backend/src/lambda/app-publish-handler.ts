@@ -47,6 +47,7 @@ import {
   RecordResolutionTimeoutError,
 } from "../services/registry-service";
 import {
+  assertAgentBindableToApp,
   assertManifestAccess,
   getLegacyAgentRow,
 } from "./registry-agent-record-resolver";
@@ -659,6 +660,31 @@ export async function publishApp(
   const errors = validatePublishPreconditions(metadata, manifestAgentBindings);
   if (errors.length > 0) {
     throw new Error(`Publish preconditions not met: ${errors.join("; ")}`);
+  }
+
+  // 3a. Bound-agent organisation guard (CIT-486). The bind-time guard only
+  // covers bindings made after it shipped; a binding created earlier can point
+  // at an agent in another organisation. Re-run the same check for every
+  // binding before anything is provisioned: each bound agent must be a
+  // readable agent record in the app's organisation (or shared with ALL_ORGS),
+  // and the check fails closed. The refusal names the agent id only, never the
+  // other organisation, matching assertAgentBindableToApp's not-found answer.
+  for (const binding of manifestAgentBindings) {
+    try {
+      await assertAgentBindableToApp(binding.agentId, registryRecord);
+    } catch (err) {
+      if (err instanceof RecordResolutionTimeoutError) {
+        throw err;
+      }
+      console.warn("publishApp: bound agent failed the organisation guard", {
+        appId,
+        agentId: binding.agentId,
+        correlationId,
+      });
+      throw new Error(
+        `Publish refused: bound agent ${binding.agentId} cannot be used by this app (${err instanceof Error ? err.message : "check failed"})`,
+      );
+    }
   }
 
   // 3b. Record-approval dispatch gate (governance). Checked for every agent

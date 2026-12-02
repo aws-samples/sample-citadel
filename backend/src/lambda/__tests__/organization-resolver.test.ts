@@ -465,7 +465,7 @@ describe("organization-resolver", () => {
         ),
       ).rejects.toThrow(/UnauthorizedError/);
 
-      expect(dynamoMock.commandCalls(ScanCommand)).toHaveLength(0);
+      expect(dynamoMock.commandCalls(GetCommand)).toHaveLength(0);
       expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
       expect(cognitoMock.commandCalls(ListUsersCommand)).toHaveLength(0);
     });
@@ -483,7 +483,7 @@ describe("organization-resolver", () => {
         ),
       ).rejects.toThrow(/UnauthorizedError/);
 
-      expect(dynamoMock.commandCalls(ScanCommand)).toHaveLength(0);
+      expect(dynamoMock.commandCalls(GetCommand)).toHaveLength(0);
       expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
     });
 
@@ -496,15 +496,15 @@ describe("organization-resolver", () => {
       };
       await expect(handler(event)).rejects.toThrow(/UnauthorizedError/);
 
-      expect(dynamoMock.commandCalls(ScanCommand)).toHaveLength(0);
+      expect(dynamoMock.commandCalls(GetCommand)).toHaveLength(0);
       expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
     });
 
     // GREEN: an admin caller still succeeds through the full existing flow.
     test("allows an admin caller through to the existing delete flow", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
       dynamoMock.on(DeleteCommand).resolves({});
 
@@ -534,9 +534,9 @@ describe("organization-resolver", () => {
     // as its attribute value must NOT block the delete (Issue #19).
     test("deletes organization when no user matches the org name, then calls DeleteCommand", async () => {
       // Existence check returns the org row (name differs from orgId).
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       // Users exist but NONE carry custom:organization === 'Operations'.
       // 'other-1' still holds the orgId UUID — proving the guard keys off name.
       cognitoMock.on(ListUsersCommand).resolves({
@@ -568,9 +568,9 @@ describe("organization-resolver", () => {
     // (c): the ListUsers input must NOT contain a `custom:` attribute Filter —
     // that server-side filter is precisely what Cognito rejects.
     test("does NOT send a custom: attribute Filter to ListUsers", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
       dynamoMock.on(DeleteCommand).resolves({});
 
@@ -590,9 +590,9 @@ describe("organization-resolver", () => {
     // (a): delete is BLOCKED (fail-closed) when a returned user's
     // custom:organization attribute equals the target org NAME.
     test("throws when a user custom:organization matches the org name, DeleteCommand NOT called", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({
         Users: [
           {
@@ -618,9 +618,9 @@ describe("organization-resolver", () => {
     // delete; the pre-fix code compared against orgId and would wrongly block
     // here while wrongly allowing the real name-valued case above.
     test("does NOT block on the orgId UUID (custom:organization stores the name, not the id)", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({
         Users: [
           {
@@ -643,9 +643,9 @@ describe("organization-resolver", () => {
     // Page 1 returns a non-matching user + PaginationToken; page 2 returns the
     // match. The resolver must follow the token and catch it.
     test("paginates ListUsers and blocks the delete on a second-page match", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock
         .on(ListUsersCommand)
         .resolvesOnce({
@@ -684,7 +684,7 @@ describe("organization-resolver", () => {
 
     test('throws "not found" and does NOT call Cognito when organization does not exist', async () => {
       // Existence check returns no row.
-      dynamoMock.on(ScanCommand).resolves({ Items: [] });
+      dynamoMock.on(GetCommand).resolves({ Item: undefined });
 
       await expect(
         handler(
@@ -702,9 +702,9 @@ describe("organization-resolver", () => {
     // TOMBSTONE the freed name (flip the reservation row), not merely
     // delete the org row and leave the name free.
     test("tombstones the name reservation row after a successful delete", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
       dynamoMock.on(DeleteCommand).resolves({});
 
@@ -728,9 +728,9 @@ describe("organization-resolver", () => {
     // reported as successful — the org row is already gone, and this is a
     // best-effort closure of the reuse gap, not a blocking step.
     test("delete still succeeds even if tombstoning the reservation row fails", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
       dynamoMock.on(DeleteCommand).resolves({});
       dynamoMock.on(UpdateCommand).rejects(conditionalCheckFailed());
@@ -750,9 +750,9 @@ describe("organization-resolver", () => {
   // `orgName-index` GSI — best-effort, logged, never blocking the delete.
   describe("deleteOrganization — membership table cleanup (decision 00d40a31)", () => {
     function happyOrgRow() {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
       dynamoMock.on(DeleteCommand).resolves({});
     }
@@ -984,9 +984,9 @@ describe("organization-resolver", () => {
     });
 
     test("cleanup runs only AFTER the org row is deleted (a blocked delete never touches membership rows)", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-1", name: "Operations" }],
-      });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId: "org-1" } })
+        .resolves({ Item: { orgId: "org-1", name: "Operations" } });
       cognitoMock.on(ListUsersCommand).resolves({
         Users: [
           {

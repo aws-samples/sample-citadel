@@ -162,6 +162,17 @@ function seedApp(
       manifest,
     }),
   });
+
+  // Publish re-runs the bind-time guard (CIT-486) for every binding: the bound
+  // agent must be an agent record in the app's organisation.
+  seedMockRegistry("agent", "agent-gate-1", {
+    name: "agent-gate-1",
+    status: "APPROVED",
+    customDescriptorContent: JSON.stringify({
+      citadelKind: "agent",
+      orgId: typeof manifest.orgId === "string" ? manifest.orgId : APP_ORG,
+    }),
+  });
 }
 
 function makeEvent(

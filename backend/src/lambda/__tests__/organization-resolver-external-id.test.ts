@@ -327,9 +327,14 @@ describe("organization-resolver: organization external id", () => {
     });
 
     test("deleteOrganization removes the external id row", async () => {
-      dynamoMock.on(ScanCommand).resolves({
-        Items: [{ orgId: "org-uuid-123", name: "Operations", createdAt: "x" }],
-      });
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "org-uuid-123" },
+        })
+        .resolves({
+          Item: { orgId: "org-uuid-123", name: "Operations", createdAt: "x" },
+        });
       cognitoMock.on(ListUsersCommand).resolves({ Users: [] });
 
       await handler(

@@ -43,6 +43,7 @@ import {
   NO_RESPONSE_TEXT,
   bytesToString,
   extractTextOutput,
+  getPlatformAccountId,
   vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
@@ -113,7 +114,7 @@ export class LambdaInvokeAdapter implements AgentSourceAdapter {
       protocol: "LAMBDA_INVOKE",
       invocation: descriptor.invocation,
       hasVendedCredentials: this.deps.credentialProvider !== undefined,
-      platformAccountId: process.env.ACCOUNT_ID,
+      platformAccountId: getPlatformAccountId(),
     });
 
     // CIT-254 H11: validate invocationTarget before invoking.
@@ -121,8 +122,7 @@ export class LambdaInvokeAdapter implements AgentSourceAdapter {
     //   Lambda function ARN (or bare function name) in the platform account.
     // - If cross-account credentials are provided (credentialProvider), the
     //   target ARN account must equal the vended role's account.
-    const platformAccount =
-      this.deps.defaultAccount ?? process.env.AWS_ACCOUNT_ID ?? "";
+    const platformAccount = getPlatformAccountId() ?? "";
     if (target.startsWith("arn:")) {
       try {
         const parsed = parseArnSafety(target);

@@ -20,6 +20,7 @@ jest.mock("../../services/registry-service", () => {
       .mockImplementation(() => getMockRegistryService()),
     TypeMismatchError: actual.TypeMismatchError,
     RegistryLifecycleError: actual.RegistryLifecycleError,
+    RecordResolutionTimeoutError: actual.RecordResolutionTimeoutError,
   };
 });
 
@@ -201,7 +202,14 @@ describe("publishApp: record-approval dispatch gate", () => {
   });
 
   function seedAgentRecord(agentId: string, status: string) {
-    seedMockRegistry("agent", agentId, { name: agentId, status });
+    seedMockRegistry("agent", agentId, {
+      name: agentId,
+      status,
+      customDescriptorContent: JSON.stringify({
+        citadelKind: "agent",
+        orgId: PUBLISH_APP_ORG,
+      }),
+    });
   }
 
   test("strict + DRAFT bound-agent record throws, no publish write", async () => {
@@ -301,6 +309,7 @@ describe("publishApp: record-approval dispatch gate", () => {
       Item: {
         agentId: "agent-legacy-1",
         state: "active",
+        orgId: PUBLISH_APP_ORG,
         registryStatus: "DRAFT",
       },
     });
@@ -314,7 +323,10 @@ describe("publishApp: record-approval dispatch gate", () => {
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 
-  test("legacy agent with no AGENT_CONFIG_TABLE row is skipped (not found anywhere), publish proceeds", async () => {
+  test("a binding to an agent found nowhere (no Registry record, no AGENT_CONFIG_TABLE row) is refused, no publish write", async () => {
+    // Before the CIT-486 organisation guard at publish, a ghost binding was
+    // skipped by the approval loop. The guard fails closed: an agent whose
+    // organisation cannot be established cannot be published.
     mockGetGovernanceEnforce.mockResolvedValue("strict");
     seedOwnerApp("app-1", {
       agentBindings: [{ agentId: "agent-ghost-1", status: "READY" }],
@@ -323,16 +335,13 @@ describe("publishApp: record-approval dispatch gate", () => {
       Items: [makeMetadata({ workflowIds: [] })],
     });
     ddbMock.on(GetCommand).resolves({ Item: undefined });
-    ddbMock.on(PutCommand).resolves({});
-    ddbMock.on(UpdateCommand).resolves({});
 
-    const result = await publishApp(
-      "app-1",
-      "user-1",
-      OWNER_EVENT,
-      defaultDeps,
-    );
+    await expect(
+      publishApp("app-1", "user-1", OWNER_EVENT, defaultDeps),
+    ).rejects.toThrow(/agent-ghost-1/);
 
-    expect(result.app.status).toBe("PUBLISHED");
+    expect(apiGwMock.commandCalls(CreateApiCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 });
