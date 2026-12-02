@@ -186,8 +186,8 @@ describe("conversation-resolver — dispatch enumeration completeness", () => {
     },
   );
 
-  describe("sendMessage role gate (assertWriteAllowed, 'project' category)", () => {
-    test('sendMessage calls assertWriteAllowed("project", event, ...) with the raw event', () => {
+  describe("sendMessage role gate (assertWriteAllowed, 'conversation' kind)", () => {
+    test('sendMessage calls assertWriteAllowed("conversation", event, ...) with the raw event', () => {
       const body = functionBody(findTopLevelFunction(sf, "sendMessage"));
       const gates = collectCalls(body, sf).filter(
         (c) => c.callee === "assertWriteAllowed",
@@ -196,7 +196,7 @@ describe("conversation-resolver — dispatch enumeration completeness", () => {
       expect(
         gates.some(
           (c) =>
-            c.node.arguments[0]?.getText() === '"project"' &&
+            c.node.arguments[0]?.getText() === '"conversation"' &&
             c.node.arguments[1]?.getText() === "event",
         ),
       ).toBe(true);

@@ -285,16 +285,13 @@ async function sendMessage(event: AppSyncEvent) {
   // project-resolver.ts's getProject enforces. Fail closed on any
   // identity/lookup failure.
   await assertProjectAccess(projectId, userId, event);
-  // Role gate (utils/write-gate.ts, "project" category): sending an intake
-  // message stores a USER_INPUT row and dispatches it to the project's agents,
-  // so it needs project:update (project_manager, architect, admin), the same
-  // grant as uploading a document. Staged by the role-gate mode: shadow and
-  // permissive log and proceed, strict throws. sendMessageToAgent delegates
-  // here, so it is covered too.
-  await assertWriteAllowed("project", event, {
-    action: "update",
-    projectId,
-  });
+  // Role gate (utils/write-gate.ts, "conversation" kind): sending an intake
+  // message stores a USER_INPUT row and dispatches it to the project's agents.
+  // Every platform role (admin, project_manager, architect, developer) may
+  // send one; only a caller with none of them is refused. Staged by the
+  // role-gate mode: shadow and permissive log and proceed, strict throws.
+  // sendMessageToAgent delegates here, so it is covered too.
+  await assertWriteAllowed("conversation", event, { action: "write" });
   await assertAgentOrgAccess(projectId, message.agentId);
 
   console.log("Sending message:", {

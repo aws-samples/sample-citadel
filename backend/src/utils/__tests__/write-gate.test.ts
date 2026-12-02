@@ -354,6 +354,134 @@ describe("assertWriteAllowed", () => {
     });
   });
 
+  describe("conversation (every platform role may send intake messages and record consent)", () => {
+    const PLATFORM_ROLES = [
+      "admin",
+      "project_manager",
+      "architect",
+      "developer",
+    ];
+
+    test.each(PLATFORM_ROLES)("strict: %s is allowed", async (role) => {
+      await expect(
+        assertWriteAllowed("conversation", ev([role]), { action: "write" }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(deniedMetrics()).toEqual([]);
+    });
+
+    test("strict: a caller holding one platform role among others is allowed", async () => {
+      await expect(
+        assertWriteAllowed("conversation", ev(["viewer", "developer"]), {
+          action: "write",
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    test.each([
+      ["a group the matrix does not know (viewer)", ["viewer"]],
+      ["no groups", []],
+    ])("strict: %s is refused", async (_label, groups) => {
+      await expect(
+        assertWriteAllowed("conversation", ev(groups as string[]), {
+          action: "write",
+        }),
+      ).rejects.toThrow(
+        "UnauthorizedError: a platform role is required to write to an intake conversation",
+      );
+      expect(deniedLogs(warn)).toEqual([
+        expect.objectContaining({
+          kind: "conversation",
+          reason: "missing_platform_role",
+          mode: "strict",
+        }),
+      ]);
+    });
+
+    test("strict: a platform role is still refused when the tenant check fails for the given project", async () => {
+      assertProjectAccessMock.mockRejectedValue(new Error("Access denied"));
+      await expect(
+        assertWriteAllowed("conversation", ev(["developer"]), {
+          action: "write",
+          projectId: "proj-9",
+        }),
+      ).rejects.toThrow("Access denied");
+      expect(assertProjectAccessMock).toHaveBeenCalledWith(
+        "proj-9",
+        "user-1",
+        expect.anything(),
+      );
+      expect(deniedLogs(warn)[0]).toMatchObject({
+        reason: "project_access_denied",
+      });
+    });
+
+    test("no tenant check runs when no projectId is given", async () => {
+      await assertWriteAllowed("conversation", ev(["developer"]), {
+        action: "write",
+      });
+      expect(assertProjectAccessMock).not.toHaveBeenCalled();
+    });
+
+    test("strict: an unresolved mode parameter fails closed for a no-role caller", async () => {
+      ssmMock.reset();
+      ssmMock.on(GetParameterCommand).rejects(new Error("AccessDenied"));
+      __resetRoleGateModeForTest();
+      await expect(
+        assertWriteAllowed("conversation", ev([]), { action: "write" }),
+      ).rejects.toThrow("UnauthorizedError");
+    });
+
+    test("does not depend on project:update, which a developer lacks", async () => {
+      expect(
+        hasPermission(
+          { userId: "u", groups: ["developer"], roles: ["developer"] },
+          "project:update",
+        ),
+      ).toBe(false);
+      await expect(
+        assertWriteAllowed("conversation", ev(["developer"]), {
+          action: "write",
+        }),
+      ).resolves.toBeUndefined();
+    });
+
+    test("shadow: a no-role caller is logged with kind conversation and proceeds", async () => {
+      ssmMock.reset();
+      setMode("shadow");
+      __resetRoleGateModeForTest();
+      await expect(
+        assertWriteAllowed("conversation", ev([], "sendMessage"), {
+          action: "write",
+        }),
+      ).resolves.toBeUndefined();
+      expect(deniedLogs(warn)).toEqual([
+        expect.objectContaining({
+          kind: "conversation",
+          field: "sendMessage",
+          reason: "missing_platform_role",
+          mode: "shadow",
+        }),
+      ]);
+      expect(deniedMetrics()).toHaveLength(1);
+      expect(deniedMetrics()[0].dimensions).toEqual({
+        Kind: "conversation",
+        Field: "sendMessage",
+      });
+    });
+
+    test("shadow: a developer is not logged", async () => {
+      ssmMock.reset();
+      setMode("shadow");
+      __resetRoleGateModeForTest();
+      await assertWriteAllowed("conversation", ev(["developer"]), {
+        action: "write",
+      });
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(deniedMetrics()).toEqual([]);
+    });
+  });
+
   describe("modes", () => {
     test("shadow: logs a structured denial, emits RoleGateDenied, and proceeds", async () => {
       setMode("shadow");

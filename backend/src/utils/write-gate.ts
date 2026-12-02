@@ -15,6 +15,13 @@
  *               registry:delete grant). architect and admin hold them. It is
  *               its own kind so a denial reads "... a data store" and the
  *               RoleGateDenied `Kind` dimension separates it from tool configs.
+ *   - conversation: intake messages and consent records. Every platform role
+ *               (admin, project_manager, architect, developer) may write; only
+ *               a caller with none of them is refused. It checks the caller's
+ *               roles directly, not a matrix permission, because project:update
+ *               would exclude developers. When `row.projectId` is set the
+ *               tenant check (assertProjectAccess) runs after the role check;
+ *               the resolvers that already ran it themselves leave it out.
  *
  * Enforcement is staged by `getRoleGateMode()`: in permissive and shadow a
  * denial is logged (`role_gate_denied`) and counted (`RoleGateDenied`) and the
@@ -30,7 +37,8 @@ import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
 import { RegistryService } from "../services/registry-service";
 
-export type WriteKind = "project" | "workflow" | "tool" | "datastore";
+export type WriteKind =
+  "project" | "workflow" | "tool" | "datastore" | "conversation";
 export type WriteAction =
   | "create"
   | "update"
@@ -41,11 +49,20 @@ export type WriteAction =
   | "run"
   | "cancel"
   | "resume"
-  | "connect";
+  | "connect"
+  | "write";
+
+/** Every platform role (the Cognito groups the permission matrix knows). */
+export const PLATFORM_ROLES: readonly string[] = [
+  "admin",
+  "project_manager",
+  "architect",
+  "developer",
+];
 
 export interface WriteGateRow {
   action: WriteAction;
-  /** project kind: target project for update/upload. */
+  /** project kind: target project for update/upload. conversation kind: when set, the tenant check runs for it. */
   projectId?: string;
   /** workflow kind: owning app, or null/undefined for an org-level workflow. */
   appId?: string | null;
@@ -166,6 +183,31 @@ function evaluateDatastore(event: unknown, row: WriteGateRow): Denial | null {
   return checkPermission(event, permission, `${row.action} a data store`);
 }
 
+async function evaluateConversation(
+  event: unknown,
+  row: WriteGateRow,
+): Promise<Denial | null> {
+  const auth = createAuthContext(event);
+  if (!(auth.roles ?? []).some((role) => PLATFORM_ROLES.includes(role))) {
+    return {
+      reason: "missing_platform_role",
+      error: new Error(
+        "UnauthorizedError: a platform role is required to write to an intake conversation",
+      ),
+    };
+  }
+  if (!row.projectId) return null;
+  try {
+    await assertProjectAccess(row.projectId, auth.userId, event);
+  } catch (err) {
+    return {
+      reason: "project_access_denied",
+      error: err instanceof Error ? err : new Error("Access denied"),
+    };
+  }
+  return null;
+}
+
 function fieldOf(event: unknown): string {
   const field = (event as { info?: { fieldName?: unknown } } | undefined)?.info
     ?.fieldName;
@@ -184,7 +226,9 @@ export async function assertWriteAllowed(
         ? await evaluateWorkflow(event, row)
         : kind === "datastore"
           ? evaluateDatastore(event, row)
-          : evaluateTool(event, row);
+          : kind === "conversation"
+            ? await evaluateConversation(event, row)
+            : evaluateTool(event, row);
   if (!denial) return;
 
   const mode = await getRoleGateMode();

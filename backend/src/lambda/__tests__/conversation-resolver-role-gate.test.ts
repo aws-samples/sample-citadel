@@ -3,13 +3,14 @@
  * which delegates to it). These run the real write gate (utils/write-gate.ts)
  * against a mocked SSM mode parameter, so they pin the behaviour a caller sees:
  *
- *   - strict : a caller without project:update is refused before anything is
+ *   - strict : a caller with no platform role is refused before anything is
  *              stored or dispatched;
  *   - shadow : the same caller is logged (`role_gate_denied`) and counted, and
  *              the message goes through;
- *   - roles  : sendMessage uses the "project" write category, so the roles that
- *              pass are the ones holding project:update (project_manager,
- *              architect, admin). developer and unknown groups do not.
+ *   - roles  : sendMessage uses the "conversation" write kind, which every
+ *              platform role holds (admin, project_manager, architect,
+ *              developer). Only callers with none of them (unknown groups, no
+ *              groups) are refused.
  */
 import {
   DynamoDBDocumentClient,
@@ -123,14 +124,13 @@ describe("conversation-resolver role gate", () => {
     beforeEach(() => setMode("strict"));
 
     test.each([
-      ["developer", ["developer"]],
       ["a group the matrix does not know (viewer)", ["viewer"]],
       ["no groups", []],
     ])(
       "sendMessage by %s is refused before anything is stored or dispatched",
       async (_label, groups) => {
         await expect(handler(makeEvent(groups, "sendMessage"))).rejects.toThrow(
-          "UnauthorizedError: project:update permission required",
+          "UnauthorizedError: a platform role is required",
         );
         expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
         expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
@@ -139,12 +139,19 @@ describe("conversation-resolver role gate", () => {
 
     test("sendMessageToAgent inherits the gate through sendMessage", async () => {
       await expect(
-        handler(makeEvent(["developer"], "sendMessageToAgent")),
+        handler(makeEvent(["viewer"], "sendMessageToAgent")),
       ).rejects.toThrow("UnauthorizedError");
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
     });
 
-    test.each([["project_manager"], ["architect"], ["admin"]])(
+    test("sendMessageToAgent by a developer is stored and dispatched", async () => {
+      await expect(
+        handler(makeEvent(["developer"], "sendMessageToAgent")),
+      ).resolves.toMatchObject({ id: "msg-uuid-123" });
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
+    });
+
+    test.each([["project_manager"], ["architect"], ["admin"], ["developer"]])(
       "sendMessage by %s is stored and dispatched",
       async (group) => {
         const result = (await handler(makeEvent([group], "sendMessage"))) as {
@@ -161,7 +168,7 @@ describe("conversation-resolver role gate", () => {
       ssmMock.reset();
       ssmMock.on(GetParameterCommand).rejects(new Error("AccessDenied"));
       await expect(
-        handler(makeEvent(["developer"], "sendMessage")),
+        handler(makeEvent(["viewer"], "sendMessage")),
       ).rejects.toThrow("UnauthorizedError");
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
     });
@@ -180,28 +187,34 @@ describe("conversation-resolver role gate", () => {
   describe("shadow", () => {
     beforeEach(() => setMode("shadow"));
 
-    test("a developer's sendMessage is logged and counted, then proceeds", async () => {
-      const result = (await handler(
-        makeEvent(["developer"], "sendMessage"),
-      )) as { id: string };
+    test("a caller with no platform role is logged and counted, then proceeds", async () => {
+      const result = (await handler(makeEvent(["viewer"], "sendMessage"))) as {
+        id: string;
+      };
       expect(result.id).toBe("msg-uuid-123");
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
       expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(1);
 
       expect(deniedLogs(warn)).toEqual([
         expect.objectContaining({
-          kind: "project",
+          kind: "conversation",
           field: "sendMessage",
           userId: "user-1",
-          reason: "missing_permission:project:update",
+          reason: "missing_platform_role",
           mode: "shadow",
         }),
       ]);
       expect(emitMetricsMock).toHaveBeenCalledWith(
         expect.objectContaining({
-          dimensions: { Kind: "project", Field: "sendMessage" },
+          dimensions: { Kind: "conversation", Field: "sendMessage" },
         }),
       );
+    });
+
+    test("a developer's sendMessage logs nothing", async () => {
+      await handler(makeEvent(["developer"], "sendMessage"));
+      expect(deniedLogs(warn)).toEqual([]);
+      expect(emitMetricsMock).not.toHaveBeenCalled();
     });
 
     test("an architect's sendMessage logs nothing", async () => {
