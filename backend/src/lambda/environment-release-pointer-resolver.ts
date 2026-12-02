@@ -739,12 +739,15 @@ function assertReleaseBelongsToAgent(
  * environment-release-pointer-store.ts. Permission-gated by
  * release:promote (do not ship an ungated promotion path).
  *
- * Reads the current pointer first only to derive expectedVersion and
+ * Reads the current pointer FIRST (before ladder adjacency, the quality
+ * gate and the approval check) only to derive expectedVersion and
  * currentReleaseId for the store's optimistic-lock write — the actual
  * lock enforcement happens in the store's ConditionExpression, not by
- * this function re-checking the read after the fact. If another
- * promotion wins the race between this read and the store's write, the
- * store throws ConcurrentPromotionError, which propagates unchanged.
+ * this function re-checking the read after the fact. The read precedes
+ * the gate so a promotion that lands while the gate runs is covered by
+ * the lock. If another promotion wins the race between this read and the
+ * store's write, the store throws ConcurrentPromotionError, which
+ * propagates unchanged.
  */
 export async function promoteEnvironmentReleasePointer(
   input: SetEnvironmentReleasePointerInput,
@@ -765,6 +768,17 @@ export async function promoteEnvironmentReleasePointer(
     );
   }
   assertReleaseBelongsToAgent(targetRelease, input.agentTargetId);
+
+  // Read the current pointer BEFORE adjacency, the quality gate and the
+  // approval check, and derive expectedVersion from this read. The gate
+  // does evidence reads and a ledger write, so a promotion that commits
+  // meanwhile must fail the store's optimistic lock instead of becoming
+  // the baseline. A read taken after the gate would absorb it.
+  const currentPointer = await getEnvironmentReleasePointer(
+    callerOrgId,
+    input.agentTargetId,
+    input.environment,
+  );
 
   // G1 — ladder adjacency (consensus decision 1). Positioned AFTER
   // permission/existence/org checks and BEFORE the quality gate — a
@@ -790,12 +804,6 @@ export async function promoteEnvironmentReleasePointer(
     callerOrgId,
     authContext,
     input.approval,
-  );
-
-  const currentPointer = await getEnvironmentReleasePointer(
-    callerOrgId,
-    input.agentTargetId,
-    input.environment,
   );
 
   const moved = await setEnvironmentReleasePointer({
