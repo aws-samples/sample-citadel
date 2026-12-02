@@ -20,6 +20,7 @@ import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
 import * as sns from "aws-cdk-lib/aws-sns";
 import { Bucket } from "aws-cdk-lib/aws-s3";
+import * as fs from "fs";
 import * as path from "path";
 import { scaffoldBackendAssetDirs } from "./helpers/scaffold-stub-assets";
 import { assertSharedAsyncDlqShape } from "./helpers/shared-dlq-shape";
@@ -188,9 +189,9 @@ describe("ProjectsStack — backend-stack-split phase 1", () => {
   });
 
   // --- Resolver count ---
-  test("defines exactly 31 AppSync resolvers (matching the move manifest + updateAgentStatus, finding 0018a6d7, + wave-2a OnChatterSubscriptionAuthorizerResolver, finding 87a171ad, + OnDesignProgressSubscriptionAuthorizerResolver, finding 195b2a58, + RecordIntakeConsentResolver, + CIT-253 4 project-subscription-authorizer resolvers)", () => {
+  test("defines exactly 32 AppSync resolvers (matching the move manifest + updateAgentStatus, finding 0018a6d7, + wave-2a OnChatterSubscriptionAuthorizerResolver, finding 87a171ad, + OnDesignProgressSubscriptionAuthorizerResolver, finding 195b2a58, + RecordIntakeConsentResolver, + CIT-253 4 project-subscription-authorizer resolvers, + CIT-463 InvalidateUserSubscriptionsResolver)", () => {
     const resolvers = template.findResources("AWS::AppSync::Resolver");
-    expect(Object.keys(resolvers)).toHaveLength(31);
+    expect(Object.keys(resolvers)).toHaveLength(32);
   });
 
   test("defines exactly 14 AppSync Lambda data sources", () => {
@@ -644,5 +645,140 @@ describe("ProjectsStack — conversation-resolver registry wiring", () => {
       .flatMap((s) => ([] as string[]).concat(s.Action as string | string[]))
       .filter((a) => a.startsWith("agent-registry:"));
     expect(actions).toEqual(["agent-registry:GetRegistryRecord"]);
+  });
+});
+
+type AnyJson = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+function authorizerRoleActions(template: Template): string[] {
+  const fns = template.findResources("AWS::Lambda::Function", {
+    Properties: { Handler: "chatter-subscription-authorizer.handler" },
+  });
+  const [fn] = Object.values(fns) as AnyJson[];
+  const roleRef = fn.Properties.Role["Fn::GetAtt"][0] as string;
+  const policies = template.findResources("AWS::IAM::Policy");
+  return Object.values(policies)
+    .filter((p) =>
+      JSON.stringify((p as AnyJson).Properties.Roles ?? []).includes(roleRef),
+    )
+    .flatMap((p) => (p as AnyJson).Properties.PolicyDocument.Statement)
+    .flatMap((s: AnyJson) => ([] as string[]).concat(s.Action));
+}
+
+function authorizerEnv(template: Template): AnyJson {
+  const fns = template.findResources("AWS::Lambda::Function", {
+    Properties: { Handler: "chatter-subscription-authorizer.handler" },
+  });
+  const [fn] = Object.values(fns) as AnyJson[];
+  return fn.Properties.Environment.Variables;
+}
+
+function resolverFor(template: Template, type: string, field: string): AnyJson {
+  const hits = Object.values(
+    template.findResources("AWS::AppSync::Resolver", {
+      Properties: { TypeName: type, FieldName: field },
+    }),
+  ) as AnyJson[];
+  expect(hits).toHaveLength(1);
+  return hits[0].Properties;
+}
+
+describe("ProjectsStack — live membership + subscription invalidation (CIT-463)", () => {
+  let template: Template;
+  beforeAll(() => {
+    ({ template } = createTestStack());
+  });
+
+  test("the authorizer reads the membership row: env names the table, role has dynamodb:GetItem", () => {
+    expect(authorizerEnv(template).USER_ORG_MEMBERSHIP_TABLE).toBeDefined();
+    expect(authorizerRoleActions(template)).toContain("dynamodb:GetItem");
+  });
+
+  test("the authorizer role no longer holds the dead cognito-idp:AdminGetUser grant", () => {
+    expect(authorizerRoleActions(template)).not.toContain(
+      "cognito-idp:AdminGetUser",
+    );
+  });
+
+  test("the authorizer role is read-only on the membership table (no write action)", () => {
+    const writes = authorizerRoleActions(template).filter((a) =>
+      /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
+    );
+    expect(writes).toEqual([]);
+  });
+
+  test("onChatter's response template sets the invalidation filter on the caller's sub and still returns the result", () => {
+    const tpl = resolverFor(template, "Subscription", "onChatter")
+      .ResponseMappingTemplate as string;
+    expect(tpl).toContain("$extensions.setSubscriptionInvalidationFilter(");
+    expect(tpl).toContain("$util.transform.toSubscriptionFilter(");
+    expect(tpl).toMatch(/"userSub":\s*\{\s*"eq":\s*\$ctx\.identity\.sub\s*\}/);
+    expect(tpl).toContain("$util.toJson($ctx.result)");
+  });
+
+  test("onChatter does not replace the implicit orgId argument filter (no explicit subscription filter)", () => {
+    const tpl = resolverFor(template, "Subscription", "onChatter")
+      .ResponseMappingTemplate as string;
+    expect(tpl).not.toContain("setSubscriptionFilter");
+  });
+
+  test("Mutation.invalidateUserSubscriptions is a NONE-data-source resolver", () => {
+    const resolver = resolverFor(
+      template,
+      "Mutation",
+      "invalidateUserSubscriptions",
+    );
+    const sources = template.findResources("AWS::AppSync::DataSource", {
+      Properties: { Type: "NONE" },
+    });
+    const none = Object.values(sources).find(
+      (d) =>
+        (d as AnyJson).Properties.Name ===
+        "InvalidateUserSubscriptionsNoneDataSource",
+    ) as AnyJson;
+    expect(none).toBeDefined();
+    expect(resolver.DataSourceName).toEqual({
+      "Fn::GetAtt": [
+        expect.stringContaining("InvalidateUserSubscriptionsNoneDataSource"),
+        "Name",
+      ],
+    });
+  });
+
+  test.each(["onChatter", "onFabricationEvent"])(
+    "the invalidation mutation invalidates %s with the target sub as payload",
+    (field) => {
+      const tpl = resolverFor(
+        template,
+        "Mutation",
+        "invalidateUserSubscriptions",
+      ).ResponseMappingTemplate as string;
+      expect(tpl).toMatch(
+        new RegExp(
+          `invalidateSubscriptions\\(\\{[^}]*"subscriptionField":\\s*"${field}"[^}]*"payload":\\s*\\{\\s*"userSub":\\s*\\$ctx\\.args\\.sub`,
+        ),
+      );
+    },
+  );
+
+  test("the invalidation mutation makes exactly two invalidateSubscriptions calls (limit is 5 per request)", () => {
+    const tpl = resolverFor(template, "Mutation", "invalidateUserSubscriptions")
+      .ResponseMappingTemplate as string;
+    expect(tpl.match(/\$extensions\.invalidateSubscriptions\(/g)).toHaveLength(
+      2,
+    );
+  });
+
+  test("the invalidation mutation field is IAM-only in the schema", () => {
+    const sdl = fs.readFileSync(
+      path.resolve(__dirname, "../src/schema/schema.graphql"),
+      "utf8",
+    );
+    expect(sdl).toMatch(
+      /invalidateUserSubscriptions\(sub: ID!\):[^\n]*@aws_iam/,
+    );
+    expect(sdl).not.toMatch(
+      /invalidateUserSubscriptions\(sub: ID!\):[^\n]*@aws_cognito_user_pools/,
+    );
   });
 });

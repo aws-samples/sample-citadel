@@ -207,6 +207,11 @@ describe("governance ledger audit wiring — RegistryStack", () => {
         "ProjectsTable",
         "citadel-projects-test",
       ),
+      userOrgMembershipTable: makeTable(
+        backend,
+        "UserOrgMembershipTable",
+        "citadel-user-org-membership-test",
+      ),
     });
     expectLedgerWiring(
       Template.fromStack(stack),

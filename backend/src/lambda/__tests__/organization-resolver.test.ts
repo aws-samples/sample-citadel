@@ -51,6 +51,13 @@ const cognitoMock = mockClient(CognitoIdentityProviderClient);
 
 jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("org-uuid-123") }));
 
+// CIT-463: sweeping a membership row also closes that user's open streams.
+const invalidateUserSubscriptionsMock = jest.fn();
+jest.mock("../../utils/appsync-publish", () => ({
+  invalidateUserSubscriptions: (...args: unknown[]) =>
+    invalidateUserSubscriptionsMock(...args),
+}));
+
 import { handler } from "../organization-resolver";
 
 /** Builds a ConditionalCheckFailedException the same way AWS SDK v3 does. */
@@ -77,6 +84,7 @@ describe("organization-resolver", () => {
     // rows for this org" unless a test overrides the Query stub.
     dynamoMock.on(QueryCommand).resolves({ Items: [] });
     dynamoMock.on(BatchWriteCommand).resolves({ UnprocessedItems: {} });
+    invalidateUserSubscriptionsMock.mockReset().mockResolvedValue(undefined);
   });
 
   // REAL AppSync $context shape: the field name lives under `info.fieldName`,
@@ -893,6 +901,86 @@ describe("organization-resolver", () => {
       } finally {
         errSpy.mockRestore();
       }
+    });
+
+    test("invalidates the open streams of every swept sub, after its row is deleted (CIT-463)", async () => {
+      happyOrgRow();
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [
+          { sub: "sub-a", orgName: "Operations" },
+          { sub: "sub-b", orgName: "Operations" },
+        ],
+      });
+      const order: string[] = [];
+      dynamoMock.on(BatchWriteCommand).callsFake(() => {
+        order.push("batch-delete");
+        return { UnprocessedItems: {} };
+      });
+      invalidateUserSubscriptionsMock.mockImplementation((sub: string) => {
+        order.push(`invalidate:${sub}`);
+        return Promise.resolve();
+      });
+
+      await handler(
+        makeEvent("deleteOrganization", { orgId: "org-1" }, adminIdentity),
+      );
+
+      expect(invalidateUserSubscriptionsMock).toHaveBeenCalledTimes(2);
+      expect(invalidateUserSubscriptionsMock).toHaveBeenCalledWith("sub-a");
+      expect(invalidateUserSubscriptionsMock).toHaveBeenCalledWith("sub-b");
+      expect(order[0]).toBe("batch-delete");
+    });
+
+    test("a failed invalidation is logged and does not fail the delete (CIT-463)", async () => {
+      happyOrgRow();
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [{ sub: "sub-a", orgName: "Operations" }],
+      });
+      invalidateUserSubscriptionsMock.mockRejectedValue(
+        new Error("appsync down"),
+      );
+      const errSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+
+      try {
+        const result = await handler(
+          makeEvent("deleteOrganization", { orgId: "org-1" }, adminIdentity),
+        );
+        expect(result.success).toBe(true);
+        expect(errSpy).toHaveBeenCalled();
+      } finally {
+        errSpy.mockRestore();
+      }
+    });
+
+    test("does not invalidate a sub whose row delete failed or was left unprocessed (CIT-463)", async () => {
+      happyOrgRow();
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [{ sub: "sub-a", orgName: "Operations" }],
+      });
+      dynamoMock.on(BatchWriteCommand).rejects(new Error("throttled"));
+      const errSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+
+      try {
+        await handler(
+          makeEvent("deleteOrganization", { orgId: "org-1" }, adminIdentity),
+        );
+        // The row still exists, so the user is still a member: nothing to close.
+        expect(invalidateUserSubscriptionsMock).not.toHaveBeenCalled();
+      } finally {
+        errSpy.mockRestore();
+      }
+    });
+
+    test("no membership rows → nothing to invalidate (CIT-463)", async () => {
+      happyOrgRow();
+      await handler(
+        makeEvent("deleteOrganization", { orgId: "org-1" }, adminIdentity),
+      );
+      expect(invalidateUserSubscriptionsMock).not.toHaveBeenCalled();
     });
 
     test("cleanup runs only AFTER the org row is deleted (a blocked delete never touches membership rows)", async () => {

@@ -120,6 +120,8 @@ export interface RegistryStackProps extends cdk.StackProps {
    * belongs to the caller's organisation before storing it on the app.
    */
   projectsTable: dynamodb.ITable;
+  /** Live membership check (CIT-463) for the fabrication-event subscription authorizer. */
+  userOrgMembershipTable: dynamodb.ITable;
 }
 
 export class RegistryStack extends cdk.Stack {
@@ -1078,6 +1080,11 @@ export class RegistryStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           USER_POOL_ID: props.userPool.userPoolId,
+          // Live membership check (CIT-463, utils/live-authz-core.ts) — this
+          // resolver is always strict and reads the membership row, not
+          // Cognito; USER_ORG_MEMBERSHIP_TABLE replaces the AdminGetUser
+          // grant below.
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1091,12 +1098,11 @@ export class RegistryStack extends cdk.Stack {
       },
     );
 
-    fabricationEventSubscriptionAuthorizerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["cognito-idp:AdminGetUser"],
-        resources: [props.userPool.userPoolArn],
-      }),
+    // CIT-463: cognito-idp:AdminGetUser was unused dead weight (the
+    // authorizer never called it) and is replaced by the DynamoDB read the
+    // live membership check actually makes.
+    props.userOrgMembershipTable.grantReadData(
+      fabricationEventSubscriptionAuthorizerFunction,
     );
 
     const fabricationEventSubscriptionAuthorizerDataSource =
@@ -1105,10 +1111,30 @@ export class RegistryStack extends cdk.Stack {
         fabricationEventSubscriptionAuthorizerFunction,
       );
 
-    makeResolver(
+    // CIT-463: register an invalidation filter on the caller's sub, matching
+    // onChatter's authorizer in projects-stack.ts, so the projects-owned
+    // invalidateUserSubscriptions mutation can force-close this subscription
+    // too.
+    const ON_FABRICATION_EVENT_RESPONSE_MAPPING = `
+$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
+  "userSub": { "eq": $ctx.identity.sub }
+}))
+$util.toJson($ctx.result)`;
+
+    const onFabricationEventResolver = new appsyncCfn.CfnResolver(
+      this,
       "OnFabricationEventSubscriptionAuthorizerResolver",
-      "Subscription",
-      "onFabricationEvent",
+      {
+        apiId: props.appSyncApi.apiId,
+        typeName: "Subscription",
+        fieldName: "onFabricationEvent",
+        dataSourceName:
+          fabricationEventSubscriptionAuthorizerDataSource.attrName,
+        requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
+        responseMappingTemplate: ON_FABRICATION_EVENT_RESPONSE_MAPPING,
+      },
+    );
+    onFabricationEventResolver.addResourceDependency(
       fabricationEventSubscriptionAuthorizerDataSource,
     );
 

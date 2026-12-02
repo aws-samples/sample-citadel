@@ -1908,6 +1908,14 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "Decision 5e1498bc: see ADDITION_ALLOWLIST entry " +
       "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1.",
   },
+  {
+    logicalId: "Mutation.invalidateUserSubscriptions",
+    justification:
+      "CIT-463: IAM-only mutation that force-closes a user's open onChatter " +
+      "and onFabricationEvent subscriptions when their membership changes. " +
+      "NONE data source and resolver live in CitadelProjectsStack (a rail 1 " +
+      "backend-template addition is therefore not involved).",
+  },
 ];
 
 /**
@@ -1952,6 +1960,17 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "Role-gate enforcement mode (permissive|shadow|strict) for project, " +
       "workflow and tool writes; seeded at shadow. Additive SSM parameter, " +
       "no existing resource changes.",
+  },
+  // Live membership check enforcement-mode SSM parameter (CIT-463,
+  // utils/live-membership-mode.ts). Separate from the role gate so the two
+  // flip independently. Logical ID confirmed via a live
+  // `bash scripts/split-gates.sh dev` run.
+  {
+    logicalId: "LiveMembershipModeParam75C2298F",
+    justification:
+      "Live membership check enforcement mode (permissive|shadow|strict) for " +
+      "the privileged user-management mutations; seeded at shadow. Additive " +
+      "SSM parameter, no existing resource changes (CIT-463).",
   },
   // ═══════════════════════════════════════════════════════════════════════
   // Board task 4cc234d1 — Query.getPlatformAlarms cross-stack AppSync

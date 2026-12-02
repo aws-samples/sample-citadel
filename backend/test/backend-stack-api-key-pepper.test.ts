@@ -57,6 +57,7 @@ describe("CitadelRegistryStack — API-key HMAC pepper wiring (registry-agent-re
       adrsTable: backendStack.adrsTable,
       organisationTable: backendStack.organisationTable,
       projectsTable: backendStack.projectsTable,
+      userOrgMembershipTable: backendStack.userOrgMembershipTable,
     });
     template = Template.fromStack(stack);
   });

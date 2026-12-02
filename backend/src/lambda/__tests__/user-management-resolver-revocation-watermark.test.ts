@@ -21,6 +21,12 @@ jest.mock("../../utils/live-authz", () => ({
   assertLiveAuthority: (...args: unknown[]) => assertLiveAuthorityMock(...args),
 }));
 
+const invalidateUserSubscriptionsMock = jest.fn();
+jest.mock("../../utils/appsync-publish", () => ({
+  invalidateUserSubscriptions: (...args: unknown[]) =>
+    invalidateUserSubscriptionsMock(...args),
+}));
+
 import {
   CognitoIdentityProviderClient,
   AdminGetUserCommand,
@@ -83,6 +89,7 @@ beforeEach(() => {
   cognitoMock.reset();
   dynamoMock.reset();
   assertLiveAuthorityMock.mockReset().mockResolvedValue(undefined);
+  invalidateUserSubscriptionsMock.mockReset().mockResolvedValue(undefined);
   order = [];
   jest.spyOn(Date, "now").mockReturnValue(NOW_MS);
   jest.spyOn(console, "error").mockImplementation(() => undefined);
@@ -102,6 +109,10 @@ beforeEach(() => {
   cognitoMock.on(AdminUserGlobalSignOutCommand).callsFake(() => {
     order.push("global-signout");
     return {};
+  });
+  invalidateUserSubscriptionsMock.mockImplementation(() => {
+    order.push("invalidate-subscriptions");
+    return Promise.resolve();
   });
   dynamoMock.on(PutCommand).resolves({});
   dynamoMock.on(UpdateCommand).callsFake(() => {
@@ -187,7 +198,12 @@ describe("removeUserRole", () => {
     await handler(remove());
     expect(watermarkCalls()).toHaveLength(1);
     expect(watermarkCalls()[0].args[0].input.Key).toEqual({ sub: TARGET_SUB });
-    expect(order).toEqual(["remove-group", "watermark", "global-signout"]);
+    expect(order).toEqual([
+      "remove-group",
+      "watermark",
+      "global-signout",
+      "invalidate-subscriptions",
+    ]);
   });
 
   test("a failed watermark write still attempts the sign-out, then surfaces the error", async () => {
@@ -213,7 +229,11 @@ describe("adminResetUserPassword", () => {
     const result = (await handler(reset())) as { success: boolean };
     expect(result.success).toBe(true);
     expect(watermarkCalls()[0].args[0].input.Key).toEqual({ sub: TARGET_SUB });
-    expect(order).toEqual(["watermark", "global-signout"]);
+    expect(order).toEqual([
+      "watermark",
+      "global-signout",
+      "invalidate-subscriptions",
+    ]);
   });
 
   test("a failed watermark write still signs the user out and reports failure", async () => {
@@ -274,4 +294,31 @@ describe("assertLiveAuthority on the caller", () => {
       expect(assertLiveAuthorityMock).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("invalidateUserSubscriptions call (CIT-463)", () => {
+  test("is called with the target's sub after the watermark and sign-out", async () => {
+    withTarget();
+    await handler(
+      buildEvent("removeUserRole", { userId: "target-user", role: "viewer" }),
+    );
+    expect(invalidateUserSubscriptionsMock).toHaveBeenCalledWith(TARGET_SUB);
+    expect(order).toEqual([
+      "remove-group",
+      "watermark",
+      "global-signout",
+      "invalidate-subscriptions",
+    ]);
+  });
+
+  test("a failed invalidation call does not fail the mutation", async () => {
+    withTarget();
+    invalidateUserSubscriptionsMock.mockRejectedValue(
+      new Error("appsync down"),
+    );
+    const result = (await handler(
+      buildEvent("removeUserRole", { userId: "target-user", role: "viewer" }),
+    )) as { success: boolean };
+    expect(result.success).toBe(true);
+  });
 });

@@ -1,5 +1,6 @@
 import { AppSyncResolverEvent } from "aws-lambda";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { checkLiveAuthority } from "../utils/live-authz-core";
 
 /**
  * Subscription-connect authorization resolver for `onChatter(orgId: ID!)`
@@ -19,8 +20,20 @@ import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
  *
  * Rule: `event.arguments.orgId` must equal the caller's server-derived org
  * (`extractOrgFromEvent`), UNLESS the caller is an admin
- * (`isAdminFromEvent`), which bypasses the check entirely. Fails closed —
+ * (`isAdminFromEvent`), which bypasses the org comparison. Fails closed —
  * a caller with no resolvable org is refused, not waved through.
+ *
+ * CIT-463: ALSO runs the live membership check (utils/live-authz-core.ts) —
+ * the UserOrgMembership row, not the token's claim — and refuses the
+ * subscribe when the row has moved the caller to a different organisation,
+ * or when the token predates the row's `revokedBefore` watermark. Unlike
+ * the privileged-resolver check in utils/live-authz.ts, this one is ALWAYS
+ * strict and has no SSM-staged mode: an open subscription is exactly the
+ * leak this check exists to close (MEDIUM finding 01a22962c85870), and it
+ * runs once per subscribe, not once per mutation, so the extra cost is
+ * small. An admin skips only the org comparison; the live check still runs
+ * for them (an admin with no org claim has no row to compare, so only the
+ * watermark applies, which is what refuses a demoted admin's stale token).
  *
  * Wired as the Lambda data source behind BOTH `Subscription.onChatter`
  * and `Subscription.onFabricationEvent` in the CDK (same handler, same
@@ -44,22 +57,35 @@ type SubscriptionAuthEvent = AppSyncResolverEvent<OnChatterArguments>;
 export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
   const requestedOrgId = event.arguments?.orgId;
 
-  if (isAdminFromEvent(event)) {
-    return null;
+  // The org comparison is skipped for an admin (they may watch any org), but
+  // the live check below is not: a demoted admin's stale token still carries
+  // the admin group, and only the revocation watermark refuses it.
+  if (!isAdminFromEvent(event)) {
+    const callerOrgId = await extractOrgFromEvent(event);
+
+    if (!requestedOrgId || !callerOrgId || requestedOrgId !== callerOrgId) {
+      console.warn("Subscription refused: cross-org or unresolved org", {
+        fieldName: event.info?.fieldName,
+        requestedOrgId,
+        callerOrgResolved: Boolean(callerOrgId),
+      });
+      throw new CrossOrgSubscriptionError();
+    }
   }
 
-  const callerOrgId = await extractOrgFromEvent(event);
-
-  if (!requestedOrgId || !callerOrgId || requestedOrgId !== callerOrgId) {
-    console.warn("Subscription refused: cross-org or unresolved org", {
+  const liveDecision = await checkLiveAuthority(event);
+  if (!liveDecision.allowed) {
+    console.warn("Subscription refused: live membership check failed", {
       fieldName: event.info?.fieldName,
-      requestedOrgId,
-      callerOrgResolved: Boolean(callerOrgId),
+      reason: liveDecision.reason,
     });
     throw new CrossOrgSubscriptionError();
   }
 
   // Subscription resolvers return null on success — AppSync then applies
-  // the implicit orgId filter registered from this same argument.
+  // the implicit orgId filter registered from this same argument, and the
+  // response mapping template additionally registers an invalidation
+  // filter on the caller's sub (CDK wiring, projects-stack.ts /
+  // registry-stack.ts).
   return null;
 };

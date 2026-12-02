@@ -223,13 +223,24 @@ class ServerService {
   /**
    * Subscribe to GraphQL subscriptions
    */
-  subscribe(subscription: string, variables: any, callback: (data: any) => void) {
+  subscribe(
+    subscription: string,
+    variables: any,
+    callback: (data: any) => void,
+    handlers?: { onError?: (error: any) => void; onComplete?: () => void }
+  ) {
     const sub = this.client.graphql({
       query: subscription,
       variables,
     } as any).subscribe({
       next: ({ data }: any) => callback(data),
-      error: (error: any) => console.error('Subscription error:', error)
+      error: (error: any) => {
+        console.error('Subscription error:', error);
+        handlers?.onError?.(error);
+      },
+      // The server ends a stream when it invalidates it (membership change);
+      // the caller decides whether to resubscribe.
+      complete: () => handlers?.onComplete?.(),
     });
     return () => sub.unsubscribe();
   }

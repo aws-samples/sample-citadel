@@ -2556,6 +2556,28 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // CIT-463: the two Lambdas that change or sweep a user's membership call
+    // the IAM-only invalidateUserSubscriptions mutation (utils/
+    // appsync-publish.ts) to close that user's open onChatter /
+    // onFabricationEvent streams. The API is created after these functions,
+    // so the endpoint is added here. appsync:GraphQL is scoped to that one
+    // field, the same shape as the fan-out grant above.
+    for (const fn of [
+      userManagementResolverFunction,
+      organizationResolverFunction,
+    ]) {
+      fn.addEnvironment("APPSYNC_ENDPOINT", this.appSyncApi.graphqlUrl);
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["appsync:GraphQL"],
+          resources: [
+            `${this.appSyncApi.arn}/types/Mutation/fields/invalidateUserSubscriptions`,
+          ],
+        }),
+      );
+    }
+
     // Fan-out failure observability: the fan-out Lambda emits a best-effort
     // Citadel/Workflows FanoutPublishFailure metric whenever a publish fails
     // (non-2xx HTTP status OR a 200 carrying a GraphQL `errors` array).
