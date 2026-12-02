@@ -47,6 +47,14 @@ const cwMock = mockClient(CloudWatchClient);
 
 const TABLE = "test-agents-table";
 const RECORD_ID = "mjaKkVyqoFGN";
+// A seeder-owned row carries the seeder's full config. It must be one the
+// supervisor can build a tool from, or the completeness rule keeps the row
+// inactive and the status write also sets configStatus.
+const SEEDER_CONFIG = {
+  name: "demo-echo-agent",
+  description: "Demo agent",
+  schema: { type: "object", properties: {} },
+};
 
 function makeRecord(overrides: Partial<RegistryRecord> = {}): RegistryRecord {
   return {
@@ -101,7 +109,8 @@ describe("syncSeederOwnedRow", () => {
     expect(expr).toContain("registryStatus");
     expect(expr).toContain("state");
     // Must NOT set config, orgId, citadelKind, projectionVersion
-    expect(expr).not.toContain("config");
+    // configStatus is bookkeeping; the config attribute itself is never set.
+    expect(expr).not.toMatch(/#config(?!Status)/);
     expect(expr).not.toContain("orgId");
     expect(expr).not.toContain("citadelKind");
     expect(expr).not.toContain("projectionVersion");
@@ -119,6 +128,7 @@ describe("handleGaUpsert seeder guard", () => {
         agentId: RECORD_ID,
         createdBy: "seedConfig",
         projectionVersion: PROJECTION_VERSION,
+        config: SEEDER_CONFIG,
       },
     });
     // UpdateCommand for syncSeederOwnedRow succeeds
@@ -137,7 +147,8 @@ describe("handleGaUpsert seeder guard", () => {
     const expr = updateCalls[0].args[0].input.UpdateExpression as string;
     // Approval fields present, config absent
     expect(expr).toContain("registryStatus");
-    expect(expr).not.toContain("config");
+    // configStatus is bookkeeping; the config attribute itself is never set.
+    expect(expr).not.toMatch(/#config(?!Status)/);
   });
 
   it("falls through to standard merge when row is NOT seeder-owned", async () => {
@@ -205,6 +216,7 @@ describe("handleGaUpsert seeder guard", () => {
         Item: {
           agentId: RECORD_ID,
           projectionVersion: PROJECTION_VERSION,
+          config: SEEDER_CONFIG,
           // createdBy is MISSING — this is the damage scenario
         },
       })
@@ -233,7 +245,8 @@ describe("handleGaUpsert seeder guard", () => {
     expect(updateCalls).toHaveLength(1);
     const expr = updateCalls[0].args[0].input.UpdateExpression as string;
     expect(expr).toContain("registryStatus");
-    expect(expr).not.toContain("config");
+    // configStatus is bookkeeping; the config attribute itself is never set.
+    expect(expr).not.toMatch(/#config(?!Status)/);
   });
 
   it("falls through when row is damaged AND has no pointer", async () => {
@@ -277,6 +290,7 @@ describe("handleGaUpsert seeder guard", () => {
         Item: {
           agentId: RECORD_ID,
           projectionVersion: PROJECTION_VERSION,
+          config: SEEDER_CONFIG,
           // createdBy is MISSING — must rely on pointer fallback
         },
       })
@@ -304,6 +318,7 @@ describe("handleGaUpsert seeder guard", () => {
     expect(updateCalls).toHaveLength(1);
     const expr = updateCalls[0].args[0].input.UpdateExpression as string;
     expect(expr).toContain("registryStatus");
-    expect(expr).not.toContain("config");
+    // configStatus is bookkeeping; the config attribute itself is never set.
+    expect(expr).not.toMatch(/#config(?!Status)/);
   });
 });

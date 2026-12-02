@@ -723,15 +723,68 @@ export interface ToolProjectionRow extends ToolCacheRecord {
 }
 
 /**
+ * True when `config` is not a usable config at all: absent, not a JSON
+ * object, or an object with no keys. Such a config carries nothing worth
+ * protecting from an overwrite.
+ */
+function isEmptyAgentConfig(config: unknown): boolean {
+  const parsed = parseAgentConfigObject(config);
+  return parsed === undefined || Object.keys(parsed).length === 0;
+}
+
+/**
+ * Reads the attributes the completeness rule needs from an existing agent
+ * row. `null` when the row is absent; `undefined` when it could not be read
+ * (completeness unknown, so callers leave the mapped state alone, the same
+ * stance {@link buildGaMergeFields} takes for an unreadable row).
+ */
+async function readAgentRowConfig(
+  client: DynamoDBDocumentClient,
+  tableName: string,
+  agentId: string,
+  source: string,
+): Promise<Record<string, unknown> | null | undefined> {
+  try {
+    const res = await client.send(
+      new GetCommand({
+        TableName: tableName,
+        Key: { agentId },
+        ProjectionExpression: "#cfg",
+        ExpressionAttributeNames: { "#cfg": "config" },
+      }),
+    );
+    return (res?.Item as Record<string, unknown> | undefined) ?? null;
+  } catch (err) {
+    console.warn(
+      `${source}: could not read the row for "${agentId}", config completeness unknown (mapped state stands):`,
+      err,
+    );
+    return undefined;
+  }
+}
+
+/**
  * Builds a full projection row for an agent, suitable for list-from-projection
  * reads. Includes everything `mapToAgentConfig` returns so the read path can
  * skip the N+1 registry fetch entirely.
+ *
+ * `configOverride` is the config of the row already in the table, passed by
+ * {@link writeProjectionRow} when the record carries none. It is projected
+ * in place of the record's empty config, so the completeness rule below runs
+ * on the config the row will actually hold.
  */
 export function buildAgentProjectionRow(
   record: RegistryRecord,
+  configOverride?: Record<string, unknown> | string,
 ): AgentProjectionRow {
   const payload = recordToResourcePayload(record);
   const base = buildAgentCacheRecordBase(record.recordId, payload);
+  if (configOverride !== undefined) {
+    base.config = configOverride;
+    // The base flagged the record's empty config; the contract below re-flags
+    // the override if it is unusable.
+    delete base.configStatus;
+  }
   const meta = deserializeCustomMetadata(
     record.customDescriptorContent ?? null,
     AGENT_METADATA_DEFAULTS,
@@ -1518,12 +1571,19 @@ async function emitNameKeyCollisionMetric(
  * never touching config, orgId, projectionVersion, or citadelKind.
  * Used by the seeder guard in handleGaUpsert to prevent the GA merge path
  * from overwriting the seeder's full config with a sparse projection.
+ *
+ * The state it writes still obeys the config completeness rule: a row whose
+ * config the supervisor cannot build a tool from is never set `active`, and
+ * a complete one has any stale `configStatus` removed. `existing` is the row
+ * as the caller read it; when omitted the row is read here. An unreadable row
+ * leaves the mapped state alone.
  */
 export async function syncSeederOwnedRow(
   tableName: string,
   resourceId: string,
   record: RegistryRecord,
   eventTime?: string,
+  existing?: Record<string, unknown> | null,
 ): Promise<void> {
   const now = new Date().toISOString();
   const names: Record<string, string> = {
@@ -1533,6 +1593,7 @@ export async function syncSeederOwnedRow(
     ":updatedAt": now,
   };
   const setClauses: string[] = ["#updatedAt = :updatedAt"];
+  let removeConfigStatus = false;
 
   if (eventTime) {
     names["#lastRegistryEventAt"] = "lastRegistryEventAt";
@@ -1552,8 +1613,40 @@ export async function syncSeederOwnedRow(
     // Map to internal state
     const mappedState = toInternalStateFromGaStatus(record.status);
     if (mappedState !== undefined) {
+      let state: string = mappedState;
+      const row =
+        existing !== undefined
+          ? existing
+          : await readAgentRowConfig(
+              docClient,
+              tableName,
+              resourceId,
+              "syncSeederOwnedRow",
+            );
+      if (row) {
+        const guarded = demoteIncompleteAgentConfig<{
+          config: unknown;
+          state?: string;
+          configStatus?: string;
+        }>(
+          { config: row.config, state: mappedState },
+          {
+            source: "registry-sync",
+            agentId: resourceId,
+            registryStatus: record.status,
+          },
+        );
+        state = guarded.state ?? mappedState;
+        names["#configStatus"] = "configStatus";
+        if (guarded.configStatus !== undefined) {
+          values[":configStatus"] = guarded.configStatus;
+          setClauses.push("#configStatus = :configStatus");
+        } else {
+          removeConfigStatus = true;
+        }
+      }
       names["#state"] = "state";
-      values[":state"] = mappedState;
+      values[":state"] = state;
       setClauses.push("#state = :state");
     }
   }
@@ -1584,7 +1677,9 @@ export async function syncSeederOwnedRow(
     new UpdateCommand({
       TableName: tableName,
       Key: { agentId: resourceId },
-      UpdateExpression: `SET ${setClauses.join(", ")}`,
+      UpdateExpression:
+        `SET ${setClauses.join(", ")}` +
+        (removeConfigStatus ? " REMOVE #configStatus" : ""),
       ExpressionAttributeNames: names,
       ExpressionAttributeValues: values,
     }),
@@ -1688,7 +1783,13 @@ export async function handleGaUpsert(
       }
 
       if (isSeederOwned) {
-        await syncSeederOwnedRow(tableName, resourceId, record, eventTime);
+        await syncSeederOwnedRow(
+          tableName,
+          resourceId,
+          record,
+          eventTime,
+          existingRow,
+        );
         return;
       }
     } catch (err) {
@@ -1768,6 +1869,23 @@ export async function handleGaUpsert(
     );
   }
 
+  // A complete config carries no configStatus (the convention every builder
+  // follows), so a flag left by an earlier incomplete write is removed. Only
+  // when completeness is known and the merge sets no configStatus itself: a
+  // path may not be both SET and REMOVEd.
+  const clearConfigStatus =
+    resourceType === "agent" &&
+    !("configStatus" in fields) &&
+    !("configStatus" in defaults.values) &&
+    (fields.config !== undefined ||
+      (existingRow !== undefined && existingRow !== null)) &&
+    missingAgentConfigParts(
+      parseAgentConfigObject(
+        fields.config !== undefined ? fields.config : existingRow?.config,
+      ),
+    ).length === 0;
+  if (clearConfigStatus) names["#configStatus"] = "configStatus";
+
   names["#createdAt"] = "createdAt";
   const recordCreatedAt =
     record.createdAt instanceof Date
@@ -1787,7 +1905,9 @@ export async function handleGaUpsert(
   const params: UpdateCommandInput = {
     TableName: tableName,
     Key: getKeyForResource(resourceType, resourceId),
-    UpdateExpression: `SET ${setClauses.join(", ")}`,
+    UpdateExpression:
+      `SET ${setClauses.join(", ")}` +
+      (clearConfigStatus ? " REMOVE #configStatus" : ""),
     ExpressionAttributeNames: names,
     ExpressionAttributeValues: values,
   };
@@ -1855,14 +1975,47 @@ export async function writeProjectionRow(
   record: RegistryRecord,
   eventTime?: string,
 ): Promise<void> {
+  // A record without a config must not wipe a hand-fixed one: when the row
+  // already holds a non-empty config, project that config (so state and
+  // configStatus follow it) and leave the attribute out of the SET clause.
+  // `undefined` = the row could not be read, so the "{}" fallback is written
+  // with if_not_exists and can never replace an existing value.
+  let keepExistingConfig = false;
+  let configIfNotExists = false;
+  let configOverride: Record<string, unknown> | string | undefined;
+  if (resourceType === "agent") {
+    const recordMeta = deserializeCustomMetadata(
+      record.customDescriptorContent ?? null,
+      AGENT_METADATA_DEFAULTS,
+    );
+    if (isEmptyAgentConfig(recordMeta.config)) {
+      const row = await readAgentRowConfig(
+        docClient,
+        tableName,
+        resourceId,
+        "writeProjectionRow",
+      );
+      if (row === undefined) {
+        configIfNotExists = true;
+      } else if (row !== null && !isEmptyAgentConfig(row.config)) {
+        keepExistingConfig = true;
+        configOverride = row.config as Record<string, unknown> | string;
+        console.warn(
+          `writeProjectionRow: keeping existing config for agent "${resourceId}", the record carries none`,
+        );
+      }
+    }
+  }
+
   const projectionRow =
     resourceType === "agent"
-      ? buildAgentProjectionRow(record)
+      ? buildAgentProjectionRow(record, configOverride)
       : buildToolProjectionRow(record);
 
   const projNames: Record<string, string> = {};
   const projValues: Record<string, unknown> = {};
   const projClauses: string[] = [];
+  const projRemoves: string[] = [];
 
   const keyAttr = resourceType === "agent" ? "agentId" : "toolId";
   for (const [attr, value] of Object.entries(projectionRow)) {
@@ -1880,10 +2033,26 @@ export async function writeProjectionRow(
     // starts to (meaning "delete this attribute"), it must be handled as
     // its own case with a REMOVE clause, not folded into this skip.
     if (value === undefined) continue;
+    if (attr === "config" && keepExistingConfig) continue;
     const safeName = attr.replace(/[^a-zA-Z0-9_]/g, "_");
     projNames[`#p_${safeName}`] = attr;
     projValues[`:p_${safeName}`] = value;
-    projClauses.push(`#p_${safeName} = :p_${safeName}`);
+    projClauses.push(
+      attr === "config" && configIfNotExists
+        ? `#p_${safeName} = if_not_exists(#p_${safeName}, :p_${safeName})`
+        : `#p_${safeName} = :p_${safeName}`,
+    );
+  }
+
+  // A complete agent row has no configStatus attribute (the builders omit
+  // it), and an omitted attribute is never written, so a flag left by an
+  // earlier incomplete write is removed explicitly.
+  if (
+    resourceType === "agent" &&
+    (projectionRow as AgentProjectionRow).configStatus === undefined
+  ) {
+    projNames["#p_configStatus"] = "configStatus";
+    projRemoves.push("#p_configStatus");
   }
 
   // Ensure lastRegistryEventAt is set (and never regressed)
@@ -1900,7 +2069,9 @@ export async function writeProjectionRow(
     new UpdateCommand({
       TableName: tableName,
       Key: getKeyForResource(resourceType, resourceId),
-      UpdateExpression: `SET ${projClauses.join(", ")}`,
+      UpdateExpression:
+        `SET ${projClauses.join(", ")}` +
+        (projRemoves.length > 0 ? ` REMOVE ${projRemoves.join(", ")}` : ""),
       ExpressionAttributeNames: projNames,
       ExpressionAttributeValues: projValues,
     }),
@@ -1965,6 +2136,13 @@ export async function handleDelete(
 /**
  * Handles STATUS_CHANGED events — updates only the state field using the
  * status mapping. Uses a conditional write for idempotency.
+ *
+ * For an agent the mapped state obeys the config completeness rule: the
+ * row's config is read first, and one the supervisor cannot build a tool
+ * from is written `inactive` with `configStatus: "incomplete"`, whatever the
+ * new status says. A complete config has a stale `configStatus` removed. An
+ * unreadable or absent row leaves the mapped state alone (an absent row
+ * fails the condition anyway).
  */
 export async function handleStatusChanged(
   tableName: string,
@@ -1976,29 +2154,79 @@ export async function handleStatusChanged(
   const keyAttr = resourceType === "agent" ? "agentId" : "toolId";
   const now = new Date().toISOString();
 
+  let newState = mappedState;
+  let incomplete = false;
+  let complete = false;
+  if (resourceType === "agent") {
+    const row = await readAgentRowConfig(
+      docClient,
+      tableName,
+      resourceId,
+      "handleStatusChanged",
+    );
+    if (row) {
+      const guarded = demoteIncompleteAgentConfig<{
+        config: unknown;
+        state?: string;
+        configStatus?: string;
+      }>(
+        { config: row.config, state: mappedState },
+        {
+          source: "registry-sync",
+          agentId: resourceId,
+          registryStatus: newStatus,
+        },
+      );
+      incomplete = guarded.configStatus !== undefined;
+      complete = !incomplete;
+      newState = guarded.state ?? mappedState;
+    }
+  }
+
+  const names: Record<string, string> = {
+    "#key": keyAttr,
+    "#state": "state",
+    "#updatedAt": "updatedAt",
+    "#registryStatus": "registryStatus",
+    "#statusUpdatedAt": "statusUpdatedAt",
+  };
+  const values: Record<string, unknown> = {
+    ":newState": newState,
+    ":now": now,
+    ":newStatus": newStatus,
+  };
+  // registryStatus is SET to the RAW newStatus (never the mapped internal
+  // state) alongside #state, so the denormalized approval signal reflects
+  // the true registry status even when it maps to the same internal `state`
+  // as before.
+  let updateExpression =
+    "SET #state = :newState, #updatedAt = :now, #registryStatus = :newStatus, #statusUpdatedAt = :now";
+  // Idempotency: only update if the state is actually different
+  let condition = `attribute_exists(#key) AND (attribute_not_exists(#state) OR #state <> :newState)`;
+
+  if (incomplete) {
+    names["#configStatus"] = "configStatus";
+    values[":configStatus"] = "incomplete";
+    updateExpression += ", #configStatus = :configStatus";
+    // A row already held inactive for its config would match the state-only
+    // condition and drop the new registryStatus, so also let the write
+    // through when the status or the flag changes.
+    condition =
+      `attribute_exists(#key) AND (attribute_not_exists(#state) OR #state <> :newState` +
+      ` OR attribute_not_exists(#registryStatus) OR #registryStatus <> :newStatus` +
+      ` OR attribute_not_exists(#configStatus) OR #configStatus <> :configStatus)`;
+  } else if (complete) {
+    names["#configStatus"] = "configStatus";
+    updateExpression += " REMOVE #configStatus";
+  }
+
   const params: UpdateCommandInput = {
     TableName: tableName,
     Key: getKeyForResource(resourceType, resourceId),
-    // registryStatus is SET to the RAW newStatus (never the mapped
-    // internal state) alongside #state, so the denormalized approval
-    // signal reflects the true registry status even when it maps to the
-    // same internal `state` as before.
-    UpdateExpression:
-      "SET #state = :newState, #updatedAt = :now, #registryStatus = :newStatus, #statusUpdatedAt = :now",
-    // Idempotency: only update if the state is actually different
-    ConditionExpression: `attribute_exists(#key) AND (attribute_not_exists(#state) OR #state <> :newState)`,
-    ExpressionAttributeNames: {
-      "#key": keyAttr,
-      "#state": "state",
-      "#updatedAt": "updatedAt",
-      "#registryStatus": "registryStatus",
-      "#statusUpdatedAt": "statusUpdatedAt",
-    },
-    ExpressionAttributeValues: {
-      ":newState": mappedState,
-      ":now": now,
-      ":newStatus": newStatus,
-    },
+    UpdateExpression: updateExpression,
+    ConditionExpression: condition,
+    ExpressionAttributeNames: names,
+    ExpressionAttributeValues: values,
   };
 
   await docClient.send(new UpdateCommand(params));
