@@ -17,6 +17,13 @@ import { mockClient } from "aws-sdk-client-mock";
 
 const dynamoMock = mockClient(DynamoDBDocumentClient);
 
+const mockWriteAuditRow = jest.fn();
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: (...args: unknown[]) => mockWriteAuditRow(...args),
+}));
+import { LedgerWriteError } from "../../utils/governance-ledger-writer";
+
 import { handler } from "../organization-resolver";
 
 const ORG = "11111111-1111-4111-8111-111111111111";
@@ -40,6 +47,13 @@ const nonAdminIdentity = {
   "cognito:groups": ["project_manager"],
 };
 
+const OLD_ROW: Record<string, unknown> = {
+  orgId: ORG,
+  name: "acme",
+  description: "",
+  createdAt: "2026-01-01T00:00:00.000Z",
+};
+
 function lastUpdate() {
   const calls = dynamoMock.commandCalls(UpdateCommand);
   expect(calls.length).toBeGreaterThan(0);
@@ -51,16 +65,10 @@ describe("setOrganizationEnforcementMode", () => {
     dynamoMock.reset();
     dynamoMock.on(GetCommand).resolves({ Item: undefined });
     dynamoMock.on(PutCommand).resolves({});
-    dynamoMock.on(UpdateCommand).resolves({
-      Attributes: {
-        orgId: ORG,
-        name: "acme",
-        description: "",
-        createdAt: "2026-01-01T00:00:00.000Z",
-        enforcementMode: "strict",
-        enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
-      },
-    });
+    // The update returns the row as it was BEFORE the write (ALL_OLD).
+    dynamoMock.on(UpdateCommand).resolves({ Attributes: { ...OLD_ROW } });
+    mockWriteAuditRow.mockReset();
+    mockWriteAuditRow.mockResolvedValue("finding-1");
     jest.spyOn(console, "log").mockImplementation(() => undefined);
     jest.spyOn(console, "info").mockImplementation(() => undefined);
   });
@@ -75,6 +83,7 @@ describe("setOrganizationEnforcementMode", () => {
       ).rejects.toThrow(/UnauthorizedError/);
       expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
     });
 
     test("a caller with no identity is refused", async () => {
@@ -148,6 +157,7 @@ describe("setOrganizationEnforcementMode", () => {
       await expect(
         handler(makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity)),
       ).rejects.toThrow(/ValidationError: organization .* does not exist/);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
     });
 
     test.each(["STRICT", "off", "", 3])(
@@ -157,6 +167,7 @@ describe("setOrganizationEnforcementMode", () => {
           handler(makeEvent({ orgId: ORG, mode }, adminIdentity)),
         ).rejects.toThrow(/ValidationError/);
         expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
+        expect(mockWriteAuditRow).not.toHaveBeenCalled();
       },
     );
 
@@ -167,18 +178,182 @@ describe("setOrganizationEnforcementMode", () => {
       expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
     });
 
-    test("returns the organisation with the override and cutoff", async () => {
+    test("asks DynamoDB for the pre-update row (ALL_OLD)", async () => {
+      await handler(makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity));
+      expect(lastUpdate().ReturnValues).toBe("ALL_OLD");
+    });
+
+    test("returns the organisation with the new override and the cutoff stamped now", async () => {
       const result = await handler(
         makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity),
       );
+      const now = lastUpdate().ExpressionAttributeValues?.[":now"];
       expect(result).toEqual({
         orgId: ORG,
         name: "acme",
         description: "",
         createdAt: "2026-01-01T00:00:00.000Z",
         enforcementMode: "strict",
+        enforcementEffectiveAt: now,
+      });
+    });
+
+    test("keeps the existing cutoff in the response when one was already set", async () => {
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: {
+          ...OLD_ROW,
+          enforcementMode: "shadow",
+          enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
+        },
+      });
+      const result = await handler(
+        makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity),
+      );
+      expect(result).toMatchObject({
+        enforcementMode: "strict",
         enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
       });
+    });
+
+    test("permissive on a fresh org returns a null cutoff", async () => {
+      const result = await handler(
+        makeEvent({ orgId: ORG, mode: "permissive" }, adminIdentity),
+      );
+      expect(result).toMatchObject({
+        enforcementMode: "permissive",
+        enforcementEffectiveAt: null,
+      });
+    });
+
+    test("clearing returns a null mode and keeps the existing cutoff", async () => {
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: {
+          ...OLD_ROW,
+          enforcementMode: "strict",
+          enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
+        },
+      });
+      const result = await handler(
+        makeEvent({ orgId: ORG, mode: null }, adminIdentity),
+      );
+      expect(result).toMatchObject({
+        enforcementMode: null,
+        enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
+      });
+    });
+  });
+  describe("governance ledger audit row", () => {
+    const OLD_STRICT: Record<string, unknown> = {
+      ...OLD_ROW,
+      enforcementMode: "strict",
+      enforcementEffectiveAt: "2026-02-01T00:00:00.000Z",
+    };
+
+    test("tightening a fresh org writes one permit row keyed by the org NAME", async () => {
+      await handler(makeEvent({ orgId: ORG, mode: "shadow" }, adminIdentity));
+      const now = lastUpdate().ExpressionAttributeValues?.[":now"];
+
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      const row = mockWriteAuditRow.mock.calls[0][0];
+      expect(row).toMatchObject({
+        scope: "org-enforcement-mode",
+        decision: "permit",
+        requestingAgent: "org-enforcement-mode",
+        targetAgent: "acme",
+        orgId: "acme",
+        decidedBy: "admin-1",
+        workflowId: `AUDIT#org-enforcement-mode#${ORG}`,
+      });
+      expect(row.orgId).not.toBe(ORG);
+      expect(row.reason).toContain("acme");
+      expect(row.reason).toContain("none -> shadow");
+      expect(row.reason).toContain(`cutoff ${now}`);
+      expect(row.reason).toContain("admin-1");
+    });
+
+    test("a later change records the before mode and the preserved cutoff", async () => {
+      dynamoMock.on(UpdateCommand).resolves({ Attributes: OLD_STRICT });
+      await handler(
+        makeEvent({ orgId: ORG, mode: "permissive" }, adminIdentity),
+      );
+      const row = mockWriteAuditRow.mock.calls[0][0];
+      expect(row.reason).toContain("strict -> permissive");
+      expect(row.reason).toContain("cutoff 2026-02-01T00:00:00.000Z");
+    });
+
+    test("clearing the override writes a row that ends in none", async () => {
+      dynamoMock.on(UpdateCommand).resolves({ Attributes: OLD_STRICT });
+      await handler(makeEvent({ orgId: ORG, mode: null }, adminIdentity));
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      const row = mockWriteAuditRow.mock.calls[0][0];
+      expect(row.reason).toContain("strict -> none");
+      expect(row.reason).toContain("cutoff 2026-02-01T00:00:00.000Z");
+    });
+
+    test("permissive on a fresh org records no cutoff", async () => {
+      await handler(
+        makeEvent({ orgId: ORG, mode: "permissive" }, adminIdentity),
+      );
+      const row = mockWriteAuditRow.mock.calls[0][0];
+      expect(row.reason).toContain("none -> permissive");
+      expect(row.reason).toContain("cutoff none");
+    });
+
+    test("the row is written after the update, not before", async () => {
+      const order: string[] = [];
+      dynamoMock.on(UpdateCommand).callsFake(() => {
+        order.push("update");
+        return { Attributes: { ...OLD_ROW } };
+      });
+      mockWriteAuditRow.mockImplementation(async () => {
+        order.push("ledger");
+        return "finding-1";
+      });
+      await handler(makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity));
+      expect(order).toEqual(["update", "ledger"]);
+    });
+
+    test("a ledger failure fails the mutation (fail-closed) after the change was logged", async () => {
+      const info = jest.spyOn(console, "info");
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+      await expect(
+        handler(makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity)),
+      ).rejects.toThrow(/ledger down/);
+      // The update was applied; the log line preserves before/after for retry.
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      const logged = info.mock.calls
+        .map((c) => String(c[0]))
+        .find((l) => l.includes("enforcement_mode_set"));
+      expect(logged).toBeDefined();
+      const parsed = JSON.parse(logged as string);
+      expect(parsed).toMatchObject({
+        orgId: ORG,
+        before: null,
+        after: "strict",
+        actor: "admin-1",
+      });
+    });
+
+    test("the enforcement_mode_set log line is emitted before the ledger write", async () => {
+      const order: string[] = [];
+      jest.spyOn(console, "info").mockImplementation((line: unknown) => {
+        if (String(line).includes("enforcement_mode_set")) order.push("log");
+      });
+      mockWriteAuditRow.mockImplementation(async () => {
+        order.push("ledger");
+        return "finding-1";
+      });
+      await handler(makeEvent({ orgId: ORG, mode: "strict" }, adminIdentity));
+      expect(order).toEqual(["log", "ledger"]);
+    });
+
+    test("never loosens the cutoff expression: permissive and clear still omit it", async () => {
+      await handler(
+        makeEvent({ orgId: ORG, mode: "permissive" }, adminIdentity),
+      );
+      expect(lastUpdate().UpdateExpression).not.toContain(
+        "enforcementEffectiveAt",
+      );
     });
   });
 });
