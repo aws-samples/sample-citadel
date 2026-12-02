@@ -37,8 +37,11 @@ import {
   PutEventsCommand,
 } from "@aws-sdk/client-eventbridge";
 import { mockClient } from "aws-sdk-client-mock";
+import { installFakeAppsTable } from "./fixtures/fake-apps-table";
 
 const ebMock = mockClient(EventBridgeClient);
+// Manifest writes take a per-app lock row in the AppsTable (CIT-462 B).
+installFakeAppsTable();
 
 // ── Stateful in-memory registry ─────────────────────────────────────────────
 // The shared fixture's updateResource does not translate `customMetadata` →

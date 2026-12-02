@@ -71,6 +71,30 @@ export class RegistryThrottledError extends Error {
 }
 
 /**
+ * Thrown by `updateResource` when UpdateRegistryRecord answers
+ * ConflictException: the record is mid-update or was changed by another
+ * writer. `withRetry` does not retry it: the caller decides whether to
+ * re-read and try again. Matched by `name` as well as `instanceof` so callers
+ * whose tests mock this module without the class still recognise it.
+ *
+ * Not a concurrency fence: the registry's `recordVersion` is a client-set
+ * label, not compare-and-set (CIT-462 part B, decision 0c1463eb), so app
+ * manifest writes serialise on a per-app lock item instead
+ * (utils/app-manifest-lock.ts).
+ */
+export class RegistryConflictError extends Error {
+  readonly recordId: string;
+  constructor(recordId: string, cause?: unknown) {
+    super(
+      `Conflict: registry record ${recordId} was modified concurrently` +
+        (cause instanceof Error && cause.message ? ` (${cause.message})` : ""),
+    );
+    this.name = "RegistryConflictError";
+    this.recordId = recordId;
+  }
+}
+
+/**
  * Structured error for the agent-record approval lifecycle gate: illegal
  * status transitions and pending-immutability violations. Carries a `code`
  * so callers/UIs can branch on failure kind rather than string-matching the
@@ -1245,34 +1269,43 @@ export class RegistryService {
     input: UpdateResourceInput,
   ): Promise<RegistryRecord> {
     const recordId = id;
-    const result = await this.withRetry(() =>
-      this.client.send(
-        new UpdateRegistryRecordCommand({
-          registryId: this.registryId,
-          recordId,
-          // Renames hit the same name constraint as creates — sanitize with
-          // the shared rule (legal names pass through unchanged).
-          name:
-            input.name != null ? sanitizeRegistryName(input.name) : undefined,
-          description:
-            input.description != null
-              ? { optionalValue: input.description }
-              : undefined,
-          descriptors:
-            input.customMetadata != null
-              ? {
-                  optionalValue: {
-                    custom: {
-                      optionalValue: {
-                        data: { optionalValue: input.customMetadata },
+    const result = await this.withRetry(async () => {
+      try {
+        return await this.client.send(
+          new UpdateRegistryRecordCommand({
+            registryId: this.registryId,
+            recordId,
+            // Renames hit the same name constraint as creates — sanitize with
+            // the shared rule (legal names pass through unchanged).
+            name:
+              input.name != null ? sanitizeRegistryName(input.name) : undefined,
+            description:
+              input.description != null
+                ? { optionalValue: input.description }
+                : undefined,
+            descriptors:
+              input.customMetadata != null
+                ? {
+                    optionalValue: {
+                      custom: {
+                        optionalValue: {
+                          data: { optionalValue: input.customMetadata },
+                        },
                       },
                     },
-                  },
-                }
-              : undefined,
-        }),
-      ),
-    );
+                  }
+                : undefined,
+          }),
+        );
+      } catch (err: unknown) {
+        // Typed here, inside the retried operation, so withRetry sees a
+        // non-transient error and rethrows it on the first attempt.
+        if ((err as AwsErrorLike)?.name === "ConflictException") {
+          throw new RegistryConflictError(recordId, err);
+        }
+        throw err;
+      }
+    });
 
     const statusBefore = result.status ?? "";
     let record: RegistryRecord = {

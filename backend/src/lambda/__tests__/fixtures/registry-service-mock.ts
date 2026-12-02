@@ -18,6 +18,45 @@ export interface MockRegistryRecord extends Partial<RegistryRecord> {
 
 const records = new Map<string, MockRegistryRecord>();
 
+/**
+ * A parsed record descriptor (`customDescriptorContent`). Deliberately loose:
+ * tests poke at nested manifest fields without declaring the full shape.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type MockDescriptor = Record<string, any>;
+
+/**
+ * Concurrency hooks (CIT-462 part B). `updateResource` first awaits the
+ * configured delay (so two in-flight writers genuinely interleave between
+ * their read and their write), then runs the hook, then writes.
+ */
+export interface UpdateResourceHookContext {
+  type: ResourceType;
+  id: string;
+  /** 1-based count of updateResource calls since resetMockRegistry. */
+  call: number;
+}
+let beforeUpdateResourceHook:
+  ((ctx: UpdateResourceHookContext) => void) | null = null;
+export function setBeforeUpdateResourceHook(
+  hook: ((ctx: UpdateResourceHookContext) => void) | null,
+): void {
+  beforeUpdateResourceHook = hook;
+}
+let updateResourceDelayMs = 0;
+export function setUpdateResourceDelayMs(ms: number): void {
+  updateResourceDelayMs = ms;
+}
+
+/** Current stored descriptor of a record (test assertions). */
+export function readMockDescriptor(
+  type: ResourceType,
+  id: string,
+): MockDescriptor {
+  const existing = records.get(`${type}:${id}`);
+  return JSON.parse(existing?.customDescriptorContent ?? "{}");
+}
+
 export function seedMockRegistry(
   resourceType: ResourceType,
   recordId: string,
@@ -32,6 +71,8 @@ export function seedMockRegistry(
 
 export function resetMockRegistry(): void {
   records.clear();
+  beforeUpdateResourceHook = null;
+  updateResourceDelayMs = 0;
   listResourceSummariesCallCount = 0;
   getResourceCallCounts.clear();
   updateResourceCallCount = 0;
@@ -230,6 +271,16 @@ export function getMockRegistryService() {
       input: UpdateResourceInput,
     ): Promise<RegistryRecord> {
       updateResourceCallCount += 1;
+      if (updateResourceDelayMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, updateResourceDelayMs),
+        );
+      }
+      beforeUpdateResourceHook?.({
+        type,
+        id,
+        call: updateResourceCallCount,
+      });
       const existing = records.get(`${type}:${id}`);
       if (!existing) throw new Error(`Record not found: ${type}:${id}`);
       const updated: MockRegistryRecord = {

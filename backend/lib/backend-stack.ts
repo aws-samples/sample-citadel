@@ -514,6 +514,11 @@ export class BackendStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // Garbage-collects per-app manifest lock rows (`<appId>#LOCK`) that a
+      // crashed holder never released. Exclusion never depends on it: the
+      // lock's conditional writes check `expiresAtMs` themselves. No other
+      // row family on this table carries a `ttl` attribute.
+      timeToLiveAttribute: "ttl",
     });
 
     this.appsTable.addGlobalSecondaryIndex({

@@ -243,6 +243,75 @@ function extractDispatch(sw: ts.SwitchStatement): DispatchInfo {
 const GATE_CALL_RE = /assertManifest(Owner)?Access\s*\(/;
 
 /**
+ * Manifest writes go through `commitManifestMutation` (CIT-462 part B), which
+ * re-checks the caller's role on every read-modify-write attempt. A handler
+ * that writes through it is gated when the options object carries
+ * `access: { event, role: "<role>" }` (possibly behind a conditional for the
+ * event-optional handlers). Returns the role literals found under `access`.
+ */
+function commitMutationAccessRoles(
+  body: ts.Block,
+  sf: ts.SourceFile,
+): string[] {
+  const roles: string[] = [];
+  walk(body, (n) => {
+    if (
+      !ts.isCallExpression(n) ||
+      !ts.isIdentifier(n.expression) ||
+      n.expression.text !== "commitManifestMutation"
+    ) {
+      return;
+    }
+    const opts = n.arguments[0];
+    if (!opts || !ts.isObjectLiteralExpression(opts)) return;
+    for (const prop of opts.properties) {
+      if (
+        !ts.isPropertyAssignment(prop) ||
+        !ts.isIdentifier(prop.name) ||
+        prop.name.text !== "access"
+      ) {
+        continue;
+      }
+      walk(prop.initializer, (m) => {
+        if (
+          ts.isPropertyAssignment(m) &&
+          ts.isIdentifier(m.name) &&
+          m.name.text === "role" &&
+          ts.isStringLiteral(m.initializer)
+        ) {
+          roles.push(m.initializer.text);
+        }
+      });
+    }
+  });
+  void sf;
+  return roles;
+}
+
+/**
+ * bindWorkflowToApp / unbindWorkflowFromApp delegate their gate to
+ * `runWorkflowBindingUnderLock(appId, event, run)`, which pins the role to
+ * "editor" (verified separately below). A handler is gated through it when
+ * it passes the bare `event` identifier as the second argument.
+ */
+function passesEventToLockedBinding(body: ts.Block): boolean {
+  let found = false;
+  walk(body, (n) => {
+    if (
+      ts.isCallExpression(n) &&
+      ts.isIdentifier(n.expression) &&
+      n.expression.text === "runWorkflowBindingUnderLock"
+    ) {
+      const second = n.arguments[1];
+      if (second && ts.isIdentifier(second) && second.text === "event") {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+/**
  * Ops verified to call an assertManifestAccess/assertManifestOwnerAccess
  * gate inside their handler function body before any mutating side effect.
  * `requiredRole` documents which role the call site pins (for humans
@@ -383,11 +452,156 @@ describe("registry-agent-record-resolver — dispatch enumeration completeness",
         const target = calls.filter((c) => c.callee === fieldName);
         expect(target.length).toBeGreaterThanOrEqual(1);
         const fn = findTopLevelFunction(sf, fieldName);
-        const body = functionBody(fn).getText(sf);
-        expect(GATE_CALL_RE.test(body)).toBe(true);
+        const fnBody = functionBody(fn);
+        const direct = GATE_CALL_RE.test(fnBody.getText(sf));
+        const viaCommit = commitMutationAccessRoles(fnBody, sf);
+        const viaLockedBinding =
+          meta.requiredRole === "editor" && passesEventToLockedBinding(fnBody);
+        expect(
+          direct || viaCommit.includes(meta.requiredRole) || viaLockedBinding,
+        ).toBe(true);
       });
     },
   );
+
+  describe("commitManifestMutation applies the gate it is handed", () => {
+    test("its body calls assertManifestAccess with the caller-supplied event and role, inside the withManifestLock callback after the fresh read", () => {
+      const fn = findTopLevelFunction(sf, "commitManifestMutation");
+      const calls = collectCalls(functionBody(fn), sf);
+      expect(calls.some((c) => c.callee === "assertManifestAccess")).toBe(true);
+      // Inside the function passed to withManifestLock (so the role is checked
+      // against the record read under the lock), and after the getResource
+      // call that read it.
+      let gatePos = -1;
+      let readPos = -1;
+      let underLock = false;
+      walk(functionBody(fn), (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "withManifestLock"
+        ) {
+          const callback = n.arguments.find(
+            (arg) => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg),
+          );
+          if (!callback) return;
+          underLock = true;
+          walk(callback, (m) => {
+            if (!ts.isCallExpression(m)) return;
+            if (
+              ts.isIdentifier(m.expression) &&
+              m.expression.text === "assertManifestAccess"
+            ) {
+              gatePos = m.getStart(sf);
+            }
+            if (
+              ts.isPropertyAccessExpression(m.expression) &&
+              m.expression.name.text === "getResource" &&
+              readPos < 0
+            ) {
+              readPos = m.getStart(sf);
+            }
+          });
+        }
+      });
+      expect(underLock).toBe(true);
+      expect(gatePos).toBeGreaterThan(-1);
+      expect(readPos).toBeGreaterThan(-1);
+      expect(gatePos).toBeGreaterThan(readPos);
+    });
+
+    test("every manifest-mutating GATED_OP handler writes through commitManifestMutation, never updateResource directly", () => {
+      const writers = [
+        "updateApp",
+        "addAppComponent",
+        "removeAppComponent",
+        "updateAgentBinding",
+        "setAppConfigSchema",
+        "setAppConfigValues",
+        "setAppAuthConfig",
+        "grantAppAccess",
+        "revokeAppAccess",
+      ];
+      for (const name of writers) {
+        const text = functionBody(findTopLevelFunction(sf, name)).getText(sf);
+        expect(text).toMatch(/commitManifestMutation\s*\(/);
+        expect(text).not.toMatch(/\.updateResource\s*\(/);
+      }
+    });
+
+    test("withManifestLock is the only place the resolver takes the lock, and it maps contention and loss to AppManifestConflictError", () => {
+      const fn = findTopLevelFunction(sf, "withManifestLock");
+      const text = functionBody(fn).getText(sf);
+      expect(text).toMatch(/withAppLock\s*\(/);
+      expect(text).toMatch(/AppLockContentionError/);
+      expect(text).toMatch(/AppLockLostError/);
+      expect(text).toMatch(/new AppManifestConflictError/);
+      const other = sf.statements.filter(
+        (st) =>
+          ts.isFunctionDeclaration(st) &&
+          st.name?.text !== "withManifestLock" &&
+          /\bwithAppLock\s*\(/.test(st.getText(sf)),
+      );
+      expect(other).toEqual([]);
+    });
+  });
+
+  describe("runWorkflowBindingUnderLock authorizes on the read taken under the lock", () => {
+    test("it checks the editor role before the lock (fail-fast) and again, after a fresh read, inside the withManifestLock callback", () => {
+      const fn = findTopLevelFunction(sf, "runWorkflowBindingUnderLock");
+      const body = functionBody(fn);
+      const gates: Array<{ pos: number; role: string; underLock: boolean }> =
+        [];
+      let lockPos = -1;
+      let underLockReadPos = -1;
+      walk(body, (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "withManifestLock"
+        ) {
+          lockPos = n.getStart(sf);
+        }
+      });
+      walk(body, (n) => {
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "assertManifestAccess"
+        ) {
+          const role = n.arguments[3];
+          gates.push({
+            pos: n.getStart(sf),
+            role: role && ts.isStringLiteral(role) ? role.text : "",
+            underLock: lockPos > -1 && n.getStart(sf) > lockPos,
+          });
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isPropertyAccessExpression(n.expression) &&
+          n.expression.name.text === "getResource" &&
+          lockPos > -1 &&
+          n.getStart(sf) > lockPos &&
+          underLockReadPos < 0
+        ) {
+          underLockReadPos = n.getStart(sf);
+        }
+      });
+      expect(lockPos).toBeGreaterThan(-1);
+      expect(gates.map((g) => g.role)).toEqual(["editor", "editor"]);
+      expect(gates[0].underLock).toBe(false);
+      expect(gates[1].underLock).toBe(true);
+      expect(underLockReadPos).toBeGreaterThan(-1);
+      expect(gates[1].pos).toBeGreaterThan(underLockReadPos);
+    });
+
+    test("bindWorkflowToApp and unbindWorkflowFromApp hand the lock to the binding service, so the mirror does not take it again", () => {
+      for (const name of ["bindWorkflowToApp", "unbindWorkflowFromApp"]) {
+        const text = functionBody(findTopLevelFunction(sf, name)).getText(sf);
+        expect(text).toMatch(/heldLock:\s*lock/);
+      }
+    });
+  });
 
   describe.each(Object.entries(ORG_DERIVED_CREATE_OPS))(
     "ORG_DERIVED_CREATE_OPS['%s'] dispatches with bare `event` and derives org server-side",

@@ -57,6 +57,12 @@ import {
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
 import { CrossOrgAccessError } from "../utils/auth-event";
+import {
+  AppLockContentionError,
+  AppLockLostError,
+  withAppLock,
+  type HeldAppLock,
+} from "../utils/app-manifest-lock";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -184,13 +190,14 @@ async function mirrorToRegistry(
   deps: BindingServiceDeps,
   appId: string,
   nextWorkflowIds: string[],
+  heldLock?: HeldAppLock,
 ): Promise<boolean> {
   if (!deps.registryService) return false;
   const maxRetries = 3;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     /** Tracks which registry operation failed for structured logging. */
     let lastOperation: "getResource" | "updateResource" = "getResource";
-    try {
+    const mirrorUnderLock = async (lock: HeldAppLock): Promise<boolean> => {
       const record = await deps.registryService!.getResource("agent", appId);
       if (!record) return false;
 
@@ -200,11 +207,47 @@ async function mirrorToRegistry(
       });
 
       lastOperation = "updateResource";
+      await lock.ensureHeld();
       await deps.registryService!.updateResource("agent", appId, {
         customMetadata: updatedContent,
       });
       return true;
+    };
+    try {
+      // The mirror rewrites the whole manifest, so it runs under the same
+      // per-app lock as the resolver's manifest writes (CIT-462 part B,
+      // decision 0c1463eb). Reading under the lock means a write built from
+      // a stale manifest (e.g. one that predates an access revocation)
+      // cannot restore the old `access` map. A caller that already holds
+      // the lock (bindWorkflowToApp / unbindWorkflowFromApp, which hold it
+      // across re-authorization, the DynamoDB write and this mirror) passes
+      // it in: the lock is not re-entrant, so taking it again would only
+      // contend with the caller itself.
+      return heldLock
+        ? await mirrorUnderLock(heldLock)
+        : await withAppLock(
+            deps.docClient,
+            deps.appsTable,
+            appId,
+            mirrorUnderLock,
+          );
     } catch (err) {
+      if (
+        err instanceof AppLockContentionError ||
+        err instanceof AppLockLostError
+      ) {
+        // Best-effort mirror: the 6-hourly reconciler repairs drift, so do
+        // not stack a second retry budget on top of the lock's own, and do
+        // not write once the lock is lost.
+        console.warn(
+          "mirrorToRegistry: app manifest lock unavailable, skipping",
+          {
+            appId,
+            reason: err.name,
+          },
+        );
+        return false;
+      }
       if (attempt < maxRetries) {
         // Exponential backoff: 100ms, 200ms
         await new Promise((r) => setTimeout(r, 100 * attempt));
@@ -231,6 +274,14 @@ export interface BindOptions {
   /** Skip the workflow pre-check GetCommand. Use when the workflow was just
    *  created (e.g. importBlueprint) and may not be visible to a read-after-write. */
   skipWorkflowPreCheck?: boolean;
+  /** The caller already holds the app's manifest lock; the registry mirror
+   *  runs under it instead of taking it again. */
+  heldLock?: HeldAppLock;
+}
+
+export interface UnbindOptions {
+  /** The caller already holds the app's manifest lock (see BindOptions). */
+  heldLock?: HeldAppLock;
 }
 
 /**
@@ -395,7 +446,12 @@ export async function bind(
   }
 
   // 4. Mirror to registry manifest (best-effort, retried 3×).
-  const mirrored = await mirrorToRegistry(deps, appId, nextWorkflowIds);
+  const mirrored = await mirrorToRegistry(
+    deps,
+    appId,
+    nextWorkflowIds,
+    opts?.heldLock,
+  );
   if (!mirrored) {
     console.error("bind: registry manifest mirror failed", {
       appId,
@@ -425,6 +481,7 @@ export async function unbind(
   appId: string,
   workflowId: string,
   ctx: BindingContext,
+  opts?: UnbindOptions,
 ): Promise<void> {
   // 1. Load #META row.
   const metaResult = await deps.docClient.send(
@@ -520,7 +577,12 @@ export async function unbind(
   }
 
   // 3. Mirror to registry.
-  const mirrored = await mirrorToRegistry(deps, appId, remaining);
+  const mirrored = await mirrorToRegistry(
+    deps,
+    appId,
+    remaining,
+    opts?.heldLock,
+  );
   if (!mirrored) {
     console.error("unbind: registry manifest mirror failed", {
       appId,
