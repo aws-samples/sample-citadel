@@ -18,22 +18,19 @@
  * (`eval-case-scorer.ts`/`eval-sample-scorer.ts`) and would have caught this
  * exact gap.
  *
- * ALLOWLIST: `governance.eval.baseline.designated`,
+ * ALLOWLIST: eight detail-types are emitted with no EventBridge rule in
+ * `backend/lib`: `governance.eval.baseline.designated`,
  * `governance.eval.comparison.completed`, `governance.eval.run.started`,
- * `governance.eval.suite.frozen`, `governance.eval.seed.heal.blocked` are
- * emitted (via `emitGovernanceEvent`) but have NO EventBridge rule anywhere
- * in `backend/lib` today (confirmed against the synthesized templates —
- * `GovernanceEventsRule` in governance-stack.ts is an explicit detail-type
- * allowlist that does not include any of these five). This is a PRE-
- * EXISTING gap unrelated to this task's scope (deploying eval_judge) — each
- * either has no interested internal consumer today (audit-trail-only
- * events, consumed solely by external log/SIEM tooling subscribing directly
- * to the event bus) or is a separate latent gap. Adding a consumer for any
- * of them is a distinct piece of work with its own design decision; they
- * are allowlisted here, NOT silently fixed as a side effect of this change,
- * so this test stays a precise regression guard on NEWLY-introduced gaps
- * rather than a backlog of unrelated work. Removing an entry from this
- * allowlist must be accompanied by the rule wiring that covers it.
+ * `governance.eval.suite.frozen`, `governance.eval.seed.heal.blocked`,
+ * `governance.authority-graph-history.config.changed`,
+ * `document.ingestion.failed` and `pdf.created`. The emit sites stay, and
+ * docs/EVENTBRIDGE_CATALOG.md records each one ("Events Defined, Not Yet
+ * Consumed": source, emitter, payload, intended consumer).
+ * The "catalog and allowlist agree" suite fails when an allowlisted event has
+ * no catalog entry or a catalog entry is not allowlisted, so the two cannot
+ * drift. Adding a consumer for one of them is a distinct piece of work: remove
+ * its allowlist entry and update its catalog entry in the same change.
+ * `System-Task` is allowlisted too but is not an event (a local-dev fixture).
  *
  * Mirrors dlq-coverage-structural.test.ts's synth-dependent, skip-when-
  * absent convention (run `cdk synth --all` first).
@@ -58,52 +55,29 @@ const STACK_NAMES = [
   `citadel-frontend-${ENV}`,
 ];
 
-// Pre-existing, out-of-scope gaps — see the module docstring above for the
-// justification required to add an entry here. Each entry needs a reason.
+// Emitted detail-types that no deployed rule consumes. They are kept, and
+// docs/EVENTBRIDGE_CATALOG.md records each under "Events Defined, Not Yet
+// Consumed" with its emitter, payload and intended consumer. The "catalog and allowlist agree" suite below fails when
+// the two lists differ. `System-Task` is the one entry that is not an event.
+const CATALOGED_REASON =
+  "documented in EVENTBRIDGE_CATALOG.md as defined, not yet consumed";
 const ALLOWLIST: Record<string, string> = {
-  "governance.eval.baseline.designated":
-    "Emitted by eval-comparison-resolver.ts; no EventBridge rule exists " +
-    "anywhere in backend/lib today (confirmed against synthesized " +
-    "templates). Pre-existing gap, unrelated to the eval_judge deployment " +
-    "this test was added alongside.",
-  "governance.eval.comparison.completed":
-    "Emitted by eval-comparison-resolver.ts; no EventBridge rule exists " +
-    "anywhere in backend/lib today. Pre-existing gap.",
-  "governance.eval.run.started":
-    "Emitted by eval-run-resolver.ts; no EventBridge rule exists anywhere " +
-    "in backend/lib today. Pre-existing gap.",
-  "governance.eval.suite.frozen":
-    "Emitted by eval-resolver.ts; no EventBridge rule exists anywhere in " +
-    "backend/lib today. Pre-existing gap.",
-  "governance.eval.seed.heal.blocked":
-    "Emitted by seed-eval-suites/index.ts; no EventBridge rule exists " +
-    "anywhere in backend/lib today. Pre-existing gap.",
-  "governance.authority-graph-history.config.changed":
-    "Emitted by governance-ui-resolver.ts's updateAuthorityGraphHistory" +
-    "Settings via emitGovernanceEvent(... as never) — the function's own " +
-    "comment states this detail-type is deliberately NOT part of the " +
-    "compile-time GovernanceDetailType union ('the bus still accepts the " +
-    "shape'), i.e. an audit-trail-only emission with no intended internal " +
-    "consumer by design, not an oversight. Pre-existing, intentional.",
+  "governance.eval.baseline.designated": CATALOGED_REASON,
+  "governance.eval.comparison.completed": CATALOGED_REASON,
+  "governance.eval.run.started": CATALOGED_REASON,
+  "governance.eval.suite.frozen": CATALOGED_REASON,
+  "governance.eval.seed.heal.blocked": CATALOGED_REASON,
+  "governance.authority-graph-history.config.changed": CATALOGED_REASON,
   "System-Task":
     "Appears only in arbiter/supervisor/index.py's `if __name__ == " +
     "'__main__'` local-dev test-harness fixture (invoking handler() " +
     "directly with a hand-built event for manual testing), never emitted " +
     "via a real PutEvents call in production code. The production path " +
     'matches on source="task.request" (TaskRequestRule, source-only ' +
-    "pattern), which this test already treats as covered.",
-  "document.ingestion.failed":
-    "Surfaced by the format commit; previously invisible to the scanner " +
-    "(the emit site used single quotes). Emitted with source " +
-    "citadel.documents by document-ingestion-shared.ts; no EventBridge rule " +
-    "matches this detail-type or that source in any synthesized template. " +
-    "Pre-existing gap, tracked as a follow-up rather than fixed here.",
-  "pdf.created":
-    "Surfaced by the format commit; previously invisible to the scanner " +
-    "(the emit site used single quotes). Emitted with source " +
-    "citadel.documents by pdf-created-notifier.ts; no EventBridge rule " +
-    "matches this detail-type or that source in any synthesized template. " +
-    "Pre-existing gap, tracked as a follow-up rather than fixed here.",
+    "pattern), which this test already treats as covered. Noted in " +
+    "EVENTBRIDGE_CATALOG.md under the same heading as the events.",
+  "document.ingestion.failed": CATALOGED_REASON,
+  "pdf.created": CATALOGED_REASON,
 };
 
 interface CfnResource {
@@ -354,6 +328,104 @@ describe("emit-site scanner is independent of source formatting", () => {
     it("ignores a variable value", () => {
       expect(scanDetailTypePy(`{"DetailType": detail_type}`)).toEqual([]);
     });
+  });
+});
+
+// Does not need cdk.out, so it always runs. The catalog is the place a reader
+// looks for a detail-type's consumer; the allowlist is what lets the guard
+// below pass without one. Each must name exactly the same detail-types.
+describe("EVENTBRIDGE_CATALOG.md and the allowlist agree", () => {
+  const CATALOG_PATH = path.join(REPO_ROOT, "docs", "EVENTBRIDGE_CATALOG.md");
+  const SECTION_HEADING = "## Events Defined, Not Yet Consumed";
+  const NOT_AN_EVENT = new Set(["System-Task"]);
+  const NO_CONSUMER_LINE =
+    "- Consumers: none yet (defined, not yet consumed); intended: ";
+
+  const catalog = fs.readFileSync(CATALOG_PATH, "utf-8");
+  const start = catalog.indexOf(SECTION_HEADING);
+  const rest =
+    start === -1 ? "" : catalog.slice(start + SECTION_HEADING.length);
+  const nextH2 = rest.search(/^## /m);
+  const section = nextH2 === -1 ? rest : rest.slice(0, nextH2);
+
+  /** `### \`detail.type\`` entries, each with the text up to the next h3. */
+  const entries = new Map<string, string>();
+  for (const part of section.split(/^### /m).slice(1)) {
+    const heading = part.match(/^`([^`\n]+)`\s*$/m);
+    if (heading) entries.set(heading[1], part);
+  }
+  const allowlistedEvents = Object.keys(ALLOWLIST).filter(
+    (dt) => !NOT_AN_EVENT.has(dt),
+  );
+
+  it('has an "Events Defined, Not Yet Consumed" section', () => {
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(entries.size).toBeGreaterThan(0);
+  });
+
+  it("has an entry for every allowlisted event detail-type", () => {
+    const missing = allowlistedEvents.filter((dt) => !entries.has(dt));
+    expect(missing.sort()).toEqual([]);
+  });
+
+  it("allowlists every detail-type that has an entry (no catalog-only entries)", () => {
+    const extra = [...entries.keys()].filter((dt) => !(dt in ALLOWLIST));
+    expect(extra.sort()).toEqual([]);
+  });
+
+  it("mentions every non-event allowlist entry in the section", () => {
+    const unmentioned = [...NOT_AN_EVENT].filter(
+      (dt) => !section.includes(`\`${dt}\``),
+    );
+    expect(unmentioned).toEqual([]);
+  });
+
+  it("states 'none yet (defined, not yet consumed)' and an intended consumer in each entry", () => {
+    const without = [...entries.entries()]
+      .filter(([, body]) => {
+        const line = body
+          .split("\n")
+          .find((l) => l.startsWith(NO_CONSUMER_LINE));
+        return !line || line.slice(NO_CONSUMER_LINE.length).trim() === "";
+      })
+      .map(([dt]) => dt);
+    expect(without.sort()).toEqual([]);
+  });
+
+  it("gives each event entry a source, an emitter file and a payload", () => {
+    const incomplete = [...entries.entries()]
+      .filter(
+        ([, body]) =>
+          !/^- Source: `[^`]+`/m.test(body) ||
+          !/^- Emitter: `backend\/src\/[^`]+\.ts`/m.test(body) ||
+          !/^- Payload: /m.test(body),
+      )
+      .map(([dt]) => dt);
+    expect(incomplete.sort()).toEqual([]);
+  });
+
+  it("names a real emitter file for each entry", () => {
+    const missingFiles = [...entries.entries()]
+      .map(([dt, body]) => ({
+        dt,
+        file: body.match(/^- Emitter: `(backend\/src\/[^`]+)`/m)?.[1],
+      }))
+      .filter(({ file }) => !file || !fs.existsSync(path.join(REPO_ROOT, file)))
+      .map(({ dt }) => dt);
+    expect(missingFiles.sort()).toEqual([]);
+  });
+
+  it("records the agreed reason on every allowlisted event", () => {
+    const off = allowlistedEvents.filter(
+      (dt) => ALLOWLIST[dt] !== CATALOGED_REASON,
+    );
+    expect(off).toEqual([]);
+  });
+
+  it("a detail-type missing from the catalog would fail the guard (negative control)", () => {
+    const synthetic = "synthetic.detail.type.with.no.entry.v1";
+    expect(entries.has(synthetic)).toBe(false);
+    expect(synthetic in ALLOWLIST).toBe(false);
   });
 });
 

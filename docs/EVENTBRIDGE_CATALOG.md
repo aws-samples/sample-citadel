@@ -15,6 +15,7 @@ All async coordination in Citadel flows through a single EventBridge bus: `citad
 | `citadel.backend` | Backend | Lambda resolver events (project, agent, document lifecycle) |
 | `citadel.workflows` | Arbiter (StepRunner) | Workflow execution lifecycle events |
 | `citadel.apps` | Backend | App status transitions and component changes |
+| `citadel.documents` | Backend (document ingestion poller, PDF-created notifier) | Document ingestion failure and generated-PDF notifications. Neither event has a consumer yet, see [Events Defined, Not Yet Consumed](#events-defined-not-yet-consumed) |
 | `citadel.telemetry` | Backend (TelemetryStack) | Cost budget threshold/breach notifications — the one publisher exception in an otherwise consume-only stack |
 | `agent_intake.<phase>` | Service (intake runtime), Arbiter (Fabricator), Backend (app publish handler) | Intake project-progress milestones — one source per phase: `agent_intake.assessment`, `agent_intake.design`, `agent_intake.planning`, `agent_intake.implementation` |
 | `task.request` | Backend | New task submissions for the Supervisor |
@@ -817,11 +818,84 @@ Homed here for the same DECISION d36fbbf7 rationale as Phase 2 above — `eval-d
 | `EvalDriftDetectorScheduleRule` | Schedule: every 1 hour | `eval-drift-detector` Lambda (queries `EvalProdSamples.AgentDimTimeIndex` for current-vs-baseline per `(agentId, dimension)`, emits `Citadel/EvalDrift` EMF, emits `governance.eval.drift.detected` on a threshold breach) |
 | `EvalDriftDetectedRule` | source: `citadel.backend`; detailType: `governance.eval.drift.detected` | `eval-drift-finding-writer` Lambda (writes a write-once `GovernanceFinding` row into `GOVERNANCE_LEDGER_TABLE`) |
 
-CIT-105's `governance.eval.baseline.designated` / `governance.eval.comparison.completed` are emitted best-effort (no dedicated EventBridge rule/target in this pass — no consumer exists yet beyond SIEM/audit log ingestion of the raw event; the future promotion gate is the intended consumer of `governance.eval.comparison.completed` and will register its own rule when built, per design §9's explicit note that auto-trigger event-driven comparison is deferred).
+CIT-105's `governance.eval.baseline.designated` / `governance.eval.comparison.completed` are emitted best-effort (no dedicated EventBridge rule/target in this pass — no consumer exists yet beyond SIEM/audit log ingestion of the raw event; the future promotion gate is the intended consumer of `governance.eval.comparison.completed` and will register its own rule when built, per design §9's explicit note that auto-trigger event-driven comparison is deferred). Every event that is emitted without a rule is listed under [Events Defined, Not Yet Consumed](#events-defined-not-yet-consumed).
 
 `eval-drift-detector` enumerates agents to check from the `EVAL_DRIFT_AGENT_IDS` env var (comma-separated, operator-supplied) rather than discovering them via a Scan of `EvalProdSamples` — an empty/unset value means the cycle is a no-op, never a fabricated agent list. The `Citadel/EvalDrift` EMF namespace carries dimensions `{Environment, AgentId, Dimension}` (bounded cardinality: finite agents x the fixed Phase 2 dimension allowlist); `runId`/`sampleId` are never dimensions. A `DriftDelta` CloudWatch alarm (`EvalDriftAlarm`, `backend/lib/telemetry-stack.ts`) watches the same namespace/metric and pages via the existing shared `props.alarmTopic` (no new SNS topic).
 
 `eval-drift-finding-writer`'s `GovernanceFinding` row is a schema adaptation, not a native fit: `GovernanceFinding` (`arbiter/governance/models.py`) is an arbitration-decision legibility record (`workflow_id`, `decision: PERMIT|DENY|ESCALATE|HALT`, `requesting_agent`, `target_agent`, `reason` — no `category`/`severity` field exists on the dataclass). A drift breach is mapped onto it as: `decision="escalate"`, `requesting_agent="eval-drift-detector"`, `target_agent=<agentId>`, `workflow_id="EVAL_DRIFT#<agentId>#<dimension>"` (a stable synthetic id, not a real workflow), `reason=<legible sentence with baseline/current/delta>`. An additive `category:"eval-drift"` attribute rides alongside for a future governance-UI filter — it is not read by the existing `governance-ui-resolver.ts::projectFinding` today and does not change that resolver's output for any other finding. `findingId` is a deterministic hash of `{agentId}#{dimension}#{window.from}#{window.to}` (not a fresh UUID) so the SAME breach re-detected for the SAME cycle collides on the write-once `ConditionExpression: attribute_not_exists(findingId)` and produces exactly one finding per breach per cycle — the write is idempotent per cycle, not merely per Lambda invocation.
+
+## Events Defined, Not Yet Consumed
+
+Eight events are emitted to the bus but no EventBridge rule, queue, subscription or state machine reads them. The emit sites stay, and each event is recorded here so a reader who searches for its consumer finds the answer. "Not yet consumed" means a consumer may be added later. It does not mean an external system subscribes today.
+
+Evidence behind the list:
+
+- No rule defined in `backend/lib` matches these detail-types or the `citadel.documents` source.
+- `backend/lib/__tests__/event-consumer-coverage.test.ts` allowlists exactly these detail-types. The test also asserts that each one has an entry below, and that each entry below is allowlisted, so this section and the allowlist cannot drift. Removing an allowlist entry requires adding the rule that covers it.
+- Emission is established from the code. The handlers do not log the detail-type on success, so a deployment gives no log evidence of these events being emitted.
+
+Each emitter sets `Source` and `DetailType` as shown. The six `governance.*` events go through `emitGovernanceEvent` (`backend/src/utils/notifier-base.ts`), which sanitises the detail and adds `timestamp`. The detail field lists below show the fields the emitter passes in.
+
+### `governance.eval.run.started`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/eval-run-resolver.ts`, `startEvalRun`. Best-effort, emitted after the run and case rows are written and before fan-out begins.
+- Payload: `{evalRunId, suiteId, suiteVersion, agentTargetId, agentTargetVersion, orgId, caseCount, startedAt, startedBy}`
+- Consumers: none yet (defined, not yet consumed); intended: audit and CIT-105 reporting signal that an eval run began.
+
+### `governance.eval.suite.frozen`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/eval-resolver.ts`, `freezeEvalSuite`, after the suite status moves to `FROZEN`.
+- Payload: `{orgId, suiteId, frozenBy, version}`
+- Consumers: none yet (defined, not yet consumed); intended: audit notification that an eval suite became immutable.
+
+### `governance.eval.seed.heal.blocked`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/seed-eval-suites/index.ts`, `handleBlockedSuiteHeal`, called from the CloudFormation custom resource handler when a seed upgrade is refused for a suite that is not `DRAFT` or is referenced.
+- Payload: `{suiteId, suiteName, status, referenceCount, reason, seedVersion, attemptedSeedVersion}`, where `reason` is `not_draft`, `referenced` or `not_draft_and_referenced`.
+- Consumers: none yet (defined, not yet consumed); intended: operator notice that a seed upgrade was refused and the suite row was left untouched.
+- Delivery: sent to the platform bus. `BackendStack` sets `EVENT_BUS_NAME` on the seed function and grants it `events:PutEvents` on that bus only. Before that wiring the event went to the account's default bus and the put was denied. A failed emit is caught and counted as a heal failure, and does not fail the custom resource.
+
+### `governance.eval.baseline.designated`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/eval-comparison-resolver.ts`, `designateEvalBaseline`. Best-effort, emitted after the `EvalBaselines` row is written.
+- Payload: `{orgId, agentTargetId, suiteId, baselineEvalRunId, previousBaselineEvalRunId?, designatedBy, at}`
+- Consumers: none yet (defined, not yet consumed); intended: audit trail for a baseline designation, and a trigger for a future auto-comparison consumer.
+
+### `governance.eval.comparison.completed`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/eval-comparison-resolver.ts`, `computeEvalComparison`. Best-effort, emitted after the `EvalComparisonsTable` verdict row is written.
+- Payload: `{orgId, suiteId, comparisonId, baselineEvalRunId, candidateEvalRunIds, anyMaterialRegression, materiallyRegressedDimensions, unstableDimensions, verdictStatus, at}`
+- Consumers: none yet (defined, not yet consumed); intended: machine-readable hand-off to a future promotion gate, which registers its own rule when built.
+
+### `governance.authority-graph-history.config.changed`
+
+- Source: `citadel.backend`
+- Emitter: `backend/src/lambda/governance-ui-resolver.ts`, `emitAuthorityGraphHistoryAuditEvent`, called by `updateAuthorityGraphHistorySettings`. The detail-type is deliberately outside the compile-time `GovernanceDetailType` union, so the call site casts it (`as never`).
+- Payload: `{previousValue, newValue, reason, actorSub, timestamp}`
+- Consumers: none yet (defined, not yet consumed); intended: audit record of an administrator changing the authority-graph history setting. The mutation also returns the detail-type string to the frontend as `emittedEventDetailType`. That is an echo and not a consumer.
+
+### `document.ingestion.failed`
+
+- Source: `citadel.documents`
+- Emitter: `backend/src/lambda/document-ingestion-shared.ts`, `emitIngestionFailed`, called from `document-ingestion-poller.ts` when a document's ingestion fails terminally.
+- Payload: `{projectId, documentKey, fileName, status, statusReason, timestamp}`
+- Consumers: none yet (defined, not yet consumed); intended: failure alerting or a UI notice when a document does not finish ingestion.
+
+### `pdf.created`
+
+- Source: `citadel.documents`
+- Emitter: `backend/src/lambda/pdf-created-notifier.ts`, triggered by S3 `ObjectCreated` on keys ending `/design/high_level_design.pdf` in the session bucket (`backend/lib/services-stack.ts`). One entry is published per S3 record.
+- Payload: `{bucket, key, size, timestamp}`
+- Consumers: none yet (defined, not yet consumed); intended: let a downstream step react when the high-level design PDF has been generated.
+
+### Allowlist entry that is not an event
+
+`System-Task` is also on the allowlist in `event-consumer-coverage.test.ts`, but it is not emitted in production. It appears only in the local-dev fixture at the bottom of `arbiter/supervisor/index.py`. The production task path matches on `source: task.request` (`TaskRequestRule`), see [Task Orchestration Events](#task-orchestration-events).
 
 ## Idempotency
 

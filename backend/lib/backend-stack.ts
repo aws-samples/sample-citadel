@@ -4511,6 +4511,11 @@ export class BackendStack extends cdk.Stack {
         environment: {
           EVAL_SUITES_TABLE: this.evalSuitesTable.tableName,
           EVAL_CASES_TABLE: this.evalCasesTable.tableName,
+          // emitGovernanceEvent (utils/notifier-base.ts) sends to
+          // EVENT_BUS_NAME, falling back to the account's default bus when it
+          // is unset. governance.eval.seed.heal.blocked belongs on the
+          // platform bus like every other governance event.
+          EVENT_BUS_NAME: this.agentEventBus.eventBusName,
         },
         logGroup: new logs.LogGroup(this, "SeedEvalSuitesFunctionLogs", {
           retention: logs.RetentionDays.ONE_WEEK,
@@ -4524,6 +4529,8 @@ export class BackendStack extends cdk.Stack {
     // conditional-check failures. grantWriteData alone omits dynamodb:GetItem.
     this.evalSuitesTable.grantReadWriteData(seedEvalSuitesLambda);
     this.evalCasesTable.grantWriteData(seedEvalSuitesLambda);
+    // events:PutEvents on the platform bus only, for the blocked-heal notice.
+    this.agentEventBus.grantPutEventsTo(seedEvalSuitesLambda);
 
     const seedEvalSuitesResource = new cdk.CustomResource(
       this,
