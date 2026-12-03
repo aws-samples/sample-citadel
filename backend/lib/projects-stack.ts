@@ -55,6 +55,10 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import {
+  USER_SUB_INVALIDATION_FILTER_VTL,
+  invalidateUserSubscriptionsResponseVTL,
+} from "./subscription-invalidation";
 
 export interface ProjectsStackProps extends cdk.StackProps {
   environment: string;
@@ -789,9 +793,7 @@ $extensions.setSubscriptionFilter({
     }]
   }]
 })
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`;
 
     const onChatterResolver = new appsyncCfn.CfnResolver(
@@ -842,21 +844,14 @@ $util.toJson($ctx.result)`;
   "version": "2017-02-28",
   "payload": { "sub": $util.toJson($ctx.args.sub) }
 }`,
-        // Both onChatter (owned by this stack) and onFabricationEvent
-        // (owned by RegistryStack) are invalidated by ONE call to this
-        // mutation, since AppSync resolvers are per-(type,field), not
-        // per-owning-stack, and a mutation can only live in one place. Two
-        // calls, well under the documented 5-per-request limit.
-        responseMappingTemplate: `
-$extensions.invalidateSubscriptions({
-  "subscriptionField": "onChatter",
-  "payload": { "userSub": $ctx.args.sub }
-})
-$extensions.invalidateSubscriptions({
-  "subscriptionField": "onFabricationEvent",
-  "payload": { "userSub": $ctx.args.sub }
-})
-$util.toJson($ctx.result)`,
+        // Every Subscription field that registers the userSub invalidation
+        // filter is invalidated (the list is shared with those resolvers and
+        // with the Lambda caller, src/utils/subscription-invalidation.ts).
+        // AppSync resolvers are per-(type,field), not per-owning-stack, so
+        // one mutation covers fields owned by other stacks. AppSync allows 5
+        // invalidateSubscriptions calls per request, so the calls are split
+        // into parts and the caller sends one request per part.
+        responseMappingTemplate: invalidateUserSubscriptionsResponseVTL(),
       },
     );
     invalidateUserSubscriptionsResolver.addResourceDependency(
@@ -1306,9 +1301,7 @@ $util.toJson($ctx.result)`,
         dataSourceName: designProgressSubscriptionAuthorizerDataSource.attrName,
         requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
         responseMappingTemplate: `
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`,
       },
     );
@@ -1367,9 +1360,7 @@ $util.toJson($ctx.result)`,
     // caller's sub so invalidateUserSubscriptions can force-close these
     // subscriptions when membership changes.
     const PROJECT_FIELD_RESPONSE_MAPPING = `
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`;
 
     for (const field of [

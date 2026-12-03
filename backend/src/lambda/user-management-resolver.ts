@@ -137,12 +137,12 @@ async function revokeTargetSessions(
       Username: userId,
     }),
   );
-  // Best-effort (CIT-463): force-close any open onChatter/onFabricationEvent
-  // subscription the target holds, so a cross-org or demoted caller does
-  // not keep receiving data through a socket that predates this change. If
-  // this call fails the subscribe-time live check (above, always strict)
-  // is the backstop — never block or fail the role/org change on it, and
-  // never run it before the watermark exists.
+  // Best-effort (CIT-463): force-close every open subscription the target
+  // holds (src/utils/subscription-invalidation.ts), so a cross-org or
+  // demoted caller does not keep receiving data through a socket that
+  // predates this change. If this call fails the subscribe-time live check
+  // (above, always strict) is the backstop — never block or fail the
+  // role/org change on it, and never run it before the watermark exists.
   await invalidateUserSubscriptions(sub).catch((err) => {
     console.error("user-management: invalidateUserSubscriptions failed", err);
   });

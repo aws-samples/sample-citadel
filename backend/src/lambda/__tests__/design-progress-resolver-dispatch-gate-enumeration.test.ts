@@ -206,7 +206,10 @@ describe("design-progress publish surface — gate enumeration (publish + schema
       const resolverRe =
         /new appsyncCfn\.CfnResolver\(\s*this,\s*"OnDesignProgressSubscriptionAuthorizerResolver",\s*\{[^}]*?typeName: "Subscription",\s*fieldName: "onDesignProgress",\s*dataSourceName:\s*designProgressSubscriptionAuthorizerDataSource\.attrName,/;
       expect(resolverRe.test(stack)).toBe(true);
-      expect(stack).toContain("setSubscriptionInvalidationFilter");
+      // The filter text itself is the shared USER_SUB_INVALIDATION_FILTER_VTL
+      // (lib/subscription-invalidation.ts); the synthesised template is
+      // asserted in test/projects-stack.test.ts.
+      expect(stack).toContain("${USER_SUB_INVALIDATION_FILTER_VTL}");
     });
 
     test("the authorizer function is granted read access to the projects table (assertProjectAccess needs it)", () => {

@@ -351,13 +351,16 @@ type Mutation {
   connectIntegration(integrationId: ID!): Integration
   disconnectIntegration(integrationId: ID!): Integration
   publishFabricationEvent(input: FabricationEventInput!): FabricationEvent @aws_iam
-  # CIT-463: closes an open onChatter/onFabricationEvent subscription for one
-  # user (invalidation, not fan-out data) when their membership changes.
+  # CIT-463: closes every open subscription for one user (invalidation, not
+  # fan-out data) when their membership or role changes. AppSync allows 5
+  # invalidateSubscriptions calls per request, so the fields are split into
+  # parts and `part` (0-based, default 0) selects one; callers send one
+  # request per part (see src/utils/subscription-invalidation.ts).
   # IAM-only per the AppSync guidance on invalidation mutations ("treat
   # mutations used to invalidate subscription connections as administrative
   # operations"). Returns the sub it invalidated so callers can confirm the
   # mutation ran; there is no entity to read back.
-  invalidateUserSubscriptions(sub: ID!): InvalidateUserSubscriptionsResult @aws_iam
+  invalidateUserSubscriptions(sub: ID!, part: Int): InvalidateUserSubscriptionsResult @aws_iam
   createDataStore(input: CreateDataStoreInput!): DataStore
   updateDataStore(input: UpdateDataStoreInput!): DataStore
   deleteDataStore(dataStoreId: ID!): DeleteDataStoreResult

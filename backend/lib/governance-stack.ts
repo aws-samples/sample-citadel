@@ -45,6 +45,11 @@ import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { describeAlarm } from "./runbook-links";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import {
+  INVALIDATION_FILTER_ONLY_RESPONSE_VTL,
+  NONE_SUBSCRIPTION_REQUEST_VTL,
+} from "./subscription-invalidation";
+import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
 
 export interface GovernanceStackProps extends cdk.StackProps {
   environment: string;
@@ -787,6 +792,34 @@ exports.handler = async (event) => {
     publishGovernanceEventResolver.addResourceDependency(
       governanceEventNoneDataSource,
     );
+
+    // Admin-only governance subscriptions (onGovernanceEvent,
+    // onGovernanceFinding): the @aws_cognito_user_pools(cognito_groups:
+    // ["admin"]) directive checks the token's groups once, at CONNECT, so a
+    // demoted admin's open socket would keep receiving until the token
+    // expires. These fields carry no orgId and had no resolver. A NONE data
+    // source resolver whose response template registers the userSub
+    // invalidation filter and returns null (the pattern AWS documents) lets
+    // Mutation.invalidateUserSubscriptions close them. The directive stays in
+    // the schema, and the argument filters (detailType, decision) stay the
+    // implicit ones: neither template calls setSubscriptionFilter. The field
+    // list is shared with that mutation
+    // (src/utils/subscription-invalidation.ts).
+    for (const field of USER_SUB_INVALIDATION_FIELDS.governance) {
+      const resolver = new appsyncCfn.CfnResolver(
+        this,
+        `${field.charAt(0).toUpperCase() + field.slice(1)}SubscriptionResolver`,
+        {
+          apiId: props.appSyncApi.apiId,
+          typeName: "Subscription",
+          fieldName: field,
+          dataSourceName: governanceEventNoneDataSource.attrName,
+          requestMappingTemplate: NONE_SUBSCRIPTION_REQUEST_VTL,
+          responseMappingTemplate: INVALIDATION_FILTER_ONLY_RESPONSE_VTL,
+        },
+      );
+      resolver.addResourceDependency(governanceEventNoneDataSource);
+    }
 
     // ============================================================
     // ADR Resolver

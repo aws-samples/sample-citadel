@@ -33,6 +33,7 @@ import {
   resolveBackendSrcDir,
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
@@ -2663,8 +2664,8 @@ export class BackendStack extends cdk.Stack {
 
     // CIT-463: the two Lambdas that change or sweep a user's membership call
     // the IAM-only invalidateUserSubscriptions mutation (utils/
-    // appsync-publish.ts) to close that user's open onChatter /
-    // onFabricationEvent streams. The API is created after these functions,
+    // appsync-publish.ts) to close that user's open subscriptions (every field
+    // in src/utils/subscription-invalidation.ts). The API is created after these functions,
     // so the endpoint is added here. appsync:GraphQL is scoped to that one
     // field, the same shape as the fan-out grant above.
     for (const fn of [
@@ -4077,9 +4078,7 @@ export class BackendStack extends cdk.Stack {
     // registers the caller's sub so a future invalidation mutation can
     // force-close these subscriptions when membership changes.
     const BACKEND_SUB_RESPONSE_MAPPING = appsync.MappingTemplate.fromString(`
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`);
 
     backendSubAuthDataSource.createResolver(
