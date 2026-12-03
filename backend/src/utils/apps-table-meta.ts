@@ -45,6 +45,13 @@ function docClient(): DynamoDBDocumentClient {
  */
 export const APP_META_SORT_VALUE = "METADATA";
 
+/**
+ * Value of the `citadelKind` attribute that `upsertAppMeta` stamps on the
+ * metadata row. listApps keeps a row when it has no `citadelKind` (written
+ * before the stamp) or `citadelKind = app`.
+ */
+export const APP_META_KIND = "app";
+
 export interface AppMetaRow {
   appId: string;
   orgId: string;
@@ -92,6 +99,10 @@ export async function upsertAppMeta(
     ["version", meta.version],
     ["sortId", APP_META_SORT_VALUE],
     ["groupId", `APP#${meta.appId}`],
+    // CIT-544: stamp the kind so listApps can drop rows of other kinds
+    // without a registry read per row. upsertAppMeta writes app rows only
+    // (createApp, and the reconciler for explicit-app records).
+    ["citadelKind", APP_META_KIND],
   ];
   // Optional intake linkage: written only when supplied so a linkage-less
   // upsert (UI-created apps, reconciler runs) never removes or blanks it.

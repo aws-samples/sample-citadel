@@ -129,6 +129,7 @@ import {
   upsertAppMeta,
   updateAppMetaFields,
   deleteAppMeta,
+  APP_META_KIND,
   APP_META_SORT_VALUE,
   type AppMetaRow,
 } from "../utils/apps-table-meta";
@@ -1716,11 +1717,19 @@ async function listApps(
 }
 
 /**
+ * Kind filter shared by both listApps read paths. A META row is an app row
+ * when it carries no `citadelKind` (legacy rows written before the stamp) or
+ * `citadelKind = :app`. Rows stamped agent or tool are dropped (CIT-544).
+ */
+const LIST_APPS_KIND_FILTER =
+  "attribute_not_exists(citadelKind) OR citadelKind = :app";
+
+/**
  * Org-scoped list path. Pages through the AppsTable.OrgIndex GSI for the
  * given orgId. The OrgIndex GSI only includes rows that have BOTH `orgId`
  * AND `createdAt` attributes — metadata rows have those, API/component
  * rows don't, so the GSI auto-excludes non-metadata rows by construction
- * and no FilterExpression is needed.
+ * and only the kind filter is applied.
  */
 async function queryAppsViaOrgIndex(
   orgId: string,
@@ -1735,8 +1744,12 @@ async function queryAppsViaOrgIndex(
         TableName: APPS_TABLE,
         IndexName: "OrgIndex",
         KeyConditionExpression: "orgId = :org",
+        // Agent Apps lists apps only: keep rows with no kind stamp (written
+        // before the stamp) and rows stamped app (CIT-544).
+        FilterExpression: LIST_APPS_KIND_FILTER,
         ExpressionAttributeValues: {
           ":org": orgId,
+          ":app": APP_META_KIND,
         },
         ExclusiveStartKey: nextToken,
       }),
@@ -1765,8 +1778,11 @@ async function scanAllAppsViaMeta(): Promise<{
     const result: ScanCommandOutput = await getDocClient().send(
       new ScanCommand({
         TableName: APPS_TABLE,
-        FilterExpression: "sortId = :meta",
-        ExpressionAttributeValues: { ":meta": APP_META_SORT_VALUE },
+        FilterExpression: `sortId = :meta AND (${LIST_APPS_KIND_FILTER})`,
+        ExpressionAttributeValues: {
+          ":meta": APP_META_SORT_VALUE,
+          ":app": APP_META_KIND,
+        },
         ExclusiveStartKey: nextToken,
       }),
     );

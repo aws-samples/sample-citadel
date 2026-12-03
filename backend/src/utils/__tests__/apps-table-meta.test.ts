@@ -87,6 +87,9 @@ describe("apps-table-meta helpers", () => {
         ":v_version": 3,
         ":v_sortId": APP_META_SORT_VALUE,
         ":v_groupId": "APP#app-1",
+        // CIT-544: the META row carries its kind so listApps can filter
+        // without a registry call per row.
+        ":v_citadelKind": "app",
       });
       // sortId is set as a data attribute (not part of the key) so the
       // legacy app-publish-handler reader (`metadata.sortId === 'METADATA'`)
@@ -96,6 +99,7 @@ describe("apps-table-meta helpers", () => {
       const names = input.ExpressionAttributeNames as Record<string, string>;
       expect(names["#k_sortId"]).toBe("sortId");
       expect(names["#k_orgId"]).toBe("orgId");
+      expect(names["#k_citadelKind"]).toBe("citadelKind");
     });
 
     it("falls back to defaults for optional fields", async () => {
