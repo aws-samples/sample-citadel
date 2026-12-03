@@ -1287,13 +1287,6 @@ $util.toJson($ctx.result)`,
     props.userOrgMembershipTable.grantReadData(
       designProgressSubscriptionAuthorizerFunction,
     );
-    designProgressSubscriptionAuthorizerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["cognito-idp:AdminGetUser"],
-        resources: [props.userPool.userPoolArn],
-      }),
-    );
 
     const designProgressSubscriptionAuthorizerDataSource = makeLambdaDataSource(
       "DesignProgressSubscriptionAuthorizer",
@@ -1360,13 +1353,6 @@ $util.toJson($ctx.result)`,
     );
 
     props.projectsTable.grantReadData(projectSubscriptionAuthorizerFunction);
-    projectSubscriptionAuthorizerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["cognito-idp:AdminGetUser"],
-        resources: [props.userPool.userPoolArn],
-      }),
-    );
     props.userOrgMembershipTable.grantReadData(
       projectSubscriptionAuthorizerFunction,
     );

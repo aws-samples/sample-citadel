@@ -700,6 +700,37 @@ describe("ProjectsStack — live membership + subscription invalidation (CIT-463
     );
   });
 
+  test("no subscription authorizer role holds a cognito-idp action", () => {
+    const fns = Object.entries(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(([, f]) =>
+      /-subscription-authorizer\.handler$/.test(
+        String((f as AnyJson).Properties.Handler),
+      ),
+    ) as Array<[string, AnyJson]>;
+    // chatter, design-progress and the shared project-keyed authorizer.
+    expect(fns).toHaveLength(3);
+    const policies = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    ) as AnyJson[];
+    for (const [id, fn] of fns) {
+      const roleRef = fn.Properties.Role["Fn::GetAtt"][0] as string;
+      const actions = policies
+        .filter((p) =>
+          JSON.stringify(p.Properties.Roles ?? []).includes(roleRef),
+        )
+        .flatMap((p) => p.Properties.PolicyDocument.Statement)
+        .flatMap((s: AnyJson) => ([] as string[]).concat(s.Action));
+      expect({
+        fn: id,
+        cognito: actions.filter((a) => /^cognito-idp:/i.test(a)),
+      }).toEqual({
+        fn: id,
+        cognito: [],
+      });
+    }
+  });
+
   test("the authorizer role is read-only on the membership table (no write action)", () => {
     const writes = authorizerRoleActions(template).filter((a) =>
       /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
