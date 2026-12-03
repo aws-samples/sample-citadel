@@ -34,6 +34,11 @@ jest.mock("../../utils/auth-event", () => ({
   isAdminFromEvent: (...args: unknown[]) => mockIsAdmin(...args),
 }));
 
+const mockCheckLiveAuthority = jest.fn();
+jest.mock("../../utils/live-authz-read", () => ({
+  checkLiveAuthority: (...args: unknown[]) => mockCheckLiveAuthority(...args),
+}));
+
 /* ---- helpers ---- */
 
 function makeEvent(
@@ -60,6 +65,7 @@ function makeEvent(
 beforeEach(() => {
   jest.resetAllMocks();
   mockIsAdmin.mockReturnValue(false);
+  mockCheckLiveAuthority.mockResolvedValue({ allowed: true });
   process.env.EXECUTIONS_TABLE = "Executions";
   process.env.APPS_TABLE = "Apps";
 });
@@ -120,13 +126,26 @@ describe("onWorkflowProgress", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  it("admin bypass — returns null without DDB lookup", async () => {
+  it("admin bypass — returns null without DDB lookup, but live check still runs", async () => {
     mockIsAdmin.mockReturnValue(true);
 
     await expect(
       handler(makeEvent("onWorkflowProgress", { executionId: "exec-any" })),
     ).resolves.toBeNull();
     expect(mockSend).not.toHaveBeenCalled();
+    expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a demoted admin whose stale token still carries the admin group", async () => {
+    mockIsAdmin.mockReturnValue(true);
+    mockCheckLiveAuthority.mockResolvedValue({
+      allowed: false,
+      reason: "session_revoked",
+    });
+
+    await expect(
+      handler(makeEvent("onWorkflowProgress", { executionId: "exec-any" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
   });
 });
 
@@ -181,13 +200,26 @@ describe("onAppStatusChange", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  it("admin bypass — returns null without DDB lookup", async () => {
+  it("admin bypass — returns null without DDB lookup, but live check still runs", async () => {
     mockIsAdmin.mockReturnValue(true);
 
     await expect(
       handler(makeEvent("onAppStatusChange", { appId: "app-any" })),
     ).resolves.toBeNull();
     expect(mockSend).not.toHaveBeenCalled();
+    expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a demoted admin whose stale token still carries the admin group", async () => {
+    mockIsAdmin.mockReturnValue(true);
+    mockCheckLiveAuthority.mockResolvedValue({
+      allowed: false,
+      reason: "session_revoked",
+    });
+
+    await expect(
+      handler(makeEvent("onAppStatusChange", { appId: "app-any" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
   });
 });
 
@@ -208,5 +240,77 @@ describe("unknown field — refused (fail closed)", () => {
     await expect(handler(event)).rejects.toBeInstanceOf(
       BackendSubscriptionError,
     );
+  });
+});
+
+describe("live membership (CIT-463)", () => {
+  it("onWorkflowProgress rejects a moved/revoked caller even though assertRowOrg passed", async () => {
+    mockSend.mockResolvedValue({
+      Item: { executionId: "exec-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+    mockCheckLiveAuthority.mockResolvedValue({
+      allowed: false,
+      reason: "membership_moved",
+    });
+
+    await expect(
+      handler(makeEvent("onWorkflowProgress", { executionId: "exec-1" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
+  });
+
+  it("onAppStatusChange rejects a moved/revoked caller even though assertRowOrg passed", async () => {
+    mockSend.mockResolvedValue({
+      Item: { appId: "app-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+    mockCheckLiveAuthority.mockResolvedValue({
+      allowed: false,
+      reason: "session_revoked",
+    });
+
+    await expect(
+      handler(makeEvent("onAppStatusChange", { appId: "app-1" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
+  });
+
+  it("fails closed when the membership lookup itself fails", async () => {
+    mockSend.mockResolvedValue({
+      Item: { executionId: "exec-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+    mockCheckLiveAuthority.mockResolvedValue({
+      allowed: false,
+      reason: "liveauthz_lookup_failed",
+    });
+
+    await expect(
+      handler(makeEvent("onWorkflowProgress", { executionId: "exec-1" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
+  });
+
+  it("runs the live check only after assertRowOrg already passed (short-circuit order)", async () => {
+    mockSend.mockResolvedValue({
+      Item: { executionId: "exec-1", orgId: "org-other" },
+    });
+    mockAssertRowOrg.mockRejectedValue(new Error("Access denied"));
+
+    await expect(
+      handler(makeEvent("onWorkflowProgress", { executionId: "exec-1" })),
+    ).rejects.toBeInstanceOf(BackendSubscriptionError);
+    expect(mockCheckLiveAuthority).not.toHaveBeenCalled();
+  });
+
+  it("allows when both assertRowOrg and the live check pass", async () => {
+    mockSend.mockResolvedValue({
+      Item: { appId: "app-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+    mockCheckLiveAuthority.mockResolvedValue({ allowed: true });
+
+    await expect(
+      handler(makeEvent("onAppStatusChange", { appId: "app-1" })),
+    ).resolves.toBeNull();
+    expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
   });
 });

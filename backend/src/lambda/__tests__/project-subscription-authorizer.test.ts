@@ -18,6 +18,11 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+const mockCheckLiveAuthority = jest.fn();
+jest.mock("../../utils/live-authz-read", () => ({
+  checkLiveAuthority: (...args: unknown[]) => mockCheckLiveAuthority(...args),
+}));
+
 function makeEvent(
   requestedProjectId: string | undefined,
   fieldName: string = "onAgentStatusUpdate",
@@ -41,6 +46,10 @@ function makeEvent(
 
 beforeEach(() => {
   assertProjectAccessMock.mockReset();
+  mockCheckLiveAuthority.mockReset();
+  // Live membership check allows by default; only the tests under "live
+  // membership (CIT-463)" exercise a denial.
+  mockCheckLiveAuthority.mockResolvedValue({ allowed: true });
 });
 
 describe("project-subscription-authorizer", () => {
@@ -141,6 +150,59 @@ describe("project-subscription-authorizer", () => {
       await expect(handler(event)).rejects.toBeInstanceOf(
         CrossProjectSubscriptionError,
       );
+    });
+  });
+
+  describe("live membership (CIT-463)", () => {
+    it.each([
+      "onAgentStatusUpdate",
+      "onConversationMessage",
+      "onProjectProgress",
+      "onAssessmentCompleted",
+    ])(
+      "%s rejects a moved/revoked caller even though project access passed",
+      async (fieldName) => {
+        assertProjectAccessMock.mockResolvedValue(undefined);
+        mockCheckLiveAuthority.mockResolvedValue({
+          allowed: false,
+          reason: "session_revoked",
+        });
+
+        await expect(
+          handler(makeEvent("my-proj", fieldName)),
+        ).rejects.toBeInstanceOf(CrossProjectSubscriptionError);
+      },
+    );
+
+    it("fails closed when the membership lookup itself fails", async () => {
+      assertProjectAccessMock.mockResolvedValue(undefined);
+      mockCheckLiveAuthority.mockResolvedValue({
+        allowed: false,
+        reason: "liveauthz_lookup_failed",
+      });
+
+      await expect(
+        handler(makeEvent("my-proj", "onProjectProgress")),
+      ).rejects.toBeInstanceOf(CrossProjectSubscriptionError);
+    });
+
+    it("runs the live check only after project access already passed (short-circuit order)", async () => {
+      assertProjectAccessMock.mockRejectedValue(new Error("Access denied"));
+
+      await expect(
+        handler(makeEvent("victim-proj", "onAgentStatusUpdate")),
+      ).rejects.toBeInstanceOf(CrossProjectSubscriptionError);
+      expect(mockCheckLiveAuthority).not.toHaveBeenCalled();
+    });
+
+    it("allows when both project access and the live check pass", async () => {
+      assertProjectAccessMock.mockResolvedValue(undefined);
+      mockCheckLiveAuthority.mockResolvedValue({ allowed: true });
+
+      await expect(
+        handler(makeEvent("my-proj", "onConversationMessage")),
+      ).resolves.toBeNull();
+      expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
     });
   });
 });

@@ -2,6 +2,7 @@ import { AppSyncResolverEvent } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { assertRowOrg, isAdminFromEvent } from "../utils/auth-event";
+import { checkLiveAuthority } from "../utils/live-authz-read";
 
 /**
  * Shared subscription-connect authorization resolver for the two
@@ -17,6 +18,15 @@ import { assertRowOrg, isAdminFromEvent } from "../utils/auth-event";
  *
  * A single Lambda with a field-name switch handles both. Unknown field
  * names and missing/empty arguments fail closed.
+ *
+ * CIT-463: ALSO runs the live membership check (utils/live-authz-read.ts),
+ * same as chatter-subscription-authorizer.ts — the UserOrgMembership row,
+ * not the token's claim — and refuses the subscribe when the caller's
+ * session has been revoked or their membership has moved. Always strict,
+ * no SSM-staged mode. An admin bypasses the row lookup/assertRowOrg (as
+ * before), but the live check still runs for them: a demoted admin's
+ * stale token still carries the admin group, and only the revocation
+ * watermark refuses it.
  */
 export class BackendSubscriptionError extends Error {
   constructor(message = "Access denied: cross-tenant subscription") {
@@ -43,41 +53,53 @@ async function authorizeWorkflowProgress(
     throw new BackendSubscriptionError();
   }
 
-  if (isAdminFromEvent(event)) {
-    return null;
+  if (!isAdminFromEvent(event)) {
+    const executionsTable = process.env.EXECUTIONS_TABLE;
+    if (!executionsTable) {
+      throw new BackendSubscriptionError();
+    }
+
+    let execution: Record<string, unknown> | undefined;
+    try {
+      const result = await docClient.send(
+        new GetCommand({
+          TableName: executionsTable,
+          Key: { executionId },
+        }),
+      );
+      execution = result.Item as Record<string, unknown> | undefined;
+    } catch (err) {
+      console.error("onWorkflowProgress: execution lookup failed", {
+        executionId,
+        err,
+      });
+      throw new BackendSubscriptionError();
+    }
+
+    if (!execution) {
+      throw new BackendSubscriptionError();
+    }
+
+    // Executions carry orgId — use assertRowOrg for org-level check
+    try {
+      await assertRowOrg(execution as { orgId?: unknown }, event);
+    } catch {
+      console.warn("onWorkflowProgress subscription refused", {
+        executionId,
+      });
+      throw new BackendSubscriptionError();
+    }
   }
 
-  const executionsTable = process.env.EXECUTIONS_TABLE;
-  if (!executionsTable) {
-    throw new BackendSubscriptionError();
-  }
-
-  let execution: Record<string, unknown> | undefined;
-  try {
-    const result = await docClient.send(
-      new GetCommand({
-        TableName: executionsTable,
-        Key: { executionId },
-      }),
+  const liveDecision = await checkLiveAuthority(event);
+  if (!liveDecision.allowed) {
+    console.warn(
+      "onWorkflowProgress subscription refused: live membership check failed",
+      {
+        executionId,
+        reason: liveDecision.reason,
+      },
     );
-    execution = result.Item as Record<string, unknown> | undefined;
-  } catch (err) {
-    console.error("onWorkflowProgress: execution lookup failed", {
-      executionId,
-      err,
-    });
-    throw new BackendSubscriptionError();
-  }
-
-  if (!execution) {
-    throw new BackendSubscriptionError();
-  }
-
-  // Executions carry orgId — use assertRowOrg for org-level check
-  try {
-    await assertRowOrg(execution as { orgId?: unknown }, event);
-  } catch {
-    console.warn("onWorkflowProgress subscription refused", { executionId });
     throw new BackendSubscriptionError();
   }
 
@@ -92,37 +114,47 @@ async function authorizeAppStatusChange(
     throw new BackendSubscriptionError();
   }
 
-  if (isAdminFromEvent(event)) {
-    return null;
+  if (!isAdminFromEvent(event)) {
+    const appsTable = process.env.APPS_TABLE;
+    if (!appsTable) {
+      throw new BackendSubscriptionError();
+    }
+
+    let app: Record<string, unknown> | undefined;
+    try {
+      const result = await docClient.send(
+        new GetCommand({
+          TableName: appsTable,
+          Key: { appId },
+        }),
+      );
+      app = result.Item as Record<string, unknown> | undefined;
+    } catch (err) {
+      console.error("onAppStatusChange: app lookup failed", { appId, err });
+      throw new BackendSubscriptionError();
+    }
+
+    if (!app) {
+      throw new BackendSubscriptionError();
+    }
+
+    try {
+      await assertRowOrg(app as { orgId?: unknown }, event);
+    } catch {
+      console.warn("onAppStatusChange subscription refused", { appId });
+      throw new BackendSubscriptionError();
+    }
   }
 
-  const appsTable = process.env.APPS_TABLE;
-  if (!appsTable) {
-    throw new BackendSubscriptionError();
-  }
-
-  let app: Record<string, unknown> | undefined;
-  try {
-    const result = await docClient.send(
-      new GetCommand({
-        TableName: appsTable,
-        Key: { appId },
-      }),
+  const liveDecision = await checkLiveAuthority(event);
+  if (!liveDecision.allowed) {
+    console.warn(
+      "onAppStatusChange subscription refused: live membership check failed",
+      {
+        appId,
+        reason: liveDecision.reason,
+      },
     );
-    app = result.Item as Record<string, unknown> | undefined;
-  } catch (err) {
-    console.error("onAppStatusChange: app lookup failed", { appId, err });
-    throw new BackendSubscriptionError();
-  }
-
-  if (!app) {
-    throw new BackendSubscriptionError();
-  }
-
-  try {
-    await assertRowOrg(app as { orgId?: unknown }, event);
-  } catch {
-    console.warn("onAppStatusChange subscription refused", { appId });
     throw new BackendSubscriptionError();
   }
 

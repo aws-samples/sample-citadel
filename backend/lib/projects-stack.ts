@@ -1264,6 +1264,10 @@ $util.toJson($ctx.result)`,
         environment: {
           PROJECTS_TABLE: props.projectsTable.tableName,
           USER_POOL_ID: props.userPool.userPoolId,
+          // Live membership check (CIT-463, utils/live-authz-read.ts) —
+          // mirrors the chatter authorizer: always strict, reads the
+          // membership row directly rather than Cognito.
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1280,6 +1284,9 @@ $util.toJson($ctx.result)`,
     props.projectsTable.grantReadData(
       designProgressSubscriptionAuthorizerFunction,
     );
+    props.userOrgMembershipTable.grantReadData(
+      designProgressSubscriptionAuthorizerFunction,
+    );
     designProgressSubscriptionAuthorizerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -1293,10 +1300,26 @@ $util.toJson($ctx.result)`,
       designProgressSubscriptionAuthorizerFunction,
     );
 
-    makeResolver(
+    // CIT-463: invalidation filter, same as the project-keyed fields below,
+    // so invalidateUserSubscriptions can force-close this subscription when
+    // membership changes.
+    const onDesignProgressResolver = new appsyncCfn.CfnResolver(
+      this,
       "OnDesignProgressSubscriptionAuthorizerResolver",
-      "Subscription",
-      "onDesignProgress",
+      {
+        apiId: props.appSyncApi.apiId,
+        typeName: "Subscription",
+        fieldName: "onDesignProgress",
+        dataSourceName: designProgressSubscriptionAuthorizerDataSource.attrName,
+        requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
+        responseMappingTemplate: `
+$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
+  "userSub": { "eq": $ctx.identity.sub }
+}))
+$util.toJson($ctx.result)`,
+      },
+    );
+    onDesignProgressResolver.addResourceDependency(
       designProgressSubscriptionAuthorizerDataSource,
     );
 
@@ -1319,6 +1342,10 @@ $util.toJson($ctx.result)`,
         environment: {
           PROJECTS_TABLE: props.projectsTable.tableName,
           USER_POOL_ID: props.userPool.userPoolId,
+          // Live membership check (CIT-463, utils/live-authz-core.ts) —
+          // mirrors the chatter authorizer: always strict, reads the
+          // membership row directly rather than Cognito.
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1340,11 +1367,24 @@ $util.toJson($ctx.result)`,
         resources: [props.userPool.userPoolArn],
       }),
     );
+    props.userOrgMembershipTable.grantReadData(
+      projectSubscriptionAuthorizerFunction,
+    );
 
     const projectSubscriptionAuthorizerDataSource = makeLambdaDataSource(
       "ProjectSubscriptionAuthorizer",
       projectSubscriptionAuthorizerFunction,
     );
+
+    // CIT-463: invalidation filter on each field's response mapping,
+    // mirroring onChatter's ON_CHATTER_RESPONSE_MAPPING — registers the
+    // caller's sub so invalidateUserSubscriptions can force-close these
+    // subscriptions when membership changes.
+    const PROJECT_FIELD_RESPONSE_MAPPING = `
+$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
+  "userSub": { "eq": $ctx.identity.sub }
+}))
+$util.toJson($ctx.result)`;
 
     for (const field of [
       "onAgentStatusUpdate",
@@ -1352,12 +1392,19 @@ $util.toJson($ctx.result)`,
       "onProjectProgress",
       "onAssessmentCompleted",
     ] as const) {
-      makeResolver(
+      const resolver = new appsyncCfn.CfnResolver(
+        this,
         `${field.charAt(0).toUpperCase() + field.slice(1)}SubscriptionAuthorizerResolver`,
-        "Subscription",
-        field,
-        projectSubscriptionAuthorizerDataSource,
+        {
+          apiId: props.appSyncApi.apiId,
+          typeName: "Subscription",
+          fieldName: field,
+          dataSourceName: projectSubscriptionAuthorizerDataSource.attrName,
+          requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
+          responseMappingTemplate: PROJECT_FIELD_RESPONSE_MAPPING,
+        },
       );
+      resolver.addResourceDependency(projectSubscriptionAuthorizerDataSource);
     }
 
     // ============================================================
