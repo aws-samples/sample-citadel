@@ -453,7 +453,51 @@ export const handler = async (
  * - Registry returns null (404) → fall back to DynamoDB
  * - Registry throws (unavailable / transient error) → log warning, fall
  *   back to DynamoDB so get queries can degrade gracefully
+ * - Registry throws a TRANSIENT error and DynamoDB has no row either → throw
+ *   an AgentLookupError. A registry record has no legacy row, so null here
+ *   would read as "this agent does not exist" when nothing is known about it;
+ *   clients show "Could not load agent" (retryable) instead of "Missing agent".
  */
+/**
+ * Thrown by getAgentConfigRegistry when the registry could not be read and the
+ * legacy table has no answer, so the agent's existence is unknown. Distinct
+ * from a null result, which means the agent was not found.
+ */
+export class AgentLookupError extends Error {
+  constructor(agentId: string) {
+    super(
+      `AgentLookupError: could not look up agent ${agentId}: the registry is temporarily unavailable; retry`,
+    );
+    this.name = "AgentLookupError";
+  }
+}
+
+/**
+ * Whether a registry read error says nothing about the record: a 5xx,
+ * throttling, timeout or network failure. A definitive answer (not found, a
+ * rejected id such as a legacy human-readable agentId) is not transient.
+ */
+function isTransientRegistryError(err: unknown): boolean {
+  const e = err as {
+    name?: string;
+    $metadata?: { httpStatusCode?: number };
+  } | null;
+  const status = e?.$metadata?.httpStatusCode;
+  if (typeof status === "number" && (status >= 500 || status === 429)) {
+    return true;
+  }
+  return [
+    "RegistryThrottledError",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ServiceUnavailableException",
+    "InternalServerException",
+    "TimeoutError",
+    "NetworkingError",
+    "ECONNRESET",
+  ].includes(e?.name ?? "");
+}
+
 export async function getAgentConfigRegistry(
   agentId: string,
   event?: OrgScopedEvent,
@@ -462,6 +506,7 @@ export async function getAgentConfigRegistry(
   const callerOrgId =
     event !== undefined ? await extractOrgFromEvent(event) : null;
   const admin = event !== undefined ? isAdminFromEvent(event) : false;
+  let registryReadFailedTransiently = false;
   try {
     const record = await registryService.getResource("agent", agentId);
     if (record) {
@@ -489,10 +534,14 @@ export async function getAgentConfigRegistry(
       `Registry getResource failed for agent ${agentId}, falling back to DynamoDB:`,
       err,
     );
+    registryReadFailedTransiently = isTransientRegistryError(err);
   }
   // Fallback to DynamoDB for legacy records (or on Registry error)
   const legacy = await getAgentConfig(agentId);
-  if (!legacy) return null;
+  if (!legacy) {
+    if (registryReadFailedTransiently) throw new AgentLookupError(agentId);
+    return null;
+  }
   if (
     !admin &&
     !callerMayConsiderOrg(legacy.orgId, legacy.orgUnknown, callerOrgId)

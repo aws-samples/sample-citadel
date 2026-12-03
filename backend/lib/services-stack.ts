@@ -1516,6 +1516,13 @@ def handler(event, context):
             WORKFLOWS_TABLE: `citadel-workflows-${props.environment}`,
             APPS_TABLE: `citadel-apps-${props.environment}`,
             AGENT_CONFIG_TABLE: `citadel-agents-${props.environment}`,
+            // assertAgentBindableToApp (bundled from
+            // registry-agent-record-resolver, reached through
+            // ensureAppAgentBindings): decides whether organisation ids that
+            // differ only by letter case are one organisation
+            // (utils/org-identity.ts). Scan-only, see the grant below.
+            // Deterministic name: the table is BackendStack-owned.
+            ORGANIZATIONS_TABLE: `citadel-organisations-${props.environment}`,
             // Node modelOverride enabled-catalog check inside the bundled
             // createWorkflow/publishWorkflow cores (utils/model-catalog.ts).
             MODEL_CATALOG_TABLE: `citadel-model-catalog-${props.environment}`,
@@ -1628,6 +1635,16 @@ def handler(event, context):
             "dynamodb:PutItem",
           ],
           resources: [tableArn(`citadel-agents-${props.environment}`)],
+        }),
+      );
+      // Organisations table: Scan-only, like the registry resolver. The table
+      // has no index on name, so listing the live organisation names
+      // (utils/org-identity.ts) is a scan of one row per organisation. Never
+      // written from this function.
+      intakeOrchestrationResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["dynamodb:Scan"],
+          resources: [tableArn(`citadel-organisations-${props.environment}`)],
         }),
       );
       // Model catalog: GetItem-only for the node modelOverride enabled check

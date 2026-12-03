@@ -295,7 +295,6 @@ const EXCLUDED: Classified[] = [
       "APPSYNC_ENDPOINT",
       "DLQ_URL",
       "TOOLS_CONFIG_TABLE",
-      "ORGANIZATIONS_TABLE",
       "MODEL_CATALOG_TABLE",
       "LIST_FROM_PROJECTION",
     ],
