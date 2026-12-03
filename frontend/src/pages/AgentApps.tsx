@@ -1,8 +1,17 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Plus, Bot, GitBranch, RefreshCw, AppWindow, BarChart3, Play } from 'lucide-react';
+import { Plus, Bot, GitBranch, RefreshCw, AppWindow, BarChart3, Play, MoreVertical, Trash2 } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
 import { Card } from '../components/ui/card';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '../components/ui/dropdown-menu';
+import { toast } from 'sonner';
+import { DeleteAppDialog, type DeleteAppTarget } from '../components/DeleteAppDialog';
+import { canDeleteApp } from '../utils/appDeletePermission';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { appApiService } from '../services/appApiService';
 import { filterAppsBySearch, filterAppsByStatus } from '../utils/appFilters';
@@ -22,6 +31,7 @@ interface RegistryAgentRecordSummary {
   status: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'DEPRECATED' | 'CREATING' | 'UPDATING' | 'CREATE_FAILED' | 'UPDATE_FAILED' | 'PUBLISHED';
   workflowIds?: string[];
   agentBindings?: { agentId: string }[];
+  createdBy?: string;
   updatedAt: string;
 }
 
@@ -35,12 +45,13 @@ const STATUS_COLORS: Record<string, { bg: string; text: string }> = {
 };
 
 export function AgentApps({ onNavigate }: AgentAppsProps) {
-  const { selectedOrganization } = useOrganization();
+  const { selectedOrganization, isAdmin, currentUser } = useOrganization();
   const [apps, setApps] = useState<RegistryAgentRecordSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('All');
+  const [deleteTarget, setDeleteTarget] = useState<DeleteAppTarget | null>(null);
 
   useEffect(() => {
     loadApps();
@@ -205,11 +216,52 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
                       <h3 className="text-sm font-medium text-foreground truncate mr-2">
                         {app.name}
                       </h3>
-                      <Badge
-                        className={cn(colors.bg, colors.text, 'text-xs border-0')}
-                      >
-                        {app.status}
-                      </Badge>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        <Badge
+                          className={cn(colors.bg, colors.text, 'text-xs border-0')}
+                        >
+                          {app.status}
+                        </Badge>
+                        {canDeleteApp(app, currentUser, isAdmin) && (
+                          // Opening the menu must not open the app: the card
+                          // navigates on click and on Enter/Space.
+                          <DropdownMenu modal={false}>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="size-6 text-muted-foreground hover:text-foreground"
+                                aria-label={`Actions for ${app.name}`}
+                                onClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => e.stopPropagation()}
+                              >
+                                <MoreVertical className="size-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent
+                              align="end"
+                              onClick={(e) => e.stopPropagation()}
+                              onKeyDown={(e) => e.stopPropagation()}
+                            >
+                              <DropdownMenuItem
+                                className="text-destructive focus:text-destructive gap-2"
+                                onSelect={() =>
+                                  setDeleteTarget({
+                                    appId: app.appId,
+                                    name: app.name,
+                                    status: app.status,
+                                    agentCount: agentCount,
+                                    workflowCount: workflowCount,
+                                  })
+                                }
+                              >
+                                <Trash2 className="size-4" />
+                                Delete app
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
+                      </div>
                     </div>
 
                     {/* Description (2-line truncation) */}
@@ -267,6 +319,21 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
             </div>
           )}
         </div>
+
+        <DeleteAppDialog
+          app={deleteTarget}
+          onDeleted={(warnings) => {
+            toast.success(`Deleted ${deleteTarget?.name ?? 'app'}`);
+            warnings.forEach((w) => toast.warning(w));
+            setDeleteTarget(null);
+            loadApps();
+          }}
+          onClose={(changed) => {
+            setDeleteTarget(null);
+            // The app was unpublished on the way; show its new status.
+            if (changed) loadApps();
+          }}
+        />
     </PageContainer>
   );
 }

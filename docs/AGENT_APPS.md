@@ -135,6 +135,8 @@ How the UI handles it:
 
 **Cascade, in order.** Revoke the app's authority unit (the revoked row is kept). Clear `appId` on the app's workflows (the workflows are kept, as org-level workflows). Delete the `REVOKED` API key rows. Delete the registry record, which is the point of no return. Then delete the app's agents-table projection row and its metadata row, and emit `app.deleted` with the cascade counts. A failure before the registry delete leaves the app in place and can be retried. A failure to remove the projection row after it is reported as a warning. Agents bound to the app are not deleted, because other apps and workflows can use them.
 
+**In the UI.** Delete is in the app detail header and in the menu on each card in Agent Apps. It is shown to admins and to the app's creator; the server still decides, so an owner who was granted access later can delete through the API. The dialog lists what will happen. For an approved, pending-approval or published app it asks for the app name to be typed. For a published app it unpublishes, then deletes; if the unpublish fails, nothing is deleted.
+
 **Warnings.** `deleteApp` returns `warnings`. When executions of the app's workflows are not in a terminal status, it says how many are still in progress. The check reads the newest 50 executions of at most 25 workflows, and says "at least" when it hit a limit. It never blocks the delete, and reports that it could not check when the read fails.
 
 ## Executions
