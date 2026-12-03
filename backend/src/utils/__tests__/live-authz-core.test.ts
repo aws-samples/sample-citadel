@@ -299,3 +299,24 @@ describe("writeRevocationWatermark", () => {
     await expect(writeRevocationWatermark("", 1)).rejects.toThrow(/sub/);
   });
 });
+
+describe("read-only live authority module", () => {
+  test("live-authz-read has no write command, so a read-only grant covers it", () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, "../live-authz-read.ts"),
+      "utf8",
+    );
+    expect(src).not.toMatch(/UpdateCommand|PutCommand|DeleteCommand/);
+    expect(src).not.toMatch(/client-cognito-identity-provider/);
+  });
+
+  test("live-authz-core still exports the check for existing callers", async () => {
+    ddbMock
+      .on(GetCommand)
+      .resolves({ Item: { sub: "sub-1", orgName: "Acme" } });
+    const d = await checkLiveAuthority(
+      eventWith({ "custom:organization": "Acme", iat: IAT }),
+    );
+    expect(d).toEqual({ allowed: true });
+  });
+});

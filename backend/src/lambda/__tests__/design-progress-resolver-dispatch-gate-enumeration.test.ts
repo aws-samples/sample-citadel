@@ -201,15 +201,31 @@ describe("design-progress publish surface — gate enumeration (publish + schema
       expect(stack).toContain(
         '"design-progress-subscription-authorizer.handler"',
       );
+      // CIT-463: wired as a CfnResolver (not makeResolver) so the response
+      // mapping can carry the subscription invalidation filter.
       const resolverRe =
-        /makeResolver\(\s*"OnDesignProgressSubscriptionAuthorizerResolver",\s*"Subscription",\s*"onDesignProgress",\s*designProgressSubscriptionAuthorizerDataSource,?\s*\)/;
+        /new appsyncCfn\.CfnResolver\(\s*this,\s*"OnDesignProgressSubscriptionAuthorizerResolver",\s*\{[^}]*?typeName: "Subscription",\s*fieldName: "onDesignProgress",\s*dataSourceName:\s*designProgressSubscriptionAuthorizerDataSource\.attrName,/;
       expect(resolverRe.test(stack)).toBe(true);
+      expect(stack).toContain("setSubscriptionInvalidationFilter");
     });
 
     test("the authorizer function is granted read access to the projects table (assertProjectAccess needs it)", () => {
       expect(stack).toContain(
         "props.projectsTable.grantReadData(\n      designProgressSubscriptionAuthorizerFunction,\n    )",
       );
+    });
+
+    test("the authorizer function reads the membership table for the live check (CIT-463)", () => {
+      expect(stack).toContain(
+        "props.userOrgMembershipTable.grantReadData(\n      designProgressSubscriptionAuthorizerFunction,\n    )",
+      );
+      const start = stack.indexOf(
+        '"DesignProgressSubscriptionAuthorizerFunction",',
+      );
+      const end = stack.indexOf(
+        '"DesignProgressSubscriptionAuthorizerFunctionLogs"',
+      );
+      expect(stack.slice(start, end)).toContain("USER_ORG_MEMBERSHIP_TABLE");
     });
   });
 });

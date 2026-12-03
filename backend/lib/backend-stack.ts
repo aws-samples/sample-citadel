@@ -3975,11 +3975,15 @@ export class BackendStack extends cdk.Stack {
       },
     );
 
-    // --- CIT-253: Backend Subscription Authorizer ---
+    // --- CIT-253/CIT-463: Backend Subscription Authorizer ---
     // Shared connect-time gate for onWorkflowProgress (executionId-keyed)
     // and onAppStatusChange (appId-keyed). Each looks up the row in its
     // respective table and delegates to assertRowOrg (org-scoped, admin
     // bypass). Least-privilege: GetItem only on the tables read.
+    //
+    // CIT-463: ALSO runs the live membership check (utils/live-authz-core.ts)
+    // — the UserOrgMembership row, not the token's claim — mirroring the
+    // chatter authorizer: always strict, no SSM-staged mode.
     const backendSubscriptionAuthorizerFunction = new lambda.Function(
       this,
       "BackendSubscriptionAuthorizerFunction",
@@ -3991,6 +3995,7 @@ export class BackendStack extends cdk.Stack {
         environment: {
           EXECUTIONS_TABLE: this.executionsTable.tableName,
           APPS_TABLE: this.appsTable.tableName,
+          USER_ORG_MEMBERSHIP_TABLE: userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -4012,17 +4017,29 @@ export class BackendStack extends cdk.Stack {
       backendSubscriptionAuthorizerFunction,
       "dynamodb:GetItem",
     );
+    userOrgMembershipTable.grantReadData(backendSubscriptionAuthorizerFunction);
 
     const backendSubAuthDataSource = this.appSyncApi.addLambdaDataSource(
       "BackendSubscriptionAuthorizerDataSource",
       backendSubscriptionAuthorizerFunction,
     );
 
+    // CIT-463: invalidation filter on the response mapping, mirroring
+    // onChatter's ON_CHATTER_RESPONSE_MAPPING in projects-stack.ts —
+    // registers the caller's sub so a future invalidation mutation can
+    // force-close these subscriptions when membership changes.
+    const BACKEND_SUB_RESPONSE_MAPPING = appsync.MappingTemplate.fromString(`
+$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
+  "userSub": { "eq": $ctx.identity.sub }
+}))
+$util.toJson($ctx.result)`);
+
     backendSubAuthDataSource.createResolver(
       "OnWorkflowProgressSubscriptionAuthorizerResolver",
       {
         typeName: "Subscription",
         fieldName: "onWorkflowProgress",
+        responseMappingTemplate: BACKEND_SUB_RESPONSE_MAPPING,
       },
     );
 
@@ -4031,6 +4048,7 @@ export class BackendStack extends cdk.Stack {
       {
         typeName: "Subscription",
         fieldName: "onAppStatusChange",
+        responseMappingTemplate: BACKEND_SUB_RESPONSE_MAPPING,
       },
     );
 

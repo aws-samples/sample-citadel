@@ -1,6 +1,7 @@
 import { AppSyncResolverEvent } from "aws-lambda";
 import { getUserId } from "../utils/appsync";
 import { assertProjectAccess } from "../utils/project-access";
+import { checkLiveAuthority } from "../utils/live-authz-read";
 
 /**
  * Subscription-connect authorization resolver for `onDesignProgress(projectId: ID!)`
@@ -26,6 +27,12 @@ import { assertProjectAccess } from "../utils/project-access";
  * extractOrgFromEvent directly; this is a deliberate divergence, not an
  * oversight). Fails closed — a caller with no resolvable identity/project
  * is refused, not waved through.
+ *
+ * CIT-463: ALSO runs the live membership check (utils/live-authz-read.ts),
+ * same as chatter-subscription-authorizer.ts and
+ * project-subscription-authorizer.ts — the UserOrgMembership row, not the
+ * token's claim. Always strict, no SSM-staged mode, and runs only after
+ * assertProjectAccess already allowed.
  */
 export class CrossOrgDesignProgressSubscriptionError extends Error {
   constructor(message = "Access denied: cross-project subscription") {
@@ -52,6 +59,18 @@ export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
       {
         fieldName: event.info?.fieldName,
         requestedProjectId,
+      },
+    );
+    throw new CrossOrgDesignProgressSubscriptionError();
+  }
+
+  const liveDecision = await checkLiveAuthority(event);
+  if (!liveDecision.allowed) {
+    console.warn(
+      "onDesignProgress subscription refused: live membership check failed",
+      {
+        fieldName: event.info?.fieldName,
+        reason: liveDecision.reason,
       },
     );
     throw new CrossOrgDesignProgressSubscriptionError();
