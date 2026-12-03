@@ -148,3 +148,50 @@ describe("scanHtml: javascript: URLs", () => {
     expect(kinds(html)).toEqual(["javascript-url"]);
   });
 });
+
+describe("scanHtml: nested and overlapping tags", () => {
+  it("reads `<scr<script>ipt>` as one element named `scr<script`, as a browser does", () => {
+    // No script element exists here; sanitising by removing `<script>` would
+    // have joined the halves back into a real one.
+    expect(scanHtml(`<scr<script>ipt>alert(1)</script>`)).toEqual([]);
+  });
+
+  it("still flags a real script that follows a nested `<scr<script>ipt>` fragment", () => {
+    expect(kinds(`<scr<script>ipt><script>alert(1)</script>`)).toEqual([
+      "inline-script",
+    ]);
+  });
+
+  it("flags a script that follows a stray `<`", () => {
+    expect(kinds(`<<script>alert(1)</script>`)).toEqual(["inline-script"]);
+  });
+
+  it("does not let a comment opener inside a tag name hide a later script", () => {
+    expect(kinds(`<!<!-- -->--><script>alert(1)</script>`)).toEqual([
+      "inline-script",
+    ]);
+  });
+
+  it("flags handlers on a tag that follows an overlapping comment fragment", () => {
+    expect(kinds(`<!--<!-- x -->--><a onclick="x()">y</a>`)).toEqual([
+      "inline-event-handler",
+    ]);
+  });
+
+  it("flags a script element that is never closed, which runs to the end of the page", () => {
+    expect(kinds(`<script>alert(1)`)).toEqual(["inline-script"]);
+  });
+
+  it("closes a script body at `</script` followed by whitespace or a slash", () => {
+    expect(kinds(`<script>a()</script ><a onclick="x()">y</a>`)).toEqual([
+      "inline-script",
+      "inline-event-handler",
+    ]);
+  });
+
+  it("does not close a script body at `</scripts>`", () => {
+    expect(kinds(`<script>a()</scripts><b onclick="x()"></script>`)).toEqual([
+      "inline-script",
+    ]);
+  });
+});
