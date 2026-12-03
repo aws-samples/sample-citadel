@@ -268,7 +268,14 @@ describe("assertWriteAllowed", () => {
   // create, registry:update to update, delete and connect (there is no
   // registry:delete grant). Only architect and admin hold them.
   describe("datastore (same roles as integration writes)", () => {
-    const ACTIONS: WriteAction[] = ["create", "update", "delete", "connect"];
+    const ACTIONS: WriteAction[] = [
+      "create",
+      "update",
+      "delete",
+      "connect",
+      "disconnect",
+      "test",
+    ];
 
     test.each(ACTIONS)("architect may %s", async (action) => {
       await expect(
@@ -308,16 +315,19 @@ describe("assertWriteAllowed", () => {
       );
     });
 
-    test.each(["update", "delete", "connect"] as WriteAction[])(
-      "%s needs registry:update",
-      async (action) => {
-        await expect(
-          assertWriteAllowed("datastore", ev(["developer"]), { action }),
-        ).rejects.toThrow(
-          `UnauthorizedError: registry:update permission required to ${action} a data store`,
-        );
-      },
-    );
+    test.each([
+      "update",
+      "delete",
+      "connect",
+      "disconnect",
+      "test",
+    ] as WriteAction[])("%s needs registry:update", async (action) => {
+      await expect(
+        assertWriteAllowed("datastore", ev(["developer"]), { action }),
+      ).rejects.toThrow(
+        `UnauthorizedError: registry:update permission required to ${action} a data store`,
+      );
+    });
 
     test("the allowed roles are exactly the ones the integration gate allows", () => {
       // integration-resolver.requireRegistryWritePermission checks

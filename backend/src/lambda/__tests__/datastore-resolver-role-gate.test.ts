@@ -1,11 +1,12 @@
 /**
  * Role gate on datastore-resolver's createDataStore, updateDataStore,
- * deleteDataStore and connectDataStore. These run the real write gate
+ * deleteDataStore, connectDataStore, disconnectDataStore and
+ * testDataStoreConnection. These run the real write gate
  * (utils/write-gate.ts, "datastore" kind) against a mocked SSM mode parameter.
  *
  * Roles: the same grants integration-resolver applies to integration writes
  * (requireRegistryWritePermission): registry:create to create, registry:update
- * to update, delete and connect. architect and admin hold them; project_manager,
+ * to update, delete, connect, disconnect and test. architect and admin hold them; project_manager,
  * developer and unknown groups do not.
  *
  *   - strict : a caller without the grant is refused before any DynamoDB,
@@ -14,7 +15,7 @@
  *              the call proceeds into the handler's own checks.
  *
  * An allowed call is proven by reaching the handler's own outcome: no org
- * claim for createDataStore, row not found for update/connect, and the
+ * claim for createDataStore, row not found for update/connect/disconnect/test, and the
  * "not found or already deleted" result for deleteDataStore.
  */
 import { DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
@@ -51,7 +52,9 @@ type GatedField =
   | "createDataStore"
   | "updateDataStore"
   | "deleteDataStore"
-  | "connectDataStore";
+  | "connectDataStore"
+  | "disconnectDataStore"
+  | "testDataStoreConnection";
 
 const ARGS: Record<GatedField, Record<string, unknown>> = {
   createDataStore: {
@@ -60,6 +63,8 @@ const ARGS: Record<GatedField, Record<string, unknown>> = {
   updateDataStore: { input: { dataStoreId: "ds-1", version: 1, name: "n" } },
   deleteDataStore: { dataStoreId: "ds-1" },
   connectDataStore: { dataStoreId: "ds-1" },
+  disconnectDataStore: { dataStoreId: "ds-1" },
+  testDataStoreConnection: { dataStoreId: "ds-1" },
 };
 
 /** What each field does once the gate lets it through (empty table, no org). */
@@ -74,6 +79,8 @@ const PAST_GATE: Record<GatedField, { rejects?: string; resolves?: unknown }> =
       },
     },
     connectDataStore: { rejects: "Data store not found" },
+    disconnectDataStore: { rejects: "Data store not found" },
+    testDataStoreConnection: { rejects: "Data store not found" },
   };
 
 const FIELDS = Object.keys(ARGS) as GatedField[];
@@ -174,6 +181,8 @@ describe("datastore-resolver role gate", () => {
         ["updateDataStore", "update"],
         ["deleteDataStore", "delete"],
         ["connectDataStore", "connect"],
+        ["disconnectDataStore", "disconnect"],
+        ["testDataStoreConnection", "test"],
       ] as const) {
         await expect(
           handler(makeEvent(["developer"], field, ARGS[field])),

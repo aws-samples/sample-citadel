@@ -2,6 +2,12 @@
  * Verifies that disconnectDataStore vends scoped credentials to adapter.disconnect.
  */
 
+// The role gate has its own suite (datastore-resolver-role-gate.test.ts);
+// this test exercises the credential vending with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 // Mock DynamoDB
 const mockGetItem = jest.fn();
 const mockUpdateItem = jest.fn().mockResolvedValue({ Attributes: {} });

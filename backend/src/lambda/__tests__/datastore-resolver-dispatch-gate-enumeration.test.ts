@@ -258,6 +258,8 @@ describe("datastore-resolver — dispatch enumeration completeness", () => {
       updateDataStore: "update",
       deleteDataStore: "delete",
       connectDataStore: "connect",
+      disconnectDataStore: "disconnect",
+      testDataStoreConnection: "test",
     };
 
     test('handler calls assertWriteAllowed("datastore", event, ...) with the raw event, before the dispatch switch (bite: ordering)', () => {
@@ -271,7 +273,7 @@ describe("datastore-resolver — dispatch enumeration completeness", () => {
       expect(gates[0].start).toBeLessThan(switchStart);
     });
 
-    test("the gated fields and their actions are exactly the four mutations the integration resolver gates with registry:create / registry:update", () => {
+    test("the gated fields and their actions are exactly the six mutations the integration resolver gates with registry:create / registry:update", () => {
       const m = source.match(
         /DATASTORE_WRITE_ACTIONS[^=]*=\s*new Map\(\[([\s\S]*?)\]\);/,
       );
