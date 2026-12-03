@@ -55,15 +55,23 @@ export function readAppManifest(
  * explicit grant: a creator demoted to editor/viewer (or holding an entry with
  * an unrecognised role) gets exactly that role, and must not regain owner
  * through the fallback just because no other user is an owner.
+ *
+ * The organisation check is exact equality. `callerOrgMatches` is for a caller
+ * whose organisation differs from the app's only by letter case: the caller
+ * passes true when the live organisation list proves the two names are one
+ * organisation (utils/org-identity.ts). This function does no I/O, so it never
+ * decides that itself; it defaults to false, which keeps the check exact.
  */
 export function callerMeetsAppRole(
   manifest: AppManifestAcl,
   callerId: string,
   callerOrgId: string | null | undefined,
   requiredRole: AppRole,
+  callerOrgMatches = false,
 ): boolean {
   if (!callerId || callerId === "anonymous") return false;
-  if (!callerOrgId || callerOrgId !== manifest.orgId) return false;
+  if (!callerOrgId) return false;
+  if (callerOrgId !== manifest.orgId && !callerOrgMatches) return false;
 
   const callerRole = manifest.access?.[callerId]?.role;
   const meetsExplicitRole =
@@ -124,6 +132,48 @@ export function revokeBlockedReason(
     manifest.createdBy === targetUserId
   ) {
     return "creator_would_regain_owner";
+  }
+  return null;
+}
+
+export type GrantBlockedReason = "last_owner" | "creator_implicit_owner_ends";
+
+/**
+ * Why granting `targetUserId` the role `newRole` must be refused, or null when
+ * it may go ahead. The counterpart of {@link revokeBlockedReason}: a grant
+ * writes the target's entry, so a grant below owner removes an owner exactly as
+ * a revoke does.
+ *   - `last_owner`: the target holds the only owner entry and the new role is
+ *     not owner.
+ *   - `creator_implicit_owner_ends`: the app has no owner entry, and the target
+ *     is the creator with no entry of their own. They are the app's owner only
+ *     through the implicit creator fallback; an explicit entry below owner ends
+ *     that and leaves the app without an owner.
+ * Grant owner to another user first, then lower the role.
+ */
+export function grantBlockedReason(
+  manifest: AppManifestAcl,
+  targetUserId: string,
+  newRole: string,
+): GrantBlockedReason | null {
+  if (newRole === "owner") return null;
+  const access = manifest.access;
+  const hasEntry =
+    !!access && Object.prototype.hasOwnProperty.call(access, targetUserId);
+  const ownerCount = Object.values(access ?? {}).filter(
+    (entry) => entry?.role === "owner",
+  ).length;
+  if (hasEntry) {
+    return access?.[targetUserId]?.role === "owner" && ownerCount === 1
+      ? "last_owner"
+      : null;
+  }
+  if (
+    ownerCount === 0 &&
+    !!manifest.createdBy &&
+    manifest.createdBy === targetUserId
+  ) {
+    return "creator_implicit_owner_ends";
   }
   return null;
 }
