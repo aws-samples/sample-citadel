@@ -2776,6 +2776,18 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       ],
       conditionKeys: [],
     },
+    // Organisation-id case matching (utils/org-identity.ts): the bind guard
+    // lists the live organisation names to decide whether ids that differ
+    // only by letter case are one organisation. Scan-only on OrganisationTable
+    // (no name index; one row per organisation), never written. NEW privilege
+    // on this role, not a move; the resource form is the one the sibling
+    // OrganisationTable grants above normalise to.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:Scan"],
+      resources: ["GETATT:OrganisationTableF468D173:Arn"],
+      conditionKeys: [],
+    },
     // Publish/attach approval gate reads the governance enforcement mode
     // (getGovernanceEnforce) — scoped ssm:GetParameter on the two rollout
     // parameters only, same shape as backend-stack.ts / services-stack.ts.
