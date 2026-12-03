@@ -145,40 +145,48 @@ describe("classifyDrift", () => {
     ).toBe("stale");
   });
 
-  // workflowIds drift (finding 4d69104a): bindWorkflowToApp/
-  // unbindWorkflowFromApp now write workflowIds to both the registry
-  // manifest and the #META mirror synchronously — a failed mirror write
-  // must be caught as 'stale' rather than silently tolerated.
-  it("returns 'stale' when workflowIds differs", () => {
+  // The #META row owns an app's workflow list; the registry manifest's
+  // workflowIds is an informational mirror that goes stale. A difference
+  // between the two is not drift, in either direction.
+  it("returns 'in-sync' when the manifest list has entries the #META row lacks", () => {
     expect(
       classifyDrift(
         makeProjection({ workflowIds: ["wf-1", "wf-2"] }),
         makeMetaRow({ workflowIds: ["wf-1"] }),
       ),
-    ).toBe("stale");
+    ).toBe("in-sync");
   });
 
-  it("treats workflowIds as equal regardless of element order", () => {
+  it("returns 'in-sync' when the #META row has entries the manifest list lacks", () => {
     expect(
       classifyDrift(
-        makeProjection({ workflowIds: ["wf-1", "wf-2"] }),
-        makeMetaRow({ workflowIds: ["wf-2", "wf-1"] }),
+        makeProjection({ workflowIds: [] }),
+        makeMetaRow({ workflowIds: ["wf-1"] }),
       ),
     ).toBe("in-sync");
   });
 
-  it("returns 'stale' when the mirror has an empty workflowIds array but the registry has entries", () => {
+  it("does not name workflowIds as the differing field", () => {
+    expect(
+      firstDifferingField(
+        makeProjection({ workflowIds: ["wf-old"] }),
+        makeMetaRow({ workflowIds: ["wf-new"] }),
+      ),
+    ).toBeNull();
+  });
+
+  it("still reports 'stale' for a real field when workflowIds also differs", () => {
     expect(
       classifyDrift(
-        makeProjection({ workflowIds: ["wf-1"] }),
-        makeMetaRow({ workflowIds: [] }),
+        makeProjection({ name: "Renamed", workflowIds: ["wf-old"] }),
+        makeMetaRow({ workflowIds: ["wf-new"] }),
       ),
     ).toBe("stale");
   });
 
   it("returns 'in-sync' when fields differ on a key NOT in the comparison set", () => {
     // description, routingConfig, createdBy, createdAt, updatedAt all live
-    // OUTSIDE the (name, status, orgId, version, workflowIds) drift
+    // OUTSIDE the (name, status, orgId, version) drift
     // comparison set — they must not promote 'in-sync' to 'stale'.
     const projection = makeProjection();
     const metaRow = {
@@ -313,7 +321,8 @@ describe("projectRegistryRecordToMeta", () => {
       description: "a human description",
       // manifest.status wins over record.status — matches resolver write.
       status: "PUBLISHED",
-      workflowIds: ["wf-a", "wf-b"],
+      // The manifest list is never read: the #META row owns the workflow list.
+      workflowIds: [],
       // routingConfig serialised to a string (resolver-side contract).
       routingConfig: '{"strategy":"round-robin"}',
       createdBy: "user-1",
@@ -499,14 +508,14 @@ describe("projectRegistryRecordToMeta", () => {
     expect(meta.workflowIds).toEqual([]);
   });
 
-  it("coerces non-array workflowIds to an empty array", () => {
+  it("never takes workflowIds from the manifest", () => {
     const record = {
       recordId: "app-1",
       name: "App",
       description: "",
       status: "DRAFT",
       customDescriptorContent: JSON.stringify({
-        manifest: { workflowIds: "not-an-array" },
+        manifest: { workflowIds: ["wf-stale"] },
       }),
     };
     expect(projectRegistryRecordToMeta(record).workflowIds).toEqual([]);

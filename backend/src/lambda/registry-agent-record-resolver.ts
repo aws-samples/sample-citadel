@@ -897,7 +897,7 @@ interface ManifestWritePlan<C> {
  * writer of the app's `customDescriptorContent`: this function, and the
  * workflow-binding mirror (`bindWorkflowToApp` / `unbindWorkflowFromApp`
  * hold the lock across re-authorization, the DynamoDB write and the mirror;
- * the reconciler and other binding callers take it inside the mirror).
+ * other binding callers take it inside the mirror).
  * Status writes (`updateResourceStatus`, `submitForApproval`,
  * `decideRecord`) do not take it because they do not write the descriptor:
  * they call the registry's status APIs, which change only the record
@@ -1049,7 +1049,11 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
     orgId: manifest.orgId ?? descriptor.orgId ?? "",
     createdBy: manifest.createdBy ?? descriptor.createdBy ?? "",
     version: toIntVersion(manifest.version ?? descriptor.version),
-    workflowIds: manifest.workflowIds ?? [],
+    // The app's workflow list is owned by the AppsTable #META row. The
+    // manifest's `workflowIds` is an informational mirror that goes stale,
+    // so it is never read here; callers overlay the #META list
+    // (getApp, projectAgentAppNormalized).
+    workflowIds: [],
     agentBindings: manifest.agentBindings ?? [],
     permissions: manifest.permissions ?? [],
     configSchema: manifest.configSchema ?? null,
@@ -1079,10 +1083,48 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
  * (e.g. importBlueprint's GetItem) miss deterministically. Always return the
  * 12-char recordId as appId — mirrors the normalization getApp applies.
  */
-function projectAgentAppNormalized(record: RegistryRecord): ProjectedAgentApp {
+async function projectAgentAppNormalized(
+  record: RegistryRecord,
+): Promise<ProjectedAgentApp> {
   const projected = projectAgentApp(record);
   projected.appId = record.recordId;
+  projected.workflowIds = await readMetaWorkflowIds(record.recordId);
   return projected;
+}
+
+/**
+ * The app's workflow list, read from its AppsTable #META row, the only owner
+ * of that list. Strongly consistent so a response built right after a bind or
+ * unbind sees the write. A missing row, a row without the attribute or a
+ * failed read all give an empty list: the registry manifest's `workflowIds`
+ * is an informational mirror and is never a fallback.
+ */
+async function readMetaWorkflowIds(appId: string): Promise<string[]> {
+  try {
+    const result = await getDocClient().send(
+      new GetCommand({
+        TableName: APPS_TABLE,
+        Key: { appId },
+        ProjectionExpression: "workflowIds",
+        ConsistentRead: true,
+      }),
+    );
+    return metaWorkflowIds(result?.Item);
+  } catch (err) {
+    console.warn("readMetaWorkflowIds: #META read failed, returning no ids", {
+      appId,
+      err: String(err),
+    });
+    return [];
+  }
+}
+
+/** The string ids in a #META row's `workflowIds`, or `[]` when absent. */
+function metaWorkflowIds(meta: Record<string, unknown> | undefined): string[] {
+  const ids = meta?.workflowIds;
+  return Array.isArray(ids)
+    ? ids.filter((id): id is string => typeof id === "string")
+    : [];
 }
 
 /**
@@ -1698,10 +1740,13 @@ async function getApp(
       if (meta.status) projected.status = meta.status;
       if (meta.endpointUrl) projected.endpointUrl = meta.endpointUrl;
       if (meta.apiId) projected.apiId = meta.apiId;
-      if (meta.workflowIds?.length) projected.workflowIds = meta.workflowIds;
     }
+    // #META owns the workflow list: an absent row or attribute is an empty
+    // list, never the manifest's stale mirror.
+    projected.workflowIds = metaWorkflowIds(meta);
   } catch {
-    // DDB read failure is non-fatal — return Registry-only projection.
+    // DDB read failure is non-fatal — return Registry-only projection (the
+    // projection carries no workflow ids, so the list is empty).
   }
 
   // Server-side resolution of createdBy -> display name and per-binding
@@ -1921,7 +1966,7 @@ export async function findAppBySourceProjectId(
         // Type-mismatched record — treat as stale, same as a missing one.
       }
       if (record) {
-        return projectAgentAppNormalized(record);
+        return await projectAgentAppNormalized(record);
       }
       // deleteApp removes the registry record first and the mirror row
       // best-effort; a surviving mirror row must not resurrect a deleted
@@ -2138,7 +2183,7 @@ export async function createApp(
   // Always return the 12-char recordId as appId (not the UUID from
   // customDescriptorContent) — the mirror row, authority unit, and event
   // above are all keyed by record.recordId. Mirrors getApp's normalization.
-  return projectAgentAppNormalized(record);
+  return await projectAgentAppNormalized(record);
 }
 
 /**
@@ -2571,7 +2616,7 @@ async function updateApp(
 
     // Overlay decision fields onto the projection so the response includes
     // them even before a subsequent read hydrates them from DDB.
-    const projected = projectAgentAppNormalized(finalRecord);
+    const projected = await projectAgentAppNormalized(finalRecord);
     (projected as unknown as Record<string, unknown>).decidedBy =
       result.decidedBy;
     (projected as unknown as Record<string, unknown>).statusReason =
@@ -2758,7 +2803,7 @@ async function updateApp(
     }
   }
 
-  return projectAgentAppNormalized(finalRecord);
+  return await projectAgentAppNormalized(finalRecord);
 }
 
 async function deleteApp(
@@ -2827,7 +2872,7 @@ async function bindWorkflowToApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
-  return projectAgentAppNormalized(updated ?? record);
+  return await projectAgentAppNormalized(updated ?? record);
 }
 
 /**
@@ -2896,7 +2941,7 @@ async function unbindWorkflowFromApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
-  return projectAgentAppNormalized(updated ?? record);
+  return await projectAgentAppNormalized(updated ?? record);
 }
 
 // Exported for reuse by intake-orchestration-resolver (via
@@ -3105,7 +3150,7 @@ export async function updateAgentBinding(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 // Exported for reuse by intake-orchestration-resolver (via
@@ -3214,7 +3259,7 @@ export async function addAppComponent(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 /** Itemized outcome of `ensureAppAgentBindings` (partial success by design). */
@@ -3388,7 +3433,7 @@ async function removeAppComponent(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppConfigSchema(
@@ -3445,7 +3490,7 @@ async function setAppConfigSchema(
 
   await emitEvent("app.config.schema.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppConfigValues(
@@ -3504,7 +3549,7 @@ async function setAppConfigValues(
 
   await emitEvent("app.config.values.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppAuthConfig(
@@ -3534,7 +3579,7 @@ async function setAppAuthConfig(
 
   await emitEvent("app.auth.config.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 /**
@@ -3673,7 +3718,7 @@ async function grantAppAccess(
     grantedBy: grantingUserId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 const REVOKE_BLOCKED_MESSAGES: Record<RevokeBlockedReason, string> = {
@@ -3717,7 +3762,7 @@ async function revokeAppAccess(
     revokedBy: revokingUserId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 // ===========================================================================

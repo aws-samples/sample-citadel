@@ -88,24 +88,18 @@ import {
 export type DriftKind = "missing" | "stale" | "in-sync" | "orphan" | "refused";
 
 /**
- * Comparison set: the fields that drive 'stale' classification. Matches
- * the contract called out in the Step 4 task description, plus
- * `workflowIds` (finding 4d69104a): `bindWorkflowToApp`/
- * `unbindWorkflowFromApp` now write `workflowIds` to BOTH the registry
- * manifest and this mirror synchronously, but a failed/partial mirror
- * write (upsertAppMeta/updateAppMetaFields return false rather than throw)
- * would otherwise drift silently forever — the reconciler is the only
- * backstop for that case, so `workflowIds` must be a comparison field, not
- * a tolerated one. Differences in other fields (description,
- * routingConfig, …) are still tolerated to keep noise low.
+ * Comparison set: the fields that drive 'stale' classification. Differences
+ * in other fields (description, routingConfig, …) are tolerated to keep noise
+ * low.
+ *
+ * `workflowIds` is deliberately NOT compared. The #META row owns an app's
+ * workflow list (bind/unbind and deleteWorkflow write it atomically with
+ * workflow.appId), and the registry manifest's `workflowIds` is an
+ * informational mirror that goes stale, so a difference between the two is
+ * not drift. The list is repaired from the workflow rows by
+ * `reconcile-legacy-rows --reconcile-bindings`, not from the manifest.
  */
-const DRIFT_FIELDS = [
-  "name",
-  "status",
-  "orgId",
-  "version",
-  "workflowIds",
-] as const;
+const DRIFT_FIELDS = ["name", "status", "orgId", "version"] as const;
 export type DriftField = (typeof DRIFT_FIELDS)[number];
 
 /**
@@ -113,16 +107,8 @@ export type DriftField = (typeof DRIFT_FIELDS)[number];
  * are coerced (DDB DocumentClient returns JS numbers; the projection is
  * always a JS number) and null/undefined are normalised to '' so a missing
  * field on either side compares equal to an empty string on the other.
- * Arrays (workflowIds) are compared order-insensitively by value — the
- * registry manifest and the mirror do not guarantee identical insertion
- * order for the same logical set of bound workflow ids.
  */
 function fieldsEqual(_field: DriftField, a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    const aArr = Array.isArray(a) ? [...a].map(String).sort() : [];
-    const bArr = Array.isArray(b) ? [...b].map(String).sort() : [];
-    return aArr.length === bArr.length && aArr.every((v, i) => v === bArr[i]);
-  }
   if (typeof a === "number" || typeof b === "number") {
     return Number(a) === Number(b);
   }
@@ -226,7 +212,8 @@ function extractHumanDescription(raw: string | null | undefined): string {
  *   - status       : manifest.status → record.status → 'DRAFT'
  *                    (manifest mirrors the user-facing status incl. PUBLISHED;
  *                    record.status is the underlying Registry SDK enum)
- *   - workflowIds  : manifest.workflowIds → []
+ *   - workflowIds  : always [] (the #META row owns the list; the manifest
+ *                    mirror is never read, and is not a drift field)
  *   - routingConfig: serialised JSON of manifest.routingConfig (or empty)
  *   - createdBy    : descriptor.createdBy (server-stamped; NEVER manifest) → ''
  *   - createdAt    : record.createdAt.toISOString() → ''
@@ -248,7 +235,7 @@ export function projectRegistryRecordToMeta(
   // Pre-existing dynamic-shape typing (predates finding 4d69104a): the
   // descriptor/manifest blob is untyped JSON with dozens of dotted
   // accesses below (manifest.orgId, .status, .createdBy, .version,
-  // .workflowIds, .routingConfig, …) — narrowing to Record<string,
+  // .routingConfig, …) — narrowing to Record<string,
   // unknown> here would just push an `as` cast onto every one of those
   // accesses with no behavior change. Left as `any` with an explicit
   // suppression rather than a drive-by retype unrelated to this fix.
@@ -286,9 +273,11 @@ export function projectRegistryRecordToMeta(
         ? descriptor.version
         : 1;
 
-  const workflowIds = Array.isArray(manifest.workflowIds)
-    ? (manifest.workflowIds as string[])
-    : [];
+  // The #META row owns an app's workflow list. The manifest's `workflowIds`
+  // is an informational mirror and is never read, so a row written for a
+  // missing app starts with no ids and `reconcile-legacy-rows
+  // --reconcile-bindings` rebuilds the list from the workflow rows.
+  const workflowIds: string[] = [];
 
   // routingConfig is stored as a serialised JSON string in the META row.
   // The manifest may carry it as a structured object; normalise either form.

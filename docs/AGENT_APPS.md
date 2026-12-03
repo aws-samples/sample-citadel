@@ -64,18 +64,19 @@ The binding state is stored on **two DynamoDB sides**:
 | Side | Table | Field | Role |
 |---|---|---|---|
 | Workflow side | WORKFLOWS_TABLE | `workflow.appId` | Scalar back-reference (used by `startExecution` to stamp executions) |
-| App side | AppsTable `#META` row | `workflowIds` list | Forward reference (used by `listAppWorkflows`, the OrgIndex list) |
+| App side | AppsTable `#META` row | `workflowIds` list | Forward reference and the only owner of an app's workflow list (used by `getApp`, `listApps`, `listAppWorkflows`, the publish preconditions, app invoke) |
 
-Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as a **best-effort mirror** with 3× retry. When the caller does not already hold the app's manifest lock (see [Manifest write conflicts](#manifest-write-conflicts)), the mirror takes it with a **bounded wait of 4 attempts and a 200 ms backoff base: 200 + 400 + 800 ms, about 1.4 s at most** (the manifest writers in the resolver wait 7 attempts, about 7 s). A mirror that cannot get the lock within that wait is skipped, not retried, and is treated like any other mirror failure. If the mirror write fails or is skipped:
+Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as an **informational, best-effort mirror** with 3× retry. When the caller does not already hold the app's manifest lock (see [Manifest write conflicts](#manifest-write-conflicts)), the mirror takes it with a **bounded wait of 4 attempts and a 200 ms backoff base: 200 + 400 + 800 ms, about 1.4 s at most** (the manifest writers in the resolver wait 7 attempts, about 7 s). A mirror that cannot get the lock within that wait is skipped, not retried, and is treated like any other mirror failure. If the mirror write fails or is skipped:
 
 - A `Citadel/Apps BindingMirrorFailed` CloudWatch metric is emitted.
-- The DynamoDB side is **authoritative for readers** (`listAppWorkflows` reads the `#META` row).
-- The 6-hourly `reconcile-apps-meta` reconciler drifts the manifest back into alignment.
+- No reader is affected, because none reads the mirror (see below). Nothing repairs it.
 - The failure is logged but **not thrown** — the bind/unbind mutation succeeds from the caller's perspective.
 
 All callers that mutate the binding — `bindWorkflowToApp`, `unbindWorkflowFromApp`, `importBlueprint`, `deleteWorkflow`, `deleteApp` — go through the binding service. Direct writes to `workflowIds` or `workflow.appId` outside the service are a bug, enforced by a grep-guard test.
 
-A `--reconcile-bindings` mode in `reconcile-legacy-rows` detects and optionally repairs: orphan `appId` (app deleted), missing-from-list, dangling list entries (workflow deleted), cross-reference mismatches, and manifest drift (registry manifest mirror diverging from the authoritative DynamoDB list). When `REGISTRY_ID` is set in the environment, the reconciler reads each app's registry manifest and compares `manifest.workflowIds` against the desired list; `--apply` writes the corrected mirror via the same retry-with-backoff path used by bind/unbind.
+A `--reconcile-bindings` mode in `reconcile-legacy-rows` detects and optionally repairs: orphan `appId` (app deleted), missing-from-list, dangling list entries (workflow deleted), and cross-reference mismatches, comparing only the two DynamoDB sides.
+
+**An app's workflow list comes from its `#META` row only.** `getApp`, `listApps`, the response of every app mutation (including bind and unbind), the publish preconditions and app invoke all read `#META.workflowIds`, and `getApp` returns an empty list when the row or the attribute is missing (an emptied list is never refilled from the manifest). `manifest.workflowIds` is written on bind and unbind but never read: `deleteWorkflow` clears the `#META` list and skips the mirror, so the manifest list goes stale. The key is kept because its presence marks a record as an app (`backend/src/utils/citadel-kind.ts`), and because the manifest rewrite on bind and unbind (which bumps `manifest.version` and invalidates an approved app's approval) is unchanged. A difference between the manifest list and the `#META` list is not drift: `reconcile-apps-meta` does not compare it, a row it creates for a missing app starts with an empty list, and `--reconcile-bindings` neither reports nor rewrites it.
 
 The app detail view (Agent Apps → select an app) includes a **Workflows**
 tab for managing the workflows bound to the app:
