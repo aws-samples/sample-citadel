@@ -102,6 +102,8 @@ jest.mock('@/services/workflowApiService', () => ({
 jest.mock('@/services/agentConfigService', () => ({
   agentConfigService: {
     listAgentConfigs: jest.fn().mockResolvedValue([]),
+    // A binding the server did not name is looked up by id; not-found.
+    getAgentConfig: jest.fn().mockResolvedValue(null),
   },
 }));
 
@@ -221,7 +223,8 @@ describe('AppDetailView', () => {
     });
 
     // agent-2 has no name from the server — shown as a missing agent with its id
-    expect(screen.getByText('Missing agent agent-2')).toBeInTheDocument();
+    // (the card looks the agent up by id first, so the label arrives async)
+    expect(await screen.findByText('Missing agent agent-2')).toBeInTheDocument();
     // agent-1 is resolved: the name is the title and the id is a small copyable label
     expect(screen.queryByText('Missing agent agent-1')).not.toBeInTheDocument();
     expect(screen.getByTestId('bound-agent-agent-1')).toHaveTextContent('agent-1');

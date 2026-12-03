@@ -1240,6 +1240,10 @@ $util.toJson($ctx.result)`;
           // createApp/updateApp sourceProjectId org check
           // (assertProjectAccess reads this; unset fails closed).
           PROJECTS_TABLE: props.projectsTable.tableName,
+          // assertAgentBindableToApp / getApp name resolution: decide whether
+          // organisation ids that differ only by letter case are one
+          // organisation (utils/org-identity.ts). Scan only, see the grant.
+          ORGANIZATIONS_TABLE: props.organisationTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           USER_POOL_ID: props.userPool.userPoolId,
           REGISTRY_ID: registryId,
@@ -1294,6 +1298,16 @@ $util.toJson($ctx.result)`;
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:GetItem"],
         resources: [props.projectsTable.tableArn],
+      }),
+    );
+    // Scan-only: the table has no index on name, so listing the live
+    // organisation names (utils/org-identity.ts) is a scan of one row per
+    // organisation. Never written from this function.
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan"],
+        resources: [props.organisationTable.tableArn],
       }),
     );
     props.agentEventBus.grantPutEventsTo(registryAgentRecordResolverFunction);

@@ -256,12 +256,6 @@ const KNOWN_GAPS: Classified[] = [
     "replay-materialization",
   ),
   ...classify(
-    "registry",
-    "registry-agent-record-resolver",
-    "ORGANIZATIONS_TABLE",
-    "Per-org mode override in utils/governance-flag.ts; this handler never calls it, and an unset table yields the deployment mode.",
-  ),
-  ...classify(
     "governance",
     "environment-release-pointer-resolver",
     "ORGANIZATIONS_TABLE",

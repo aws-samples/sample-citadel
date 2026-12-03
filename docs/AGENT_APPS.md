@@ -66,7 +66,7 @@ The binding state is stored on **two DynamoDB sides**:
 | Workflow side | WORKFLOWS_TABLE | `workflow.appId` | Scalar back-reference (used by `startExecution` to stamp executions) |
 | App side | AppsTable `#META` row | `workflowIds` list | Forward reference (used by `listAppWorkflows`, the OrgIndex list) |
 
-Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as a **best-effort mirror** with 3× retry. If the mirror write fails:
+Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as a **best-effort mirror** with 3× retry. When the caller does not already hold the app's manifest lock (see [Manifest write conflicts](#manifest-write-conflicts)), the mirror takes it with a **bounded wait of 4 attempts and a 200 ms backoff base: 200 + 400 + 800 ms, about 1.4 s at most** (the manifest writers in the resolver wait 7 attempts, about 7 s). A mirror that cannot get the lock within that wait is skipped, not retried, and is treated like any other mirror failure. If the mirror write fails or is skipped:
 
 - A `Citadel/Apps BindingMirrorFailed` CloudWatch metric is emitted.
 - The DynamoDB side is **authoritative for readers** (`listAppWorkflows` reads the `#META` row).
@@ -99,6 +99,28 @@ Related app-level behaviour:
   has at least one workflow, deep-linking to
   `/agent-apps/:id?tab=workflows`, and an **API dashboard** quick-action
   once the app is `PUBLISHED`. The status filter tabs include `PUBLISHED`.
+
+## Manifest write conflicts
+
+Every write to an app's registry manifest (agent components and bindings, permissions, config schema and values, auth config, access grants and revokes, `updateApp`) is a read-modify-write of the whole manifest. Writers therefore serialise on a per-app lock row in the AppsTable (`<appId>#LOCK`, `backend/src/utils/app-manifest-lock.ts`). The lock lives 15 s and is renewed before a slow write.
+
+A writer that cannot get the lock waits with capped exponential backoff: **7 attempts, 200 ms base, 2 s cap, 200 + 400 + 800 + 1600 + 2000 + 2000 ms, about 7 s in the worst case** (jitter only shortens it). If the lock is still held after that, or was lost before the write (it expired and another writer took it), or the registry answers with its own `ConflictException`, the resolver **writes nothing** and fails with `AppManifestConflictError` (PR #792).
+
+| Where | Value |
+|---|---|
+| Error class | `AppManifestConflictError` (backend `registry-agent-record-resolver.ts`) |
+| Code | `APP_MANIFEST_CONFLICT` (`error.code`, in-process callers) |
+| `errorType` | `AppManifestConflictError` (the error's `name`, as AppSync reports it) |
+| Message | starts with `app_manifest_conflict:`, for example `app_manifest_conflict: app <appId> was modified concurrently (7 attempts). Please retry.` |
+
+The frontend's `server.ts` joins the GraphQL error messages and drops `errorType`, so the **message prefix is the signal that reaches the views**. `isAppManifestConflict` (`frontend/src/lib/app-manifest-conflict.ts`) matches the name, `errorType`, `code` or the prefix.
+
+**Repeating the same call is safe**, because nothing was written. This differs from the `Conflict: ... was modified concurrently` messages of the optimistic `version` check (stale `version`), where repeating cannot succeed until the user reloads the app.
+
+How the UI handles it:
+
+- **App detail view**: a toast "Your change was not saved" with a **Retry** action that repeats the same mutation.
+- **App builder wizard**: Create App is a chain (create the app, then add agents, bind workflows, add permissions, set config). The wizard remembers the app the create returned and the parts it has already saved. On a conflict it shows a message and **Retry**, which continues at the part that failed; it never calls `createApp` a second time, so a retry cannot produce a duplicate app. This also applies to any other failure after the create. From that point the wizard offers **Leave** instead of Back and disables the step links, because the remembered parts must match the form. If the create itself conflicted, nothing exists yet and Retry repeats the create. If the user leaves, the partly built app stays in the app list and can be finished or deleted there.
 
 ## Executions
 

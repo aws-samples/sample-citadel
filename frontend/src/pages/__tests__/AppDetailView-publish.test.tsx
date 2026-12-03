@@ -92,6 +92,8 @@ jest.mock('@/services/workflowApiService', () => ({
 jest.mock('@/services/agentConfigService', () => ({
   agentConfigService: {
     listAgentConfigs: jest.fn().mockResolvedValue([]),
+    // A binding the server did not name is looked up by id; not-found.
+    getAgentConfig: jest.fn().mockResolvedValue(null),
   },
 }));
 

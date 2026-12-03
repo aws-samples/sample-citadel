@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -27,6 +27,7 @@ import { appApiService } from '../services/appApiService';
 import { agentConfigService } from '../services/agentConfigService';
 import { workflowApiService } from '../services/workflowApiService';
 import { validateAppName, validateWizardStep } from '../utils/wizardValidation';
+import { isAppManifestConflict } from '../lib/app-manifest-conflict';
 import { MAX_SYSTEM_PROMPT_ADDITION_CHARS } from '../utils/promptLimits';
 import { cn } from '../components/ui/utils';
 
@@ -68,6 +69,19 @@ interface PermissionEntry {
   description: string;
 }
 
+/** The app a submit created, kept so that a retry never creates a second one. */
+interface CreatedApp {
+  appId: string;
+  version: number;
+  name: string;
+}
+
+/** One write after the create. `key` identifies it across retries. */
+interface SubmitStep {
+  key: string;
+  run: () => Promise<unknown>;
+}
+
 // ---- Constants ----
 
 const WIZARD_STEPS = [
@@ -89,6 +103,17 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
   const [currentStep, setCurrentStep] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  // Submit is create-then-add-parts. Once the create succeeded the app exists,
+  // so the wizard remembers it (and which parts are saved) and a retry resumes
+  // at the failed part instead of creating the app again. The ref is what the
+  // submit logic reads; the state only drives the render.
+  const createdAppRef = useRef<CreatedApp | null>(null);
+  const savedStepsRef = useRef<Set<string>>(new Set());
+  const [createdApp, setCreatedApp] = useState<CreatedApp | null>(null);
+  const [submitConflict, setSubmitConflict] = useState(false);
+  // After the create the form no longer matches what can still be saved, so
+  // going back to edit it is not offered.
+  const formLocked = createdApp !== null;
 
   // Step 0: Name
   const [appName, setAppName] = useState(prefill?.name || '');
@@ -203,16 +228,16 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
   }, [currentStep, canGoNext, appName]);
 
   const handleBack = useCallback(() => {
-    if (currentStep > 0) {
+    if (currentStep > 0 && !formLocked) {
       setCurrentStep((s) => s - 1);
     }
-  }, [currentStep]);
+  }, [currentStep, formLocked]);
 
   const goToStep = useCallback((step: number) => {
-    if (step < currentStep) {
+    if (step < currentStep && !formLocked) {
       setCurrentStep(step);
     }
-  }, [currentStep]);
+  }, [currentStep, formLocked]);
 
   // Agent selection
   const toggleAgent = (agentId: string) => {
@@ -254,61 +279,112 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
   };
 
   // Submit
+  const buildSubmitSteps = (app: CreatedApp): SubmitStep[] => {
+    const steps: SubmitStep[] = [];
+
+    // 2. Add agent components
+    for (const agentId of selectedAgentIds) {
+      const overrides = agentOverrides[agentId];
+      const data: Record<string, unknown> = { agentId };
+      if (overrides?.systemPromptAddition) data.systemPromptAddition = overrides.systemPromptAddition;
+      if (overrides?.toolRestrictions) data.toolRestrictions = overrides.toolRestrictions.split(',').map((s: string) => s.trim()).filter(Boolean);
+      if (overrides?.modelOverride) data.modelOverride = overrides.modelOverride;
+      steps.push({
+        key: `agent:${agentId}`,
+        run: () => appApiService.addAppComponent(app.appId, { type: 'agent', data: JSON.stringify(data) }),
+      });
+    }
+
+    // 3. Bind workflows
+    for (const workflowId of selectedWorkflowIds) {
+      steps.push({
+        key: `workflow:${workflowId}`,
+        run: () => appApiService.bindWorkflowToApp(app.appId, workflowId),
+      });
+    }
+
+    // 4. Add permissions
+    for (const perm of permissions) {
+      if (perm.actions.length > 0 || perm.resources.length > 0) {
+        steps.push({
+          key: `permission:${perm.id}`,
+          run: () =>
+            appApiService.addAppComponent(app.appId, {
+              type: 'permission',
+              data: JSON.stringify({
+                permissionId: perm.id,
+                actions: perm.actions,
+                resources: perm.resources,
+                description: perm.description,
+              }),
+            }),
+        });
+      }
+    }
+
+    // 5. Set config schema/values if provided
+    if (configSchema.trim()) {
+      steps.push({
+        key: 'config-schema',
+        run: () => appApiService.setAppConfigSchema(app.appId, configSchema, app.version),
+      });
+    }
+    if (configValues.trim()) {
+      steps.push({
+        key: 'config-values',
+        run: () => appApiService.setAppConfigValues(app.appId, configValues, app.version + (configSchema.trim() ? 1 : 0)),
+      });
+    }
+    return steps;
+  };
+
+  /**
+   * Creates the app, then adds its parts. Safe to call again after a failure:
+   * a create that succeeded is not repeated and parts that were saved are
+   * skipped, so the retry continues at the part that failed. A manifest
+   * conflict wrote nothing, so repeating that part is safe.
+   */
   const handleSubmit = async () => {
     try {
       setSubmitting(true);
       setSubmitError(null);
+      setSubmitConflict(false);
 
-      // 1. Create app
-      const app = await appApiService.createApp({
-        name: appName,
-        orgId,
-        description: appDescription || undefined,
-      });
-
-      // 2. Add agent components
-      for (const agentId of selectedAgentIds) {
-        const overrides = agentOverrides[agentId];
-        const data: Record<string, unknown> = { agentId };
-        if (overrides?.systemPromptAddition) data.systemPromptAddition = overrides.systemPromptAddition;
-        if (overrides?.toolRestrictions) data.toolRestrictions = overrides.toolRestrictions.split(',').map((s: string) => s.trim()).filter(Boolean);
-        if (overrides?.modelOverride) data.modelOverride = overrides.modelOverride;
-
-        await appApiService.addAppComponent(app.appId, { type: 'agent', data: JSON.stringify(data) });
+      // 1. Create app (once)
+      if (!createdAppRef.current) {
+        const created = await appApiService.createApp({
+          name: appName,
+          orgId,
+          description: appDescription || undefined,
+        });
+        createdAppRef.current = { appId: created.appId, version: created.version, name: appName };
+        setCreatedApp(createdAppRef.current);
       }
 
-      // 3. Bind workflows
-      for (const workflowId of selectedWorkflowIds) {
-        await appApiService.bindWorkflowToApp(app.appId, workflowId);
-      }
-
-      // 4. Add permissions
-      for (const perm of permissions) {
-        if (perm.actions.length > 0 || perm.resources.length > 0) {
-          await appApiService.addAppComponent(app.appId, {
-            type: 'permission',
-            data: JSON.stringify({
-              permissionId: perm.id,
-              actions: perm.actions,
-              resources: perm.resources,
-              description: perm.description,
-            }),
-          });
-        }
-      }
-
-      // 5. Set config schema/values if provided
-      if (configSchema.trim()) {
-        await appApiService.setAppConfigSchema(app.appId, configSchema, app.version);
-      }
-      if (configValues.trim()) {
-        await appApiService.setAppConfigValues(app.appId, configValues, app.version + (configSchema.trim() ? 1 : 0));
+      for (const step of buildSubmitSteps(createdAppRef.current)) {
+        if (savedStepsRef.current.has(step.key)) continue;
+        await step.run();
+        savedStepsRef.current.add(step.key);
       }
 
       onComplete();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to create app';
-      setSubmitError(message);
+      const app = createdAppRef.current;
+      if (isAppManifestConflict(err)) {
+        setSubmitConflict(true);
+        setSubmitError(
+          app
+            ? `Someone else was changing this app at the same moment, so "${app.name}" was created but not all of its parts were saved. Retry continues with the parts that are still missing; the app is not created again.`
+            : 'Someone else was changing this app at the same moment. Nothing was saved. Retry to create it.',
+        );
+      } else {
+        const message = err instanceof Error ? err.message : 'Failed to create app';
+        setSubmitError(
+          app
+            ? `${message} "${app.name}" was created; Retry continues with the parts that are still missing, without creating it again.`
+            : message,
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -329,7 +405,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
               size="sm"
               type="button"
               onClick={() => goToStep(idx)}
-              disabled={idx > currentStep}
+              disabled={idx > currentStep || formLocked}
               className={cn(
                 'gap-2 px-3 py-1.5 text-xs',
                 isCurrent && 'bg-primary/20 text-primary border border-primary/40 hover:bg-primary/20',
@@ -594,7 +670,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
         <Card className="rounded-lg border-border/50 p-4 gap-0">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-foreground">Name</h3>
-            <Button variant="link" size="sm" type="button" onClick={() => goToStep(0)} className="h-auto p-0 text-xs">Edit</Button>
+            <Button variant="link" size="sm" type="button" onClick={() => goToStep(0)} disabled={formLocked} className="h-auto p-0 text-xs">Edit</Button>
           </div>
           <p className="text-sm text-foreground">{appName}</p>
           {appDescription && <p className="text-xs text-muted-foreground mt-1">{appDescription}</p>}
@@ -604,7 +680,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
         <Card className="rounded-lg border-border/50 p-4 gap-0">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-foreground">Agents ({selectedAgents.length})</h3>
-            <Button variant="link" size="sm" type="button" onClick={() => goToStep(1)} className="h-auto p-0 text-xs">Edit</Button>
+            <Button variant="link" size="sm" type="button" onClick={() => goToStep(1)} disabled={formLocked} className="h-auto p-0 text-xs">Edit</Button>
           </div>
           {selectedAgents.map((a) => (
             <p key={a.agentId} className="text-xs text-muted-foreground">{a.name}</p>
@@ -615,7 +691,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
         <Card className="rounded-lg border-border/50 p-4 gap-0">
           <div className="flex items-center justify-between mb-2">
             <h3 className="text-sm font-medium text-foreground">Workflows ({selectedWorkflows.length})</h3>
-            <Button variant="link" size="sm" type="button" onClick={() => goToStep(2)} className="h-auto p-0 text-xs">Edit</Button>
+            <Button variant="link" size="sm" type="button" onClick={() => goToStep(2)} disabled={formLocked} className="h-auto p-0 text-xs">Edit</Button>
           </div>
           {selectedWorkflows.map((w) => (
             <p key={w.workflowId} className="text-xs text-muted-foreground">{w.name}</p>
@@ -627,7 +703,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
           <Card className="rounded-lg border-border/50 p-4 gap-0">
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-sm font-medium text-foreground">Permissions ({activePermissions.length})</h3>
-              <Button variant="link" size="sm" type="button" onClick={() => goToStep(3)} className="h-auto p-0 text-xs">Edit</Button>
+              <Button variant="link" size="sm" type="button" onClick={() => goToStep(3)} disabled={formLocked} className="h-auto p-0 text-xs">Edit</Button>
             </div>
             {activePermissions.map((p) => (
               <p key={p.id} className="text-xs text-muted-foreground">{p.description || p.actions.join(', ')}</p>
@@ -640,7 +716,7 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
           <Card className="rounded-lg border-border/50 p-4 gap-0">
             <div className="flex items-center justify-between mb-2">
               <h3 className="text-sm font-medium text-foreground">Configuration</h3>
-              <Button variant="link" size="sm" type="button" onClick={() => goToStep(4)} className="h-auto p-0 text-xs">Edit</Button>
+              <Button variant="link" size="sm" type="button" onClick={() => goToStep(4)} disabled={formLocked} className="h-auto p-0 text-xs">Edit</Button>
             </div>
             {configSchema.trim() && <p className="text-xs text-muted-foreground">Schema defined</p>}
             {configValues.trim() && <p className="text-xs text-muted-foreground">Values provided</p>}
@@ -692,11 +768,11 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
           <div className="flex items-center justify-between px-2 pt-4 border-t border-border/50">
             <Button
               variant="outline"
-              onClick={currentStep === 0 ? onComplete : handleBack}
+              onClick={currentStep === 0 || formLocked ? onComplete : handleBack}
               className="gap-1 text-xs"
             >
               <ArrowLeft className="size-4" />
-              {currentStep === 0 ? 'Cancel' : 'Back'}
+              {formLocked ? 'Leave' : currentStep === 0 ? 'Cancel' : 'Back'}
             </Button>
 
             {currentStep < WIZARD_STEPS.length - 1 ? (
@@ -718,6 +794,8 @@ export function AppBuilderWizard({ onComplete, prefill }: AppBuilderWizardProps)
                   <>
                     <Loader2 className="size-4 animate-spin" /> Creating...
                   </>
+                ) : formLocked || submitConflict ? (
+                  'Retry'
                 ) : (
                   'Create App'
                 )}

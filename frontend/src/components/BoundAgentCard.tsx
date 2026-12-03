@@ -7,9 +7,11 @@ import {
   Cpu,
   MessageSquare,
   Pencil,
+  RefreshCw,
   Trash2,
   Wrench,
 } from "lucide-react";
+import { agentConfigService } from "../services/agentConfigService";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -36,11 +38,92 @@ interface BoundAgentCardProps {
 }
 
 /**
+ * What the card knows about a binding's agent.
+ *
+ *  - resolved: the server sent a name, no lookup needed
+ *  - loading:  no name from the server; looking the agent up by id
+ *  - found:    the lookup returned the agent (the server's name resolution
+ *              missed it, for example after a transient failure)
+ *  - missing:  the lookup answered not-found
+ *  - error:    the lookup itself failed, so nothing is known about the agent
+ */
+type AgentState = "resolved" | "loading" | "found" | "missing" | "error";
+
+/**
+ * Looks up a binding's agent when the server did not resolve its name. The
+ * server leaves `name` unset for several different reasons (deleted agent,
+ * agent in another organisation, a failed lookup), so an absent name alone
+ * says nothing about whether the agent is gone. `retry` repeats the lookup.
+ */
+function useBoundAgentLookup(binding: BoundAgentBinding): {
+  state: AgentState;
+  foundName: string | undefined;
+  retry: () => void;
+} {
+  const needsLookup = !binding.name;
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{
+    forKey: string;
+    state: "found" | "missing" | "error";
+    name?: string;
+  } | null>(null);
+  const key = `${binding.agentId}#${attempt}`;
+
+  useEffect(() => {
+    if (!needsLookup) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const agent = await agentConfigService.getAgentConfig(binding.agentId);
+        if (cancelled) return;
+        if (!agent) {
+          setResult({ forKey: key, state: "missing" });
+          return;
+        }
+        const configName =
+          agent.config && typeof agent.config.name === "string"
+            ? agent.config.name
+            : undefined;
+        setResult({
+          forKey: key,
+          state: "found",
+          name: agent.name || configName || binding.agentId,
+        });
+      } catch {
+        if (!cancelled) setResult({ forKey: key, state: "error" });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [needsLookup, binding.agentId, key]);
+
+  if (!needsLookup) {
+    return { state: "resolved", foundName: undefined, retry: () => {} };
+  }
+  // A result for an earlier attempt or another agent counts as still loading.
+  const current = result && result.forKey === key ? result : null;
+  return {
+    state: current ? current.state : "loading",
+    foundName: current?.name,
+    retry: () => {
+      setResult(null);
+      setAttempt((n) => n + 1);
+    },
+  };
+}
+
+/**
  * One bound agent on the app detail Agents tab. Every binding is rendered.
- * A binding whose agent could not be resolved (no `name` from the server,
- * e.g. the agent was deleted) is shown as "Missing agent <id>" in a warning
- * style with an Unbind action, so the owner can tell bindings apart and
- * remove the dangling ones.
+ *
+ * The server sets `name` only when it could resolve the agent for this app's
+ * organisation. When it did not, the card asks for the agent by id and says
+ * what came back: "Missing agent <id>" (warning style, Unbind) only when the
+ * lookup answered not-found, "Could not load agent <id>" with a Retry action
+ * when the lookup failed, and the agent's name when it turns out to exist.
+ * getAgentConfig answers not-found for an agent in another organisation as
+ * well (the resolver hides cross-organisation existence), so the card does
+ * not claim the agent was deleted.
  */
 export function BoundAgentCard({
   binding,
@@ -57,7 +140,11 @@ export function BoundAgentCard({
     [],
   );
 
-  const isMissing = !binding.name;
+  const { state, foundName, retry } = useBoundAgentLookup(binding);
+  const isMissing = state === "missing";
+  const isError = state === "error";
+  const isLoading = state === "loading";
+  const displayName = binding.name || foundName;
   const hasOverrides = !!(
     binding.systemPromptAddition ||
     binding.toolRestrictions?.length ||
@@ -87,7 +174,7 @@ export function BoundAgentCard({
       data-testid={`copy-agent-id-${binding.agentId}`}
       onClick={copyId}
     >
-      {!isMissing && (
+      {state !== "missing" && state !== "error" && state !== "loading" && (
         <span className="truncate" data-testid="bound-agent-id">
           {binding.agentId}
         </span>
@@ -104,14 +191,17 @@ export function BoundAgentCard({
     <Card
       className={cn(
         "gap-0 rounded-lg p-4",
-        isMissing ? "border-chart-4/60 bg-chart-4/10" : "border-border/50",
+        isMissing || isError
+          ? "border-chart-4/60 bg-chart-4/10"
+          : "border-border/50",
       )}
       data-testid={`bound-agent-${binding.agentId}`}
       data-missing={isMissing ? "true" : undefined}
+      data-state={state === "resolved" ? undefined : state}
     >
       <div className="mb-2 flex items-center justify-between">
         <div className="flex min-w-0 items-center gap-2">
-          {isMissing ? (
+          {isMissing || isError ? (
             <AlertTriangle className="text-chart-4 size-4 flex-shrink-0" />
           ) : (
             <Bot className="text-muted-foreground size-4 flex-shrink-0" />
@@ -119,10 +209,16 @@ export function BoundAgentCard({
           <span
             className={cn(
               "truncate text-sm font-medium",
-              isMissing ? "text-chart-4" : "text-foreground",
+              isMissing || isError ? "text-chart-4" : "text-foreground",
             )}
           >
-            {isMissing ? `Missing agent ${binding.agentId}` : binding.name}
+            {isMissing
+              ? `Missing agent ${binding.agentId}`
+              : isError
+                ? `Could not load agent ${binding.agentId}`
+                : isLoading
+                  ? `Checking agent ${binding.agentId}`
+                  : displayName}
           </span>
         </div>
         <Badge
@@ -134,7 +230,14 @@ export function BoundAgentCard({
       <div className="flex min-w-0 items-center gap-1">{copyButton}</div>
       {isMissing && (
         <p className="text-muted-foreground mt-1 text-xs">
-          This agent no longer exists. Unbind it to remove the dangling binding.
+          This agent was not found. It may have been deleted or belong to
+          another organisation. Unbind it to remove the binding.
+        </p>
+      )}
+      {isError && (
+        <p className="text-muted-foreground mt-1 text-xs">
+          The agent lookup failed, so it is not known whether this agent exists.
+          Retry to look it up again.
         </p>
       )}
       {hasOverrides && (
@@ -166,7 +269,7 @@ export function BoundAgentCard({
         </div>
       )}
       <div className="mt-3 flex items-center gap-2">
-        {!isMissing && (
+        {(state === "resolved" || state === "found") && (
           <Button
             variant="ghost"
             size="sm"
@@ -174,6 +277,17 @@ export function BoundAgentCard({
             onClick={() => onEdit(binding)}
           >
             <Pencil className="mr-1 size-3" /> Edit
+          </Button>
+        )}
+        {isError && (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-muted-foreground hover:text-foreground h-7 px-2 text-xs"
+            data-testid={`retry-agent-${binding.agentId}`}
+            onClick={retry}
+          >
+            <RefreshCw className="mr-1 size-3" /> Retry
           </Button>
         )}
         <Button
