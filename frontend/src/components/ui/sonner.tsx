@@ -1,13 +1,15 @@
-
-import { useTheme } from "next-themes";
 import { Toaster as Sonner, ToasterProps } from "sonner";
 
+// The theme is "system" on purpose. This wrapper used to read it from
+// next-themes' useTheme(), but no ThemeProvider was ever mounted, so the hook
+// always returned its default, "system". next-themes also ships a component
+// that renders an inline script element, which the CloudFront policy
+// (`script-src 'self'`, no 'unsafe-inline') blocks, so the dependency is gone.
+// A caller can still pass `theme` through the props.
 const Toaster = ({ ...props }: ToasterProps) => {
-  const { theme = "system" } = useTheme();
-
   return (
     <Sonner
-      theme={theme as ToasterProps["theme"]}
+      theme="system"
       className="toaster group"
       style={
         {
