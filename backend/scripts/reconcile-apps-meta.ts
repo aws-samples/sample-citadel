@@ -37,10 +37,17 @@
  *        both --dry-run and --apply.
  *
  * Repair policy:
- *   - --dry-run (default) : log every drift line and a summary; no writes.
+ *   - --dry-run (default) : log every drift line, the planned writes and a
+ *                           summary; no writes.
  *   - --apply             : write the `#META` row for every 'missing' case
- *                           via `upsertAppMeta` (safe, additive). 'stale'
- *                           and 'orphan' are LOGGED ONLY — admins decide
+ *                           via `upsertAppMeta` (safe, additive), and
+ *                           rewrite the lagging comparison fields of every
+ *                           'stale' row via `updateAppMetaFields`, with the
+ *                           values of the same projection used for seeding
+ *                           (`projectRegistryRecordToMeta`). The Registry is
+ *                           the source of truth. Fields outside the
+ *                           comparison set are not touched. 'orphan' and
+ *                           'refused' are LOGGED ONLY — admins decide
  *                           whether to fix or remove them.
  *
  * Usage:
@@ -78,6 +85,7 @@ import { extractCitadelKind } from "../src/utils/citadel-kind";
 import {
   AppMetaRow,
   upsertAppMeta,
+  updateAppMetaFields,
   APP_META_SORT_VALUE,
 } from "../src/utils/apps-table-meta";
 
@@ -180,6 +188,30 @@ export function firstDifferingField(
     if (!fieldsEqual(field, a, b)) return field;
   }
   return null;
+}
+
+/** Fields `updateAppMetaFields` can write that are also comparison fields. */
+export type StaleFieldUpdates = Partial<
+  Pick<AppMetaRow, "name" | "status" | "orgId" | "version" | "workflowIds">
+>;
+
+/**
+ * Returns the comparison fields on which the `#META` row differs from the
+ * projection, with the projection's value for each. Empty when the row is
+ * in sync. Only comparison fields are returned, so a repair never rewrites
+ * description, routingConfig or the timestamps. Pure.
+ */
+export function staleFieldUpdates(
+  projection: AppMetaRow,
+  metaRow: Partial<AppMetaRow>,
+): StaleFieldUpdates {
+  const updates: Record<string, unknown> = {};
+  for (const field of DRIFT_FIELDS) {
+    const a = (projection as unknown as Record<string, unknown>)[field];
+    const b = (metaRow as unknown as Record<string, unknown>)[field];
+    if (!fieldsEqual(field, a, b)) updates[field] = a;
+  }
+  return updates as StaleFieldUpdates;
 }
 
 /**
@@ -473,7 +505,7 @@ interface Summary {
   missing: number;
   stale: number;
   orphan: number;
-  fixed: number; // only mutated under --apply for 'missing'
+  fixed: number; // only mutated under --apply, for 'missing' and 'stale'
   errors: number;
   /** App records refused: forged/mismatched or unstamped identity fields. */
   refused: number;
@@ -615,6 +647,11 @@ async function reconcileFromRegistry(
   // Rows to write (kind=app, server-stamped identity, missing from #META).
   // Collected first so the full plan is printed before any write.
   const planned: AppMetaRow[] = [];
+  // Stale rows: the lagging comparison fields, taken from the projection.
+  const plannedRepairs: Array<{
+    appId: string;
+    updates: StaleFieldUpdates;
+  }> = [];
 
   for (const record of records) {
     summary.scannedRegistry++;
@@ -682,6 +719,10 @@ async function reconcileFromRegistry(
           "info",
           `[agent] appId=${appId} drift=stale    field=${field ?? "<none>"} registry=${String(registryValue)} meta=${String(metaValue)}`,
         );
+        plannedRepairs.push({
+          appId,
+          updates: staleFieldUpdates(projection, metaRow!),
+        });
         break;
       }
       case "orphan":
@@ -702,9 +743,26 @@ async function reconcileFromRegistry(
     log("info", `[plan] planned mirror appId=${row.appId} orgId=${row.orgId}`);
   }
 
+  // Field names only: the values of identity fields are not echoed.
+  log("info", `--- Planned stale repairs: ${plannedRepairs.length} ---`);
+  for (const { appId, updates } of plannedRepairs) {
+    log(
+      "info",
+      `[plan] planned stale repair appId=${appId} fields=${Object.keys(updates).join(",")}`,
+    );
+  }
+
   if (!apply) return;
   for (const row of planned) {
     const ok = await upsertAppMeta(tableName, row);
+    if (ok) {
+      summary.fixed++;
+    } else {
+      summary.errors++;
+    }
+  }
+  for (const { appId, updates } of plannedRepairs) {
+    const ok = await updateAppMetaFields(tableName, appId, updates);
     if (ok) {
       summary.fixed++;
     } else {
