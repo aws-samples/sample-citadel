@@ -49,6 +49,13 @@ import {
 } from "./fixtures/registry-service-mock";
 import { planRegistryRecord } from "../../../scripts/reconcile-apps-meta";
 
+// deleteApp writes its delete audit row before any destructive step; the
+// ledger itself is covered by the delete-app-cascade and ledger-writer suites.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  recordDeleteAudit: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../services/registry-service", () => {
   const { getMockRegistryService } = jest.requireActual(
     "./fixtures/registry-service-mock",

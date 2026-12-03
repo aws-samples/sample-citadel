@@ -142,7 +142,18 @@ import {
   type AppMetaRow,
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  recordDeleteAudit,
+  writeAuditRow,
+} from "../utils/governance-ledger-writer";
+import {
+  countRunningExecutions,
+  deleteAppProjectionRow,
+  deleteRevokedKeyRows,
+  loadAppRows,
+  publishedSignals,
+  runningExecutionsWarning,
+} from "../utils/app-delete-cascade";
 import { assertEnabledCatalogModel as assertEnabledCatalogModelShared } from "../utils/model-catalog";
 
 // ---------------------------------------------------------------------------
@@ -2761,37 +2772,130 @@ async function updateApp(
   return projectAgentAppNormalized(finalRecord);
 }
 
+/** Strings of an unknown value, in order, without duplicates. */
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((v): v is string => typeof v === "string"))];
+}
+
+/**
+ * Deletes an app and finishes the cascade (CIT-536, CIT-541).
+ *
+ * Guards, all before the first destructive write (a refusal has no side
+ * effects):
+ *   1. kind: only an app record. Any other recordId is "App not found", the
+ *      same answer as a missing one.
+ *   2. access: owner or admin (assertManifestOwnerAccess).
+ *   3. publish state: refused while any signal says the app is published (the
+ *      METADATA status, an apiId, a key row that is not REVOKED, or
+ *      manifest.status). Deleting the METADATA row of a published app would
+ *      lose the apiId and orphan the API Gateway endpoint, so an unreadable
+ *      row or key listing fails closed. The caller unpublishes first.
+ *   4. the delete audit row (scope app-delete), written before anything is
+ *      destructive; a ledger failure refuses the delete.
+ *
+ * Cascade: revoke the authority unit (the row is kept), clear appId on the
+ * bound workflows (kept), delete the REVOKED key rows, delete the registry
+ * record (point of no return), then the agents-table projection row, the
+ * METADATA row and the app.deleted event. Bound agents are never deleted.
+ * Executions still running for the app's workflows only produce a warning.
+ */
 async function deleteApp(
   appId: string,
   userId: string,
   event: unknown,
 ): Promise<unknown> {
   const existing = await getRegistryService().getResource("agent", appId);
-  if (!existing) {
+  if (!existing || resolveKind(existing) !== "app") {
     throw new Error("App not found");
   }
   const projection = projectAgentApp(existing);
 
   // Finding 6400b440: deleteApp is destructive and irreversible — gate it
   // at 'owner' (matching grant/revoke's requirement, NOT the editor-level
-  // lifecycle mutations from 8f8fd119) BEFORE any side effect. Must run
-  // before revokeFabricatorAuthority and before deleteResource so a refused
-  // caller triggers zero calls to either.
+  // lifecycle mutations from 8f8fd119) BEFORE any side effect. Runs before
+  // the publish-state read so a refused caller learns nothing about it.
   await assertManifestOwnerAccess(appId, existing, event);
+
+  const manifest = readManifest(existing);
+  const doc = getDocClient();
+  const rows = await loadAppRows(doc, APPS_TABLE, appId);
+  const signals = publishedSignals(rows, manifest.status);
+  if (signals.length > 0) {
+    throw new Error(
+      `App ${appId} is published (${signals.join("; ")}). Unpublish it before deleting it.`,
+    );
+  }
+
+  const warnings: string[] = [];
+  const boundAgentIds = stringList(
+    (manifest.agentBindings ?? []).map((b) => b?.agentId),
+  );
+  const unboundWorkflowIds = stringList(rows.meta?.workflowIds);
+  const keyIds = rows.keyRows.map((k) => k.keyId);
+  const executionWorkflowIds = stringList([
+    ...unboundWorkflowIds,
+    ...stringList(manifest.workflowIds),
+  ]);
+  if (executionWorkflowIds.length > 0) {
+    const warning = runningExecutionsWarning(
+      await countRunningExecutions(
+        doc,
+        process.env.EXECUTIONS_TABLE,
+        executionWorkflowIds,
+      ),
+    );
+    if (warning) warnings.push(warning);
+  }
+
+  // The ledger refuses a row without an organisation. A legacy record may
+  // carry none, so fall back to the caller's own.
+  const orgId = projection.orgId || (await extractOrgFromEvent(event)) || "";
+  if (!orgId) {
+    throw new Error(
+      `Cannot delete app ${appId}: it has no organisation and the caller's organisation could not be determined, so the deletion cannot be recorded.`,
+    );
+  }
+  const cascade = {
+    workflowsUnbound: unboundWorkflowIds.length,
+    keyRowsRemoved: keyIds.length,
+    boundAgentsKept: boundAgentIds.length,
+  };
+  await recordDeleteAudit({
+    kind: "app",
+    recordId: appId,
+    orgId,
+    actor: { sub: userId, role: isAdminFromEvent(event) ? "admin" : "owner" },
+    ids: { boundAgentIds, workflowIds: unboundWorkflowIds, keyIds },
+    cascade,
+    reason: `prior status ${existing.status ?? "unknown"}; ${cascade.workflowsUnbound} workflows unbound; ${cascade.keyRowsRemoved} key rows removed; ${cascade.boundAgentsKept} bound agents kept`,
+  });
 
   // US-ARB-014: revoke the per-app fabricator authority unit BEFORE the
   // registry delete. If revoke throws an unrecoverable error we do NOT
   // continue to the delete — this prevents the dangerous state "record gone
   // but authority unit still active". Benign ConditionalCheckFailedException
   // (already revoked / missing) is swallowed inside revokeFabricatorAuthority.
+  // The revoked row is kept as an audit record.
   await revokeFabricatorAuthority(appId);
 
   // CIT-286: clear workflow.appId on every bound workflow BEFORE the
   // registry record and #META row are deleted. Best-effort per-workflow;
-  // errors are logged but not thrown (the app is about to be deleted).
+  // errors are logged but not thrown. The workflows themselves are kept.
   await bindingServiceUnbindAll(getBindingDeps(), appId, { userId });
 
+  // Revoked key rows hold hashes only. Removed before the registry delete so
+  // a failure here is still retryable (the app record exists).
+  await deleteRevokedKeyRows(doc, APPS_TABLE, appId, rows.keyRows);
+
   await getRegistryService().deleteResource("agent", appId);
+
+  // Past the point of no return: the remaining steps never throw.
+  if (!(await deleteAppProjectionRow(doc, AGENT_CONFIG_TABLE, appId))) {
+    warnings.push(
+      "The agents-table projection row of this app could not be removed and may need cleaning up.",
+    );
+  }
 
   // Eventually-consistent mirror: drop the AppsTable #META row so OrgIndex
   // (Step 3) stops surfacing the deleted app. Helper never throws.
@@ -2801,9 +2905,10 @@ async function deleteApp(
     appId,
     orgId: projection.orgId,
     userId,
+    cascade,
   });
 
-  return { success: true, message: `App ${appId} deleted` };
+  return { success: true, message: `App ${appId} deleted`, warnings };
 }
 
 // `event` is OPTIONAL and gates on 'editor' when present (finding

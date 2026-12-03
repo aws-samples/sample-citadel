@@ -690,7 +690,7 @@ Published during status transitions and component changes.
 | `app.config.schema.set` | App config JSON Schema set via setAppConfigSchema handler |
 | `app.config.values.set` | App config values set via setAppConfigValues handler |
 | `app.created` | App created via createApp shim handler (after registry record create and authority grant) |
-| `app.deleted` | App deleted via deleteApp shim handler (after authority revoke and registry record delete) |
+| `app.deleted` | App deleted via deleteApp (after audit row, authority revoke, workflow unbind, key row delete and registry record delete). Detail: `appId`, `orgId`, `userId`, `cascade` (`workflowsUnbound`, `keyRowsRemoved`, `boundAgentsKept`) |
 | `app.published` | App API Gateway provisioned |
 | `app.status.{prev}_to_{new}` | Status transition — the detail-type is built from the lowercased previous and new registry statuses (`registry-agent-record-resolver.ts` `updateApp`; `app-publish-handler.ts` for the publish flow). Examples: `app.status.draft_to_pending_approval` (Activate submits for approval), `app.status.pending_approval_to_approved` / `app.status.pending_approval_to_rejected` (admin decision), `app.status.approved_to_deprecated` (Deprecate/Archive; also emitted from `DRAFT` and `REJECTED`), `app.status.published_to_draft` (unpublish bookkeeping) |
 | `app.status.published` | App status change published via publishAppStatusEvent handler (IAM-authed passthrough) |

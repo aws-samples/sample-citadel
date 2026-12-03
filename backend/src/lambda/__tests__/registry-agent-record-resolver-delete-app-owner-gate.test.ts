@@ -34,9 +34,17 @@ import {
   EventBridgeClient,
   PutEventsCommand,
 } from "@aws-sdk/client-eventbridge";
+import {
+  DeleteCommand,
+  DynamoDBDocumentClient,
+  GetCommand,
+  QueryCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
 const ebMock = mockClient(EventBridgeClient);
+const ddbMock = mockClient(DynamoDBDocumentClient);
 
 import {
   seedMockRegistry,
@@ -77,6 +85,14 @@ jest.mock("../registry-agent-authority-lifecycle", () => ({
   grantFabricatorAuthority: jest.fn().mockResolvedValue(undefined),
   revokeFabricatorAuthority: (...args: unknown[]) =>
     mockRevokeFabricatorAuthority(...args),
+}));
+
+// The delete audit row is written before any destructive step. Its content
+// is asserted in the delete-app-cascade suite; here only whether it runs.
+const mockRecordDeleteAudit = jest.fn().mockResolvedValue("finding-1");
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  recordDeleteAudit: (...args: unknown[]) => mockRecordDeleteAudit(...args),
 }));
 
 import { handler } from "../registry-agent-record-resolver";
@@ -156,6 +172,7 @@ function seedApp(
 function expectZeroDeleteSideEffects() {
   expect(getDeleteResourceCallCount()).toBe(0);
   expect(mockRevokeFabricatorAuthority).not.toHaveBeenCalled();
+  expect(mockRecordDeleteAudit).not.toHaveBeenCalled();
 }
 
 beforeEach(() => {
@@ -163,6 +180,15 @@ beforeEach(() => {
   ebMock.reset();
   ebMock.on(PutEventsCommand).resolves({});
   mockRevokeFabricatorAuthority.mockClear();
+  mockRecordDeleteAudit.mockClear();
+  // An unpublished app: METADATA row in DRAFT, no key rows, no workflows.
+  ddbMock.reset();
+  ddbMock.on(GetCommand).resolves({
+    Item: { appId: APP_ID, sortId: "METADATA", status: "DRAFT" },
+  });
+  ddbMock.on(QueryCommand).resolves({ Items: [] });
+  ddbMock.on(UpdateCommand).resolves({});
+  ddbMock.on(DeleteCommand).resolves({});
 });
 
 describe("registry-agent-record-resolver — deleteApp owner gate (finding 6400b440)", () => {
@@ -249,6 +275,7 @@ describe("registry-agent-record-resolver — deleteApp owner gate (finding 6400b
     expect(getDeleteResourceCallCount()).toBe(1);
     expect(mockRevokeFabricatorAuthority).toHaveBeenCalledTimes(1);
     expect(mockRevokeFabricatorAuthority).toHaveBeenCalledWith(APP_ID);
+    expect(mockRecordDeleteAudit).toHaveBeenCalledTimes(1);
   });
 
   test("allows the implicit creator-owner to delete a legacy app with no access entries", async () => {
