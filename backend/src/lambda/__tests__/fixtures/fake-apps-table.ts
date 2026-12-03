@@ -26,6 +26,14 @@ class ConditionalCheckFailedException extends Error {
   }
 }
 
+const LIST_APPS_QUERY_FILTER =
+  "attribute_not_exists(citadelKind) OR citadelKind = :app";
+const LIST_APPS_SCAN_FILTER = `sortId = :meta AND (${LIST_APPS_QUERY_FILTER})`;
+
+function isAppKind(row: Row, app: unknown): boolean {
+  return row.citadelKind === undefined || row.citadelKind === app;
+}
+
 export class FakeAppsTable {
   readonly rows = new Map<string, Row>();
   /** Every conditional-write attempt, in order (assertions on ordering). */
@@ -129,7 +137,11 @@ export class FakeAppsTable {
     return {};
   }
 
-  /** Supports the `sortId = :meta [AND ...]` filters the resolver and reconciler use. */
+  /**
+   * Supports the `sortId = :meta [AND ...]` filters the resolver and reconciler
+   * use, plus the listApps kind filter (CIT-544): a row passes when it carries
+   * no `citadelKind` or `citadelKind = :app`.
+   */
   scan(input: Record<string, any>): { Items: Row[] } {
     const filter: string | undefined = input.FilterExpression;
     const v = input.ExpressionAttributeValues ?? {};
@@ -137,6 +149,10 @@ export class FakeAppsTable {
     if (filter !== undefined) {
       if (filter === "sortId = :meta") {
         items = items.filter((r) => r.sortId === v[":meta"]);
+      } else if (filter === LIST_APPS_SCAN_FILTER) {
+        items = items.filter(
+          (r) => r.sortId === v[":meta"] && isAppKind(r, v[":app"]),
+        );
       } else if (
         filter === "sortId = :meta AND sourceProjectId = :spid AND orgId = :org"
       ) {
@@ -159,13 +175,19 @@ export class FakeAppsTable {
       throw new Error(`fake: unsupported index ${input.IndexName}`);
     }
     const org = input.ExpressionAttributeValues[":org"];
+    const filter: string | undefined = input.FilterExpression;
+    if (filter !== undefined && filter !== LIST_APPS_QUERY_FILTER) {
+      throw new Error(`fake: unknown Query filter ${filter}`);
+    }
+    const app = input.ExpressionAttributeValues[":app"];
     return {
       Items: [...this.rows.values()]
         .filter(
           (r) =>
             r.orgId !== undefined &&
             r.createdAt !== undefined &&
-            r.orgId === org,
+            r.orgId === org &&
+            (filter === undefined || isAppKind(r, app)),
         )
         .map((r) => ({ ...r })),
     };

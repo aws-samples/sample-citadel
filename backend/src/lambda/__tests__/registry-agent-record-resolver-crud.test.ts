@@ -295,7 +295,7 @@ describe("registry-agent-record-resolver — CRUD", () => {
       expect(ddbMock.commandCalls(QueryCommand).length).toBe(0);
     });
 
-    test("Scan is filtered to metadata rows only via FilterExpression", async () => {
+    test("Scan keeps metadata rows of apps only: unstamped legacy rows or citadelKind = app", async () => {
       ddbMock
         .on(ScanCommand)
         .resolves({ Items: [], LastEvaluatedKey: undefined });
@@ -308,10 +308,13 @@ describe("registry-agent-record-resolver — CRUD", () => {
       expect(scanCalls.length).toBe(1);
       const input = scanCalls[0].args[0].input as ScanCommandInput;
       expect(input.TableName).toBe("citadel-apps-test");
-      expect(input.FilterExpression).toBe("sortId = :meta");
+      expect(input.FilterExpression).toBe(
+        "sortId = :meta AND (attribute_not_exists(citadelKind) OR citadelKind = :app)",
+      );
       expect(input.ExpressionAttributeValues[":meta"]).toBe(
         APP_META_SORT_VALUE,
       );
+      expect(input.ExpressionAttributeValues[":app"]).toBe("app");
     });
 
     test("returns empty items array when AppsTable is empty (admin caller)", async () => {
@@ -367,9 +370,14 @@ describe("registry-agent-record-resolver — CRUD", () => {
       expect(input.IndexName).toBe("OrgIndex");
       expect(input.KeyConditionExpression).toBe("orgId = :org");
       // OrgIndex GSI auto-excludes non-metadata rows by construction (they
-      // lack `orgId` or `createdAt`), so no FilterExpression is needed.
-      expect(input.FilterExpression).toBeUndefined();
+      // lack `orgId` or `createdAt`), so no sortId filter is needed. The
+      // kind filter keeps unstamped legacy rows and drops rows stamped as
+      // another kind (CIT-544).
+      expect(input.FilterExpression).toBe(
+        "attribute_not_exists(citadelKind) OR citadelKind = :app",
+      );
       expect(input.ExpressionAttributeValues[":org"]).toBe("org-1");
+      expect(input.ExpressionAttributeValues[":app"]).toBe("app");
       expect(input.ExpressionAttributeValues[":meta"]).toBeUndefined();
       expect(ddbMock.commandCalls(ScanCommand).length).toBe(0);
     });

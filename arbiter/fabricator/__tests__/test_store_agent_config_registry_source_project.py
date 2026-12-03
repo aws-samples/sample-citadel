@@ -73,8 +73,7 @@ def _custom_metadata(client):
 class TestSourceProjectTagging:
     def test_appends_project_suffix_and_stores_source_project_id(self):
         client = _make_registry_mock()
-        with patch("index._get_registry_client", return_value=client), \
-                patch.object(index, "_write_app_meta_row", return_value=True):
+        with patch("index._get_registry_client", return_value=client):
             store_agent_config_registry(
                 file_name="/tmp/a.py",
                 agent_id="agent_a",
@@ -90,8 +89,7 @@ class TestSourceProjectTagging:
 
     def test_does_not_duplicate_suffix(self):
         client = _make_registry_mock()
-        with patch("index._get_registry_client", return_value=client), \
-                patch.object(index, "_write_app_meta_row", return_value=True):
+        with patch("index._get_registry_client", return_value=client):
             store_agent_config_registry(
                 file_name="/tmp/a.py",
                 agent_id="agent_a",
@@ -106,8 +104,7 @@ class TestSourceProjectTagging:
 
     def test_omits_suffix_and_metadata_when_no_project(self):
         client = _make_registry_mock()
-        with patch("index._get_registry_client", return_value=client), \
-                patch.object(index, "_write_app_meta_row", return_value=True):
+        with patch("index._get_registry_client", return_value=client):
             store_agent_config_registry(
                 file_name="/tmp/a.py",
                 agent_id="agent_a",
@@ -123,8 +120,7 @@ class TestSourceProjectTagging:
     @pytest.mark.parametrize("blank", ["0", "", None])
     def test_treats_blank_project_ids_as_absent(self, blank):
         client = _make_registry_mock()
-        with patch("index._get_registry_client", return_value=client), \
-                patch.object(index, "_write_app_meta_row", return_value=True):
+        with patch("index._get_registry_client", return_value=client):
             store_agent_config_registry(
                 file_name="/tmp/a.py",
                 agent_id="agent_a",

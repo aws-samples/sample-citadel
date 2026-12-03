@@ -71,15 +71,16 @@ export function extractCitadelKind(
  *
  * Both agents AND apps carry a `manifest`, so manifest presence alone is
  * not sufficient to distinguish them. App descriptors are identified by
- * app-only fields:
+ * app-only fields (see `inferKindFromParsed`):
  *   - Top-level `appId`
  *   - `manifest.agentBindings`
  *   - `manifest.access`
+ *   - `manifest.workflowIds`
  *
  * Decision tree:
- *   1. `resourceType === 'tool'`                              → `'tool'`
- *   2. `manifest.agentBindings` OR `appId` OR `manifest.access` → `'app'`
- *   3. Otherwise                                               → `'agent'`
+ *   1. `resourceType === 'tool'`                                  → `'tool'`
+ *   2. any app-only field above                                   → `'app'`
+ *   3. Otherwise (including unparseable or empty content)         → `'agent'`
  *
  * Tool records are never ambiguous because their registry resource type is
  * `'tool'`; pass `resourceType` to disambiguate when available.
@@ -105,10 +106,25 @@ export function inferKindFromShape(
  * sites that have already parsed the JSON (e.g. registry-service list
  * methods, backfill hydration).
  *
+ * Inference is a fallback for records with no explicit `citadelKind`; an
+ * explicit stamp always wins (`resolveKind`).
+ *
  * Decision tree:
- *   1. `manifest.agentBindings` OR `appId` OR `manifest.access` → `'app'`
- *   2. `manifest` present (non-null object)                      → `'agent'`
- *   3. Otherwise                                                 → `'tool'`
+ *   1. any app marker: top-level `appId`, or `manifest.agentBindings`,
+ *      `manifest.access` or `manifest.workflowIds` (presence is enough, an
+ *      empty array or object counts)                              → `'app'`
+ *   2. `manifest` present, with `tools` and no app marker          → `'agent'`
+ *   3. `manifest` present without `tools` and without an app
+ *      marker (legacy default, kept so older agent descriptors
+ *      keep resolving as agents)                                   → `'agent'`
+ *   4. Otherwise                                                   → `'tool'`
+ *
+ * Hybrids stay `'app'` unless explicitly stamped. A record that has `tools`
+ * but also holds `agentBindings` (an agent that later had bindings added
+ * through the app-component path, e.g. mRrYn4PhKWoQ) or a stray top-level
+ * `appId` (e.g. 5vQK7yuKGHiv) is classified `'app'` here. The marker is the
+ * only signal in the shape, so the way to classify such a record as an agent
+ * is to stamp `citadelKind: "agent"` on it, which `resolveKind` honours.
  */
 export function inferKindFromParsed(
   parsed: Record<string, unknown>,
@@ -120,13 +136,16 @@ export function inferKindFromParsed(
 
   if (
     manifest?.agentBindings !== undefined ||
-    "appId" in parsed ||
-    manifest?.access !== undefined
+    manifest?.access !== undefined ||
+    manifest?.workflowIds !== undefined ||
+    "appId" in parsed
   ) {
     return "app";
   }
 
   if (manifest !== undefined) {
+    // `manifest.tools` present: the agent shape. Without tools the legacy
+    // default (agent) applies; only a missing manifest means a tool record.
     return "agent";
   }
 

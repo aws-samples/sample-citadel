@@ -125,6 +125,38 @@ def _existing_record_summary(name, record_id, org_id=""):
     return summary
 
 
+class TestAgentReusedWritesNoAppsMetaRow:
+    """The idempotent (existing record) path must not write an AppsTable row."""
+
+    def test_reused_agent_record_writes_nothing_to_dynamodb(self):
+        mock_client = MagicMock()
+        mock_client.list_registry_records.return_value = {
+            "registryRecords": [
+                _existing_record_summary("my-agent", RECORD_ID, org_id="test-org")
+            ],
+        }
+        mock_client.get_registry_record.return_value = {"status": "APPROVED"}
+        seen_clients = []
+
+        def _client_factory(name, *args, **kwargs):
+            seen_clients.append(name)
+            return MagicMock()
+
+        with patch.dict(os.environ, {"APPS_TABLE": "fake-apps-table"}):
+            with patch("index._get_registry_client", return_value=mock_client):
+                with patch("index.boto3.client", side_effect=_client_factory):
+                    result = index.store_agent_config_registry(
+                        file_name="/tmp/agent.py",
+                        agent_id="my-agent",
+                        llm_tool_schema=TOOL_SCHEMA,
+                        agent_description="An agent",
+                        org_id="test-org",
+                    )
+
+        assert result is True
+        assert "dynamodb" not in seen_clients
+
+
 # ============================================================================
 # store_tool_config_registry: reused record status handling
 # ============================================================================
@@ -292,13 +324,12 @@ class TestAgentReusedApproved:
 
         with stubber:
             with patch("index._get_registry_client", return_value=client):
-                with patch("index._write_app_meta_row", return_value=True):
-                    result = index.store_agent_config_registry(
-                        file_name="/tmp/agent.py",
-                        agent_id="my-agent",
-                        llm_tool_schema=TOOL_SCHEMA,
-                        agent_description="An agent",
-                    )
+                result = index.store_agent_config_registry(
+                    file_name="/tmp/agent.py",
+                    agent_id="my-agent",
+                    llm_tool_schema=TOOL_SCHEMA,
+                    agent_description="An agent",
+                )
         assert result is True
 
 
@@ -331,13 +362,12 @@ class TestAgentReusedPending:
 
         with stubber:
             with patch("index._get_registry_client", return_value=client):
-                with patch("index._write_app_meta_row", return_value=True):
-                    result = index.store_agent_config_registry(
-                        file_name="/tmp/agent.py",
-                        agent_id="my-agent",
-                        llm_tool_schema=TOOL_SCHEMA,
-                        agent_description="An agent",
-                    )
+                result = index.store_agent_config_registry(
+                    file_name="/tmp/agent.py",
+                    agent_id="my-agent",
+                    llm_tool_schema=TOOL_SCHEMA,
+                    agent_description="An agent",
+                )
         assert result is True
 
 
@@ -378,13 +408,12 @@ class TestAgentReusedDraft:
 
         with stubber:
             with patch("index._get_registry_client", return_value=client):
-                with patch("index._write_app_meta_row", return_value=True):
-                    result = index.store_agent_config_registry(
-                        file_name="/tmp/agent.py",
-                        agent_id="my-agent",
-                        llm_tool_schema=TOOL_SCHEMA,
-                        agent_description="An agent",
-                    )
+                result = index.store_agent_config_registry(
+                    file_name="/tmp/agent.py",
+                    agent_id="my-agent",
+                    llm_tool_schema=TOOL_SCHEMA,
+                    agent_description="An agent",
+                )
         assert result is True
 
 

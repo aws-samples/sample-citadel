@@ -255,106 +255,6 @@ def _extract_org_from_summary(summary: dict) -> str:
     return ""
 
 
-def _write_app_meta_row(
-    record_id: str,
-    agent_id: str,
-    agent_description: str,
-    requested_by: str,
-    org_id: str,
-) -> bool:
-    """Write the AppsTable #META row for a freshly-created Registry agent record.
-
-    Mirrors backend/src/utils/apps-table-meta.ts upsertAppMeta. Eventually-consistent:
-    failures log and return False. A separate scheduled reconciler
-    (backend/scripts/reconcile-apps-meta.ts, run every 6 hours per
-    backend-stack.ts) walks the Registry and mirrors any #META row it finds
-    missing via the SAME upsertAppMeta helper — but only when it can derive a
-    non-empty orgId from the Registry record. It cannot recover THIS
-    function's org_id-empty case: orgId is the partition key of AppsTable's
-    OrgIndex GSI (backend-stack.ts, `partitionKey: {name: "orgId", ...}`),
-    and DynamoDB unconditionally rejects an empty-string value for any GSI
-    key attribute with ValidationException — the reconciler's own
-    upsertAppMeta call would hit the identical rejection, since its orgId
-    projection is read from this same Registry record's stamped orgId
-    (custom_metadata['orgId'], also sourced from org_id). So an org_id-empty
-    write is skipped explicitly below rather than attempted and swallowed.
-
-    Args:
-        record_id: Registry recordId returned by create_registry_record (12-char alphanumeric).
-        agent_id: Caller-supplied agent name (used as #META row name field).
-        agent_description: Plain-text human description.
-        requested_by: AppSync caller identity threaded from the SQS event, or 'fabricator'.
-        org_id: Caller's org from the JWT claim, or '' for transition window.
-
-    Returns:
-        True on success, False when skipped (APPS_TABLE unset, or org_id
-        empty) or on any failure (logged).
-    """
-    apps_table = os.environ.get('APPS_TABLE')
-    if not apps_table:
-        logger.warning('_write_app_meta_row: APPS_TABLE env var not set; skipping')
-        return False
-    if not org_id:
-        # Guaranteed ValidationException, not a transient/eventually-
-        # consistent failure: orgId is the OrgIndex GSI partition key, and
-        # DynamoDB rejects an empty-string value for any GSI key attribute
-        # on every attempt — retrying or waiting for the reconciler cannot
-        # help (see docstring). Skip explicitly rather than swallow the
-        # guaranteed exception. Direct-SQS fabrication requests lack org_id
-        # today; the intake product path normally populates it.
-        logger.info(
-            '_write_app_meta_row: org_id empty for agent_id=%s; skipping '
-            '#META write (orgId is the OrgIndex GSI partition key and '
-            'cannot be an empty string — not reconciler-recoverable)',
-            agent_id,
-        )
-        return False
-    now = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-    try:
-        boto3.client('dynamodb').update_item(
-            TableName=apps_table,
-            Key={'appId': {'S': record_id}},
-            UpdateExpression=(
-                'SET #orgId = :orgId, #name = :name, #description = :description, '
-                '#status = :status, #workflowIds = :workflowIds, '
-                '#routingConfig = :routingConfig, #createdBy = :createdBy, '
-                '#createdAt = :createdAt, #updatedAt = :updatedAt, '
-                '#version = :version, #sortId = :sortId'
-            ),
-            ExpressionAttributeNames={
-                '#orgId': 'orgId',
-                '#name': 'name',
-                '#description': 'description',
-                '#status': 'status',
-                '#workflowIds': 'workflowIds',
-                '#routingConfig': 'routingConfig',
-                '#createdBy': 'createdBy',
-                '#createdAt': 'createdAt',
-                '#updatedAt': 'updatedAt',
-                '#version': 'version',
-                '#sortId': 'sortId',
-            },
-            ExpressionAttributeValues={
-                ':orgId': {'S': org_id or ''},
-                ':name': {'S': agent_id or ''},
-                ':description': {'S': agent_description or ''},
-                ':status': {'S': 'DRAFT'},
-                ':workflowIds': {'L': []},
-                ':routingConfig': {'S': ''},
-                ':createdBy': {'S': requested_by or 'fabricator'},
-                ':createdAt': {'S': now},
-                ':updatedAt': {'S': now},
-                ':version': {'N': '1'},
-                ':sortId': {'S': 'METADATA'},
-            },
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 — eventually-consistent: never propagate
-        logger.warning(
-            f'_write_app_meta_row failed (eventually-consistent, reconciler will recover): {e}'
-        )
-        return False
-
 # ~7 day TTL (epoch seconds) keeps the fabrication-jobs table self-pruning.
 FABRICATION_JOBS_TTL_SECONDS = 7 * 24 * 60 * 60
 
@@ -1978,13 +1878,6 @@ def store_agent_config_registry(
                         existing_record_id, type(submit_err).__name__,
                     )
 
-            _write_app_meta_row(
-                record_id=existing_record_id,
-                agent_id=agent_id,
-                agent_description=display_description,
-                requested_by=requested_by,
-                org_id=org_id,
-            )
             # Stash record coordinates so the COMPLETED status write can
             # stamp them onto the job row — postfab resolves by record id
             # (one call, exact) instead of passing the display name through
@@ -2016,18 +1909,10 @@ def store_agent_config_registry(
         record_arn = response.get("recordArn", "")
         record_id = record_arn.rsplit("/", 1)[-1] if "/" in record_arn else agent_id
 
-        # Phase 3 Step 2: synchronously mirror the new Registry record into
-        # AppsTable as a #META row so listApps (which reads from
-        # AppsTable.OrgIndex) sees the agent immediately, without waiting
-        # for the reconciler. Eventually-consistent — DDB failures log and
-        # are swallowed; the Registry write above is the source of truth.
-        _write_app_meta_row(
-            record_id=record_id,
-            agent_id=agent_id,
-            agent_description=display_description,
-            requested_by=requested_by,
-            org_id=org_id,
-        )
+        # No AppsTable #META row is written here. A fabricated agent is a
+        # Registry record of kind agent, not an Agent App: a #META row put it
+        # in the Agent Apps listing (listApps reads #META rows only). Agents
+        # reach the agent catalogue through registry-sync (CIT-544).
 
         print(
             f"[store_agent_config_registry] Record created (recordId={record_id}); "
