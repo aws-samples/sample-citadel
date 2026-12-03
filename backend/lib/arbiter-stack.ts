@@ -1612,11 +1612,6 @@ export class ArbiterStack extends cdk.Stack {
         // the table is not provisioned in a given environment.
         AGENT_DESIGN_ASSESSMENTS_TABLE:
           props.agentDesignAssessmentsTable?.tableName ?? "",
-        // Phase 3 Step 2: enables the synchronous AppsTable #META mirror
-        // write inside store_agent_config_registry. listApps reads from
-        // AppsTable.OrgIndex, so without this env var fabricated agents
-        // would only become visible after the reconciler runs.
-        ...(props.appsTable && { APPS_TABLE: props.appsTable.tableName }),
         // fabricator/fence.py tags its injection-pattern metric with
         // Environment=os.getenv("ENVIRONMENT", "dev"); without this the metric
         // is mislabelled "dev" in every other environment.
@@ -1707,14 +1702,6 @@ export class ArbiterStack extends cdk.Stack {
         ],
       }),
     );
-
-    // Phase 3 Step 2: write-only grant on AppsTable so the fabricator can
-    // synchronously mirror new Registry agent records into the #META row
-    // consumed by listApps via OrgIndex. Eventually-consistent — failures
-    // are swallowed in the Python helper; the reconciler is the safety net.
-    if (props.appsTable) {
-      props.appsTable.grantWriteData(fabricatorLambda);
-    }
 
     // read-only access to AgentDesignAssessments so the
     // design-assessment precondition gate can verify a completed
