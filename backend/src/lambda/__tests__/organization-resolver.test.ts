@@ -58,6 +58,12 @@ jest.mock("../../utils/appsync-publish", () => ({
     invalidateUserSubscriptionsMock(...args),
 }));
 
+// The live authority check has its own suite (organization-resolver-live-authority.test.ts);
+// here it must not reach SSM or the membership table.
+jest.mock("../../utils/live-authz", () => ({
+  assertLiveAuthority: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../organization-resolver";
 
 /** Builds a ConditionalCheckFailedException the same way AWS SDK v3 does. */

@@ -28,6 +28,12 @@ const cognitoMock = mockClient(CognitoIdentityProviderClient);
 
 jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("org-uuid-123") }));
 
+// The live authority check has its own suite (organization-resolver-live-authority.test.ts);
+// here it must not reach SSM or the membership table.
+jest.mock("../../utils/live-authz", () => ({
+  assertLiveAuthority: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../organization-resolver";
 import { __resetExternalIdCacheForTests } from "../../utils/external-id";
 

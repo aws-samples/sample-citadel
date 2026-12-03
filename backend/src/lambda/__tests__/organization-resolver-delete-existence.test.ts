@@ -31,6 +31,12 @@ jest.mock("../../utils/appsync-publish", () => ({
   invalidateUserSubscriptions: jest.fn().mockResolvedValue(undefined),
 }));
 
+// The live authority check has its own suite (organization-resolver-live-authority.test.ts);
+// here it must not reach SSM or the membership table.
+jest.mock("../../utils/live-authz", () => ({
+  assertLiveAuthority: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../organization-resolver";
 
 const adminIdentity = {

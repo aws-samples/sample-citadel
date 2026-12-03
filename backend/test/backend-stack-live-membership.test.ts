@@ -8,6 +8,10 @@
  *     only that parameter, and read+write (GetItem and UpdateItem) on the
  *     UserOrgMembership table: the caller check reads the row and every
  *     revocation raises `revokedBefore` on it.
+ *   - The organization resolver (admin organisation operations) gets the same
+ *     parameter name, the same single-parameter SSM read and the same
+ *     GetItem grant on the membership table, plus ENVIRONMENT for the metric
+ *     dimension. Its write grants on the table are not widened.
  *
  * In-process synth, same pattern as backend-stack-role-gate.test.ts.
  */
@@ -33,6 +37,7 @@ jest.setTimeout(60000);
 
 const PARAM_NAME = "/citadel/authz/live-membership/test";
 const HANDLER = "user-management-resolver.handler";
+const ORG_HANDLER = "organization-resolver.handler";
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -165,4 +170,46 @@ describe("live-membership CDK wiring", () => {
       expect(granted).toBe(true);
     },
   );
+
+  describe("the organization resolver (admin organisation operations)", () => {
+    test("names the parameter, the membership table and the environment", () => {
+      const env = functionByHandler(ORG_HANDLER).props.Environment.Variables;
+      expect(env.LIVE_MEMBERSHIP_PARAMETER).toBe(PARAM_NAME);
+      expect(env.USER_ORG_MEMBERSHIP_TABLE).toBeDefined();
+      expect(env.ENVIRONMENT).toBe("test");
+    });
+
+    test("can read only the live-membership parameter with ssm:GetParameter", () => {
+      const ssm = roleStatements(functionByHandler(ORG_HANDLER)).filter((s) =>
+        actionsOf(s).includes("ssm:GetParameter"),
+      );
+      expect(ssm).toHaveLength(1);
+      const resource = JSON.stringify(ssm[0].Resource);
+      expect(resource).toContain(
+        "parameter/citadel/authz/live-membership/test",
+      );
+      expect(resource).not.toContain("*");
+      expect(actionsOf(ssm[0])).toEqual(["ssm:GetParameter"]);
+    });
+
+    test("keeps its ssm:GetParametersByPath grant scoped to the hop path", () => {
+      const byPath = roleStatements(functionByHandler(ORG_HANDLER)).filter(
+        (s) => actionsOf(s).includes("ssm:GetParametersByPath"),
+      );
+      expect(byPath).toHaveLength(1);
+      expect(JSON.stringify(byPath[0].Resource)).not.toContain(
+        "live-membership",
+      );
+    });
+
+    test("is granted dynamodb:GetItem on the membership table", () => {
+      const tableId = membershipTableLogicalId();
+      const granted = roleStatements(functionByHandler(ORG_HANDLER)).some(
+        (s) =>
+          actionsOf(s).includes("dynamodb:GetItem") &&
+          JSON.stringify(s.Resource).includes(tableId),
+      );
+      expect(granted).toBe(true);
+    });
+  });
 });

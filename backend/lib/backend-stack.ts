@@ -2077,6 +2077,12 @@ export class BackendStack extends cdk.Stack {
           CROSS_ACCOUNT_HOPS_PARAMETER_PATH: crossAccountHopsParameterPath(
             props.environment,
           ),
+          // Mode of the live-membership check on the caller of every admin
+          // operation (CIT-463). The membership table is named above.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName,
+          // Dimension of the LiveAuthzDenied metric (utils/emf.ts); unset
+          // would label it with the default "dev".
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "OrganizationResolverFunctionLogs", {
@@ -2089,6 +2095,15 @@ export class BackendStack extends cdk.Stack {
     // Grant DynamoDB permissions to organization management function
     organisationTable.grantReadWriteData(organizationResolverFunction);
     userOrgMembershipTable.grantReadWriteData(organizationResolverFunction);
+    // The live-membership check reads the caller's row (GetItem) and the
+    // mode parameter; nothing else of the parameter's namespace.
+    organizationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [liveMembershipParameterArn],
+      }),
+    );
 
     // organizationTrustPolicy: read the hop role ARNs, nothing else. Granted on
     // the path and on its children, so the call is covered whichever of the

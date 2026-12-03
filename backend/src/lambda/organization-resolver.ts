@@ -35,6 +35,7 @@ import {
 } from "../utils/tag-policy";
 import { extractUserIdFromEvent } from "../utils/auth";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
+import { assertLiveAuthority } from "../utils/live-authz";
 import {
   issueOrgExternalId,
   resolveOrgExternalId,
@@ -154,6 +155,15 @@ function requireAdmin(authContext: AuthContext, action: string): void {
   }
 }
 
+// Every admin-gated case in the dispatch switch below runs
+// `await assertLiveAuthority(event)` straight after requireAdmin (CIT-463).
+// requireAdmin reads the role from the token's claims, which outlive a
+// demotion or a sign-out by up to an hour; assertLiveAuthority compares them
+// with the caller's UserOrgMembership row. The mode comes from the
+// LIVE_MEMBERSHIP_PARAMETER SSM parameter: shadow logs a stale caller, strict
+// refuses it. It runs after requireAdmin so a non-admin is refused without a
+// DynamoDB read, and before the delegate so a refused call changes nothing.
+// getTagPolicy is a member-gated read and stays claim-based.
 function authContextFromEvent(event: OrganizationResolverEvent): AuthContext {
   const identity = event?.identity || {};
   return {
@@ -190,6 +200,7 @@ export const handler = async (
         // deleteOrganization's gate (finding c79cd4f6).
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "create an organization");
+        await assertLiveAuthority(event);
         return await createOrganization(args.input);
       }
       case "deleteOrganization": {
@@ -199,6 +210,7 @@ export const handler = async (
         // as an unhandled crash that could be mistaken for "allow".
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "delete an organization");
+        await assertLiveAuthority(event);
         return await deleteOrganization(args.orgId);
       }
       case "organizationExternalId": {
@@ -207,6 +219,7 @@ export const handler = async (
         // policy. Gate BEFORE any DynamoDB call.
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "read the organization external id");
+        await assertLiveAuthority(event);
         return await organizationExternalId(args.orgId);
       }
       case "organizationTrustPolicy": {
@@ -214,6 +227,7 @@ export const handler = async (
         // id). Gate BEFORE any SSM or DynamoDB call.
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "read the organization trust policy");
+        await assertLiveAuthority(event);
         return await organizationTrustPolicy(args.orgId);
       }
       case "externalId": {
@@ -221,6 +235,7 @@ export const handler = async (
         // taken from the AppSync source object.
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "read the organization external id");
+        await assertLiveAuthority(event);
         return await organizationExternalId(event.source?.orgId);
       }
       case "getTagPolicy": {
@@ -229,6 +244,7 @@ export const handler = async (
       case "updateTagPolicy": {
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "update tag policy");
+        await assertLiveAuthority(event);
         return await updateTagPolicy(
           args.input as unknown as UpdateTagPolicyInput,
           event,
@@ -239,6 +255,7 @@ export const handler = async (
         // so a derivation failure surfaces as a refusal, never as "allow".
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "set the organization enforcement mode");
+        await assertLiveAuthority(event);
         return await setOrganizationEnforcementMode(
           args.orgId,
           args.mode,
