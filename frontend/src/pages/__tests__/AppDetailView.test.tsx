@@ -212,7 +212,7 @@ describe('AppDetailView', () => {
   });
 
   // Req 11.4: Agents tab shows binding cards with status badges and override indicators
-  it('renders agent binding cards with server-provided name (falling back to agentId) on Agents tab', async () => {
+  it('renders agent binding cards with server-provided name, and flags an unresolved agent as missing, on Agents tab', async () => {
     render(<AppDetailView {...defaultProps} />);
 
     await waitFor(() => {
@@ -220,9 +220,11 @@ describe('AppDetailView', () => {
       expect(screen.getByText('Agent One')).toBeInTheDocument();
     });
 
-    // agent-2 has no name from the server — falls back to the raw agentId
-    expect(screen.getByText('agent-2')).toBeInTheDocument();
-    expect(screen.queryByText('agent-1')).not.toBeInTheDocument();
+    // agent-2 has no name from the server — shown as a missing agent with its id
+    expect(screen.getByText('Missing agent agent-2')).toBeInTheDocument();
+    // agent-1 is resolved: the name is the title and the id is a small copyable label
+    expect(screen.queryByText('Missing agent agent-1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('bound-agent-agent-1')).toHaveTextContent('agent-1');
     // Status badges — DRAFT is the app status, READY and DESIGN are binding statuses
     expect(screen.getByText('READY')).toBeInTheDocument();
     // DESIGN appears both as agent status and in precondition text potentially

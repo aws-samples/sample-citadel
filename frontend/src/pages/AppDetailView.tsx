@@ -11,9 +11,6 @@ import {
   Trash2,
   Pencil,
   ExternalLink,
-  MessageSquare,
-  Wrench,
-  Cpu,
   CheckCircle2,
   XCircle,
   AlertTriangle,
@@ -74,6 +71,7 @@ import serverService from '../services/server';
 import { replayService } from '../services/replayService';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { cn } from '../components/ui/utils';
+import { BoundAgentCard } from '../components/BoundAgentCard';
 import { hasPlaceholderNodes, shortId, sortByNameThenDate, parseDefinitionNodes } from '../utils/workflowListHelpers';
 import { relativeDate, absoluteDate } from '../utils/relativeDate';
 import {
@@ -1342,62 +1340,25 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {bindings.map((binding) => {
-          const statusColors = COMPONENT_STATUS_COLORS[binding.status] || COMPONENT_STATUS_COLORS.DESIGN;
-          const hasOverrides = !!(binding.systemPromptAddition || binding.toolRestrictions?.length || binding.modelOverride);
-          return (
-            <Card key={binding.agentId} className="rounded-lg border-border/50 p-4 gap-0">
-              <div className="flex items-center justify-between mb-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Bot className="size-4 text-muted-foreground flex-shrink-0" />
-                  <span className="text-sm font-medium text-foreground truncate">{binding.name || binding.agentId}</span>
-                </div>
-                <Badge className={cn(statusColors.bg, statusColors.text, 'text-xs border-0 flex-shrink-0')}>
-                  {binding.status}
-                </Badge>
-              </div>
-              {/* Override indicators */}
-              {hasOverrides && (
-                <div className="flex gap-2 mb-2">
-                  {binding.systemPromptAddition && (
-                    <span title="System prompt addition" className="text-muted-foreground"><MessageSquare className="w-3.5 h-3.5" /></span>
-                  )}
-                  {binding.toolRestrictions && binding.toolRestrictions.length > 0 && (
-                    <span title={`${binding.toolRestrictions.length} tool restriction(s)`} className="text-muted-foreground"><Wrench className="w-3.5 h-3.5" /></span>
-                  )}
-                  {binding.modelOverride && (
-                    <span title={`Model: ${binding.modelOverride}`} className="text-muted-foreground"><Cpu className="w-3.5 h-3.5" /></span>
-                  )}
-                </div>
-              )}
-              <div className="flex items-center gap-2 mt-3">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-xs text-muted-foreground hover:text-foreground h-7 px-2"
-                  onClick={() => {
-                    setEditingBinding(binding);
+              const statusColors = COMPONENT_STATUS_COLORS[binding.status] || COMPONENT_STATUS_COLORS.DESIGN;
+              return (
+                <BoundAgentCard
+                  key={binding.agentId}
+                  binding={binding}
+                  statusClassName={cn(statusColors.bg, statusColors.text)}
+                  onEdit={(b) => {
+                    setEditingBinding(b);
                     setEditBindingForm({
-                      systemPromptAddition: binding.systemPromptAddition || '',
-                      toolRestrictions: (binding.toolRestrictions || []).join(', '),
-                      modelOverride: binding.modelOverride || '',
-                      status: binding.status,
+                      systemPromptAddition: b.systemPromptAddition || '',
+                      toolRestrictions: (b.toolRestrictions || []).join(', '),
+                      modelOverride: b.modelOverride || '',
+                      status: b.status,
                     });
                   }}
-                >
-                  <Pencil className="size-3 mr-1" /> Edit
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="text-xs text-destructive hover:text-destructive h-7 px-2"
-                  onClick={() => handleRemoveAgent(binding.agentId)}
-                >
-                  <Trash2 className="size-3 mr-1" /> Remove
-                </Button>
-              </div>
-            </Card>
-          );
-        })}
+                  onUnbind={handleRemoveAgent}
+                />
+              );
+            })}
           </div>
         )}
       </div>
