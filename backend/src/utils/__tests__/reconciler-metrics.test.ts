@@ -9,7 +9,10 @@ import {
   PutMetricDataCommand,
 } from "@aws-sdk/client-cloudwatch";
 
-import { publishAppsMetaReconcilerMetrics } from "../reconciler-metrics";
+import {
+  publishAppsMetaReconcilerMetrics,
+  publishProjectionOrphanMetrics,
+} from "../reconciler-metrics";
 
 const cwMock = mockClient(CloudWatchClient);
 
@@ -131,5 +134,65 @@ describe("publishAppsMetaReconcilerMetrics", () => {
       "[reconcile-apps-meta-scheduled] failed to publish metrics:",
       expect.any(Error),
     );
+  });
+});
+
+describe("publishProjectionOrphanMetrics", () => {
+  const originalEnv = process.env.ENVIRONMENT;
+  let errSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    cwMock.reset();
+    cwMock.on(PutMetricDataCommand).resolves({});
+    process.env.ENVIRONMENT = "test";
+    errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    errSpy.mockRestore();
+    if (originalEnv === undefined) delete process.env.ENVIRONMENT;
+    else process.env.ENVIRONMENT = originalEnv;
+  });
+
+  it("sends one Citadel/Reconciler call with the five orphan counts as Count metrics", async () => {
+    await publishProjectionOrphanMetrics({
+      agentOrphans: 2,
+      toolOrphans: 1,
+      deleted: 3,
+      refused: 0,
+      errors: 1,
+    });
+
+    const calls = cwMock.commandCalls(PutMetricDataCommand);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args[0].input.Namespace).toBe("Citadel/Reconciler");
+    const data = calls[0].args[0].input.MetricData!;
+    expect(
+      Object.fromEntries(data.map((m) => [m.MetricName, [m.Value, m.Unit]])),
+    ).toEqual({
+      ProjectionOrphanAgents: [2, "Count"],
+      ProjectionOrphanTools: [1, "Count"],
+      ProjectionOrphanDeleted: [3, "Count"],
+      ProjectionOrphanRefused: [0, "Count"],
+      ProjectionSweepErrors: [1, "Count"],
+    });
+    expect(data[0].Dimensions).toEqual([
+      { Name: "Environment", Value: "test" },
+    ]);
+  });
+
+  it("never throws when CloudWatch fails", async () => {
+    cwMock.on(PutMetricDataCommand).rejects(new Error("CW down"));
+
+    await expect(
+      publishProjectionOrphanMetrics({
+        agentOrphans: 0,
+        toolOrphans: 0,
+        deleted: 0,
+        refused: 0,
+        errors: 0,
+      }),
+    ).resolves.toBeUndefined();
+    expect(errSpy).toHaveBeenCalled();
   });
 });

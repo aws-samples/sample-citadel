@@ -411,7 +411,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
 // Run
 // ---------------------------------------------------------------------------
 
-async function scanAll(
+export async function scanAll(
   docClient: DynamoDBDocumentClient,
   tableName: string,
   filter?: { expression: string; values: Record<string, unknown> },
@@ -434,6 +434,46 @@ async function scanAll(
     startKey = page.LastEvaluatedKey;
   } while (startKey);
   return rows;
+}
+
+/** What a conditional delete needs: the row's key and the guard. */
+export interface ConditionalDeleteTarget {
+  table: string;
+  keyName: string;
+  key: string;
+  condition: SweepCondition;
+}
+
+/**
+ * Deletes one row under its condition. Returns `changed-since-scan` when the
+ * condition fails (the row was rewritten after the scan) and rethrows every
+ * other error. Shared by the CLI sweep and the scheduled projection sweep.
+ */
+export async function deleteTargetConditionally(
+  docClient: DynamoDBDocumentClient,
+  t: ConditionalDeleteTarget,
+): Promise<"deleted" | "changed-since-scan"> {
+  try {
+    await docClient.send(
+      new DeleteCommand({
+        TableName: t.table,
+        Key: { [t.keyName]: t.key },
+        ConditionExpression: t.condition.expression,
+        ...(t.condition.names && {
+          ExpressionAttributeNames: t.condition.names,
+        }),
+        ...(Object.keys(t.condition.values).length > 0 && {
+          ExpressionAttributeValues: t.condition.values,
+        }),
+      }),
+    );
+    return "deleted";
+  } catch (err) {
+    if ((err as { name?: string }).name === "ConditionalCheckFailedException") {
+      return "changed-since-scan";
+    }
+    throw err;
+  }
 }
 
 function sanitizeForFile(s: string): string {
@@ -553,33 +593,19 @@ export async function runSweep(
         continue;
       }
       try {
-        await deps.docClient.send(
-          new DeleteCommand({
-            TableName: t.table,
-            Key: { [t.keyName]: t.key },
-            ConditionExpression: t.condition.expression,
-            ...(t.condition.names && {
-              ExpressionAttributeNames: t.condition.names,
-            }),
-            ...(Object.keys(t.condition.values).length > 0 && {
-              ExpressionAttributeValues: t.condition.values,
-            }),
-          }),
-        );
-        summary.deleted++;
-        log(`[deleted] table=${t.table} key=${t.key}`);
-      } catch (err) {
-        if (
-          (err as { name?: string }).name === "ConditionalCheckFailedException"
-        ) {
+        const outcome = await deleteTargetConditionally(deps.docClient, t);
+        if (outcome === "deleted") {
+          summary.deleted++;
+          log(`[deleted] table=${t.table} key=${t.key}`);
+        } else {
           summary.changedSinceScan++;
           log(`[skipped] table=${t.table} key=${t.key} changed since the scan`);
-        } else {
-          summary.errors++;
-          log(
-            `ERROR delete failed for table=${t.table} key=${t.key}: ${String(err)}`,
-          );
         }
+      } catch (err) {
+        summary.errors++;
+        log(
+          `ERROR delete failed for table=${t.table} key=${t.key}: ${String(err)}`,
+        );
       }
     }
   }

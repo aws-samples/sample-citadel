@@ -128,3 +128,14 @@ export const METRIC_APPS_META_ORPHAN = "Orphan";
 export const METRIC_APPS_META_REFUSED = "Refused";
 export const METRIC_APPS_META_ERRORS = "Errors";
 export const METRIC_APPS_META_SKIPPED_NON_APP = "SkippedNonApp";
+
+// ── Projection orphan sweep (runs inside the scheduled reconciler) ───────
+// Per-run counts published by publishProjectionOrphanMetrics
+// (src/utils/reconciler-metrics.ts), Count, dimensioned by Environment only,
+// in the same Citadel/Reconciler namespace. Orphans are agents-table and
+// tools-table projection rows whose registry record no longer exists.
+export const METRIC_PROJECTION_ORPHAN_AGENTS = "ProjectionOrphanAgents";
+export const METRIC_PROJECTION_ORPHAN_TOOLS = "ProjectionOrphanTools";
+export const METRIC_PROJECTION_ORPHAN_DELETED = "ProjectionOrphanDeleted";
+export const METRIC_PROJECTION_ORPHAN_REFUSED = "ProjectionOrphanRefused";
+export const METRIC_PROJECTION_SWEEP_ERRORS = "ProjectionSweepErrors";

@@ -706,6 +706,15 @@ export class BackendStack extends cdk.Stack {
     // auto-repaired — admins decide. Manual operators can still use the CLI
     // script (`npx ts-node backend/scripts/reconcile-apps-meta.ts --dry-run`)
     // for inspection runs.
+    //
+    // The same function sweeps agents-table and tools-table projection rows
+    // whose registry record was deleted (registry-sync has no delete signal to
+    // act on). It is a dry run that only counts orphans, unless the
+    // `projectionOrphanSweepApply` context is "true"; DeleteItem is granted
+    // only then. Counts go to Citadel/Reconciler as ProjectionOrphan*.
+    const projectionOrphanSweepApply =
+      String(this.node.tryGetContext("projectionOrphanSweepApply")) === "true";
+    const toolsTableArn = `arn:aws:dynamodb:${this.region}:${this.account}:table/citadel-tools-${props.environment}`;
     const reconcileAppsMetaScheduledFunction = new lambda.Function(
       this,
       "ReconcileAppsMetaScheduledFunction",
@@ -718,6 +727,9 @@ export class BackendStack extends cdk.Stack {
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
           APPS_TABLE: this.appsTable.tableName,
+          AGENT_CONFIG_TABLE: this.agentConfigTable.tableName,
+          TOOLS_CONFIG_TABLE: `citadel-tools-${props.environment}`,
+          PROJECTION_ORPHAN_SWEEP_APPLY: String(projectionOrphanSweepApply),
           ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.minutes(5),
@@ -750,6 +762,26 @@ export class BackendStack extends cdk.Stack {
     // AppsTable read/write — required so the reconciler can scan #META rows
     // and upsert any missing ones via the existing apps-table-meta helper.
     this.appsTable.grantReadWriteData(reconcileAppsMetaScheduledFunction);
+
+    // Projection orphan sweep: Scan both tables; DeleteItem only when the
+    // sweep applies (see projectionOrphanSweepApply above).
+    this.agentConfigTable.grantReadData(reconcileAppsMetaScheduledFunction);
+    reconcileAppsMetaScheduledFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan"],
+        resources: [toolsTableArn],
+      }),
+    );
+    if (projectionOrphanSweepApply) {
+      reconcileAppsMetaScheduledFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:DeleteItem"],
+          resources: [this.agentConfigTable.tableArn, toolsTableArn],
+        }),
+      );
+    }
 
     // Run-count metrics (publishAppsMetaReconcilerMetrics). PutMetricData has
     // no resource-level scoping, so Resource must be "*"; the
