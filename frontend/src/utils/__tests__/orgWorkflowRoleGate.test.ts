@@ -7,6 +7,7 @@ import {
   canRunOrgLevelWorkflow,
   isOrgLevelWorkflow,
   ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE,
+  ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE,
 } from "../orgWorkflowRoleGate";
 
 describe("canRunOrgLevelWorkflow", () => {
@@ -61,6 +62,17 @@ describe("ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE", () => {
   it("is the agreed tooltip text", () => {
     expect(ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE).toBe(
       "Organisation-level workflows can be run by architects and admins",
+    );
+  });
+});
+
+describe("ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE", () => {
+  it("is the agreed tooltip text, distinct from the run message", () => {
+    expect(ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE).toBe(
+      "Organisation-level workflows can be unpublished by architects and admins",
+    );
+    expect(ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE).not.toBe(
+      ORG_LEVEL_WORKFLOW_ACTION_DISABLED_MESSAGE,
     );
   });
 });

@@ -1733,6 +1733,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "AgenticAIApiResumeExecutionResolver38379257.",
   },
   {
+    logicalId: "Mutation.unpublishWorkflow",
+    justification:
+      "Board task 420080db: unpublishWorkflow mutation — see " +
+      "ADDITION_ALLOWLIST entry AgenticAIApiUnpublishWorkflowResolver5FB2CB86.",
+  },
+  {
     logicalId: "Mutation.setEvalSamplingConfig",
     justification:
       "Decision d36fbbf7: eval-sampling AppSync wiring — see " +
@@ -2275,6 +2281,20 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "StepRunner resume resolver — Mutation.resumeExecution on the " +
       "existing ExecutionLambdaDataSource (backend-stack.ts:3011); adds " +
       "workflow-resume capability, no existing resource changes.",
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // Board task 420080db — unpublishWorkflow (1 addition).
+  // ═══════════════════════════════════════════════════════════════════════
+  {
+    logicalId: "AgenticAIApiUnpublishWorkflowResolver5FB2CB86",
+    justification:
+      "Board task 420080db: Mutation.unpublishWorkflow on the existing " +
+      "WorkflowLambdaDataSource (same wiring as publishWorkflow); moves a " +
+      "PUBLISHED workflow back to DRAFT so deleteWorkflow can remove it. " +
+      "No new data source, function, role or grant: the workflow resolver " +
+      "already has read/write on the workflows and apps tables and the " +
+      "ledger PutItem.",
   },
 
   // ═══════════════════════════════════════════════════════════════════════

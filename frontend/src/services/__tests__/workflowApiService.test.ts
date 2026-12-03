@@ -129,6 +129,27 @@ describe('workflowApiService', () => {
     });
   });
 
+  describe('unpublishWorkflow', () => {
+    it('calls mutate with workflowId and returns the DRAFT workflow', async () => {
+      const mockDraft = { workflowId: 'wf-1', status: 'DRAFT', version: 5 };
+      (serverService.mutate as jest.Mock).mockResolvedValue({ unpublishWorkflow: mockDraft });
+
+      const result = await workflowApiService.unpublishWorkflow('wf-1');
+
+      expect(serverService.mutate).toHaveBeenCalledWith(
+        expect.stringContaining('unpublishWorkflow'),
+        { workflowId: 'wf-1' }
+      );
+      expect(result).toEqual(mockDraft);
+    });
+
+    it('propagates the server refusal (for example a published app binding)', async () => {
+      (serverService.mutate as jest.Mock).mockRejectedValue(new Error('bound to app app-1, which is PUBLISHED'));
+
+      await expect(workflowApiService.unpublishWorkflow('wf-1')).rejects.toThrow(/PUBLISHED/);
+    });
+  });
+
   describe('updateWorkflowConfiguration', () => {
     it('calls mutate with workflowId, configuration, and version', async () => {
       const config = JSON.stringify({ integrations: { slack: {} } });

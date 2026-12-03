@@ -12,6 +12,7 @@ import { ExecutionOverlay } from './ExecutionOverlay';
 import { ExecutionHistoryPanel } from './ExecutionHistoryPanel';
 import { RunWorkflowDialog } from './RunWorkflowDialog';
 import { Button } from './ui/button';
+import { Tooltip, TooltipTrigger, TooltipContent } from './ui/tooltip';
 import type { WorkflowNode, WorkflowEdge, EdgeCondition, ValidationResult } from '../types/workflow';
 import { validateWorkflow, serializeWorkflow, deserializeWorkflow, applyConditionStyle, clearConditionStyle } from '../services/workflowService';
 import { workflowApiService } from '../services/workflowApiService';
@@ -20,7 +21,11 @@ import { agentConfigService, type AgentConfig } from '../services/agentConfigSer
 import { useWorkflowPersistence } from '../hooks/useWorkflowPersistence';
 import { useExecutionSubscription } from '../hooks/useExecutionSubscription';
 import { useOrganization } from '../contexts/OrganizationContext';
-import { canRunOrgLevelWorkflow, isOrgLevelWorkflow } from '../utils/orgWorkflowRoleGate';
+import {
+  canRunOrgLevelWorkflow,
+  isOrgLevelWorkflow,
+  ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE,
+} from '../utils/orgWorkflowRoleGate';
 import { mapExecutionToNodeStatus } from '../services/mapExecutionToNodeStatus';
 import { workflowAutosaveStorageKey } from '../utils/userScopedStorage';
 
@@ -56,6 +61,7 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
   const [publishError, setPublishError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isPublishing, setIsPublishing] = useState(false);
+  const [isUnpublishing, setIsUnpublishing] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
   // Owning app of the open workflow. Null for a canvas-created or org-level
@@ -527,6 +533,32 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
   }, [workflowId]);
 
   /**
+   * Retire the current workflow: move it back to DRAFT, which disables Run and
+   * re-enables Publish. The server refuses while a PUBLISHED app is bound to
+   * the workflow; that message is surfaced as is.
+   */
+  const handleUnpublish = useCallback(async () => {
+    if (!workflowId) return;
+    setPublishError(null);
+    setIsUnpublishing(true);
+    try {
+      const unpublished = await workflowApiService.unpublishWorkflow(workflowId);
+      // The mutation bumps the version; keep the autosave in step with it.
+      if (unpublished && typeof unpublished.version === 'number') {
+        versionRef.current = unpublished.version;
+      }
+      setWorkflowStatus(unpublished?.status === 'PUBLISHED' ? 'PUBLISHED' : 'DRAFT');
+      toast.success('Workflow unpublished');
+    } catch (error: any) {
+      const message = error?.message || 'Failed to unpublish workflow';
+      setPublishError(message);
+      toast.error('Failed to unpublish workflow', { description: message });
+    } finally {
+      setIsUnpublishing(false);
+    }
+  }, [workflowId]);
+
+  /**
    * Start an execution for the published workflow and hand the returned
    * executionId to the progress subscription so node badges go live.
    */
@@ -611,6 +643,38 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
         ? 'Saved'
         : null;
 
+  // Unpublish sits beside Publish while the workflow is PUBLISHED. On an
+  // organisation-level workflow it needs registry update permission; for other
+  // roles it stays visible but disabled, with the reason in a tooltip.
+  const unpublishButton = (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={handleUnpublish}
+      disabled={isUnpublishing || orgLevelActionsDisabled}
+      className="disabled:cursor-not-allowed"
+      title={
+        orgLevelActionsDisabled
+          ? undefined
+          : 'Move this workflow back to draft so it can be edited or deleted'
+      }
+    >
+      Unpublish
+    </Button>
+  );
+  const unpublishControl =
+    workflowStatus !== 'PUBLISHED' ? null : orgLevelActionsDisabled ? (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span>{unpublishButton}</span>
+        </TooltipTrigger>
+        <TooltipContent>{ORG_LEVEL_WORKFLOW_UNPUBLISH_DISABLED_MESSAGE}</TooltipContent>
+      </Tooltip>
+    ) : (
+      unpublishButton
+    );
+
   return (
     <ReactFlowProvider>
       <div className="flex flex-col h-full bg-background">
@@ -653,6 +717,8 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
           >
             {workflowStatus === 'PUBLISHED' ? 'Published' : 'Publish'}
           </Button>
+
+          {unpublishControl}
 
           <Button
             type="button"

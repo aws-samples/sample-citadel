@@ -98,6 +98,7 @@ jest.mock('@/services/workflowApiService', () => ({
     getWorkflow: jest.fn(),
     listWorkflows: jest.fn(),
     publishWorkflow: jest.fn(),
+    unpublishWorkflow: jest.fn(),
   },
 }));
 
@@ -451,6 +452,89 @@ describe('AppDetailView — workflow Publish action', () => {
     expect(screen.getByText('Draft — publish to enable Run')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /run test workflow/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /publish test workflow/i })).not.toBeDisabled();
+  });
+});
+
+describe('AppDetailView — workflow Unpublish action', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    tabsOnValueChange = null;
+    progressSubscriptions = [];
+    (appApiService.getApp as jest.Mock).mockResolvedValue(mockApp);
+    (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue(publishedWorkflow);
+    (executionApiService.listExecutions as jest.Mock).mockResolvedValue({ items: [] });
+    (serverService.subscribe as jest.Mock).mockReturnValue(jest.fn());
+  });
+
+  const openWorkflowsTab = async () => {
+    render(<AppDetailView {...defaultProps} />);
+    await waitFor(() => expect(screen.getByText('Test App')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Workflows'));
+    await waitFor(() => expect(screen.getByText('Test Workflow')).toBeInTheDocument());
+  };
+
+  it('shows Unpublish on a PUBLISHED card', async () => {
+    await openWorkflowsTab();
+
+    expect(screen.getByRole('button', { name: /unpublish workflow test workflow/i })).not.toBeDisabled();
+  });
+
+  it('does not show Unpublish on a DRAFT card', async () => {
+    (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue(draftWorkflow);
+
+    await openWorkflowsTab();
+
+    expect(screen.queryByRole('button', { name: /unpublish workflow test workflow/i })).not.toBeInTheDocument();
+  });
+
+  it('returns the card to DRAFT after a successful unpublish: Run is disabled and Publish is offered', async () => {
+    (workflowApiService.unpublishWorkflow as jest.Mock).mockResolvedValue({
+      workflowId: 'wf-1',
+      status: 'DRAFT',
+    });
+
+    await openWorkflowsTab();
+    expect(screen.getByRole('button', { name: /run test workflow/i })).not.toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: /unpublish workflow test workflow/i }));
+
+    await waitFor(() => {
+      expect(workflowApiService.unpublishWorkflow).toHaveBeenCalledWith('wf-1');
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: /publish test workflow/i })).not.toBeDisabled());
+    expect(screen.getByRole('button', { name: /run test workflow/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /unpublish workflow test workflow/i })).not.toBeInTheDocument();
+    expect(toast.success).toHaveBeenCalledWith('Workflow unpublished');
+  });
+
+  it('toasts the server refusal and keeps the card PUBLISHED when unpublish fails', async () => {
+    (workflowApiService.unpublishWorkflow as jest.Mock).mockRejectedValue(
+      new Error('Cannot unpublish workflow wf-1: it is bound to app app-123, which is PUBLISHED.'),
+    );
+
+    await openWorkflowsTab();
+
+    fireEvent.click(screen.getByRole('button', { name: /unpublish workflow test workflow/i }));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('Failed to unpublish workflow', {
+        description: 'Cannot unpublish workflow wf-1: it is bound to app app-123, which is PUBLISHED.',
+      });
+    });
+    expect(screen.getByRole('button', { name: /run test workflow/i })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: /unpublish workflow test workflow/i })).not.toBeDisabled();
+  });
+
+  it('disables Unpublish, with the reason, while the app itself is PUBLISHED', async () => {
+    (appApiService.getApp as jest.Mock).mockResolvedValue({ ...mockApp, status: 'PUBLISHED' });
+
+    await openWorkflowsTab();
+
+    const button = screen.getByRole('button', { name: /unpublish workflow test workflow/i });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('title', expect.stringMatching(/unpublish the app first/i));
+    fireEvent.click(button);
+    expect(workflowApiService.unpublishWorkflow).not.toHaveBeenCalled();
   });
 });
 

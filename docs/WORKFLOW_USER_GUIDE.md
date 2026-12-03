@@ -110,7 +110,7 @@ Open the canvas at Agentic Studio → Create Agent Blueprints. Drag agents onto 
 
 Autosave persists the canvas to the server continuously — you do not need to press Save to keep your edits. Save is specifically the save-to-catalog action.
 
-The run-controls bar carries Publish, which moves the workflow `DRAFT` → `PUBLISHED` and unlocks Run, and History, which shows past executions of the workflow.
+The run-controls bar carries Publish, which moves the workflow `DRAFT` → `PUBLISHED` and unlocks Run, and History, which shows past executions of the workflow. While the workflow is `PUBLISHED`, Unpublish appears beside Publish and moves it back to `DRAFT`; see [Unpublishing a workflow](#unpublishing-a-workflow).
 
 ### Node configuration
 
@@ -146,10 +146,21 @@ Open an app from the Agent Apps page to reach its detail view.
 - Each workflow card offers:
   - Run — gated on the workflow being `PUBLISHED`.
   - Publish — shown for `DRAFT` workflows; server-side validation errors (disconnected nodes, cycles, missing or `placeholder-` agent references) are surfaced as a toast if publishing fails (the canvas shows the same errors inline).
+  - Unpublish workflow — shown for `PUBLISHED` workflows; moves the workflow back to `DRAFT`. It is disabled while the app itself is `PUBLISHED` (see [Unpublishing a workflow](#unpublishing-a-workflow)).
   - Open — a deep link to the canvas at `/agentic-studio/workflows/:id`.
 - A live run indicator (Pending / Running / Completed / Failed) updates via the `onWorkflowProgress` subscription while a run is in flight.
 
 You can publish a workflow either from its app card here or from the canvas run-controls bar — both paths run the same server validation.
+
+### Unpublishing a workflow
+
+Unpublish moves a `PUBLISHED` workflow back to `DRAFT`, which disables Run and lets you edit or delete it (`deleteWorkflow` refuses a `PUBLISHED` workflow). Use it from the canvas run-controls bar or from the workflow card on the app's Workflows tab. It uses the `unpublishWorkflow(workflowId)` mutation.
+
+- **A published app blocks it.** If the workflow is still bound to an app whose status is `PUBLISHED`, the server refuses with a message naming the app. Unpublish the app first, or unbind the workflow, then retry. The app card's Unpublish workflow button is disabled in that case, with a hint.
+- **Who can do it.** The same people who can publish: the app's editor role for an app-bound workflow, and registry update permission (architect or admin) for an organisation-level workflow. For other roles the canvas shows Unpublish disabled, with the tooltip "Organisation-level workflows can be unpublished by architects and admins". The server enforces both rules whatever the UI shows.
+- **Repeat calls are harmless.** Unpublishing a workflow that is already `DRAFT` returns it unchanged and writes nothing.
+- **Audit trail.** Each unpublish emits a `workflow.unpublished` event and writes a `permit` row with scope `workflow-unpublish` to the governance ledger, next to the `workflow-publish-approval` row that publishing writes. If the ledger write fails, the call fails after the workflow is already `DRAFT`; retrying is a no-op, so check the workflow status before retrying.
+- **Version.** The workflow's `version` increases by one, as it does on publish.
 
 ### Publishing the app
 
@@ -297,6 +308,7 @@ The workflow execution path follows least privilege:
 | Symptom | Cause | Fix |
 |---------|-------|-----|
 | Run is disabled on a workflow card or the canvas | The workflow is `DRAFT` — `startExecution` requires `PUBLISHED` | Publish from the app card or the canvas run-controls bar |
+| Unpublish fails with "bound to app ..., which is PUBLISHED" | The workflow belongs to an app that is currently `PUBLISHED` and serving it | Unpublish the app first, or unbind the workflow from the app, then unpublish the workflow |
 | Publish fails citing an agent reference | A node's `agentId` does not exist — commonly a leftover `placeholder-` agent from a template blueprint | Remap the placeholder slots to real agents (the import dialog does this at import time; otherwise edit the nodes on the canvas) |
 | Importing a blueprint fails with "Only published blueprints can be imported" | The blueprint is `DRAFT` — the server enforces `PUBLISHED` at import time (the catalog itself lists blueprints regardless of status) | Publish the blueprint (canvas Save publishes automatically) |
 | A model or prompt override did not take effect | The value exceeded its cap (256 characters for `modelOverride`; `WORKER_MAX_PROMPT_ADDITION_CHARS`, default 4,000, for `systemPromptAddition`), so the worker skipped it with a warning | Shorten the value, or raise `WORKER_MAX_PROMPT_ADDITION_CHARS` for prompt additions |

@@ -2341,7 +2341,8 @@ export class BackendStack extends cdk.Stack {
           ROLE_GATE_PARAMETER: roleGateParameterName,
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
-          // publishWorkflow writes a 'workflow-publish-approval' ledger row.
+          // publishWorkflow writes a 'workflow-publish-approval' ledger row and
+          // unpublishWorkflow a 'workflow-unpublish' row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
           // Node modelOverride is checked against the enabled model catalog
           // on save and publish (utils/model-catalog.ts).
@@ -4135,6 +4136,13 @@ $util.toJson($ctx.result)`);
     workflowLambdaDataSource.createResolver("PublishWorkflowResolver", {
       typeName: "Mutation",
       fieldName: "publishWorkflow",
+      requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+      responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+    });
+
+    workflowLambdaDataSource.createResolver("UnpublishWorkflowResolver", {
+      typeName: "Mutation",
+      fieldName: "unpublishWorkflow",
       requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
       responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
     });

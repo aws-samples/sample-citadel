@@ -195,9 +195,8 @@ describe("AgentBlueprints org-level role gate", () => {
         expect(
           screen.getByRole("button", { name: /run workflow/i }),
         ).toBeDisabled();
-        expect(screen.getByTestId("tooltip-content")).toHaveTextContent(
-          MESSAGE,
-        );
+        // Unpublish adds a second tooltip, so pick the Run one by its text.
+        expect(screen.getByText(MESSAGE)).toBeInTheDocument();
       },
     );
 

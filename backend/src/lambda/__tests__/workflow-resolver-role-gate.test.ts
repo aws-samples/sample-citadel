@@ -108,6 +108,7 @@ describe("workflow-resolver role gate", () => {
   test.each([
     ["deleteWorkflow", { workflowId: "wf-1" }, "delete"],
     ["publishWorkflow", { workflowId: "wf-1" }, "publish"],
+    ["unpublishWorkflow", { workflowId: "wf-1" }, "publish"],
     [
       "updateWorkflowConfiguration",
       { workflowId: "wf-1", configuration: "{}", version: 1 },

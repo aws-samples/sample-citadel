@@ -182,11 +182,12 @@ The agent subprocess has its AWS credentials scrubbed. The parent therefore load
 
 ### Human approval and intake audit rows
 
-Four resolver paths write a write-once ledger row with `backend/src/utils/governance-ledger-writer.ts` (`writeAuditRow`). The row uses the same attribute names as the Python finding (`findingId`, `workflowId`, `timestamp`, `decision` of `permit` or `deny`, `requesting_agent`, `target_agent`, `reason`, `scope_evaluated`, `orgId`). A failed write raises `LedgerWriteError` and fails the mutation, after the mutation itself has succeeded. The `scope_evaluated` values are:
+Five resolver paths write a write-once ledger row with `backend/src/utils/governance-ledger-writer.ts` (`writeAuditRow`). The row uses the same attribute names as the Python finding (`findingId`, `workflowId`, `timestamp`, `decision` of `permit` or `deny`, `requesting_agent`, `target_agent`, `reason`, `scope_evaluated`, `orgId`). A failed write raises `LedgerWriteError` and fails the mutation, after the mutation itself has succeeded. The `scope_evaluated` values are:
 
 - `registry-approval`: an admin approved or rejected an app (`registry-agent-record-resolver.ts`) or a tool (`tool-config-resolver.ts`). `permit` is APPROVED and `deny` is REJECTED.
 - `app-publish-approval`: `publishApp` published an app (`app-publish-handler.ts`). The row is always `permit`.
 - `workflow-publish-approval`: `publishWorkflow` published a workflow (`workflow-resolver.ts`). The row is always `permit`.
+- `workflow-unpublish`: `unpublishWorkflow` moved a published workflow back to draft (`workflow-resolver.ts`). The row is always `permit`.
 - `intake-privileged-mutation`: one of `intakeActivateProjectAgents`, `intakeCreateApp`, `intakeCreateBlueprint` or `intakeImportBlueprintToApp` completed (`intake-orchestration-resolver.ts`). `requesting_agent` is `intake` and `workflowId` is the intake session id.
 
 ## 7. Known fail-open behaviours

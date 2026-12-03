@@ -2812,4 +2812,266 @@ describe("workflow-resolver", () => {
       expect(result).toHaveLength(2);
     });
   });
+  // ─── unpublishWorkflow ─────────────────────────────────────────
+
+  describe("unpublishWorkflow", () => {
+    // The table names are read from the environment when the module loads,
+    // before this suite sets them, so the reads are told apart by key shape.
+    let workflowRow: Record<string, unknown> | undefined;
+    let appRow: Record<string, unknown> | undefined;
+    let appReadError: Error | undefined;
+
+    function seedWorkflow(extra: Record<string, unknown> = {}) {
+      workflowRow = {
+        workflowId: "wf-1",
+        orgId: "org-1",
+        status: "PUBLISHED",
+        version: 4,
+        ...extra,
+      };
+      installReads();
+    }
+
+    function seedApp(item: Record<string, unknown> | undefined) {
+      appRow = item ? { appId: "app-1", orgId: "org-1", ...item } : undefined;
+      installReads();
+    }
+
+    function installReads() {
+      ddbMock.on(GetCommand).callsFake((input) => {
+        if ("workflowId" in input.Key) {
+          return workflowRow ? { Item: workflowRow } : {};
+        }
+        if (appReadError) throw appReadError;
+        return appRow ? { Item: appRow } : {};
+      });
+    }
+
+    function appReads() {
+      return ddbMock
+        .commandCalls(GetCommand)
+        .filter((c) => "appId" in c.args[0].input.Key);
+    }
+
+    beforeEach(() => {
+      workflowRow = undefined;
+      appRow = undefined;
+      appReadError = undefined;
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "DRAFT",
+          version: 5,
+        },
+      });
+    });
+
+    test("moves a PUBLISHED workflow back to DRAFT and bumps the version", async () => {
+      seedWorkflow();
+
+      const result = await invoke(
+        makeEvent("unpublishWorkflow", { workflowId: "wf-1" }),
+      );
+
+      expect(result).toMatchObject({ workflowId: "wf-1", status: "DRAFT" });
+      const updates = ddbMock.commandCalls(UpdateCommand);
+      expect(updates).toHaveLength(1);
+      const input = updates[0].args[0].input;
+      expect(input.Key).toEqual({ workflowId: "wf-1" });
+      expect(input.ExpressionAttributeValues).toMatchObject({
+        ":status": "DRAFT",
+        ":nextVersion": 5,
+      });
+    });
+
+    test("the status write is conditional on the workflow still being PUBLISHED", async () => {
+      seedWorkflow();
+
+      await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ConditionExpression).toContain("#status = :published");
+      expect(input.ExpressionAttributeValues).toMatchObject({
+        ":published": "PUBLISHED",
+      });
+    });
+
+    test("turns a concurrent status change into a conflict error", async () => {
+      seedWorkflow();
+      const err = new Error("conditional check failed");
+      err.name = "ConditionalCheckFailedException";
+      ddbMock.on(UpdateCommand).rejects(err);
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/modified concurrently/i);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("throws when the workflow does not exist", async () => {
+      workflowRow = undefined;
+      installReads();
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow("Workflow not found");
+    });
+
+    test("refuses a workflow in another organisation without writing", async () => {
+      seedWorkflow({ orgId: "org-2" });
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/access denied/i);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("is a no-op for a workflow that is already DRAFT: no write, no event, no ledger row", async () => {
+      seedWorkflow({ status: "DRAFT" });
+
+      const result = await invoke(
+        makeEvent("unpublishWorkflow", { workflowId: "wf-1" }),
+      );
+
+      expect(result).toMatchObject({ workflowId: "wf-1", status: "DRAFT" });
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("refuses while the workflow is bound to a PUBLISHED app, and names the app", async () => {
+      seedWorkflow({ appId: "app-1" });
+      seedApp({ status: "PUBLISHED", workflowIds: ["wf-1"] });
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/bound to app app-1.*PUBLISHED/s);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("the refusal tells the caller how to proceed", async () => {
+      seedWorkflow({ appId: "app-1" });
+      seedApp({ status: "PUBLISHED", workflowIds: ["wf-1"] });
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/unpublish the app first/i);
+    });
+
+    test("reads the app row with a consistent read", async () => {
+      seedWorkflow({ appId: "app-1" });
+      seedApp({ status: "DRAFT", workflowIds: ["wf-1"] });
+
+      await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+      const reads = appReads();
+      expect(reads).toHaveLength(1);
+      expect(reads[0].args[0].input.Key).toEqual({ appId: "app-1" });
+      expect(reads[0].args[0].input.ConsistentRead).toBe(true);
+    });
+
+    test.each(["DRAFT", "PENDING_APPROVAL", "APPROVED"])(
+      "allows unpublishing when the bound app is %s",
+      async (appStatus) => {
+        seedWorkflow({ appId: "app-1" });
+        seedApp({ status: appStatus, workflowIds: ["wf-1"] });
+
+        await expect(
+          invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+        ).resolves.toMatchObject({ status: "DRAFT" });
+        expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      },
+    );
+
+    test("allows unpublishing when the app row is gone (dangling appId)", async () => {
+      seedWorkflow({ appId: "app-1" });
+      seedApp(undefined);
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).resolves.toMatchObject({ status: "DRAFT" });
+    });
+
+    test("does not read the apps table for an org-level workflow", async () => {
+      seedWorkflow();
+
+      await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+      const reads = appReads();
+      expect(reads).toHaveLength(0);
+    });
+
+    test("fails closed when the app read fails", async () => {
+      seedWorkflow({ appId: "app-1" });
+      appReadError = new Error("ddb unavailable");
+
+      await expect(
+        invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow("ddb unavailable");
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    });
+
+    test("emits workflow.unpublished on the workflow event source", async () => {
+      seedWorkflow();
+
+      await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+      const ebCalls = ebMock.commandCalls(PutEventsCommand);
+      expect(ebCalls).toHaveLength(1);
+      const entry = ebCalls[0].args[0].input.Entries![0];
+      expect(entry.Source).toBe("citadel.workflows");
+      expect(entry.DetailType).toBe("workflow.unpublished");
+      expect(JSON.parse(entry.Detail as string)).toMatchObject({
+        workflowId: "wf-1",
+        orgId: "org-1",
+        userId: "user-123",
+      });
+    });
+
+    describe("ledger audit row (workflow-unpublish)", () => {
+      test("a successful unpublish writes a permit row for the workflow's org, decided by the caller", async () => {
+        seedWorkflow();
+
+        await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+        expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+        expect(mockWriteAuditRow).toHaveBeenCalledWith(
+          expect.objectContaining({
+            scope: "workflow-unpublish",
+            decision: "permit",
+            targetAgent: "wf-1",
+            orgId: "org-1",
+            decidedBy: "user-123",
+            workflowId: "wf-1",
+          }),
+        );
+      });
+
+      test("the row is written after the DRAFT status update", async () => {
+        seedWorkflow();
+        mockWriteAuditRow.mockImplementation(async () => {
+          expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(1);
+          return "finding-1";
+        });
+
+        await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+        expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      });
+
+      test("fails the mutation, with the ledger error, when the ledger write fails (fail-closed)", async () => {
+        seedWorkflow();
+        mockWriteAuditRow.mockRejectedValue(
+          new LedgerWriteError("ledger down"),
+        );
+
+        await expect(
+          invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" })),
+        ).rejects.toThrow(/ledger down/);
+      });
+    });
+  });
 });
