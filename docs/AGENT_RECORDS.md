@@ -151,6 +151,28 @@ Governed (subject to `REGISTRY_TRANSITIONS`):
   any status). Not deleted — retained for audit. Irreversible Archive
   endpoint.
 
+**Deleting an agent record.** `deleteAgentConfig` (admin or architect, in the
+record's organisation) removes the Registry record at any status, including
+`DEPRECATED`, `REJECTED` and incomplete or failed records. It refuses, with
+`success: false` and a message, and deletes nothing, when:
+
+- an app binding or a workflow node still references the agent (the message
+  lists the apps and workflows by name and id; nothing is unbound
+  automatically, because removing a binding is a content edit that demotes an
+  approved app);
+- the references cannot be checked in full (a read failed, or a table has more
+  than 50 pages);
+- an imported agent is still published to the AgentCore Gateway (unpublish it
+  first);
+- the `agent-delete` audit row cannot be written
+  ([GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md) section 6).
+
+When the guards pass, the audit row is written first, then the Registry record
+is deleted, then the agents-table projection row. A projection delete failure
+is reported in the message and does not undo the delete. The legacy
+(non-Registry) path applies the same organisation, role and kind checks but
+writes no audit row and runs no reference check.
+
 Transient / error (reported by the AgentCore Registry service directly; not
 targets of `updateResourceStatus`, so `REGISTRY_TRANSITIONS` does not model
 them):

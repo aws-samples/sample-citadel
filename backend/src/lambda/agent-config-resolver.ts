@@ -42,6 +42,15 @@ import {
   resolveEnforcementModeForOrgName,
 } from "../utils/governance-flag";
 import { publishEvent } from "../utils/events";
+import {
+  LedgerWriteError,
+  recordDeleteAudit,
+} from "../utils/governance-ledger-writer";
+import {
+  AgentReferrerLookupError,
+  describeReferrers,
+  findAgentReferrers,
+} from "../utils/agent-referrers";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
@@ -54,7 +63,7 @@ import {
   type TrustPathResult,
 } from "../utils/trust-path";
 import { emitMetrics } from "../utils/emf";
-import { resolveKind } from "../utils/citadel-kind";
+import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
 import {
   CloudWatchClient,
   PutMetricDataCommand,
@@ -406,7 +415,7 @@ export const handler = async (
               event.arguments.agentId as string,
               event,
             )
-          : await deleteAgentConfig(event.arguments.agentId as string);
+          : await deleteAgentConfig(event.arguments.agentId as string, event);
 
       case "publishAgentManifest":
         return registryEnabled
@@ -1609,6 +1618,42 @@ export async function updateAgentConfigRegistry(
 }
 
 /**
+ * Role check shared by both delete paths: admin, or the architect role
+ * (decision 31ee5b5d). Callers run it after the org gate so a cross-org
+ * caller never learns whether they merely lack the role.
+ */
+function assertMayDeleteAgent(agentId: string, event?: OrgScopedEvent): void {
+  if (
+    !isAdminFromEvent(event) &&
+    !hasRoleFromEvent(event, REQUIRED_WRITE_ROLE)
+  ) {
+    throw new Error(
+      `Access denied: requires ${REQUIRED_WRITE_ROLE} role to delete agent ${agentId}`,
+    );
+  }
+}
+
+/** True when the record's descriptor says it is published to the gateway. */
+function isGatewayPublished(record: {
+  customDescriptorContent?: string | null;
+}): boolean {
+  if (!record.customDescriptorContent) return false;
+  try {
+    const parsed: unknown = JSON.parse(record.customDescriptorContent);
+    const publication =
+      parsed && typeof parsed === "object"
+        ? (parsed as { gatewayPublication?: { status?: unknown } })
+            .gatewayPublication
+        : undefined;
+    return publication?.status === "published";
+  } catch {
+    // intentional-empty-catch: an unreadable descriptor carries no
+    // publication; the kind guard has already accepted the record.
+    return false;
+  }
+}
+
+/**
  * Registry-backed delete: deletes the resource from the Registry.
  * Returns success/failure object matching the existing shape.
  *
@@ -1620,6 +1665,19 @@ export async function updateAgentConfigRegistry(
  * 31ee5b5d), checked only after the org gate passes so a cross-org caller
  * never learns whether they merely lack the role. A record not found in the
  * Registry is treated as a normal delete failure (no gate to run).
+ *
+ * Refusals, each returned as `{success:false, message}` with nothing deleted:
+ *   - an imported agent still published to the gateway (unpublish first);
+ *   - an app binding or workflow node still references the agent. The
+ *     message lists the referrers. Nothing is unbound automatically, since
+ *     removing a binding is a content edit that demotes an approved app;
+ *   - the references cannot be checked in full (fail closed);
+ *   - the audit row cannot be written (fail closed).
+ *
+ * Order once the guards pass: audit row (agent-delete scope), Registry
+ * delete, then removal of the agents-table projection row. The projection
+ * delete is idempotent; a failure there is reported in the message, not
+ * thrown, because the Registry record is already gone.
  */
 export async function deleteAgentConfigRegistry(
   agentId: string,
@@ -1644,19 +1702,86 @@ export async function deleteAgentConfigRegistry(
       throw new Error(`Agent config not found: ${agentId}`);
     }
 
-    if (
-      !isAdminFromEvent(event) &&
-      !hasRoleFromEvent(event, REQUIRED_WRITE_ROLE)
-    ) {
-      throw new Error(
-        `Access denied: requires ${REQUIRED_WRITE_ROLE} role to delete agent ${agentId}`,
-      );
+    assertMayDeleteAgent(agentId, event);
+
+    if (isGatewayPublished(existing)) {
+      return {
+        success: false,
+        message: `Cannot delete agent ${agentId}: it is published to the AgentCore Gateway. Unpublish it from the gateway first.`,
+      };
+    }
+
+    let referrers;
+    try {
+      referrers = await findAgentReferrers({
+        agentId,
+        agentName: existing.name || undefined,
+        orgId: mapped.orgId,
+        docClient,
+        getAppRecord: (appId) => registryService.getResource("agent", appId),
+      });
+    } catch (err) {
+      if (!(err instanceof AgentReferrerLookupError)) throw err;
+      console.error("deleteAgentConfigRegistry: reference lookup failed", err);
+      return {
+        success: false,
+        message: `Cannot delete agent ${agentId}: references to it could not be checked (${err.message}). Nothing was deleted.`,
+      };
+    }
+    if (referrers.length > 0) {
+      return {
+        success: false,
+        message: `Cannot delete agent ${agentId}: it is still used by ${describeReferrers(referrers)}. Remove those references first; nothing was deleted.`,
+      };
+    }
+
+    // The audit row is written BEFORE the first destructive write and is
+    // fail-closed: a ledger failure aborts with nothing deleted. A record
+    // with no org of its own is filed under the caller's org.
+    const auditOrgId =
+      (typeof mapped.orgId === "string" && mapped.orgId) ||
+      (await extractOrgFromEvent(event)) ||
+      "";
+    try {
+      await recordDeleteAudit({
+        kind: "agent",
+        recordId: agentId,
+        orgId: auditOrgId,
+        actor: {
+          sub: extractUserIdFromEvent(event),
+          role: isAdminFromEvent(event) ? "admin" : REQUIRED_WRITE_ROLE,
+        },
+        cascade: { appReferrers: 0, workflowReferrers: 0 },
+        reason: `prior registry status ${existing.status}`,
+      });
+    } catch (err) {
+      if (!(err instanceof LedgerWriteError)) throw err;
+      console.error("deleteAgentConfigRegistry: audit row failed", err);
+      return {
+        success: false,
+        message: `Cannot delete agent ${agentId}: the audit record could not be written (${err.message}). Nothing was deleted.`,
+      };
     }
 
     await registryService.deleteResource("agent", agentId);
+
+    // The Registry record is gone. Remove the agents-table projection row
+    // explicitly instead of waiting for a DELETED sync event.
+    let projectionNote = "";
+    try {
+      await docClient.send(
+        new DeleteCommand({ TableName: AGENT_CONFIG_TABLE, Key: { agentId } }),
+      );
+    } catch (err) {
+      console.error(
+        "deleteAgentConfigRegistry: projection row delete failed",
+        err,
+      );
+      projectionNote = ` The agents-table row could not be removed (${err instanceof Error ? err.message : String(err)}); it is stale and can be deleted by hand.`;
+    }
     return {
       success: true,
-      message: `Agent config ${agentId} deleted successfully`,
+      message: `Agent config ${agentId} deleted successfully.${projectionNote}`,
     };
   } catch (error) {
     console.error("Error deleting agent config from Registry:", error);
@@ -2390,10 +2515,44 @@ async function updateAgentConfig(
   };
 }
 
+/**
+ * Legacy (non-Registry) delete. Gated like the Registry path (organisation,
+ * role, kind) so it is no weaker when REGISTRY_ENABLED is off. It writes no
+ * audit row and runs no reference check: it is kept for deployments without
+ * the Registry, and the stack sets REGISTRY_ENABLED=true.
+ */
 async function deleteAgentConfig(
   agentId: string,
+  event?: OrgScopedEvent,
 ): Promise<{ success: boolean; message?: string }> {
   try {
+    const found = await docClient.send(
+      new GetCommand({ TableName: AGENT_CONFIG_TABLE, Key: { agentId } }),
+    );
+    const row = found.Item;
+    if (!row) {
+      return {
+        success: false,
+        message: `Failed to delete agent config: Agent config not found: ${agentId}`,
+      };
+    }
+
+    await assertRowOrg(row, event);
+
+    // Kind guard (after the org gate). Rows written before kinds existed
+    // carry none and are agents; a row stamped app or tool is not.
+    const kind =
+      typeof row.citadelKind === "string"
+        ? row.citadelKind
+        : extractCitadelKind({
+            config: typeof row.config === "string" ? row.config : undefined,
+          });
+    if (kind !== undefined && kind !== "agent") {
+      throw new Error(`Agent config not found: ${agentId}`);
+    }
+
+    assertMayDeleteAgent(agentId, event);
+
     await docClient.send(
       new DeleteCommand({
         TableName: AGENT_CONFIG_TABLE,

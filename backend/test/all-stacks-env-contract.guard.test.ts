@@ -278,8 +278,15 @@ const EXCLUDED: Classified[] = [
   ...classify(
     "registry",
     "agent-import-resolver",
-    ["ADR_REOPEN_ATTEMPTS_TABLE", "PROJECTS_TABLE", "LIST_FROM_PROJECTION"],
-    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these.",
+    [
+      "ADR_REOPEN_ATTEMPTS_TABLE",
+      "PROJECTS_TABLE",
+      "LIST_FROM_PROJECTION",
+      "APPS_TABLE",
+      "WORKFLOWS_TABLE",
+      "GOVERNANCE_LEDGER_TABLE",
+    ],
+    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these (deleteAgentConfigRegistry's reference check and audit row included).",
     "import-resolver-siblings",
   ),
   ...classify(
