@@ -792,11 +792,11 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Likely causes.**
 
-- `server-fields-missing`: an app created before `createApp` and intake stamped the identity fields. The owner-run `backend/scripts/backfill-app-record-identity.ts` stamps these (dry-run first).
+- `server-fields-missing`: an app created before `createApp` and intake stamped the identity fields. The owner-run `backend/scripts/backfill-app-record-identity.ts` stamps these (dry-run first), including apps with one of the two fields already present.
 - `manifest-mismatch`: a forged or corrupted record. Treat it as a possible tenant-isolation event, do not stamp it, and escalate.
 - `Errors`: throttled or denied DynamoDB or registry calls, or a registry outage.
 
-**Remediation.** For `server-fields-missing`, run the backfill script's dry-run, review the planned set and its refusals, then apply it (see `backend/scripts/README.md`, section backfill-app-record-identity). Apps the backfill refuses (non-DRAFT apps) need their identity fields set by another route. For `Errors`, fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. The metric is published per run, so the alarm returns to OK after the next 6 hour period whose run has `refused` and `errors` at 0.
+**Remediation.** For `server-fields-missing`, run the backfill script's dry-run, review the planned set and its refusals, then apply it (see `backend/scripts/README.md`, section backfill-app-record-identity). An APPROVED app needs `--restore-approval` (the write resets approval and the script restores it); the dry-run plan shows `restoreApproval=submit+decide`. An organisation that differs only in letter case is handled with `--organizations-table`. Apps the backfill still refuses (an organisation conflict of more than letter case, or a status other than DRAFT or APPROVED) need an owner decision or another route. For `Errors`, fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. The metric is published per run, so the alarm returns to OK after the next 6 hour period whose run has `refused` and `errors` at 0.
 
 **Escalation.** Record the refused app ids and reason codes. The platform on-call engineer owns the backfill and error causes. A `manifest-mismatch` goes to the security owner before any record is changed.
 

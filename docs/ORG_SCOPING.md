@@ -240,6 +240,31 @@ mean the deletion path's `#META` cleanup failed but the user wants a
 tombstone rather than a silent disappearance. Operators inspect logs and
 clean up manually.
 
+### Apps the reconciler refuses (`server-fields-missing`)
+
+An app created before `createApp` and intake stamped the identity fields has
+`orgId` and `createdBy` only inside `manifest`. The owner-run
+`backend/scripts/backfill-app-record-identity.ts` copies them to the top level
+when the manifest and the `#META` row agree. Three details matter for
+organisation scoping:
+
+- The stamped `orgId` is the canonical organisation name from the organisations
+  table, the same value `custom:organization` carries. An organisation value that
+  differs only in letter case between the manifest and `#META` (`default` against
+  `Default`) is treated as equal, and the app's `manifest.orgId` is rewritten to
+  the canonical name in the same write, because the reconciler compares the
+  top-level `orgId` with `manifest.orgId` by exact string. A difference of more
+  than letter case is refused as a conflict and needs an owner decision; the
+  script never picks a side.
+- When only one top-level field is present, only the missing one is written.
+- A registry content update resets approval. An APPROVED app is written only with
+  `--restore-approval`, which re-submits and re-approves it and records any app it
+  could not re-approve in an evidence file (`--restore-from-evidence` retries
+  those).
+
+See the `backfill-app-record-identity` section of `backend/scripts/README.md` for
+flags and the plan output.
+
 ### Manual (one-shot CLI)
 
 Same logic, same classifications, but invoked from a developer machine:

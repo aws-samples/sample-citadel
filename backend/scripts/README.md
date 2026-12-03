@@ -74,43 +74,92 @@ identity only from those server-stamped fields, can mirror them (decision
 12fac259, option A). Apps created since `createApp`/intake started stamping the
 fields are skipped.
 
-Candidates are records with top-level `citadelKind: "app"` and neither
-top-level `orgId` nor `createdBy`. A candidate is stamped only when its
-manifest `orgId`/`createdBy` are present and equal the AppsTable `#META` row's.
-Otherwise it is **refused** (nothing written; the log shows the appId and a
-reason code, never the org or user values): a top-level `origin`, `invocation`
-or `governanceAttestation` marker; one of the two top-level fields present, or
-top-level values that differ from the manifest; manifest identity missing; no
-`#META` row; `#META` differing from the manifest; or the record or `#META` row
-changing between the scan and the write. Every other descriptor field is
-preserved. The planned set (appId, orgId, createdBy, registryStatus) is printed
-before any write, and the record and `#META` row are re-read and compared right
-before each write.
+Candidates are records with top-level `citadelKind: "app"` that lack top-level
+`orgId`, `createdBy` or both. A candidate is stamped only when its manifest
+`orgId`/`createdBy` are present and agree with the AppsTable `#META` row's (and
+with the organisations table, see below). Otherwise it is **refused** (nothing
+written; the log shows the appId, a reason code and a fixed description, never
+the org or user values): a top-level `origin`, `invocation` or
+`governanceAttestation` marker; a present top-level field that differs from the
+manifest; manifest identity missing; no `#META` row; `#META` differing from the
+manifest; an organisation that is not in the table or matches two names; or the
+record or `#META` row changing between the scan and the write. Every other
+descriptor field is preserved. The plan per app (what is written, or why it is
+refused) is printed before any write, and the record and `#META` row are re-read
+and the plan recomputed right before each write; any difference is refused as
+`changed-since-plan`.
 
-**Only DRAFT apps are stamped.** The registry can demote a non-DRAFT record to
-DRAFT on a content edit, and there is no status-preserving write path. As in
-`backfill-citadel-kind.ts` (reports non-DRAFT records, does not rewrite them) and
-`backfill-record-org.ts` (writes registry records only when DRAFT), a non-DRAFT
-app (or one with no status) is refused with reason `non-draft-status`: it is
-listed in the plan with its `registryStatus`, counted as refused (exit code 1),
-and left untouched. A record that leaves DRAFT between the scan and the write is
-refused as `changed-since-plan`. Such apps need their identity fields set by
-another route. A write that still changes a record's status is logged as
+**Organisation names and letter case.** Records and `#META` rows carry the
+organisation _name_ in `orgId` (decision 228b3cc8). Apps from before the
+server-side stamping can carry it in another case (manifest `default`, `#META`
+`Default`). An organisation difference that is only letter case counts as equal,
+and the stamped value is the canonical name from the organisations table
+(`--organizations-table` or `ORGANIZATIONS_TABLE`; organisation rows only). The
+reconciler compares the top-level `orgId` with `manifest.orgId` by exact string,
+so for such an app the same write also sets `manifest.orgId` to the canonical
+name (the plan line shows `manifestOrgId=default->Default`); every other manifest
+field is kept. Without the table, only exactly equal values are accepted and a
+case-only difference is refused (`organisations-table-required`). A difference of
+more than letter case (for example `default-org` against `Default`) is a real
+conflict: refused with `meta-differs-from-manifest` (or
+`top-level-differs-from-manifest`), and it needs an owner decision. `createdBy`
+is always compared exactly.
+
+**Partial identity.** When exactly one top-level field is present, only the
+missing one is written (`writes=createdBy` in the plan). The present field is
+never rewritten and must equal the manifest's value (the organisation: the
+canonical name), otherwise the app is refused.
+
+**Approval.** The registry can demote a non-DRAFT record to DRAFT on a content
+edit, and there is no status-preserving write path. Without `--restore-approval`
+a non-DRAFT app (or one with no status) is refused with `non-draft-status`: it is
+listed in the plan with its `registryStatus`, counted as refused (exit code 1)
+and left untouched. A write that still changes a DRAFT app's status is logged as
 `STATUS-CHANGED`.
 
+With `--restore-approval`, an **APPROVED** app is written and then re-approved,
+the same way `backfill-shared-org-marker.ts --restore-approval` does it: update,
+then (when the registry demoted it) `submitForApproval`, then decide APPROVED
+when still `PENDING_APPROVAL`, then a re-read that must show APPROVED, with the
+`--delay-ms` pacing between the calls. The decision reason records the prior
+APPROVED status. `PENDING_APPROVAL`, `REJECTED`, `DEPRECATED` and unknown
+statuses stay refused. A restoration that does not end APPROVED is counted as
+`needs-reapproval` (exit code 1) and logged by appId. Every `--apply
+--restore-approval` run writes an evidence file (`--evidence-out`, default
+`./backfill-app-record-identity.evidence.json`, gitignored) that lists those
+apps as `{ id, kind, priorStatus: "APPROVED" }`. A stamped record is skipped by a
+re-run, so the retry is a separate run:
+`--restore-from-evidence <file>` does not scan. For each entry with
+`priorStatus` APPROVED it checks that the record is an app with both top-level
+fields stamped and no import marker, then runs submit and decide for a DRAFT
+record (decide only for `PENDING_APPROVAL`). An already APPROVED app is a no-op;
+any other status is refused. Dry-run by default.
+
 ```bash
-# Dry-run (default): prints the planned set and counts, writes nothing
+# Dry-run (default): prints the plan per app and counts, writes nothing
 npx ts-node --project tsconfig.scripts.json scripts/backfill-app-record-identity.ts \
-  --registry-id <id> --apps-table <table> --region <region>
+  --registry-id <id> --apps-table <table> --organizations-table <table> \
+  --region <region> --restore-approval
 
 # Apply
 npx ts-node --project tsconfig.scripts.json scripts/backfill-app-record-identity.ts \
-  --registry-id <id> --apps-table <table> --region <region> --apply
+  --registry-id <id> --apps-table <table> --organizations-table <table> \
+  --region <region> --restore-approval --apply
+
+# Retry the approvals a run left outstanding
+npx ts-node --project tsconfig.scripts.json scripts/backfill-app-record-identity.ts \
+  --registry-id <id> --region <region> \
+  --restore-from-evidence ./backfill-app-record-identity.evidence.json --apply
 ```
 
-Flags: `--registry-id` (required), `--apps-table` (required), `--region` (or
-`AWS_REGION`), `--apply`, `--dry-run` (default), `--delay-ms` (default 250,
-between registry and DynamoDB calls). Exit code 1 when any record was refused or
+Flags: `--registry-id` (required), `--apps-table` (required unless
+`--restore-from-evidence`), `--organizations-table` (or `ORGANIZATIONS_TABLE`),
+`--region` (or `AWS_REGION`), `--apply`, `--dry-run` (default),
+`--restore-approval`, `--evidence-out`, `--restore-from-evidence`, `--delay-ms`
+(default 250, between registry and DynamoDB calls). The organisations table is
+read once at the start (a Scan of a table that holds one row per organisation
+plus its name reservations); a table that cannot be read stops the run before any
+write. Exit code 1 when any record was refused, any approval is outstanding or
 any error occurred. Re-running is safe: stamped records are skipped.
 
 ## sweep-kind-mismatches
