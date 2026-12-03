@@ -174,10 +174,10 @@ drift.
 ### Fabricator path
 
 The Python Fabricator (`arbiter/fabricator/index.py`) creates Registry agent
-records directly via boto3, bypassing the resolver. It threads `requested_by`
-and `org_id` from the SQS event through to `_write_app_meta_row`, which
-synchronously writes the AppsTable `#META` row using the same shape as the
-resolver's `upsertAppMeta`. Failures are swallowed (eventually consistent).
+records directly via boto3, bypassing the resolver. It stamps `org_id` from the
+SQS event on the record descriptor and writes no AppsTable `#META` row: a
+fabricated agent is an agent record, not an Agent App, and appears in the agent
+catalogue through registry-sync.
 
 ### Backfill (one-shot)
 
@@ -326,7 +326,7 @@ org-scoped gate denies. Two windows follow from this:
    - return 404 (not 403) on cross-org access for non-admins
 5. If the resource is created via a non-resolver path (Fabricator, scheduled
    job), thread `orgId` through that path the same way the Fabricator does
-   for `_write_app_meta_row`.
+   for the record descriptor.
 6. Decide whether the resource needs a read-side index. Only the apps path
    needed one because of Registry's lack of query support; DDB-backed
    resources can usually rely on an existing GSI.

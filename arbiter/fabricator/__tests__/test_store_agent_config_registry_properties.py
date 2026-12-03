@@ -535,34 +535,25 @@ class TestSchemaAsString:
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 Step 2: synchronous AppsTable #META mirror
+# Fabricated agents must NOT get an AppsTable #META row
 # ---------------------------------------------------------------------------
 
-class TestAppsTableMetaWrite:
-    """Phase 3 Step 2: AppsTable #META row written synchronously after
-    a Registry record is created.
+class TestNoAppsTableMetaWrite:
+    """A fabricated agent is a Registry record of kind agent, not an Agent App.
 
-    Purpose: listApps reads from AppsTable.OrgIndex (PK=orgId, SK=createdAt).
-    The resolver path already writes the #META row at createApp; the
-    fabricator path historically did not, so fabricated agents stayed
-    invisible to listApps until the reconciler ran. After this change the
-    fabricator mirrors every successful Registry create into AppsTable.
-
-    Eventually-consistent: any DDB write failure is logged and swallowed
-    inside _write_app_meta_row — Registry remains the source of truth.
-    The reconciler script still acts as the safety net.
+    AppsTable #META rows back the Agent Apps listing (listApps). Writing one for
+    a fabricated agent put the agent in that listing. Agents reach the agent
+    catalogue through registry-sync, so the fabricator writes nothing to
+    AppsTable (CIT-544).
     """
 
-    def test_apps_meta_write_called_after_create_succeeds(self):
-        """Successful Registry create triggers boto3 update_item with the
-        full #META row shape: TableName, Key={appId: record_id}, all 11
-        fields in UpdateExpression, sortId='METADATA'.
-        """
+    def test_create_path_writes_nothing_to_dynamodb(self):
         registry = _make_registry_mock(record_id="rec-abc12345")
         fake_ddb = MagicMock()
+        seen_clients: list[str] = []
 
         def _client_factory(name, *args, **kwargs):
-            assert name == "dynamodb", f"unexpected boto3.client({name!r})"
+            seen_clients.append(name)
             return fake_ddb
 
         with patch.dict(os.environ, {"APPS_TABLE": "fake-apps-table"}), \
@@ -578,108 +569,10 @@ class TestAppsTableMetaWrite:
             )
 
         assert result is True
-        assert fake_ddb.update_item.called, (
-            "expected _write_app_meta_row to call boto3.client('dynamodb').update_item"
-        )
-        kwargs = fake_ddb.update_item.call_args.kwargs
-
-        # 1) Target the right table and the right partition key.
-        assert kwargs["TableName"] == "fake-apps-table"
-        assert kwargs["Key"] == {"appId": {"S": "rec-abc12345"}}
-
-        # 2) UpdateExpression mentions all 11 attribute-name placeholders.
-        update_expr = kwargs["UpdateExpression"]
-        for placeholder in (
-            "#orgId", "#name", "#description", "#status",
-            "#workflowIds", "#routingConfig", "#createdBy",
-            "#createdAt", "#updatedAt", "#version", "#sortId",
-        ):
-            assert placeholder in update_expr, (
-                f"UpdateExpression missing {placeholder}: {update_expr!r}"
-            )
-
-        # 3) ExpressionAttributeValues carry the right shape and content.
-        values = kwargs["ExpressionAttributeValues"]
-        assert values[":orgId"] == {"S": "org-1"}
-        assert values[":name"] == {"S": "myagent"}
-        assert values[":description"] == {"S": "my desc"}
-        assert values[":status"] == {"S": "DRAFT"}
-        assert values[":workflowIds"] == {"L": []}
-        assert values[":routingConfig"] == {"S": ""}
-        assert values[":createdBy"] == {"S": "alice@example.com"}
-        assert values[":version"] == {"N": "1"}
-        # The sortId data-attribute marks this row as the METADATA row,
-        # matching backend/src/utils/apps-table-meta.ts APP_META_SORT_VALUE.
-        assert values[":sortId"] == {"S": "METADATA"}
-        # createdAt / updatedAt are ISO-8601 UTC strings ending in 'Z'.
-        assert values[":createdAt"]["S"].endswith("Z")
-        assert values[":updatedAt"]["S"].endswith("Z")
-
-    def test_apps_meta_write_failure_is_swallowed(self, caplog):
-        """When DynamoDB raises, store_agent_config_registry still returns
-        True (the Registry write is the source of truth) and the helper
-        logs a warning. The reconciler will recover the drift later.
-        """
-        import logging as _logging
-
-        registry = _make_registry_mock(record_id="rec-xyz")
-        fake_ddb = MagicMock()
-        fake_ddb.update_item.side_effect = RuntimeError("ddb explosion")
-
-        def _client_factory(name, *args, **kwargs):
-            assert name == "dynamodb"
-            return fake_ddb
-
-        with patch.dict(os.environ, {"APPS_TABLE": "fake-apps-table"}), \
-             patch("index._get_registry_client", return_value=registry), \
-             patch("index.boto3.client", side_effect=_client_factory), \
-             caplog.at_level(_logging.WARNING, logger="index"):
-            result = store_agent_config_registry(
-                file_name="/tmp/a.py",
-                agent_id="a",
-                llm_tool_schema={"type": "object", "properties": {}, "required": []},
-                agent_description="desc",
-                # org_id must be non-empty here: an empty org_id now makes
-                # _write_app_meta_row skip the write explicitly (finding
-                # 10a12ba4 — orgId is the OrgIndex GSI partition key, an
-                # empty value is a guaranteed ValidationException, not the
-                # transient DDB failure this test exercises).
-                org_id="org-1",
-            )
-
-        # Registry create + UpdateRegistryRecordStatus succeeded — return True.
-        assert result is True
-        assert fake_ddb.update_item.called
-        # And the failure was logged via the warning path.
-        warned = " ".join(
-            rec.message for rec in caplog.records
-            if rec.levelno >= _logging.WARNING
-        )
-        assert "_write_app_meta_row" in warned
-        assert "ddb explosion" in warned
-
-    def test_apps_meta_write_skipped_when_apps_table_env_unset(self):
-        """No APPS_TABLE env var → helper short-circuits without calling
-        boto3.client('dynamodb'). Confirms existing (pre-Phase-3) tests
-        in this module are unaffected by the new code path.
-        """
-        registry = _make_registry_mock(record_id="rec-noenv")
-        seen_clients: list[str] = []
-
-        def _client_factory(name, *args, **kwargs):
-            seen_clients.append(name)
-            return MagicMock()
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("APPS_TABLE", None)
-            with patch("index._get_registry_client", return_value=registry), \
-                 patch("index.boto3.client", side_effect=_client_factory):
-                result = store_agent_config_registry(
-                    file_name="/tmp/a.py",
-                    agent_id="a",
-                    llm_tool_schema={"type": "object", "properties": {}, "required": []},
-                    agent_description="desc",
-                )
-
-        assert result is True
+        registry.create_registry_record.assert_called_once()
         assert "dynamodb" not in seen_clients
+        assert not fake_ddb.update_item.called
+        assert not fake_ddb.put_item.called
+
+    def test_fabricator_no_longer_defines_the_meta_row_writer(self):
+        assert not hasattr(index, "_write_app_meta_row")
