@@ -2593,17 +2593,27 @@ export function validateImportInvokeIdentity(
   const invocation = isPlainObject(root.invocation)
     ? root.invocation
     : undefined;
-  const protocol = invocation?.protocol;
-  const target = invocation?.target;
+  // Normalised once, here: the protocol, target and every claim the rules
+  // compare are read trimmed, as the invoke role already was, so a padded
+  // value cannot slip past a comparison that a trimmed one would fail.
+  const protocol = trimmedWhenString(invocation?.protocol);
+  const rawTarget = invocation?.target;
   if (
     !invocation ||
     !isImportInvokeProtocol(protocol) ||
-    typeof target !== "string" ||
-    target.trim() === ""
+    typeof rawTarget !== "string" ||
+    rawTarget.trim() === ""
   ) {
     return { valid: true, errors: [], platformTargetApproved: false };
   }
-  const origin = isPlainObject(root.origin) ? root.origin : undefined;
+  const target = rawTarget.trim();
+  const rawOrigin = isPlainObject(root.origin) ? root.origin : undefined;
+  const origin = rawOrigin && {
+    ...rawOrigin,
+    sourceArn: trimmedWhenString(rawOrigin.sourceArn),
+    account: trimmedWhenString(rawOrigin.account),
+    region: trimmedWhenString(rawOrigin.region),
+  };
   // The flat invocationRoleArn wins over a nested roleArn, the same order
   // importAgent stamps them onto the persisted block.
   const verdict = evaluateImportInvokeIdentity({
@@ -2626,6 +2636,11 @@ export function validateImportInvokeIdentity(
     errors: verdict.errors,
     platformTargetApproved: verdict.platformApproved,
   };
+}
+
+/** The trimmed string; any other value unchanged. */
+function trimmedWhenString(value: unknown): unknown {
+  return typeof value === "string" ? value.trim() : value;
 }
 
 /** The trimmed string, or undefined when not a non-blank string. */
