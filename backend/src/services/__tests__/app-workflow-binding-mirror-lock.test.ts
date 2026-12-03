@@ -175,6 +175,37 @@ describe("mirrorToRegistry per-app lock", () => {
     expect(table.get(LOCK_KEY)?.ownerToken).toBe("other-writer");
   });
 
+  it("waits for a held lock for 4 attempts and at most 1.4 s, not the resolver's 7 attempts and 7 s", async () => {
+    // The mirror is best-effort (the 6-hourly reconciler repairs drift) and
+    // runs inside a bind request that already committed its DynamoDB write,
+    // so it must not keep that request waiting as long as a manifest writer.
+    table.seed({
+      appId: LOCK_KEY,
+      sortId: "LOCK",
+      ownerToken: "other-writer",
+      expiresAtMs: Date.now() + 60_000,
+    });
+    const delays: number[] = [];
+    jest.spyOn(global, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      delays.push(ms ?? 0);
+      fn();
+      return 0 as unknown as NodeJS.Timeout;
+    }) as unknown as typeof setTimeout);
+    const reg = new FakeRegistry({ workflowIds: [], version: 1 }, table);
+
+    await bind(makeDeps(reg), APP_ID, WF_ID, { userId: "u1" });
+
+    expect(
+      table.log.filter((l) => l === `put:${LOCK_KEY}:denied`),
+    ).toHaveLength(4);
+    expect(delays).toHaveLength(3);
+    expect(delays.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(1400);
+    expect(reg.updateInputs).toHaveLength(0);
+  });
+
   it("releases the lock after every failed attempt and gives up after 3 without throwing", async () => {
     const reg = new FakeRegistry({ workflowIds: [], version: 1 }, table);
     reg.failWrites = true;

@@ -186,6 +186,20 @@ async function emitMetric(
 // Mirror to registry manifest with retry
 // ---------------------------------------------------------------------------
 
+/**
+ * How long the mirror waits for the app's manifest lock when the caller does
+ * not already hold it: 4 attempts with a 200 ms backoff base, so sleeps of
+ * 200 + 400 + 800 ms, 1.4 s at most (jitter only shortens it). A manifest
+ * writer in the resolver waits 7 attempts, about 7 s
+ * (utils/app-manifest-lock.ts). The mirror is best-effort and runs inside a
+ * bind request whose DynamoDB write has already committed, and the 6-hourly
+ * reconciler repairs a skipped mirror, so a long wait would only delay the
+ * response. The first sleep stays at 200 ms (not shorter) so a mirror still
+ * reads the manifest after a writer that held the lock briefly has finished.
+ */
+export const MIRROR_LOCK_MAX_ATTEMPTS = 4;
+export const MIRROR_LOCK_BACKOFF_BASE_MS = 200;
+
 async function mirrorToRegistry(
   deps: BindingServiceDeps,
   appId: string,
@@ -230,6 +244,10 @@ async function mirrorToRegistry(
             deps.appsTable,
             appId,
             mirrorUnderLock,
+            {
+              maxAttempts: MIRROR_LOCK_MAX_ATTEMPTS,
+              backoffBaseMs: MIRROR_LOCK_BACKOFF_BASE_MS,
+            },
           );
     } catch (err) {
       if (
