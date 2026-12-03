@@ -83,6 +83,10 @@ import {
 } from "../utils/project-access";
 import { isSystemOrg } from "../utils/org-constants";
 import {
+  createOrgMatcher,
+  listLiveOrganisationNames,
+} from "../utils/org-identity";
+import {
   isAdminFromEvent,
   extractOrgFromEvent,
   requireCallerOrg,
@@ -372,6 +376,38 @@ function getDocClient(): DynamoDBDocumentClient {
     _docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   }
   return _docClient;
+}
+
+/**
+ * A per-request comparison of organisation names that differ only by letter
+ * case (see utils/org-identity.ts). It reads the organisations table, at most
+ * once and only on a case-only difference. With no table configured it
+ * fails closed, like a failed read.
+ */
+function newOrgMatcher(): ReturnType<typeof createOrgMatcher> {
+  return createOrgMatcher(async () => {
+    const table = process.env.ORGANIZATIONS_TABLE;
+    if (!table) throw new Error("ORGANIZATIONS_TABLE is not configured");
+    return listLiveOrganisationNames(getDocClient(), table);
+  });
+}
+
+/**
+ * Whether an agent whose organisation is `agentOrgId` may be used by an app
+ * in `appOrgId`: the same organisation, or the explicit `ALL_ORGS` sentinel.
+ * The one place the two ids are compared; exact equality is the fast path and
+ * a case-only difference goes through `matchOrg`.
+ */
+async function agentOrgAllowed(
+  agentOrgId: string | undefined,
+  appOrgId: string,
+  matchOrg: ReturnType<typeof createOrgMatcher>,
+): Promise<boolean> {
+  return (
+    agentOrgId === appOrgId ||
+    isSystemOrg(agentOrgId) ||
+    (await matchOrg(agentOrgId, appOrgId))
+  );
 }
 
 /**
@@ -1144,10 +1180,11 @@ async function resolveAgentBindingNames(
     }
   }
 
+  const matchOrg = newOrgMatcher();
   for (const binding of bindings) {
     const entry = resolved.get(binding.agentId);
     if (!entry) continue;
-    const sameOrg = entry.orgId === appOrgId || isSystemOrg(entry.orgId);
+    const sameOrg = await agentOrgAllowed(entry.orgId, appOrgId, matchOrg);
     if (sameOrg && entry.name) {
       binding.name = entry.name;
     }
@@ -1272,7 +1309,10 @@ function readAppOrgId(record: RegistryRecord): string | undefined {
  *     a legacy row without an orgId all FAIL CLOSED;
  *   - be of kind `agent` (not an app or tool);
  *   - belong to the app's organisation or to the explicit `ALL_ORGS`
- *     system-shared sentinel. A record with no orgId is neither.
+ *     system-shared sentinel. A record with no orgId is neither. Ids that
+ *     differ only by letter case ("default" and "Default") count as one
+ *     organisation only when the organisations table proves it
+ *     (utils/org-identity.ts); the stored manifest is not rewritten.
  *
  * A legacy agent that lives only in the DynamoDB agents table has no Registry
  * record (finding 8304fa1b); it is checked against its row's orgId instead.
@@ -1294,8 +1334,9 @@ export async function assertAgentBindableToApp(
     });
     throw new Error("ValidationError: the app's organisation is unknown");
   }
-  const allowed = (agentOrgId: string | undefined): boolean =>
-    agentOrgId === appOrgId || isSystemOrg(agentOrgId);
+  const matchOrg = newOrgMatcher();
+  const allowed = (agentOrgId: string | undefined): Promise<boolean> =>
+    agentOrgAllowed(agentOrgId, appOrgId, matchOrg);
 
   const registry = getRegistryService();
   let agentRecord: RegistryRecord | null = null;
@@ -1323,7 +1364,7 @@ export async function assertAgentBindableToApp(
     if (resolveKind(agentRecord) !== "agent") {
       throw new Error("ValidationError: only agents can be bound to an app");
     }
-    if (!allowed(readRawManifestOrgId(agentRecord))) {
+    if (!(await allowed(readRawManifestOrgId(agentRecord)))) {
       console.warn("assertAgentBindableToApp: agent outside the app's org", {
         appId: appRecord.recordId,
         agentId,
@@ -1336,7 +1377,7 @@ export async function assertAgentBindableToApp(
   // No Registry record: only a legacy agents-table row can satisfy the bind.
   // getLegacyAgentRow rethrows SDK/IAM errors, so a failed read fails closed.
   const legacyRow = await getLegacyAgentRow(agentId);
-  if (!legacyRow || !allowed(legacyRow.orgId)) {
+  if (!legacyRow || !(await allowed(legacyRow.orgId))) {
     if (legacyRow) {
       console.warn("assertAgentBindableToApp: legacy agent outside the org", {
         appId: appRecord.recordId,

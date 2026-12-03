@@ -29,10 +29,16 @@
  * Usage:
  *   npx ts-node --project tsconfig.scripts.json \
  *     scripts/scan-cross-org-agent-bindings.ts \
- *     --registry-id <id> [--agents-table <table>] [--region <r>] [--delay-ms 250]
+ *     --registry-id <id> [--agents-table <table>] \
+ *     [--organisations-table <table>] [--region <r>] [--delay-ms 250]
  *
  * --agents-table: optional legacy agents table (agentId, orgId). Without it,
  *                 bindings with no registry record are reported as `unresolved`.
+ * --organisations-table: optional organisations table. Without it, ids that
+ *                 differ only by letter case ("default" and "Default") are
+ *                 reported as `cross-org`; with it they count as one
+ *                 organisation when the table proves it, the same rule the
+ *                 bind guard applies (utils/org-identity.ts).
  *
  * Exit code: 1 when a registry read failed or an error occurred, else 0.
  * Findings alone do not change the exit code.
@@ -48,6 +54,10 @@ import {
   inferKindFromParsed,
 } from "../src/utils/citadel-kind";
 import { isSystemOrg } from "../src/utils/org-constants";
+import {
+  listLiveOrganisationNames,
+  sameOrganisation,
+} from "../src/utils/org-identity";
 import { readRegistrySequentially } from "./lib/registry-sequential-reader";
 import { resolveRegionOrExit } from "./lib/resolve-region";
 
@@ -56,12 +66,13 @@ import { resolveRegionOrExit } from "./lib/resolve-region";
 // ---------------------------------------------------------------------------
 
 const USAGE =
-  "Usage: --registry-id <id> [--agents-table <table>] [--region <r>] [--delay-ms <n>]\n" +
+  "Usage: --registry-id <id> [--agents-table <table>] [--organisations-table <table>] [--region <r>] [--delay-ms <n>]\n" +
   "This scan is read-only: there is no --apply.";
 
 const KNOWN_FLAGS = new Set([
   "--registry-id",
   "--agents-table",
+  "--organisations-table",
   "--delay-ms",
   "--dry-run",
 ]);
@@ -71,12 +82,14 @@ const DEFAULT_DELAY_MS = 250;
 export interface ScanArgs {
   registryId: string;
   agentsTable: string | undefined;
+  organisationsTable?: string;
   delayMs: number;
 }
 
 export function parseArgs(argv: string[]): ScanArgs {
   let registryId = "";
   let agentsTable: string | undefined;
+  let organisationsTable: string | undefined;
   let delayMs = DEFAULT_DELAY_MS;
 
   const fail = (msg: string): never => {
@@ -96,6 +109,9 @@ export function parseArgs(argv: string[]): ScanArgs {
       case "--agents-table":
         agentsTable = argv[++i] || undefined;
         break;
+      case "--organisations-table":
+        organisationsTable = argv[++i] || undefined;
+        break;
       case "--delay-ms": {
         const raw = argv[++i] ?? "";
         if (!/^\d+$/.test(raw))
@@ -109,7 +125,7 @@ export function parseArgs(argv: string[]): ScanArgs {
   }
 
   if (!registryId) fail("Missing required flag: --registry-id");
-  return { registryId, agentsTable, delayMs };
+  return { registryId, agentsTable, organisationsTable, delayMs };
 }
 
 // ---------------------------------------------------------------------------
@@ -207,10 +223,14 @@ function emptyCounts(): Record<BindingReason, number> {
  * @param records     registry records (apps, agents and tools together)
  * @param legacyOrgs  legacy agents-table rows: agentId -> orgId (undefined when
  *                    the row has no org)
+ * @param orgNames    live organisation names, used only to decide whether ids
+ *                    that differ by letter case are one organisation. Empty:
+ *                    exact comparison only.
  */
 export function classifyBindings(
   records: ScanRecord[],
   legacyOrgs: Map<string, string | undefined>,
+  orgNames: readonly string[] = [],
 ): ScanResult {
   const parsed = records.map((record) => {
     const descriptor = parseDescriptor(record);
@@ -257,7 +277,9 @@ export function classifyBindings(
       continue;
     }
     const allowed = (agentOrg: string | undefined): boolean =>
-      agentOrg === appOrg || isSystemOrg(agentOrg);
+      agentOrg === appOrg ||
+      isSystemOrg(agentOrg) ||
+      sameOrganisation(agentOrg, appOrg, orgNames);
 
     for (const binding of bindings) {
       result.bindingsScanned++;
@@ -315,6 +337,8 @@ export interface ScanDeps {
   loadRecords: () => Promise<{ records: ScanRecord[]; errors: number }>;
   /** Legacy agents-table rows: agentId -> orgId. */
   loadLegacyOrgs: () => Promise<Map<string, string | undefined>>;
+  /** Live organisation names; omitted when no organisations table is given. */
+  loadOrgNames?: () => Promise<readonly string[]>;
 }
 
 export async function runScanCrossOrgAgentBindings(
@@ -323,7 +347,8 @@ export async function runScanCrossOrgAgentBindings(
 ): Promise<ScanResult> {
   const { records, errors } = await deps.loadRecords();
   const legacyOrgs = await deps.loadLegacyOrgs();
-  const result = classifyBindings(records, legacyOrgs);
+  const orgNames = deps.loadOrgNames ? await deps.loadOrgNames() : [];
+  const result = classifyBindings(records, legacyOrgs, orgNames);
   result.errors = errors;
 
   console.log("--- Cross-organisation agent binding scan (read-only) ---");
@@ -343,6 +368,11 @@ export async function runScanCrossOrgAgentBindings(
   if (!args.agentsTable) {
     console.log(
       "note: no --agents-table given, so bindings to legacy agents are reported as unresolved",
+    );
+  }
+  if (!args.organisationsTable) {
+    console.log(
+      "note: no --organisations-table given, so ids that differ only by letter case are reported as cross-org",
     );
   }
   console.log(`errors:            ${result.errors}`);
@@ -394,6 +424,13 @@ async function main(): Promise<void> {
       args.agentsTable
         ? loadLegacyOrgsFromTable(region, args.agentsTable)
         : new Map(),
+    loadOrgNames: args.organisationsTable
+      ? () =>
+          listLiveOrganisationNames(
+            DynamoDBDocumentClient.from(new DynamoDBClient({ region })),
+            args.organisationsTable!,
+          )
+      : undefined,
   });
 
   process.exitCode = result.errors > 0 ? 1 : 0;

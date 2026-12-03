@@ -190,6 +190,38 @@ describe("classifyBindings", () => {
   });
 });
 
+describe("classifyBindings: organisation ids that differ by case", () => {
+  const records = [
+    app("app1", "default", [{ agentId: "ag1" }]),
+    agent("ag1", "Default"),
+  ];
+
+  it("passes the four-app shape when the live organisations prove one org", () => {
+    const r = classifyBindings(records, new Map(), ["Default"]);
+    expect(r.counts.ok).toBe(1);
+    expect(r.findings).toEqual([]);
+  });
+
+  it("passes a legacy row whose organisation differs only by case", () => {
+    const r = classifyBindings(
+      [app("app1", "default", [{ agentId: "legacy1" }])],
+      new Map([["legacy1", "Default"]]),
+      ["Default"],
+    );
+    expect(r.counts.ok).toBe(1);
+  });
+
+  it("reports cross-org when the live organisations hold both spellings", () => {
+    const r = classifyBindings(records, new Map(), ["Default", "default"]);
+    expect(r.counts["cross-org"]).toBe(1);
+  });
+
+  it("reports cross-org when no organisation list was given (exact compare only)", () => {
+    const r = classifyBindings(records, new Map());
+    expect(r.counts["cross-org"]).toBe(1);
+  });
+});
+
 describe("parseArgs", () => {
   let exitSpy: jest.SpyInstance;
   let errSpy: jest.SpyInstance;
@@ -217,6 +249,13 @@ describe("parseArgs", () => {
         "10",
       ]),
     ).toEqual({ registryId: "reg1", agentsTable: "agents", delayMs: 10 });
+  });
+
+  it("parses the optional organisations table", () => {
+    expect(
+      parseArgs(["--registry-id", "reg1", "--organisations-table", "orgs"])
+        .organisationsTable,
+    ).toBe("orgs");
   });
 
   it("refuses --apply: the scan is read-only", () => {
@@ -266,6 +305,34 @@ describe("runScanCrossOrgAgentBindings", () => {
     expect(out).toContain("agentId=ag1");
     expect(out).toContain("cross-org");
     expect(out).not.toContain("org-secret");
+  });
+
+  it("loads the live organisations once and applies them to the classification", async () => {
+    const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    const loadOrgNames = jest.fn(async () => ["Default"]);
+    const result = await runScanCrossOrgAgentBindings(
+      {
+        registryId: "reg1",
+        agentsTable: undefined,
+        organisationsTable: "orgs",
+        delayMs: 0,
+      },
+      {
+        loadRecords: async () => ({
+          records: [
+            app("app1", "default", [{ agentId: "ag1" }]),
+            agent("ag1", "Default"),
+          ],
+          errors: 0,
+        }),
+        loadLegacyOrgs: async () => new Map(),
+        loadOrgNames,
+      },
+    );
+    log.mockRestore();
+
+    expect(loadOrgNames).toHaveBeenCalledTimes(1);
+    expect(result.counts.ok).toBe(1);
   });
 
   it("counts a failed record read as an error", async () => {

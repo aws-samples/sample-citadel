@@ -238,6 +238,9 @@ npx ts-node --project tsconfig.scripts.json scripts/scan-cross-org-agent-binding
 
 Flags: `--registry-id` (required), `--agents-table` (optional legacy agents
 table; without it, bindings to legacy agents are reported as `unresolved`),
+`--organisations-table` (optional; without it, ids that differ only by letter
+case, such as `default` and `Default`, are reported as `cross-org`; with it they
+count as one organisation when the table proves it, as the bind guard does),
 `--region`, `--delay-ms` (default 250).
 
 Output is a count per class plus one `appId=... agentId=... <reason>` line per
