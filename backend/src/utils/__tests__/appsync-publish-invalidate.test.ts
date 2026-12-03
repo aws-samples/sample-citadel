@@ -9,6 +9,8 @@ jest.mock("@aws-sdk/credential-provider-node", () => ({
   }),
 }));
 
+import { INVALIDATION_PART_COUNT } from "../subscription-invalidation";
+
 const originalFetch = global.fetch;
 
 // APPSYNC_ENDPOINT is read at module load (`const APPSYNC_ENDPOINT =
@@ -31,7 +33,7 @@ afterEach(() => {
 });
 
 describe("invalidateUserSubscriptions", () => {
-  test("POSTs a signed GraphQL mutation with the sub as a variable", async () => {
+  test("POSTs one signed GraphQL mutation per part, each with the sub and its part as variables", async () => {
     const fetchMock = jest
       .fn()
       .mockResolvedValue({ ok: true, text: async () => "" });
@@ -39,12 +41,53 @@ describe("invalidateUserSubscriptions", () => {
 
     await invalidateUserSubscriptions("sub-1");
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("https://example.appsync-api.test/graphql");
-    const body = JSON.parse(init.body as string);
-    expect(body.query).toMatch(/invalidateUserSubscriptions/);
-    expect(body.variables).toEqual({ sub: "sub-1" });
+    // AppSync allows 5 invalidateSubscriptions calls per request, so the
+    // fields are split across INVALIDATION_PART_COUNT requests.
+    expect(fetchMock).toHaveBeenCalledTimes(INVALIDATION_PART_COUNT);
+    const variables = fetchMock.mock.calls.map(([url, init]) => {
+      expect(url).toBe("https://example.appsync-api.test/graphql");
+      const body = JSON.parse(init.body as string);
+      expect(body.query).toMatch(
+        /invalidateUserSubscriptions\(sub: \$sub, part: \$part\)/,
+      );
+      expect(body.query).toMatch(/\$part: Int/);
+      return body.variables;
+    });
+    expect(variables).toEqual(
+      Array.from({ length: INVALIDATION_PART_COUNT }, (_, part) => ({
+        sub: "sub-1",
+        part,
+      })),
+    );
+  });
+
+  test("still sends the remaining parts when one part fails", async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        text: async () => "boom",
+      })
+      .mockResolvedValue({ ok: true, text: async () => "" });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(invalidateUserSubscriptions("sub-1")).resolves.toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(INVALIDATION_PART_COUNT);
+    expect(console.error).toHaveBeenCalledTimes(1);
+  });
+
+  test("still sends the remaining parts when fetch rejects for one part", async () => {
+    const fetchMock = jest
+      .fn()
+      .mockRejectedValueOnce(new Error("network down"))
+      .mockResolvedValue({ ok: true, text: async () => "" });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(invalidateUserSubscriptions("sub-1")).resolves.toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(INVALIDATION_PART_COUNT);
   });
 
   test("logs and does not throw on a non-ok response", async () => {

@@ -6,6 +6,7 @@ import { SignatureV4 } from "@smithy/signature-v4";
 import { Sha256 } from "@aws-crypto/sha256-js";
 import { defaultProvider } from "@aws-sdk/credential-provider-node";
 import { HttpRequest } from "@smithy/protocol-http";
+import { INVALIDATION_PART_COUNT } from "./subscription-invalidation";
 
 const APPSYNC_ENDPOINT = process.env.APPSYNC_ENDPOINT;
 const AWS_REGION =
@@ -94,14 +95,22 @@ export async function publishAppStatusEvent(
 }
 
 /**
- * Calls the invalidateUserSubscriptions AppSync mutation (CIT-463) to force
- * -close a user's open onChatter/onFabricationEvent subscriptions after a
- * membership change. @aws_iam on the schema field, so this signs with the
- * caller's own execution-role credentials (the same SigV4 pattern as
- * publishAppStatusEvent above). Best-effort: a failure here must never
- * block or roll back the role/org change that triggered it — the live
- * membership check (utils/live-authz-core.ts) at subscribe time is the
- * fail-closed backstop for a subscriber this call fails to reach.
+ * Calls the invalidateUserSubscriptions AppSync mutation (CIT-463) to
+ * force-close every open subscription a user holds (the fields listed in
+ * subscription-invalidation.ts) after a membership or role change.
+ * @aws_iam on the schema field, so this signs with the caller's own
+ * execution-role credentials (the same SigV4 pattern as
+ * publishAppStatusEvent above).
+ *
+ * AppSync allows 5 invalidateSubscriptions calls per request and more fields
+ * than that register the filter, so the mutation takes a `part` and this
+ * sends one request per part, in parallel. A part that fails is logged and
+ * does not stop the others.
+ *
+ * Best-effort: a failure here must never block or roll back the role/org
+ * change that triggered it. The live membership check
+ * (utils/live-authz-core.ts) at subscribe time is the fail-closed backstop
+ * for a subscriber this call fails to reach.
  */
 export async function invalidateUserSubscriptions(sub: string): Promise<void> {
   if (!APPSYNC_ENDPOINT) {
@@ -111,18 +120,30 @@ export async function invalidateUserSubscriptions(sub: string): Promise<void> {
     return;
   }
 
+  await Promise.all(
+    Array.from({ length: INVALIDATION_PART_COUNT }, (_, part) =>
+      invalidateUserSubscriptionsPart(APPSYNC_ENDPOINT, sub, part),
+    ),
+  );
+}
+
+async function invalidateUserSubscriptionsPart(
+  endpoint: string,
+  sub: string,
+  part: number,
+): Promise<void> {
   const mutation = `
-    mutation InvalidateUserSubscriptions($sub: ID!) {
-      invalidateUserSubscriptions(sub: $sub) {
+    mutation InvalidateUserSubscriptions($sub: ID!, $part: Int) {
+      invalidateUserSubscriptions(sub: $sub, part: $part) {
         sub
       }
     }
   `;
 
-  const body = JSON.stringify({ query: mutation, variables: { sub } });
+  const body = JSON.stringify({ query: mutation, variables: { sub, part } });
 
   try {
-    const url = new URL(APPSYNC_ENDPOINT);
+    const url = new URL(endpoint);
 
     const request = new HttpRequest({
       method: "POST",
@@ -144,7 +165,7 @@ export async function invalidateUserSubscriptions(sub: string): Promise<void> {
 
     const signed = await signer.sign(request);
 
-    const response = await fetch(APPSYNC_ENDPOINT, {
+    const response = await fetch(endpoint, {
       method: "POST",
       headers: signed.headers as Record<string, string>,
       body,
@@ -153,14 +174,14 @@ export async function invalidateUserSubscriptions(sub: string): Promise<void> {
     if (!response.ok) {
       const text = await response.text();
       console.error(
-        "AppSync invalidateUserSubscriptions failed:",
+        `AppSync invalidateUserSubscriptions part ${part} failed:`,
         response.status,
         text,
       );
     }
   } catch (error) {
     console.error(
-      "AppSync invalidateUserSubscriptions error (non-fatal):",
+      `AppSync invalidateUserSubscriptions part ${part} error (non-fatal):`,
       error,
     );
   }

@@ -28,6 +28,17 @@ import { assertSharedAsyncDlqShape } from "./helpers/shared-dlq-shape";
 scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
 
 import { ProjectsStack } from "../lib/projects-stack";
+import {
+  ALL_USER_SUB_INVALIDATION_FIELDS,
+  INVALIDATION_PART_COUNT,
+  MAX_INVALIDATIONS_PER_REQUEST,
+  USER_SUB_INVALIDATION_FIELDS,
+  invalidationFieldsForPart,
+} from "../src/utils/subscription-invalidation";
+import {
+  invalidatedFieldsByPart,
+  subscriptionFieldsWithInvalidationFilter,
+} from "./helpers/subscription-invalidation";
 
 // Minimal CloudFormation resource shapes for template assertions (avoids
 // explicit `any` — enforced by lint-staged's --max-warnings 0).
@@ -700,6 +711,37 @@ describe("ProjectsStack — live membership + subscription invalidation (CIT-463
     );
   });
 
+  test("no subscription authorizer role holds a cognito-idp action", () => {
+    const fns = Object.entries(
+      template.findResources("AWS::Lambda::Function"),
+    ).filter(([, f]) =>
+      /-subscription-authorizer\.handler$/.test(
+        String((f as AnyJson).Properties.Handler),
+      ),
+    ) as Array<[string, AnyJson]>;
+    // chatter, design-progress and the shared project-keyed authorizer.
+    expect(fns).toHaveLength(3);
+    const policies = Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    ) as AnyJson[];
+    for (const [id, fn] of fns) {
+      const roleRef = fn.Properties.Role["Fn::GetAtt"][0] as string;
+      const actions = policies
+        .filter((p) =>
+          JSON.stringify(p.Properties.Roles ?? []).includes(roleRef),
+        )
+        .flatMap((p) => p.Properties.PolicyDocument.Statement)
+        .flatMap((s: AnyJson) => ([] as string[]).concat(s.Action));
+      expect({
+        fn: id,
+        cognito: actions.filter((a) => /^cognito-idp:/i.test(a)),
+      }).toEqual({
+        fn: id,
+        cognito: [],
+      });
+    }
+  });
+
   test("the authorizer role is read-only on the membership table (no write action)", () => {
     const writes = authorizerRoleActions(template).filter((a) =>
       /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
@@ -771,27 +813,53 @@ describe("ProjectsStack — live membership + subscription invalidation (CIT-463
     });
   });
 
-  test.each(["onChatter", "onFabricationEvent"])(
-    "the invalidation mutation invalidates %s with the target sub as payload",
-    (field) => {
-      const tpl = resolverFor(
-        template,
-        "Mutation",
-        "invalidateUserSubscriptions",
-      ).ResponseMappingTemplate as string;
-      expect(tpl).toMatch(
-        new RegExp(
-          `invalidateSubscriptions\\(\\{[^}]*"subscriptionField":\\s*"${field}"[^}]*"payload":\\s*\\{\\s*"userSub":\\s*\\$ctx\\.args\\.sub`,
-        ),
-      );
-    },
-  );
-
-  test("the invalidation mutation makes exactly two invalidateSubscriptions calls (limit is 5 per request)", () => {
-    const tpl = resolverFor(template, "Mutation", "invalidateUserSubscriptions")
+  const mutationTemplate = () =>
+    resolverFor(template, "Mutation", "invalidateUserSubscriptions")
       .ResponseMappingTemplate as string;
-    expect(tpl.match(/\$extensions\.invalidateSubscriptions\(/g)).toHaveLength(
-      2,
+
+  test("the invalidation mutation invalidates every field that registers a userSub filter, once, across its parts", () => {
+    const byPart = invalidatedFieldsByPart(mutationTemplate());
+    expect([...byPart.values()].flat().sort()).toEqual(
+      [...ALL_USER_SUB_INVALIDATION_FIELDS].sort(),
+    );
+  });
+
+  test("the invalidation mutation's parts are the shared constant's parts", () => {
+    const byPart = invalidatedFieldsByPart(mutationTemplate());
+    expect(byPart.size).toBe(INVALIDATION_PART_COUNT);
+    for (let i = 0; i < INVALIDATION_PART_COUNT; i++) {
+      expect(byPart.get(i)).toEqual([...invalidationFieldsForPart(i)]);
+    }
+  });
+
+  test("no part makes more than the 5 invalidateSubscriptions calls AppSync allows per request", () => {
+    for (const fields of invalidatedFieldsByPart(mutationTemplate()).values()) {
+      expect(fields.length).toBeLessThanOrEqual(MAX_INVALIDATIONS_PER_REQUEST);
+    }
+  });
+
+  test("every invalidation call passes the target sub as the userSub payload", () => {
+    const tpl = mutationTemplate();
+    const calls = tpl.match(/\$extensions\.invalidateSubscriptions\(/g) ?? [];
+    const withPayload =
+      tpl.match(/"payload":\s*\{\s*"userSub":\s*\$ctx\.args\.sub\s*\}/g) ?? [];
+    expect(calls.length).toBe(ALL_USER_SUB_INVALIDATION_FIELDS.length);
+    expect(withPayload).toHaveLength(calls.length);
+  });
+
+  test("the invalidation mutation reads the part from its argument, defaulting to 0", () => {
+    expect(mutationTemplate()).toContain(
+      "#set($part = $util.defaultIfNull($ctx.args.part, 0))",
+    );
+  });
+
+  test("the invalidation mutation still returns the request payload", () => {
+    expect(mutationTemplate()).toContain("$util.toJson($ctx.result)");
+  });
+
+  test("this stack's subscription resolvers with a userSub filter are exactly its group of the shared list", () => {
+    expect(subscriptionFieldsWithInvalidationFilter(template)).toEqual(
+      [...USER_SUB_INVALIDATION_FIELDS.projects].sort(),
     );
   });
 
@@ -801,10 +869,10 @@ describe("ProjectsStack — live membership + subscription invalidation (CIT-463
       "utf8",
     );
     expect(sdl).toMatch(
-      /invalidateUserSubscriptions\(sub: ID!\):[^\n]*@aws_iam/,
+      /invalidateUserSubscriptions\(sub: ID!, part: Int\):[^\n]*@aws_iam/,
     );
     expect(sdl).not.toMatch(
-      /invalidateUserSubscriptions\(sub: ID!\):[^\n]*@aws_cognito_user_pools/,
+      /invalidateUserSubscriptions\([^)]*\):[^\n]*@aws_cognito_user_pools/,
     );
   });
 });

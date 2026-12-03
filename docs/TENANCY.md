@@ -32,6 +32,27 @@ A failed read of the organisation row is handled the same way in both runtimes: 
 
 There is exactly one admin tier today: membership in the single, GLOBAL Cognito `admin` group — it is not org-scoped. Because of this, `assignUserRole` / `removeUserRole` in `backend/src/lambda/user-management-resolver.ts` perform no org reconciliation between the caller and the target user; an admin may assign or remove roles for a user in any organisation. This is permitted by design while admin remains a single global tier, and is pinned by `backend/test/single-global-admin-tier-tripwire.test.ts` (finding 59e5a79c) — introducing an org-scoped admin tier requires revisiting both the test and this accepted risk.
 
+## What a membership or role change closes (open subscriptions)
+
+AppSync checks a subscription's authorization once, when the socket connects. A user who is removed from an organisation, given a new role, demoted from `admin`, or has a password reset would otherwise keep receiving events on an open stream until the token expires. The connect-time resolvers therefore register a `userSub` invalidation filter (the caller's Cognito `sub`), and `Mutation.invalidateUserSubscriptions(sub, part)` closes every stream registered under that `sub`.
+
+The mutation is `@aws_iam` only. It is called best-effort by `revokeTargetSessions` in `user-management-resolver.ts` (`assignUserRole`, `removeUserRole`, `adminResetUserPassword`) and by the membership sweep in `organization-resolver.ts` (organisation deletion). A failed call is logged and never blocks the change; the live membership check at the next subscribe is the backstop.
+
+Every `Subscription` field registers the filter, so the mutation closes all eleven:
+
+| Owner stack | Fields |
+|---|---|
+| Projects | `onChatter`, `onDesignProgress`, `onAgentStatusUpdate`, `onConversationMessage`, `onProjectProgress`, `onAssessmentCompleted` |
+| Registry | `onFabricationEvent` |
+| Backend | `onWorkflowProgress`, `onAppStatusChange` |
+| Governance | `onGovernanceEvent`, `onGovernanceFinding` (admin group only, no `orgId`) |
+
+The two governance fields have a NONE data source resolver in `GovernanceStack` that only registers the filter and returns null, so a demoted admin's open governance stream is closed like the others. Their `@aws_cognito_user_pools(cognito_groups: ["admin"])` directive is unchanged.
+
+**Per-request limit.** AppSync allows at most 5 `$extensions.invalidateSubscriptions()` calls in one request, and eleven fields register the filter. The mutation therefore takes an optional `part` argument (0-based, default 0) and each part invalidates at most 5 fields. `invalidateUserSubscriptions` in `backend/src/utils/appsync-publish.ts` sends one request per part (three today), in parallel, and a failed part does not stop the others. A `part` past the last one invalidates nothing. Calling the mutation by hand with only `sub` closes the first five fields only.
+
+**Adding a subscription field.** List it in `USER_SUB_INVALIDATION_FIELDS` in `backend/src/utils/subscription-invalidation.ts` and give its resolver the `USER_SUB_INVALIDATION_FILTER_VTL` snippet from `backend/lib/subscription-invalidation.ts`. The one list builds the mutation's response template and sets the number of parts the caller sends. Tests fail if a field of `type Subscription` is missing from the list or if a stack's resolvers do not match its group.
+
 ## Guard primitives
 
 | Primitive | Location | Purpose |

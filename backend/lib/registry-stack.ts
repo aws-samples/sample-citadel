@@ -98,6 +98,7 @@ import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 
 export interface RegistryStackProps extends cdk.StackProps {
   environment: string;
@@ -1176,9 +1177,7 @@ $extensions.setSubscriptionFilter({
     }]
   }]
 })
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`;
 
     const onFabricationEventResolver = new appsyncCfn.CfnResolver(

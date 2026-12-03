@@ -23,6 +23,7 @@ for (const dir of EXTRA_ASSET_DIRS) {
 }
 
 import { BackendStack } from "../lib/backend-stack";
+import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
 
 jest.setTimeout(60000);
 
@@ -90,5 +91,22 @@ describe.each([
     );
     expect(resource).not.toContain('"*"');
     expect(Array.isArray(grants[0].Resource)).toBe(false);
+  });
+});
+
+describe("BackendStack — subscription fields that register the userSub invalidation filter", () => {
+  test("are exactly its group of the shared list, so invalidateUserSubscriptions reaches each", () => {
+    const fields = Object.values(resources)
+      .filter(
+        (r) =>
+          r.Type === "AWS::AppSync::Resolver" &&
+          r.Properties?.TypeName === "Subscription" &&
+          String(r.Properties.ResponseMappingTemplate).includes(
+            "$extensions.setSubscriptionInvalidationFilter(",
+          ),
+      )
+      .map((r) => r.Properties?.FieldName as string)
+      .sort();
+    expect(fields).toEqual([...USER_SUB_INVALIDATION_FIELDS.backend].sort());
   });
 });
