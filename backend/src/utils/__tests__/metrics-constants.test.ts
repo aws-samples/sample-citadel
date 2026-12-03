@@ -22,6 +22,11 @@ import {
   METRIC_APPS_META_REFUSED,
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_SKIPPED_NON_APP,
+  METRIC_PROJECTION_ORPHAN_AGENTS,
+  METRIC_PROJECTION_ORPHAN_TOOLS,
+  METRIC_PROJECTION_ORPHAN_DELETED,
+  METRIC_PROJECTION_ORPHAN_REFUSED,
+  METRIC_PROJECTION_SWEEP_ERRORS,
 } from "../metrics-constants";
 
 describe("metrics-constants — literal contract", () => {
@@ -57,5 +62,13 @@ describe("metrics-constants — literal contract", () => {
     expect(METRIC_APPS_META_ERRORS).toBe("Errors");
     expect(METRIC_APPS_META_SKIPPED_NON_APP).toBe("SkippedNonApp");
     expect(DIMENSION_ENVIRONMENT).toBe("Environment");
+  });
+
+  test("projection orphan sweep metric names are pinned and distinct from the apps-meta names", () => {
+    expect(METRIC_PROJECTION_ORPHAN_AGENTS).toBe("ProjectionOrphanAgents");
+    expect(METRIC_PROJECTION_ORPHAN_TOOLS).toBe("ProjectionOrphanTools");
+    expect(METRIC_PROJECTION_ORPHAN_DELETED).toBe("ProjectionOrphanDeleted");
+    expect(METRIC_PROJECTION_ORPHAN_REFUSED).toBe("ProjectionOrphanRefused");
+    expect(METRIC_PROJECTION_SWEEP_ERRORS).toBe("ProjectionSweepErrors");
   });
 });
