@@ -734,6 +734,42 @@ def _build_constitution_gate(agent_id: str):
     return build_constitution_gate_from_env(agent_id)
 
 
+def _build_approval_decision_fn():
+    """Return the ``(tool_name) -> ArbitrationDecision`` callback the
+    REQUIRE_APPROVAL phase consults, or ``None`` when no decision source is
+    wired (the phase is then a no-op and every call is implicitly PERMIT at
+    that layer).
+
+    This is the single seam CIT-031's approval policy plugs into; it returns
+    ``None`` today, so the park/resume machinery is inert in production.
+    """
+    return None
+
+
+def _read_approved_call_keys() -> set:
+    """Calls a human already approved for this node, from the parent.
+
+    ``CITADEL_APPROVED_TOOL_CALLS`` is a JSON list of call keys the worker
+    parent read server-side from the execution row. Anything malformed is
+    ignored: fewer approvals only means a call parks again, never that an
+    unapproved call runs.
+    """
+    raw = os.environ.get('CITADEL_APPROVED_TOOL_CALLS', '')
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        sys.stderr.write('[agent_runner] WARN CITADEL_APPROVED_TOOL_CALLS is not valid JSON; ignored\n')
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {
+        k for k in parsed
+        if isinstance(k, str) and len(k) == 64 and all(c in '0123456789abcdef' for c in k)
+    }
+
+
 def _install_tool_call_hooks():
     """Install the SINGLE composed ``BeforeToolCallEvent`` seam that applies
     layer-2 tool governance THEN tool-call idempotency (finding 027c4a89).
@@ -830,6 +866,11 @@ def _install_tool_call_hooks():
             # evidence against). FAIL-LOUD like the other controls: a gate
             # that cannot be built must not silently disable itself.
             constitution_gate=_build_constitution_gate(agent_id or 'unknown-agent'),
+            # REQUIRE_APPROVAL phase: the decision source (None = inert) and the
+            # calls already approved for this node, so a re-dispatched node
+            # resumes the approved call instead of parking on it again.
+            governance_engine_decision_fn=_build_approval_decision_fn(),
+            approved_call_keys=_read_approved_call_keys(),
         )
 
     idempotency = None
@@ -1010,6 +1051,27 @@ def _drain_governance_refusals() -> list:
         return []
 
 
+def _drain_awaiting_approval() -> list:
+    """Drain the park-signal sink (``governed_tool_handler``).
+
+    The REQUIRE_APPROVAL phase records a held tool call there, inside THIS
+    subprocess. The list cannot reach the worker parent any other way, so
+    ``main`` writes it into the stdout envelope. Imported defensively: without
+    the module nothing can have been recorded.
+    """
+    try:
+        from governed_tool_handler import drain_awaiting_approval
+    except ImportError:
+        return []
+    try:
+        return drain_awaiting_approval()
+    except Exception as exc:  # noqa: BLE001 — draining must never break dispatch
+        sys.stderr.write(
+            f'[agent_runner] WARN awaiting-approval drain failed: {exc}\n'
+        )
+        return []
+
+
 def _drain_tool_crashes() -> list:
     """Drain the tool-execution CRASH sink (finding 4595b730).
 
@@ -1063,6 +1125,9 @@ def main():
     # per-process hygiene so a prior in-process test run's crash can't leak into
     # this turn's post-turn drain.
     _drain_tool_crashes()
+    # Same hygiene for the park-signal sink: a stale signal from an earlier
+    # in-process run must not park this turn.
+    _drain_awaiting_approval()
 
     # Install the SINGLE composed tool-call seam (finding 027c4a89): layer-2
     # tool governance THEN tool-call idempotency, at one BeforeToolCallEvent
@@ -1190,7 +1255,15 @@ def main():
         serialized_response = json.dumps(response, default=str)
     else:
         serialized_response = str(response)
-    print(json.dumps({"response": serialized_response, "usage": _CAPTURED_USAGE}))
+    envelope = {"response": serialized_response, "usage": _CAPTURED_USAGE}
+    # A tool call was held for approval (REQUIRE_APPROVAL): report EVERY held
+    # call to the parent, which parks the node instead of completing it. This
+    # is a governed outcome, not a failure, so the exit code stays 0. Drained
+    # after the refusal and crash sinks, which take envelope priority.
+    awaiting = _drain_awaiting_approval()
+    if awaiting:
+        envelope["awaitingApproval"] = awaiting
+    print(json.dumps(envelope))
 
 
 if __name__ == "__main__":

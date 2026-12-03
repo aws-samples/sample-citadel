@@ -6,6 +6,7 @@ execution row.  No AWS calls — all I/O is the caller's responsibility.
 """
 from __future__ import annotations
 
+import re
 import secrets
 from datetime import datetime, timezone
 
@@ -23,6 +24,80 @@ Real node ids come from the workflow definition's ``nodes[].id``, which the
 frontend validator disallows containing ``__`` double-underscore prefixes
 (confirmed: ``^[a-zA-Z0-9-]+$``), so no collision is possible.
 """
+
+
+TOOL_APPROVALS_ATTR = 'toolApprovals'
+"""Per-node map ``nodeResults.<node>.toolApprovals`` of ``callKey`` -> decision
+metadata. Written in the same fenced write that approves a parked tool call
+and read at the next dispatch so the approved call is not gated again."""
+
+MAX_PENDING_CALLS = 20
+"""Most pending tool calls one park may carry (the list crosses a model-
+influenced subprocess and an EventBridge hop, so it is bounded)."""
+
+MAX_TOOL_APPROVALS = 200
+"""Most approved call keys one node hands to a re-dispatch."""
+
+_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+_MAX_NAME = 256
+_MAX_KEY = 512
+
+
+def _is_hex64(value: object) -> bool:
+    return isinstance(value, str) and _HEX64.match(value) is not None
+
+
+def _bounded_str(value: object, limit: int) -> str:
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def sanitize_pending_calls(raw: object) -> list[dict]:
+    """Return the well-formed pending tool calls of a park signal.
+
+    A call identifies itself by ``callKey`` (64 lowercase hex characters, the
+    worker's hash of tool name and canonical input). Entries that are not
+    dicts or whose key is malformed are dropped, only the known fields are
+    kept, strings are length-capped, duplicates by ``callKey`` keep the first,
+    and the list is bounded to :data:`MAX_PENDING_CALLS`.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get('callKey')
+        if not _is_hex64(key) or key in seen:
+            continue
+        seen.add(key)
+        args_hash = entry.get('argsHash')
+        out.append({
+            'callKey': key,
+            'toolName': _bounded_str(entry.get('toolName'), _MAX_NAME),
+            'argsHash': args_hash if _is_hex64(args_hash) else '',
+            'idempotencyKey': _bounded_str(entry.get('idempotencyKey'), _MAX_KEY),
+            'toolUseId': _bounded_str(entry.get('toolUseId'), _MAX_NAME),
+        })
+        if len(out) >= MAX_PENDING_CALLS:
+            break
+    return out
+
+
+def sanitize_call_keys(raw: object) -> list[str]:
+    """Return the well-formed, de-duplicated call keys of ``raw`` (order kept,
+    bounded to :data:`MAX_TOOL_APPROVALS`)."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for key in raw:
+        if _is_hex64(key) and key not in seen:
+            seen.add(key)
+            out.append(key)
+            if len(out) >= MAX_TOOL_APPROVALS:
+                break
+    return out
 
 
 # ---------------------------------------------------------------------------

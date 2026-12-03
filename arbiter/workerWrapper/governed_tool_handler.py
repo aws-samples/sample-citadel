@@ -415,13 +415,22 @@ def record_approval_finding(
 
 
 # ---------------------------------------------------------------------------
-# REQUIRE_APPROVAL signal — worker-wide accumulator (CIT-030/CIT-031).
+# REQUIRE_APPROVAL signal — per-process accumulator (CIT-030/CIT-031).
 #
 # When the governance engine returns REQUIRE_APPROVAL for a tool call and
 # APPROVAL_GATE_ENABLED is active, the evaluator records the pending call
-# here. The worker's post-run handler (index.py) drains this list and emits
-# a ``workflow.node.awaiting_approval`` event so the step runner parks the
-# node. Same structural pattern as ``tool_idempotency_hook._GOVERNANCE_REFUSALS``.
+# here. The hook runs inside the ``agent_runner`` SUBPROCESS, so this list
+# lives and dies with that process: ``agent_runner.main`` drains it after the
+# turn and writes it into the stdout envelope (``awaitingApproval``), the
+# worker parent reads it back from the envelope (``index._interpret_agent_result``)
+# and emits the ``workflow.node.awaiting_approval`` event so the step runner
+# parks the node. Same child-to-parent shape as the governance refusal sink in
+# ``tool_idempotency_hook``.
+#
+# A non-empty list is also the PARK LATCH: once a call has parked the node,
+# every later call in the same turn is refused (see
+# ``GovernanceEvaluator.evaluate_require_approval``) because the node will be
+# re-run after the decision and must not run side effects out of order.
 # ---------------------------------------------------------------------------
 _AWAITING_APPROVAL: list[dict[str, Any]] = []
 
@@ -433,15 +442,34 @@ def record_awaiting_approval(
     *,
     execution_id: str = '',
     node_id: str = '',
-) -> None:
-    """Record a tool call that was held for approval (REQUIRE_APPROVAL decision)."""
+    call_key: str = '',
+    args_hash: str = '',
+    tool_use_id: str = '',
+) -> bool:
+    """Record a tool call that was held for approval (REQUIRE_APPROVAL decision).
+
+    ``call_key`` identifies "the same call" across the park and its re-dispatch
+    (``governance_tool_hook.tool_call_key``); a call already recorded under the
+    same key is not recorded twice. Returns True when a new entry was added.
+    """
+    if call_key and any(s.get('callKey') == call_key for s in _AWAITING_APPROVAL):
+        return False
     _AWAITING_APPROVAL.append({
         'toolName': tool_name,
         'reason': reason,
         'idempotencyKey': idempotency_key,
         'executionId': execution_id,
         'nodeId': node_id,
+        'callKey': call_key,
+        'argsHash': args_hash,
+        'toolUseId': tool_use_id,
     })
+    return True
+
+
+def has_awaiting_approval() -> bool:
+    """True once a call in this process has parked the node (the park latch)."""
+    return bool(_AWAITING_APPROVAL)
 
 
 def drain_awaiting_approval() -> list[dict[str, Any]]:
@@ -449,6 +477,23 @@ def drain_awaiting_approval() -> list[dict[str, Any]]:
     drained = list(_AWAITING_APPROVAL)
     _AWAITING_APPROVAL.clear()
     return drained
+
+
+def _node_parked_result(tool_use_id: str, tool_name: str) -> dict:
+    """ToolResult-shaped error dict for a call refused because ANOTHER call
+    already parked the node. The tool is not executed; the node is re-run once
+    the approval decision lands."""
+    return {
+        'toolUseId': tool_use_id,
+        'status': 'error',
+        'content': [
+            {'text': (
+                f"Tool '{tool_name}' was not run: this node is parked awaiting "
+                "approval of another tool call and will be re-run after the "
+                "decision."
+            )}
+        ],
+    }
 
 
 class GovernedToolHandler(AgentToolHandler):  # type: ignore[misc]

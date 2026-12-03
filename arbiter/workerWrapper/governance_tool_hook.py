@@ -29,6 +29,7 @@ Degrades to a no-op import when ``strands`` is unavailable (dev/CI), mirroring
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import sys
@@ -39,6 +40,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from tool_idempotency import args_hash  # noqa: E402
 from governed_tool_handler import (  # noqa: E402
     SCOPE_WORKER_TOOL_HANDLER,  # re-exported for symmetric reference
     LedgerWriteError,
@@ -46,14 +48,36 @@ from governed_tool_handler import (  # noqa: E402
     _approval_unavailable_result,
     _audit_unavailable_result,
     _awaiting_approval_result,
+    _node_parked_result,
     _parse_approval_required_tools_env,
     _parse_denied_tools_env,
+    has_awaiting_approval,
     record_approval_finding,
     record_awaiting_approval,
     record_governance_decision,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def tool_call_key(tool_name: str, tool_input: Any) -> str:
+    """Identity of "the same tool call" across a park and its re-dispatch.
+
+    SHA-256 hex of the tool name and the canonical-input hash (the same
+    canonicalisation the idempotency ledger uses, ``tool_idempotency.args_hash``,
+    so the approval and the ledger agree on what a call is). It deliberately
+    excludes ``toolUseId`` (the model mints a new one on every re-run) and the
+    per-attempt call index (a re-run may order its calls differently).
+
+    Raises ``tool_idempotency.CanonicalizationError`` for an input that cannot
+    be canonicalised; callers must refuse such a call (fail-closed).
+    """
+    digest = hashlib.sha256()
+    digest.update(tool_name.encode('utf-8'))
+    digest.update(b'\x00')
+    digest.update(args_hash(tool_input).encode('ascii'))
+    return digest.hexdigest()
+
 
 # --- D2 SECURITY CONDITION: token-gated denylist→approval split --------------
 # Splitting a security control's entry point creates a bypass class where a
@@ -171,6 +195,7 @@ class GovernanceEvaluator:
         node_id: str = "",
         governance_engine_decision_fn: Any | None = None,
         constitution_gate: Any | None = None,
+        approved_call_keys: set[str] | None = None,
     ):
         self._agent_id = agent_id or 'unknown-agent'
         self._workflow_id = workflow_id or 'unknown-workflow'
@@ -199,6 +224,11 @@ class GovernanceEvaluator:
         # all tool calls are implicitly PERMIT at this layer. CIT-031 wires
         # the actual governance engine routing rules here.
         self._governance_engine_decision_fn = governance_engine_decision_fn
+        # Calls (``tool_call_key``) a human already approved for THIS node, read
+        # server-side by the worker parent at dispatch time and handed over via
+        # ``CITADEL_APPROVED_TOOL_CALLS``. A REQUIRE_APPROVAL call whose key is
+        # in this set resumes instead of parking again.
+        self._approved_call_keys = frozenset(approved_call_keys or ())
         # Constitution gate (``constitution_gate.ConstitutionGate``): evaluates
         # each tool dispatch against the governance constitution AFTER the
         # deny-list and approval gates. ``None`` leaves the layer inert.
@@ -294,22 +324,34 @@ class GovernanceEvaluator:
         Consults the governance engine decision callback (if configured). When
         the decision is ``REQUIRE_APPROVAL`` AND the ``APPROVAL_GATE_ENABLED``
         feature flag is active:
-          1. Records the pending call in the awaiting-approval signal list
-             (keyed by idempotency key derived from execution/node context).
-          2. Swaps ``selected_tool`` for a non-executing tool so the real tool
-             never runs.
-          3. Returns ``True`` (refused / parked).
+
+        * a call a human already approved for this node (its
+          :func:`tool_call_key` is in ``approved_call_keys``) is PERMITTED here
+          and flows on to the remaining gates, so a re-dispatched node does not
+          park on the call it was just approved to make;
+        * any other call is recorded in the awaiting-approval signal list, its
+          ``selected_tool`` is swapped for a non-executing tool, and the call is
+          refused (parked).
+
+        Park latch: once a call has parked the node, every later call of the
+        turn is refused without running (a gated one is still recorded, so one
+        decision can cover every pending call). The node is re-run after the
+        decision, so a side effect executed now would run out of order.
 
         When APPROVAL_GATE_ENABLED is off, REQUIRE_APPROVAL is treated as DENY
-        (fail-closed fallback — the governance engine should not be producing
-        this verdict when the gate is disabled, but if it does, refusing is
-        safer than executing). When no governance engine callback is configured
-        (the default until CIT-031), this method is a no-op and returns False.
+        (fail-closed fallback). When no decision callback is configured, this
+        method is a no-op and returns False.
+
+        Called from BOTH composed paths: :meth:`evaluate` (no breaker) and
+        ``ComposedToolHook`` (breaker enabled, before the breaker pre-check).
         """
         if self._governance_engine_decision_fn is None:
             return False
 
         from governance.models import ArbitrationDecision  # noqa: E402 — avoid import cycle
+
+        # Read the latch BEFORE this call can record its own signal.
+        latched = has_awaiting_approval()
 
         try:
             decision = self._governance_engine_decision_fn(tool_name)
@@ -323,6 +365,8 @@ class GovernanceEvaluator:
             return True
 
         if decision != ArbitrationDecision.REQUIRE_APPROVAL:
+            if latched:
+                return self._refuse_parked(event, selected, tool_use_id, tool_name)
             return False
 
         approval_gate_enabled = os.environ.get('APPROVAL_GATE_ENABLED', '') == 'true'
@@ -334,10 +378,38 @@ class GovernanceEvaluator:
             event.selected_tool = _GovernanceDeniedTool(selected, result)
             return True
 
-        # Gate active + REQUIRE_APPROVAL: park the tool call.
-        # Build an idempotency key from the execution/node context. The actual
-        # tool-execution-ledger integration (reserve as awaiting_approval) is
-        # CIT-031; here we record the signal for the worker's outcome emitter.
+        tool_use = getattr(event, 'tool_use', None)
+        tool_input: Any = {}
+        if tool_use is not None:
+            tool_input = (
+                tool_use.get('input', {}) if hasattr(tool_use, 'get')
+                else getattr(tool_use, 'input', {})
+            )
+        try:
+            call_key = tool_call_key(tool_name, tool_input)
+            input_hash = args_hash(tool_input)
+        except Exception:  # noqa: BLE001 — an un-keyable call can be neither approved nor resumed
+            logger.error(
+                'approval call key could not be derived for tool=%s; refusing '
+                '(fail-closed, not parked)', tool_name, exc_info=True,
+            )
+            from governed_tool_handler import _deny_error_result
+            result = _deny_error_result(tool_use_id, tool_name)
+            event.selected_tool = _GovernanceDeniedTool(selected, result)
+            return True
+
+        if call_key in self._approved_call_keys:
+            if latched:
+                return self._refuse_parked(event, selected, tool_use_id, tool_name)
+            logger.info(
+                'tool-governance approval resumed tool=%s callKey=%s',
+                tool_name, call_key,
+            )
+            return False
+
+        # Gate active + unapproved REQUIRE_APPROVAL: park the tool call.
+        # The idempotency key is built from the execution/node context; the
+        # signal reaches the worker parent through the subprocess envelope.
         idempotency_key = f'{self._execution_id}#{self._node_id}#{tool_name}#{tool_use_id}'
 
         record_awaiting_approval(
@@ -346,10 +418,23 @@ class GovernanceEvaluator:
             idempotency_key=idempotency_key,
             execution_id=self._execution_id,
             node_id=self._node_id,
+            call_key=call_key,
+            args_hash=input_hash,
+            tool_use_id=tool_use_id,
         )
 
         result = _awaiting_approval_result(tool_use_id, tool_name)
         event.selected_tool = _GovernanceDeniedTool(selected, result)
+        return True
+
+    @staticmethod
+    def _refuse_parked(
+        event: Any, selected: Any, tool_use_id: str, tool_name: str,
+    ) -> bool:
+        """Refuse a call because another call already parked the node."""
+        event.selected_tool = _GovernanceDeniedTool(
+            selected, _node_parked_result(tool_use_id, tool_name),
+        )
         return True
 
     def evaluate_approval(self, event: Any, token: DenylistPassed) -> bool:
