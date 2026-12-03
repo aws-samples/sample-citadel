@@ -213,9 +213,9 @@ Per-node execution overrides are consumed by the Worker Wrapper via exactly two 
 2. The WorkflowCanvas auto-saves edits via `updateWorkflow` with optimistic locking (`version` condition), debounced to one save per 3 seconds
 3. On version conflict, the persistence hook reloads the latest version and presents a conflict resolution dialog
 4. User publishes via `publishWorkflow` — the resolver validates the definition (no disconnected nodes, no cycles, all nodes have valid `agentId` references) and updates `status=PUBLISHED`
-5. Published workflows can be executed; draft workflows cannot be deleted while published
+5. Published workflows can be executed; a published workflow cannot be deleted. `unpublishWorkflow` moves it back to `DRAFT` first (refused while a `PUBLISHED` app is still bound to it)
 6. Each update stores the previous definition in `versionHistory` for audit and rollback
-7. All CRUD operations emit EventBridge events (`workflow.created`, `workflow.updated`, `workflow.deleted`, `workflow.published`) with source `citadel.workflows`
+7. All CRUD operations emit EventBridge events (`workflow.created`, `workflow.updated`, `workflow.deleted`, `workflow.published`, `workflow.unpublished`) with source `citadel.workflows`
 
 ### Canvas Toolbar and Catalog Round-Trip
 
@@ -498,6 +498,7 @@ Opening the execution in the execution detail sheet shows:
 | Access denied (org mismatch) | `Error('Access denied')` |
 | Optimistic lock conflict | `Error('Conflict: workflow was modified concurrently. Please retry.')` |
 | Delete published workflow | `Error('Cannot delete a published workflow. Unpublish it first.')` |
+| Unpublish a workflow bound to a `PUBLISHED` app | `Error('Cannot unpublish workflow <id>: it is bound to app <appId>, which is PUBLISHED. ...')` |
 | Publish validation fails | Returns validation errors (disconnected nodes, cycles, missing agent refs) without changing status |
 | Invalid definition JSON | `ValidationError` with structure errors |
 | Blueprint not published | `Error('Only published blueprints can be imported')` |

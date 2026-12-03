@@ -2498,6 +2498,13 @@ export class ArbiterStack extends cdk.Stack {
             // context `approvalTimeoutSeconds` → '86400'. Validated at
             // synth time above.
             APPROVAL_TIMEOUT_SECONDS: resolvedApprovalTimeoutSeconds,
+            // Governance enforcement-mode resolution: hierarchy.py reads
+            // ENVIRONMENT to build the SSM parameter path
+            // /citadel/governance/enforce/{ENVIRONMENT}. The executor runs the
+            // governance reader on a stalled-node re-dispatch; without it the
+            // deployment mode resolved to 'strict' and the per-organisation
+            // override was never consulted.
+            ENVIRONMENT: props.environment,
           },
           deadLetterQueueEnabled: true,
           deadLetterQueue: arbiterAsyncDlq,
@@ -2508,11 +2515,25 @@ export class ArbiterStack extends cdk.Stack {
       // ORGANIZATIONS_TABLE env and attribute-scoped GetItem grant as the
       // worker, step runner and supervisor, so the governance reader the
       // executor runs on a stalled-node re-dispatch can read an
-      // organisation's override. The watchdog still has no ENVIRONMENT and no
-      // SSM grant, so its deployment mode resolves to 'strict' and the
-      // override is not consulted until those are wired (see the knownGaps
-      // note in test/arbiter-stack-env-parity.test.ts).
+      // organisation's override.
       grantOrgEnforcementRead(workflowTimeoutWatchdogFunction);
+
+      // Governance enforcement-mode: hierarchy.py reads the SSM parameters
+      // /citadel/governance/enforce/{env} and /citadel/governance/effective_at/{env}
+      // to resolve the deployment enforcement mode and grandfathering cutoff.
+      // Same GetParameter-only grant, on the same two parameters, as the
+      // worker, step runner and supervisor. Without it the watchdog's
+      // deployment mode resolved to 'strict' regardless of the parameter.
+      workflowTimeoutWatchdogFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+            `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+          ],
+        }),
+      );
 
       // Least-privilege (decision O4/a41e12a6, reconciled — finding d037634b,
       // superseding a41e12a6's original text). SendMessage to the worker

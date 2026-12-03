@@ -209,6 +209,28 @@ export const PUBLISH_WORKFLOW = `
   }
 `;
 
+export const UNPUBLISH_WORKFLOW = `
+  mutation UnpublishWorkflow($workflowId: ID!) {
+    unpublishWorkflow(workflowId: $workflowId) {
+      workflowId
+      orgId
+      name
+      description
+      status
+      isBlueprint
+      definition
+      configuration
+      version
+      appId
+      createdBy
+      createdAt
+      updatedAt
+      metadata
+      timeout
+    }
+  }
+`;
+
 const UPDATE_WORKFLOW_CONFIGURATION = `
   mutation UpdateWorkflowConfiguration($workflowId: ID!, $configuration: AWSJSON!, $version: Int!) {
     updateWorkflowConfiguration(workflowId: $workflowId, configuration: $configuration, version: $version) {
@@ -334,6 +356,14 @@ class WorkflowApiService {
       { workflowId }
     );
     return response.publishWorkflow;
+  }
+
+  async unpublishWorkflow(workflowId: string) {
+    const response = await serverService.mutate<{ unpublishWorkflow: any }>(
+      UNPUBLISH_WORKFLOW,
+      { workflowId }
+    );
+    return response.unpublishWorkflow;
   }
 
   async updateWorkflowConfiguration(workflowId: string, configuration: string, version: number) {

@@ -376,6 +376,7 @@ type Mutation {
   updateWorkflow(input: UpdateWorkflowInput!): Workflow
   deleteWorkflow(workflowId: ID!): DeleteWorkflowResult
   publishWorkflow(workflowId: ID!): Workflow
+  unpublishWorkflow(workflowId: ID!): Workflow
   updateWorkflowConfiguration(workflowId: ID!, configuration: AWSJSON!, version: Int!): Workflow
   importBlueprint(blueprintId: ID!, appId: ID!, name: String, agentMapping: AWSJSON): Workflow
   importWorkflow(input: ImportWorkflowInput!): Workflow

@@ -24,6 +24,7 @@ import {
   Activity,
   BarChart3,
   Upload,
+  Undo2,
   ChevronRight,
   Pause,
 } from 'lucide-react';
@@ -474,6 +475,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
   const [startingRun, setStartingRun] = useState<string | null>(null);
   const [runDialogWorkflowId, setRunDialogWorkflowId] = useState<string | null>(null);
   const [publishingWorkflowId, setPublishingWorkflowId] = useState<string | null>(null);
+  const [unpublishingWorkflowId, setUnpublishingWorkflowId] = useState<string | null>(null);
   const { events: runEvents } = useExecutionSubscription(activeRun?.executionId ?? null);
   const runToastRef = useRef<string | null>(null);
 
@@ -815,6 +817,26 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       toast.error('Failed to publish workflow', { description: message });
     } finally {
       setPublishingWorkflowId(null);
+    }
+  };
+
+  const handleUnpublishWorkflow = async (workflowId: string) => {
+    try {
+      setUnpublishingWorkflowId(workflowId);
+      const unpublished = await workflowApiService.unpublishWorkflow(workflowId);
+      setWorkflows((prev) =>
+        prev.map((wf) =>
+          wf.workflowId === workflowId
+            ? { ...wf, status: unpublished?.status || 'DRAFT' }
+            : wf,
+        ),
+      );
+      toast.success('Workflow unpublished');
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Unknown error';
+      toast.error('Failed to unpublish workflow', { description: message });
+    } finally {
+      setUnpublishingWorkflowId(null);
     }
   };
 
@@ -1490,6 +1512,24 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                         {publishingWorkflowId === wf.workflowId
                           ? <Loader2 className="size-3 mr-1 animate-spin" />
                           : <Upload className="size-3 mr-1" />} Publish
+                      </Button>
+                    )}
+                    {/* The visible label says "workflow" so it is not mistaken for the
+                        app-level Unpublish. A PUBLISHED app serves this workflow and the
+                        server refuses until the app itself is unpublished. */}
+                    {isPublished && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="text-xs h-7 px-2"
+                        aria-label={`Unpublish workflow ${wf.name}`}
+                        disabled={unpublishingWorkflowId === wf.workflowId || app?.status === 'PUBLISHED'}
+                        title={app?.status === 'PUBLISHED' ? 'Unpublish the app first: a published app serves this workflow' : undefined}
+                        onClick={() => handleUnpublishWorkflow(wf.workflowId)}
+                      >
+                        {unpublishingWorkflowId === wf.workflowId
+                          ? <Loader2 className="size-3 mr-1 animate-spin" />
+                          : <Undo2 className="size-3 mr-1" />} Unpublish workflow
                       </Button>
                     )}
                     <Button

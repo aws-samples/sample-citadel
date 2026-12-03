@@ -140,7 +140,7 @@ const GATED_OPS: Record<string, { fn: string }> = {
  * Every other dispatch case is exempt from THIS guard because it already
  * gates by loading an existing row and reconciling ITS orgId
  * (getWorkflow/updateWorkflow/deleteWorkflow/publishWorkflow/
- * updateWorkflowConfiguration/exportWorkflow/getWorkflowVersion/
+ * unpublishWorkflow/updateWorkflowConfiguration/exportWorkflow/getWorkflowVersion/
  * listAppWorkflows/importBlueprint — all covered by field-level tests in
  * workflow-resolver.test.ts), or is a collection read with no create-shaped
  * client-orgId-trust surface (listWorkflows/listBlueprints).
@@ -152,6 +152,7 @@ const EXEMPT_OPS: Record<string, string> = {
   updateWorkflow: "existing-row org check via getWorkflow",
   deleteWorkflow: "existing-row org check via getWorkflow",
   publishWorkflow: "existing-row org check via getWorkflow",
+  unpublishWorkflow: "existing-row org check via getWorkflow",
   updateWorkflowConfiguration: "existing-row org check via getWorkflow",
   importBlueprint: "derives orgId from the target App row, not client input",
   exportWorkflow: "existing-row org check via getWorkflow",

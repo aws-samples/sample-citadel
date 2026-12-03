@@ -262,7 +262,7 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, the parameter holds an invalid value, or the organisation row could not be read.
 2. Open the `/citadel/governance/enforce/...` SSM parameter for this deployment and confirm it holds one of `permissive`, `shadow`, `strict`.
 3. In the gate reader's Lambda log group (Supervisor or the governance gate functions), search for `GovernanceModeUnresolved` to see the raw error, typically `AccessDeniedException` or `ParameterNotFound`.
-4. For `org_read_error`, confirm `ORGANIZATIONS_TABLE` is set on the worker, step runner and supervisor, and that their roles still hold the attribute-restricted `dynamodb:GetItem` grant on the organisation table (the request must carry a `ProjectionExpression`; a bare GetItem is denied by design so `EXTERNAL_ID#` rows stay unreadable). The step-runner timeout watchdog has no such grant and always applies the deployment values.
+4. For `org_read_error`, confirm `ORGANIZATIONS_TABLE` is set on the worker, step runner, supervisor and workflow timeout watchdog, and that their roles still hold the attribute-restricted `dynamodb:GetItem` grant on the organisation table (the request must carry a `ProjectionExpression`; a bare GetItem is denied by design so `EXTERNAL_ID#` rows stay unreadable). For `ssm_error`, check the same four functions for `ENVIRONMENT` and the `ssm:GetParameter` grant on `/citadel/governance/enforce/<env>` and `/citadel/governance/effective_at/<env>`.
 
 **Likely causes.**
 

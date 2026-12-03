@@ -3,6 +3,12 @@
  * step runner, supervisor, workflow timeout watchdog) read an organisation's
  * enforcement-mode override from the organisation table.
  *
+ * The same four also resolve the deployment enforcement mode and grandfathering
+ * cutoff from SSM (`/citadel/governance/enforce/<env>` and
+ * `/citadel/governance/effective_at/<env>`), which needs `ENVIRONMENT` and a
+ * GetParameter grant. Without them a function resolves the deployment mode to
+ * 'strict' and the per-organisation override is not consulted.
+ *
  * The organisation table also holds `EXTERNAL_ID#<name>` rows whose
  * `externalId` attribute is a per-tenant STS secret, so a table-wide read
  * grant would let a compromised worker read other tenants' external ids. The
@@ -328,6 +334,84 @@ describe("ArbiterStack: per-organisation enforcement mode read access", () => {
         ).toHaveLength(0);
       },
     );
+  });
+
+  describe("deployment enforcement mode source (ENVIRONMENT + SSM read)", () => {
+    const ENFORCE_ARN =
+      "arn:aws:ssm:us-east-1:123456789012:parameter/citadel/governance/enforce/test";
+    const EFFECTIVE_AT_ARN =
+      "arn:aws:ssm:us-east-1:123456789012:parameter/citadel/governance/effective_at/test";
+    let template: Template;
+    beforeAll(() => {
+      template = synth(true);
+    });
+
+    const onGovernanceParameters = (s: Statement): boolean =>
+      JSON.stringify(s.Resource ?? "").includes("/citadel/governance/");
+    const resourcesOf = (s: Statement): string[] =>
+      Array.isArray(s.Resource)
+        ? (s.Resource as string[])
+        : [String(s.Resource)];
+
+    test.each(GOVERNED_FUNCTIONS)("%s carries ENVIRONMENT", (prefix) => {
+      const { props } = functionResource(template, prefix);
+      expect(props.Environment?.Variables?.ENVIRONMENT).toBe("test");
+    });
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s has exactly one statement on the governance parameters: GetParameter only",
+      (prefix) => {
+        const onParameters = statementsFor(template, prefix).filter(
+          onGovernanceParameters,
+        );
+        expect(onParameters).toHaveLength(1);
+        expect(onParameters[0].Effect).toBe("Allow");
+        expect(actionsOf(onParameters[0])).toEqual(["ssm:GetParameter"]);
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s reads exactly the enforce and effective_at parameters of its environment",
+      (prefix) => {
+        const [stmt] = statementsFor(template, prefix).filter(
+          onGovernanceParameters,
+        );
+        expect(resourcesOf(stmt).sort()).toEqual(
+          [EFFECTIVE_AT_ARN, ENFORCE_ARN].sort(),
+        );
+        expect(JSON.stringify(stmt.Resource)).not.toContain("*");
+      },
+    );
+
+    test.each(GOVERNED_FUNCTIONS)(
+      "%s has no SSM write, history or path-read action on the governance parameters",
+      (prefix) => {
+        const actions = statementsFor(template, prefix)
+          .filter(onGovernanceParameters)
+          .flatMap(actionsOf);
+        for (const forbidden of [
+          "ssm:PutParameter",
+          "ssm:DeleteParameter",
+          "ssm:GetParameters",
+          "ssm:GetParametersByPath",
+          "ssm:GetParameterHistory",
+          "ssm:*",
+        ]) {
+          expect(actions).not.toContain(forbidden);
+        }
+      },
+    );
+
+    test("the watchdog's mode source matches the step runner's, statement for statement", () => {
+      const watchdog = statementsFor(
+        template,
+        "WorkflowTimeoutWatchdogFunction",
+      ).filter(onGovernanceParameters);
+      const stepRunner = statementsFor(template, "StepRunnerFunction").filter(
+        onGovernanceParameters,
+      );
+      expect(watchdog).toEqual(stepRunner);
+    });
   });
 
   test("the reader projects exactly the attributes the grant allows", () => {

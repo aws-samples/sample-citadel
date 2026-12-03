@@ -179,6 +179,8 @@ export const handler: AppSyncResolverHandler<
         return await deleteWorkflow(args.workflowId, userId, event);
       case "publishWorkflow":
         return await publishWorkflow(args.workflowId, userId, event);
+      case "unpublishWorkflow":
+        return await unpublishWorkflow(args.workflowId, userId, event);
       case "updateWorkflowConfiguration":
         return await updateWorkflowConfiguration(
           args.workflowId,
@@ -276,7 +278,10 @@ async function gateWorkflowWrite(
         action: "delete",
         appId: await storedWorkflowAppId(args.workflowId),
       });
+    // unpublishWorkflow shares publishWorkflow's gate category: whoever may
+    // publish a workflow may retire it.
     case "publishWorkflow":
+    case "unpublishWorkflow":
       return assertWriteAllowed("workflow", event, {
         action: "publish",
         appId: await storedWorkflowAppId(args.workflowId),
@@ -1138,6 +1143,123 @@ export async function publishWorkflow(
   });
 
   return result.Attributes;
+}
+
+/**
+ * Moves a PUBLISHED workflow back to DRAFT so it can be edited or deleted
+ * (deleteWorkflow refuses PUBLISHED). Same access and role-gate category as
+ * publishWorkflow.
+ *
+ * Refused while the workflow is still bound to an app whose #META status is
+ * PUBLISHED: that app serves the workflow, and unpublishing it underneath
+ * the live endpoint would leave a published app with a DRAFT workflow. The
+ * app is read with a consistent read, and a failed read fails the call.
+ * A dangling appId (the app row is gone) does not block.
+ *
+ * Idempotent: a workflow that is not PUBLISHED is returned unchanged, with no
+ * write, event or ledger row.
+ *
+ * The status write is conditional on the workflow still being PUBLISHED. The
+ * app check and that write are not one transaction, so an app published in
+ * between is not caught; the result is a PUBLISHED app with a DRAFT
+ * workflow, which is repaired by publishing the workflow again.
+ */
+async function unpublishWorkflow(
+  workflowId: string,
+  userId: string,
+  event: unknown,
+): Promise<unknown> {
+  const workflow = await getWorkflow(workflowId, userId, event);
+  if (!workflow) {
+    throw new Error("Workflow not found");
+  }
+
+  if (workflow.status !== "PUBLISHED") {
+    return workflow;
+  }
+
+  const appId =
+    typeof workflow.appId === "string" &&
+    workflow.appId !== "" &&
+    workflow.appId !== "undefined"
+      ? workflow.appId
+      : null;
+  if (appId) {
+    const appResult = await docClient.send(
+      new GetCommand({
+        TableName: APPS_TABLE,
+        Key: { appId },
+        ConsistentRead: true,
+      }),
+    );
+    if (appResult.Item?.status === "PUBLISHED") {
+      throw new Error(
+        `Cannot unpublish workflow ${workflowId}: it is bound to app ${appId}, which is PUBLISHED. ` +
+          `Unpublish the app first, or unbind the workflow from the app.`,
+      );
+    }
+  }
+
+  const now = new Date().toISOString();
+  let updated: Record<string, unknown> | undefined;
+  try {
+    const result = await docClient.send(
+      new UpdateCommand({
+        TableName: WORKFLOWS_TABLE,
+        Key: { workflowId },
+        UpdateExpression:
+          "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
+        ConditionExpression: "#status = :published",
+        ExpressionAttributeNames: {
+          "#status": "status",
+          "#updatedAt": "updatedAt",
+          "#version": "version",
+        },
+        ExpressionAttributeValues: {
+          ":status": "DRAFT",
+          ":published": "PUBLISHED",
+          ":updatedAt": now,
+          ":nextVersion": workflow.version + 1,
+        },
+        ReturnValues: "ALL_NEW",
+      }),
+    );
+    updated = result.Attributes;
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error(
+        "Conflict: workflow was modified concurrently. Please retry.",
+      );
+    }
+    throw error;
+  }
+
+  await emitEvent("workflow.unpublished", {
+    workflowId,
+    orgId: workflow.orgId,
+    userId,
+  });
+
+  // Governance-ledger audit row (scope 'workflow-unpublish'), the counterpart
+  // of publishWorkflow's 'workflow-publish-approval' row. Written after the
+  // workflow is DRAFT, before the response. FAIL-CLOSED: a LedgerWriteError
+  // fails the mutation. The tenant is the workflow row's own org (never
+  // client input); a blank org is refused by the writer.
+  await writeAuditRow({
+    scope: "workflow-unpublish",
+    decision: "permit",
+    requestingAgent: "workflow-unpublish",
+    targetAgent: workflowId,
+    reason: `Workflow ${workflowId} unpublished by ${userId}`,
+    orgId: workflow.orgId ?? "",
+    decidedBy: userId,
+    workflowId,
+  });
+
+  return updated;
 }
 
 async function updateWorkflowConfiguration(

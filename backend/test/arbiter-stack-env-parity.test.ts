@@ -362,20 +362,19 @@ const TARGETS: Target[] = [
     // schedule_frontier -> executor.invoke_node runs the release gate, the
     // record-approval gate and the approval-park check on every stalled-node
     // re-dispatch. None of their inputs are on this function: the release gate
-    // is skipped (RELEASE_DISPATCH_ENVIRONMENT unset), the approval gate reads
-    // Table(None) and fails closed in strict, and the governance mode resolves
-    // without ENVIRONMENT. Wiring them needs read grants (agent config table,
-    // release tables, governance SSM parameters) that the watchdog role
+    // is skipped (RELEASE_DISPATCH_ENVIRONMENT unset) and the approval gate
+    // reads Table(None) and fails closed in strict. Wiring them needs read
+    // grants (agent config table, release tables) that the watchdog role
     // deliberately lacks (least-privilege decision a41e12a6; the Step Runner
     // test pins dynamodb:Query as NOT granted), so this is a design change
-    // tracked as a follow-up, not a one-line env fix. ORGANIZATIONS_TABLE is
-    // wired (CIT-217 slice 2); the per-org override is read only while the
-    // deployment mode is below strict, so it stays unused here until
-    // ENVIRONMENT and the SSM grant are wired.
+    // tracked as a follow-up, not a one-line env fix. ORGANIZATIONS_TABLE and
+    // the deployment enforcement mode source (ENVIRONMENT plus a GetParameter
+    // grant on the enforce and effective_at parameters) are wired like the
+    // worker, step runner and supervisor, so the per-org override is
+    // consulted when the deployment mode is below strict.
     knownGaps: {
       AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
       APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
-      ENVIRONMENT: "governance mode SSM path; role has no ssm grant",
       RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
     },

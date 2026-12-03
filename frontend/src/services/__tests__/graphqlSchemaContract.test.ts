@@ -6,7 +6,7 @@
  * or a selected field that does not exist on the return type) fails the build.
  *
  * Scope: the workflow/execution operations wired into the canvas —
- * startExecution, cancelExecution, publishWorkflow, createWorkflow,
+ * startExecution, cancelExecution, publishWorkflow, unpublishWorkflow, createWorkflow,
  * updateWorkflow, and the onWorkflowProgress subscription.
  */
 
@@ -22,7 +22,7 @@ import type {
 } from 'graphql';
 
 import { START_EXECUTION, CANCEL_EXECUTION } from '../executionApiService';
-import { CREATE_WORKFLOW, UPDATE_WORKFLOW, PUBLISH_WORKFLOW } from '../workflowApiService';
+import { CREATE_WORKFLOW, UPDATE_WORKFLOW, PUBLISH_WORKFLOW, UNPUBLISH_WORKFLOW } from '../workflowApiService';
 import { ON_WORKFLOW_PROGRESS } from '../../hooks/useExecutionSubscription';
 
 const SDL_PATH = path.resolve(__dirname, '../../../../backend/src/schema/schema.graphql');
@@ -104,6 +104,7 @@ const OPERATIONS: OpCase[] = [
   { label: 'startExecution', doc: START_EXECUTION, root: 'Mutation', field: 'startExecution', returnType: 'Execution' },
   { label: 'cancelExecution', doc: CANCEL_EXECUTION, root: 'Mutation', field: 'cancelExecution', returnType: 'Execution' },
   { label: 'publishWorkflow', doc: PUBLISH_WORKFLOW, root: 'Mutation', field: 'publishWorkflow', returnType: 'Workflow' },
+  { label: 'unpublishWorkflow', doc: UNPUBLISH_WORKFLOW, root: 'Mutation', field: 'unpublishWorkflow', returnType: 'Workflow' },
   { label: 'createWorkflow', doc: CREATE_WORKFLOW, root: 'Mutation', field: 'createWorkflow', returnType: 'Workflow' },
   { label: 'updateWorkflow', doc: UPDATE_WORKFLOW, root: 'Mutation', field: 'updateWorkflow', returnType: 'Workflow' },
   { label: 'onWorkflowProgress', doc: ON_WORKFLOW_PROGRESS, root: 'Subscription', field: 'onWorkflowProgress', returnType: 'WorkflowProgressEvent' },
