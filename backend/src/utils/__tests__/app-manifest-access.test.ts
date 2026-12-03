@@ -1,6 +1,7 @@
 import {
   callerMeetsAppRole,
   readAppManifest,
+  revokeBlockedReason,
   type AppManifestAcl,
   type AppRole,
 } from "../app-manifest-access";
@@ -154,5 +155,88 @@ describe("readAppManifest", () => {
       customDescriptorContent: JSON.stringify({ manifest: { orgId: ORG } }),
     };
     expect(readAppManifest(record)).toEqual({ orgId: ORG });
+  });
+});
+
+describe("revokeBlockedReason — the last owner cannot be revoked", () => {
+  const owner = (role = "owner") => ({ role });
+
+  test("refuses to revoke the only owner entry", () => {
+    expect(revokeBlockedReason(manifest({ [CREATOR]: owner() }), CREATOR)).toBe(
+      "last_owner",
+    );
+  });
+
+  test("refuses to revoke the only owner when that owner is not the creator", () => {
+    expect(revokeBlockedReason(manifest({ [OTHER]: owner() }), OTHER)).toBe(
+      "last_owner",
+    );
+  });
+
+  test("refuses to revoke the only owner even when the creator has an editor entry", () => {
+    expect(
+      revokeBlockedReason(
+        manifest({ [OTHER]: owner(), [CREATOR]: owner("editor") }),
+        OTHER,
+      ),
+    ).toBe("last_owner");
+  });
+
+  test("allows revoking one of two owners", () => {
+    const m = manifest({ [CREATOR]: owner(), [OTHER]: owner() });
+    expect(revokeBlockedReason(m, CREATOR)).toBeNull();
+    expect(revokeBlockedReason(m, OTHER)).toBeNull();
+  });
+
+  test("allows revoking a non-owner while an owner remains", () => {
+    expect(
+      revokeBlockedReason(
+        manifest({ [CREATOR]: owner(), [OTHER]: owner("editor") }),
+        OTHER,
+      ),
+    ).toBeNull();
+  });
+
+  test("refuses to revoke a demoted creator's entry while no owner exists (they would regain owner)", () => {
+    const m = manifest({ [CREATOR]: owner("editor") });
+    expect(meets(m, "owner")).toBe(false);
+    expect(revokeBlockedReason(m, CREATOR)).toBe("creator_would_regain_owner");
+  });
+
+  test("allows revoking a demoted creator's entry once another owner exists", () => {
+    expect(
+      revokeBlockedReason(
+        manifest({ [CREATOR]: owner("viewer"), [OTHER]: owner() }),
+        CREATOR,
+      ),
+    ).toBeNull();
+  });
+
+  test("allows revoking a non-creator's entry on an app with no owner entry", () => {
+    expect(
+      revokeBlockedReason(manifest({ [OTHER]: owner("editor") }), OTHER),
+    ).toBeNull();
+  });
+
+  test("a user with no entry is a no-op revoke, not a last-owner refusal", () => {
+    expect(
+      revokeBlockedReason(manifest({ [CREATOR]: owner() }), "nobody"),
+    ).toBeNull();
+    expect(revokeBlockedReason(manifest(undefined), "nobody")).toBeNull();
+  });
+
+  test("an inherited property name is not an entry", () => {
+    expect(
+      revokeBlockedReason(manifest({ [OTHER]: owner() }), "constructor"),
+    ).toBeNull();
+  });
+
+  test("a manifest with no createdBy never triggers the regain refusal", () => {
+    expect(
+      revokeBlockedReason(
+        manifest({ [OTHER]: owner("editor") }, { createdBy: undefined }),
+        OTHER,
+      ),
+    ).toBeNull();
   });
 });

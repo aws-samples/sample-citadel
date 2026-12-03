@@ -86,3 +86,44 @@ export function callerMeetsAppRole(
 
   return meetsExplicitRole || isImplicitCreatorOwner;
 }
+
+export type RevokeBlockedReason = "last_owner" | "creator_would_regain_owner";
+
+/**
+ * Why revoking `targetUserId`'s access entry must be refused, or null when it
+ * may go ahead.
+ *
+ * `callerMeetsAppRole` hands the recorded creator an implicit owner while the
+ * app has no owner entry and the creator has no entry of their own. A revoke
+ * that removes the last owner entry therefore does not remove ownership: it
+ * returns it to the creator, or leaves a non-creator's app with no owner, so
+ * it is refused:
+ *   - `last_owner`: the target holds the only owner entry.
+ *   - `creator_would_regain_owner`: the app has no owner entry, and the target
+ *     is the creator holding a non-owner entry; deleting it would hand them
+ *     the implicit owner.
+ * Grant another owner first, then revoke.
+ */
+export function revokeBlockedReason(
+  manifest: AppManifestAcl,
+  targetUserId: string,
+): RevokeBlockedReason | null {
+  const access = manifest.access;
+  if (!access || !Object.prototype.hasOwnProperty.call(access, targetUserId)) {
+    return null;
+  }
+  const ownerCount = Object.values(access).filter(
+    (entry) => entry?.role === "owner",
+  ).length;
+  if (access[targetUserId]?.role === "owner") {
+    return ownerCount === 1 ? "last_owner" : null;
+  }
+  if (
+    ownerCount === 0 &&
+    !!manifest.createdBy &&
+    manifest.createdBy === targetUserId
+  ) {
+    return "creator_would_regain_owner";
+  }
+  return null;
+}
