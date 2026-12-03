@@ -4,7 +4,10 @@
  * it is told who the caller is. Protocols that never use the platform identity
  * pass untouched.
  */
-import { validateImportDescriptor } from "../agent-config-resolver";
+import {
+  validateImportDescriptor,
+  validateImportInvokeIdentity,
+} from "../agent-config-resolver";
 
 const PLATFORM = "111122223333";
 const CUSTOMER = "999988887777";
@@ -265,5 +268,132 @@ describe("validateImportDescriptor: client-supplied approval marker", () => {
     );
     expect(r.valid).toBe(false);
     expect(r.platformTargetApproved).toBeFalsy();
+  });
+});
+
+describe("validateImportInvokeIdentity: padded references are compared trimmed", () => {
+  const WRAPS: ReadonlyArray<readonly [string, (s: string) => string]> = [
+    ["a leading space", (s) => ` ${s}`],
+    ["a trailing space", (s) => `${s} `],
+    ["a leading tab", (s) => `\t${s}`],
+    ["a trailing tab", (s) => `${s}\t`],
+    ["spaces and tabs on both sides", (s) => ` \t ${s} \t `],
+  ];
+
+  describe.each(WRAPS)("with %s", (_label, wrap) => {
+    it("treats a padded LAMBDA_INVOKE target like the trimmed one", () => {
+      const r = validateImportInvokeIdentity(
+        descriptor(
+          { target: wrap(fnArn(CUSTOMER)) },
+          { invocationRoleArn: roleArn(CUSTOMER) },
+        ),
+        asArchitect,
+      );
+      expect(r).toEqual({
+        valid: true,
+        errors: [],
+        platformTargetApproved: false,
+      });
+    });
+
+    it("treats a padded BEDROCK_AGENT handle like the trimmed one", () => {
+      const r = validateImportInvokeIdentity(
+        bedrock(
+          { target: wrap(HANDLE), account: CUSTOMER, region: REGION },
+          { invocationRoleArn: roleArn(CUSTOMER) },
+        ),
+        asArchitect,
+      );
+      expect(r.valid).toBe(true);
+    });
+
+    it("treats a padded protocol like the trimmed one", () => {
+      const r = validateImportInvokeIdentity(
+        descriptor({ protocol: wrap("LAMBDA_INVOKE") }),
+        asArchitect,
+      );
+      expect(r.valid).toBe(false);
+      expect(r.errors.join(";")).toMatch(/invoke role/i);
+    });
+
+    it("still approves a padded platform target for an admin, bound to the trimmed target", () => {
+      const r = validateImportInvokeIdentity(
+        descriptor({ target: wrap(fnArn(PLATFORM)) }),
+        asAdmin,
+      );
+      expect(r.valid).toBe(true);
+      expect(r.platformTargetApproved).toBe(true);
+    });
+
+    it("compares a padded nested invoke role by its account", () => {
+      const r = validateImportInvokeIdentity(
+        descriptor({
+          target: fnArn(PLATFORM),
+          roleArn: wrap(roleArn(CUSTOMER)),
+        }),
+        asArchitect,
+      );
+      expect(r.valid).toBe(false);
+      expect(r.errors.join(";")).toMatch(/does not match/i);
+    });
+
+    it("compares a padded flat invoke role by its account", () => {
+      const r = validateImportInvokeIdentity(
+        descriptor(
+          { target: fnArn(PLATFORM) },
+          { invocationRoleArn: wrap(roleArn(CUSTOMER)) },
+        ),
+        asArchitect,
+      );
+      expect(r.valid).toBe(false);
+      expect(r.errors.join(";")).toMatch(/does not match/i);
+    });
+
+    it("compares a padded origin.sourceArn alias ARN against the role's account", () => {
+      const r = validateImportInvokeIdentity(
+        bedrock(
+          {},
+          { invocationRoleArn: roleArn(CUSTOMER) },
+          { sourceArn: wrap(aliasArn(PLATFORM)) },
+        ),
+        asArchitect,
+      );
+      expect(r.valid).toBe(false);
+      expect(r.errors.join(";")).toMatch(/does not match/i);
+    });
+
+    it("compares a padded origin.account and origin.region claim", () => {
+      const wrongAccount = validateImportInvokeIdentity(
+        bedrock(
+          {},
+          { invocationRoleArn: roleArn(CUSTOMER) },
+          { account: wrap(PLATFORM) },
+        ),
+        asArchitect,
+      );
+      expect(wrongAccount.valid).toBe(false);
+      const wrongRegion = validateImportInvokeIdentity(
+        bedrock(
+          {},
+          { invocationRoleArn: roleArn(CUSTOMER) },
+          { region: wrap("us-east-1") },
+        ),
+        asArchitect,
+      );
+      expect(wrongRegion.valid).toBe(false);
+      expect(wrongRegion.errors.join(";")).toMatch(/region/i);
+    });
+  });
+
+  it("the unpadded alias ARN control is refused the same way", () => {
+    const r = validateImportInvokeIdentity(
+      bedrock(
+        {},
+        { invocationRoleArn: roleArn(CUSTOMER) },
+        { sourceArn: aliasArn(PLATFORM) },
+      ),
+      asArchitect,
+    );
+    expect(r.valid).toBe(false);
   });
 });

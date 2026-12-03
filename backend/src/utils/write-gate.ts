@@ -11,8 +11,8 @@
  *   - tool    : registry:create / registry:update, as integration writes.
  *   - datastore: the same grants as integration writes (integration-resolver's
  *               requireRegistryWritePermission): registry:create to create,
- *               registry:update to update, delete and connect (there is no
- *               registry:delete grant). architect and admin hold them. It is
+ *               registry:update to update, delete, connect, disconnect and
+ *               test (there is no registry:delete grant). architect and admin hold them. It is
  *               its own kind so a denial reads "... a data store" and the
  *               RoleGateDenied `Kind` dimension separates it from tool configs.
  *   - conversation: intake messages and consent records. Every platform role
@@ -50,6 +50,8 @@ export type WriteAction =
   | "cancel"
   | "resume"
   | "connect"
+  | "disconnect"
+  | "test"
   | "write";
 
 /** Every platform role (the Cognito groups the permission matrix knows). */

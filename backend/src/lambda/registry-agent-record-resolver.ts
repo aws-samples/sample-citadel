@@ -118,7 +118,11 @@ import {
   type ApiKeyDeps,
 } from "./app-api-key-management";
 import { getAppMetrics as getAppMetricsImpl } from "./app-metrics-handler";
-import { callerMeetsAppRole } from "../utils/app-manifest-access";
+import {
+  callerMeetsAppRole,
+  revokeBlockedReason,
+  type RevokeBlockedReason,
+} from "../utils/app-manifest-access";
 import {
   AppLockContentionError,
   AppLockLostError,
@@ -3631,6 +3635,13 @@ async function grantAppAccess(
   return projectAgentAppNormalized(updated);
 }
 
+const REVOKE_BLOCKED_MESSAGES: Record<RevokeBlockedReason, string> = {
+  last_owner:
+    "ValidationError: cannot revoke the last owner of an app; grant owner to another user first",
+  creator_would_regain_owner:
+    "ValidationError: revoking the creator's access would restore their implicit owner role because the app has no owner; grant owner to another user first",
+};
+
 async function revokeAppAccess(
   appId: string,
   targetUserId: string,
@@ -3640,15 +3651,23 @@ async function revokeAppAccess(
   const { record: updated } = await commitManifestMutation({
     appId,
     access: { event, role: "owner" },
-    plan: () => ({
-      mutate: (m) => {
-        const access = m.access || {};
-        delete access[targetUserId];
-        m.access = access;
-        m.version = (m.version ?? 1) + 1;
-      },
-      context: undefined,
-    }),
+    plan: (record) => {
+      // Under the manifest lock, against the fresh manifest: a concurrent
+      // grant or revoke cannot make this check stale.
+      const blocked = revokeBlockedReason(readManifest(record), targetUserId);
+      if (blocked) {
+        throw new Error(REVOKE_BLOCKED_MESSAGES[blocked]);
+      }
+      return {
+        mutate: (m) => {
+          const access = m.access || {};
+          delete access[targetUserId];
+          m.access = access;
+          m.version = (m.version ?? 1) + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.access.revoked", {

@@ -288,6 +288,8 @@ const DATASTORE_WRITE_ACTIONS: ReadonlyMap<string, WriteAction> = new Map([
   ["updateDataStore", "update"],
   ["deleteDataStore", "delete"],
   ["connectDataStore", "connect"],
+  ["disconnectDataStore", "disconnect"],
+  ["testDataStoreConnection", "test"],
 ]);
 
 export async function handler(event: AppSyncEvent) {
@@ -302,11 +304,11 @@ export async function handler(event: AppSyncEvent) {
   try {
     // Role gate (utils/write-gate.ts, "datastore" kind): the grants
     // integration-resolver applies to integration writes. registry:create
-    // creates; registry:update updates, deletes and connects (there is no
-    // registry:delete grant). architect and admin hold them. Runs before any
-    // org lookup, Secrets Manager, IAM or DynamoDB access. Staged by the
-    // role-gate mode: shadow and permissive log and proceed, strict throws.
-    // disconnectDataStore and testDataStoreConnection are not gated here.
+    // creates; registry:update updates, deletes, connects, disconnects and
+    // tests (there is no registry:delete grant). architect and admin hold
+    // them. Runs before any org lookup, Secrets Manager, IAM or DynamoDB
+    // access. Staged by the role-gate mode: shadow and permissive log and
+    // proceed, strict throws.
     const gatedAction = DATASTORE_WRITE_ACTIONS.get(fieldName);
     if (gatedAction) {
       await assertWriteAllowed("datastore", event, { action: gatedAction });

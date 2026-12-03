@@ -362,6 +362,65 @@ function asTrimmedString(value: unknown): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
+/**
+ * Copy of `block` with the named keys trimmed when they hold a string. A key
+ * that is absent stays absent and a non-string value is left for the
+ * validator to reject. Unlike {@link asTrimmedString} a blank string stays a
+ * blank string, so "required" checks still see the field as present and empty.
+ */
+function withTrimmedStrings(
+  block: Record<string, unknown>,
+  keys: readonly string[],
+): Record<string, unknown> {
+  const copy = { ...block };
+  for (const key of keys) {
+    const value = copy[key];
+    if (typeof value === "string") copy[key] = value.trim();
+  }
+  return copy;
+}
+
+/**
+ * Normalises, once and before anything reads them, every reference the
+ * invoke-identity rules compare or persist: the invocation's protocol, target,
+ * invoke and analysis role ARNs and claimed account/region, the origin's
+ * source ARN and claimed account/region, and the flat role fields. The
+ * validator, the platform-target approval marker (bound to the target string),
+ * the persisted record and the adapter then all see the same value. Returns a
+ * copy; the caller's object is never written (a second import of the same
+ * object must not carry our own stamps).
+ */
+function normaliseImportInvokeInput(input: unknown): unknown {
+  if (!isRecord(input)) return input;
+  const root = withTrimmedStrings(input, [
+    "invocationRoleArn",
+    "invocationAnalysisRoleArn",
+  ]);
+  if (isRecord(root.invocation)) {
+    root.invocation = withTrimmedStrings(root.invocation, [
+      "protocol",
+      "target",
+      "roleArn",
+      "analysisRoleArn",
+      "account",
+      "region",
+    ]);
+  }
+  if (isRecord(root.origin)) {
+    root.origin = withTrimmedStrings(root.origin, [
+      "sourceArn",
+      "account",
+      "region",
+    ]);
+  }
+  return root;
+}
+
+/** The trimmed string; any other value unchanged, for the validator to reject. */
+function trimmedWhenString(value: unknown): unknown {
+  return typeof value === "string" ? value.trim() : value;
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((v) => typeof v === "string")
     ? (value as string[])
@@ -489,12 +548,12 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   const authHeader = asNonEmptyString(flat.invocationAuthHeader);
   if (authHeader) auth.header = authHeader;
 
-  const region = asNonEmptyString(flat.region);
-  const account = asNonEmptyString(flat.account);
+  const region = asTrimmedString(flat.region);
+  const account = asTrimmedString(flat.account);
 
   const invocation: Record<string, unknown> = {
-    protocol: flat.invocationProtocol,
-    target: flat.invocationTarget,
+    protocol: trimmedWhenString(flat.invocationProtocol),
+    target: trimmedWhenString(flat.invocationTarget),
     auth,
     mode: asNonEmptyString(flat.invocationMode) ?? "sync",
   };
@@ -506,7 +565,7 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
     discoveredAt: new Date().toISOString(),
     ownership: "external",
   };
-  const sourceArn = asNonEmptyString(flat.sourceArn);
+  const sourceArn = asTrimmedString(flat.sourceArn);
   if (sourceArn) origin.sourceArn = sourceArn;
   if (account) origin.account = account;
   if (region) origin.region = region;
@@ -1278,9 +1337,12 @@ async function describeAgentCandidate(
  *   was not supplied.
  */
 export async function importAgent(
-  input: unknown,
+  rawInput: unknown,
   event: ImportAgentEvent,
 ): Promise<AgentConfig | ImportConflictResult> {
+  // Normalise the references once, before the validator, the approval stamp
+  // and the persisted record read them (see normaliseImportInvokeInput).
+  const input = normaliseImportInvokeInput(rawInput);
   // 1. Validate the import descriptor (invocation + origin). Reused from the
   //    agent-config resolver so import and create stay in lock-step.
   //    (CIT-477: also rejects a client-supplied platform-target approval. The
@@ -2338,14 +2400,16 @@ function buildTestInvocationDescriptor(
   }
 
   const invocation: AgentInvocationBlock = {
-    protocol: flat.invocationProtocol as AgentInvocationProtocol,
-    target: flat.invocationTarget as string,
+    protocol: trimmedWhenString(
+      flat.invocationProtocol,
+    ) as AgentInvocationProtocol,
+    target: trimmedWhenString(flat.invocationTarget) as string,
     auth,
     mode: (asNonEmptyString(flat.invocationMode) ??
       "sync") as AgentInvocationMode,
   };
-  const region = asNonEmptyString(flat.region);
-  const account = asNonEmptyString(flat.account);
+  const region = asTrimmedString(flat.region);
+  const account = asTrimmedString(flat.account);
   if (region) invocation.region = region;
   if (account) invocation.account = account;
   // Optional operator-supplied CROSS-ACCOUNT invoke role (US-IMP Phase-2).
@@ -2607,8 +2671,8 @@ function buildProbeCandidate(
     discoveredAt: new Date().toISOString(),
     ownership: "external",
   };
-  const region = asNonEmptyString(flat.region);
-  const account = asNonEmptyString(flat.account);
+  const region = asTrimmedString(flat.region);
+  const account = asTrimmedString(flat.account);
   if (region) origin.region = region;
   if (account) origin.account = account;
   return { origin, displayName: deriveDisplayName(target), reference: target };
