@@ -312,3 +312,85 @@ describe('AgentDetails — ApprovalHistory wiring', () => {
     expect(screen.queryByTestId('approval-history')).not.toBeInTheDocument();
   });
 });
+
+describe('AgentDetails — delete outcome (CIT-537)', () => {
+  const REFUSAL =
+    'Cannot delete agent agent-1: it is still used by app "Claims" (app-1), workflow "Intake" (wf-1). Remove those references first; nothing was deleted.';
+  let confirmSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (agentConfigService.getAgentCode as jest.Mock).mockRejectedValue(new Error('no code'));
+    (agentConfigService.getAgentConfig as jest.Mock).mockResolvedValue(makeRegistryAgent('inactive', 'REJECTED'));
+    confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    confirmSpy.mockRestore();
+  });
+
+  async function clickDelete(onBack: jest.Mock, onSave: jest.Mock) {
+    render(<AgentDetails agentId="agent-1" onBack={onBack} onSave={onSave} />);
+    await waitFor(() => expect(screen.getByText('Delete')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Delete'));
+  }
+
+  it('shows the refusal message, with the referrer list, when the backend answers success: false', async () => {
+    (agentConfigService.deleteAgentConfig as jest.Mock).mockResolvedValue({ success: false, message: REFUSAL });
+    const onBack = jest.fn();
+    const onSave = jest.fn();
+
+    await clickDelete(onBack, onSave);
+
+    expect(await screen.findByText(REFUSAL, { exact: false })).toBeInTheDocument();
+  });
+
+  it('stays on the page and does not report a save when the delete is refused', async () => {
+    (agentConfigService.deleteAgentConfig as jest.Mock).mockResolvedValue({ success: false, message: REFUSAL });
+    const onBack = jest.fn();
+    const onSave = jest.fn();
+
+    await clickDelete(onBack, onSave);
+    await screen.findByText(REFUSAL, { exact: false });
+
+    expect(onBack).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('uses a generic message when a refusal carries none', async () => {
+    (agentConfigService.deleteAgentConfig as jest.Mock).mockResolvedValue({ success: false });
+
+    await clickDelete(jest.fn(), jest.fn());
+
+    expect(await screen.findByText('Failed to delete agent', { exact: false })).toBeInTheDocument();
+  });
+
+  it('returns to the catalogue and reports a save when the delete succeeds', async () => {
+    (agentConfigService.deleteAgentConfig as jest.Mock).mockResolvedValue({ success: true, message: 'deleted' });
+    const onBack = jest.fn();
+    const onSave = jest.fn();
+
+    await clickDelete(onBack, onSave);
+
+    await waitFor(() => expect(onBack).toHaveBeenCalledTimes(1));
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the error when the call throws', async () => {
+    (agentConfigService.deleteAgentConfig as jest.Mock).mockRejectedValue(new Error('network down'));
+    const onBack = jest.fn();
+
+    await clickDelete(onBack, jest.fn());
+
+    expect(await screen.findByText('network down', { exact: false })).toBeInTheDocument();
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('does not call the backend when the confirmation is declined', async () => {
+    confirmSpy.mockReturnValue(false);
+
+    await clickDelete(jest.fn(), jest.fn());
+
+    expect(agentConfigService.deleteAgentConfig).not.toHaveBeenCalled();
+  });
+});

@@ -784,6 +784,12 @@ type AgentConfig {
   # tell registry-backed records from legacy ones — do not infer it from
   # `name` or any other field.
   registryStatus: String
+  # "incomplete" when the record's config cannot yield a supervisor tool, in
+  # which case the record is projected `inactive` whatever its Registry
+  # status says. Null on a complete config, on legacy rows and on records
+  # read from the Registry directly: only the list read from the agents-table
+  # projection carries it.
+  configStatus: String
   # AppSync caller identity who created this record (CIT-043 ownership).
   # Absent on legacy, non-registry rows that predate the field.
   createdBy: String

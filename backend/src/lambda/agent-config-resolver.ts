@@ -293,6 +293,12 @@ interface AgentConfig {
   /** Raw Registry status (CIT-043 visibility filtering). */
   registryStatus?: string;
   /**
+   * "incomplete" when the config cannot yield a supervisor tool (the row is
+   * then projected inactive whatever its Registry status). Read from the
+   * agents-table projection row; absent on a complete config.
+   */
+  configStatus?: string;
+  /**
    * Back-pointer to the Registry recordId carried on DynamoDB cache rows
    * that mirror a registry record (set by syncNameKeyedRow). Absent on
    * true legacy rows and on registry-mapped rows.
@@ -640,6 +646,8 @@ async function listAgentConfigsFromProjection(
         typeof item.registryStatus === "string"
           ? item.registryStatus
           : undefined,
+      configStatus:
+        typeof item.configStatus === "string" ? item.configStatus : undefined,
       registryRecordId:
         typeof item.registryRecordId === "string"
           ? item.registryRecordId
