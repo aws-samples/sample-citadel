@@ -104,9 +104,18 @@ describe("BackendStack: cross-account hop roles and the organisation trust polic
         (p.Properties.Roles ?? []).some((r: Json) => r.Ref === orgRole),
       )
       .flatMap((p) => p.Properties.PolicyDocument.Statement as Json[]);
-    const ssm = statements.filter((st) =>
+    const allSsm = statements.filter((st) =>
       [].concat(st.Action).some((a: string) => a.startsWith("ssm:")),
     );
+    // The only other SSM statement is the live-membership mode read (CIT-463):
+    // GetParameter on that one parameter, which cannot enumerate the hop path.
+    const liveMembership = allSsm.filter((st) =>
+      JSON.stringify(st.Resource).includes("/citadel/authz/live-membership/"),
+    );
+    expect(liveMembership).toHaveLength(1);
+    expect(liveMembership[0].Action).toBe("ssm:GetParameter");
+    expect(JSON.stringify(liveMembership[0].Resource)).not.toContain("*");
+    const ssm = allSsm.filter((st) => !liveMembership.includes(st));
     expect(ssm).toHaveLength(1);
     expect(ssm[0].Action).toBe("ssm:GetParametersByPath");
     expect(ssm[0].Effect).toBe("Allow");

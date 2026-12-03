@@ -152,6 +152,42 @@ describe("organization-resolver — dispatch enumeration completeness", () => {
     },
   );
 
+  describe.each(Object.entries(ADMIN_GATED_OPS))(
+    "ADMIN_GATED_OPS['%s'] (live authority check, CIT-463)",
+    (fieldName, meta) => {
+      test(`case '${fieldName}' awaits assertLiveAuthority(event) after requireAdmin and before ${meta.fn}`, () => {
+        const clause = dispatch.cases.get(fieldName);
+        expect(clause).toBeDefined();
+        const calls = collectCalls(clause as ts.Node, sf);
+        const gates = calls.filter((c) => c.callee === "requireAdmin");
+        const live = calls.filter((c) => c.callee === "assertLiveAuthority");
+        const targets = calls.filter((c) => c.callee === meta.fn);
+        expect(live).toHaveLength(1);
+        expect(callReceivesIdentifier(live[0].node, "event")).toBe(true);
+        expect(ts.isAwaitExpression(live[0].node.parent)).toBe(true);
+        expect(Math.min(...gates.map((c) => c.start))).toBeLessThan(
+          live[0].start,
+        );
+        expect(live[0].start).toBeLessThan(
+          Math.min(...targets.map((c) => c.start)),
+        );
+      });
+    },
+  );
+
+  describe.each(Object.entries(MEMBER_GATED_OPS))(
+    "MEMBER_GATED_OPS['%s'] (claim-based read, no live check)",
+    (fieldName) => {
+      test(`case '${fieldName}' does not call assertLiveAuthority`, () => {
+        const clause = dispatch.cases.get(fieldName);
+        const calls = collectCalls(clause as ts.Node, sf);
+        expect(calls.some((c) => c.callee === "assertLiveAuthority")).toBe(
+          false,
+        );
+      });
+    },
+  );
+
   describe.each(Object.entries(MEMBER_GATED_OPS))(
     "MEMBER_GATED_OPS['%s'] (member-gated, access control in callee)",
     (fieldName, meta) => {
