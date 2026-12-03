@@ -113,6 +113,66 @@ Flags: `--registry-id` (required), `--apps-table` (required), `--region` (or
 between registry and DynamoDB calls). Exit code 1 when any record was refused or
 any error occurred. Re-running is safe: stamped records are skipped.
 
+## sweep-kind-mismatches
+
+Owner-run (CIT-544, CIT-517). The registry stores apps and agents under one
+`agent` resource type, and two writers ignored the kind. This script removes the
+rows they left behind. The code fixes that stop new rows (the fabricator no
+longer writes `#META` rows, `registry-sync` projects only agent records, and
+`listApps` filters on the kind) must be deployed first.
+
+Two sweeps, selected with `--target` (default `all`):
+
+- `apps-meta`: apps-table `#META` rows (`sortId = METADATA`) whose registry
+  record is **not an app**. `listApps` reads only these rows, so each one shows
+  an agent in Agent Apps.
+- `agents`: agents-table rows whose registry record **is an app** (an app
+  projected into the agent catalogue). Rows keyed by name are matched through
+  `registryRecordId` or `_canonicalRecordId`.
+
+The kind of a registry record is its explicit `citadelKind`, else the shape
+inference in `citadel-kind.ts`. A hybrid record (an agent that also holds
+`agentBindings`, or carries a stray top-level `appId`) reads as an app unless it
+is stamped `citadelKind: "agent"`. Stamp such a record first if its rows must not
+be touched; the dry run shows `registryKind` and the reason for every target.
+
+A row is a target only when its registry record was read and its kind puts it in
+the wrong table. A row with no registry record (legacy rows, deleted records) is
+counted as `no-registry-record` and is never deleted, so a failed or partial
+registry read can only shrink the plan.
+
+```bash
+# Dry run (default): prints each target (table, key, name, registry kind,
+# reason) and the counts. Nothing is written.
+npx ts-node --project tsconfig.scripts.json scripts/sweep-kind-mismatches.ts \
+  --registry-id <id> --apps-table <apps-table> --agents-table <agents-table> \
+  --region <region>
+
+# Apply: --backup-dir is required
+npx ts-node --project tsconfig.scripts.json scripts/sweep-kind-mismatches.ts \
+  --registry-id <id> --apps-table <apps-table> --agents-table <agents-table> \
+  --region <region> --apply --backup-dir ~/citadel-sweep-backups
+```
+
+Flags: `--registry-id`, `--apps-table` and `--agents-table` (the table for a sweep
+that is not selected may be omitted), `--region` (or `AWS_REGION`), `--target
+all|apps-meta|agents`, `--delay-ms` (default 250, between registry reads),
+`--dry-run` (default), `--apply` (needs `--backup-dir`).
+
+With `--apply`, each target row is written to
+`<backup-dir>/sweep-<UTC stamp>/<table>__<key>__<n>.json` (never overwriting an
+existing file, mode 0600) **before** it is deleted. The JSON holds the table, key,
+registry kind, reason, time and the whole row, so a row can be put back with a
+`PutItem`. A row whose backup fails is not deleted. The delete is conditional:
+`sortId = :meta` for an apps-table row, the row's `state` for an agents-table
+row. A row that changed since the scan is skipped and counted as
+`changed-since-scan`. Re-running is safe: the second run finds nothing. Exit
+code 1 when any registry read, backup or delete failed.
+
+Suggested order: dry run, read the target list, apply `--target apps-meta`, then
+`--target agents`, then run `reconcile-apps-meta.ts --dry-run` and check that the
+`orphan` count fell.
+
 ## scan-cross-org-agent-bindings
 
 Read-only scan (CIT-486 follow-up). There is no `--apply`, and the script
