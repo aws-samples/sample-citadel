@@ -1,13 +1,15 @@
 /**
  * AppDetailView: every bound agent is listed on the Agents tab.
  * Resolved agents show their name and a copyable agent id. Agents the server
- * could not resolve show "Missing agent <id>" in a warning style with an
- * Unbind action.
+ * could not resolve are looked up by id: "Missing agent <id>" (warning style,
+ * Unbind) when the lookup answers not-found, "Could not load agent <id>" with
+ * Retry when it fails. BoundAgentCard.test.tsx covers each card state.
  */
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { appApiService } from "../../services/appApiService";
 import { workflowApiService } from "../../services/workflowApiService";
+import { agentConfigService } from "../../services/agentConfigService";
 
 jest.mock("sonner", () => ({
   toast: { error: jest.fn(), success: jest.fn() },
@@ -45,6 +47,7 @@ jest.mock("@/services/workflowApiService", () => ({
 jest.mock("@/services/agentConfigService", () => ({
   agentConfigService: {
     listAgentConfigs: jest.fn().mockResolvedValue([]),
+    getAgentConfig: jest.fn().mockResolvedValue(null),
   },
 }));
 
@@ -92,6 +95,7 @@ describe("AppDetailView bound agents", () => {
     jest.clearAllMocks();
     writeText = jest.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
+    (agentConfigService.getAgentConfig as jest.Mock).mockResolvedValue(null);
     (appApiService.getApp as jest.Mock).mockResolvedValue(baseApp);
     (appApiService.listApps as jest.Mock).mockResolvedValue({ items: [] });
     (appApiService.removeAppComponent as jest.Mock).mockResolvedValue({});
@@ -106,8 +110,12 @@ describe("AppDetailView bound agents", () => {
     await waitFor(() => {
       expect(screen.getByText("Resolved One")).toBeInTheDocument();
     });
-    expect(screen.getByText("Missing agent agent-gone-2")).toBeInTheDocument();
-    expect(screen.getByText("Missing agent agent-gone-3")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Missing agent agent-gone-2"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Missing agent agent-gone-3"),
+    ).toBeInTheDocument();
   });
 
   it("shows the agent id next to the name of a resolved agent", async () => {
@@ -146,6 +154,7 @@ describe("AppDetailView bound agents", () => {
     render(<AppDetailView {...props} />);
 
     const card = await screen.findByTestId("bound-agent-agent-gone-2");
+    await screen.findByText("Missing agent agent-gone-2");
     expect(card).toHaveAttribute("data-missing", "true");
     expect(card.className).toMatch(/border-chart-4/);
     expect(card).not.toHaveTextContent("Edit");
@@ -154,7 +163,8 @@ describe("AppDetailView bound agents", () => {
   it("offers an Unbind action only on missing agents", async () => {
     render(<AppDetailView {...props} />);
 
-    const missing = await screen.findByTestId("unbind-agent-agent-gone-2");
+    await screen.findByText("Missing agent agent-gone-2");
+    const missing = screen.getByTestId("unbind-agent-agent-gone-2");
     expect(missing).toHaveTextContent("Unbind");
     expect(
       screen.getByTestId("unbind-agent-agent-resolved-1"),
@@ -187,5 +197,19 @@ describe("AppDetailView bound agents", () => {
         (appApiService.getApp as jest.Mock).mock.calls.length,
       ).toBeGreaterThan(callsBefore);
     });
+  });
+
+  it("shows Could not load agent with Retry, not Missing agent, when the lookup fails", async () => {
+    (agentConfigService.getAgentConfig as jest.Mock).mockRejectedValue(
+      new Error("network"),
+    );
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    render(<AppDetailView {...props} />);
+
+    expect(
+      await screen.findByText("Could not load agent agent-gone-2"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Missing agent agent-gone-2")).toBeNull();
+    expect(screen.getByTestId("retry-agent-agent-gone-2")).toBeInTheDocument();
   });
 });
