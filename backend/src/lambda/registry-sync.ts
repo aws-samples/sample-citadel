@@ -2275,6 +2275,13 @@ export async function handleStatusChanged(
   } else if (complete) {
     names["#configStatus"] = "configStatus";
     updateExpression += " REMOVE #configStatus";
+    // A row whose state already equals the mapped state would fail the
+    // state-only condition and keep a stale incomplete marker after a
+    // complete config landed, so also let the write through when the marker
+    // is present.
+    condition =
+      `attribute_exists(#key) AND (attribute_not_exists(#state) OR #state <> :newState` +
+      ` OR attribute_exists(#configStatus))`;
   }
 
   const params: UpdateCommandInput = {

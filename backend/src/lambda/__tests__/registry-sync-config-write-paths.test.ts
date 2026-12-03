@@ -191,6 +191,38 @@ describe("handleStatusChanged — config completeness", () => {
     expect(incompleteWarns()).toHaveLength(0);
   });
 
+  test("a complete config lets the write through when the state already equals the mapped state, so a stale configStatus is cleared", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        agentId: "a-1",
+        config: JSON.stringify(COMPLETE_CONFIG),
+        state: "active",
+        configStatus: "incomplete",
+        registryStatus: "APPROVED",
+      },
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+
+    await handleStatusChanged(TABLE, "agent", "a-1", "APPROVED");
+
+    const input = updates()[0];
+    expect(input.UpdateExpression).toMatch(/REMOVE\s+#configStatus/);
+    expect(input.ConditionExpression).toContain(
+      "attribute_exists(#configStatus)",
+    );
+    expect(input.ExpressionAttributeNames!["#configStatus"]).toBe(
+      "configStatus",
+    );
+  });
+
+  test("a tool's condition never mentions configStatus", async () => {
+    ddbMock.on(UpdateCommand).resolves({});
+
+    await handleStatusChanged("test-tools-table", "tool", "t-1", "APPROVED");
+
+    expect(updates()[0].ConditionExpression).not.toContain("configStatus");
+  });
+
   test("a row that cannot be read leaves the mapped state alone and warns", async () => {
     ddbMock.on(GetCommand).rejects(new Error("throttled"));
     ddbMock.on(UpdateCommand).resolves({});
