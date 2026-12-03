@@ -44,6 +44,7 @@ jest.mock("../../../scripts/lib/registry-sequential-reader", () => ({
   readRegistrySequentially: jest.fn(),
 }));
 jest.mock("../../utils/citadel-kind", () => ({
+  ...jest.requireActual("../../utils/citadel-kind"),
   resolveKind: jest.fn().mockReturnValue("agent"),
 }));
 

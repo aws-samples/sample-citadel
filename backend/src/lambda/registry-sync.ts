@@ -30,6 +30,11 @@ import {
 import type { RegistryRecord } from "../services/registry-service";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
+  extractCitadelKind,
+  inferKindFromShape,
+  type CitadelKind,
+} from "../utils/citadel-kind";
+import {
   demoteIncompleteAgentConfig,
   ensureAgentCacheRowContract,
   missingAgentConfigParts,
@@ -761,6 +766,40 @@ async function readAgentRowConfig(
     );
     return undefined;
   }
+}
+
+/**
+ * Kind of a registry record that was fetched as an `agent`-type resource, for
+ * deciding whether it belongs in the agent catalogue (CIT-544 / CIT-517).
+ *
+ * The registry lists apps and agents under one `agent` resource type, so the
+ * type alone cannot tell them apart. Resolution: the explicit `citadelKind`
+ * stamp wins; otherwise the shape inference (`inferKindFromShape`), where only
+ * a positive `app` signal counts. An unstamped record the shape cannot place
+ * (no manifest) was fetched as an agent resource, so it stays an agent: the
+ * guard must never hide a record that has only ever been an agent row.
+ *
+ * Deliberately quiet: the one WARN a skipped record gets is written by
+ * {@link skipNonAgentRecord}; an agent record logs nothing here.
+ */
+export function resolveProjectionKind(record: RegistryRecord): CitadelKind {
+  const explicit = extractCitadelKind(record);
+  if (explicit) return explicit;
+  return inferKindFromShape(record) === "app" ? "app" : "agent";
+}
+
+/**
+ * True (after one WARN) when `record` is not an agent and so must not be
+ * projected into the agent catalogue table. Agents reach the catalogue only
+ * through this sync; apps are listed from the apps table, never from here.
+ */
+function skipNonAgentRecord(caller: string, record: RegistryRecord): boolean {
+  const kind = resolveProjectionKind(record);
+  if (kind === "agent") return false;
+  console.warn(
+    `${caller}: skipping record "${record.recordId}", citadelKind "${kind}" is not an agent (the agent catalogue holds agent records only)`,
+  );
+  return true;
 }
 
 /**
@@ -1704,6 +1743,15 @@ export async function handleGaUpsert(
   record: RegistryRecord,
   eventTime?: string,
 ): Promise<void> {
+  // Kind guard: the registry lists apps and agents under one `agent` type;
+  // only agent records belong in the agent catalogue (CIT-544 / CIT-517).
+  if (
+    resourceType === "agent" &&
+    skipNonAgentRecord("handleGaUpsert", record)
+  ) {
+    return;
+  }
+
   // -----------------------------------------------------------------------
   // Seeder guard: if the existing recordId-keyed row was written by
   // seedConfig (createdBy='seedConfig' AND projectionVersion present),
@@ -1975,6 +2023,15 @@ export async function writeProjectionRow(
   record: RegistryRecord,
   eventTime?: string,
 ): Promise<void> {
+  // Offline resync and backfill callers reach this writer directly, so the
+  // kind guard lives here as well as in handleGaUpsert.
+  if (
+    resourceType === "agent" &&
+    skipNonAgentRecord("writeProjectionRow", record)
+  ) {
+    return;
+  }
+
   // A record without a config must not wipe a hand-fixed one: when the row
   // already holds a non-empty config, project that config (so state and
   // configStatus follow it) and leave the attribute out of the SET clause.
@@ -2475,6 +2532,12 @@ async function handleGaEvent(event: RegistryEvent): Promise<void> {
 
   const { resourceType, record } = resolved;
   const tableName = getTableForResourceType(resourceType);
+
+  // Kind guard: an app record is not projected into the agent catalogue, and
+  // must not reach the name-keyed approval sync below either.
+  if (resourceType === "agent" && skipNonAgentRecord("handleGaEvent", record)) {
+    return;
+  }
 
   // -----------------------------------------------------------------------
   // Stale-event guard: if this event's `time` is older than the row's

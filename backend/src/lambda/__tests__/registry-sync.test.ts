@@ -1057,6 +1057,10 @@ const gaAgentRecord: RegistryRecord = {
   description: "A test agent for registry sync",
   status: "DRAFT",
   customDescriptorContent: JSON.stringify({
+    // An agent that carries an appId. A top-level appId reads as an app to
+    // shape inference, so the record is stamped; registry-sync projects only
+    // agent records (CIT-544).
+    citadelKind: "agent",
     categories: ["cat1"],
     icon: "icon.png",
     state: "DRAFT",
@@ -1391,6 +1395,9 @@ describe("handler — GA agent-registry events", () => {
       description: "",
       status: "DRAFT",
       customDescriptorContent: JSON.stringify({
+        // Stamped: a top-level appId key reads as an app to shape inference,
+        // and registry-sync projects only agent records (CIT-544).
+        citadelKind: "agent",
         categories: [],
         icon: "",
         state: "active",
