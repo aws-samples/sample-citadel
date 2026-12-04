@@ -58,9 +58,12 @@
  *     infrastructure fault in the ledger write now blocks the promotion
  *     the same way a fail verdict does, which is the deliberate tradeoff
  *     fail-closed accepts.
- *   - In permissive mode, no finding write is attempted at all
- *     (governanceDisposition("permissive").recordFinding === false), so
- *     a ledger outage can never affect a permissive-mode promotion.
+ *   - In permissive mode (CIT-562) the finding IS written, so the evidence
+ *     an environment accumulates before its flip to shadow is the same the
+ *     arbiter records, but BEST-EFFORT
+ *     (governanceDisposition("permissive").findingWriteFailureBlocks ===
+ *     false): a failed write is logged and the promotion proceeds, so a
+ *     ledger outage can never affect a permissive-mode promotion.
  *
  * MODE SOURCE (design item 2 — do not add a second reader): mode comes
  * exclusively from the existing `getGovernanceEnforce(env)`
@@ -93,7 +96,10 @@ import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { getActiveTraceContext } from "../utils/trace-context";
-import { governanceDisposition } from "./utils/governance-disposition";
+import {
+  governanceDisposition,
+  type GovernanceDisposition,
+} from "./utils/governance-disposition";
 import { evaluateReleaseGate } from "./utils/release-gate";
 import { resolveReleaseGateEvidence } from "./utils/release-gate-evidence";
 import { resolvePromotionPolicy } from "./utils/promotion-policy-store";
@@ -393,7 +399,7 @@ export async function validateReleaseGate(
   const traceContext = getActiveTraceContext();
 
   if (disposition.recordFinding) {
-    // Finding 23971f32 — FAIL-CLOSED in BOTH modes (USER DECISION): a
+    // Finding 23971f32 — FAIL-CLOSED in shadow AND strict (USER DECISION): a
     // promotion must never proceed without its finding recorded. This
     // used to swallow strict-mode write failures (log + continue) on the
     // theory that shouldBlock was already fixed above and didn't need
@@ -407,24 +413,66 @@ export async function validateReleaseGate(
     // The writer's own ConditionalCheckFailedException dedupe swallow
     // (release-gate-finding-writer.ts) is untouched — a retried
     // promotion against the same decision must still succeed.
-    await writeReleaseGateFinding({
-      orgId: callerOrgId,
-      agentTargetId: release.agentTargetId,
-      environment,
-      releaseId: release.releaseId,
-      decidedBy: authContext.userId,
-      decision,
-      reasons: verdict.reasons as never,
-      scoreVector: verdict.scoreVector,
+    // Permissive (CIT-562) records the same finding but best-effort: see
+    // writeFindingPerDisposition.
+    await writeFindingPerDisposition(
+      disposition,
       mode,
-      ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
-    });
+      release.releaseId,
+      "release-gate finding",
+      () =>
+        writeReleaseGateFinding({
+          orgId: callerOrgId,
+          agentTargetId: release.agentTargetId,
+          environment,
+          releaseId: release.releaseId,
+          decidedBy: authContext.userId,
+          decision,
+          reasons: verdict.reasons as never,
+          scoreVector: verdict.scoreVector,
+          mode,
+          ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
+        }),
+    );
   }
 
   if (shouldBlock) {
     throw new ReleaseGateError(
       release.releaseId,
       verdict.reasons as unknown as string[],
+    );
+  }
+}
+
+/**
+ * Run a governance-finding write according to the mode's disposition. In
+ * shadow and strict the write is fail-closed: its error propagates and the
+ * promotion does not happen. In permissive (`findingWriteFailureBlocks` false)
+ * the failure is logged and swallowed, so the evidence is recorded whenever the
+ * ledger is reachable and a ledger fault never stops a promotion in the mode
+ * that enforces nothing. The log line carries the error message, never the
+ * request.
+ */
+async function writeFindingPerDisposition(
+  disposition: GovernanceDisposition,
+  mode: string,
+  releaseId: string,
+  what: string,
+  write: () => Promise<unknown>,
+): Promise<void> {
+  if (disposition.findingWriteFailureBlocks) {
+    await write();
+    return;
+  }
+  try {
+    await write();
+  } catch (err: unknown) {
+    console.error(
+      `environment-release-pointer-resolver: ${what} write failed in ${mode} mode — continuing (best-effort recording)`,
+      {
+        releaseId,
+        error: err instanceof Error ? err.message : String(err),
+      },
     );
   }
 }
@@ -543,9 +591,10 @@ function validatePercentBasisPoints(percentBasisPoints: number): void {
  *     required. If the caller supplied one, it is recorded (permit OR
  *     deny) but never blocks — mirrors validateReleaseGate's own
  *     shadow-mode telemetry-only disposition for the quality gate.
- *   - permissive (recordFinding:false): approval is ignored entirely —
- *     no recording, no requirement, no read of the input at all beyond
- *     this early return.
+ *   - permissive (block:false, recordFinding:true, findingWriteFailureBlocks:
+ *     false; CIT-562): approval is NOT required. If the caller supplied one it
+ *     is recorded like shadow records it, but best-effort: a failed write is
+ *     logged and never blocks. Supplied or not, nothing blocks.
  *
  * Called AFTER validateReleaseGate and BEFORE
  * getEnvironmentReleasePointer/setEnvironmentReleasePointer — same
@@ -655,11 +704,6 @@ export async function validatePromotionApproval(
   const mode = await getGovernanceEnforce(environment);
   const disposition = governanceDisposition(mode);
 
-  if (!disposition.recordFinding) {
-    // permissive: approval is ignored entirely.
-    return;
-  }
-
   if (!approval) {
     // No approval supplied.
     if (disposition.block) {
@@ -681,17 +725,24 @@ export async function validatePromotionApproval(
     // Record the denial finding BEFORE throwing (strict) — fail-closed:
     // a failed write here aborts the promotion, same as the gate
     // finding. In shadow, this records the deny without blocking.
-    await writeReleasePromotionApprovalFinding({
-      orgId: callerOrgId,
-      agentTargetId: release.agentTargetId,
-      environment,
-      releaseId: release.releaseId,
-      decidedBy: authContext.userId,
-      decision,
-      justification: approval.justification,
-      ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
-      ...(diff !== undefined ? { diff } : {}),
-    });
+    await writeFindingPerDisposition(
+      disposition,
+      mode,
+      release.releaseId,
+      "promotion approval finding",
+      () =>
+        writeReleasePromotionApprovalFinding({
+          orgId: callerOrgId,
+          agentTargetId: release.agentTargetId,
+          environment,
+          releaseId: release.releaseId,
+          decidedBy: authContext.userId,
+          decision,
+          justification: approval.justification,
+          ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
+          ...(diff !== undefined ? { diff } : {}),
+        }),
+    );
 
     if (disposition.block) {
       throw new ReleaseApprovalRequiredError(release.releaseId);
@@ -699,19 +750,27 @@ export async function validatePromotionApproval(
     return;
   }
 
-  // approved=true: record the permit finding (strict and shadow both
-  // record; only strict required it to reach here at all when absent).
-  await writeReleasePromotionApprovalFinding({
-    orgId: callerOrgId,
-    agentTargetId: release.agentTargetId,
-    environment,
-    releaseId: release.releaseId,
-    decidedBy: authContext.userId,
-    decision,
-    justification: approval.justification,
-    ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
-    ...(diff !== undefined ? { diff } : {}),
-  });
+  // approved=true: record the permit finding (every mode records; only
+  // strict required it to reach here at all when absent; permissive records
+  // best-effort).
+  await writeFindingPerDisposition(
+    disposition,
+    mode,
+    release.releaseId,
+    "promotion approval finding",
+    () =>
+      writeReleasePromotionApprovalFinding({
+        orgId: callerOrgId,
+        agentTargetId: release.agentTargetId,
+        environment,
+        releaseId: release.releaseId,
+        decidedBy: authContext.userId,
+        decision,
+        justification: approval.justification,
+        ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
+        ...(diff !== undefined ? { diff } : {}),
+      }),
+  );
 }
 
 /**

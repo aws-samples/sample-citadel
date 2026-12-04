@@ -17,6 +17,7 @@ import * as s3 from "aws-cdk-lib/aws-s3";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
+import { resolveTraceBackend } from "./trace-backend";
 import {
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_REFUSED,
@@ -679,12 +680,15 @@ export class TelemetryStack extends cdk.Stack {
     // --- Trace query API (waterfall trace viewer, pass 1) -----------------
     // Reuses the SAME costHttpApi/JWT authorizer (design §4 "CONFIG
     // DECISION" — zero new frontend/CDK config, invariant 7). Read-only
-    // role: dynamodb:GetItem/BatchGetItem on the 3 ownership tables +
-    // xray:GetTraceSummaries/BatchGetTraces — NEVER a write action, NEVER
-    // xray:Put* (invariant 3). Ownership (execution/conversation -> org)
+    // role: dynamodb:GetItem/BatchGetItem on the 3 ownership tables + the
+    // trace-read grant for the selected TRACE_BACKEND (xray:GetTraceSummaries/
+    // BatchGetTraces for `xray`, the Logs Insights actions for `spans`) —
+    // NEVER a write action, NEVER xray:Put* (invariant 3). Ownership
+    // (execution/conversation -> org)
     // is checked in-Lambda BEFORE any X-Ray call (invariant 1); the raw
     // /traces/{traceId} route is admin-only (invariant 2) — see
     // trace-query-handler.ts.
+    const traceBackend = resolveTraceBackend();
     this.traceQueryHandlerFunction = new lambda.Function(
       this,
       "TraceQueryHandler",
@@ -701,12 +705,12 @@ export class TelemetryStack extends cdk.Stack {
           PROJECTS_TABLE: props.projectsTable.tableName,
           ENVIRONMENT: props.environment,
           // Dual-backend dispatch (design §3 "SIMPLEST safe option"):
-          // defaults to `xray` (today's behavior, unchanged) until an
-          // operator flips this to `spans` post-cutover, once
-          // Transaction Search is enabled account-wide. See
-          // docs/TRACING_RUNBOOK.md cutover procedure.
-          TRACE_BACKEND:
-            process.env.TRACE_BACKEND === "spans" ? "spans" : "xray",
+          // defaults to `xray` until an operator flips this to `spans`,
+          // once Transaction Search is enabled account-wide. The IAM grant
+          // below follows this same value (resolveTraceBackend), so a
+          // default deployment can read traces and a flip needs no
+          // separate permission change. See docs/TRACING_RUNBOOK.md.
+          TRACE_BACKEND: traceBackend,
         },
         logGroup: new logs.LogGroup(this, "TraceQueryHandlerLogs", {
           retention: logs.RetentionDays.ONE_WEEK,
@@ -723,77 +727,105 @@ export class TelemetryStack extends cdk.Stack {
     props.conversationsTable.grantReadData(this.traceQueryHandlerFunction);
     props.projectsTable.grantReadData(this.traceQueryHandlerFunction);
 
-    // --- Transaction Search span-query port (design §3 dual-backend,
-    // §4 "Least-privilege IAM") ---------------------------------------
-    // The xray:GetTraceSummaries/BatchGetTraces grant + its NagSuppression
-    // that used to live here were removed once the Transaction Search
-    // cutover (CIT-181) was confirmed stable in dev (TRACE_BACKEND=spans
-    // live, spans schema-verified, waterfall viewer verified against
-    // execution b0931a17 — see docs/TRACING_RUNBOOK.md "Cutover
-    // procedure" step 6). The Logs Insights permission set below is now
-    // the ONLY grant on this role beyond the read-only table access above.
-    // Rollback path: set TRACE_BACKEND=xray AND re-add the xray:Get* grant
-    // in a deploy (documented in the runbook) — this role no longer
-    // carries it by default.
-    //
-    // logs:StartQuery DOES support resource-level scoping (unlike
-    // GetQueryResults/StopQuery, which operate on an opaque queryId with
-    // no ARN to scope to) — scoped to the aws/spans log-group ARN Transaction
-    // Search writes spans into.
-    const spansLogGroupArn = `arn:aws:logs:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:log-group:aws/spans:*`;
+    // --- Trace-read grant, selected by TRACE_BACKEND ----------------------
+    // The grant follows the backend flag: the role holds EXACTLY the read
+    // permission for the backend the Lambda is told to use, never both. The
+    // xray grant used to be removed outright after the dev Transaction
+    // Search cutover (CIT-181), which left the default `xray` backend with
+    // no permission to read traces (CIT-564). Rolling back from `spans` to
+    // `xray` is now an env-only change; see docs/TRACING_RUNBOOK.md.
+    if (traceBackend === "xray") {
+      // xray:GetTraceSummaries / BatchGetTraces take no resource ARN, so
+      // Resource:* is unavoidable. Read-only: no xray:Put* (invariant 3).
+      this.traceQueryHandlerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["xray:GetTraceSummaries", "xray:BatchGetTraces"],
+          resources: ["*"],
+        }),
+      );
+      NagSuppressions.addResourceSuppressions(
+        this.traceQueryHandlerFunction.role!,
+        [
+          {
+            id: "AwsSolutions-IAM5",
+            reason:
+              "xray:GetTraceSummaries and xray:BatchGetTraces are read-only " +
+              "X-Ray query actions that take no resource ARN — AWS provides " +
+              "no resource-level IAM scoping for either, so Resource:* is " +
+              "unavoidable. Authorization for this handler is enforced " +
+              "in-Lambda via entry-key ownership (execution/conversation -> " +
+              "org) checked BEFORE any X-Ray call, plus an admin-only gate " +
+              "on the raw trace-id route. The role holds no xray:Put* and " +
+              "no other write action. Selected only when TRACE_BACKEND is " +
+              "xray (the default); see docs/TRACING_RUNBOOK.md.",
+            appliesTo: ["Resource::*"],
+          },
+        ],
+        true,
+      );
+    } else {
+      // Transaction Search span-query port (design §3 dual-backend, §4
+      // "Least-privilege IAM").
+      //
+      // logs:StartQuery DOES support resource-level scoping (unlike
+      // GetQueryResults/StopQuery, which operate on an opaque queryId with
+      // no ARN to scope to) — scoped to the aws/spans log-group ARN
+      // Transaction Search writes spans into.
+      const spansLogGroupArn = `arn:aws:logs:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:log-group:aws/spans:*`;
 
-    this.traceQueryHandlerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["logs:StartQuery"],
-        resources: [spansLogGroupArn],
-      }),
-    );
+      this.traceQueryHandlerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["logs:StartQuery"],
+          resources: [spansLogGroupArn],
+        }),
+      );
 
-    // logs:GetQueryResults / logs:StopQuery operate on a queryId returned
-    // by StartQuery, not a log-group ARN — AWS provides no resource-level
-    // scoping for either action, so Resource:* is unavoidable here (design
-    // §4). This is now the ONLY Resource:* grant on this role (the former
-    // xray:Get* Resource:* grant was removed post-cutover, see above) —
-    // authorization is enforced in-Lambda before any query is issued, not
-    // by IAM resource scoping.
-    this.traceQueryHandlerFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["logs:GetQueryResults", "logs:StopQuery"],
-        resources: ["*"],
-      }),
-    );
+      // logs:GetQueryResults / logs:StopQuery operate on a queryId returned
+      // by StartQuery, not a log-group ARN — AWS provides no resource-level
+      // scoping for either action, so Resource:* is unavoidable here (design
+      // §4). Authorization is enforced in-Lambda before any query is
+      // issued, not by IAM resource scoping.
+      this.traceQueryHandlerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["logs:GetQueryResults", "logs:StopQuery"],
+          resources: ["*"],
+        }),
+      );
 
-    NagSuppressions.addResourceSuppressions(
-      this.traceQueryHandlerFunction.role!,
-      [
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "logs:GetQueryResults and logs:StopQuery operate on an opaque " +
-            "Logs Insights queryId returned by StartQuery, not a log-group " +
-            "or other ARN-addressable resource — AWS provides no " +
-            "resource-level IAM scoping for either action, so Resource:* " +
-            "is unavoidable. logs:StartQuery (the action that DOES support " +
-            "scoping) is separately scoped to the aws/spans log-group ARN. " +
-            "Authorization for this handler is enforced in-Lambda via " +
-            "entry-key ownership (execution/conversation -> org) checked " +
-            "BEFORE any query is issued, plus an admin-only gate on the " +
-            "raw trace-id route. This is now the ONLY Resource:* grant on " +
-            "this role (the former xray:Get* Resource:* grant was removed " +
-            "post-cutover, CIT-181 — see docs/TRACING_RUNBOOK.md). The " +
-            "above is scoped to a single log-group ARN " +
-            "(aws/spans); the trailing ':*' in that ARN is the log-stream " +
-            "suffix inherent to CloudWatch Logs log-group ARN syntax, not " +
-            "a wildcard broadening beyond the aws/spans log group — listed " +
-            "here in appliesTo because cdk-nag raises a separate granular " +
-            "finding for it on this same role/policy.",
-          appliesTo: ["Resource::*", `Resource::${spansLogGroupArn}`],
-        },
-      ],
-      true,
-    );
+      NagSuppressions.addResourceSuppressions(
+        this.traceQueryHandlerFunction.role!,
+        [
+          {
+            id: "AwsSolutions-IAM5",
+            reason:
+              "logs:GetQueryResults and logs:StopQuery operate on an opaque " +
+              "Logs Insights queryId returned by StartQuery, not a log-group " +
+              "or other ARN-addressable resource — AWS provides no " +
+              "resource-level IAM scoping for either action, so Resource:* " +
+              "is unavoidable. logs:StartQuery (the action that DOES support " +
+              "scoping) is separately scoped to the aws/spans log-group ARN. " +
+              "Authorization for this handler is enforced in-Lambda via " +
+              "entry-key ownership (execution/conversation -> org) checked " +
+              "BEFORE any query is issued, plus an admin-only gate on the " +
+              "raw trace-id route. These are the only Resource:* grants on " +
+              "this role when TRACE_BACKEND is spans (the xray read grant " +
+              "is selected only for the xray backend — see " +
+              "docs/TRACING_RUNBOOK.md). The above is scoped to a single " +
+              "log-group ARN (aws/spans); the trailing ':*' in that ARN is " +
+              "the log-stream suffix inherent to CloudWatch Logs log-group " +
+              "ARN syntax, not a wildcard broadening beyond the aws/spans " +
+              "log group — listed here in appliesTo because cdk-nag raises " +
+              "a separate granular finding for it on this same " +
+              "role/policy.",
+            appliesTo: ["Resource::*", `Resource::${spansLogGroupArn}`],
+          },
+        ],
+        true,
+      );
+    }
 
     // AwsSolutions-APIG1: the default (auto-created) HttpApi stage needs its
     // own access-log destination — reuses the same

@@ -32,9 +32,21 @@ describe("governanceDisposition — exhaustive 3-literal contract", () => {
   // to, not instead of, the exhaustiveness check inside
   // governanceDisposition's own `default` branch.
   const EXPECTED: Record<GovernanceEnforce, GovernanceDisposition> = {
-    permissive: { recordFinding: false, block: false },
-    shadow: { recordFinding: true, block: false },
-    strict: { recordFinding: true, block: true },
+    permissive: {
+      recordFinding: true,
+      block: false,
+      findingWriteFailureBlocks: false,
+    },
+    shadow: {
+      recordFinding: true,
+      block: false,
+      findingWriteFailureBlocks: true,
+    },
+    strict: {
+      recordFinding: true,
+      block: true,
+      findingWriteFailureBlocks: true,
+    },
   };
   const ALL_MODES = Object.keys(EXPECTED) as GovernanceEnforce[];
 
@@ -51,22 +63,31 @@ describe("governanceDisposition — exhaustive 3-literal contract", () => {
     expect(governanceDisposition(mode)).toEqual(expected);
   });
 
-  test("permissive never blocks and never records — telemetry-only proceed", () => {
+  test("permissive never blocks and records best-effort — the same evidence as shadow, but a ledger fault cannot stop a promotion", () => {
     const d = governanceDisposition("permissive");
     expect(d.block).toBe(false);
-    expect(d.recordFinding).toBe(false);
+    expect(d.recordFinding).toBe(true);
+    expect(d.findingWriteFailureBlocks).toBe(false);
   });
 
   test("shadow records the finding but never blocks — would-block visibility only", () => {
     const d = governanceDisposition("shadow");
     expect(d.block).toBe(false);
     expect(d.recordFinding).toBe(true);
+    expect(d.findingWriteFailureBlocks).toBe(true);
   });
 
   test("strict both records the finding and blocks", () => {
     const d = governanceDisposition("strict");
     expect(d.block).toBe(true);
     expect(d.recordFinding).toBe(true);
+    expect(d.findingWriteFailureBlocks).toBe(true);
+  });
+
+  test("every mode records: the mode never decides whether evidence exists", () => {
+    for (const mode of ["permissive", "shadow", "strict"] as const) {
+      expect(governanceDisposition(mode).recordFinding).toBe(true);
+    }
   });
 
   test("rejects an unrecognized mode literal rather than silently defaulting", () => {

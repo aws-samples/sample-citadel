@@ -184,7 +184,29 @@ function buildSupportTables(supportStack: cdk.Stack): {
   };
 }
 
-function buildStack(): {
+function buildStack(opts: { traceBackend?: "xray" | "spans" } = {}): {
+  template: Template;
+  stack: TelemetryStack;
+  alarmTopic: sns.Topic;
+} {
+  // The stack reads TRACE_BACKEND from the environment at construction, so
+  // set it for this build only and restore it afterwards.
+  const originalTraceBackend = process.env.TRACE_BACKEND;
+  if (opts.traceBackend !== undefined) {
+    process.env.TRACE_BACKEND = opts.traceBackend;
+  }
+  try {
+    return buildStackInner();
+  } finally {
+    if (originalTraceBackend === undefined) {
+      delete process.env.TRACE_BACKEND;
+    } else {
+      process.env.TRACE_BACKEND = originalTraceBackend;
+    }
+  }
+}
+
+function buildStackInner(): {
   template: Template;
   stack: TelemetryStack;
   alarmTopic: sns.Topic;
@@ -764,8 +786,8 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     });
   });
 
-  test("TraceQueryHandler role grants NO xray:Get* actions (X-Ray read grant removed post-cutover, CIT-181)", () => {
-    const { template } = buildStack();
+  test("TRACE_BACKEND=spans: TraceQueryHandler role grants NO xray:Get* actions (the grant follows the backend flag)", () => {
+    const { template } = buildStack({ traceBackend: "spans" });
     const allPolicies = template.findResources("AWS::IAM::Policy");
     let sawTraceQueryRole = false;
     for (const [, resource] of Object.entries(allPolicies)) {
@@ -840,7 +862,7 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
   });
 
   test("a NagSuppressions IAM5 entry exists for the TraceQueryHandler's Logs Insights Resource:* actions (GetQueryResults/StopQuery)", () => {
-    const { stack } = buildStack();
+    const { stack } = buildStack({ traceBackend: "spans" });
     const role = stack.traceQueryHandlerFunction.role!;
     const cfn = role.node.defaultChild as {
       cfnOptions?: { metadata?: unknown };
@@ -865,7 +887,7 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
   });
 
   test("TraceQueryHandler role grants logs:StartQuery scoped to the aws/spans log-group ARN, plus GetQueryResults/StopQuery, nag-suppressed (design §4 dual-backend port)", () => {
-    const { template } = buildStack();
+    const { template } = buildStack({ traceBackend: "spans" });
     const allPolicies = template.findResources("AWS::IAM::Policy");
     let sawStartQuery = false;
     let sawGetQueryResults = false;
@@ -909,7 +931,7 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
   });
 
   test("a NagSuppressions IAM5 entry exists for the TraceQueryHandler's logs:GetQueryResults/StopQuery Resource:* actions", () => {
-    const { stack } = buildStack();
+    const { stack } = buildStack({ traceBackend: "spans" });
     const role = stack.traceQueryHandlerFunction.role!;
     const cfn = role.node.defaultChild as {
       cfnOptions?: { metadata?: unknown };
@@ -1547,5 +1569,148 @@ describe("TelemetryStack — cost-ledger-writer agent config table access (CIT-0
         }
       }
     }
+  });
+});
+
+// CIT-564: the TraceQueryHandler's read grant must follow TRACE_BACKEND. The
+// xray grant was removed when dev moved to spans, which left the default
+// (xray) backend without any permission to read traces.
+describe("TelemetryStack — TraceQueryHandler backend and IAM grant pair (CIT-564)", () => {
+  function traceRoleActions(template: Template): string[] {
+    const actions: string[] = [];
+    const policies = template.findResources("AWS::IAM::Policy");
+    for (const resource of Object.values(policies)) {
+      if (
+        !JSON.stringify(resource.Properties?.Roles ?? []).includes(
+          "TraceQueryHandler",
+        )
+      ) {
+        continue;
+      }
+      for (const stmt of resource.Properties?.PolicyDocument?.Statement ?? []) {
+        actions.push(
+          ...(Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action]),
+        );
+      }
+    }
+    return actions;
+  }
+
+  function traceRoleResourcesFor(
+    template: Template,
+    action: string,
+  ): unknown[] {
+    const resources: unknown[] = [];
+    const policies = template.findResources("AWS::IAM::Policy");
+    for (const resource of Object.values(policies)) {
+      if (
+        !JSON.stringify(resource.Properties?.Roles ?? []).includes(
+          "TraceQueryHandler",
+        )
+      ) {
+        continue;
+      }
+      for (const stmt of resource.Properties?.PolicyDocument?.Statement ?? []) {
+        const actions = Array.isArray(stmt.Action)
+          ? stmt.Action
+          : [stmt.Action];
+        if (actions.includes(action)) {
+          resources.push(
+            ...(Array.isArray(stmt.Resource) ? stmt.Resource : [stmt.Resource]),
+          );
+        }
+      }
+    }
+    return resources;
+  }
+
+  const XRAY_READ = ["xray:GetTraceSummaries", "xray:BatchGetTraces"];
+  const LOGS_QUERY = [
+    "logs:StartQuery",
+    "logs:GetQueryResults",
+    "logs:StopQuery",
+  ];
+
+  test("TRACE_BACKEND unset: env says xray and the role holds the xray read grant, not the Logs Insights grant", () => {
+    const original = process.env.TRACE_BACKEND;
+    delete process.env.TRACE_BACKEND;
+    try {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        Handler: "trace-query-handler.handler",
+        Environment: { Variables: Match.objectLike({ TRACE_BACKEND: "xray" }) },
+      });
+      const actions = traceRoleActions(template);
+      for (const a of XRAY_READ) expect(actions).toContain(a);
+      for (const a of LOGS_QUERY) expect(actions).not.toContain(a);
+    } finally {
+      if (original !== undefined) process.env.TRACE_BACKEND = original;
+    }
+  });
+
+  test("TRACE_BACKEND=xray: the xray read grant is Resource:* (X-Ray reads take no resource ARN)", () => {
+    const { template } = buildStack({ traceBackend: "xray" });
+    expect(traceRoleResourcesFor(template, "xray:GetTraceSummaries")).toContain(
+      "*",
+    );
+    expect(traceRoleResourcesFor(template, "xray:BatchGetTraces")).toContain(
+      "*",
+    );
+  });
+
+  test("TRACE_BACKEND=xray: the role holds NO xray write action and no Logs Insights action", () => {
+    const { template } = buildStack({ traceBackend: "xray" });
+    const actions = traceRoleActions(template);
+    expect(
+      actions.filter((a) => a.startsWith("xray:") && !XRAY_READ.includes(a)),
+    ).toEqual([]);
+    for (const a of LOGS_QUERY) expect(actions).not.toContain(a);
+  });
+
+  test("TRACE_BACKEND=spans: env says spans and the role holds the Logs Insights grant, not the xray read grant", () => {
+    const { template } = buildStack({ traceBackend: "spans" });
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "trace-query-handler.handler",
+      Environment: { Variables: Match.objectLike({ TRACE_BACKEND: "spans" }) },
+    });
+    const actions = traceRoleActions(template);
+    for (const a of LOGS_QUERY) expect(actions).toContain(a);
+    expect(actions.filter((a) => a.startsWith("xray:"))).toEqual([]);
+  });
+
+  test("an unrecognised TRACE_BACKEND value resolves to xray in both the env and the grant (matches the handler)", () => {
+    const original = process.env.TRACE_BACKEND;
+    process.env.TRACE_BACKEND = "bogus";
+    try {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        Handler: "trace-query-handler.handler",
+        Environment: { Variables: Match.objectLike({ TRACE_BACKEND: "xray" }) },
+      });
+      for (const a of XRAY_READ)
+        expect(traceRoleActions(template)).toContain(a);
+    } finally {
+      if (original === undefined) delete process.env.TRACE_BACKEND;
+      else process.env.TRACE_BACKEND = original;
+    }
+  });
+
+  test("TRACE_BACKEND=xray: an IAM5 suppression names the xray Resource:* grant", () => {
+    const { stack } = buildStack({ traceBackend: "xray" });
+    const cfn = stack.traceQueryHandlerFunction.role!.node.defaultChild as {
+      cfnOptions?: { metadata?: unknown };
+    };
+    const metadata = cfn?.cfnOptions?.metadata as
+      | { cdk_nag?: { rules_to_suppress?: Array<Record<string, unknown>> } }
+      | undefined;
+    const rules = metadata?.cdk_nag?.rules_to_suppress ?? [];
+    const iam5 = rules.find((r) => r.id === "AwsSolutions-IAM5");
+    expect(iam5).toBeDefined();
+    expect((iam5?.applies_to as string[]) ?? []).toContain("Resource::*");
+    const reason = String(iam5?.reason ?? "");
+    const decoded = iam5?.is_reason_encoded
+      ? Buffer.from(reason, "base64").toString("utf-8")
+      : reason;
+    expect(decoded.toLowerCase()).toContain("xray:gettracesummaries");
   });
 });

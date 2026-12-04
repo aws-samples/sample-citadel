@@ -387,10 +387,14 @@ def test_missing_authority_units_env_var_warns_and_returns_empty(
         state = load_governance_state()
 
     assert state.authority_units == []
-    # Other tables still loaded normally.
+    # Other tables still loaded normally. Under the strict default (no mode
+    # resolvable here) the unset table adds one refusal layer (CIT-576).
     assert len(state.composition_contracts) == 1
     assert len(state.case_law) == 1
-    assert len(state.constitutional_layers) == 1
+    assert [layer.layer_id for layer in state.constitutional_layers] == [
+        "l-1",
+        "policy_table_unset:AUTHORITY_UNITS_TABLE",
+    ]
 
     warnings = [
         r for r in caplog.records
@@ -418,7 +422,10 @@ def test_all_env_vars_missing_returns_empty_state(
     assert state.authority_units == []
     assert state.composition_contracts == []
     assert state.case_law == []
-    assert state.constitutional_layers == []
+    # Strict default: one refusal layer per unset table (CIT-576), no real layers.
+    assert [layer.layer_id for layer in state.constitutional_layers] == [
+        f"policy_table_unset:{name}" for name in _ENV_VARS
+    ]
 
 
 # ---------------------------------------------------------------------------

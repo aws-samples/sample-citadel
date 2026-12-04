@@ -111,7 +111,7 @@ describe("ArbiterStack — FabricatorStalePendingClaim alarm", () => {
     expect(actions.length).toBeGreaterThan(0);
   });
 
-  test("ArbiterStack (isolated, no alarmTopic prop) now synthesizes 12 alarms (5 pre-existing in this minimal harness + FabricatorStalePendingClaim + EvalJudgeErrorAlarm + GovernanceModeUnresolved + StalledOrchestrations + SupervisorWatchdogErrors + LedgerExportLag + LedgerExportErrors)", () => {
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 12);
+  test("ArbiterStack (isolated, no alarmTopic prop) now synthesizes 13 alarms (5 pre-existing in this minimal harness + FabricatorStalePendingClaim + EvalJudgeErrorAlarm + GovernanceModeUnresolved + GovernancePolicyInvalid + StalledOrchestrations + SupervisorWatchdogErrors + LedgerExportLag + LedgerExportErrors)", () => {
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 13);
   });
 });

@@ -296,7 +296,7 @@ describe("validateReleaseGate — mode literal contract (guards Python/TS drift)
     },
   );
 
-  test("permissive: FAIL verdict does NOT block, and does NOT write a finding (telemetry only)", async () => {
+  test("permissive: FAIL verdict does NOT block, and writes the same finding shadow writes (CIT-562)", async () => {
     stubEvidence(failingInputs());
     jest
       .spyOn(governanceFlag, "getGovernanceEnforce")
@@ -308,7 +308,11 @@ describe("validateReleaseGate — mode literal contract (guards Python/TS drift)
     await expect(
       validateReleaseGate(release(), "PROD", "org-1", architect),
     ).resolves.toBeUndefined();
-    expect(writeSpy).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writeSpy.mock.calls[0][0]).toMatchObject({
+      decision: "deny",
+      mode: "permissive",
+    });
   });
 
   test("shadow: FAIL verdict writes a finding but does NOT block", async () => {
@@ -367,21 +371,13 @@ describe("validateReleaseGate — mode literal contract (guards Python/TS drift)
     expect(evidenceSpy).toHaveBeenCalledTimes(3);
   });
 
-  test("PASS verdict: never blocks in any mode; a finding is written only when the mode's disposition records (shadow/strict), never in permissive", async () => {
+  test("PASS verdict: never blocks in any mode; a finding is written in every mode (CIT-562)", async () => {
     stubEvidence(passingInputs());
     const writeSpy = jest
       .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
       .mockResolvedValue(undefined);
 
-    jest
-      .spyOn(governanceFlag, "getGovernanceEnforce")
-      .mockResolvedValue("permissive");
-    await expect(
-      validateReleaseGate(release(), "PROD", "org-1", architect),
-    ).resolves.toBeUndefined();
-    expect(writeSpy).not.toHaveBeenCalled();
-
-    for (const mode of ["shadow", "strict"] as const) {
+    for (const mode of ["permissive", "shadow", "strict"] as const) {
       jest
         .spyOn(governanceFlag, "getGovernanceEnforce")
         .mockResolvedValue(mode);
@@ -389,9 +385,15 @@ describe("validateReleaseGate — mode literal contract (guards Python/TS drift)
         validateReleaseGate(release(), "PROD", "org-1", architect),
       ).resolves.toBeUndefined();
     }
-    expect(writeSpy).toHaveBeenCalledTimes(2);
-    expect(writeSpy.mock.calls[0][0]).toMatchObject({ decision: "permit" });
-    expect(writeSpy.mock.calls[1][0]).toMatchObject({ decision: "permit" });
+    expect(writeSpy).toHaveBeenCalledTimes(3);
+    expect(writeSpy.mock.calls.map((c) => c[0].mode)).toEqual([
+      "permissive",
+      "shadow",
+      "strict",
+    ]);
+    for (const call of writeSpy.mock.calls) {
+      expect(call[0]).toMatchObject({ decision: "permit" });
+    }
   });
 });
 
@@ -495,7 +497,7 @@ describe("validateReleaseGate — ordering and failure independence (design item
     expect(writeSpy).toHaveBeenCalledTimes(1);
   });
 
-  test("permissive: never attempts a finding write, so a ledger outage cannot affect permissive-mode promotions", async () => {
+  test("permissive: attempts the finding write, but a ledger outage is logged and does not stop the promotion", async () => {
     stubEvidence(failingInputs());
     jest
       .spyOn(governanceFlag, "getGovernanceEnforce")
@@ -503,12 +505,37 @@ describe("validateReleaseGate — ordering and failure independence (design item
     const writeSpy = jest
       .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
       .mockRejectedValue(new Error("GOVERNANCE_LEDGER_TABLE unavailable"));
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
 
     await expect(
       validateReleaseGate(release(), "PROD", "org-1", architect),
     ).resolves.toBeUndefined();
-    expect(writeSpy).not.toHaveBeenCalled();
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("permissive"),
+      expect.objectContaining({
+        releaseId: "release-1",
+        error: "GOVERNANCE_LEDGER_TABLE unavailable",
+      }),
+    );
   });
+
+  test.each(["shadow", "strict"] as const)(
+    "%s: a ledger outage still stops a PASS promotion (fail-closed is unchanged)",
+    async (mode) => {
+      stubEvidence(passingInputs());
+      jest
+        .spyOn(governanceFlag, "getGovernanceEnforce")
+        .mockResolvedValue(mode);
+      jest
+        .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
+        .mockRejectedValue(new Error("GOVERNANCE_LEDGER_TABLE unavailable"));
+
+      await expect(
+        validateReleaseGate(release(), "PROD", "org-1", architect),
+      ).rejects.toThrow("GOVERNANCE_LEDGER_TABLE unavailable");
+    },
+  );
 });
 
 describe("promoteEnvironmentReleasePointer — gate wiring position + zero-write-on-refusal (design item 1)", () => {
@@ -1508,7 +1535,7 @@ describe("validatePromotionApproval — decision 8165b7e5 (interim human approva
     expect(writeSpy).not.toHaveBeenCalled();
   });
 
-  test("permissive: approval ignored entirely — no finding, regardless of approved value", async () => {
+  test("permissive: a supplied approval is recorded like shadow records it, and never blocks (CIT-562)", async () => {
     jest
       .spyOn(governanceFlag, "getGovernanceEnforce")
       .mockResolvedValue("permissive");
@@ -1522,9 +1549,27 @@ describe("validatePromotionApproval — decision 8165b7e5 (interim human approva
     await expect(
       validatePromotionApproval(release(), "PROD", "org-1", architect, {
         approved: false,
-        justification: "irrelevant in permissive",
+        justification: "recorded in permissive",
       }),
     ).resolves.toBeUndefined();
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    expect(writeSpy.mock.calls[0][0]).toMatchObject({
+      decision: "deny",
+      justification: "recorded in permissive",
+    });
+  });
+
+  test("permissive: no approval supplied records nothing and does not block", async () => {
+    jest
+      .spyOn(governanceFlag, "getGovernanceEnforce")
+      .mockResolvedValue("permissive");
+    const writeSpy = jest
+      .spyOn(
+        releasePromotionApprovalWriter,
+        "writeReleasePromotionApprovalFinding",
+      )
+      .mockResolvedValue(undefined);
+
     await expect(
       validatePromotionApproval(
         release(),
@@ -1534,8 +1579,30 @@ describe("validatePromotionApproval — decision 8165b7e5 (interim human approva
         undefined,
       ),
     ).resolves.toBeUndefined();
-
     expect(writeSpy).not.toHaveBeenCalled();
+  });
+
+  test("permissive: an approval-finding write failure is logged and does not stop the promotion", async () => {
+    jest
+      .spyOn(governanceFlag, "getGovernanceEnforce")
+      .mockResolvedValue("permissive");
+    jest
+      .spyOn(
+        releasePromotionApprovalWriter,
+        "writeReleasePromotionApprovalFinding",
+      )
+      .mockRejectedValue(new Error("GOVERNANCE_LEDGER_TABLE unavailable"));
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(
+      validatePromotionApproval(release(), "PROD", "org-1", architect, {
+        approved: true,
+      }),
+    ).resolves.toBeUndefined();
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("permissive"),
+      expect.objectContaining({ releaseId: "release-1" }),
+    );
   });
 
   test("approval-finding write failure (AccessDenied) propagates uncaught — fail-closed", async () => {
@@ -1771,7 +1838,7 @@ describe("promoteEnvironmentReleasePointer — approval wiring (decision 8165b7e
     expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(1);
   });
 
-  test("permissive: no finding, pointer moves regardless of approved value", async () => {
+  test("permissive: the approval finding is recorded, and the pointer moves regardless of approved value", async () => {
     ddbMock
       .on(GetCommand, { TableName: "citadel-agent-releases-test" })
       .resolves({ Item: release() });
@@ -1804,7 +1871,10 @@ describe("promoteEnvironmentReleasePointer — approval wiring (decision 8165b7e
       "org-1",
     );
 
-    expect(approvalWriteSpy).not.toHaveBeenCalled();
+    expect(approvalWriteSpy).toHaveBeenCalledTimes(1);
+    expect(approvalWriteSpy.mock.calls[0][0]).toMatchObject({
+      decision: "deny",
+    });
     expect(result.releaseId).toBe("release-1");
     expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(1);
   });

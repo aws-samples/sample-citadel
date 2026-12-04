@@ -56,7 +56,7 @@ import {
 } from "../utils/governance-flag";
 import { isAdminFromEvent, extractOrgFromEvent } from "../utils/auth-event";
 import { emitGovernanceEvent } from "../utils/notifier-base";
-import { surfaceUnlessNotFound } from "../utils/sdk-error";
+import { sdkErrorName, surfaceUnlessNotFound } from "../utils/sdk-error";
 import {
   RegistryService,
   TypeMismatchError,
@@ -2966,23 +2966,51 @@ type GovernanceMode = "permissive" | "shadow" | "strict";
  * decision based on the read value — a stale cached read could send a
  * `permissive→strict` transition through the `shadow→strict` allowed path
  * if the cache held an earlier `shadow` value after a recent rollback.
- * Falls back to 'permissive' on ParameterNotFound (matches the helper's
- * fail-safe default).
+ *
+ * Returns 'permissive' only when the parameter does not exist
+ * (ParameterNotFound: a new environment before its seed ran). Any other
+ * outcome throws, so no transition is evaluated against a guess:
+ *   - a read error (AccessDenied, Throttling, ...) would otherwise make
+ *     `strict → shadow` look like `permissive → shadow` and let a rollback
+ *     the matrix forbids go through, or report a no-op for a permissive
+ *     target while the real mode is strict;
+ *   - a value outside the three modes, or a response with no value, is a
+ *     corrupted parameter the operator must fix first.
+ * The message names the SDK error class but never its text, which can carry
+ * ARNs and account ids back to the caller.
  */
 async function readCurrentModeFromSsm(env: string): Promise<GovernanceMode> {
   const parameterName = `/citadel/governance/enforce/${env}`;
+  let value: string | undefined;
   try {
     const resp = await ssm.send(
       new GetParameterCommand({ Name: parameterName }),
     );
-    const value = resp.Parameter?.Value ?? "";
-    if (value === "permissive" || value === "shadow" || value === "strict") {
-      return value;
+    value = resp.Parameter?.Value;
+  } catch (err) {
+    try {
+      surfaceUnlessNotFound(
+        err,
+        ["ParameterNotFound"],
+        "readCurrentModeFromSsm: SSM read failed",
+        { parameterName },
+      );
+    } catch {
+      throw new Error(
+        `Cannot read the current governance mode from SSM (${sdkErrorName(err)}); ` +
+          "refusing the transition. Retry once the parameter can be read.",
+      );
     }
     return "permissive";
-  } catch {
-    return "permissive";
   }
+  if (value === "permissive" || value === "shadow" || value === "strict") {
+    return value;
+  }
+  throw new Error(
+    "The current governance mode in SSM is unrecognised or empty; " +
+      "refusing the transition. Correct the parameter " +
+      "(permissive, shadow or strict) and retry.",
+  );
 }
 
 /**

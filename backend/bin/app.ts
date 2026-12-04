@@ -77,11 +77,13 @@ const stackProps = {
 // Alarm-delivery destination (email | slack | none) resolved ONCE here from
 // backend/.env (loaded above) / CDK context, then passed down to the two
 // alarm-topic-owning stacks — same "resolve in app, pass as prop" shape as
-// frontendOrigin below. Resolution THROWS for staging/prod when the
+// frontendOrigin below. Resolution THROWS for prod-like environments when the
 // destination is unset/placeholder (a muted alarm must not ship silently);
 // for dev/test/CI an unset destination degrades to 'none' so this dev clone
 // and CI (which have no/placeholder .env) still synth cleanly. The explicit
-// ALARM_DELIVERY=none opt-out is honoured everywhere.
+// ALARM_DELIVERY=none opt-out is honoured in dev/test; a prod-like
+// environment refuses it unless ALARM_DELIVERY_NONE_ACK_UNTIL names a future
+// date.
 const alarmDelivery = resolveAlarmDeliveryConfig({
   environment,
   context: (key) => app.node.tryGetContext(key),

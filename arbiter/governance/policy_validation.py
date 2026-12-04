@@ -14,6 +14,7 @@ valid. Explicit wildcard values (``'*'``) are valid everywhere: only a
 from __future__ import annotations
 
 import json
+import math
 from numbers import Number
 from typing import Any
 
@@ -107,9 +108,14 @@ def validate_rule(rule: Any) -> list[str]:
 
 
 def validate_layer_rules(raw_rules: Any) -> list[str]:
-    """Problems with a layer's raw ``rules`` attribute (JSON string or list)."""
+    """Problems with a layer's raw ``rules`` attribute (JSON string or list).
+
+    A missing or null attribute is a defect (``rules_missing``): it used to
+    load as "no rules", which the constitutional review treats as a pass. An
+    explicit empty list is valid and means "this layer has no rules".
+    """
     if raw_rules is None:
-        return []
+        return ["rules_missing"]
     value, err = _parse_json_object(raw_rules)
     if err is not None:
         return ["rules_unparsable"]
@@ -154,8 +160,38 @@ def validate_unit_scope(raw_scope: Any) -> list[str]:
     return problems
 
 
+EXPIRY_NOT_NUMERIC = "expiry_not_numeric"
+
+
+def parse_expiry(raw: Any) -> float | None:
+    """Return an authority unit's expiry as epoch seconds, or ``None``.
+
+    ``None`` means the attribute is absent or null (the unit never expires by
+    design). Anything else must be a finite number or a numeric string;
+    otherwise ``ValueError`` is raised. A NaN would never compare as expired
+    and an infinity never expires, so both are refused like text.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (Number, str)):
+        raise ValueError(f"expiryTimestamp is not numeric: {raw!r}")
+    value = float(raw)  # ValueError for text such as "never" or ""
+    if not math.isfinite(value):
+        raise ValueError(f"expiryTimestamp is not finite: {raw!r}")
+    return value
+
+
+def validate_expiry(raw: Any) -> list[str]:
+    """Problems with an authority unit's raw ``expiryTimestamp`` attribute."""
+    try:
+        parse_expiry(raw)
+    except (TypeError, ValueError, OverflowError):
+        return [EXPIRY_NOT_NUMERIC]
+    return []
+
+
 def validate_unit_row(item: Any) -> list[str]:
-    """Problems with a whole authority-unit row: agent, registry and scope."""
+    """Problems with a whole authority-unit row: agent, registry, scope, expiry."""
     if not isinstance(item, dict):
         return ["unit_not_object"]
     problems: list[str] = []
@@ -164,6 +200,7 @@ def validate_unit_row(item: Any) -> list[str]:
         if not isinstance(value, str) or not value:
             problems.append(code)
     problems.extend(validate_unit_scope(item.get("scope")))
+    problems.extend(validate_expiry(item.get("expiryTimestamp")))
     return problems
 
 
