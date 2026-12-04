@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from code_validation import (  # noqa: E402
     ALLOWED_BUILTINS,
     ALLOWED_MODULES,
+    ALLOWED_OS_ATTRS,
     GeneratedCodeRejected,
     validate_generated_code,
 )
@@ -768,11 +769,13 @@ def test_allowlist_constants_are_frozen_and_exclude_the_dangerous_core():
     ):
         assert name not in ALLOWED_BUILTINS
     assert "boto3" in ALLOWED_MODULES and "os" in ALLOWED_MODULES
-    assert hasattr(code_validation, "ALLOWED_OS_ATTRS")
+    assert isinstance(ALLOWED_OS_ATTRS, frozenset) and "environ" in ALLOWED_OS_ATTRS
 
 
 def test_unknown_ast_node_types_fail_closed(monkeypatch):
     """A node type the allowlist does not name (e.g. one added by a newer
     Python) is refused rather than waved through."""
-    monkeypatch.setattr(code_validation, "_ALLOWED_NODE_TYPES", frozenset({ast.Module}))
+    monkeypatch.setattr(
+        sys.modules["code_validation"], "_ALLOWED_NODE_TYPES", frozenset({ast.Module})
+    )
     _rejected("x = 1\n")
