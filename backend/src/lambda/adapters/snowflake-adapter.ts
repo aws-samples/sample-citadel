@@ -9,6 +9,7 @@ import {
   MetricsResult,
 } from "../../adapters/base";
 import {
+  DataStoreError,
   ProvisioningError,
   ConnectionError,
   PermissionError,
@@ -26,6 +27,16 @@ async function getSnowflakeSDK(): Promise<typeof import("snowflake-sdk")> {
   }
 }
 
+/**
+ * Snowflake is an external SaaS store: it has no AWS resource, so the adapter
+ * holds no IAM grants and no scoped role is minted for it (CIT-572). It
+ * authenticates with a username and password that the resolver stores in
+ * Secrets Manager (`/citadel/datastores/{orgId}/snowflake-{id}`) when the data
+ * store is created and reads back from the stored secretArn on later calls.
+ * `AuthenticationMethod.BASIC_AUTH` is what makes the resolver's dispatchCreds
+ * pass those stored credentials to the adapter; under IAM_ROLE it passes only
+ * platform-vended scoped credentials, which this adapter never has.
+ */
 export class SnowflakeAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
   readonly spec: ConnectorSpec = {
@@ -33,13 +44,16 @@ export class SnowflakeAdapter implements ConnectorAdapter {
     provider: "Snowflake",
     category: "datastore",
     authentication: {
-      method: AuthenticationMethod.IAM_ROLE,
-      fields: [],
-      secretStructure: {},
+      method: AuthenticationMethod.BASIC_AUTH,
+      fields: ["username", "password"],
+      secretStructure: {
+        username: "string",
+        password: "string",
+      },
     },
     configuration: {
-      required: ["accountIdentifier"],
-      optional: [],
+      required: ["accountIdentifier", "warehouse", "database"],
+      optional: ["schema"],
       ssmParameters: [],
     },
   };
@@ -155,11 +169,20 @@ export class SnowflakeAdapter implements ConnectorAdapter {
     }
   }
 
+  /**
+   * Snowflake reports no size or record count through this adapter. Refuse
+   * instead of returning a made-up "0 MB": the resolver records the data store
+   * as CONNECTED with `errorMessage` "Metrics unavailable: ...".
+   */
   async getMetrics(
     _config: Record<string, unknown>,
     _resourceArn?: string,
     _credentials?: Record<string, unknown>,
   ): Promise<MetricsResult> {
-    return { size: "0 MB", records: 0 };
+    throw new DataStoreError(
+      "Metrics are not available for Snowflake data stores",
+      "METRICS_UNAVAILABLE",
+      false,
+    );
   }
 }

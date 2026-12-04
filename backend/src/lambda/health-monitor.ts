@@ -15,6 +15,10 @@ import {
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { STSClient } from "@aws-sdk/client-sts";
+import {
+  SecretsManagerClient,
+  GetSecretValueCommand,
+} from "@aws-sdk/client-secrets-manager";
 import { getAdapter as getAdapterFromRegistry } from "./adapters/registry";
 import { PolicyManager } from "../utils/policy-manager";
 
@@ -22,6 +26,7 @@ import { PolicyManager } from "../utils/policy-manager";
 
 const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const stsClient = new STSClient({});
+const secretsManager = new SecretsManagerClient({});
 
 const DATASTORES_TABLE = process.env.DATASTORES_TABLE!;
 const BATCH_SIZE = parseInt(process.env.HEALTH_CHECK_BATCH_SIZE || "10", 10);
@@ -48,6 +53,12 @@ interface DataStoreItem {
 }
 
 interface AdapterLike {
+  /**
+   * Present on the registry adapters. A method other than IAM_ROLE means the
+   * store authenticates with credentials kept in Secrets Manager and has no
+   * scoped role (CIT-572). Test doubles without a spec use the scoped-role path.
+   */
+  spec?: { authentication: { method: string } };
   testConnection(
     config: Record<string, unknown>,
     credentials?: Record<string, unknown>,
@@ -55,6 +66,11 @@ interface AdapterLike {
 }
 
 type GetAdapterFn = (store: DataStoreItem) => AdapterLike;
+
+/** Reads the credentials bag stored for a credential-backed data store. */
+type GetStoredCredentialsFn = (
+  store: DataStoreItem,
+) => Promise<Record<string, unknown> | undefined>;
 
 type UpdateStoreFn = (
   dataStoreId: string,
@@ -122,12 +138,15 @@ function isPermissionError(
  * @param getAdapterFn - Factory that returns an adapter for a given store
  * @param updateStoreFn - Function to persist status changes
  * @param batchSize - Number of stores to process in parallel (default 10)
+ * @param getStoredCredentialsFn - Reads the stored credentials of a store whose
+ *   adapter does not use IAM_ROLE auth (Snowflake, Databricks)
  */
 export async function processHealthChecks(
   stores: DataStoreItem[],
   getAdapterFn: GetAdapterFn,
   updateStoreFn: UpdateStoreFn,
   batchSize: number = 10,
+  getStoredCredentialsFn?: GetStoredCredentialsFn,
 ): Promise<HealthCheckResult[]> {
   const results: HealthCheckResult[] = [];
 
@@ -146,36 +165,48 @@ export async function processHealthChecks(
         try {
           const adapter = getAdapterFn(store);
 
-          // Try to assume scoped role for this datastore via PolicyManager
-          // (produces WeakSet-marked credentials that pass requireScopedCredentials)
+          // Credential-backed stores (spec method other than IAM_ROLE) have no
+          // scoped role: probe them with the credentials kept in Secrets
+          // Manager, the same split as dispatchCreds in datastore-resolver.ts.
+          const authMethod = adapter.spec?.authentication.method;
+          const credentialBacked =
+            authMethod !== undefined && authMethod !== "IAM_ROLE";
+
           let scopedCreds: Record<string, unknown> | undefined;
-          try {
-            const policyManager = new PolicyManager(undefined, stsClient);
-            const { accountId } = await policyManager.getAccountContext();
-            // assumeScopedRole accepts no session policy, so the probe session gets the full scoped-role permissions.
-            scopedCreds = await policyManager.assumeScopedRole(
-              store.dataStoreId,
-              accountId,
-              "datastore",
-            );
-          } catch (roleError: unknown) {
-            // Role may not exist (e.g. CONNECT_EXISTING without scoped role) — fall through to default creds.
-            // WARN so a missing grant or trust (AccessDenied) is visible in logs.
-            console.log(
-              JSON.stringify({
-                level: "WARN",
-                component: "HealthMonitor",
-                message: `No scoped role for ${store.dataStoreId}, using default creds`,
-                roleId: store.dataStoreId,
-                error:
-                  roleError instanceof Error
-                    ? roleError.name
-                    : String(roleError),
-              }),
-            );
+          if (!credentialBacked) {
+            // Try to assume scoped role for this datastore via PolicyManager
+            // (produces WeakSet-marked credentials that pass requireScopedCredentials)
+            try {
+              const policyManager = new PolicyManager(undefined, stsClient);
+              const { accountId } = await policyManager.getAccountContext();
+              // assumeScopedRole accepts no session policy, so the probe session gets the full scoped-role permissions.
+              scopedCreds = await policyManager.assumeScopedRole(
+                store.dataStoreId,
+                accountId,
+                "datastore",
+              );
+            } catch (roleError: unknown) {
+              // Role may not exist (e.g. CONNECT_EXISTING without scoped role) — fall through to default creds.
+              // WARN so a missing grant or trust (AccessDenied) is visible in logs.
+              console.log(
+                JSON.stringify({
+                  level: "WARN",
+                  component: "HealthMonitor",
+                  message: `No scoped role for ${store.dataStoreId}, using default creds`,
+                  roleId: store.dataStoreId,
+                  error:
+                    roleError instanceof Error
+                      ? roleError.name
+                      : String(roleError),
+                }),
+              );
+            }
           }
 
-          const testResult = await adapter.testConnection(config, scopedCreds);
+          const probeCreds = credentialBacked
+            ? await getStoredCredentialsFn?.(store)
+            : scopedCreds;
+          const testResult = await adapter.testConnection(config, probeCreds);
 
           if (testResult.success) {
             // Connection healthy
@@ -325,6 +356,7 @@ export async function handler(): Promise<void> {
     (store) => getAdapterFromRegistry(store.type),
     updateStoreInDynamo,
     BATCH_SIZE,
+    readStoredCredentials,
   );
 
   console.log(
@@ -341,6 +373,24 @@ export async function handler(): Promise<void> {
       timestamp: new Date().toISOString(),
     }),
   );
+}
+
+// --- Secrets Manager helper ---
+
+/**
+ * Reads the credentials bag createDataStore stored for a credential-backed
+ * data store. The ARN comes from the data store row, never from a request. A
+ * store with no secretArn yields undefined, so the adapter reports the missing
+ * credentials itself.
+ */
+async function readStoredCredentials(
+  store: DataStoreItem,
+): Promise<Record<string, unknown> | undefined> {
+  if (!store.secretArn) return undefined;
+  const result = await secretsManager.send(
+    new GetSecretValueCommand({ SecretId: store.secretArn }),
+  );
+  return JSON.parse(result.SecretString || "{}");
 }
 
 // --- DynamoDB helpers ---

@@ -361,6 +361,8 @@ Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `te
 5. The adapter provisions or connects the resource, creates a scoped IAM role, stores credentials in Secrets Manager
 6. The store appears on the DataStores page with a usage badge
 
+AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. External SaaS stores that have no AWS resource, Snowflake (`BASIC_AUTH`: username and password) and Databricks (`BEARER_TOKEN`: access token), mint no role: their credentials are kept in Secrets Manager at `/citadel/datastores/{orgId}/{type}-{id}` and read back from the record's `secretArn` for later connect, test and health checks (`dispatchCreds` in `backend/src/lambda/datastore-resolver.ts`). Both report metrics as unavailable (`METRICS_UNAVAILABLE`, shown as `errorMessage: "Metrics unavailable: ..."` on a `CONNECTED` store) instead of a size and record count. The GraphQL `DataStoreType` enum does not list `SNOWFLAKE` or `DATABRICKS` yet, so these two cannot be created from a client until it does. See the credential-backed section of [ADAPTER_GUIDE.md](ADAPTER_GUIDE.md).
+
 ### Creating a Tool from an Integration
 
 1. User opens Tools → Create Tool → "Wrap an Integration"
@@ -431,7 +433,9 @@ Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `te
 EventBridge (15 min) → Health Monitor Lambda
   → DynamoDB Scan (CONNECTED + ERROR stores)
   → For each batch of 10 (parallel):
-      → getAdapter(store.type).testConnection(config, credentials)
+      → IAM_ROLE adapters: assume citadel-ds-{id}, testConnection(config, scopedCredentials)
+      → BASIC_AUTH / BEARER_TOKEN adapters (Snowflake, Databricks): read secretArn,
+        testConnection(config, storedCredentials); no role is assumed
       → Success: Update status=CONNECTED, clear errorMessage
       → Failure: Update status=ERROR, set errorMessage
   → Log structured results

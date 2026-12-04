@@ -295,6 +295,38 @@ Add the new type to the frontend connector registry in `frontend/src/config/conn
 
 If the health monitor needs to check this datastore type, ensure the health monitor Lambda has the necessary IAM permissions in `backend/lib/services-stack.ts`.
 
+### Credential-backed datastores (external SaaS stores)
+
+A datastore that lives outside AWS (Snowflake and Databricks today) has no AWS resource to scope an IAM role to. Do not declare `IAM_ROLE` for it. `dispatchCreds()` in `backend/src/lambda/datastore-resolver.ts` hands an `IAM_ROLE` adapter only the platform-vended scoped credentials and never anything the caller supplied. An adapter with empty `requiredPolicies()` is vended none, so it would receive `undefined` and fail on every call. Declare the credentials the store needs instead:
+
+```typescript
+authentication: {
+  method: AuthenticationMethod.BASIC_AUTH,   // Snowflake: username + password
+  fields: ['username', 'password'],          // BEARER_TOKEN + ['token'] for Databricks
+  secretStructure: { username: 'string', password: 'string' },
+},
+configuration: {
+  required: ['accountIdentifier', 'warehouse', 'database'],  // every field testConnection enforces
+  optional: ['schema'],
+  ssmParameters: [],
+},
+```
+
+How the credentials travel:
+
+1. The wizard splits credential-like fields (`CREDENTIAL_KEYS` in `frontend/src/utils/secret-field-keys.ts`) out of `config` into the `credentials` bag (`frontend/src/components/CreateDataStoreWizard.tsx`). `createDataStore` rejects a secret-like key left in `config` (`rejectSecretsInConfig`).
+2. `createDataStore` stores the bag in Secrets Manager as `/citadel/datastores/{orgId}/{type}-{dataStoreId}` and keeps the ARN on the record as `secretArn`.
+3. The first `connect` receives the bag from the request. `connectDataStore`, `testDataStoreConnection` and the health monitor (`backend/src/lambda/health-monitor.ts`) read it back from `secretArn`. No scoped role is minted: `requiredPolicies()` returns empty `provision` and `connect` lists, and `ensureRole` and `assumeScopedRole` are never called.
+4. `deleteDataStore` deletes the secret.
+
+Rules for such an adapter:
+
+- `configuration.required` lists exactly the config fields `testConnection` reads. A required name the code never reads (Databricks once required `serverHostname` while the code read `host` and `httpPath`) makes the spec lie to every tool that reads it.
+- `provision()` throws `ProvisioningError`: the platform cannot create a Snowflake account or a Databricks workspace.
+- `getMetrics()` throws `DataStoreError` with code `METRICS_UNAVAILABLE` when the store reports no size or record count. Never return a made-up `0 MB`. The resolver keeps the store `CONNECTED` and records `Metrics unavailable: ...` in `errorMessage` (`datastore-resolver.ts`, `metricsErrorMessage`).
+- Reachability: the GraphQL `DataStoreType` enum (`backend/src/schema/schema.graphql`) does not list `SNOWFLAKE` or `DATABRICKS` (nor `S3_TABLES` or `SAGEMAKER_LAKEHOUSE`), so a client cannot select them through `createDataStore` yet. The adapters and the resolver path below are exercised by unit tests that call the handler directly. Adding the enum values and the wizard fields is the remaining work before these stores are usable from the UI.
+- The adapter specs and the tests that pin them: `backend/src/lambda/adapters/snowflake-adapter.ts`, `databricks-adapter.ts`, `__tests__/snowflake-adapter.test.ts`, `__tests__/databricks-adapter.test.ts`, `backend/src/lambda/__tests__/datastore-resolver-snowflake-databricks-credentials.test.ts` (resolver path) and `health-monitor-stored-credentials.test.ts` (health probe).
+
 ## Adding a New Integration Type
 
 Integration adapters are simpler — they use the `BaseIntegrationAdapter` class which delegates policy computation to `computeIntegrationPolicies()`.
