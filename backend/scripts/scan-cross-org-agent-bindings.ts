@@ -55,8 +55,9 @@ import {
 } from "../src/utils/citadel-kind";
 import { isSystemOrg } from "../src/utils/org-constants";
 import {
-  listLiveOrganisationNames,
+  listOrganisationDirectory,
   sameOrganisation,
+  type OrgDirectory,
 } from "../src/utils/org-identity";
 import { readRegistrySequentially } from "./lib/registry-sequential-reader";
 import { resolveRegionOrExit } from "./lib/resolve-region";
@@ -223,14 +224,15 @@ function emptyCounts(): Record<BindingReason, number> {
  * @param records     registry records (apps, agents and tools together)
  * @param legacyOrgs  legacy agents-table rows: agentId -> orgId (undefined when
  *                    the row has no org)
- * @param orgNames    live organisation names, used only to decide whether ids
- *                    that differ by letter case are one organisation. Empty:
- *                    exact comparison only.
+ * @param orgDirectory the live organisations and the deleted names, used only
+ *                    to decide whether ids that differ by letter case are one
+ *                    organisation (a deleted organisation's name never is).
+ *                    Empty: exact comparison only.
  */
 export function classifyBindings(
   records: ScanRecord[],
   legacyOrgs: Map<string, string | undefined>,
-  orgNames: readonly string[] = [],
+  orgDirectory: OrgDirectory = { live: [], deletedNames: [] },
 ): ScanResult {
   const parsed = records.map((record) => {
     const descriptor = parseDescriptor(record);
@@ -279,7 +281,7 @@ export function classifyBindings(
     const allowed = (agentOrg: string | undefined): boolean =>
       agentOrg === appOrg ||
       isSystemOrg(agentOrg) ||
-      sameOrganisation(agentOrg, appOrg, orgNames);
+      sameOrganisation(agentOrg, appOrg, orgDirectory);
 
     for (const binding of bindings) {
       result.bindingsScanned++;
@@ -337,8 +339,8 @@ export interface ScanDeps {
   loadRecords: () => Promise<{ records: ScanRecord[]; errors: number }>;
   /** Legacy agents-table rows: agentId -> orgId. */
   loadLegacyOrgs: () => Promise<Map<string, string | undefined>>;
-  /** Live organisation names; omitted when no organisations table is given. */
-  loadOrgNames?: () => Promise<readonly string[]>;
+  /** Live organisations and deleted names; omitted when no organisations table is given. */
+  loadOrgDirectory?: () => Promise<OrgDirectory>;
 }
 
 export async function runScanCrossOrgAgentBindings(
@@ -347,8 +349,10 @@ export async function runScanCrossOrgAgentBindings(
 ): Promise<ScanResult> {
   const { records, errors } = await deps.loadRecords();
   const legacyOrgs = await deps.loadLegacyOrgs();
-  const orgNames = deps.loadOrgNames ? await deps.loadOrgNames() : [];
-  const result = classifyBindings(records, legacyOrgs, orgNames);
+  const orgDirectory = deps.loadOrgDirectory
+    ? await deps.loadOrgDirectory()
+    : undefined;
+  const result = classifyBindings(records, legacyOrgs, orgDirectory);
   result.errors = errors;
 
   console.log("--- Cross-organisation agent binding scan (read-only) ---");
@@ -424,9 +428,9 @@ async function main(): Promise<void> {
       args.agentsTable
         ? loadLegacyOrgsFromTable(region, args.agentsTable)
         : new Map(),
-    loadOrgNames: args.organisationsTable
+    loadOrgDirectory: args.organisationsTable
       ? () =>
-          listLiveOrganisationNames(
+          listOrganisationDirectory(
             DynamoDBDocumentClient.from(new DynamoDBClient({ region })),
             args.organisationsTable!,
           )

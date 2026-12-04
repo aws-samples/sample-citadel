@@ -158,6 +158,26 @@ function liveOrganisations(...names: string[]): void {
     .resolves({ Items: names.map((name) => ({ name })) });
 }
 
+/**
+ * The scan result with live organisation rows (uuid orgId) and tombstone rows
+ * of deleted organisation names.
+ */
+function organisationsWithDeleted(live: string[], deleted: string[]): void {
+  const liveRows = live.map((name) => ({ orgId: `uuid-${name}`, name }));
+  const tombstones = deleted.map((name) => ({
+    orgId: `NAME#${name}`,
+    itemType: "name_tombstone",
+    name,
+  }));
+  // DynamoDB applies the filter server side: a scan that does not ask for
+  // tombstone rows (itemType = :tombstone) never sees them.
+  ddbMock.on(ScanCommand, { TableName: ORGS_TABLE }).callsFake((input) => ({
+    Items: String(input.FilterExpression).includes("itemType = :tombstone")
+      ? [...liveRows, ...tombstones]
+      : liveRows,
+  }));
+}
+
 const orgScans = () =>
   ddbMock
     .commandCalls(ScanCommand)
@@ -268,6 +288,34 @@ describe.each(paths)("$name: organisation ids that differ by case", (path) => {
 
     await expect(run()).rejects.toThrow(NOT_FOUND);
     expect(getUpdateResourceCallCount()).toBe(0);
+  });
+
+  // CIT-589: "Default" belonged to a deleted organisation and "default" was
+  // created afterwards. A stale "Default" must not bind to the live "default".
+  test("refuses an agent whose org is a deleted organisation's name, on an app of the live case variant", async () => {
+    organisationsWithDeleted(["default"], ["Default"]);
+    seed("default");
+    seedAgentRecord("Default");
+
+    await expect(run()).rejects.toThrow(NOT_FOUND);
+    expect(getUpdateResourceCallCount()).toBe(0);
+  });
+
+  test("refuses an app whose org is a deleted organisation's name, for an agent of the live case variant", async () => {
+    organisationsWithDeleted(["default"], ["Default"]);
+    seed("Default");
+    seedAgentRecord("default");
+
+    await expect(run()).rejects.toThrow(NOT_FOUND);
+    expect(getUpdateResourceCallCount()).toBe(0);
+  });
+
+  test("still binds a mis-cased live name when another organisation was deleted", async () => {
+    organisationsWithDeleted(["Default"], ["Acme"]);
+    seed("default");
+    seedAgentRecord("Default");
+
+    await expect(run()).resolves.toBeDefined();
   });
 
   test("refuses when the organisations table does not list the name", async () => {
