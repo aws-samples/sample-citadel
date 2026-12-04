@@ -75,6 +75,10 @@ const ADMIN_OPS: ReadonlyArray<[string, Record<string, unknown>]> = [
   ["deleteOrganization", { orgId: ORG }],
   ["updateTagPolicy", { input: { orgId: ORG, requiredKeys: ["Owner"] } }],
   ["setOrganizationEnforcementMode", { orgId: ORG, mode: "strict" }],
+  [
+    "setOrganizationTrustedAccounts",
+    { orgId: ORG, accountIds: ["222222222222"] },
+  ],
   ["organizationExternalId", { orgId: ORG }],
   ["organizationTrustPolicy", { orgId: ORG }],
   ["externalId", {}],

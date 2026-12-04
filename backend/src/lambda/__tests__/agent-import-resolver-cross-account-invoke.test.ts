@@ -301,6 +301,8 @@ describe("testImportedAgent — cross-account invoke", () => {
       externalId: "ORG-ID",
       account: FOREIGN_ACCOUNT,
     });
+    // CIT-573: the trust guard learns the hop and the caller's organisation.
+    expect(mockVend.mock.calls[0][1]).toEqual({ hop: "import-test", org: ORG });
 
     // The registry was built with the ASSUMED credentials (real toInvokeCredentials).
     const deps = crossAccountBuildDeps();
@@ -315,6 +317,22 @@ describe("testImportedAgent — cross-account invoke", () => {
     expect(res.ok).toBe(true);
     expect(res.output).toBe("cross-account pong");
     expect(res.error).toBeNull();
+  });
+
+  it("carries invocationAnalysisRoleArn onto the invocation so the trust guard can read the invoke role (CIT-573)", async () => {
+    mockVend.mockResolvedValue(vendedOk());
+    mockInvoke.mockResolvedValue({ output: "pong" });
+    const analysis = `arn:aws:iam::${FOREIGN_ACCOUNT}:role/CitadelAnalysis`;
+
+    await testImportedAgent(
+      crossInput({ invocationAnalysisRoleArn: analysis }),
+      adminEvent,
+    );
+
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      analysisRoleArn: analysis,
+    });
   });
 
   it("a cross-account ASSUME FAILURE is a NORMAL result { ok:false, error } (NOT thrown)", async () => {

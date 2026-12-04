@@ -144,6 +144,7 @@ async function resolveImportRegistry(
         recordOrgId,
         "import-invoke",
       ),
+      { hop: "import-invoke", org: recordOrgId },
     );
     credentialProvider = toInvokeCredentials(vended);
   } catch (error) {

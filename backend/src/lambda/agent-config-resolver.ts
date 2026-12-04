@@ -57,12 +57,12 @@ import {
   computeTrustPath,
   accountIdFromArn,
   isCrossAccountRoleArn,
-  assumeAnalysisRoleClient,
   extractManifestPermissionClaims,
   type EffectivePermissionsSummary,
   type TrustPathResult,
 } from "../utils/trust-path";
 import { emitMetrics } from "../utils/emf";
+import { assumeInspectedAnalysisClient } from "../utils/cross-account-trust-guard";
 import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
 import {
   CloudWatchClient,
@@ -1426,7 +1426,10 @@ export async function updateAgentConfigRegistry(
                 "import-attest",
               )
             : undefined;
-          const crossAccountIamClient = await assumeAnalysisRoleClient(
+          // CIT-573: the analysis role's own trust policy is checked with the
+          // credentials the assume returned, before they read the invoke role.
+          const crossAccountIamClient = await assumeInspectedAnalysisClient(
+            { hop: "import-attest", org: existingMeta.orgId },
             analysisRoleArn,
             analysisInvocation?.externalId,
           );

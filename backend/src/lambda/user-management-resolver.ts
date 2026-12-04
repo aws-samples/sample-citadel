@@ -27,10 +27,15 @@ import {
   writeMembershipRole,
   writeRevocationWatermark,
 } from "../utils/live-authz-core";
-import { selectMembershipRole } from "../utils/membership-role";
+import {
+  PLATFORM_ROLE_NAMES,
+  isPlatformRole,
+  selectMembershipRole,
+} from "../utils/membership-role";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import { redactingLogger } from "../utils/redact-auth";
+import { normalizeAccountIds } from "../utils/trusted-accounts";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -483,6 +488,15 @@ async function assignUserRole(
     throw new Error("Only administrators can assign user roles");
   }
 
+  // CIT-567: `role` names a Cognito group. Validate it BEFORE any read or
+  // write: an unknown name used to fail at AdminAddUserToGroup, after the user
+  // had been removed from every group they held. Exact match against the
+  // platform roles, so an org-qualified or case-folded admin name is refused.
+  // The rejected value is not echoed (it is caller-controlled).
+  if (!isPlatformRole(role)) {
+    throw new Error(`role must be one of: ${PLATFORM_ROLE_NAMES.join(", ")}`);
+  }
+
   redactingLogger.info(
     `Assigning role ${role} and organization ${organization} to user ${userId}`,
   );
@@ -853,6 +867,7 @@ interface OrganisationRow {
   itemType?: string;
   enforcementMode?: unknown;
   enforcementEffectiveAt?: unknown;
+  trustedCrossAccountIds?: unknown;
 }
 
 /**
@@ -962,6 +977,11 @@ async function listOrganizations(event: UserManagementResolverEvent) {
           callerIsAdmin && typeof item.enforcementEffectiveAt === "string"
             ? item.enforcementEffectiveAt
             : null,
+        // Cross-account target accounts exempt from the trust inspection
+        // (CIT-573): admin-only, like the other governance settings.
+        trustedCrossAccountIds: callerIsAdmin
+          ? normalizeAccountIds(item.trustedCrossAccountIds)
+          : null,
       };
     });
 }

@@ -347,6 +347,12 @@ type Mutation {
   # cutoff (enforcementEffectiveAt), which is set once, the first time the
   # mode becomes shadow or strict, and never moves.
   setOrganizationEnforcementMode(orgId: ID!, mode: EnforcementMode): Organization
+  # Admin-only allowlist of target AWS accounts (12-digit ids, at most 50) for
+  # which Citadel skips the cross-account trust-policy inspection (CIT-573).
+  # Replaces the whole list; an empty list clears it. Audited in the
+  # governance ledger. Registering an account is an explicit exception: it does
+  # not show the account's roles are safe to assume.
+  setOrganizationTrustedAccounts(orgId: ID!, accountIds: [String!]!): Organization
   # CIT-042: Admin-only tag policy editor.
   updateTagPolicy(input: UpdateTagPolicyInput!): TagPolicy!
   # CIT-031: create or update an approval policy. Admin only (decision
@@ -967,6 +973,11 @@ input TestImportedAgentInput {
   # STS ExternalId forwarded when assuming invocationRoleArn (confused-deputy
   # protection). Absent ⇒ no external id is sent.
   invocationExternalId: String
+  # Optional read-only analysis role in the SAME account as invocationRoleArn
+  # (CIT-573). Citadel reads the invoke role's trust policy through it before
+  # the assume; under strict governance an uninspectable cross-account role is
+  # refused.
+  invocationAnalysisRoleArn: String
   prompt: String
 }
 
@@ -1212,6 +1223,9 @@ type Organization {
   # Set once, the first time enforcementMode becomes shadow or strict.
   # Retained when the override is cleared.
   enforcementEffectiveAt: AWSDateTime
+  # CIT-573: target AWS accounts exempt from the cross-account trust-policy
+  # inspection. Admin only; null for other callers.
+  trustedCrossAccountIds: [String!]
   # CIT-406: the organisation's STS external id. Admin-only, same gate as
   # Query.organizationExternalId; resolved lazily, never returned in lists for
   # non-admin callers.

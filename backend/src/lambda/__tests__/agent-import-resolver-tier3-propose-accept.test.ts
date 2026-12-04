@@ -126,6 +126,16 @@ jest.mock("../../adapters/agent-source/registry-factory", () => ({
 
 // ── trust-path: stub ONLY assumeRoleCredentials (keep the real pure helpers) ─
 const mockAssumeRoleCredentials = jest.fn();
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts); here it passes the assume straight through.
+const mockGuardCtxs: unknown[] = [];
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  assumeInspectedCredentials: (ctx: unknown, role: string, id: unknown) => {
+    mockGuardCtxs.push(ctx);
+    return mockAssumeRoleCredentials(role, id);
+  },
+}));
+
 jest.mock("../../utils/trust-path", () => {
   const actual = jest.requireActual("../../utils/trust-path");
   return {
@@ -444,6 +454,8 @@ describe("proposeAgentManifestTier3", () => {
     expect(result.status).toBe("PENDING");
     expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
     expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe("ORG-MINTED-ID");
+    // CIT-573: checked under the import-propose hop for the caller's org.
+    expect(mockGuardCtxs).toContainEqual({ hop: "import-propose", org: ORG });
     expect(mockSqsSend).toHaveBeenCalledTimes(1);
   });
 
