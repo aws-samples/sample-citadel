@@ -411,8 +411,12 @@ Two settings, read at synth time (an invalid value fails the synth); see
 
 | Variable | Values | Default | Notes |
 |---|---|---|---|
-| `LEDGER_EXPORT_LOCK_MODE` | `governance` \| `compliance` | `governance` | Governance lets a principal with `s3:BypassGovernanceRetention` shorten or remove a lock, so it is safe to try. **Compliance cannot be shortened or removed by anyone, the account root included, until the retention ends.** Choose it for production only as an explicit decision. |
+| `LEDGER_EXPORT_LOCK_MODE` | `governance` \| `compliance` (any case; unset or empty means `governance`) | `governance` | Selects the Object Lock mode of the bucket's default retention. Governance lets a principal with `s3:BypassGovernanceRetention` shorten or remove a lock. **Compliance cannot be shortened or removed by anyone, the account root included, until the retention ends.** See the recommendation below. |
 | `LEDGER_EXPORT_RETENTION_DAYS` | positive integer | `2555` (7 years) | Applied as the bucket's default Object Lock retention. Setting it higher later does not extend objects already locked. |
+
+**Which mode to use.** Start with `governance`, the default. It keeps the archive immutable for ordinary principals while a wrong retention length or a mis-targeted export can still be corrected by someone holding `s3:BypassGovernanceRetention`. Once the retention length is settled and the first exports are verified (see below), set `LEDGER_EXPORT_LOCK_MODE=compliance` for a regulated production environment: only compliance protects the archive from a privileged insider or a stolen admin credential, which is what an auditor asks about. Before the switch, agree the retention length (`LEDGER_EXPORT_RETENTION_DAYS`), because a compliance lock cannot be shortened, and the archived data and the bucket cannot be deleted before it ends.
+
+The switch changes only the bucket's default retention, so it applies to objects written after the deploy; objects already locked keep the mode and date they were written with. Set the variable in `backend/.env`, in the shell, or, for the GitHub deploy and rollback workflows, as an environment variable named `LEDGER_EXPORT_LOCK_MODE` (and `LEDGER_EXPORT_RETENTION_DAYS`) on the target GitHub environment. Set the same values on every route that deploys the environment: a deploy or rollback with a different value changes the default retention.
 
 Prerequisites and first run: point-in-time recovery is on for the ledger table
 (it is). The Lambda's first run starts a full export; confirm in a non-production

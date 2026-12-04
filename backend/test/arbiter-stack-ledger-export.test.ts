@@ -357,8 +357,59 @@ describe("ArbiterStack — ledger export knobs", () => {
     });
   });
 
+  test("LEDGER_EXPORT_LOCK_MODE=GOVERNANCE (explicit, any case) gives a GOVERNANCE default retention", () => {
+    process.env.LEDGER_EXPORT_LOCK_MODE = "GOVERNANCE";
+    const t = Template.fromStack(buildStack());
+    t.hasResourceProperties("AWS::S3::Bucket", {
+      BucketName: Match.stringLikeRegexp("^citadel-ledger-export-test-"),
+      ObjectLockConfiguration: {
+        ObjectLockEnabled: "Enabled",
+        Rule: { DefaultRetention: { Mode: "GOVERNANCE", Days: 2555 } },
+      },
+    });
+  });
+
+  test("LEDGER_EXPORT_LOCK_MODE=COMPLIANCE (upper case) gives a COMPLIANCE default retention", () => {
+    process.env.LEDGER_EXPORT_LOCK_MODE = "COMPLIANCE";
+    const t = Template.fromStack(buildStack());
+    t.hasResourceProperties("AWS::S3::Bucket", {
+      BucketName: Match.stringLikeRegexp("^citadel-ledger-export-test-"),
+      ObjectLockConfiguration: {
+        ObjectLockEnabled: "Enabled",
+        Rule: { DefaultRetention: { Mode: "COMPLIANCE", Days: 2555 } },
+      },
+    });
+  });
+
+  test.each([[undefined], [""], ["  "]])(
+    "an unset or empty LEDGER_EXPORT_LOCK_MODE (%j) defaults to GOVERNANCE",
+    (value) => {
+      if (value === undefined) delete process.env.LEDGER_EXPORT_LOCK_MODE;
+      else process.env.LEDGER_EXPORT_LOCK_MODE = value;
+      const t = Template.fromStack(buildStack());
+      t.hasResourceProperties("AWS::S3::Bucket", {
+        BucketName: Match.stringLikeRegexp("^citadel-ledger-export-test-"),
+        ObjectLockConfiguration: {
+          Rule: { DefaultRetention: { Mode: "GOVERNANCE" } },
+        },
+      });
+    },
+  );
+
+  test("the lock mode does not change the function's IAM statements", () => {
+    const render = (mode?: string) => {
+      if (mode === undefined) delete process.env.LEDGER_EXPORT_LOCK_MODE;
+      else process.env.LEDGER_EXPORT_LOCK_MODE = mode;
+      const policies =
+        Template.fromStack(buildStack()).findResources("AWS::IAM::Policy");
+      return JSON.stringify(policies);
+    };
+    expect(render("compliance")).toEqual(render("governance"));
+  });
+
   test.each([
     ["LEDGER_EXPORT_LOCK_MODE", "permanent"],
+    ["LEDGER_EXPORT_LOCK_MODE", "governance-ish"],
     ["LEDGER_EXPORT_RETENTION_DAYS", "0"],
     ["LEDGER_EXPORT_RETENTION_DAYS", "abc"],
   ])(
