@@ -48,7 +48,7 @@ import {
   REGISTRY_RECORD_ID_FIELD,
   STATUS_UPDATED_AT_FIELD,
 } from "./approval-cache-fields";
-import { syncNameKeyedRow } from "./registry-sync";
+import { resolveProjectionKind, syncNameKeyedRow } from "./registry-sync";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
   DynamoDBDocumentClient,
@@ -2515,9 +2515,10 @@ async function updateApp(
     await updateAppMetaFields(APPS_TABLE, input.appId, metaPartial);
 
     // Belt-and-braces: write the approval-cache fields directly to the
-    // agents table for BOTH the recordId-keyed row and the name-keyed row,
-    // so the dispatch gate sees the decision immediately without waiting
-    // for the EventBridge GA event to propagate through registry-sync.
+    // agents table, to the recordId-keyed row and, for an agent record, the
+    // name-keyed row, so the dispatch gate sees the decision immediately
+    // without waiting for the EventBridge GA event to propagate through
+    // registry-sync.
     let approvalCacheWriteFailed = false;
     if (AGENT_CONFIG_TABLE) {
       const cacheNow = new Date().toISOString();
@@ -2569,31 +2570,41 @@ async function updateApp(
         }
       }
 
-      // Update the name-keyed row via the shared helper.
-      try {
-        const recordName = result.record.name ?? existingProjection.name;
-        await syncNameKeyedRow(
-          AGENT_CONFIG_TABLE,
-          input.appId,
-          {
-            name: typeof recordName === "string" ? recordName : undefined,
-            status: input.status,
-            recordId: input.appId,
-            orgId: existingProjection.orgId,
-          },
-          callerUserId,
-        );
-      } catch (nameErr: unknown) {
-        approvalCacheWriteFailed = true;
-        console.error(
-          "decideRecord: failed to update name-keyed approval cache row",
-          {
-            appId: input.appId,
-            table: AGENT_CONFIG_TABLE,
-            error: nameErr instanceof Error ? nameErr.message : String(nameErr),
-          },
-        );
-        await emitCacheWriteFailedMetric();
+      // Update the name-keyed row via the shared helper, for an AGENT record
+      // only (CIT-581). The name-keyed row is the dispatch gate's lookup for
+      // an agent of that name. An app's name is free text and can equal an
+      // agent's, so propagating an app's decision by name would write the
+      // app's status onto that agent's row and approve an agent nobody
+      // approved. An app is keyed by its record id alone, which the
+      // recordId-keyed write above already covers. The same kind rule keeps
+      // app records out of the cache on the registry-sync (GA event) path.
+      if (resolveProjectionKind(existing) === "agent") {
+        try {
+          const recordName = result.record.name ?? existingProjection.name;
+          await syncNameKeyedRow(
+            AGENT_CONFIG_TABLE,
+            input.appId,
+            {
+              name: typeof recordName === "string" ? recordName : undefined,
+              status: input.status,
+              recordId: input.appId,
+              orgId: existingProjection.orgId,
+            },
+            callerUserId,
+          );
+        } catch (nameErr: unknown) {
+          approvalCacheWriteFailed = true;
+          console.error(
+            "decideRecord: failed to update name-keyed approval cache row",
+            {
+              appId: input.appId,
+              table: AGENT_CONFIG_TABLE,
+              error:
+                nameErr instanceof Error ? nameErr.message : String(nameErr),
+            },
+          );
+          await emitCacheWriteFailedMetric();
+        }
       }
     }
 

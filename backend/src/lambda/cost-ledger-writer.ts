@@ -16,6 +16,12 @@
  *     event owns those calls.
  *   - `intake.usage.captured` is unique (intake runtime) — always authoritative.
  *
+ * ORG RESOLUTION (CIT-580): every ledger row is keyed `ORG#<orgId>`. The worker
+ * stamps `orgId` on its task.completion event; an event without one is
+ * resolved from the agent row named by `agentId`/`node`, ignoring the
+ * platform-shared sentinel. Only when that fails does the row go to
+ * `ORG#UNKNOWN`, with a warning and a `CostLedgerOrgUnresolved` metric.
+ *
  * IDEMPOTENCY: `PutCommand` with `ConditionExpression: attribute_not_exists(PK)`.
  * `ConditionalCheckFailedException` is swallowed (logged at debug) — every
  * other error is logged and rethrown so EventBridge retry/DLQ semantics apply.
@@ -52,6 +58,12 @@ import {
   extractCarried,
   logFields,
 } from "../utils/trace-context";
+import { emitMetrics } from "../utils/emf";
+import {
+  METRIC_COST_LEDGER_ORG_UNRESOLVED,
+  METRIC_NAMESPACE_BACKEND,
+  UNIT_COUNT,
+} from "../utils/metrics-constants";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -168,6 +180,12 @@ export interface UsageRecord {
 interface TaskCompletionDetail {
   taskId?: string;
   orgId?: string;
+  /**
+   * Name of the agent the worker ran (the agent-config table key). The
+   * worker's task.completion event carries it as `node`; it is the lookup key
+   * when the event has no `orgId` (CIT-580).
+   */
+  node?: string;
   projectId?: string;
   appId?: string;
   agentId?: string;
@@ -602,6 +620,83 @@ async function writeLedgerRow(row: LedgerRow): Promise<void> {
   }
 }
 
+/**
+ * Platform-shared org sentinel on seeded agent rows (see docs/TENANCY.md). A
+ * row that carries it belongs to no tenant, so it never names a ledger org.
+ */
+const SYSTEM_ORG_SENTINEL = "All Organizations";
+
+/**
+ * Reads the owning org from an agent-config row. Returns undefined when the
+ * table is not configured, the row is missing, its org is a platform sentinel
+ * or malformed, or the read fails. Never throws: org resolution must not drop
+ * or delay a ledger row.
+ */
+async function lookupAgentOrg(agentKey: string): Promise<string | undefined> {
+  const tableName = process.env.AGENT_CONFIG_TABLE;
+  if (!tableName) {
+    return undefined;
+  }
+  try {
+    const result = await docClient.send(
+      new GetCommand({
+        TableName: tableName,
+        Key: { agentId: agentKey },
+        ProjectionExpression: "orgId",
+      }),
+    );
+    const orgId: unknown = result.Item?.orgId;
+    return typeof orgId === "string" &&
+      orgId.length > 0 &&
+      orgId !== SYSTEM_ORG_SENTINEL
+      ? orgId
+      : undefined;
+  } catch (err: unknown) {
+    console.warn("cost-ledger-writer: agent org lookup failed", {
+      agentId: agentKey,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Org for a standalone worker task's spend (CIT-580). The worker stamps
+ * `orgId` on its task.completion event; an event without one (published
+ * before the worker did, or by a worker that held no org) is resolved from
+ * the agent row it names. When that also fails the row is still written, under
+ * ORG#UNKNOWN, and a metric plus a warning record that spend is unattributed.
+ */
+async function resolveTaskCompletionOrgId(
+  eventId: string,
+  detail: TaskCompletionDetail,
+): Promise<string | undefined> {
+  if (typeof detail.orgId === "string" && detail.orgId.length > 0) {
+    return detail.orgId;
+  }
+
+  const agentKey = [detail.agentId, detail.node].find(
+    (k): k is string => typeof k === "string" && k.length > 0,
+  );
+  const fromAgent = agentKey ? await lookupAgentOrg(agentKey) : undefined;
+  if (fromAgent) {
+    return fromAgent;
+  }
+
+  console.warn(
+    "cost-ledger-writer: task.completion org unresolved, writing rows under ORG#UNKNOWN",
+    { eventId, agentId: agentKey },
+  );
+  emitMetrics({
+    namespace: METRIC_NAMESPACE_BACKEND,
+    metrics: [
+      { name: METRIC_COST_LEDGER_ORG_UNRESOLVED, value: 1, unit: UNIT_COUNT },
+    ],
+    properties: { eventId, agentId: agentKey },
+  });
+  return undefined;
+}
+
 async function handleTaskCompletion(
   eventId: string,
   detail: TaskCompletionDetail,
@@ -617,8 +712,11 @@ async function handleTaskCompletion(
   }
 
   const usageRecords = parseUsageArray(detail.usage);
+  if (usageRecords.length === 0) {
+    return [];
+  }
   const dims: Dimensions = {
-    orgId: detail.orgId,
+    orgId: await resolveTaskCompletionOrgId(eventId, detail),
     projectId: detail.projectId,
     appId: detail.appId,
     agentId: detail.agentId,

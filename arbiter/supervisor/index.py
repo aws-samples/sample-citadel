@@ -2219,9 +2219,10 @@ def handler(event, lambda_context):
             return
 
         # Decision 512b2f58: the orchestration row's orgId is the trusted
-        # source.  task.completion events do NOT carry orgId today (the
-        # worker's post_task_complete stamps orchestration_id/node/usage
-        # only), so the row is the sole authority — no cross-check needed.
+        # source.  The worker's task.completion Detail also carries an orgId
+        # since CIT-580, but only for the cost-ledger writer, which has no
+        # orchestration row to read.  It is never read here: the row stays
+        # the sole authority, so a forged event orgId cannot rebind the org.
         row_org = orchestration.get('orgId') if orchestration else None
         if not isinstance(row_org, str) or not row_org:
             logger.error(

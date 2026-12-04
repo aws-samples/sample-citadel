@@ -8,6 +8,17 @@ Citadel tracks estimated model-invocation spend per organization and exposes it 
 - **Query surface**: a Cognito-JWT-authorized HTTP API (`citadel-cost-api-{env}`), split across two Lambdas by IAM role: `cost-query-handler.ts` (read-only — `GET /cost/summary`, `GET /cost/series`; role carries `dynamodb:Query` only, never `UpdateItem`) and `cost-budget-handler.ts` (`GET /budgets`, `PUT /budgets/{scope}`; role carries `dynamodb:Query` + `dynamodb:UpdateItem`, since it owns the whole `BUDGET#` SK domain). The route paths and response shapes are unchanged by the split — only the backing Lambda/IAM role differs per route.
 - **Budgets**: stored in the same ledger table under a disjoint `SK` namespace, evaluated hourly by a separate Lambda, with alerts published to the shared EventBridge bus.
 
+### Which organisation a row is filed under
+
+Every ledger row is keyed `ORG#<orgId>`, and the query surface reads only the caller's own org, so a row filed under the wrong org is invisible to the customer who incurred it. The writer decides the org per source:
+
+- `agent_intake.usage`, `workflow.node.completed` and `eval.usage.captured` carry `orgId` on the event.
+- `task.completion` (a standalone worker task) is published by the worker wrapper (`post_task_complete` in `arbiter/workerWrapper/index.py`). Since CIT-580 its Detail carries `orgId`: the dispatch payload's server-derived `orgId`, else the `orgId` of the agent row the worker loaded. The key is omitted when neither is a tenant org. The Supervisor never reads this field; it still takes the org from its orchestration row.
+
+When a `task.completion` event has no `orgId` (an event published before CIT-580, or a worker that held no tenant org), the writer reads the org from the agent row named by `detail.agentId`, else `detail.node` (`AGENT_CONFIG_TABLE`, key `agentId`). A row whose org is the platform-shared sentinel `All Organizations`, or is empty or not a string, is not used, because that spend belongs to no tenant.
+
+If the lookup also fails (no agent named, table unset, row missing, read error), the rows are still written, under `ORG#UNKNOWN`. The writer logs a `task.completion org unresolved` warning naming the event id and agent, and emits one `CostLedgerOrgUnresolved` count (namespace `Citadel/Backend`, dimension `Environment`) per event. A non-zero value means spend that no customer can see. `ORG#UNKNOWN` rows are not returned by any org-scoped query; find them with a Query on `PK = ORG#UNKNOWN`.
+
 ### runId on cost-ledger rows — current state (best-effort, no query-surface change this pass)
 
 `runId` is stamped on cost-ledger rows (Pass 1) additively — an absent
