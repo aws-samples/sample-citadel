@@ -18,3 +18,28 @@ export function selectMembershipRole(
   );
   return names.find((n) => n === "admin") ?? names[0];
 }
+
+/**
+ * The platform roles: the Cognito groups of the user pool, which are the whole
+ * role universe (an admin is a member of `admin`; `AdminAddUserToGroup` can
+ * only target a group that exists). Kept here, dependency free, so the user
+ * management resolver can validate a requested role without importing the
+ * write gate. A test pins it to the write gate's `PLATFORM_ROLES`; the
+ * single-global-admin tripwire pins the CDK group set.
+ */
+export const PLATFORM_ROLE_NAMES = [
+  "admin",
+  "project_manager",
+  "architect",
+  "developer",
+] as const;
+
+export type PlatformRoleName = (typeof PLATFORM_ROLE_NAMES)[number];
+
+/** Exact match: no case folding, trimming or org-qualified variants. */
+export function isPlatformRole(role: unknown): role is PlatformRoleName {
+  return (
+    typeof role === "string" &&
+    (PLATFORM_ROLE_NAMES as readonly string[]).includes(role)
+  );
+}
