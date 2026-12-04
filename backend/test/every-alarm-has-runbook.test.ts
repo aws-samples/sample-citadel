@@ -164,7 +164,9 @@ describe("source guard: governance and telemetry alarms are routed through descr
           .match(/alarmDescription:\s*describeAlarm\(/g) ?? []
       ).length;
     expect(count("governance-stack.ts")).toBe(2);
-    expect(count("telemetry-stack.ts")).toBe(10);
+    // 10 alarms, plus the one site shared by the four SLO composite alarms
+    // (a loop over lib/slo-subsystems.ts).
+    expect(count("telemetry-stack.ts")).toBe(11);
   });
 });
 

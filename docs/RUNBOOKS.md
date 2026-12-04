@@ -55,6 +55,7 @@ Telemetry
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
+- [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
 
 Procedures
 
@@ -945,6 +946,26 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Remediation.** For `server-fields-missing`, run the backfill script's dry-run, review the planned set and its refusals, then apply it (see `backend/scripts/README.md`, section backfill-app-record-identity). An APPROVED app needs `--restore-approval` (the write resets approval and the script restores it); the dry-run plan shows `restoreApproval=submit+decide`. An organisation that differs only in letter case is handled with `--organizations-table`. Apps the backfill still refuses (an organisation conflict of more than letter case, or a status other than DRAFT or APPROVED) need an owner decision or another route. For `Errors`, fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. The metric is published per run, so the alarm returns to OK after the next 6 hour period whose run has `refused` and `errors` at 0.
 
 **Escalation.** Record the refused app ids and reason codes. The platform on-call engineer owns the backfill and error causes. A `manifest-mismatch` goes to the security owner before any record is changed.
+
+<a id="citadel-slo-subsystem-alarms"></a>
+## citadel-slo-\<subsystem\> (composite roll-ups)
+
+**Symptom.** One of the composite alarms `citadel-slo-workflow`, `citadel-slo-api`, `citadel-slo-cost` or `citadel-slo-governance` is in ALARM. A composite is in ALARM while any of its member alarms is, so it is a roll-up of state, not a separate signal. It has no notification action: each member already notifies the `citadel-alarms` topic, so a person is told about the member, not about the composite. The composites are on the `citadel-platform-health` dashboard under "SLO roll-up per subsystem".
+
+**First checks.**
+
+1. Open the composite in the CloudWatch console. Its alarm rule lists the members; the ones in ALARM are the cause.
+2. Go to the runbook section of each member in ALARM:
+   - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
+   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler).
+   - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved).
+
+**Likely causes.** See the member sections. A composite returns to OK when its last member does.
+
+**Remediation.** Fix the member alarms. Do not edit or silence a composite to clear it. The membership is defined in `backend/lib/slo-subsystems.ts`; a new telemetry alarm must be added there, and `backend/test/telemetry-slo-composite-alarms.test.ts` fails until it is.
+
+**Escalation.** As for the member alarm. Paging only on the composite would need a second SNS topic that separates paging from ticketing; that is not set up (see [adr/0001-per-environment-alarm-thresholds.md](adr/0001-per-environment-alarm-thresholds.md)).
 
 <a id="role-gate-strict-flip"></a>
 ## Role gate: flip to strict, roll back and metrics
