@@ -11,7 +11,7 @@ for (const dir of assetDirs) {
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 }
 
-import { GatewayStack } from "../lib/gateway-stack";
+import { GatewayStack, GatewayStackProps } from "../lib/gateway-stack";
 import {
   CfnPolicyResourceLike,
   expectNoRegistryExportImports,
@@ -20,7 +20,10 @@ import {
   TemplateJson,
 } from "./helpers/registry-ssm";
 
-function createTestStack(): { stack: GatewayStack; template: Template } {
+function createTestStack(extraProps: Partial<GatewayStackProps> = {}): {
+  stack: GatewayStack;
+  template: Template;
+} {
   const app = new cdk.App();
 
   // Create a helper stack to hold shared resources
@@ -80,6 +83,7 @@ function createTestStack(): { stack: GatewayStack; template: Template } {
     agentConfigTable,
     organisationTable,
     projectsTable,
+    ...extraProps,
   });
 
   const template = Template.fromStack(stack);
@@ -574,5 +578,57 @@ describe("GatewayStack — SSM Parameter Export (Task 1.1)", () => {
       Type: "String",
       Name: Match.stringLikeRegexp("/citadel/authorizer-arn-test"),
     });
+  });
+});
+
+describe("GatewayStack — per-app HTTP API route throttling (CIT-570)", () => {
+  // AWS WAF cannot be associated with API Gateway HTTP APIs, so the publish
+  // handler throttles POST /invoke on each per-app API instead. The stack
+  // configures the limits the handler applies when it creates the stage.
+  function publishHandlerEnv(template: Template): Record<string, unknown> {
+    const fns = Object.values(
+      template.findResources("AWS::Lambda::Function", {
+        Properties: { Handler: "app-publish-handler.handler" },
+      }),
+    );
+    expect(fns).toHaveLength(1);
+    return fns[0].Properties.Environment.Variables;
+  }
+
+  test("the publish handler gets the default invoke limits", () => {
+    const { template } = createTestStack();
+    expect(publishHandlerEnv(template)).toMatchObject({
+      APP_API_INVOKE_RATE_LIMIT: "100",
+      APP_API_INVOKE_BURST_LIMIT: "200",
+    });
+  });
+
+  test("the stack props override the invoke limits", () => {
+    const { template } = createTestStack({
+      appApiInvokeRateLimit: 20,
+      appApiInvokeBurstLimit: 60,
+    });
+    expect(publishHandlerEnv(template)).toMatchObject({
+      APP_API_INVOKE_RATE_LIMIT: "20",
+      APP_API_INVOKE_BURST_LIMIT: "60",
+    });
+  });
+
+  test("a non-positive or fractional limit fails synth", () => {
+    expect(() => createTestStack({ appApiInvokeRateLimit: 0 })).toThrow(
+      /appApiInvokeRateLimit/,
+    );
+    expect(() => createTestStack({ appApiInvokeBurstLimit: 1.5 })).toThrow(
+      /appApiInvokeBurstLimit/,
+    );
+  });
+
+  test("a burst below the rate fails synth rather than being silently raised", () => {
+    expect(() =>
+      createTestStack({
+        appApiInvokeRateLimit: 300,
+        appApiInvokeBurstLimit: 100,
+      }),
+    ).toThrow(/appApiInvokeBurstLimit/);
   });
 });

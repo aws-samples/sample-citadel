@@ -13,7 +13,7 @@ Citadel is a multi-agent AI platform for enterprise application transformation. 
 └──────────────────────────────┬──────────────────────────────────────────┘
                                │ GraphQL + WebSocket subscriptions
 ┌──────────────────────────────▼──────────────────────────────────────────┐
-│                     Backend (CDK TypeScript — 9 stacks)                 │
+│                     Backend (CDK TypeScript — 10 stacks)                │
 │  AppSync API → 40+ Lambda resolvers → DynamoDB (9 tables)               │
 │  EventBridge bus (citadel-agents-{env}) for async coordination          │
 │  Cognito (auth) · S3 (documents + code) · Secrets Manager (creds)       │
@@ -180,8 +180,10 @@ BackendStack (core infra — no dependencies)
   ├── TelemetryStack (depends on: BackendStack.agentEventBus, BackendStack.modelCatalogTable,
   │                                BackendStack.userPool, BackendStack.userPoolClient,
   │                                BackendStack.alarmTopic, BackendStack.appSyncApiId)
+  ├── EdgeStack (us-east-1; depends on nothing — CLOUDFRONT-scoped WAFv2 web ACL)
   └── FrontendStack (depends on: BackendStack.appSyncApi, BackendStack.userPool,
-                                   TelemetryStack.costApiUrl)
+                                   TelemetryStack.costApiUrl, EdgeStack.webAclArn
+                                   via crossRegionReferences)
 
 KnowledgeBaseStack — standalone (Bedrock Knowledge Base for document ingestion)
 PipelineStack — standalone (CI/CD CodePipeline, self-mutating, multi-env)
@@ -197,7 +199,7 @@ PipelineStack — standalone (CI/CD CodePipeline, self-mutating, multi-env)
 - **Replay package handler** — a dedicated route + a dedicated S3 bucket (`ReplayPackageBucket`) backing downloadable, sanitised execution/conversation replay packages (fail-closed sanitisation gate, ≤300s presigned-URL TTL). See [REPLAY_PACKAGE.md](./REPLAY_PACKAGE.md).
 - **Platform-health dashboard + SLO alarms** — the `citadel-platform-health-${env}` CloudWatch dashboard (six sections: health strip, API health, workflow health, cost & reconciliation, governance, DLQ/error budget) and six new CloudWatch alarms, all wired to the existing `citadel-alarms-${env}` SNS topic (no new topic — `BackendStack.alarmTopic` was promoted to `public readonly` and threaded into `TelemetryStackProps`, alongside `appSyncApiId` for the AppSync 5XX alarm's `GraphQLAPIId` dimension). See [OBSERVABILITY.md](./OBSERVABILITY.md#platform-health-dashboard--slo-alarms).
 
-This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesStack, ArbiterStack, GatewayStack, TelemetryStack, FrontendStack, GovernanceStack, ProjectsStack, RegistryStack — **9 stacks** total) — the cost query/budget/trace/replay/dashboard surface above is additive to the existing TelemetryStack rather than a new stack. `ProjectsStack` (`citadel-projects-{env}`) and `RegistryStack` (`citadel-registry-{env}`) are backend-stack-split satellites (decision 30e6d067): ProjectsStack (phase 1) owns the projects/conversations/documents/assessment/design-progress/planning/chatter domain resolvers; RegistryStack (phase 2) owns the registry/agent-import/fabricator-request/fabricator-queue/fabrication-event/app-CRUD-and-api-key domain resolvers. Both attach to BackendStack's AppSync API via the same L1 cross-stack pattern GovernanceStack uses.
+This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesStack, ArbiterStack, GatewayStack, TelemetryStack, FrontendStack, GovernanceStack, ProjectsStack, RegistryStack, EdgeStack — **10 stacks** total) — the cost query/budget/trace/replay/dashboard surface above is additive to the existing TelemetryStack rather than a new stack. `EdgeStack` (`citadel-edge-{env}`, always us-east-1) holds the CLOUDFRONT-scoped WAFv2 web ACL, because CloudFront web ACLs cannot live in any other region; FrontendStack reads its ARN through CDK `crossRegionReferences` (see [DEPLOYMENT.md](./DEPLOYMENT.md)). `ProjectsStack` (`citadel-projects-{env}`) and `RegistryStack` (`citadel-registry-{env}`) are backend-stack-split satellites (decision 30e6d067): ProjectsStack (phase 1) owns the projects/conversations/documents/assessment/design-progress/planning/chatter domain resolvers; RegistryStack (phase 2) owns the registry/agent-import/fabricator-request/fabricator-queue/fabrication-event/app-CRUD-and-api-key domain resolvers. Both attach to BackendStack's AppSync API via the same L1 cross-stack pattern GovernanceStack uses.
 
 ## Key Architectural Patterns
 

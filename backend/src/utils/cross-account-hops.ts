@@ -38,3 +38,20 @@ export function crossAccountHopsParameterPath(environment: string): string {
 export function isCrossAccountHop(value: string): value is CrossAccountHop {
   return (CROSS_ACCOUNT_HOPS as readonly string[]).includes(value);
 }
+
+/**
+ * Who is about to assume a customer role, and how its trust policy can be
+ * read (CIT-573, utils/cross-account-trust-guard.ts). Lives here, dependency
+ * free, so PolicyManager can name the type without importing the guard.
+ */
+export interface CrossAccountTrustContext {
+  hop: CrossAccountHop;
+  /** The organisation NAME (the tenancy key). Undefined: deployment mode, no allowlist. */
+  org: string | undefined;
+  /**
+   * Read-only role in the TARGET account whose credentials read the target
+   * role's trust policy. Absent: the target cannot be inspected, which strict
+   * mode refuses unless the account is allowlisted.
+   */
+  analysisRoleArn?: string;
+}

@@ -2054,6 +2054,141 @@ else
   fail "smoke is not skipped by --no-verify"
 fi
 
+########################################
+# CIT-570: citadel-edge (us-east-1 CloudFront WAF) deploys before the frontend
+########################################
+section "edge stack: KNOWN_STACKS lists citadel-edge before citadel-frontend"
+edge_idx=-1
+fe_idx=-1
+for i in "${!KNOWN_STACKS[@]}"; do
+  [ "${KNOWN_STACKS[$i]}" = "citadel-edge" ] && edge_idx=$i
+  [ "${KNOWN_STACKS[$i]}" = "citadel-frontend" ] && fe_idx=$i
+done
+if [ "$edge_idx" -ge 0 ] && [ "$fe_idx" -ge 0 ] && [ "$edge_idx" -lt "$fe_idx" ]; then
+  pass "citadel-edge (index $edge_idx) precedes citadel-frontend (index $fe_idx) in KNOWN_STACKS"
+else
+  fail "citadel-edge must be in KNOWN_STACKS before citadel-frontend; edge=$edge_idx frontend=$fe_idx"
+fi
+
+section "edge stack: deploy_all_stacks deploys the edge stack before the frontend stack"
+edge_order_log="$TMP_DIR/edge-order-log"
+rm -f "$edge_order_log"
+(
+  deploy_stack() { echo "$1" >> "$edge_order_log"; return 0; }
+  ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
+)
+edge_line=$(grep -n '^citadel-edge-test$' "$edge_order_log" 2>/dev/null | cut -d: -f1 || true)
+frontend_line=$(grep -n '^citadel-frontend-test$' "$edge_order_log" 2>/dev/null | cut -d: -f1 || true)
+if [ -n "$edge_line" ] && [ -n "$frontend_line" ] && [ "$edge_line" -lt "$frontend_line" ]; then
+  pass "edge deployed at position $edge_line, frontend at $frontend_line"
+else
+  fail "edge must deploy before frontend; order was: $(tr '\n' ' ' < "$edge_order_log" 2>/dev/null)"
+fi
+
+section "edge stack: a failed edge deploy skips the frontend and fails the run"
+rm -f "$edge_order_log"
+edge_fail_rc=0
+(
+  deploy_stack() { echo "$1" >> "$edge_order_log"; [ "$1" = "citadel-edge-test" ] && return 1; return 0; }
+  ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
+) || edge_fail_rc=$?
+if [ "$edge_fail_rc" -ne 0 ] && ! grep -q '^citadel-frontend-test$' "$edge_order_log" 2>/dev/null; then
+  pass "frontend not attempted after the edge stack failed; rc=$edge_fail_rc"
+else
+  fail "frontend must be skipped when the edge stack fails; rc=$edge_fail_rc order: $(tr '\n' ' ' < "$edge_order_log" 2>/dev/null)"
+fi
+
+section "edge stack: a failed backend skips the edge stack too (it only serves the frontend)"
+rm -f "$edge_order_log"
+(
+  deploy_stack() { echo "$1" >> "$edge_order_log"; [ "$1" = "citadel-backend-test" ] && return 1; return 0; }
+  ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
+) || true
+if ! grep -q 'citadel-edge-test\|citadel-frontend-test' "$edge_order_log" 2>/dev/null; then
+  pass "neither edge nor frontend attempted after the backend failed"
+else
+  fail "edge/frontend attempted after backend failure: $(tr '\n' ' ' < "$edge_order_log")"
+fi
+
+section "edge stack: resolve_deployed_stack_names places the edge stack with the frontend"
+all_names=$(ENVIRONMENT="test" DEPLOY_MODE="all" resolve_deployed_stack_names)
+backend_names=$(ENVIRONMENT="test" DEPLOY_MODE="backend" resolve_deployed_stack_names)
+frontend_names=$(ENVIRONMENT="test" DEPLOY_MODE="frontend" resolve_deployed_stack_names)
+if grep -qx 'citadel-edge-test' <<< "$all_names"; then
+  pass "all mode records citadel-edge-test"
+else
+  fail "all mode misses the edge stack: $all_names"
+fi
+if ! grep -qx 'citadel-edge-test' <<< "$backend_names"; then
+  pass "backend mode does not record the edge stack"
+else
+  fail "backend mode must not include the edge stack: $backend_names"
+fi
+if grep -qx 'citadel-edge-test' <<< "$frontend_names" && grep -qx 'citadel-frontend-test' <<< "$frontend_names"; then
+  pass "frontend mode records the edge and frontend stacks"
+else
+  fail "frontend mode must record edge + frontend: $frontend_names"
+fi
+
+section "edge stack: --frontend-only deploys the edge stack, then the frontend stack"
+ed_case_start=$(grep -n '^case "\$DEPLOY_MODE" in$' "$DEPLOY_SH" | tail -1 | cut -d: -f1 || true)
+ed_edge_line=$(awk -v s="${ed_case_start:-1}" 'NR>s && /deploy_stack "citadel-edge-\$ENVIRONMENT"/ && /frontend|edge/ {print NR; exit}' "$DEPLOY_SH")
+ed_fe_line=$(awk -v s="${ed_case_start:-1}" 'NR>s && /deploy_stack "citadel-frontend-\$ENVIRONMENT"/ {print NR; exit}' "$DEPLOY_SH")
+if [ -n "$ed_edge_line" ] && [ -n "$ed_fe_line" ] && [ "$ed_edge_line" -le "$ed_fe_line" ]; then
+  pass "frontend mode deploys edge (line $ed_edge_line) no later than frontend (line $ed_fe_line)"
+else
+  fail "frontend mode must deploy the edge stack first; edge=$ed_edge_line frontend=$ed_fe_line"
+fi
+
+section "edge stack: deploy_stack addresses the edge stack in us-east-1, every other stack in CDK_DEFAULT_REGION"
+reset_fakes
+cat > "$FAKE_BIN/aws" <<FAKE_AWS_EOF
+#!/bin/bash
+echo "\$*" >> "$TMP_DIR/region-aws-log"
+if [ "\$1" = "cloudformation" ] && [ "\$2" = "describe-stacks" ]; then
+  echo "ROLLBACK_COMPLETE"; exit 0
+fi
+exit 0
+FAKE_AWS_EOF
+chmod +x "$FAKE_BIN/aws"
+cat > "$FAKE_BIN/npx" <<'FAKE_NPX_EOF'
+#!/bin/bash
+exit 0
+FAKE_NPX_EOF
+chmod +x "$FAKE_BIN/npx"
+cat > "$FAKE_BIN/docker" <<'FAKE_DOCKER_EOF'
+#!/bin/bash
+exit 0
+FAKE_DOCKER_EOF
+chmod +x "$FAKE_BIN/docker"
+mkdir -p "$TMP_DIR/backend"
+rm -f "$TMP_DIR/region-aws-log"
+(
+  cd "$TMP_DIR" || exit 1
+  export CDK_DEFAULT_REGION="ap-southeast-2"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" deploy_stack "citadel-edge-test" </dev/null >/dev/null 2>&1
+)
+if [ -s "$TMP_DIR/region-aws-log" ] \
+  && grep -q -- '--region us-east-1' "$TMP_DIR/region-aws-log" \
+  && ! grep -q -- '--region ap-southeast-2' "$TMP_DIR/region-aws-log"; then
+  pass "edge stack status checks and cleanup target us-east-1 (delete-stack included)"
+else
+  fail "edge stack must use --region us-east-1 only: $(cat "$TMP_DIR/region-aws-log" 2>/dev/null)"
+fi
+rm -f "$TMP_DIR/region-aws-log"
+(
+  cd "$TMP_DIR" || exit 1
+  export CDK_DEFAULT_REGION="ap-southeast-2"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" deploy_stack "citadel-backend-test" </dev/null >/dev/null 2>&1
+)
+if [ -s "$TMP_DIR/region-aws-log" ] \
+  && grep -q -- '--region ap-southeast-2' "$TMP_DIR/region-aws-log" \
+  && ! grep -q -- '--region us-east-1' "$TMP_DIR/region-aws-log"; then
+  pass "non-edge stacks keep using CDK_DEFAULT_REGION"
+else
+  fail "backend stack must keep --region ap-southeast-2: $(cat "$TMP_DIR/region-aws-log" 2>/dev/null)"
+fi
+
 # Summary
 ########################################
 echo ""

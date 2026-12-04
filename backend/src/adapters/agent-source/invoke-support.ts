@@ -9,6 +9,7 @@ import type {
   VendedCredentials,
 } from "./base";
 import { PolicyManager } from "../../utils/policy-manager";
+import type { CrossAccountHop } from "../../utils/cross-account-hops";
 
 /** Placeholder returned when a substrate yields no usable response text. */
 export const NO_RESPONSE_TEXT = "Agent processing completed (no response text)";
@@ -291,7 +292,13 @@ function accountFromArn(arn: string): string | undefined {
  */
 export async function vendImportCredentials(
   invocation: AgentInvocationBlock,
-  deps: { policyManager?: PolicyManager } = {},
+  deps: {
+    policyManager?: PolicyManager;
+    /** Cross-account hop doing the assume (trust-guard metric dimension). */
+    hop?: CrossAccountHop;
+    /** Organisation NAME: selects the enforcement mode and the allowlist. */
+    org?: string;
+  } = {},
 ): Promise<VendedCredentials> {
   const roleArn = invocation.roleArn;
   if (!roleArn) {
@@ -309,6 +316,11 @@ export async function vendImportCredentials(
     "agent",
     roleArn,
     invocation.externalId,
+    {
+      hop: deps.hop ?? "import-invoke",
+      org: deps.org,
+      analysisRoleArn: invocation.analysisRoleArn,
+    },
   );
 
   return {

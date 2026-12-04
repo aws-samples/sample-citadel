@@ -19,6 +19,10 @@ import {
 import { mockClient } from "aws-sdk-client-mock";
 import { PolicyManager } from "../policy-manager";
 
+// These tests cover the external-id rules, not the trust guard (see
+// policy-manager.trust-guard.test.ts).
+const allowAllTrust = async (): Promise<void> => undefined;
+
 const iamMock = mockClient(IAMClient);
 const stsMock = mockClient(STSClient);
 
@@ -48,13 +52,11 @@ describe("PolicyManager cross-account ExternalId (additive, behaviour-preserving
 
   describe("assumeScopedRole", () => {
     it("threads ExternalId into every AssumeRoleCommand when provided (2-hop cross-account)", async () => {
-      await new PolicyManager().assumeScopedRole(
-        "agent-1",
-        ACCOUNT,
-        "agent",
-        CROSS_ARN,
-        EXTERNAL_ID,
-      );
+      await new PolicyManager(
+        undefined,
+        undefined,
+        allowAllTrust,
+      ).assumeScopedRole("agent-1", ACCOUNT, "agent", CROSS_ARN, EXTERNAL_ID);
 
       const calls = stsMock.commandCalls(AssumeRoleCommand);
       expect(calls.length).toBeGreaterThanOrEqual(2); // cross-account hop + scoped assume
@@ -64,13 +66,11 @@ describe("PolicyManager cross-account ExternalId (additive, behaviour-preserving
     });
 
     it("threads ExternalId into the single scoped assume when no crossArn is given", async () => {
-      await new PolicyManager().assumeScopedRole(
-        "agent-2",
-        ACCOUNT,
-        "agent",
+      await new PolicyManager(
         undefined,
-        EXTERNAL_ID,
-      );
+        undefined,
+        allowAllTrust,
+      ).assumeScopedRole("agent-2", ACCOUNT, "agent", undefined, EXTERNAL_ID);
 
       const calls = stsMock.commandCalls(AssumeRoleCommand);
       expect(calls).toHaveLength(1);
@@ -78,20 +78,22 @@ describe("PolicyManager cross-account ExternalId (additive, behaviour-preserving
     });
 
     it("surfaces expiresAt mapped from the STS Expiration", async () => {
-      const creds = await new PolicyManager().assumeScopedRole(
-        "agent-3",
-        ACCOUNT,
-        "agent",
+      const creds = await new PolicyManager(
         undefined,
-        EXTERNAL_ID,
-      );
+        undefined,
+        allowAllTrust,
+      ).assumeScopedRole("agent-3", ACCOUNT, "agent", undefined, EXTERNAL_ID);
 
       expect(creds.accessKeyId).toBe("AKIAEXAMPLE");
       expect(creds.expiresAt).toBe("2030-01-01T00:00:00.000Z");
     });
 
     it("omits ExternalId entirely when not provided (identical to before)", async () => {
-      await new PolicyManager().assumeScopedRole("agent-4", ACCOUNT, "agent");
+      await new PolicyManager(
+        undefined,
+        undefined,
+        allowAllTrust,
+      ).assumeScopedRole("agent-4", ACCOUNT, "agent");
 
       const calls = stsMock.commandCalls(AssumeRoleCommand);
       expect(calls).toHaveLength(1);
@@ -101,7 +103,7 @@ describe("PolicyManager cross-account ExternalId (additive, behaviour-preserving
 
   describe("ensureRole", () => {
     it("adds an sts:ExternalId StringEquals Condition to the trust policy when provided", async () => {
-      await new PolicyManager().ensureRole(
+      await new PolicyManager(undefined, undefined, allowAllTrust).ensureRole(
         "agent-1",
         [{ actions: ["bedrock:InvokeModel"], resources: ["*"] }],
         ACCOUNT,
@@ -122,7 +124,7 @@ describe("PolicyManager cross-account ExternalId (additive, behaviour-preserving
     });
 
     it("omits the Condition entirely when no externalId is provided (identical to before)", async () => {
-      await new PolicyManager().ensureRole(
+      await new PolicyManager(undefined, undefined, allowAllTrust).ensureRole(
         "agent-2",
         [{ actions: ["bedrock:InvokeModel"], resources: ["*"] }],
         ACCOUNT,

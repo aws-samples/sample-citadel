@@ -12,6 +12,10 @@ import { IAMClient } from "@aws-sdk/client-iam";
 import { mockClient } from "aws-sdk-client-mock";
 import { PolicyManager } from "../policy-manager";
 
+// These tests cover the external-id rules, not the trust guard (see
+// policy-manager.trust-guard.test.ts).
+const allowAllTrust = async (): Promise<void> => undefined;
+
 const iamMock = mockClient(IAMClient);
 const stsMock = mockClient(STSClient);
 
@@ -47,7 +51,7 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
 
   it("rejects a cross-account hop 1 with no externalId, before any AssumeRole call", async () => {
     await expect(
-      new PolicyManager().assumeScopedRole(
+      new PolicyManager(undefined, undefined, allowAllTrust).assumeScopedRole(
         "agent-1",
         ACCOUNT,
         "agent",
@@ -64,7 +68,7 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
     "rejects a cross-account hop 1 with a %s externalId",
     async (_label, blank) => {
       await expect(
-        new PolicyManager().assumeScopedRole(
+        new PolicyManager(undefined, undefined, allowAllTrust).assumeScopedRole(
           "agent-1",
           ACCOUNT,
           "agent",
@@ -77,13 +81,11 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
   );
 
   it("passes ExternalId on both hops of a cross-account assume", async () => {
-    await new PolicyManager().assumeScopedRole(
-      "agent-1",
-      ACCOUNT,
-      "agent",
-      CROSS_ARN,
-      EXTERNAL_ID,
-    );
+    await new PolicyManager(
+      undefined,
+      undefined,
+      allowAllTrust,
+    ).assumeScopedRole("agent-1", ACCOUNT, "agent", CROSS_ARN, EXTERNAL_ID);
 
     const calls = assumeCalls();
     expect(calls).toHaveLength(2);
@@ -98,7 +100,7 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
     // the scoped role lives there; here the scoped role is in the platform
     // account, so hop 2 crosses accounts and needs the external id too.
     await expect(
-      new PolicyManager().assumeScopedRole(
+      new PolicyManager(undefined, undefined, allowAllTrust).assumeScopedRole(
         "agent-1",
         OTHER_ACCOUNT,
         "agent",
@@ -109,7 +111,11 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
   });
 
   it("leaves an in-account scoped assume unchanged: no externalId required, none sent", async () => {
-    await new PolicyManager().assumeScopedRole("agent-2", ACCOUNT, "agent");
+    await new PolicyManager(
+      undefined,
+      undefined,
+      allowAllTrust,
+    ).assumeScopedRole("agent-2", ACCOUNT, "agent");
 
     const calls = assumeCalls();
     expect(calls).toHaveLength(1);
@@ -117,12 +123,11 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
   });
 
   it("leaves an in-account crossArn hop unchanged: no externalId required, none sent", async () => {
-    await new PolicyManager().assumeScopedRole(
-      "agent-3",
-      ACCOUNT,
-      "agent",
-      SAME_ACCOUNT_ARN,
-    );
+    await new PolicyManager(
+      undefined,
+      undefined,
+      allowAllTrust,
+    ).assumeScopedRole("agent-3", ACCOUNT, "agent", SAME_ACCOUNT_ARN);
 
     const calls = assumeCalls();
     expect(calls).toHaveLength(2);
@@ -132,19 +137,17 @@ describe("PolicyManager.assumeScopedRole: external id required on cross-account 
   });
 
   it("still forwards a supplied externalId on an in-account hop", async () => {
-    await new PolicyManager().assumeScopedRole(
-      "agent-4",
-      ACCOUNT,
-      "agent",
+    await new PolicyManager(
       undefined,
-      EXTERNAL_ID,
-    );
+      undefined,
+      allowAllTrust,
+    ).assumeScopedRole("agent-4", ACCOUNT, "agent", undefined, EXTERNAL_ID);
 
     expect(assumeCalls()[0].args[0].input.ExternalId).toBe(EXTERNAL_ID);
   });
 
   it("looks the caller account up once per PolicyManager instance", async () => {
-    const pm = new PolicyManager();
+    const pm = new PolicyManager(undefined, undefined, allowAllTrust);
     await pm.assumeScopedRole("a", ACCOUNT, "agent");
     await pm.assumeScopedRole("b", ACCOUNT, "agent");
 

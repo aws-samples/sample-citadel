@@ -61,6 +61,8 @@ function synthFrontendStack(): Template {
     agentEventBus: eventBus,
     environment: "test",
     costApiUrl: "https://cost.example.com",
+    webAclArn:
+      "arn:aws:wafv2:us-east-1:123456789012:global/webacl/test/00000000-0000-0000-0000-000000000000",
   });
 
   return Template.fromStack(stack);

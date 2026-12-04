@@ -172,7 +172,7 @@ describe("assignUserRole — validation happens before any write", () => {
     setUp({ previousOrg: "Acme" });
 
     await expect(handler(assignEvent("not-a-group", "Acme"))).rejects.toThrow(
-      /unknown role|not-a-group/i,
+      /unknown role|not-a-group|role must be one of/i,
     );
 
     expect(order).toEqual([]);

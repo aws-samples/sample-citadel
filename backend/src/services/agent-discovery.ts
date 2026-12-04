@@ -41,6 +41,10 @@ import {
   assumeRoleCredentials,
   type AssumedRoleCredentials,
 } from "../utils/trust-path";
+import {
+  assumeInspectedCredentials,
+  CrossAccountTrustError,
+} from "../utils/cross-account-trust-guard";
 
 const DEFAULT_REGION = process.env.AWS_REGION || "ap-southeast-2";
 
@@ -255,6 +259,12 @@ export interface TagScanScope {
   discoveryRoleArn?: string;
   /** STS ExternalId forwarded when assuming {@link discoveryRoleArn}. */
   discoveryExternalId?: string;
+  /**
+   * Organisation NAME of the caller (CIT-573): selects the trust-guard mode and
+   * allowlist for the cross-account discovery role. Unset: deployment mode, no
+   * allowlist.
+   */
+  org?: string;
 }
 
 /** Injectable dependencies (mirrors the adapter testability boundary). */
@@ -316,12 +326,25 @@ export async function tagScanDiscover(
     // to the caller, unlike a failed assume (empty scan + warning) below.
     assertCrossAccountExternalId(scope.discoveryExternalId);
     try {
-      credentials = await assumeRoleCredentials(
+      // CIT-573: the role's own trust policy is checked with the credentials
+      // the assume returned, before the scan uses them (strict refuses an
+      // unsafe role; see utils/cross-account-trust-guard.ts).
+      credentials = await assumeInspectedCredentials(
+        { hop: "import-discover", org: scope.org },
         scope.discoveryRoleArn,
         scope.discoveryExternalId,
-        { stsClient: deps.stsClient, sessionNamePrefix: "import-tagscan" },
+        {
+          assume: (roleArn, externalId) =>
+            assumeRoleCredentials(roleArn, externalId, {
+              stsClient: deps.stsClient,
+              sessionNamePrefix: "import-tagscan",
+            }),
+        },
       );
     } catch (err) {
+      // A refusal is a decision, not an outage: surface it instead of
+      // returning an empty scan.
+      if (err instanceof CrossAccountTrustError) throw err;
       // A failed cross-account assume yields an EMPTY scan rather than crashing
       // the resolver. The warning names the role (NEVER the credentials) so the
       // misconfiguration is diagnosable.

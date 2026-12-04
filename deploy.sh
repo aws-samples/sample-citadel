@@ -12,7 +12,7 @@
 # Options:
 #   --all                Deploy all stacks (default)
 #   --backend-only       Deploy only backend stacks
-#   --frontend-only      Deploy only frontend stack
+#   --frontend-only      Deploy the frontend stack and its edge (CloudFront WAF) stack
 #   --skip-frontend      Skip frontend build
 #   --skip-backend       Skip backend build
 #   --profile <name>     Use specific AWS profile
@@ -56,6 +56,7 @@ KNOWN_STACKS=(
   "citadel-governance"
   "citadel-arbiter"
   "citadel-telemetry"
+  "citadel-edge"
   "citadel-frontend"
 )
 
@@ -588,6 +589,18 @@ classify_deploy_failure() {
   echo "retry"
 }
 
+# --- Region a stack deploys to ---
+# The edge stack holds the CLOUDFRONT-scoped WAFv2 web ACL, which AWS only
+# allows in us-east-1 (backend/lib/edge-stack.ts pins it there). Every other
+# stack deploys to CDK_DEFAULT_REGION. Status checks and cleanup in
+# deploy_stack must address the region the stack actually lives in.
+stack_region() {
+  case "$1" in
+    citadel-edge-*) echo "us-east-1" ;;
+    *)              echo "$CDK_DEFAULT_REGION" ;;
+  esac
+}
+
 # --- Deploy a single stack with retry ---
 deploy_stack() {
   local stack_name="$1"
@@ -597,6 +610,8 @@ deploy_stack() {
   # --frontend-only intentionally deploy dependency chains together and must
   # keep calling this with the arg omitted (defaults to "false").
   local exclusively="${2:-false}"
+  local stack_deploy_region
+  stack_deploy_region=$(stack_region "$stack_name")
   local attempt=1
   local max_attempts=2
   local profile_flag=""
@@ -606,7 +621,7 @@ deploy_stack() {
   local stack_status
   stack_status=$(aws cloudformation describe-stacks \
     --stack-name "$stack_name" \
-    --region "$CDK_DEFAULT_REGION" \
+    --region "$stack_deploy_region" \
     $profile_flag \
     --query 'Stacks[0].StackStatus' \
     --output text 2>/dev/null || echo "NOT_FOUND")
@@ -615,11 +630,11 @@ deploy_stack() {
       warn "$stack_name is in $stack_status — deleting before redeploy..."
       aws cloudformation delete-stack \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag
       aws cloudformation wait stack-delete-complete \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag 2>/dev/null || true
       ok "$stack_name deleted, proceeding with fresh deploy"
     elif [ "$stack_status" = "REVIEW_IN_PROGRESS" ]; then
@@ -633,7 +648,7 @@ deploy_stack() {
       local cs_names
       cs_names=$(aws cloudformation list-change-sets \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag \
         --query 'Summaries[].ChangeSetName' \
         --output text 2>/dev/null || echo "")
@@ -641,16 +656,16 @@ deploy_stack() {
         aws cloudformation delete-change-set \
           --stack-name "$stack_name" \
           --change-set-name "$cs" \
-          --region "$CDK_DEFAULT_REGION" \
+          --region "$stack_deploy_region" \
           $profile_flag 2>/dev/null || true
       done
       aws cloudformation delete-stack \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag 2>/dev/null || true
       aws cloudformation wait stack-delete-complete \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag 2>/dev/null || true
       ok "$stack_name reset, proceeding with fresh deploy"
     fi
@@ -707,7 +722,7 @@ deploy_stack() {
     # Check if stack ended up in ROLLBACK_COMPLETE — delete before retry
     stack_status=$(aws cloudformation describe-stacks \
       --stack-name "$stack_name" \
-      --region "$CDK_DEFAULT_REGION" \
+      --region "$stack_deploy_region" \
       $profile_flag \
       --query 'Stacks[0].StackStatus' \
       --output text 2>/dev/null || echo "NOT_FOUND")
@@ -716,11 +731,11 @@ deploy_stack() {
       warn "$stack_name rolled back to ROLLBACK_COMPLETE — cleaning up..."
       aws cloudformation delete-stack \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag
       aws cloudformation wait stack-delete-complete \
         --stack-name "$stack_name" \
-        --region "$CDK_DEFAULT_REGION" \
+        --region "$stack_deploy_region" \
         $profile_flag 2>/dev/null || true
     fi
 
@@ -749,7 +764,8 @@ deploy_all_stacks() {
   #   governance    ← backend      (governance tables + resolvers split from backend)
   #   arbiter       ← services
   #   telemetry     ← backend, arbiter
-  #   frontend      ← arbiter, telemetry
+  #   edge          ← root         (us-east-1: CloudFront WAF web ACL)
+  #   frontend      ← arbiter, telemetry, edge
   #
   # Stacks sharing a parent deploy sequentially here (rather than in parallel)
   # so a rollback in one doesn't disturb a sibling mid-deploy. The CDK tooling
@@ -785,9 +801,17 @@ deploy_all_stacks() {
   fi
 
   if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " arbiter " && ! " ${failed[*]} " =~ " telemetry " ]]; then
-    deploy_stack "citadel-frontend-$env" || failed+=("frontend")
+    # EdgeStack (us-east-1, CloudFront WAF) deploys BEFORE the frontend: the
+    # frontend reads its web ACL ARN through a cross-region export, so the
+    # export must exist first. The edge stack depends on nothing itself.
+    deploy_stack "citadel-edge-$env" || failed+=("edge")
+    if [[ " ${failed[*]} " =~ " edge " ]]; then
+      warn "Skipping frontend — the edge stack failed. A fresh account needs us-east-1 bootstrapped first (see docs/DEPLOYMENT.md, 'Edge stack')."
+    else
+      deploy_stack "citadel-frontend-$env" || failed+=("frontend")
+    fi
   else
-    warn "Skipping frontend — dependency failed (${failed[*]})"
+    warn "Skipping edge and frontend — dependency failed (${failed[*]})"
   fi
 
   if [ ${#failed[@]} -ne 0 ]; then
@@ -1392,12 +1416,14 @@ resolve_deployed_stack_names() {
     backend)
       local s
       for s in "${KNOWN_STACKS[@]}"; do
+        # The edge stack only serves the frontend; it travels with it.
         [ "$s" = "citadel-frontend" ] && continue
+        [ "$s" = "citadel-edge" ] && continue
         printf '%s\n' "${s}-${env}"
       done
       ;;
     frontend)
-      printf '%s\n' "citadel-frontend-${env}"
+      printf '%s\n' "citadel-edge-${env}" "citadel-frontend-${env}"
       ;;
     single)
       printf '%s\n' "$STACK_NAME"
@@ -1449,7 +1475,7 @@ print_usage() {
   echo "Options:"
   echo "  --all                Deploy all stacks (default)"
   echo "  --backend-only       Deploy all non-frontend stacks (backend + projects + registry + services + gateway + governance + arbiter + telemetry)"
-  echo "  --frontend-only      Deploy only frontend stack"
+  echo "  --frontend-only      Deploy the frontend stack and the edge (CloudFront WAF, us-east-1) stack it reads"
   echo "  --skip-frontend      Skip frontend build"
   echo "  --skip-backend       Skip backend build"
   echo "  --profile <name>     Use specific AWS profile"
@@ -1691,7 +1717,11 @@ case "$DEPLOY_MODE" in
     deploy_stack "citadel-arbiter-$ENVIRONMENT"
     deploy_stack "citadel-telemetry-$ENVIRONMENT"
     ;;
-  frontend) deploy_stack "citadel-frontend-$ENVIRONMENT" ;;
+  frontend)
+    # Edge first: the frontend reads the CloudFront web ACL ARN from it.
+    deploy_stack "citadel-edge-$ENVIRONMENT"
+    deploy_stack "citadel-frontend-$ENVIRONMENT"
+    ;;
   single)   deploy_stack "$STACK_NAME" "true" ;;
 esac
 
