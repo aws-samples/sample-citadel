@@ -151,7 +151,7 @@ describe("listOrganizations — enforcement mode projection", () => {
 
 describe("listOrganizations — trusted cross-account ids projection (CIT-573)", () => {
   const withTrusted = [
-    { ...items[0], trustedCrossAccountIds: ["333333333333", "222222222222"] },
+    { ...items[0], trustedCrossAccountIds: ["444455556666", "222222222222"] },
     { ...items[1], trustedCrossAccountIds: ["not-an-id", 7] },
   ];
 
@@ -162,7 +162,7 @@ describe("listOrganizations — trusted cross-account ids projection (CIT-573)",
     >;
     expect(
       result.find((o) => o.orgId === ORG_A)?.trustedCrossAccountIds,
-    ).toEqual(["222222222222", "333333333333"]);
+    ).toEqual(["222222222222", "444455556666"]);
     expect(
       result.find((o) => o.orgId === ORG_B)?.trustedCrossAccountIds,
     ).toEqual([]);

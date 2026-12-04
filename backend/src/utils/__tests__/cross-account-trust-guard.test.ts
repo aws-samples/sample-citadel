@@ -451,7 +451,7 @@ describe("assertCrossAccountTrust (strict)", () => {
     const d = deps({});
     await expect(
       assertCrossAccountTrust(
-        { ...CTX, analysisRoleArn: `arn:aws:iam::333333333333:role/a` },
+        { ...CTX, analysisRoleArn: `arn:aws:iam::444455556666:role/a` },
         TARGET,
         EXT,
         d,
