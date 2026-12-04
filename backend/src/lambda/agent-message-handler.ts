@@ -43,6 +43,10 @@ import { isCrossAccountRoleArn } from "../utils/trust-path";
 import { hydrateInvocationExternalId } from "../utils/invocation-external-id";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
+  assertImportedAgentDispatchable,
+  ImportedAgentNotDispatchableError,
+} from "../utils/import-activation-gate";
+import {
   vendImportCredentials,
   toInvokeCredentials,
 } from "../adapters/agent-source/invoke-support";
@@ -754,11 +758,17 @@ async function dispatchImportedInvocation(
   let origin: AgentOrigin | undefined;
   let descriptorName = agentId;
   let recordOrgId: string | undefined;
+  let gateRegistryService: RegistryService | undefined;
+  let recordStatus: string | undefined;
+  let recordDescriptorContent: string | undefined;
   try {
     const region = process.env.AWS_REGION || "ap-southeast-2";
     const registryService = new RegistryService({ registryId, region });
     const record = await registryService.getResource("agent", agentId);
     if (!record) return false;
+    gateRegistryService = registryService;
+    recordStatus = record.status;
+    recordDescriptorContent = record.customDescriptorContent;
     const meta = registryService.deserializeCustomMetadata<AgentCustomMetadata>(
       record.customDescriptorContent ?? null,
       IMPORT_AGENT_META_DEFAULTS,
@@ -812,6 +822,76 @@ async function dispatchImportedInvocation(
       properties: { projectId, agentId },
     });
     throw new Error("Agent is not available to this project's organisation");
+  }
+
+  // ── Lifecycle gate (CIT-579) ───────────────────────────────────────────────
+  // An imported agent is callable only once its Registry record is APPROVED and
+  // its governance attestation passes the same activation gate that guards the
+  // APPROVED transition. Before this, a DRAFT or unattested import was invoked
+  // like any other. Runs after the tenancy check (so a caller never learns the
+  // lifecycle state of another organisation's agent) and before any credential
+  // vending, adapter resolution or progress event (so nothing reaches the
+  // foreign agent). The error text is stored as the agent's reply, so it names
+  // the agent and the state to fix.
+  try {
+    const gate = await assertImportedAgentDispatchable({
+      registryService: gateRegistryService!,
+      agentId,
+      recordStatus,
+      customDescriptorContent: recordDescriptorContent,
+      orgId: recordOrgId,
+    });
+    if (gate.wouldBlock) {
+      // Shadow or permissive: dispatch proceeds, but the rollout needs to see
+      // how many unattested imports are being invoked before strict is on.
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          msg: "import-dispatch: invoking an unattested imported agent (activation gate would block under strict)",
+          projectId,
+          agentId,
+          mode: gate.mode ?? null,
+        }),
+      );
+      emitMetrics({
+        metrics: [
+          { name: "ImportedAgentDispatchWouldBlock", value: 1, unit: "Count" },
+        ],
+        dimensions: {
+          Environment: process.env.ENVIRONMENT || "dev",
+          Mode: gate.mode ?? "unknown",
+        },
+        properties: { projectId, agentId },
+      });
+    }
+  } catch (error) {
+    if (error instanceof ImportedAgentNotDispatchableError) {
+      // Plain locals: the no-content-logging guard allows ids and enums only,
+      // and never lets a caught error reach a console call.
+      const refusalReason = error.reason;
+      const refusedStatus = error.recordStatus ?? null;
+      console.error(
+        JSON.stringify({
+          level: "error",
+          msg: "import-dispatch: refusing to invoke imported agent that has not passed approval or attestation",
+          projectId,
+          agentId,
+          reason: refusalReason,
+          recordStatus: refusedStatus,
+        }),
+      );
+      emitMetrics({
+        metrics: [
+          { name: "ImportedAgentDispatchRefused", value: 1, unit: "Count" },
+        ],
+        dimensions: {
+          Environment: process.env.ENVIRONMENT || "dev",
+          Reason: refusalReason,
+        },
+        properties: { projectId, agentId },
+      });
+    }
+    throw error;
   }
 
   // ── Cross-account invoke selection (Phase 2, agent-import) ────────────────
