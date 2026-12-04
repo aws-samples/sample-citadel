@@ -1,0 +1,429 @@
+/**
+ * CIT-557: the permissions-boundary definitions shared by the CDK app, the
+ * Lambdas and the operator script.
+ *
+ * The coverage block at the end walks the real adapter registry: a datastore
+ * adapter that starts asking for an action or resource outside the datastore
+ * boundary fails here, instead of failing for a customer with AccessDenied.
+ */
+import {
+  BOUNDARY_ARN_ENV_VAR,
+  BOUNDARY_FAMILIES,
+  BOUNDARY_ROLE_PREFIX,
+  ROLE_MINTING_ACTIONS,
+  boundaryFamilyForRoleName,
+  boundaryFamilyForScope,
+  boundaryPolicyArn,
+  boundaryPolicyName,
+  buildBoundaryDocument,
+  type BoundaryDocument,
+  type BoundaryFamily,
+  type BoundaryStatement,
+} from "../permissions-boundary";
+import { getAdapter } from "../../lambda/adapters/registry";
+import type { PolicyStatement } from "../../adapters/base";
+
+const ACCOUNT = "123456789012";
+const REGION = "us-west-2";
+const ctx = { accountId: ACCOUNT, region: REGION };
+
+function docOf(family: BoundaryFamily): BoundaryDocument {
+  return buildBoundaryDocument(family, ctx);
+}
+
+function allows(doc: BoundaryDocument): BoundaryStatement[] {
+  return doc.Statement.filter((s) => s.Effect === "Allow");
+}
+
+function denies(doc: BoundaryDocument): BoundaryStatement[] {
+  return doc.Statement.filter((s) => s.Effect === "Deny");
+}
+
+/** IAM-style glob: `*` matches any run of characters, everything else is literal. */
+function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped.replace(/\*/g, ".*")}$`);
+}
+
+function matchesGlob(pattern: string, value: string): boolean {
+  return globToRegExp(pattern).test(value);
+}
+
+/** True when some Allow statement of the document permits action on resource. */
+function boundaryPermits(
+  doc: BoundaryDocument,
+  action: string,
+  resource: string,
+): boolean {
+  return allows(doc).some(
+    (s) =>
+      s.Action.some((a) => matchesGlob(a, action)) &&
+      (s.Resource ?? []).some((r) => matchesGlob(r, resource)),
+  );
+}
+
+describe("boundary names and ARNs", () => {
+  test("policy names are per family and per environment", () => {
+    expect(boundaryPolicyName("agent", "dev")).toBe(
+      "citadel-boundary-agent-dev",
+    );
+    expect(boundaryPolicyName("datastore", "prod")).toBe(
+      "citadel-boundary-ds-prod",
+    );
+    expect(boundaryPolicyName("integration", "test")).toBe(
+      "citadel-boundary-int-test",
+    );
+  });
+
+  test("the ARN is account-scoped and has no path", () => {
+    expect(boundaryPolicyArn("datastore", ACCOUNT, "dev")).toBe(
+      "arn:aws:iam::123456789012:policy/citadel-boundary-ds-dev",
+    );
+  });
+
+  test("a boundary name never collides with a role prefix of any family", () => {
+    for (const family of BOUNDARY_FAMILIES) {
+      const name = boundaryPolicyName(family, "dev");
+      expect(boundaryFamilyForRoleName(name)).toBeUndefined();
+    }
+  });
+
+  test("every family has its own environment variable", () => {
+    const names = BOUNDARY_FAMILIES.map((f) => BOUNDARY_ARN_ENV_VAR[f]);
+    expect(new Set(names).size).toBe(BOUNDARY_FAMILIES.length);
+  });
+
+  test("scope maps to a family; eval mints no roles and has none", () => {
+    expect(boundaryFamilyForScope("agent")).toBe("agent");
+    expect(boundaryFamilyForScope("datastore")).toBe("datastore");
+    expect(boundaryFamilyForScope("integration")).toBe("integration");
+    expect(boundaryFamilyForScope("eval")).toBeUndefined();
+    expect(boundaryFamilyForScope("anything-else")).toBeUndefined();
+  });
+
+  test("a role name maps to its family by prefix", () => {
+    expect(boundaryFamilyForRoleName("citadel-agent-a1")).toBe("agent");
+    expect(boundaryFamilyForRoleName("citadel-ds-kb-svc-x")).toBe("datastore");
+    expect(boundaryFamilyForRoleName("citadel-int-i1")).toBe("integration");
+    expect(boundaryFamilyForRoleName("citadel-eval-e1")).toBeUndefined();
+    expect(boundaryFamilyForRoleName("citadel-agentx")).toBeUndefined();
+  });
+
+  test("the minting actions are exactly create, attach and put", () => {
+    expect([...ROLE_MINTING_ACTIONS].sort()).toEqual([
+      "iam:AttachRolePolicy",
+      "iam:CreateRole",
+      "iam:PutRolePolicy",
+    ]);
+  });
+});
+
+describe.each(BOUNDARY_FAMILIES)("%s boundary document", (family) => {
+  const doc = docOf(family);
+
+  test("is a 2012-10-17 policy with unique statement ids", () => {
+    expect(doc.Version).toBe("2012-10-17");
+    const sids = doc.Statement.map((s) => s.Sid);
+    expect(new Set(sids).size).toBe(sids.length);
+  });
+
+  test("no Allow statement names `*` or a `service:*` action", () => {
+    for (const s of allows(doc)) {
+      for (const a of s.Action) {
+        expect(a).not.toBe("*");
+        expect(a).not.toMatch(/:\*$/);
+      }
+    }
+  });
+
+  test("no Allow statement is open on Resource `*`", () => {
+    for (const s of allows(doc)) {
+      expect(s.Resource).toBeDefined();
+      expect(s.Resource).not.toContain("*");
+    }
+  });
+
+  test("no Allow resource is organisation-wide: every ARN names this account, an S3 bucket or a foundation model", () => {
+    for (const s of allows(doc)) {
+      for (const r of s.Resource ?? []) {
+        const inAccount = r.split(":")[4] === ACCOUNT;
+        const isS3 = r.startsWith("arn:aws:s3:::");
+        const isFoundationModel =
+          /^arn:aws:bedrock:[^:]+::foundation-model\//.test(r);
+        expect(inAccount || isS3 || isFoundationModel).toBe(true);
+      }
+    }
+  });
+
+  test("denies the IAM, Organizations and Account control planes", () => {
+    const control = denies(doc).find((s) => s.Sid === "DenyControlPlane");
+    expect(control?.Action).toEqual(
+      expect.arrayContaining(["iam:*", "organizations:*", "account:*"]),
+    );
+    expect(control?.Resource).toEqual(["*"]);
+  });
+
+  test("allows no IAM, Organizations or Account action", () => {
+    for (const s of allows(doc)) {
+      for (const a of s.Action) {
+        expect(a).not.toMatch(/^(iam|organizations|account):/);
+      }
+    }
+  });
+});
+
+describe("agent boundary", () => {
+  const doc = docOf("agent");
+
+  test("allows model invocation and assuming only this account's ds and int roles", () => {
+    const actions = allows(doc).flatMap((s) => s.Action);
+    expect(actions.sort()).toEqual(
+      [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "sts:AssumeRole",
+      ].sort(),
+    );
+    const assume = allows(doc).find((s) => s.Action.includes("sts:AssumeRole"));
+    expect(assume?.Resource).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`,
+      `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.integration}*`,
+    ]);
+  });
+
+  test("denies sts for every resource except those two role families", () => {
+    const deny = denies(doc).find((s) => s.Sid.startsWith("DenyAssume"));
+    expect(deny?.Action).toEqual(["sts:*"]);
+    expect(deny?.NotResource).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
+      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
+    ]);
+  });
+
+  test("an agent role cannot assume an agent role or another account's role", () => {
+    const assumeAllowed = (arn: string) =>
+      boundaryPermits(doc, "sts:AssumeRole", arn);
+    expect(assumeAllowed(`arn:aws:iam::${ACCOUNT}:role/citadel-ds-d1`)).toBe(
+      true,
+    );
+    expect(assumeAllowed(`arn:aws:iam::${ACCOUNT}:role/citadel-agent-a1`)).toBe(
+      false,
+    );
+    expect(assumeAllowed("arn:aws:iam::999999999999:role/citadel-ds-d1")).toBe(
+      false,
+    );
+  });
+});
+
+describe("datastore and integration boundaries", () => {
+  test.each(["datastore", "integration"] as const)(
+    "%s boundary denies every sts action",
+    (family) => {
+      const deny = denies(docOf(family)).find(
+        (s) => s.Sid === "DenyAllRoleAssumption",
+      );
+      expect(deny?.Action).toEqual(["sts:*"]);
+      expect(deny?.Resource).toEqual(["*"]);
+    },
+  );
+
+  test("integration boundary covers every action computeIntegrationPolicies can emit", () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { computeIntegrationPolicies } = require("../policy-helpers") as {
+      computeIntegrationPolicies: (
+        id: string,
+        type: string,
+        context: Record<string, unknown>,
+        account: string,
+        region: string,
+      ) => PolicyStatement[];
+    };
+    const doc = docOf("integration");
+    const policies = computeIntegrationPolicies(
+      "i1",
+      "AWS_LAMBDA",
+      {
+        secretArn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:/citadel/integrations/i1-AbCdEf`,
+        ssmParameterPrefix: "/citadel/integrations/i1",
+        gatewayTargetId: "t1",
+        config: {
+          lambdaArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:f1`,
+        },
+      },
+      ACCOUNT,
+      REGION,
+    );
+    expect(policies.length).toBeGreaterThanOrEqual(4);
+    for (const p of policies) {
+      for (const action of p.actions) {
+        for (const resource of p.resources) {
+          expect({
+            action,
+            resource,
+            ok: boundaryPermits(doc, action, resource),
+          }).toEqual({ action, resource, ok: true });
+        }
+      }
+    }
+  });
+});
+
+describe("datastore boundary covers every adapter policy that is minted onto a role", () => {
+  const doc = docOf("datastore");
+
+  // One config that names every identifier an adapter reads, in the shape its
+  // validators accept. An adapter that reads a key not listed here returns an
+  // empty connect list, which the non-vacuity test below catches.
+  const config: Record<string, unknown> = {
+    dataStoreId: "ds1",
+    bucketName: "citadel-bucket-1",
+    tableName: "table-1",
+    dbInstanceIdentifier: "instance-1",
+    dbClusterIdentifier: "cluster-1",
+    clusterIdentifier: "redshift-1",
+    cacheClusterId: "cache-1",
+    collectionId: "abcd1234efgh5678",
+    databaseName: "tsdb1",
+    keyspaceName: "keyspace1",
+    featureGroupName: "feature-group-1",
+    tableBucketARN: `arn:aws:s3tables:${REGION}:${ACCOUNT}:bucket/tb1`,
+    knowledgeBaseId: "KB12345678",
+  };
+
+  const types = [
+    "S3",
+    "DYNAMODB",
+    "RDS_POSTGRESQL",
+    "RDS_MYSQL",
+    "AURORA_POSTGRESQL",
+    "AURORA_MYSQL",
+    "REDSHIFT",
+    "OPENSEARCH",
+    "NEPTUNE",
+    "TIMESTREAM",
+    "ELASTICACHE_REDIS",
+    "KEYSPACES",
+    "DOCUMENTDB",
+    "LAKE_FORMATION",
+    "S3_TABLES",
+    "SAGEMAKER_LAKEHOUSE",
+    "SAGEMAKER_FEATURE_STORE",
+    "KNOWLEDGE_BASE",
+    "SNOWFLAKE",
+    "DATABRICKS",
+    "EXTERNAL_POSTGRESQL",
+    "EXTERNAL_MYSQL",
+    "EXTERNAL_MONGODB",
+    "EXTERNAL_ELASTICSEARCH",
+    "EXTERNAL_REDIS",
+    "EXTERNAL_API",
+  ];
+
+  /** The policies the resolver mints onto the role: connect, plus S3's scoped provision. */
+  function mintedPolicies(type: string): PolicyStatement[] {
+    const adapter = getAdapter(type);
+    const required = adapter.requiredPolicies(config, ACCOUNT, REGION);
+    return [
+      ...required.connect,
+      ...(adapter.provisionRequiresScopedCredentials === true
+        ? required.provision
+        : []),
+    ];
+  }
+
+  test("the type list is the whole registry of mintable datastore types", () => {
+    for (const type of types) expect(() => getAdapter(type)).not.toThrow();
+  });
+
+  test("the fixture is not vacuous: most AWS adapters produce a policy", () => {
+    const withPolicy = types.filter((t) => mintedPolicies(t).length > 0);
+    expect(withPolicy).toEqual(
+      expect.arrayContaining([
+        "S3",
+        "DYNAMODB",
+        "RDS_POSTGRESQL",
+        "AURORA_POSTGRESQL",
+        "REDSHIFT",
+        "OPENSEARCH",
+        "NEPTUNE",
+        "TIMESTREAM",
+        "ELASTICACHE_REDIS",
+        "KEYSPACES",
+        "DOCUMENTDB",
+        "LAKE_FORMATION",
+        "S3_TABLES",
+        "SAGEMAKER_FEATURE_STORE",
+        "KNOWLEDGE_BASE",
+      ]),
+    );
+  });
+
+  test.each(types)(
+    "%s: every action and resource is inside the boundary",
+    (type) => {
+      for (const p of mintedPolicies(type)) {
+        for (const action of p.actions) {
+          for (const resource of p.resources) {
+            expect({
+              type,
+              action,
+              resource,
+              ok: boundaryPermits(doc, action, resource),
+            }).toEqual({ type, action, resource, ok: true });
+          }
+        }
+      }
+    },
+  );
+
+  test("the Bedrock knowledge-base service role's own actions are inside the boundary", () => {
+    const serviceRolePolicies: PolicyStatement[] = [
+      {
+        actions: [
+          "bedrock:InvokeModel",
+          "bedrock:InvokeModelWithResponseStream",
+        ],
+        resources: [
+          `arn:aws:bedrock:${REGION}::foundation-model/amazon.titan-embed-text-v2:0`,
+        ],
+      },
+      {
+        actions: ["aoss:APIAccessAll"],
+        resources: [
+          `arn:aws:aoss:${REGION}:${ACCOUNT}:collection/abcd1234efgh5678`,
+        ],
+      },
+    ];
+    for (const p of serviceRolePolicies) {
+      for (const action of p.actions) {
+        for (const resource of p.resources) {
+          expect(boundaryPermits(doc, action, resource)).toBe(true);
+        }
+      }
+    }
+  });
+
+  test("the boundary does not permit what no adapter mints: object write in another account's table", () => {
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:PutItem",
+        "arn:aws:dynamodb:us-west-2:999999999999:table/t1",
+      ),
+    ).toBe(false);
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:DeleteTable",
+        `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/t1`,
+      ),
+    ).toBe(false);
+    expect(
+      boundaryPermits(
+        doc,
+        "rds:CreateDBCluster",
+        `arn:aws:rds:${REGION}:${ACCOUNT}:cluster:c1`,
+      ),
+    ).toBe(false);
+  });
+});

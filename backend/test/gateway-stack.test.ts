@@ -395,23 +395,42 @@ describe("GatewayStack — IAM Permissions (Task 1.1)", () => {
     });
   });
 
-  test("publish handler has IAM role management permissions for citadel-agent-* roles", () => {
+  test("publish handler creates and writes policy on citadel-agent-* roles only with the agent boundary (CIT-557)", () => {
     template.hasResourceProperties("AWS::IAM::Policy", {
       PolicyDocument: {
         Statement: Match.arrayWith([
           Match.objectLike({
-            Action: Match.arrayWith([
-              "iam:CreateRole",
+            Effect: "Allow",
+            Action: ["iam:CreateRole", "iam:PutRolePolicy"],
+            Resource: "arn:aws:iam::123456789012:role/citadel-agent-*",
+            Condition: {
+              StringEquals: {
+                "iam:PermissionsBoundary":
+                  "arn:aws:iam::123456789012:policy/citadel-boundary-agent-test",
+              },
+            },
+          }),
+        ]),
+      },
+    });
+  });
+
+  test("publish handler keeps its unconditioned role management on citadel-agent-* roles and the EventBridge role", () => {
+    template.hasResourceProperties("AWS::IAM::Policy", {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: "Allow",
+            Action: [
               "iam:DeleteRole",
-              "iam:PutRolePolicy",
               "iam:DeleteRolePolicy",
               "iam:TagRole",
               "iam:GetRole",
-            ]),
+              "iam:PassRole",
+            ],
             Resource: Match.arrayWith([
-              Match.stringLikeRegexp(
-                "arn:aws:iam::123456789012:role/citadel-agent-\\*",
-              ),
+              "arn:aws:iam::123456789012:role/citadel-agent-*",
+              Match.objectLike({ "Fn::GetAtt": Match.anyValue() }),
             ]),
           }),
         ]),

@@ -53,6 +53,7 @@ import {
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
 import { describeAlarm } from "./runbook-links";
+import { roleMintingStatements } from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 
 // ---------------------------------------------------------------------------
@@ -896,17 +897,18 @@ export class ArbiterStack extends cdk.Stack {
           MODEL_CATALOG_TABLE: `citadel-model-catalog-${props.environment}`,
         },
         initialPolicy: [
-          new PolicyStatement({
-            effect: Effect.ALLOW,
-            actions: [
-              "iam:CreateRole",
+          // Create a role or write its policy only with the agent boundary
+          // (CIT-557); the other role actions carry no condition.
+          ...roleMintingStatements({
+            family: "agent",
+            account: this.account,
+            environment: props.environment,
+            managementActions: [
               "iam:DeleteRole",
               "iam:GetRole",
-              "iam:PutRolePolicy",
               "iam:DeleteRolePolicy",
               "iam:TagRole",
             ],
-            resources: [`arn:aws:iam::${this.account}:role/citadel-agent-*`],
           }),
           new PolicyStatement({
             effect: Effect.ALLOW,
@@ -1542,21 +1544,21 @@ export class ArbiterStack extends cdk.Stack {
       true,
     );
 
-    // Grant IAM permissions for PolicyManager (agent scope)
-    workerAgentWrapperLambda.addToRolePolicy(
-      new PolicyStatement({
-        effect: Effect.ALLOW,
-        actions: [
-          "iam:CreateRole",
-          "iam:DeleteRole",
-          "iam:GetRole",
-          "iam:PutRolePolicy",
-          "iam:DeleteRolePolicy",
-          "iam:TagRole",
-        ],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-agent-*`],
-      }),
-    );
+    // Grant IAM permissions for PolicyManager (agent scope). Creating a role or
+    // writing its policy needs the agent boundary (CIT-557).
+    for (const statement of roleMintingStatements({
+      family: "agent",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      workerAgentWrapperLambda.addToRolePolicy(statement);
+    }
 
     // Grant STS permissions for PolicyManager (agent scope)
     workerAgentWrapperLambda.addToRolePolicy(

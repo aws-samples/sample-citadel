@@ -6,6 +6,7 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { roleMintingStatements } from "./permissions-boundaries";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 
@@ -204,24 +205,24 @@ export class GatewayStack extends cdk.Stack {
     );
 
     // --- Publish Handler: IAM role management for scoped agent roles ---
-    this.publishHandler.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          "iam:CreateRole",
-          "iam:DeleteRole",
-          "iam:PutRolePolicy",
-          "iam:DeleteRolePolicy",
-          "iam:TagRole",
-          "iam:GetRole",
-          "iam:PassRole",
-        ],
-        resources: [
-          `arn:aws:iam::${this.account}:role/citadel-agent-*`,
-          apiGwEventBridgeRole.roleArn,
-        ],
-      }),
-    );
+    // Creating a role or writing its policy needs the agent boundary
+    // (CIT-557). The EventBridge role is a stack-owned role the handler only
+    // reads and passes, so it never receives the minting actions.
+    for (const statement of roleMintingStatements({
+      family: "agent",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+        "iam:GetRole",
+        "iam:PassRole",
+      ],
+      extraManagementResources: [apiGwEventBridgeRole.roleArn],
+    })) {
+      this.publishHandler.addToRolePolicy(statement);
+    }
 
     // --- Publish Handler: STS permissions ---
     this.publishHandler.addToRolePolicy(
