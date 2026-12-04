@@ -608,6 +608,13 @@ deploy_stack() {
 
     log "Deploying $stack_name (attempt $attempt/$max_attempts)..."
     pushd backend > /dev/null
+    # --require-approval never: cdk's own approval prompt (IAM and security
+    # group broadening) cannot be answered by a pipeline and would hang it.
+    # The review it stands in for happens before this line: the expected-ref,
+    # tree-state and stack-coverage checks, the printed cdk diff, the deletion
+    # and replacement gates, and the GitHub environment approval or the
+    # operator's own run. Pipelines must call this script rather than run
+    # `cdk deploy` themselves (scripts/__tests__/no-cdk-deploy-outside-deploy-sh.test.js).
     local cmd="npx cdk deploy $stack_name --app cdk.out --require-approval never --outputs-file ../cdk-outputs.json"
     [ "$exclusively" = "true" ] && cmd="$cmd --exclusively"
     [ -n "${AWS_PROFILE:-}" ] && cmd="$cmd --profile $AWS_PROFILE"

@@ -1,16 +1,39 @@
-# Citadel Rollback — Redeploy a prior git ref
+# Citadel Rollback — Redeploy a prior git ref through ./deploy.sh
 #
 # CDK has no native "rollback" command: it deploys whatever templates the
 # checked-out source produces. This workflow rolls back by checking out an
-# earlier SHA/tag and re-running `cdk deploy --all` against the target
-# environment, so the live stacks converge back to that prior revision.
+# earlier SHA/tag and running ./deploy.sh against the target environment, so
+# the live stacks converge back to that prior revision.
+#
+# Gates, in order:
+#   1. `gates` checks out the ref being redeployed and runs the split gates
+#      (IAM/policy rails) against it, the same rails ci.yml runs. ci.yml
+#      itself is not reused here: a reusable workflow checks out the
+#      dispatching branch, not `git_ref`.
+#   2. `rollback` runs in the GitHub environment named by the dispatch input.
+#      Configure required reviewers on staging and prod: that is the explicit
+#      approval step.
+#   3. ./deploy.sh is the only thing that runs `cdk deploy`. It refuses a
+#      HEAD that is not the resolved commit, a dirty or untracked tree, a
+#      stack list that drifted from bin/app.ts, and any resource deletion or
+#      hard replacement in the cdk diff. Rolling back past the commit that
+#      introduced a resource shows up as a deletion and is refused by design;
+#      set allow_deletions or allow_replacements only after reading the diff
+#      in the run log.
+#
+# Why deploy.sh passes `--require-approval never` to cdk deploy: that flag
+# only controls cdk's own interactive prompt for IAM and security-group
+# broadening, which cannot be answered in a pipeline. The review it stands in
+# for is the environment approval plus the diff gates above.
 #
 # Triggers:
 #   - Manual dispatch only (workflow_dispatch)
 #
 # Prerequisites:
 #   - OIDC identity provider configured in AWS for GitHub Actions
-#   - IAM role with CDK deploy permissions
+#   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
+#     API-key pepper parameter (deploy.sh creates it when absent)
+#   - A Docker runtime on the runner (ubuntu-24.04-arm has one)
 #   - GitHub environment secrets: AWS_ROLE_ARN, CDK_DEFAULT_ACCOUNT
 #   - GitHub environment variables: ENVIRONMENT, CDK_DEFAULT_REGION
 name: Rollback
@@ -28,6 +51,16 @@ on:
         description: "Git ref (SHA or tag) to redeploy"
         required: true
         type: string
+      allow_deletions:
+        description: "Proceed even if the diff deletes resources (read the diff first)"
+        required: false
+        default: false
+        type: boolean
+      allow_replacements:
+        description: "Proceed even if the diff hard-replaces resources (read the diff first)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: rollback-${{ inputs.environment }}
@@ -39,20 +72,16 @@ permissions:
 
 env:
   NODE_VERSION: "26"
+  PYTHON_VERSION: "3.15"
 
 jobs:
-  # ── Redeploy the requested git ref to the target environment ──
-  rollback:
-    name: Rollback (${{ inputs.environment }} → ${{ inputs.git_ref }})
-    runs-on: ubuntu-latest
-    environment: ${{ inputs.environment }}
+  # ── Gate: the IAM/policy rails must pass for the ref being redeployed ──
+  gates:
+    name: Split Gates (${{ inputs.git_ref }})
+    runs-on: ubuntu-24.04-arm
     defaults:
       run:
         working-directory: backend
-    env:
-      ENVIRONMENT: ${{ vars.ENVIRONMENT || inputs.environment }}
-      CDK_DEFAULT_REGION: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
-      CDK_DEFAULT_ACCOUNT: ${{ secrets.CDK_DEFAULT_ACCOUNT }}
     steps:
       - name: Checkout target git ref
         uses: actions/checkout@v7
@@ -62,6 +91,93 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install workspaces (root lockfile)
+        run: npm ci
+        working-directory: ${{ github.workspace }}
+
+      - name: Build Lambda bundles
+        run: npm run build:lambda
+
+      - name: Install frontend deps (required for FrontendStack CDK asset)
+        run: npm ci --prefix frontend
+        working-directory: ${{ github.workspace }}
+
+      - name: Build frontend (required for FrontendStack CDK asset)
+        run: npm run build --prefix frontend
+        working-directory: ${{ github.workspace }}
+
+      # Same inputs as the split-gates job in ci.yml: the baseline in
+      # backend/split-baseline/ was captured for this account and region, so
+      # a different value would fail rail 6 as a configuration error.
+      - name: Run split:gates (7 rails)
+        run: npm run split:gates -- dev
+        env:
+          CI: "true"
+          CDK_DEFAULT_ACCOUNT: "000000000000"
+          CDK_DEFAULT_REGION: us-west-2
+          AWS_REGION: us-west-2
+          AWS_DEFAULT_REGION: us-west-2
+
+  # ── Redeploy the requested git ref to the target environment ──
+  rollback:
+    name: Rollback (${{ inputs.environment }} → ${{ inputs.git_ref }})
+    runs-on: ubuntu-24.04-arm
+    needs: [gates]
+    environment: ${{ inputs.environment }}
+    env:
+      ENVIRONMENT: ${{ vars.ENVIRONMENT || inputs.environment }}
+      CDK_DEFAULT_REGION: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
+      CDK_DEFAULT_ACCOUNT: ${{ secrets.CDK_DEFAULT_ACCOUNT }}
+    steps:
+      - name: Checkout target git ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.git_ref }}
+          # Full history so deploy.sh can check HEAD against origin/main.
+          fetch-depth: 0
+
+      - name: Refuse a dev-named deploy under a staging or prod environment
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          if [ "$TARGET_ENVIRONMENT" != "dev" ] && [ "$ENVIRONMENT" = "dev" ]; then
+            echo "::error::GitHub environment '$TARGET_ENVIRONMENT' resolved ENVIRONMENT=dev. Set the ENVIRONMENT variable on that GitHub environment."
+            exit 1
+          fi
+
+      # The dispatching branch tip is not what gets deployed, so $GITHUB_SHA
+      # is the wrong value for --expect-ref. Resolve the requested ref to a
+      # commit and require the checkout to be exactly that commit.
+      - name: Resolve the commit to redeploy
+        id: target
+        env:
+          GIT_REF: ${{ inputs.git_ref }}
+        run: |
+          TARGET_SHA="$(git rev-parse --verify "${GIT_REF}^{commit}")"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$TARGET_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::git_ref '$GIT_REF' resolves to $TARGET_SHA but the checkout is at $HEAD_SHA."
+            exit 1
+          fi
+          echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
+          echo "CITADEL_GIT_SHA=$TARGET_SHA" >> "$GITHUB_ENV"
+          echo "CITADEL_GIT_REF=$GIT_REF" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install workspaces (root lockfile)
+        run: npm ci
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
@@ -69,14 +185,26 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
 
-      - name: Install backend dependencies
-        run: npm ci
+      # deploy.sh builds the frontend and backend from this checkout, so a
+      # rollback ships the frontend of the prior ref too, and stamps the
+      # provenance tags from the checked-out commit.
+      - name: Redeploy prior ref (./deploy.sh)
+        env:
+          EXPECT_SHA: ${{ steps.target.outputs.sha }}
+          ALLOW_DELETIONS: ${{ inputs.allow_deletions }}
+          ALLOW_REPLACEMENTS: ${{ inputs.allow_replacements }}
+        run: |
+          overrides=()
+          if [ "$ALLOW_DELETIONS" = "true" ]; then overrides+=(--allow-deletions); fi
+          if [ "$ALLOW_REPLACEMENTS" = "true" ]; then overrides+=(--allow-replacements); fi
+          ./deploy.sh --expect-ref "$EXPECT_SHA" --all "${overrides[@]}"
 
-      - name: Build Lambda bundles
-        run: npm run build:lambda
-
-      - name: Build CDK
-        run: npm run build
-
-      - name: CDK deploy all stacks (redeploy prior ref)
-        run: npx cdk deploy --all --require-approval never
+      - name: Upload deploy log and manifest
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rollback-${{ env.ENVIRONMENT }}-${{ github.run_id }}
+          path: |
+            deploy-*.log
+            deployment-manifest.json
+          if-no-files-found: warn

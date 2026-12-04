@@ -1,14 +1,42 @@
-# Citadel Deploy — Build, deploy, verify
+# Citadel Deploy — CI gates, then ./deploy.sh
 #
 # Triggers:
-#   - Push to main → deploy to dev
-#   - Manual dispatch → deploy to any environment
+#   - Push to main → deploy to dev only
+#   - Manual dispatch → deploy to the chosen environment
+#
+# Gates, in order (a failure at any step stops the run before the next):
+#   1. `test` runs ci.yml as a reusable workflow: lint, type check, unit
+#      tests, synth, the split gates (IAM/policy rails), governance,
+#      frontend, arbiter, service and security jobs. There is no switch to
+#      skip it.
+#   2. `deploy` runs in the GitHub environment named by the dispatch input.
+#      Configure required reviewers on the staging and prod environments:
+#      that is the explicit approval step, and the job does not start until a
+#      reviewer approves.
+#   3. ./deploy.sh is the only thing that runs `cdk deploy`. It refuses a
+#      HEAD that is not --expect-ref, a dirty or untracked tree, a stack list
+#      that drifted from bin/app.ts, any resource deletion and any hard
+#      replacement in the cdk diff, and it creates the API-key pepper before
+#      the first stack deploys. The diff is printed in the step log and kept
+#      in the uploaded deploy log.
+#
+# Why deploy.sh passes `--require-approval never` to cdk deploy: that flag
+# only controls cdk's own interactive prompt for IAM and security-group
+# broadening, which cannot be answered in a pipeline and would hang the job.
+# The review it stands in for happens at the two points above (environment
+# approval, then the diff gates), and scripts/__tests__/
+# no-cdk-deploy-outside-deploy-sh.test.js fails if a workflow or buildspec
+# runs `cdk deploy` itself.
 #
 # Prerequisites:
 #   - OIDC identity provider configured in AWS for GitHub Actions
-#   - IAM role with CDK deploy permissions
+#   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
+#     API-key pepper parameter (deploy.sh creates it when absent)
+#   - A Docker runtime on the runner (ubuntu-24.04-arm has one)
 #   - GitHub environment secrets: AWS_ROLE_ARN, CDK_DEFAULT_ACCOUNT
 #   - GitHub environment variables: ENVIRONMENT, CDK_DEFAULT_REGION
+#     (ENVIRONMENT must be set on staging and prod; the job refuses to deploy
+#     dev-named stacks under those environments)
 name: Deploy
 
 on:
@@ -22,14 +50,9 @@ on:
         default: dev
         type: choice
         options: [dev, staging, prod]
-      skip_tests:
-        description: "Skip test phase"
-        required: false
-        default: false
-        type: boolean
 
 concurrency:
-  group: deploy-${{ github.event.inputs.environment || 'dev' }}
+  group: deploy-${{ inputs.environment || 'dev' }}
   cancel-in-progress: false  # Never cancel in-progress deploys
 
 permissions:
@@ -38,81 +61,58 @@ permissions:
 
 env:
   NODE_VERSION: "26"
-  PYTHON_VERSION: "3.14"
+  PYTHON_VERSION: "3.15"
 
 jobs:
-  # ── Gate: run tests before deploy ──
+  # ── Gate: every CI job (including the split gates) must pass first ──
   test:
-    if: ${{ !inputs.skip_tests }}
     uses: ./.github/workflows/ci.yml
 
-  # ── Build all artifacts ──
-  build:
-    name: Build
-    runs-on: ubuntu-latest
-    needs: [test]
-    if: ${{ !cancelled() && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
-    outputs:
-      git_sha: ${{ steps.meta.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - id: meta
-        run: echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Build frontend
-        working-directory: frontend
-        run: |
-          npm ci
-          npm run build
-
-      - name: Build backend
-        working-directory: backend
-        run: |
-          npm ci
-          npm run build
-          npm run build:lambda
-
-      - name: Upload frontend artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: frontend-build
-          path: frontend/build/
-
-      - name: Upload backend artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: backend-dist
-          path: backend/dist/
-
-  # ── Deploy to AWS ──
+  # ── Deploy to AWS through deploy.sh ──
   deploy:
-    name: Deploy (${{ github.event.inputs.environment || 'dev' }})
-    runs-on: ubuntu-latest
-    needs: [build]
-    environment: ${{ github.event.inputs.environment || 'dev' }}
+    name: Deploy (${{ inputs.environment || 'dev' }})
+    # arm64: the Lambda and container assets are built for arm64, and ci.yml
+    # builds and synthesises on the same architecture.
+    runs-on: ubuntu-24.04-arm
+    needs: [test]
+    environment: ${{ inputs.environment || 'dev' }}
     env:
-      ENVIRONMENT: ${{ vars.ENVIRONMENT || 'dev' }}
+      # The dispatch input is the fallback, never a hard-coded 'dev': a
+      # staging or prod environment without the variable must not deploy
+      # dev-named stacks with its credentials.
+      ENVIRONMENT: ${{ vars.ENVIRONMENT || inputs.environment || 'dev' }}
       CDK_DEFAULT_REGION: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
       CDK_DEFAULT_ACCOUNT: ${{ secrets.CDK_DEFAULT_ACCOUNT }}
-      GIT_SHA: ${{ needs.build.outputs.git_sha }}
       # E23-e: git-provenance.ts reads CITADEL_GIT_SHA for the GitSha stack tag
       CITADEL_GIT_SHA: ${{ github.sha }}
       CITADEL_GIT_REF: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history so deploy.sh can check HEAD against origin/main.
+          fetch-depth: 0
+
+      - name: Refuse a dev-named deploy under a staging or prod environment
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment || 'dev' }}
+        run: |
+          if [ "$TARGET_ENVIRONMENT" != "dev" ] && [ "$ENVIRONMENT" = "dev" ]; then
+            echo "::error::GitHub environment '$TARGET_ENVIRONMENT' resolved ENVIRONMENT=dev. Set the ENVIRONMENT variable on that GitHub environment."
+            exit 1
+          fi
 
       - uses: actions/setup-node@v7
         with:
           node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install workspaces (root lockfile)
+        run: npm ci
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
@@ -120,103 +120,28 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
 
-      - name: Download frontend artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: frontend-build
-          path: frontend/build/
+      # deploy.sh builds the frontend and backend, synthesises once, checks
+      # the diff gates, deploys every stack in order, invalidates CloudFront,
+      # verifies the bundle, runs the health check and writes the manifest.
+      - name: Deploy all stacks (./deploy.sh)
+        run: ./deploy.sh --expect-ref "$GITHUB_SHA" --all
 
-      - name: Download backend artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: backend-dist
-          path: backend/dist/
-
-      - name: Install backend CDK dependencies
-        working-directory: backend
-        run: npm ci
-
-      - name: CDK diff (preview changes)
-        working-directory: backend
-        run: npx cdk diff --all 2>&1 || true
-
-      - name: CDK deploy all stacks
-        working-directory: backend
-        run: |
-          npx cdk deploy --all \
-            --require-approval never \
-            --outputs-file ../cdk-outputs.json \
-            --ci
-
-      - name: CloudFront invalidation
-        if: success()
-        run: |
-          DIST_ID=$(python3 -c "
-          import json
-          with open('cdk-outputs.json') as f:
-              outputs = json.load(f)
-          stack = outputs.get('citadel-frontend-${{ env.ENVIRONMENT }}', {})
-          print(stack.get('CloudFrontDistributionId', ''))
-          " 2>/dev/null || echo "")
-
-          if [ -n "$DIST_ID" ]; then
-            echo "Invalidating CloudFront distribution $DIST_ID..."
-            INV_ID=$(aws cloudfront create-invalidation \
-              --distribution-id "$DIST_ID" \
-              --paths "/*" \
-              --query 'Invalidation.Id' --output text)
-            echo "Invalidation created: $INV_ID"
-            aws cloudfront wait invalidation-completed \
-              --distribution-id "$DIST_ID" \
-              --id "$INV_ID" || echo "Invalidation wait timed out"
-          fi
-
-      - name: Verify frontend bundle
-        if: success()
-        run: |
-          BUCKET="citadel-frontend-${{ env.ENVIRONMENT }}-${{ env.CDK_DEFAULT_ACCOUNT }}-${{ env.CDK_DEFAULT_REGION }}"
-          S3_COUNT=$(aws s3 ls "s3://$BUCKET/" --recursive | wc -l | tr -d ' ')
-          LOCAL_COUNT=$(find frontend/build -type f | wc -l | tr -d ' ')
-          echo "S3 objects: $S3_COUNT, Local files: $LOCAL_COUNT"
-          if [ "$S3_COUNT" -lt "$LOCAL_COUNT" ]; then
-            echo "::warning::S3 object count ($S3_COUNT) < local ($LOCAL_COUNT)"
-          fi
-
-      - name: Health check
-        if: success()
-        run: |
-          FRONTEND_URL=$(python3 -c "
-          import json
-          with open('cdk-outputs.json') as f:
-              outputs = json.load(f)
-          stack = outputs.get('citadel-frontend-${{ env.ENVIRONMENT }}', {})
-          print(stack.get('FrontendUrl', ''))
-          " 2>/dev/null || echo "")
-
-          if [ -n "$FRONTEND_URL" ]; then
-            echo "Checking $FRONTEND_URL..."
-            for i in 1 2 3; do
-              HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 "$FRONTEND_URL" || echo "000")
-              echo "Attempt $i: HTTP $HTTP_CODE"
-              [ "$HTTP_CODE" = "200" ] && exit 0
-              sleep 10
-            done
-            echo "::warning::Health check did not return 200 after 3 attempts"
-          fi
-
-      - name: Write deployment manifest
+      - name: Upload deploy log and manifest
         if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-${{ env.ENVIRONMENT }}-${{ github.run_id }}
+          path: |
+            deploy-*.log
+            deployment-manifest.json
+          if-no-files-found: warn
+
+      - name: Show deployment manifest
+        if: success()
         run: |
-          cat > deployment-manifest.json <<EOF
           {
-            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "environment": "${{ env.ENVIRONMENT }}",
-            "region": "${{ env.CDK_DEFAULT_REGION }}",
-            "git_sha": "${{ env.GIT_SHA }}",
-            "git_ref": "${{ github.ref }}",
-            "run_id": "${{ github.run_id }}",
-            "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
-            "status": "${{ job.status }}"
-          }
-          EOF
-          cat deployment-manifest.json
+            echo '### Deployment manifest'
+            echo '```json'
+            cat deployment-manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
