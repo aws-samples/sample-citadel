@@ -56,6 +56,10 @@ import { Construct } from "constructs";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import {
+  grantLiveRoleRead,
+  liveMembershipParameterName,
+} from "./live-membership";
+import {
   USER_SUB_INVALIDATION_FILTER_VTL,
   invalidateUserSubscriptionsResponseVTL,
 } from "./subscription-invalidation";
@@ -165,6 +169,12 @@ export class ProjectsStack extends cdk.Stack {
           // Role gate (utils/write-gate.ts): the parameter is owned by
           // BackendStack and referenced here by deterministic name.
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack and
+          // referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ProjectResolverFunctionLogs", {
@@ -200,6 +210,15 @@ export class ProjectsStack extends cdk.Stack {
         ],
       }),
     );
+
+    // Live role (CIT-551): the live-membership mode parameter and the caller's own
+    // membership row.
+    grantLiveRoleRead(projectResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+    });
 
     const projectLambdaDataSource = makeLambdaDataSource(
       "Project",
@@ -269,11 +288,20 @@ export class ProjectsStack extends cdk.Stack {
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
           REGISTRY_ID: registryId,
+          // Dimension of the role-gate and live-role metrics (utils/emf.ts);
+          // unset would label them with the default "dev".
+          ENVIRONMENT: props.environment,
           // Role gate (utils/write-gate.ts, "project" category on
           // sendMessage): the parameter is owned by BackendStack and
           // referenced here by deterministic name, as for the project
           // resolver.
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack and
+          // referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ConversationResolverFunctionLogs", {
@@ -323,6 +351,15 @@ export class ProjectsStack extends cdk.Stack {
         ],
       }),
     );
+
+    // Live role (CIT-551): the live-membership mode parameter and the caller's own
+    // membership row.
+    grantLiveRoleRead(conversationResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+    });
 
     const conversationLambdaDataSource = makeLambdaDataSource(
       "Conversation",
@@ -440,6 +477,12 @@ export class ProjectsStack extends cdk.Stack {
           // here by deterministic name; REGISTRY_ID is the Registry id
           // published to SSM above (write-gate's app-role check).
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack and
+          // referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
           REGISTRY_ID: registryId,
         },
         timeout: cdk.Duration.seconds(30),
@@ -495,6 +538,15 @@ export class ProjectsStack extends cdk.Stack {
         ],
       }),
     );
+
+    // Live role (CIT-551): the live-membership mode parameter and the caller's own
+    // membership row.
+    grantLiveRoleRead(documentUploadResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+    });
     // Role gate app-role check reads the app record; read-only, same action
     // and resource shape as the conversation resolver's registry grant.
     documentUploadResolverFunction.addToRolePolicy(
@@ -1102,10 +1154,17 @@ $util.toJson($ctx.result)`;
           PROJECTS_TABLE: `citadel-projects-${props.environment}`,
           CONVERSATIONS_TABLE: `citadel-conversations-${props.environment}`,
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Dimension of the role-gate and live-role metrics (utils/emf.ts).
+          ENVIRONMENT: props.environment,
           // Role gate (utils/write-gate.ts, "project" category on
           // recordIntakeConsent): the parameter is owned by BackendStack and
           // referenced here by deterministic name.
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack and
+          // referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(this, "IntakeConsentResolverFunctionLogs", {
@@ -1150,6 +1209,15 @@ $util.toJson($ctx.result)`;
         ],
       }),
     );
+
+    // Live role (CIT-551): the live-membership mode parameter (the table read is granted above).
+    grantLiveRoleRead(intakeConsentResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+      membershipReadGranted: true,
+    });
 
     const intakeConsentDataSource = makeLambdaDataSource(
       "IntakeConsent",

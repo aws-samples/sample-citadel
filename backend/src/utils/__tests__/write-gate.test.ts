@@ -6,6 +6,13 @@ jest.mock("../emf", () => ({
   emitMetrics: (...args: unknown[]) => emitMetricsMock(...args),
 }));
 
+// The live role (CIT-551) is covered by write-gate-live-role.test.ts. Here the
+// live-membership mode is permissive, so the claim role decides and the gate
+// never reads the membership row.
+jest.mock("../live-membership-mode", () => ({
+  getLiveMembershipMode: jest.fn().mockResolvedValue("permissive"),
+}));
+
 const assertProjectAccessMock = jest.fn();
 jest.mock("../project-access", () => ({
   assertProjectAccess: (...args: unknown[]) => assertProjectAccessMock(...args),

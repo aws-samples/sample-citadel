@@ -24,8 +24,10 @@ import { assertOrgNameExists } from "../utils/org-name";
 import { assertLiveAuthority } from "../utils/live-authz";
 import {
   nextRevocationWatermark,
+  writeMembershipRole,
   writeRevocationWatermark,
 } from "../utils/live-authz-core";
+import { selectMembershipRole } from "../utils/membership-role";
 import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import { redactingLogger } from "../utils/redact-auth";
 
@@ -519,6 +521,10 @@ async function assignUserRole(
           // watermark itself (CIT-463); the next revokeTargetSessions
           // write is then a no-op rather than the only copy.
           revokedBefore,
+          // The platform role (the Cognito group just added), read by the
+          // role gate in strict mode (CIT-551). Same reason: a whole-row
+          // Put would otherwise drop it.
+          role,
         },
       }),
     );
@@ -550,11 +556,27 @@ async function assignUserRole(
     }
   }
 
+  // CIT-551: the role gate reads the member's role from the membership row.
+  // With an organisation the Put above already carried it; without one the
+  // row is stamped here. A failed stamp must not skip the revocation below
+  // (the groups have already changed), so the error is held and rethrown
+  // once the sessions are revoked; the admin retries, which is idempotent.
+  let roleStampError: unknown;
+  if (!organization) {
+    try {
+      await writeMembershipRole(targetSub, role, callerUsername);
+    } catch (err) {
+      console.error("user-management: membership role stamp failed", err);
+      roleStampError = err;
+    }
+  }
+
   // Finding (b): Role change invalidates the target's token claims
   // (cognito:groups). Sign out the target so the next login picks up the
   // new group membership. Also invalidate the target's group cache entry.
   invalidateGroupCache(userId);
   await revokeTargetSessions(userId, targetSub, revokedBefore);
+  if (roleStampError) throw roleStampError;
 
   redactingLogger.info(
     `Successfully assigned role ${role} and organization ${organization} to user ${userId}`,
@@ -599,12 +621,34 @@ async function removeUserRole(
     }),
   );
 
+  // CIT-551: keep the role stored on the membership row equal to the group
+  // the member still holds (admin first; none removes it). The listing runs
+  // after the removal, so it is the post-change truth. A failure here must
+  // not skip the revocation below: hold the error and rethrow it after.
+  let roleStampError: unknown;
+  try {
+    const remaining = await cognitoClient.send(
+      new AdminListGroupsForUserCommand({
+        UserPoolId: USER_POOL_ID,
+        Username: userId,
+      }),
+    );
+    const remainingRole = selectMembershipRole(
+      (remaining?.Groups ?? []).map((g) => g.GroupName ?? ""),
+    );
+    await writeMembershipRole(targetSub, remainingRole, callerUsername);
+  } catch (err) {
+    console.error("user-management: membership role stamp failed", err);
+    roleStampError = err;
+  }
+
   // Finding (b): Role removal invalidates the target's token claims
   // (cognito:groups). Sign out the target so the next login picks up the
   // updated group membership, and raise the watermark so the unexpired
   // tokens are refused meanwhile. Also invalidate the target's group cache.
   invalidateGroupCache(userId);
   await revokeTargetSessions(userId, targetSub, revokedBefore);
+  if (roleStampError) throw roleStampError;
 
   return {
     success: true,
@@ -895,7 +939,9 @@ async function adminCreateUser(
     // pre-token-generation trigger mints the `custom:organization` claim
     // from it. Write the membership row immediately so the user's very
     // first token carries the correct claim. The shape mirrors
-    // assignUserRole's PutCommand (sub, orgName, updatedAt, updatedBy).
+    // assignUserRole's PutCommand (sub, orgName, updatedAt, updatedBy). No
+    // `role` (CIT-551): the user is created in no group, so there is no
+    // role to store yet; the assignUserRole that gives one writes it.
     if (USER_ORG_MEMBERSHIP_TABLE) {
       // Look up the newly created user's sub for the membership row key.
       const lookupResult = await cognitoClient.send(

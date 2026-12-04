@@ -84,6 +84,7 @@ Backfill scripts in `backend/scripts/` stamp `orgId` onto legacy rows that preda
 | `backfill-record-org.ts` | Stamps `orgId` on registry records. |
 | `backfill-org-ids.ts` | Stamps `orgId` on remaining tables. |
 | `backfill-user-org-membership.ts` | Creates `UserOrgMembership` rows from existing Cognito `custom:organization` attributes. |
+| `backfill-membership-roles.ts` | Stamps `role` (the Cognito group name) on existing `UserOrgMembership` rows that lack one. |
 | `backfill-org-name-reservations.ts` | Reserves org-scoped name keys in the approval cache. |
 
 All scripts are idempotent and safe to re-run.

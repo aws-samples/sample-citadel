@@ -11,6 +11,7 @@ import * as path from "path";
 import {
   checkLiveAuthority,
   nextRevocationWatermark,
+  writeMembershipRole,
   writeRevocationWatermark,
 } from "../live-authz-core";
 
@@ -297,6 +298,68 @@ describe("writeRevocationWatermark", () => {
 
   test("throws for an empty sub", async () => {
     await expect(writeRevocationWatermark("", 1)).rejects.toThrow(/sub/);
+  });
+});
+
+describe("writeMembershipRole", () => {
+  test("stamps the role on the row and records who changed it", async () => {
+    ddbMock.on(UpdateCommand).resolves({});
+    await writeMembershipRole("sub-1", "architect", "admin-user");
+    const calls = ddbMock.commandCalls(UpdateCommand);
+    expect(calls).toHaveLength(1);
+    const input = calls[0].args[0].input;
+    expect(input.TableName).toBe(TABLE);
+    expect(input.Key).toEqual({ sub: "sub-1" });
+    expect(input.UpdateExpression).toMatch(/SET .*#role = :role/);
+    expect(input.UpdateExpression).not.toMatch(/REMOVE/);
+    expect(input.ExpressionAttributeNames).toEqual({ "#role": "role" });
+    expect(input.ExpressionAttributeValues).toMatchObject({
+      ":role": "architect",
+      ":by": "admin-user",
+    });
+    expect(typeof input.ExpressionAttributeValues?.[":at"]).toBe("string");
+    expect(input.ConditionExpression).toBeUndefined();
+  });
+
+  test("removes the role when the user holds no group, and only on an existing row", async () => {
+    ddbMock.on(UpdateCommand).resolves({});
+    await writeMembershipRole("sub-1", undefined, "admin-user");
+    const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+    expect(input.UpdateExpression).toMatch(/REMOVE #role/);
+    expect(input.UpdateExpression).not.toMatch(/:role/);
+    expect(input.ConditionExpression).toMatch(/attribute_exists\(sub\)/);
+  });
+
+  test("treats a failed existence condition on removal as success (no row, no role)", async () => {
+    ddbMock.on(UpdateCommand).rejects(
+      Object.assign(new Error("cond"), {
+        name: "ConditionalCheckFailedException",
+      }),
+    );
+    await expect(
+      writeMembershipRole("sub-1", undefined, "admin-user"),
+    ).resolves.toBeUndefined();
+  });
+
+  test("rethrows any other DynamoDB error", async () => {
+    ddbMock.on(UpdateCommand).rejects(new Error("throttled"));
+    await expect(
+      writeMembershipRole("sub-1", "developer", "admin-user"),
+    ).rejects.toThrow("throttled");
+  });
+
+  test("throws when the table is not configured", async () => {
+    delete process.env.USER_ORG_MEMBERSHIP_TABLE;
+    await expect(
+      writeMembershipRole("sub-1", "developer", "admin-user"),
+    ).rejects.toThrow(/USER_ORG_MEMBERSHIP_TABLE/);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  test("throws for an empty sub", async () => {
+    await expect(
+      writeMembershipRole("", "developer", "admin-user"),
+    ).rejects.toThrow(/sub/);
   });
 });
 
