@@ -47,6 +47,16 @@ import { mockClient } from "aws-sdk-client-mock";
 const ebMock = mockClient(EventBridgeClient);
 const ddbMock = mockClient(DynamoDBDocumentClient);
 
+/**
+ * GetCommand calls other than the #META workflowIds read that builds every
+ * mutation response (an app's workflow list is owned by its #META row).
+ */
+function readsExceptWorkflowIdsOverlay() {
+  return ddbMock
+    .commandCalls(GetCommand)
+    .filter((c) => c.args[0].input.ProjectionExpression !== "workflowIds");
+}
+
 import {
   seedMockRegistry,
   resetMockRegistry,
@@ -359,7 +369,7 @@ describe("updateApp — publish state is owner-only", () => {
       ).resolves.toBeDefined();
 
       expect(getUpdateResourceCallCount()).toBe(1);
-      expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+      expect(readsExceptWorkflowIdsOverlay()).toHaveLength(0);
       const statusWrites = mirrorWrites().filter(
         (c) =>
           c.args[0].input.ExpressionAttributeValues?.[":v_status"] !==

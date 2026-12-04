@@ -40,6 +40,16 @@ import { TypeMismatchError } from "../../services/registry-service";
 const ebMock = mockClient(EventBridgeClient);
 const ddbMock = mockClient(DynamoDBDocumentClient);
 
+/**
+ * GetCommand calls other than the #META workflowIds read that builds every
+ * mutation response (an app's workflow list is owned by its #META row).
+ */
+function readsExceptWorkflowIdsOverlay() {
+  return ddbMock
+    .commandCalls(GetCommand)
+    .filter((c) => c.args[0].input.ProjectionExpression !== "workflowIds");
+}
+
 // A stable jest.fn() trio so individual tests can override behaviour per-case
 // without re-wiring the module mock. `updateResource` is overridden to honour
 // the customMetadata → customDescriptorContent translation that the real
@@ -902,7 +912,7 @@ describe("updateAgentBinding — modelOverride catalog validation", () => {
 
     const result = await invokeHandler(bindingEvent(ENABLED_KEY));
 
-    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(1);
+    expect(readsExceptWorkflowIdsOverlay()).toHaveLength(1);
     expect(result).toMatchObject({
       agentBindings: [expect.objectContaining({ modelOverride: ENABLED_KEY })],
     });
@@ -936,7 +946,7 @@ describe("updateAgentBinding — modelOverride catalog validation", () => {
 
     const result = await invokeHandler(bindingEvent(""));
 
-    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    expect(readsExceptWorkflowIdsOverlay()).toHaveLength(0);
     expect(result).toMatchObject({
       agentBindings: [expect.objectContaining({ modelOverride: "" })],
     });
@@ -947,7 +957,7 @@ describe("updateAgentBinding — modelOverride catalog validation", () => {
 
     const result = await invokeHandler(bindingEvent(LEGACY_KEY));
 
-    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    expect(readsExceptWorkflowIdsOverlay()).toHaveLength(0);
     expect(result).toMatchObject({
       agentBindings: [expect.objectContaining({ modelOverride: LEGACY_KEY })],
     });
@@ -961,7 +971,7 @@ describe("updateAgentBinding — modelOverride catalog validation", () => {
     const result = await invokeHandler(bindingEvent("catalog-model-some-new"));
 
     // No catalog read attempted, mutation still persisted (non-breaking).
-    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    expect(readsExceptWorkflowIdsOverlay()).toHaveLength(0);
     expect(warnSpy).toHaveBeenCalled();
     expect(result).toMatchObject({
       agentBindings: [
