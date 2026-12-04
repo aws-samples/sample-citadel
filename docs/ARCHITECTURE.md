@@ -161,7 +161,7 @@ Worker Wrapper receives task from SQS
 | `citadel-workflows-{env}` | `workflowId` | `OrgStatusIndex`, `BlueprintIndex` | Workflow definitions |
 | `citadel-executions-{env}` | `executionId` | `WorkflowIndex` (workflowId/startedAt) | Execution state |
 | `citadel-agent-orchestration-{env}` | `orchestrationId` | — | Supervisor conversation state |
-| `citadel-worker-state-{env}` | `requestId` | — | Parallel worker tracking |
+| `citadel-worker-state-{env}` | `requestId` | — | Parallel worker tracking; rows carry `createdAt`, `orchestrationId` and a `ttl` (7 days). The supervisor watchdog fails an orchestration whose row stays open past 1 hour |
 | `citadel-idempotency-{env}` | `eventId` | — | EventBridge dedup (TTL: 24h) |
 | `citadel-session-memory-{env}` | `p_key` + `s_key` | — | AgentCore session memory |
 | `citadel-datastores-{env}` | `dataStoreId` | — | Datastore configurations |

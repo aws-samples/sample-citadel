@@ -11,6 +11,8 @@ Arbiter
 - [citadel-step-runner-errors](#citadel-step-runner-errors)
 - [citadel-workflow-timeout-watchdog-errors](#citadel-workflow-timeout-watchdog-errors)
 - [citadel-worker-dlq-depth](#citadel-worker-dlq-depth)
+- [citadel-stalled-orchestrations](#citadel-stalled-orchestrations)
+- [citadel-supervisor-watchdog-errors](#citadel-supervisor-watchdog-errors)
 - [citadel-supervisor-errors](#citadel-supervisor-errors)
 - [citadel-fabricator-errors](#citadel-fabricator-errors)
 - [citadel-eval-judge-errors](#citadel-eval-judge-errors)
@@ -151,6 +153,63 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 **Remediation.** Follow [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md): identify the owning consumer from the envelope (section 2), consult the worker row in the per-consumer redrive matrix (section 3), fix the cause, then redrive (section 4) and verify (section 5). Do not redrive before the cause is fixed; the message will return.
 
 **Escalation.** Record the message count, the affected execution ids, and the redrive decision (redrive, discard, or hold) with the reason. The platform on-call engineer decides on redrive for SAFE consumers; NEEDS-RECONCILE rows require the arbiter service owner's approval.
+
+<a id="citadel-stalled-orchestrations"></a>
+## citadel-stalled-orchestrations
+
+**Symptom.** `Citadel/Arbiter StalledOrchestrations` (dimension `Component=SupervisorWatchdog`) was 1 or more in a 5 minute period. The supervisor watchdog failed at least one orchestration that could no longer finish, and sent its caller a `task.response` with `status: failed`. Two causes produce the metric:
+
+- **`OrchestrationStalled`.** A tracking row in `citadel-worker-state-<env>` still had a node at `false` after `SUPERVISOR_STALL_TIMEOUT_SECONDS` (default 3600). A worker message dead-lettered, or its `task.completion` event was lost.
+- **`ApprovalTimeout`.** An orchestration parked `awaiting_approval` (only when `APPROVAL_GATE_ENABLED=true`) passed the request's `expiresAt`, or `requestedAt` plus `APPROVAL_TIMEOUT_SECONDS` (default 86400), with no decision. Resuming a parked orchestration is not built (CIT-032), so the watchdog ends the wait instead.
+
+The orchestration row in `citadel-agent-orchestration-<env>` now has `status = failed`, `error.type`, `stalledAt` and, for `OrchestrationStalled`, `stalledNodes`. A `task.completion` that arrives later is ignored (logged as `task.completion ignored`), so the caller does not get a second answer.
+
+**First checks.**
+
+1. Search the watchdog's log group (`OrchestrationWatchdogFunction`) for `supervisor watchdog: failed` to get the orchestration ids and open nodes.
+2. Read each orchestration row: `error.type`, `stalledNodes`, `orgId`, `runId`. A row without `orgId` was failed but the caller could not be told (no tenancy); the log says `no orgId`.
+3. For `OrchestrationStalled`, check whether [citadel-worker-dlq-depth](#citadel-worker-dlq-depth) or [citadel-worker-errors](#citadel-worker-errors) fired for the same window, and look for the node's message in the worker DLQ.
+4. For `ApprovalTimeout`, find the approval request on the row (`approvalRequest`) and who it was addressed to.
+
+**Likely causes.**
+
+- A worker tool failed persistently and the message exhausted its retries (the DLQ holds it).
+- The worker Lambda timed out or was throttled before it posted `task.completion`.
+- An EventBridge delivery to the supervisor failed and landed in the arbiter async DLQ ([runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md)).
+- An approval request nobody was notified about, or an approver who did not act in time.
+
+**Remediation.**
+
+1. Fix the cause named by the worker logs first. The caller was already told the task failed and can resubmit.
+2. Do not redrive a dead-lettered worker message for an orchestration the watchdog already failed: the late completion is dropped by design, so the redrive only repeats the worker's side effects. Discard it, or resubmit the task.
+3. If the stall window is too short for a legitimately slow agent, raise `SUPERVISOR_STALL_TIMEOUT_SECONDS` on the watchdog function (keep it well under the 7 day tracking-row TTL) rather than silencing the alarm.
+
+**Escalation.** Record the orchestration ids, the error type, the node names and the org. The platform on-call engineer triages; the owning team of the failing agent or tool fixes it; the arbiter service owner decides on any manual resubmission for an affected tenant.
+
+<a id="citadel-supervisor-watchdog-errors"></a>
+## citadel-supervisor-watchdog-errors
+
+**Symptom.** The supervisor watchdog Lambda, which runs every 5 minutes, errored at least once in a period. A sweep ran, or part of it did: the handler finishes every row it can and re-raises at the end when any row failed, so some stuck orchestrations may not have been failed yet. Every write is conditional, so the next sweep is safe.
+
+**First checks.**
+
+1. Run the shared Lambda error query against `OrchestrationWatchdogFunction`'s log group; the message is `supervisor watchdog: N row(s) failed` followed by a stack trace per row.
+2. Check the EventBridge rule `citadel-supervisor-watchdog-<env>` is enabled.
+3. A `put_events` failure means the orchestration was failed but its caller was not told; the row has `stalledAt` and `error`.
+
+**Likely causes.**
+
+- IAM drift removed the watchdog's grants on the worker-state or orchestration table, or on the event bus.
+- DynamoDB throttling or a scan that outgrew the Lambda timeout.
+- `WATCHDOG_TRACKING_TABLE`, `WATCHDOG_ORCHESTRATION_TABLE` or `EVENT_BUS_NAME` missing from the function environment after a deploy.
+
+**Remediation.**
+
+1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
+2. If the scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded.
+3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
+
+**Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
 
 <a id="citadel-supervisor-errors"></a>
 ## citadel-supervisor-errors

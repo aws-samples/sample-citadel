@@ -487,6 +487,11 @@ export class ArbiterStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // CIT-563: tracking rows are stamped with `ttl` (createdAt + 7 days) by
+      // the supervisor (create_workflow_tracking_record). Without it a row
+      // whose worker message dead-lettered stayed here for ever. Rows written
+      // before this change have no `ttl` and are not aged by it.
+      timeToLiveAttribute: "ttl",
     });
 
     // Shared layer for arbiter root packages so all arbiter PythonFunctions
@@ -2744,6 +2749,159 @@ export class ArbiterStack extends cdk.Stack {
       );
       operationalAlarms.push(workflowTimeoutWatchdogErrorAlarm);
     }
+
+    // --- Supervisor watchdog (CIT-563) ---
+    // A worker message that dead-letters, or a task.completion that never
+    // arrives, leaves a WORKER_STATE_TABLE tracking row open for ever and the
+    // orchestration never answers its caller. An orchestration parked
+    // `awaiting_approval` (APPROVAL_GATE_ENABLED=true) has no expiry either:
+    // the approval-timeout watchdog only scans the executions table. This
+    // scheduled sweep (arbiter/supervisorWatchdog/index.py) fails both kinds
+    // after a bounded wait, tells the caller through a failed task.response,
+    // and emits Citadel/Arbiter StalledOrchestrations for the alarm below.
+    // Resuming a parked orchestration stays CIT-032.
+    //
+    // Least privilege, per call the code makes:
+    //   * worker-state table: Scan (find stale open rows) and DeleteItem
+    //     (drop a row once its orchestration is failed or gone). Never
+    //     PutItem/UpdateItem: the watchdog cannot mark a node complete.
+    //   * orchestration table: GetItem, Scan (parked rows), UpdateItem (the
+    //     conditional status flip).
+    //   * PutEvents on the shared bus (the failed task.response).
+    //   * PutMetricData restricted by condition to Citadel/Arbiter.
+    const supervisorStallTimeoutSeconds = "3600";
+    const supervisorWatchdogFunction = new lambda.Function(
+      this,
+      "OrchestrationWatchdogFunction",
+      {
+        runtime: PYTHON_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "index.handler",
+        code: lambda.Code.fromAsset(
+          path.join(ARBITER_ROOT, "supervisorWatchdog"),
+          { exclude: [...PYTHON_ASSET_EXCLUDES] },
+        ),
+        // `common` (tracing, pagination, reserved tracking keys) comes from
+        // the shared layer, like the other asset-based arbiter Lambdas.
+        layers: [catalogLayer],
+        timeout: cdk.Duration.minutes(2),
+        memorySize: 256,
+        environment: {
+          // Named WATCHDOG_* (not WORKER_STATE_TABLE / ORCHESTRATION_TABLE) on
+          // purpose: several arbiter-stack tests identify the Supervisor
+          // function by that env pair, which is Supervisor-only.
+          WATCHDOG_TRACKING_TABLE: workerStateTable.tableName,
+          WATCHDOG_ORCHESTRATION_TABLE: this.orchestrationTable.tableName,
+          EVENT_BUS_NAME: props.agentEventBus.eventBusName,
+          // An open tracking row older than this fails its orchestration.
+          // Above the 900 s worker ceiling plus SQS retries, far below the
+          // 7 day row TTL.
+          SUPERVISOR_STALL_TIMEOUT_SECONDS: supervisorStallTimeoutSeconds,
+          // Fallback expiry for a parked approval request with no expiresAt;
+          // same value and precedence as the approval-timeout watchdog.
+          APPROVAL_TIMEOUT_SECONDS: resolvedApprovalTimeoutSeconds,
+        },
+        deadLetterQueueEnabled: true,
+        deadLetterQueue: arbiterAsyncDlq,
+      },
+    );
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan", "dynamodb:DeleteItem"],
+        resources: [workerStateTable.tableArn],
+      }),
+    );
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
+        resources: [this.orchestrationTable.tableArn],
+      }),
+    );
+    props.agentEventBus.grantPutEventsTo(supervisorWatchdogFunction);
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Arbiter" },
+        },
+      }),
+    );
+    NagSuppressions.addResourceSuppressions(
+      supervisorWatchdogFunction.role!,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to Citadel/Arbiter, " +
+            "the only namespace the supervisor watchdog writes.",
+          appliesTo: ["Resource::*"],
+        },
+      ],
+      true,
+    );
+
+    new events.Rule(this, "SupervisorWatchdogSchedule", {
+      ruleName: `citadel-supervisor-watchdog-${props.environment}`,
+      description:
+        "Periodically fails orchestrations whose worker result never arrived and parked approvals that expired.",
+      schedule: events.Schedule.rate(cdk.Duration.minutes(5)),
+      targets: [new targets.LambdaFunction(supervisorWatchdogFunction)],
+    });
+
+    // Page on any orchestration the watchdog had to fail. Sum >= 1 over 5
+    // minutes, missing data NOT_BREACHING (the sweep emits 0 on a quiet run).
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "StalledOrchestrationsAlarm", {
+        alarmName: `citadel-stalled-orchestrations-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Arbiter",
+          metricName: "StalledOrchestrations",
+          dimensionsMap: { Component: "SupervisorWatchdog" },
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The supervisor watchdog failed at least one orchestration whose " +
+            "worker result never arrived (dead-lettered worker message or " +
+            "lost task.completion) or whose approval request expired. The " +
+            "caller was sent a failed task.response.",
+          "citadel-stalled-orchestrations",
+        ),
+      }),
+    );
+
+    // One failed sweep means stale rows are not being reaped (and a per-row
+    // error is re-raised at the end of the sweep), so threshold 1 like the
+    // workflow timeout watchdog's error alarm.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "SupervisorWatchdogErrorAlarm", {
+        alarmName: `citadel-supervisor-watchdog-errors-${props.environment}`,
+        metric: supervisorWatchdogFunction.metricErrors({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Supervisor watchdog Lambda errored; stuck orchestrations are not " +
+            "being failed",
+          "citadel-supervisor-watchdog-errors",
+        ),
+      }),
+    );
 
     // O-03: Enable X-Ray active tracing on all Lambda functions
     // O-02: Add Powertools structured logging env vars

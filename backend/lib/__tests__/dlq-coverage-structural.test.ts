@@ -294,6 +294,7 @@ const PINNED_COVERED_CONSUMERS: Record<string, readonly string[]> = {
     "DeadLetterConfig:EvalJudge3060C623->citadel-arbiter-async-dlq",
     "DeadLetterConfig:GovernanceGraphSnapshotFn8BC19523->citadel-arbiter-async-dlq",
     "DeadLetterConfig:GovernanceModeRefresherFn8358D228->citadel-arbiter-async-dlq",
+    "DeadLetterConfig:OrchestrationWatchdogFunctionB9312A7F->citadel-arbiter-async-dlq",
     "DeadLetterConfig:StepRunnerFunctionBE4DB8E6->citadel-arbiter-async-dlq",
     "DeadLetterConfig:SupervisorAgent7CBC906A->citadel-arbiter-async-dlq",
     "DeadLetterConfig:WorkflowTimeoutWatchdogFunctionE2172B89->citadel-arbiter-async-dlq",

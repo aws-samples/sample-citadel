@@ -347,6 +347,13 @@ const TARGETS: Target[] = [
     optional: new Set<string>([]),
   },
   {
+    // CIT-563: asset is arbiter/supervisorWatchdog (handler index.handler).
+    name: "OrchestrationWatchdogFunction",
+    logicalIdPrefix: "OrchestrationWatchdogFunction",
+    sources: ["supervisorWatchdog/index.py"],
+    optional: new Set<string>([]),
+  },
+  {
     name: "WorkflowTimeoutWatchdogFunction",
     logicalIdPrefix: "WorkflowTimeoutWatchdogFunction",
     // The deployed watchdog is stepRunner/timeout_watchdog.py (handler

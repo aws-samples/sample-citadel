@@ -310,7 +310,16 @@ Your goal is to behave as a highly autonomous supervisory system that can manage
 # working unchanged.
 
 
-def create_workflow_tracking_record(nodes: list[str]):
+# Lifetime of a tracking row. It is the value stamped into the row's ``ttl``
+# attribute, which the WorkerStateTable's TTL setting (arbiter-stack.ts) acts
+# on. Must stay well above the supervisor watchdog's stall window
+# (SUPERVISOR_STALL_TIMEOUT_SECONDS, default 1 h) so a stuck row is still
+# there when the sweep looks for it. A constant, not an env var, so the
+# deployment contract (env-parity test) has one fewer knob to drift.
+TRACKING_ROW_TTL_SECONDS = 7 * 24 * 60 * 60
+
+
+def create_workflow_tracking_record(nodes: list[str], orchestration_id: str | None = None):
     """Create a DynamoDB tracking item for a set of dispatched agent nodes.
 
     Reserved attribute names (finding 679abf74): the tracking item carries
@@ -326,6 +335,16 @@ def create_workflow_tracking_record(nodes: list[str]):
     this module and covered by tests here), so rejecting the collision
     outright at creation is simpler and safer than namespacing every node
     flag under a nested 'nodes' map and updating every reader.
+
+    CIT-563: the row is also stamped with ``createdAt`` (epoch seconds),
+    ``ttl`` (``createdAt`` + ``TRACKING_ROW_TTL_SECONDS``, the table's TTL
+    attribute) and, when given, ``orchestrationId``. The supervisor watchdog
+    (arbiter/supervisorWatchdog) uses them to age a row whose worker message
+    dead-lettered or whose ``task.completion`` never arrived, and to find the
+    orchestration to fail. ``createdAt``/``ttl``/``orchestrationId`` are
+    reserved node ids for the same reason as ``requestId``/``data``. The
+    completeness check in ``update_workflow_tracking`` only looks at
+    ``False`` values, so the stamps do not affect it.
     """
     collisions = RESERVED_WORKFLOW_TRACKING_KEYS.intersection(nodes)
     if collisions:
@@ -340,9 +359,14 @@ def create_workflow_tracking_record(nodes: list[str]):
     if len(nodes) == 0:
         return
 
+    created_at = int(time.time())
     item = {
         "requestId": request_id,
+        "createdAt": created_at,
+        "ttl": created_at + TRACKING_ROW_TTL_SECONDS,
     }
+    if orchestration_id:
+        item["orchestrationId"] = orchestration_id
 
     data = {}
 
@@ -1713,7 +1737,9 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
             # Other agents were dispatched: the conversation resumes when they
             # complete, and the denial is fed back to the model then.
             orchestration['pendingDenials'] = denials
-        request_id = create_workflow_tracking_record(agent_ids)
+        request_id = create_workflow_tracking_record(
+            agent_ids, orchestration_id=orchestration.get('orchestrationId'),
+        )
         orchestration["request_id"] = request_id
         print(f'Created workflow tracking with request_id: {request_id}')
     elif denials:
@@ -2194,6 +2220,19 @@ def handler(event, lambda_context):
             "orgId=%r orchestrationId=%r",
             row_org, orchestration_id,
         )
+
+        # CIT-563: the supervisor watchdog already ended this orchestration
+        # (a worker message dead-lettered or its completion never arrived and
+        # the caller was told). A completion that turns up afterwards must
+        # not resume it: that would send a second, contradictory response.
+        if orchestration.get('stalledAt') is not None:
+            logger.warning(
+                "task.completion ignored: orchestration %r was failed by the "
+                "supervisor watchdog at %s (node=%r).",
+                orchestration_id, orchestration.get('stalledAt'),
+                event['detail'].get('node'),
+            )
+            return
 
         request_id = orchestration['request_id']
         print(f"request id: {request_id}")
