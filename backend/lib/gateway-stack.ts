@@ -8,6 +8,12 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import {
+  APP_API_INVOKE_BURST_LIMIT_ENV,
+  APP_API_INVOKE_RATE_LIMIT_ENV,
+  DEFAULT_INVOKE_BURST_LIMIT,
+  DEFAULT_INVOKE_RATE_LIMIT,
+} from "../src/utils/app-api-throttle";
 
 export interface GatewayStackProps extends cdk.StackProps {
   environment: string;
@@ -27,6 +33,24 @@ export interface GatewayStackProps extends cdk.StackProps {
    * same organisation as the app.
    */
   projectsTable: dynamodb.ITable;
+  /**
+   * Steady-state requests per second allowed on `POST /invoke` of each
+   * per-app HTTP API (CIT-570). AWS WAF cannot attach to HTTP APIs, so the
+   * publish handler throttles the route when it creates the stage. Applies to
+   * apps published after the change. Default 100.
+   */
+  appApiInvokeRateLimit?: number;
+  /** Burst size for the same route; must be at least the rate. Default 200. */
+  appApiInvokeBurstLimit?: number;
+}
+
+function requirePositiveInteger(name: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(
+      `GatewayStack ${name} must be a positive integer (got ${value}).`,
+    );
+  }
+  return value;
 }
 
 export class GatewayStack extends cdk.Stack {
@@ -36,6 +60,21 @@ export class GatewayStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: GatewayStackProps) {
     super(scope, id, props);
+
+    const invokeRateLimit = requirePositiveInteger(
+      "appApiInvokeRateLimit",
+      props.appApiInvokeRateLimit ?? DEFAULT_INVOKE_RATE_LIMIT,
+    );
+    const invokeBurstLimit = requirePositiveInteger(
+      "appApiInvokeBurstLimit",
+      props.appApiInvokeBurstLimit ??
+        Math.max(DEFAULT_INVOKE_BURST_LIMIT, invokeRateLimit),
+    );
+    if (invokeBurstLimit < invokeRateLimit) {
+      throw new Error(
+        `GatewayStack appApiInvokeBurstLimit (${invokeBurstLimit}) must be at least appApiInvokeRateLimit (${invokeRateLimit}).`,
+      );
+    }
 
     const registryId = ssm.StringParameter.valueForStringParameter(
       this,
@@ -126,6 +165,9 @@ export class GatewayStack extends cdk.Stack {
         // instantiated after this stack (a construct reference would be a
         // cyclic stack dependency).
         GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+        // Route throttling for each per-app HTTP API's POST /invoke (CIT-570).
+        [APP_API_INVOKE_RATE_LIMIT_ENV]: String(invokeRateLimit),
+        [APP_API_INVOKE_BURST_LIMIT_ENV]: String(invokeBurstLimit),
       },
       timeout: cdk.Duration.seconds(120),
       logGroup: new logs.LogGroup(this, "AppPublishHandlerLogs", {
