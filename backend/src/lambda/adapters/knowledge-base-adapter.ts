@@ -45,6 +45,7 @@ import {
 } from "./errors";
 import { SdkError } from "./sdk-types";
 import { requireScopedCredentials } from "./credential-guard";
+import { readBoundaryArn } from "../../utils/permissions-boundary";
 
 const DEFAULT_EMBEDDING_MODEL = "amazon.titan-embed-text-v2:0";
 const SERVICE_ROLE_POLICY_NAME = "BedrockKnowledgeBaseAccess";
@@ -313,6 +314,18 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
     const { accountId } = await this.getAccountContext();
     const roleName = this.deriveServiceRoleName(dataStoreId);
 
+    // CIT-557: the service role is a citadel-ds-* role, so it is created with
+    // the datastore boundary, and not created at all without one.
+    let boundaryArn: string;
+    try {
+      boundaryArn = readBoundaryArn("datastore");
+    } catch (error) {
+      throw new ProvisioningError(
+        `Refusing to create Bedrock service role ${roleName}: ${(error as Error).message}`,
+        error as Error,
+      );
+    }
+
     const trustPolicy = {
       Version: "2012-10-17",
       Statement: [
@@ -329,6 +342,7 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
         new CreateRoleCommand({
           RoleName: roleName,
           AssumeRolePolicyDocument: JSON.stringify(trustPolicy),
+          PermissionsBoundary: boundaryArn,
           Tags: [
             { Key: "ManagedBy", Value: "citadel" },
             { Key: "Purpose", Value: "bedrock-knowledge-base-service-role" },

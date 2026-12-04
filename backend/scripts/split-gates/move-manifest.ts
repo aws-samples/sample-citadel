@@ -2506,6 +2506,37 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "Mutation.setOrganizationTrustedAccounts resolver on the existing " +
       "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
   },
+  // ═══════════════════════════════════════════════════════════════════════
+  // CIT-557: one permissions-boundary managed policy per minted-role family
+  // (citadel-agent-*, citadel-ds-*, citadel-int-*). They are new, stateless
+  // IAM::ManagedPolicy resources that cap roles PolicyManager creates at
+  // runtime; they grant nothing and change no existing resource. Defined in
+  // BackendStack because it deploys first, so the policies exist before the
+  // arbiter and gateway stacks mint a role that must carry one. The same
+  // commit narrows existing minting grants in place (conditioned on the
+  // boundary, rail 6 passes) and adds the boundary ARN to four functions'
+  // environments.
+  // ═══════════════════════════════════════════════════════════════════════
+  {
+    logicalId: "PermissionsBoundariesAgentRoleBoundaryCFBBD66C",
+    justification:
+      "CIT-557: permissions boundary for citadel-agent-* roles (model " +
+      "invocation, assume ds/int roles; denies iam/organizations/account).",
+  },
+  {
+    logicalId: "PermissionsBoundariesDatastoreRoleBoundary4E83B173",
+    justification:
+      "CIT-557: permissions boundary for citadel-ds-* roles (union of the " +
+      "adapters' connect policies, S3 scoped provision, KB service role; " +
+      "denies iam/organizations/account/sts).",
+  },
+  {
+    logicalId: "PermissionsBoundariesIntegrationRoleBoundaryDD9C5140",
+    justification:
+      "CIT-557: permissions boundary for citadel-int-* roles (secret, " +
+      "parameter, gateway-target and lambda reads; denies " +
+      "iam/organizations/account/sts).",
+  },
 ];
 
 /**

@@ -22,6 +22,10 @@
  * Usage:
  *   npx ts-node --project tsconfig.scripts.json scripts/resync-datastore-roles.ts \
  *     --table <datastores-table> [--dry-run] [--apply]
+ *
+ * Env: With --apply, PERMISSIONS_BOUNDARY_ARN_DATASTORE (the
+ *      citadel-boundary-ds-<environment> policy ARN): ensureRole sets it on any
+ *      role it has to create (CIT-557).
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, ScanCommand } from "@aws-sdk/lib-dynamodb";
@@ -33,6 +37,7 @@ import {
   Tag,
 } from "@aws-sdk/client-s3";
 import { PolicyManager } from "../src/utils/policy-manager";
+import { requireBoundaryEnvOrExit } from "./lib/require-boundary-env";
 import { getAdapter } from "../src/lambda/adapters/registry";
 
 // ---------------------------------------------------------------------------
@@ -344,6 +349,7 @@ export async function runResync(
 
 async function main(): Promise<void> {
   const { table, apply } = parseArgs(process.argv.slice(2));
+  requireBoundaryEnvOrExit("datastore", apply);
 
   const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
   const iam = new IAMClient({});

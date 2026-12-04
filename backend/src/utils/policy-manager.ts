@@ -12,6 +12,7 @@ import {
   DeleteRolePolicyCommand,
   DeleteRoleCommand,
   TagRoleCommand,
+  GetRoleCommand,
 } from "@aws-sdk/client-iam";
 import {
   STSClient,
@@ -29,6 +30,10 @@ import {
 import { markScopedCredentials } from "../lambda/adapters/credential-guard";
 import { assertCrossAccountExternalId } from "./trust-path";
 import type { CrossAccountTrustContext } from "./cross-account-hops";
+import {
+  boundaryFamilyForScope,
+  readBoundaryArn,
+} from "./permissions-boundary";
 
 export type PolicyScope = "datastore" | "integration" | "agent" | "eval";
 
@@ -205,6 +210,58 @@ export class PolicyManager {
     );
   }
 
+  /**
+   * The permissions boundary a new role of this scope must carry (CIT-557).
+   * Fails closed, before any IAM call: a role created without the boundary
+   * would be outside the cap, and the mint grants would refuse it anyway.
+   */
+  private static boundaryArnFor(scope: PolicyScope, roleName: string): string {
+    const family = boundaryFamilyForScope(scope);
+    if (!family) {
+      throw new PermissionError(
+        `Refusing to create ${scope} role ${roleName}: ${scope} roles have no permissions boundary`,
+      );
+    }
+    try {
+      return readBoundaryArn(family);
+    } catch (error) {
+      throw new PermissionError(
+        `Refusing to create ${scope} role ${roleName}: ${(error as Error).message}`,
+        error as Error,
+      );
+    }
+  }
+
+  /**
+   * Why was a role's policy write refused? When the role lacks the family
+   * boundary, the conditioned grant (CIT-557) refuses the write; say so, and
+   * name the script that fixes it. Best effort: a failed lookup is logged and
+   * the original refusal stands.
+   */
+  private async missingBoundaryHint(
+    roleName: string,
+    boundaryArn: string,
+  ): Promise<string> {
+    try {
+      const { Role } = await this.iamClient.send(
+        new GetRoleCommand({ RoleName: roleName }),
+      );
+      if (Role?.PermissionsBoundary?.PermissionsBoundaryArn === boundaryArn) {
+        return "";
+      }
+      return (
+        ` Role ${roleName} does not carry its permissions boundary ${boundaryArn}; ` +
+        `run backend/scripts/attach-permissions-boundaries.ts --apply to attach it.`
+      );
+    } catch (error) {
+      console.error(
+        `ensureRole: could not read ${roleName} to explain a refused policy write`,
+        error,
+      );
+      return "";
+    }
+  }
+
   async ensureRole(
     resourceId: string,
     policies: PolicyStatement[],
@@ -227,6 +284,7 @@ export class PolicyManager {
     }
 
     const roleName = PolicyManager.getRoleName(resourceId, scope);
+    const boundaryArn = PolicyManager.boundaryArnFor(scope, roleName);
 
     const callerIdentity = await this.stsClient.send(
       new GetCallerIdentityCommand({}),
@@ -383,6 +441,7 @@ export class PolicyManager {
         new CreateRoleCommand({
           RoleName: roleName,
           AssumeRolePolicyDocument: JSON.stringify(trustPolicy),
+          PermissionsBoundary: boundaryArn,
           Tags: finalTags,
         }),
       );
@@ -407,8 +466,11 @@ export class PolicyManager {
       );
     } catch (error: unknown) {
       const err = error as Error;
+      const hint = /^AccessDenied/.test(err.name)
+        ? await this.missingBoundaryHint(roleName, boundaryArn)
+        : "";
       throw new PermissionError(
-        `Failed to attach policy to role ${roleName}: ${err.message}`,
+        `Failed to attach policy to role ${roleName}: ${err.message}${hint}`,
         err,
       );
     }

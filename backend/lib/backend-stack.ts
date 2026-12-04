@@ -39,6 +39,11 @@ import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
 import { grantLiveRoleRead } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
+import {
+  PermissionsBoundaries,
+  boundaryEnvironment,
+  roleMintingStatements,
+} from "./permissions-boundaries";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -253,6 +258,33 @@ export class BackendStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
+
+    // CIT-557: one managed permissions boundary per minted-role family. This
+    // is the stack deployed first, so the policies exist before any later
+    // stack's Lambda creates a role that must carry one. Other stacks name the
+    // policies by their deterministic ARN, so they need no reference to this.
+    const permissionsBoundaries = new PermissionsBoundaries(
+      this,
+      "PermissionsBoundaries",
+      {
+        environment: props.environment,
+        account: this.account,
+        region: this.region,
+      },
+    );
+    NagSuppressions.addResourceSuppressions(
+      permissionsBoundaries,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "A permissions boundary caps a family of runtime-minted roles; it grants nothing. Its resource patterns are the widest ARN each family may ever be given (table/*, bucket/*, collection/*, role/citadel-ds-*), pinned to this account and region, and each action list is checked against the real adapter policies by src/utils/__tests__/permissions-boundary.test.ts.",
+          // Only ARNs: a bare Resource::* in a boundary still fails synth.
+          appliesTo: [{ regex: "/^Resource::arn:aws:.+\\*.*$/g" }],
+        },
+      ],
+      true,
+    );
 
     // EventBridge for agent coordination
     this.agentEventBus = new events.EventBus(this, "AgentEventBus", {
@@ -1772,6 +1804,12 @@ export class BackendStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
+          // CIT-557: PolicyManager sets this boundary on every role it mints.
+          ...boundaryEnvironment(
+            ["integration"],
+            this.account,
+            props.environment,
+          ),
           ENVIRONMENT: props.environment,
           ACCOUNT_ID: this.account,
           GATEWAY_ID_PARAM: gatewayIdParamName,
@@ -1924,21 +1962,21 @@ export class BackendStack extends cdk.Stack {
     // re-fetch the live value via the AWS SDK without a redeploy.
     oauthReturnUrlParam.grantRead(integrationResolverFunction);
 
-    // Grant IAM permissions for PolicyManager (integration scope)
-    integrationResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          "iam:CreateRole",
-          "iam:DeleteRole",
-          "iam:GetRole",
-          "iam:PutRolePolicy",
-          "iam:DeleteRolePolicy",
-          "iam:TagRole",
-        ],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-int-*`],
-      }),
-    );
+    // Grant IAM permissions for PolicyManager (integration scope). Creating a
+    // role or writing its policy needs the family's boundary (CIT-557).
+    for (const statement of roleMintingStatements({
+      family: "integration",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      integrationResolverFunction.addToRolePolicy(statement);
+    }
 
     // Grant STS permissions for PolicyManager (integration scope)
     integrationResolverFunction.addToRolePolicy(
@@ -3564,6 +3602,13 @@ export class BackendStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           DATASTORES_TABLE: dataStoresTable.tableName,
+          // CIT-557: PolicyManager and the knowledge-base adapter set this
+          // boundary on every role they mint.
+          ...boundaryEnvironment(
+            ["datastore"],
+            this.account,
+            props.environment,
+          ),
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
           // Organisation-minted STS external id (utils/external-id.ts): the
@@ -3640,23 +3685,23 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
-    // Grant IAM permissions for PolicyManager
-    dataStoreResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          "iam:CreateRole",
-          "iam:DeleteRole",
-          "iam:GetRole",
-          "iam:PutRolePolicy",
-          "iam:DeleteRolePolicy",
-          "iam:TagRole",
-          "iam:ListRoleTags",
-          "iam:PassRole",
-        ],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`],
-      }),
-    );
+    // Grant IAM permissions for PolicyManager. Creating a role or writing its
+    // policy needs the family's boundary (CIT-557).
+    for (const statement of roleMintingStatements({
+      family: "datastore",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+        "iam:ListRoleTags",
+        "iam:PassRole",
+      ],
+    })) {
+      dataStoreResolverFunction.addToRolePolicy(statement);
+    }
 
     // Grant STS permissions for PolicyManager
     dataStoreResolverFunction.addToRolePolicy(

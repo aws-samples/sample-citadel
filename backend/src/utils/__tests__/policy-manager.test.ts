@@ -52,20 +52,25 @@ describe("PolicyManager (promoted to utils)", () => {
     );
   });
 
-  test("ensureRole creates role with eval scope (CIT-102)", async () => {
+  test("ensureRole refuses the eval scope: it has no permissions boundary family (CIT-102, CIT-557)", async () => {
     iamMock.on(CreateRoleCommand).resolves({});
     iamMock.on(PutRolePolicyCommand).resolves({});
 
-    await manager.ensureRole(
-      "run-abc",
-      [{ actions: ["bedrock-agentcore:InvokeAgentRuntime"], resources: ["*"] }],
-      "123456789012",
-      "eval",
-    );
+    await expect(
+      manager.ensureRole(
+        "run-abc",
+        [
+          {
+            actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+            resources: ["*"],
+          },
+        ],
+        "123456789012",
+        "eval",
+      ),
+    ).rejects.toThrow(/eval roles have no permissions boundary/);
 
-    const createCalls = iamMock.commandCalls(CreateRoleCommand);
-    expect(createCalls).toHaveLength(1);
-    expect(createCalls[0].args[0].input.RoleName).toBe("citadel-eval-run-abc");
+    expect(iamMock.commandCalls(CreateRoleCommand)).toHaveLength(0);
   });
 
   test("ensureRole creates role with agent scope", async () => {
