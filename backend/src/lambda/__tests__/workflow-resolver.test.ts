@@ -3074,4 +3074,234 @@ describe("workflow-resolver", () => {
       });
     });
   });
+
+  // ─── updateWorkflow on a PUBLISHED workflow (CIT-588) ─────────────
+
+  describe("updateWorkflow on a PUBLISHED workflow", () => {
+    const publishedDef = JSON.stringify({
+      version: "1.0.0",
+      nodes: [{ id: "n1", agentId: "agent-1", type: "agent" }],
+      edges: [],
+    });
+    const editedDef = {
+      version: "1.0.0",
+      nodes: [
+        { id: "n1", agentId: "agent-1", type: "agent" },
+        { id: "n2", agentId: "agent-2", type: "agent" },
+      ],
+      edges: [{ id: "e1", source: "n1", target: "n2" }],
+    };
+
+    let workflowRow: Record<string, unknown>;
+    let appRow: Record<string, unknown> | undefined;
+    let appReadError: Error | undefined;
+
+    function seed(
+      extra: Record<string, unknown> = {},
+      app?: Record<string, unknown>,
+    ) {
+      workflowRow = {
+        workflowId: "wf-1",
+        orgId: "org-1",
+        status: "PUBLISHED",
+        version: 4,
+        definition: publishedDef,
+        updatedAt: "2024-01-01T00:00:00Z",
+        createdBy: "user-123",
+        ...extra,
+      };
+      appRow = app ? { appId: "app-1", orgId: "org-1", ...app } : undefined;
+    }
+
+    function update(input: Record<string, unknown>) {
+      return invoke(
+        makeEvent("updateWorkflow", {
+          input: { workflowId: "wf-1", version: 4, ...input },
+        }),
+      );
+    }
+
+    function updateInput() {
+      return ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+    }
+
+    beforeEach(() => {
+      appReadError = undefined;
+      ddbMock.on(GetCommand).callsFake((input) => {
+        if ("workflowId" in input.Key) return { Item: workflowRow };
+        if (appReadError) throw appReadError;
+        return appRow ? { Item: appRow } : {};
+      });
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "DRAFT",
+          version: 5,
+        },
+      });
+    });
+
+    test("a definition change resets the workflow to DRAFT in the same conditional write", async () => {
+      seed();
+
+      await expect(update({ definition: editedDef })).resolves.toMatchObject({
+        status: "DRAFT",
+      });
+
+      const input = updateInput();
+      expect(input.UpdateExpression).toContain("#status = :draftStatus");
+      expect(input.ExpressionAttributeNames).toMatchObject({
+        "#status": "status",
+      });
+      expect(input.ExpressionAttributeValues).toMatchObject({
+        ":draftStatus": "DRAFT",
+        ":currentVersion": 4,
+        ":nextVersion": 5,
+      });
+      expect(input.ConditionExpression).toBe("version = :currentVersion");
+    });
+
+    test("the reset emits workflow.unpublished next to workflow.updated", async () => {
+      seed();
+
+      await update({ definition: editedDef });
+
+      const types = ebMock
+        .commandCalls(PutEventsCommand)
+        .map((c) => c.args[0].input.Entries![0].DetailType);
+      expect(types).toEqual(["workflow.updated", "workflow.unpublished"]);
+    });
+
+    test("the reset writes a workflow-unpublish ledger row after the status write", async () => {
+      seed();
+      mockWriteAuditRow.mockImplementation(async () => {
+        expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(1);
+        return "finding-1";
+      });
+
+      await update({ definition: editedDef });
+
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      expect(mockWriteAuditRow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: "workflow-unpublish",
+          decision: "permit",
+          targetAgent: "wf-1",
+          orgId: "org-1",
+          decidedBy: "user-123",
+          workflowId: "wf-1",
+          reason: expect.stringMatching(/reset to DRAFT.*definition changed/i),
+        }),
+      );
+    });
+
+    test("fails the mutation, with the ledger error, when the ledger write fails (fail-closed)", async () => {
+      seed();
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(update({ definition: editedDef })).rejects.toThrow(
+        /ledger down/,
+      );
+    });
+
+    test("an invalid definition is still refused before any write", async () => {
+      seed();
+
+      await expect(
+        update({ definition: { version: "1.0.0", nodes: "nope" } }),
+      ).rejects.toThrow(/Invalid workflow definition/);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("refuses a definition change while the workflow is bound to a PUBLISHED app, and names the app", async () => {
+      seed({ appId: "app-1" }, { status: "PUBLISHED" });
+
+      await expect(update({ definition: editedDef })).rejects.toThrow(
+        /bound to app app-1.*PUBLISHED/s,
+      );
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("the refusal tells the caller how to proceed", async () => {
+      seed({ appId: "app-1" }, { status: "PUBLISHED" });
+
+      await expect(update({ definition: editedDef })).rejects.toThrow(
+        /unpublish the app first/i,
+      );
+    });
+
+    test("reads the app row with a consistent read", async () => {
+      seed({ appId: "app-1" }, { status: "DRAFT" });
+
+      await update({ definition: editedDef });
+
+      const reads = ddbMock
+        .commandCalls(GetCommand)
+        .filter((c) => "appId" in c.args[0].input.Key);
+      expect(reads).toHaveLength(1);
+      expect(reads[0].args[0].input.Key).toEqual({ appId: "app-1" });
+      expect(reads[0].args[0].input.ConsistentRead).toBe(true);
+    });
+
+    test.each(["DRAFT", "PENDING_APPROVAL", "APPROVED"])(
+      "resets to DRAFT when the bound app is %s",
+      async (appStatus) => {
+        seed({ appId: "app-1" }, { status: appStatus });
+
+        await expect(update({ definition: editedDef })).resolves.toMatchObject({
+          status: "DRAFT",
+        });
+        expect(updateInput().ExpressionAttributeValues).toMatchObject({
+          ":draftStatus": "DRAFT",
+        });
+      },
+    );
+
+    test("fails closed when the app read fails", async () => {
+      seed({ appId: "app-1" });
+      appReadError = new Error("ddb unavailable");
+
+      await expect(update({ definition: editedDef })).rejects.toThrow(
+        "ddb unavailable",
+      );
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    });
+
+    test("an identical definition does not reset a PUBLISHED workflow", async () => {
+      seed();
+
+      await update({ definition: JSON.parse(publishedDef), name: "Renamed" });
+
+      expect(updateInput().UpdateExpression).not.toContain("#status");
+      expect(updateInput().ExpressionAttributeValues).not.toHaveProperty(
+        ":draftStatus",
+      );
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("a name-only change leaves a PUBLISHED workflow PUBLISHED", async () => {
+      seed();
+
+      await update({ name: "Renamed" });
+
+      expect(updateInput().UpdateExpression).not.toContain("#status");
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+      const types = ebMock
+        .commandCalls(PutEventsCommand)
+        .map((c) => c.args[0].input.Entries![0].DetailType);
+      expect(types).toEqual(["workflow.updated"]);
+    });
+
+    test("a definition change on a DRAFT workflow writes no status and no ledger row", async () => {
+      seed({ status: "DRAFT" });
+
+      await update({ definition: editedDef });
+
+      expect(updateInput().UpdateExpression).not.toContain("#status");
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+  });
 });

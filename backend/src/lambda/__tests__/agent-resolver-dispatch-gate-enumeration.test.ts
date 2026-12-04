@@ -43,7 +43,7 @@ const GATED_OPS: Record<string, { fn: string; gate: string }> = {
   },
   updateAgentStatus: {
     fn: "updateAgentStatus",
-    gate: "fail-closed project-org reconciliation before write",
+    gate: "role gate (conversation kind) and fail-closed project-org reconciliation before write",
   },
 };
 
@@ -176,5 +176,27 @@ describe("agent-resolver — dispatch enumeration completeness", () => {
     expect(Math.min(...orgDerivations.map((c) => c.start))).toBeLessThan(
       Math.min(...puts.map((p) => p.start)),
     );
+  });
+
+  test("updateAgentStatus runs the role gate with the conversation kind before any read or write (CIT-584)", () => {
+    const body = functionBody(findTopLevelFunction(sf, "updateAgentStatus"));
+    const gates = collectCalls(body, sf).filter(
+      (c) => c.callee === "assertWriteAllowed",
+    );
+    expect(gates).toHaveLength(1);
+    expect(gates[0].node.arguments[0].getText(sf)).toBe('"conversation"');
+    const sends = collectCalls(body, sf).filter((c) =>
+      c.callee.endsWith(".send"),
+    );
+    expect(sends.length).toBeGreaterThanOrEqual(1);
+    const firstSend = Math.min(...sends.map((c) => c.start));
+    expect(gates[0].start).toBeLessThan(firstSend);
+  });
+
+  test("getAgentStatus is a read and does not call the role gate", () => {
+    const body = functionBody(findTopLevelFunction(sf, "getAgentStatus"));
+    expect(
+      collectCalls(body, sf).some((c) => c.callee === "assertWriteAllowed"),
+    ).toBe(false);
   });
 });

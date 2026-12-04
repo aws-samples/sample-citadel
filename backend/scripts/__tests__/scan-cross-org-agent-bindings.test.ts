@@ -190,6 +190,11 @@ describe("classifyBindings", () => {
   });
 });
 
+const directory = (live: string[], deletedNames: string[] = []) => ({
+  live: live.map((name) => ({ orgId: `u-${name}`, name })),
+  deletedNames,
+});
+
 describe("classifyBindings: organisation ids that differ by case", () => {
   const records = [
     app("app1", "default", [{ agentId: "ag1" }]),
@@ -197,7 +202,7 @@ describe("classifyBindings: organisation ids that differ by case", () => {
   ];
 
   it("passes the four-app shape when the live organisations prove one org", () => {
-    const r = classifyBindings(records, new Map(), ["Default"]);
+    const r = classifyBindings(records, new Map(), directory(["Default"]));
     expect(r.counts.ok).toBe(1);
     expect(r.findings).toEqual([]);
   });
@@ -206,13 +211,26 @@ describe("classifyBindings: organisation ids that differ by case", () => {
     const r = classifyBindings(
       [app("app1", "default", [{ agentId: "legacy1" }])],
       new Map([["legacy1", "Default"]]),
-      ["Default"],
+      directory(["Default"]),
     );
     expect(r.counts.ok).toBe(1);
   });
 
   it("reports cross-org when the live organisations hold both spellings", () => {
-    const r = classifyBindings(records, new Map(), ["Default", "default"]);
+    const r = classifyBindings(
+      records,
+      new Map(),
+      directory(["Default", "default"]),
+    );
+    expect(r.counts["cross-org"]).toBe(1);
+  });
+
+  it("reports cross-org when the agent org is a deleted organisation's name (CIT-589)", () => {
+    const r = classifyBindings(
+      records,
+      new Map(),
+      directory(["default"], ["Default"]),
+    );
     expect(r.counts["cross-org"]).toBe(1);
   });
 
@@ -309,7 +327,7 @@ describe("runScanCrossOrgAgentBindings", () => {
 
   it("loads the live organisations once and applies them to the classification", async () => {
     const log = jest.spyOn(console, "log").mockImplementation(() => undefined);
-    const loadOrgNames = jest.fn(async () => ["Default"]);
+    const loadOrgDirectory = jest.fn(async () => directory(["Default"]));
     const result = await runScanCrossOrgAgentBindings(
       {
         registryId: "reg1",
@@ -326,12 +344,12 @@ describe("runScanCrossOrgAgentBindings", () => {
           errors: 0,
         }),
         loadLegacyOrgs: async () => new Map(),
-        loadOrgNames,
+        loadOrgDirectory,
       },
     );
     log.mockRestore();
 
-    expect(loadOrgNames).toHaveBeenCalledTimes(1);
+    expect(loadOrgDirectory).toHaveBeenCalledTimes(1);
     expect(result.counts.ok).toBe(1);
   });
 
