@@ -4,8 +4,10 @@
 import {
   RUN_INPUT_PREFIX,
   WORKFLOW_AUTOSAVE_PREFIX,
+  WORKFLOW_OFFLINE_PREFIX,
   runInputStorageKey,
   workflowAutosaveStorageKey,
+  workflowOfflineStorageKey,
   clearSignedOutUserStorage,
 } from '../userScopedStorage';
 
@@ -55,5 +57,40 @@ describe('userScopedStorage', () => {
   it('prefix constants match the key builders', () => {
     expect(runInputStorageKey('u', 'w').startsWith(RUN_INPUT_PREFIX)).toBe(true);
     expect(workflowAutosaveStorageKey('u').startsWith(WORKFLOW_AUTOSAVE_PREFIX)).toBe(true);
+  });
+
+  // CIT-590: useWorkflowPersistence's offline fallback is keyed by workflowId
+  // alone and replays on the next `online` event. If sign-out leaves it behind,
+  // the next user on this browser replays the previous user's draft.
+  describe('offline workflow cache (CIT-590)', () => {
+    it('builds the offline key from the workflow id under the offline prefix', () => {
+      expect(workflowOfflineStorageKey('wf-1')).toBe('workflow-wf-1');
+      expect(workflowOfflineStorageKey('wf-1').startsWith(WORKFLOW_OFFLINE_PREFIX)).toBe(true);
+    });
+
+    it('clearSignedOutUserStorage removes every offline workflow draft', () => {
+      localStorage.setItem(
+        workflowOfflineStorageKey('wf-1'),
+        JSON.stringify({ workflowId: 'wf-1', version: 3, definition: '{"nodes":["secret"]}' })
+      );
+      localStorage.setItem(workflowOfflineStorageKey('wf-2'), '{"workflowId":"wf-2"}');
+      localStorage.setItem('unrelated-key', 'keep-me');
+
+      clearSignedOutUserStorage();
+
+      expect(localStorage.getItem(workflowOfflineStorageKey('wf-1'))).toBeNull();
+      expect(localStorage.getItem(workflowOfflineStorageKey('wf-2'))).toBeNull();
+      expect(localStorage.getItem('unrelated-key')).toBe('keep-me');
+    });
+
+    it('does not remove keys that merely contain "workflow" without the prefix', () => {
+      localStorage.setItem('my-workflow-prefs', 'keep-me');
+      localStorage.setItem('workflows-view', 'keep-me-too');
+
+      clearSignedOutUserStorage();
+
+      expect(localStorage.getItem('my-workflow-prefs')).toBe('keep-me');
+      expect(localStorage.getItem('workflows-view')).toBe('keep-me-too');
+    });
   });
 });
