@@ -103,7 +103,7 @@ The engine constructs only three:
 - DENY at `arbiter/governance/engine.py:148-155`, in each unconfirmed-state branch, and in `_constitutional_review` (`arbiter/governance/engine.py:755-766`).
 - ESCALATE only at `arbiter/governance/engine.py:413-422`, in Deferred Authority.
 
-`ArbitrationDecision.HALT` and `ArbitrationDecision.REQUIRE_APPROVAL` are not constructed anywhere in `arbiter/governance/engine.py`. They reach a finding only through a case-law `resolution`, which the loader accepts for any enum value (`arbiter/governance/hierarchy.py:337-345`). Consumers handle them: the supervisor treats ESCALATE and `ArbitrationDecision.HALT` alike (`arbiter/supervisor/index.py:1322-1324`), and the worker tool hook handles `REQUIRE_APPROVAL` (`arbiter/workerWrapper/governance_tool_hook.py:325-337`).
+`ArbitrationDecision.HALT` and `ArbitrationDecision.REQUIRE_APPROVAL` are not constructed anywhere in `arbiter/governance/engine.py`. They reach an engine finding only through a case-law `resolution`, which the loader accepts for any enum value (`arbiter/governance/hierarchy.py:337-345`). `REQUIRE_APPROVAL` also reaches a worker finding through an approval policy (section 9). Consumers handle them: the supervisor treats ESCALATE and `ArbitrationDecision.HALT` alike (`arbiter/supervisor/index.py:1322-1324`), and the worker tool hook handles `REQUIRE_APPROVAL` (`arbiter/workerWrapper/governance_tool_hook.py:328-457`).
 
 ## 5. Enforcement modes and grandfathering
 
@@ -222,3 +222,96 @@ Cedar fits two parts of the model: `covers()` (`arbiter/governance/models.py:64-
 - **Enforcement modes.** The mode changes what the caller does with the same decision (`arbiter/supervisor/index.py:1304-1324`), and it is resolved from SSM with a fail-closed fallback (`arbiter/governance/hierarchy.py:501-599`).
 - **Reason strings.** The ledger records reason strings such as `scope_match:<unit_id>` and `constitutional_review:<layer>:invariant_violated:<field>` (`arbiter/governance/engine.py:179`, `arbiter/governance/engine.py:760-763`). Cedar diagnostics report policy ids, not these strings.
 - **Credential-scrubbed subprocess.** The gate runs in a subprocess without AWS credentials and reads a snapshot file the parent wrote (`arbiter/workerWrapper/constitution_gate.py:22-29`). A Cedar evaluator would need the same snapshot plumbing and a second runtime in the worker bundle.
+
+## 9. Approval policies (tool-call gate)
+
+Approval policies let an organisation say which tool calls need a human, which are pre-approved and which are refused, per agent, tool and risk class. They are a separate layer from sections 1 to 8: the engine, the constitutional layers and case law are not involved, and a policy never changes an engine decision. Policies are rows in a new DynamoDB table, `citadel-approval-policies-{env}`, keyed by `orgId` and `policyId`. The worker evaluates them on each tool call inside the agent subprocess (`arbiter/workerWrapper/approval_policy_gate.py:126-331`).
+
+The phase is off until the worker function has `APPROVAL_POLICIES_TABLE` set. CDK sets it on the worker and on no other function (`backend/lib/arbiter-stack.ts:1205`). Unset, the parent writes no policy data to the snapshot, sets no flag for the child, and the child builds no gate, so a tool call behaves exactly as it did before the feature (`arbiter/workerWrapper/constitution_gate.py:152-161`, `arbiter/workerWrapper/agent_runner.py:752-773`).
+
+### 9.1 Policy shape
+
+| Field                | Values                                               | Notes                                                                                                                                                    |
+| -------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `orgId`, `policyId`  | strings                                              | Table key. `policyId` matches `[A-Za-z0-9_.:-]{1,128}`.                                                                                                  |
+| `version`            | integer, at least 1                                  | Optimistic-lock counter; the finding records it.                                                                                                         |
+| `enabled`            | boolean                                              | A disabled row is ignored.                                                                                                                               |
+| `priority`           | integer 0 to 1000                                    | Lower runs first among equally specific rows. Default 500.                                                                                               |
+| `selector.agentId`   | exact id or `*`                                      | Exact match.                                                                                                                                             |
+| `selector.toolName`  | exact name, trailing glob such as `aws_s3_*`, or `*` | No regular expressions. Case and `-` versus `_` are folded on both sides (`arbiter/governance/approval_policy.py:135-137`).                              |
+| `selector.riskClass` | `low`, `medium`, `high`, `critical`, or `*`          | Resolved from the interim map in 9.6.                                                                                                                    |
+| `selector.argMatch`  | up to 5 entries of `{path, op, value}`               | `path` is dotted and at most 3 deep. `op` is `eq`, `in`, `prefix` or `exists`. All entries must match (`arbiter/governance/approval_policy.py:280-318`). |
+| `action`             | `require_approval`, `auto_approve`, `deny`           | Required. There is no default, so a damaged row cannot become an approval.                                                                               |
+| `cache`              | `call` (default) or `execution`                      | See 9.5.                                                                                                                                                 |
+| `timeoutSeconds`     | 60 to 604800, optional                               | Becomes `expiresAt` on the approval request.                                                                                                             |
+| `approverRole`       | `architect` (default) or `admin`                     | Stamped on the approval request.                                                                                                                         |
+
+An organisation default is a row whose selector is all wildcards. There is no platform-wide layer. A row that fails validation is dropped and counted in the log, and contributes nothing (`arbiter/governance/approval_policy.py:326-425`).
+
+### 9.2 Evaluation order
+
+`evaluate_approval_policy` is pure and does not depend on the order of its input (`arbiter/governance/approval_policy.py:550-580`):
+
+1. Keep enabled rows of the caller's organisation whose selector matches the call.
+2. The most specific selector wins. Specificity compares, in this order: the tool (exact, then a glob by prefix length, then `*`), an exact agent, a risk class, and the number of `argMatch` entries (`arbiter/governance/approval_policy.py:523-538`). So an exact agent with an exact tool beats an exact tool, which beats a glob, which beats a risk class, which beats the all-wildcard default.
+3. Among equally specific rows, the lower `priority` number wins, then `deny` over `require_approval` over `auto_approve`, then the lexicographically smaller `policyId` (`arbiter/governance/approval_policy.py:77`, `arbiter/governance/approval_policy.py:541-547`).
+4. No match returns `none`. The gate then writes no finding and does nothing.
+
+### 9.3 Where it runs
+
+The policy phase sits inside the REQUIRE_APPROVAL phase of the composed tool hook, after the deny-list and before everything else (`arbiter/workerWrapper/tool_idempotency_hook.py:717-728`, `arbiter/workerWrapper/governance_tool_hook.py:328-457`). The order for one call is:
+
+1. Deny-list (`DENIED_TOOLS`), absolute.
+2. Approval policy.
+3. Breaker pre-check, when a breaker exists.
+4. Legacy pre-grant gate (`APPROVAL_REQUIRED_TOOLS`, `docs/APPROVAL_GATING.md`), unchanged.
+5. Constitution gate.
+6. Idempotency reserve.
+
+A parked or refused call never reaches the breaker, the reserve or the tool, so it leaves no ledger row and is not counted as a tool outcome. `auto_approve` only means the policy layer has no objection: the deny-list, the breaker, the legacy pre-grant gate and the constitution still apply.
+
+The gate covers workflow-node dispatches. The supervisor task path has no node to park, no execution record and no snapshot, so it is not covered (`arbiter/workerWrapper/agent_runner.py:752-773`).
+
+### 9.4 Modes and outcomes
+
+The effective mode is `state.enforcement_mode` from the governance snapshot, the same value the constitution gate reads (`arbiter/workerWrapper/approval_policy_gate.py:199-216`). Mode changes what is enforced, never what is evaluated: every matched policy writes a `worker-tool-policy` finding in every mode.
+
+| Situation                                                   | `deny`                                    | `require_approval`                                               | `auto_approve`           |
+| ----------------------------------------------------------- | ----------------------------------------- | ---------------------------------------------------------------- | ------------------------ |
+| `strict` (or any unrecognised mode)                         | call refused                              | node parked, unless `APPROVAL_GATE_ENABLED` is off, then refused | proceeds, PERMIT finding |
+| `shadow`, `permissive`, or `ARBITER_GOVERNANCE_BYPASS=true` | proceeds, finding reason `would_deny:...` | proceeds, finding reason `would_require_approval:...`            | proceeds, PERMIT finding |
+| `eval_run_id` set, any mode                                 | call blocked, `would_deny:...`            | call blocked and not parked, `would_require_approval:...`        | proceeds                 |
+
+The worker counts `would_*` findings as the `ApprovalPolicyWouldBlock` metric when it drains the findings outbox (`arbiter/workerWrapper/constitution_gate.py:497-503`, `arbiter/workerWrapper/constitution_gate.py:520-527`). The metric is the signal to read before moving an organisation from shadow to strict. `eval_run_id` records and blocks so an eval run observes the decision without waiting for a human (`arbiter/workerWrapper/approval_policy_gate.py:250-251`). The workflow-node path does not set `CITADEL_EVAL_RUN_ID` today, so this row applies only to a dispatch that supplies one.
+
+Policy `deny` follows the mode. An organisation in `shadow` is not blocked by its own explicit `deny`.
+
+### 9.5 Park, approve and resume
+
+A parked call is reported to the parent in the subprocess result. The parent sanitises the list and emits `workflow.node.awaiting_approval` with every held call. Each call carries `policyId`, `policyVersion`, `riskClass`, `cacheScope`, `approverRole` and `timeoutSeconds` when a policy held it (`arbiter/common/approval_requests.py:82-100`). The step runner records them on the request: `metadata.approverRole` is the strictest role of the held calls, `metadata.policyId` and `metadata.riskClass` come from the first call, and `expiresAt` is the request time plus the shortest `timeoutSeconds`, which the timeout watchdog already enforces (`arbiter/stepRunner/executor.py:1098-1125`).
+
+Approving the request stores what was approved, in the same fenced write that flips the node back to pending:
+
+- `cache: call`: the call key (a hash of the tool name and the canonical arguments) under `nodeResults.<node>.toolApprovals`. Only that exact call resumes.
+- `cache: execution`: also the tool's scope key under `toolApprovalsExecution` on the execution row (`arbiter/stepRunner/executor.py:2058-2080`, `arbiter/common/approval_requests.py:71-79`). Any later call to that tool in the execution resumes, with any arguments, in any node. The approval belongs to the tool, not to the policy: a different agent's call to the same tool under another `execution` policy also resumes.
+
+At the next dispatch the parent reads both maps with a strongly consistent read and passes the keys to the child (`arbiter/workerWrapper/index.py:2297-2349`). A call whose key is present is not parked again, and the finding says `policy_approved:...`. A tool scope key counts only for a call whose current policy has `cache: execution`. An approval never overrides a `deny`, and it does not apply in an eval run.
+
+### 9.6 Risk classes (interim)
+
+No tool config or registry record carries a risk class today. The classes come from two module constants, `INTERIM_TOOL_RISK_CLASSES` (tool names and trailing globs) and `INTERIM_CATEGORY_RISK_CLASSES` (`ToolConfig.categories` strings), resolved by `resolve_risk_class` (`arbiter/governance/approval_policy.py:96-183`). A tool with no entry has no class and matches only `riskClass: '*'` rows. The worker passes no categories, so only the name map applies at the gate. These constants are a stopgap until a stored source exists, and nothing else should read them.
+
+### 9.7 Failure behaviour
+
+The gate fails closed (`arbiter/workerWrapper/approval_policy_gate.py:199-245`):
+
+- State that cannot be loaded, an evaluator error, or a call that cannot be keyed refuses the call in every mode.
+- A finding that cannot be queued refuses the call in every mode, including `auto_approve`.
+- A policy set the parent could not read, or a snapshot without one while `APPROVAL_POLICIES_TABLE` is set, refuses the call under `strict`. Under `shadow` and `permissive` it logs a warning and proceeds.
+- More than 1000 policies for one organisation is a load error, not a truncation (`arbiter/governance/approval_policy_store.py:39`).
+
+### 9.8 Limits
+
+- Policy rows are written directly for now. There is no admin API or page, and `approverRole` is recorded on the request but not yet enforced when the request is approved or denied (commit 3 of CIT-031).
+- A policy edit reaches a warm worker after the 60-second per-organisation cache expires, on the next dispatch. This includes edits that loosen a policy (`arbiter/governance/approval_policy_store.py:38`).
+- With `APPROVAL_GATE_ENABLED` off, a `require_approval` outcome is a refusal, not a park.

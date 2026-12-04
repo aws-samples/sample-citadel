@@ -17,6 +17,7 @@ import time
 
 try:
     from common.metrics_constants import (  # noqa: E402
+        METRIC_APPROVAL_POLICY_WOULD_BLOCK,
         METRIC_GOVERNANCE_OUTBOX_REJECTED,
         METRIC_NAMESPACE,
         METRIC_WORKER_STRAY_PROCESSES_KILLED,
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover — Lambda bundle path before common is 
     METRIC_NAMESPACE = 'Citadel/Workflows'  # type: ignore[assignment]
     METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'  # type: ignore[assignment]
     METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'  # type: ignore[assignment]
+    METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'  # type: ignore[assignment]
     UNIT_COUNT = 'Count'  # type: ignore[assignment]
 
 

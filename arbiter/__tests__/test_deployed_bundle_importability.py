@@ -277,7 +277,13 @@ _CASES = [
         # gate itself) so a layout regression there cannot hide.
         "import constitution_gate\n"
         "import governance.engine\n"
-        "import governance.hierarchy\n",
+        "import governance.hierarchy\n"
+        # Approval policies (CIT-031): the gate is a bundle sibling of the hook
+        # modules and imports the pure evaluator from the layer's governance
+        # package; the store is loaded lazily by the snapshot writer.
+        "import approval_policy_gate\n"
+        "import governance.approval_policy\n"
+        "import governance.approval_policy_store\n",
     ),
 ]
 

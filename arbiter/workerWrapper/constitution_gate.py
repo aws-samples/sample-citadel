@@ -70,12 +70,14 @@ from governance.ledger import LedgerWriteError, write_finding  # noqa: E402
 logger = logging.getLogger(__name__)
 
 SCOPE_WORKER_TOOL_DISPATCH = 'worker-tool-dispatch'
+SCOPE_WORKER_TOOL_POLICY = 'worker-tool-policy'
 
 # Scopes the agent subprocess may legitimately report besides the authority
 # unit ids in the parent's own governance snapshot. Literals (not imports)
 # because the sibling modules that define them import this module.
 KNOWN_CHILD_SCOPES = frozenset({
     SCOPE_WORKER_TOOL_DISPATCH,
+    SCOPE_WORKER_TOOL_POLICY,
     'worker-tool-handler',
     'worker-tool-approval',
     'tool-target-breaker',
@@ -147,6 +149,18 @@ def _tool_in_declared_scope(tool_name: str, declared: frozenset[str] | None) -> 
     return tool_name in declared or any(_fold_tool_name(d) == folded for d in declared)
 
 
+def _default_load_policies(org_id: str | None) -> list | None:
+    """The organisation's approval policies, or None when no table is set.
+
+    The env check comes first so a deployment without the table never imports
+    the store: the policy phase is skipped exactly as before the feature.
+    """
+    if not (os.environ.get('APPROVAL_POLICIES_TABLE') or '').strip():
+        return None
+    from governance.approval_policy_store import load_org_policies
+    return load_org_policies(org_id)
+
+
 def prepare_governance_snapshot(
     *,
     execution_id: str,
@@ -154,6 +168,7 @@ def prepare_governance_snapshot(
     org_id: str | None = None,
     load_state_fn: Callable[..., Any] | None = None,
     execution_lookup_fn: Callable[[str], dict | None] | None = None,
+    load_policies_fn: Callable[[str | None], list | None] | None = None,
     directory: str | None = None,
 ) -> str | None:
     """Parent side: load the gate's read-only evidence with the worker's own
@@ -165,6 +180,13 @@ def prepare_governance_snapshot(
     org override) and cutoff, so the subprocess, which holds no credentials,
     never resolves either itself. An unresolved org (``None`` or empty) is
     loaded without an org and carries the deployment values.
+
+    ``load_policies_fn(org_id)`` supplies the organisation's approval policies
+    (CIT-031): a list is stored under ``approval_policies``; ``None`` means no
+    policy table is configured and the key is left out; an exception is
+    recorded as ``approval_policies_error`` so the child can tell "unreadable"
+    from "not configured", and does not fail the snapshot (the constitution
+    gate needs its evidence regardless).
 
     Returns the file path, or None when any read fails (logged). None leaves
     the subprocess to read live, which fails closed if it lacks access.
@@ -186,7 +208,20 @@ def prepare_governance_snapshot(
         prefix='citadel-governance-', suffix='.pkl', dir=directory,
     )
     try:
-        payload = pickle.dumps({'state': state, 'execution': item, 'org_id': org_id or None})
+        snapshot: dict[str, Any] = {
+            'state': state, 'execution': item, 'org_id': org_id or None,
+        }
+        try:
+            policies = (load_policies_fn or _default_load_policies)(org_id or None)
+            if policies is not None:
+                snapshot['approval_policies'] = policies
+        except Exception:  # noqa: BLE001 — recorded for the child, never fails the snapshot
+            logger.error(
+                'approval policies unavailable for execution=%s org=%s', execution_id, org_id,
+                exc_info=True,
+            )
+            snapshot['approval_policies_error'] = True
+        payload = pickle.dumps(snapshot)
         with os.fdopen(fd, 'wb') as fh:
             fh.write(payload)
     except Exception:  # noqa: BLE001
@@ -290,6 +325,7 @@ class OutboxDrainResult:
     failed: int = 0
     permit_failures: list[str] = dataclasses.field(default_factory=list)
     rejected: int = 0
+    policy_would_block: int = 0
 
 
 @dataclass(frozen=True)
@@ -459,6 +495,12 @@ def drain_findings_outbox(
         try:
             writer(finding)
             result.written += 1
+            if (
+                finding.scope_evaluated == SCOPE_WORKER_TOOL_POLICY
+                and isinstance(finding.reason, str)
+                and finding.reason.startswith('would_')
+            ):
+                result.policy_would_block += 1
         except Exception as exc:  # noqa: BLE001 — keep draining the rest
             result.failed += 1
             logger.error(
@@ -477,6 +519,12 @@ def drain_findings_outbox(
             emit_count(METRIC_GOVERNANCE_OUTBOX_REJECTED, result.rejected)
         except Exception:  # noqa: BLE001 — telemetry never alters the drain outcome
             logger.warning('GovernanceOutboxRejected metric emit failed', exc_info=True)
+    if result.policy_would_block:
+        try:
+            from emf_metrics import METRIC_APPROVAL_POLICY_WOULD_BLOCK, emit_count
+            emit_count(METRIC_APPROVAL_POLICY_WOULD_BLOCK, result.policy_would_block)
+        except Exception:  # noqa: BLE001 — telemetry never alters the drain outcome
+            logger.warning('ApprovalPolicyWouldBlock metric emit failed', exc_info=True)
     logger.info(
         'findings outbox drained written=%d failed=%d rejected=%d',
         result.written, result.failed, result.rejected,

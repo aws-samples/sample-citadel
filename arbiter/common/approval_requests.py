@@ -6,6 +6,7 @@ execution row.  No AWS calls — all I/O is the caller's responsibility.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from datetime import datetime, timezone
@@ -38,6 +39,18 @@ influenced subprocess and an EventBridge hop, so it is bounded)."""
 MAX_TOOL_APPROVALS = 200
 """Most approved call keys one node hands to a re-dispatch."""
 
+EXECUTION_TOOL_APPROVALS_ATTR = 'toolApprovalsExecution'
+"""Execution-level map of ``tool_scope_key`` -> decision metadata, written when
+an approval policy with ``cache: execution`` is approved.  It covers the tool,
+with any arguments, in any node of this execution."""
+
+MIN_TIMEOUT_SECONDS = 60
+MAX_TIMEOUT_SECONDS = 604800
+_RISK_CLASSES = frozenset({'low', 'medium', 'high', 'critical'})
+_CACHE_SCOPES = frozenset({'call', 'execution'})
+_APPROVER_ROLES = ('architect', 'admin')  # weakest first
+_MAX_POLICY_ID = 128
+
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _MAX_NAME = 256
 _MAX_KEY = 512
@@ -49,6 +62,64 @@ def _is_hex64(value: object) -> bool:
 
 def _bounded_str(value: object, limit: int) -> str:
     return value[:limit] if isinstance(value, str) else ''
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def tool_scope_key(tool_name: str) -> str:
+    """Key of an execution-scope approval: "this tool, any arguments".
+
+    SHA-256 of a fixed tag and the folded tool name (case-insensitive, ``-``
+    read as ``_``, the fold the policy matcher uses).  The tag keeps it
+    disjoint from a call key, which hashes the tool name and an argument hash.
+    """
+    folded = tool_name.strip().lower().replace('-', '_') if isinstance(tool_name, str) else ''
+    return hashlib.sha256(b'tool-scope\x00' + folded.encode('utf-8')).hexdigest()
+
+
+def _policy_fields(entry: dict) -> dict:
+    """The validated approval-policy fields of one pending call (CIT-031)."""
+    out: dict = {}
+    policy_id = entry.get('policyId')
+    if isinstance(policy_id, str) and 0 < len(policy_id) <= _MAX_POLICY_ID:
+        out['policyId'] = policy_id
+    version = entry.get('policyVersion')
+    if _is_int(version) and version >= 1:
+        out['policyVersion'] = version
+    if entry.get('riskClass') in _RISK_CLASSES:
+        out['riskClass'] = entry['riskClass']
+    if entry.get('cacheScope') in _CACHE_SCOPES:
+        out['cacheScope'] = entry['cacheScope']
+    if entry.get('approverRole') in _APPROVER_ROLES:
+        out['approverRole'] = entry['approverRole']
+    timeout = entry.get('timeoutSeconds')
+    if _is_int(timeout) and MIN_TIMEOUT_SECONDS <= timeout <= MAX_TIMEOUT_SECONDS:
+        out['timeoutSeconds'] = timeout
+    return out
+
+
+def earliest_timeout_seconds(calls: object) -> int | None:
+    """Shortest ``timeoutSeconds`` among the held calls, or None when none set."""
+    if not isinstance(calls, list):
+        return None
+    timeouts = [
+        c['timeoutSeconds'] for c in calls
+        if isinstance(c, dict) and _is_int(c.get('timeoutSeconds'))
+    ]
+    return min(timeouts) if timeouts else None
+
+
+def strictest_approver_role(calls: object) -> str:
+    """The highest ``approverRole`` among the held calls (default architect)."""
+    roles = {
+        c.get('approverRole') for c in calls if isinstance(c, dict)
+    } if isinstance(calls, list) else set()
+    for role in reversed(_APPROVER_ROLES):
+        if role in roles:
+            return role
+    return _APPROVER_ROLES[0]
 
 
 def sanitize_pending_calls(raw: object) -> list[dict]:
@@ -78,6 +149,7 @@ def sanitize_pending_calls(raw: object) -> list[dict]:
             'argsHash': args_hash if _is_hex64(args_hash) else '',
             'idempotencyKey': _bounded_str(entry.get('idempotencyKey'), _MAX_KEY),
             'toolUseId': _bounded_str(entry.get('toolUseId'), _MAX_NAME),
+            **_policy_fields(entry),
         })
         if len(out) >= MAX_PENDING_CALLS:
             break

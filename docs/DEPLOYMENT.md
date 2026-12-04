@@ -335,6 +335,7 @@ data-bearing stores carry `RemovalPolicy.RETAIN` and (for DynamoDB)
 | `citadel-executions-*` | backend | RETAIN + deletionProtection | Workflow execution history. |
 | `citadel-governance-ledger-*` | arbiter | RETAIN + deletionProtection (keeps 90-day row TTL) | Accountability/audit ledger. |
 | `citadel-tool-execution-ledger-*` | arbiter | RETAIN + deletionProtection (keeps row TTL) | Live in-flight idempotency state. |
+| `citadel-approval-policies-*` | arbiter | RETAIN + deletionProtection (no TTL) | Per-organisation approval policies (CIT-031). A silent delete would turn every configured `deny` and `require_approval` into allowed. |
 | `citadel-tool-results-*` (S3) | arbiter | RETAIN (KMS key already RETAIN; 7-day object TTL kept) | Offloaded results referenced by unexpired ledger rows. |
 | `citadel-agent-releases-*`, `citadel-environment-release-pointers-*`, `citadel-environment-release-pointer-history-*`, authority/contracts/case-law/constitutional tables | backend/arbiter/governance | RETAIN + deletionProtection (already) | Release + governance state/history. |
 | **`citadel-smoke-idempotency-*`** | arbiter | **EXCLUDED — stays DESTROY** | Disposable, self-cleaning 24h-TTL smoke fixture holding no data worth recovering. Protecting it would only create an orphan that blocks a later re-add. |

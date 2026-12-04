@@ -245,6 +245,56 @@ def _awaiting_approval_result(tool_use_id: str, tool_name: str) -> dict:
     }
 
 
+def _policy_denied_result(tool_use_id: str, tool_name: str, policy_id: str) -> dict:
+    """ToolResult-shaped error dict for a call an approval policy denies.
+
+    Names the policy, never the arguments: the model reads this text.
+    """
+    return {
+        'toolUseId': tool_use_id,
+        'status': 'error',
+        'content': [
+            {'text': (
+                f"Tool '{tool_name}' was refused by an approval policy "
+                f"(policy {policy_id})."
+            )}
+        ],
+    }
+
+
+def _policy_eval_blocked_result(tool_use_id: str, tool_name: str, policy_id: str) -> dict:
+    """ToolResult-shaped error dict for a call blocked in an eval run: the
+    policy decision was recorded as a finding, the tool did not run, and the
+    run continues."""
+    return {
+        'toolUseId': tool_use_id,
+        'status': 'error',
+        'content': [
+            {'text': (
+                f"Tool '{tool_name}' was not run: approval policy {policy_id} "
+                "would not let it proceed, and this eval run records the "
+                "decision instead of executing the tool."
+            )}
+        ],
+    }
+
+
+def _policy_unavailable_result(tool_use_id: str, tool_name: str) -> dict:
+    """ToolResult-shaped error dict when the approval policies could not be
+    read or evaluated (fail-closed: a call is never run on an unknown policy
+    state)."""
+    return {
+        'toolUseId': tool_use_id,
+        'status': 'error',
+        'content': [
+            {'text': (
+                f"Tool '{tool_name}' execution refused: the approval policies "
+                "could not be read (fail-closed)."
+            )}
+        ],
+    }
+
+
 def _audit_unavailable_result(tool_use_id: str, tool_name: str) -> dict:
     """ToolResult-shaped error dict returned when the governance legibility
     write FAILED (fail-closed, decision gov-write-fail-closed).
@@ -445,6 +495,12 @@ def record_awaiting_approval(
     call_key: str = '',
     args_hash: str = '',
     tool_use_id: str = '',
+    policy_id: str = '',
+    policy_version: int = 0,
+    risk_class: str | None = None,
+    cache_scope: str = '',
+    approver_role: str = '',
+    timeout_seconds: int | None = None,
 ) -> bool:
     """Record a tool call that was held for approval (REQUIRE_APPROVAL decision).
 
@@ -454,7 +510,7 @@ def record_awaiting_approval(
     """
     if call_key and any(s.get('callKey') == call_key for s in _AWAITING_APPROVAL):
         return False
-    _AWAITING_APPROVAL.append({
+    entry: dict[str, Any] = {
         'toolName': tool_name,
         'reason': reason,
         'idempotencyKey': idempotency_key,
@@ -463,7 +519,20 @@ def record_awaiting_approval(
         'callKey': call_key,
         'argsHash': args_hash,
         'toolUseId': tool_use_id,
-    })
+    }
+    # Approval policy data (CIT-031 commit 2), only for a call a policy held.
+    if policy_id:
+        entry['policyId'] = policy_id
+        entry['policyVersion'] = policy_version
+    if risk_class:
+        entry['riskClass'] = risk_class
+    if cache_scope:
+        entry['cacheScope'] = cache_scope
+    if approver_role:
+        entry['approverRole'] = approver_role
+    if timeout_seconds:
+        entry['timeoutSeconds'] = timeout_seconds
+    _AWAITING_APPROVAL.append(entry)
     return True
 
 

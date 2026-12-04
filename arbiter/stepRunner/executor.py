@@ -13,7 +13,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from numbers import Number
 
 from decimal import Decimal
@@ -40,10 +40,14 @@ from dag import (
 from common.approval_requests import (
     AWAITING_APPROVAL,
     EXECUTION_SENTINEL,
+    EXECUTION_TOOL_APPROVALS_ATTR,
     TOOL_APPROVALS_ATTR,
     build_approval_request,
+    earliest_timeout_seconds,
     is_awaiting,
     sanitize_pending_calls,
+    strictest_approver_role,
+    tool_scope_key,
 )
 from condition import evaluate_condition, resolve_field_path, diagnose_resolution_failure
 from retry import calculate_backoff, should_retry
@@ -1091,16 +1095,31 @@ def handle_node_awaiting_approval(
         return
 
     now = _now_iso()
+    held_calls = sanitize_pending_calls(calls)
+    # Approval policy data (CIT-031 commit 2): the request expires after the
+    # shortest ``timeoutSeconds`` of the held calls (the timeout watchdog
+    # already denies on ``expiresAt``) and carries the policy id, risk class
+    # and the strictest ``approverRole`` for the inbox and the approve path.
+    timeout_seconds = earliest_timeout_seconds(held_calls)
+    expires_at = (
+        (datetime.now(timezone.utc) + timedelta(seconds=timeout_seconds)).isoformat()
+        if timeout_seconds else None
+    )
+    request_metadata = {
+        'toolName': tool_name,
+        'idempotencyKey': idempotency_key,
+        'calls': held_calls,
+        'approverRole': strictest_approver_role(held_calls),
+    }
+    for _field in ('policyId', 'riskClass'):
+        if held_calls and held_calls[0].get(_field):
+            request_metadata[_field] = held_calls[0][_field]
     approval_record = build_approval_request(
         request_type=request_type,
         reason=reason or f'Tool {tool_name} requires approval',
         requested_by='worker',
-        expires_at=None,
-        metadata={
-            'toolName': tool_name,
-            'idempotencyKey': idempotency_key,
-            'calls': sanitize_pending_calls(calls),
-        },
+        expires_at=expires_at,
+        metadata=request_metadata,
     )
 
     def _park_write() -> None:
@@ -2036,6 +2055,29 @@ def approve_execution(
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
 
+    # Execution-scope approvals (CIT-031 commit 2): a call whose policy has
+    # ``cache: execution`` also approves the tool, with any arguments, for
+    # every node of this execution.  Same fenced write.  The map is rewritten
+    # whole from the pre-read row: two approvals landing at once may lose one
+    # entry, which only means that tool asks again, never that an unapproved
+    # call runs.
+    _exec_approvals_value = None
+    _exec_calls = [c for c in _pending_calls if c.get('cacheScope') == 'execution' and c['toolName']]
+    if _exec_calls:
+        _exec_existing = _pre.get(EXECUTION_TOOL_APPROVALS_ATTR)
+        _exec_approvals_value = dict(_exec_existing) if isinstance(_exec_existing, dict) else {}
+        for _call in _exec_calls:
+            _entry = {
+                'decidedBy': decided_by,
+                'decidedAt': now,
+                'toolName': _call['toolName'],
+            }
+            if _call.get('policyId'):
+                _entry['policyId'] = _call['policyId']
+            _exec_approvals_value.setdefault(tool_scope_key(_call['toolName']), _entry)
+        _names['#toolApprovalsExecution'] = EXECUTION_TOOL_APPROVALS_ATTR
+        _tool_approvals_clause += ', #toolApprovalsExecution = :toolApprovalsExecution'
+
     # Terminal executions are absorbing: this write sets the execution status
     # to running, so it must not run against a completed/failed/cancelled row.
     _not_terminal, _not_terminal_values = _status_guard()
@@ -2054,6 +2096,8 @@ def approve_execution(
     }
     if _tool_approvals_value is not None:
         _approve_values[':toolApprovals'] = _tool_approvals_value
+    if _exec_approvals_value is not None:
+        _approve_values[':toolApprovalsExecution'] = _exec_approvals_value
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},

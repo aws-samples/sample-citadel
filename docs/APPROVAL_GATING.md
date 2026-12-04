@@ -4,6 +4,12 @@ Finding c947aa77. Implements a governance gate that **refuses** a designated
 ("gated") tool call at dispatch time unless a **valid, pre-granted, single-use
 approval** already covers it.
 
+> **Looking for pause-and-resume?** The per-organisation approval policies
+> (`APPROVAL_POLICIES_TABLE`) are a separate gate that parks a node on a tool
+> call and resumes it after a human decision. They leave this pre-grant gate
+> untouched and run before it. See
+> [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#9-approval-policies-tool-call-gate).
+
 ## ⚠️ What v1 is NOT
 
 **In-flight / mid-run approval is UNSUPPORTED.** This is **check-and-refuse**
