@@ -21,7 +21,6 @@ from hypothesis import given, settings, strategies as st
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import code_validation  # noqa: E402
 from code_validation import (  # noqa: E402
     ALLOWED_BUILTINS,
     ALLOWED_MODULES,
