@@ -2935,6 +2935,46 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    // A governance policy row failed validation (CIT-576). The loader
+    // (arbiter/governance/hierarchy.py) counts each defective row in
+    // Citadel/Workflows GovernancePolicyInvalid (Count, Dimensions: Kind and
+    // Reason): an unusable authority-unit expiry, a rule with an unknown
+    // operator, a layer without a rules attribute, an unset policy table.
+    // Under strict the row stops granting authority (a defective unit is
+    // dropped, a defective rule or an unset table denies every dispatch), so
+    // without an alarm the operator sees blocked agents and nothing that names
+    // the policy row. Reason is open-ended and a CloudWatch alarm cannot
+    // SEARCH, so the loader also emits a dimension-free total per state load;
+    // this alarm reads that one series. Same threshold shape as the neighbour
+    // above: Sum > 0 over 5 minutes, missing data NOT_BREACHING, shared
+    // `operationalAlarms` action wiring.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "GovernancePolicyInvalidAlarm", {
+        alarmName: `citadel-governance-policy-invalid-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Workflows",
+          metricName: "GovernancePolicyInvalid",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 0,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "A governance policy row failed validation (unusable authority " +
+            "unit expiry, malformed constitutional rule or case law, a " +
+            "layer without rules, or an unset policy table). Under strict " +
+            "the row grants nothing or every dispatch is refused. Find the " +
+            "row with the governance_policy_invalid log fields; see " +
+            "docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+          "citadel-governance-policy-invalid",
+        ),
+      }),
+    );
+
     // Worker agent Lambda error-rate alarm (workflow dispatch path). Mirrors
     // the Supervisor/Fabricator pattern: Errors metric, 5-minute period,
     // NOT_BREACHING, threshold 3. The worker's SQS DLQ depth is covered

@@ -95,7 +95,9 @@ def test_decimal_numbers_from_dynamodb_are_numeric() -> None:
 def test_layer_rules_blob_validation() -> None:
     assert validate_layer_rules([{"field": "x"}]) == []
     assert validate_layer_rules("[]") == []
-    assert validate_layer_rules(None) == []
+    assert _codes(validate_layer_rules(None)) == ["rules_missing"]
+    assert validate_layer_rules("[]") == []
+    assert validate_layer_rules([]) == []
     assert _codes(validate_layer_rules("{bad")) == ["rules_unparsable"]
     assert _codes(validate_layer_rules({"field": "x"})) == ["rules_not_list"]
 
@@ -202,7 +204,9 @@ def _metric_calls(cw_mock: MagicMock) -> list[dict]:
     out = []
     for call in cw_mock.put_metric_data.call_args_list:
         for md in call.kwargs["MetricData"]:
-            if md["MetricName"] == "GovernancePolicyInvalid":
+            # The dimension-free total (see _total_metric_calls) is the alarm
+            # input; this helper returns the per-(Kind, Reason) series.
+            if md["MetricName"] == "GovernancePolicyInvalid" and md["Dimensions"]:
                 out.append(
                     {
                         "namespace": call.kwargs["Namespace"],
@@ -211,6 +215,16 @@ def _metric_calls(cw_mock: MagicMock) -> list[dict]:
                     }
                 )
     return out
+
+
+def _total_metric_calls(cw_mock: MagicMock) -> list[float]:
+    """Values of the dimension-free GovernancePolicyInvalid total."""
+    return [
+        md["Value"]
+        for call in cw_mock.put_metric_data.call_args_list
+        for md in call.kwargs["MetricData"]
+        if md["MetricName"] == "GovernancePolicyInvalid" and not md["Dimensions"]
+    ]
 
 
 def test_live_shapes_load_cleanly_in_strict_without_metric(
@@ -569,3 +583,245 @@ def test_engine_fail_closed_flag_denies_only_when_validator_still_fails() -> Non
     assert deny.evaluate(_request(x=1)).decision == ArbitrationDecision.DENY
     ok = GovernanceEngine([unit], [], [], [ConstitutionalLayer("L", "global", rules=[flagged_ok])])
     assert ok.evaluate(_request(x=1)).decision == ArbitrationDecision.PERMIT
+
+
+# ---------------------------------------------------------------------------
+# CIT-576: the remaining fail-open paths (expiry, unset tables, missing rules)
+# ---------------------------------------------------------------------------
+
+_ARBITER_NAN = float("nan")
+
+
+def _unit_with_expiry(unit_id: str, expiry: Any) -> dict:
+    return {**_unit(unit_id, _GOOD_SCOPE), "expiryTimestamp": expiry}
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    [
+        "never",
+        "",
+        "2030-01-01T00:00:00Z",
+        "nan",
+        "inf",
+        float("nan"),
+        float("inf"),
+        True,
+        [1],
+    ],
+    ids=[
+        "word",
+        "empty",
+        "iso-date",
+        "nan-str",
+        "inf-str",
+        "nan",
+        "inf",
+        "bool",
+        "list",
+    ],
+)
+def test_strict_drops_unit_with_unusable_expiry_and_grants_nothing(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, expiry: Any
+) -> None:
+    state = _load(
+        monkeypatch,
+        "strict",
+        units=[
+            _unit_with_expiry("bad", expiry),
+            _unit("good", _GOOD_SCOPE, agent="other"),
+        ],
+    )
+    assert [u.unit_id for u in state.authority_units] == ["good"]
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "unit", "Reason": "expiry_not_numeric"}
+    ]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "permissive"])
+def test_non_strict_keeps_unit_with_unusable_expiry_as_never_expiring_and_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+    cw: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        state = _load(
+            monkeypatch,
+            mode,
+            units=[
+                _unit_with_expiry("bad", "never"),
+                _unit_with_expiry("nan", _ARBITER_NAN),
+            ],
+        )
+    assert sorted(u.unit_id for u in state.authority_units) == ["bad", "nan"]
+    # Unchanged behaviour outside strict: no expiry, and NaN is normalised to
+    # "no expiry" instead of a value that can never compare as expired.
+    assert [u.expiry_timestamp for u in state.authority_units] == [None, None]
+    assert any("expiry_not_numeric" in r.getMessage() for r in caplog.records)
+    assert {tuple(m["dims"].items()) for m in _metric_calls(cw)} == {
+        (("Kind", "unit"), ("Reason", "expiry_not_numeric"))
+    }
+
+
+@pytest.mark.parametrize(
+    "expiry",
+    [None, 1893456000, 1893456000.5, Decimal("1893456000"), "1893456000"],
+    ids=["none", "int", "float", "decimal", "numeric-string"],
+)
+def test_strict_keeps_unit_with_usable_expiry_without_metric(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, expiry: Any
+) -> None:
+    state = _load(monkeypatch, "strict", units=[_unit_with_expiry("ok", expiry)])
+    assert [u.unit_id for u in state.authority_units] == ["ok"]
+    expected = None if expiry is None else float(expiry)
+    assert state.authority_units[0].expiry_timestamp == expected
+    assert _metric_calls(cw) == []
+
+
+def test_strict_expired_numeric_unit_still_loads_and_is_invalid_not_dropped(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(monkeypatch, "strict", units=[_unit_with_expiry("old", 1)])
+    assert [u.unit_id for u in state.authority_units] == ["old"]
+    assert state.authority_units[0].is_valid() is False
+
+
+_TABLE_ENV_VARS = sorted(_ENV)
+
+
+@pytest.mark.parametrize("env_var", _TABLE_ENV_VARS)
+def test_strict_unset_policy_table_refuses_every_dispatch_naming_the_table(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, env_var: str
+) -> None:
+    for k, v in _ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv(env_var)
+    tables = {
+        _ENV["AUTHORITY_UNITS_TABLE"]: [],
+        _ENV["CONSTITUTIONAL_LAYERS_TABLE"]: [],
+    }
+    monkeypatch.setattr(
+        hierarchy.boto3, "resource", lambda *_a, **_k: _Resource(tables)
+    )
+    monkeypatch.setattr(
+        hierarchy, "_resolve_enforcement_mode", lambda force_reload=False: "strict"
+    )
+    monkeypatch.setattr(
+        hierarchy, "_resolve_effective_at", lambda force_reload=False: None
+    )
+    state = load_governance_state(force_reload=True)
+
+    finding = _permit_engine(state).evaluate(_request())
+
+    assert finding.decision == ArbitrationDecision.DENY
+    assert f"policy_table_unset:{env_var}" in finding.reason
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "table", "Reason": "table_unset"}
+    ]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "permissive"])
+def test_non_strict_unset_policy_table_keeps_loading_empty_and_reports_it(
+    monkeypatch: pytest.MonkeyPatch,
+    cw: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+) -> None:
+    for k, v in _ENV.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("CONSTITUTIONAL_LAYERS_TABLE")
+    monkeypatch.setattr(hierarchy.boto3, "resource", lambda *_a, **_k: _Resource({}))
+    monkeypatch.setattr(
+        hierarchy, "_resolve_enforcement_mode", lambda force_reload=False: mode
+    )
+    monkeypatch.setattr(
+        hierarchy, "_resolve_effective_at", lambda force_reload=False: None
+    )
+    with caplog.at_level(logging.WARNING, logger=hierarchy.logger.name):
+        state = load_governance_state(force_reload=True)
+
+    assert state.constitutional_layers == []
+    assert (
+        _permit_engine(state).evaluate(_request()).decision
+        == ArbitrationDecision.PERMIT
+    )
+    assert any("CONSTITUTIONAL_LAYERS_TABLE" in r.getMessage() for r in caplog.records)
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "table", "Reason": "table_unset"}
+    ]
+
+
+def test_strict_all_policy_tables_set_adds_no_refusal_layer(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(monkeypatch, "strict", layers=[_layer([])])
+    assert [layer.layer_id for layer in state.constitutional_layers] == ["L1"]
+    assert _metric_calls(cw) == []
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"layerId": "L1", "layerType": "global", "appliesTo": []},
+        {"layerId": "L1", "layerType": "global", "appliesTo": [], "rules": None},
+    ],
+    ids=["attribute-absent", "attribute-null"],
+)
+def test_strict_layer_without_rules_attribute_denies(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, row: dict
+) -> None:
+    state = _load(monkeypatch, "strict", layers=[row])
+    finding = _permit_engine(state).evaluate(_request())
+    assert finding.decision == ArbitrationDecision.DENY
+    assert "constitutional_review:L1" in finding.reason
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "rule", "Reason": "rules_missing"}
+    ]
+
+
+@pytest.mark.parametrize("mode", ["shadow", "permissive"])
+def test_non_strict_layer_without_rules_attribute_passes_and_reports_it(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock, mode: str
+) -> None:
+    row = {"layerId": "L1", "layerType": "global", "appliesTo": []}
+    state = _load(monkeypatch, mode, layers=[row])
+    assert (
+        _permit_engine(state).evaluate(_request()).decision
+        == ArbitrationDecision.PERMIT
+    )
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "rule", "Reason": "rules_missing"}
+    ]
+
+
+def test_strict_layer_with_explicit_empty_rules_is_valid_and_silent(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    state = _load(monkeypatch, "strict", layers=[_layer([])])
+    assert (
+        _permit_engine(state).evaluate(_request()).decision
+        == ArbitrationDecision.PERMIT
+    )
+    assert _metric_calls(cw) == []
+
+
+def test_policy_invalid_total_is_one_dimension_free_series_summing_every_row(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    _load(
+        monkeypatch,
+        "shadow",
+        units=[_unit("b1", "{x"), _unit("b2", "{y"), _unit_with_expiry("b3", "never")],
+        layers=[{"layerId": "L1", "layerType": "global", "appliesTo": []}],
+    )
+    # Three unit rows and one layer: the alarm cannot enumerate Reason values,
+    # so it reads this single series.
+    assert sorted(_total_metric_calls(cw)) == [1, 3]
+
+
+def test_policy_invalid_total_is_silent_when_no_row_is_defective(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    _load(monkeypatch, "strict", units=[_unit("ok", _GOOD_SCOPE)], layers=[_layer([])])
+    assert _total_metric_calls(cw) == []

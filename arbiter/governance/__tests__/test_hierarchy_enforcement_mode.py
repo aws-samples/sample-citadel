@@ -78,14 +78,20 @@ def _enforce_calls(fake_client: MagicMock) -> list[Any]:
 
 
 def _stub_ddb_empty(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No DDB tables configured -> hierarchy loaders return empty lists fast."""
+    """All four tables configured and empty -> loaders return empty lists fast.
+
+    The variables are set (not removed) because an unset one is a policy defect
+    that emits ``GovernancePolicyInvalid`` (and refuses dispatch in strict); these
+    tests count the metric calls of the mode resolver only.
+    """
     for name in (
         "AUTHORITY_UNITS_TABLE",
         "COMPOSITION_CONTRACTS_TABLE",
         "CASE_LAW_TABLE",
         "CONSTITUTIONAL_LAYERS_TABLE",
     ):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, f"{name.lower()}-test")
+    monkeypatch.setattr(hierarchy, "_scan_table_by_env", lambda _env_var: [])
 
 
 # ---------------------------------------------------------------------------

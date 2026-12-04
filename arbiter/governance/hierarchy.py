@@ -16,9 +16,11 @@ Ported from the Agentic Fabric reference with Citadel-specific adaptations:
   ``registry_id`` ``'__ALL__'`` when no filter is supplied, because different
   callers may legitimately request different scopes of the authority graph
   and the loaders behave differently per mode (CIT-217 slice 2).
-* Missing table env vars produce a logged warning and an empty list for that
-  domain — the loader must remain callable in partially-provisioned
-  environments (AC 4).
+* Missing table env vars produce a logged warning, a ``GovernancePolicyInvalid``
+  count (``Kind=table``) and an empty list for that domain, so the loader
+  stays callable in partially-provisioned environments (AC 4). Under strict
+  the state also carries a refusal layer per unset table, which denies every
+  dispatch (CIT-576).
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ from .models import (
 from .policy_validation import (
     FAIL_CLOSED_KEY,
     UNKNOWN_PATTERN_KEY,
+    parse_expiry,
     problem_code,
     validate_case_law,
     validate_layer_rules,
@@ -93,9 +96,27 @@ _mode_retry_after: dict[str, float] = {}
 _METRIC_NAMESPACE = "Citadel/Workflows"
 _METRIC_UNRESOLVED = "GovernanceModeUnresolved"
 # Emitted once per (Kind, Reason) per state load when a policy row fails
-# ``policy_validation``. Dimensions: ``Kind`` = rule | unit | case_law and
-# ``Reason`` = the stable problem code (e.g. ``unknown_operator``).
+# ``policy_validation``. Dimensions: ``Kind`` = rule | unit | case_law | table
+# and ``Reason`` = the stable problem code (e.g. ``unknown_operator``). Each
+# flush also emits one dimension-free ``GovernancePolicyInvalid`` datapoint
+# holding the total: ``Reason`` is open-ended and a CloudWatch alarm cannot
+# SEARCH, so ``GovernancePolicyInvalidAlarm`` (arbiter-stack.ts) reads that
+# total.
 _METRIC_POLICY_INVALID = "GovernancePolicyInvalid"
+
+# The four tables ``load_governance_state`` scans. A variable that is unset
+# means a Lambda that is wired to evaluate governance cannot see part of the
+# policy. Under strict that refuses every dispatch (see
+# ``_unset_table_layers``); in other modes it warns and counts a ``table``
+# defect, as before it loaded that domain as empty.
+_GOVERNANCE_TABLE_ENV_VARS: tuple[str, ...] = (
+    "AUTHORITY_UNITS_TABLE",
+    "COMPOSITION_CONTRACTS_TABLE",
+    "CASE_LAW_TABLE",
+    "CONSTITUTIONAL_LAYERS_TABLE",
+)
+_TABLE_UNSET_PROBLEM = "table_unset"
+_TABLE_UNSET_LAYER_PREFIX = "policy_table_unset:"
 
 # Once-per-cold-start guard so the "ENVIRONMENT not set" warning fires only once.
 _env_unset_warned: bool = False
@@ -335,10 +356,56 @@ def _note_policy_defect(
 
 
 def _flush_policy_tally(tally: PolicyTally) -> None:
+    total = 0
     for (kind, reason), count in tally.items():
         _emit_metric(
             _METRIC_POLICY_INVALID, {"Kind": kind, "Reason": reason}, count
         )
+        total += count
+    if total:
+        # Dimension-free total for the alarm (see _METRIC_POLICY_INVALID).
+        _emit_metric(_METRIC_POLICY_INVALID, {}, total)
+
+
+def _unset_table_layers(
+    enforcement_mode: str | None, tally: PolicyTally
+) -> list[ConstitutionalLayer]:
+    """Report every unset governance table; under strict return refusal layers.
+
+    An unset table variable used to load as an empty domain in every mode, so
+    an unset ``CONSTITUTIONAL_LAYERS_TABLE`` skipped the constitutional review
+    and an unset ``CASE_LAW_TABLE`` dropped every precedent. In strict mode
+    each one now yields a layer holding a rule the engine always treats as
+    violated, so every dispatch the other steps would permit is denied with a
+    reason that names the variable. Other modes warn and count the defect only.
+    """
+    layers: list[ConstitutionalLayer] = []
+    for env_var in _GOVERNANCE_TABLE_ENV_VARS:
+        if os.environ.get(env_var):
+            continue
+        refuse = _note_policy_defect(
+            "table",
+            env_var,
+            [f"{_TABLE_UNSET_PROBLEM}: {env_var} is not set"],
+            enforcement_mode,
+            tally,
+        )
+        if refuse:
+            layers.append(
+                ConstitutionalLayer(
+                    layer_id=f"{_TABLE_UNSET_LAYER_PREFIX}{env_var}",
+                    layer_type="global",
+                    applies_to=["*"],
+                    rules=[
+                        {
+                            "field": _TABLE_UNSET_PROBLEM,
+                            "operator": "invalid",
+                            FAIL_CLOSED_KEY: True,
+                        }
+                    ],
+                )
+            )
+    return layers
 
 
 # ---------------------------------------------------------------------------
@@ -378,10 +445,13 @@ def _authority_unit_from_item(
         # Strict: a defective unit grants nothing. (An unparsable or
         # key-less scope would otherwise default to the '*' wildcard.)
         return None
-    expiry = item.get("expiryTimestamp")
+    # An unusable expiry was reported by ``validate_unit_row`` above (and the
+    # unit dropped in strict). Outside strict the unit loads as never expiring,
+    # as before; a NaN is normalised to that too, because it would otherwise
+    # sit in the field as a value that can never compare as expired.
     try:
-        expiry_value = float(expiry) if expiry is not None else None
-    except (TypeError, ValueError):
+        expiry_value = parse_expiry(item.get("expiryTimestamp"))
+    except (TypeError, ValueError, OverflowError):
         expiry_value = None
     return AuthorityUnit(
         unit_id=unit_id,
@@ -1250,6 +1320,9 @@ def load_governance_state(
     composition_contracts = _load_composition_contracts()
     case_law = _load_case_law(enforcement_mode)
     constitutional_layers = _load_constitutional_layers(enforcement_mode)
+    table_tally: PolicyTally = {}
+    constitutional_layers.extend(_unset_table_layers(enforcement_mode, table_tally))
+    _flush_policy_tally(table_tally)
     # The shared entry holds the DEPLOYMENT cutoff; each caller's org cutoff
     # is applied to a copy on the way out.
     effective_at = _resolve_effective_at(force_reload=force_reload)

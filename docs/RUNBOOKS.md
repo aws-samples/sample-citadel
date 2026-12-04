@@ -278,6 +278,33 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **Escalation.** Record the reason dimension, the parameter value found, and what mode gates were effectively enforcing during the window. The platform on-call engineer fixes the plumbing; the governance lead decides whether any blocked or waved-through decisions need review.
 
+<a id="citadel-governance-policy-invalid"></a>
+## citadel-governance-policy-invalid
+
+**Symptom.** `Citadel/Workflows GovernancePolicyInvalid` (the series without dimensions) was greater than 0 in a 5 minute window. The governance loader found a policy row it cannot trust. In `strict` mode the row stops granting authority or every dispatch is refused; in `shadow` and `permissive` it is kept, counted and logged.
+
+**First checks.**
+
+1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`) or `table` for an unset table variable; `Reason` is the defect.
+2. In the log group of the Supervisor, the worker wrapper or the step runner, filter on `governance_policy_invalid`. Each WARNING carries `policy_kind`, `policy_id` and `policy_reason`, and its `action` is `fail_closed`, `skipped` or `kept`.
+3. Match the reason to the row:
+   - `expiry_not_numeric` (`unit`): the authority unit's `expiryTimestamp` is not a finite epoch-seconds number (text, a date string, NaN or infinity). Strict drops the unit, so the agent loses that authority. Write the expiry as epoch seconds, or remove the attribute for a unit that must not expire.
+   - `rules_missing`, `rules_unparsable`, `rules_not_list` (`rule`): the constitutional layer has no `rules` attribute, or one that is not a JSON list. Strict denies every dispatch the other steps would permit. Write `rules` as a list; an explicit empty list means the layer has no rules.
+   - `unknown_operator`, `missing_field`, `non_numeric_operand` (`rule`): fix the rule, or remove it.
+   - `empty_pattern`, `unknown_pattern_key` (`case_law`): see [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+   - `table_unset` (`table`): one of `AUTHORITY_UNITS_TABLE`, `COMPOSITION_CONTRACTS_TABLE`, `CASE_LAW_TABLE` or `CONSTITUTIONAL_LAYERS_TABLE` is missing on a function that evaluates governance. Strict refuses every dispatch from that function with a reason that ends in `policy_table_unset:<variable>`. Restore the variable on the function in the arbiter stack and redeploy.
+4. After correcting the row, the next state load (within 5 minutes, or at once with a new container) stops counting it.
+
+**Likely causes.**
+
+- A hand-written authority unit or layer row with an unexpected attribute type.
+- A deploy that dropped a table variable from a Lambda.
+- A seed or migration script that wrote a layer without `rules`.
+
+**Remediation.** Correct the row (or the variable) as above. Do not move the deployment out of `strict` to silence the alarm: that keeps the defective row in force. If agents are blocked and the fix will take time, follow the Rollback Procedure in [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md).
+
+**Escalation.** Record the `Kind`, `Reason`, the row id from the log, who last wrote it, and which dispatches were refused or kept. The governance lead decides whether any refused or kept decision needs review.
+
 <a id="citadel-worker-errors"></a>
 ## citadel-worker-errors
 
