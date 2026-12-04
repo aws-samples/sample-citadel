@@ -288,6 +288,7 @@ describe("CIT-406 datastore hops use the organisation's external id", () => {
         "datastore",
         FOREIGN_ROLE,
         ORG_ID,
+        expect.objectContaining({ hop: "datastore", org: "org-test" }),
       );
     });
 
@@ -373,6 +374,7 @@ describe("CIT-406 datastore hops use the organisation's external id", () => {
         "datastore",
         FOREIGN_ROLE,
         ORG_ID,
+        expect.objectContaining({ hop: "datastore", org: "org-test" }),
       );
     });
 
@@ -487,6 +489,7 @@ describe("CIT-406 datastore hops use the organisation's external id", () => {
         "datastore",
         FOREIGN_ROLE,
         ORG_ID,
+        expect.objectContaining({ hop: "datastore", org: "org-test" }),
       );
     });
   });

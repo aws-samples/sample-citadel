@@ -17,7 +17,11 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "./adapters/registry";
 import { AuthenticationMethod, type ConnectorAdapter } from "../adapters/base";
-import { PolicyManager, type ScopedCredentials } from "../utils/policy-manager";
+import {
+  PolicyManager,
+  type AssumeTrustContext,
+  type ScopedCredentials,
+} from "../utils/policy-manager";
 import type { RoleTagInput } from "../utils/policy-manager";
 import { getDataStoreOperations } from "../utils/operations-registry";
 import {
@@ -747,13 +751,66 @@ async function validateCrossAccountConfig(
       platformAccountId,
       externalId,
     });
-    return externalId;
   } catch (e) {
     if (e instanceof ArnRejectedError) {
       emitArnRefused("datastore-resolver");
     }
     throw new ValidationError("Invalid resource reference");
   }
+  assertAnalysisRole(config, crossAccountRoleArn, {
+    platformAccountId,
+    externalId,
+  });
+  return externalId;
+}
+
+/**
+ * CIT-573: the optional read-only analysis role the trust guard reads the
+ * customer role's trust policy through. It must be an IAM role in the SAME
+ * account as `config.crossAccountRoleArn`: IAM answers by role name inside the
+ * account the client runs in, so an analysis role elsewhere could answer for a
+ * same-named decoy. Absent is allowed here; strict mode refuses the hop later
+ * unless the account is on the organisation's allowlist.
+ */
+function assertAnalysisRole(
+  config: Record<string, unknown>,
+  crossAccountRoleArn: string,
+  ctx: { platformAccountId: string; externalId: string },
+): void {
+  const analysis = config.analysisRoleArn;
+  if (analysis === undefined || analysis === null || analysis === "") return;
+  if (typeof analysis !== "string") {
+    throw new ValidationError("config.analysisRoleArn must be an IAM role ARN");
+  }
+  if (analysis.split(":")[4] !== crossAccountRoleArn.split(":")[4]) {
+    throw new ValidationError(
+      "config.analysisRoleArn must be an IAM role in the same account as config.crossAccountRoleArn",
+    );
+  }
+  try {
+    assertCrossAccountRole(analysis, ctx);
+  } catch (e) {
+    if (e instanceof ArnRejectedError) {
+      emitArnRefused("datastore-resolver");
+    }
+    throw new ValidationError("Invalid resource reference");
+  }
+}
+
+/** Who is assuming the customer role, and how its trust policy is read. */
+function datastoreTrust(
+  config: Record<string, unknown>,
+  org: string | undefined,
+): AssumeTrustContext {
+  const analysis = config.analysisRoleArn;
+  return {
+    hop: "datastore",
+    org,
+    analysisRoleArn:
+      typeof analysis === "string" && analysis.trim() !== ""
+        ? analysis.trim()
+        : undefined,
+  };
 }
 
 /**
@@ -1015,6 +1072,7 @@ async function createDataStore(
           "datastore",
           config.crossAccountRoleArn,
           provisionCrossAccountExternalId,
+          datastoreTrust(config, callerOrgId),
         );
       }
 
@@ -1119,6 +1177,7 @@ async function createDataStore(
         "datastore",
         config.crossAccountRoleArn,
         crossAccountExternalId,
+        datastoreTrust(config, callerOrgId),
       );
       scopedCredentials = creds;
     }
@@ -1573,6 +1632,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
         "datastore",
         config.crossAccountRoleArn,
         crossAccountExternalId,
+        datastoreTrust(config, existing.orgId as string | undefined),
       );
     }
 
@@ -1786,6 +1846,7 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
         "datastore",
         config.crossAccountRoleArn,
         crossAccountExternalId,
+        datastoreTrust(config, existing.orgId as string | undefined),
       );
     } catch (error) {
       console.warn("Failed to assume scoped role for test:", error);

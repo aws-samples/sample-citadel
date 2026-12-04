@@ -2822,6 +2822,20 @@ export class BackendStack extends cdk.Stack {
     this.idempotencyTable.grantReadWriteData(agentMessageHandlerFunction);
     this.projectsTable.grantReadData(agentMessageHandlerFunction);
     organisationTable.grantReadData(agentMessageHandlerFunction);
+    // CIT-573: the cross-account trust guard applies the governance
+    // enforcement mode before the handler assumes the customer's invoke role.
+    // Without this read the mode is unresolved and the guard fails closed to
+    // strict for every cross-account invoke.
+    agentMessageHandlerFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
     // Imported-agent invoke hop (assumes the customer's invoke role).
     publishCrossAccountHop(
       this,
@@ -3415,6 +3429,18 @@ export class BackendStack extends cdk.Stack {
       {
         typeName: "Mutation",
         fieldName: "setOrganizationEnforcementMode",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
+    // Admin-only per-organisation allowlist of cross-account target accounts
+    // that skip the trust-policy inspection (CIT-573).
+    organizationLambdaDataSource.createResolver(
+      "SetOrganizationTrustedAccountsResolver",
+      {
+        typeName: "Mutation",
+        fieldName: "setOrganizationTrustedAccounts",
         requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
         responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
       },

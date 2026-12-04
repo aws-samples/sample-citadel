@@ -84,6 +84,7 @@ export type AuditScope =
   | "workflow-unpublish"
   | "intake-privileged-mutation"
   | "org-enforcement-mode"
+  | "org-trusted-accounts"
   | "app-delete"
   | "agent-delete"
   | "approval-policy-put"

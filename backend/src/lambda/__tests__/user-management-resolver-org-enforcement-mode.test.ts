@@ -148,3 +148,31 @@ describe("listOrganizations — enforcement mode projection", () => {
     expect(result.map((o) => o.orgId).sort()).toEqual([ORG_A, ORG_B]);
   });
 });
+
+describe("listOrganizations — trusted cross-account ids projection (CIT-573)", () => {
+  const withTrusted = [
+    { ...items[0], trustedCrossAccountIds: ["333333333333", "222222222222"] },
+    { ...items[1], trustedCrossAccountIds: ["not-an-id", 7] },
+  ];
+
+  test("admin sees the normalised allowlist; a row with none or junk projects as an empty list", async () => {
+    dynamoMock.on(ScanCommand).resolves({ Items: withTrusted });
+    const result = (await handler(adminEvent())) as Array<
+      OrganizationResult & { trustedCrossAccountIds?: string[] | null }
+    >;
+    expect(
+      result.find((o) => o.orgId === ORG_A)?.trustedCrossAccountIds,
+    ).toEqual(["222222222222", "333333333333"]);
+    expect(
+      result.find((o) => o.orgId === ORG_B)?.trustedCrossAccountIds,
+    ).toEqual([]);
+  });
+
+  test("a non-admin caller gets null", async () => {
+    dynamoMock.on(ScanCommand).resolves({ Items: withTrusted });
+    const result = (await handler(memberEvent())) as Array<
+      OrganizationResult & { trustedCrossAccountIds?: string[] | null }
+    >;
+    expect(result[0].trustedCrossAccountIds).toBeNull();
+  });
+});

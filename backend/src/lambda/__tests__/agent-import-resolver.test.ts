@@ -2085,10 +2085,13 @@ describe("handler — discoverAgents", () => {
       }),
     )) as FlatAgentCandidate[];
 
+    // CIT-573: the caller's organisation travels with the scope so the trust
+    // guard applies that organisation's mode and allowlist.
     expect(mockTagScanDiscover).toHaveBeenCalledWith({
       region: undefined,
       tagKey: "citadel:agent",
       tagValue: "true",
+      org: "test-org-a",
     });
     expect(res).toEqual([
       {
@@ -2138,6 +2141,7 @@ describe("handler — discoverAgents", () => {
       discoveryRoleArn:
         "arn:aws:iam::222233334444:role/citadel-readonly-discovery",
       discoveryExternalId: "ORG-MINTED-ID",
+      org: "test-org-a",
     });
     expect(res).toHaveLength(1);
     expect(res[0].account).toBe("222233334444");

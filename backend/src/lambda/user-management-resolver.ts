@@ -30,6 +30,7 @@ import {
 import { selectMembershipRole } from "../utils/membership-role";
 import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import { redactingLogger } from "../utils/redact-auth";
+import { normalizeAccountIds } from "../utils/trusted-accounts";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -691,6 +692,7 @@ interface OrganisationRow {
   itemType?: string;
   enforcementMode?: unknown;
   enforcementEffectiveAt?: unknown;
+  trustedCrossAccountIds?: unknown;
 }
 
 /**
@@ -800,6 +802,11 @@ async function listOrganizations(event: UserManagementResolverEvent) {
           callerIsAdmin && typeof item.enforcementEffectiveAt === "string"
             ? item.enforcementEffectiveAt
             : null,
+        // Cross-account target accounts exempt from the trust inspection
+        // (CIT-573): admin-only, like the other governance settings.
+        trustedCrossAccountIds: callerIsAdmin
+          ? normalizeAccountIds(item.trustedCrossAccountIds)
+          : null,
       };
     });
 }

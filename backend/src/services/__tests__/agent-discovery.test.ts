@@ -8,6 +8,25 @@
  */
 import fc from "fast-check";
 import { STSClient, AssumeRoleCommand } from "@aws-sdk/client-sts";
+
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts). Here it hands the assume back to the scan unchanged, except that
+// a test can make it refuse.
+const mockGuardCalls: Array<{ ctx: unknown; role: string; id: unknown }> = [];
+let mockGuardRefusal: Error | undefined;
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  ...jest.requireActual("../../utils/cross-account-trust-guard"),
+  assumeInspectedCredentials: async (
+    ctx: unknown,
+    role: string,
+    id: unknown,
+    deps: { assume: (r: string, i: unknown) => Promise<unknown> },
+  ) => {
+    mockGuardCalls.push({ ctx, role, id });
+    if (mockGuardRefusal) throw mockGuardRefusal;
+    return deps.assume(role, id);
+  },
+}));
 import {
   resolveSourceRef,
   tagScanDiscover,
@@ -618,5 +637,65 @@ describe("candidateFromManifest", () => {
     expect(() => candidateFromManifest("{not json")).toThrow(
       InvalidSourceRefError,
     );
+  });
+});
+
+describe("tagScanDiscover cross-account trust guard (CIT-573)", () => {
+  const ROLE = "arn:aws:iam::222233334444:role/citadel-readonly-discovery";
+  const CREDS = {
+    AccessKeyId: "AKIA",
+    SecretAccessKey: "secret",
+    SessionToken: "token",
+    Expiration: new Date("2030-01-01T00:00:00.000Z"),
+  };
+  const sts = {
+    send: jest.fn(async () => ({ Credentials: CREDS })),
+  } as unknown as STSClient;
+  const sender = {
+    send: jest.fn(async () => ({
+      ResourceTagMappingList: [],
+      PaginationToken: "",
+    })),
+  };
+
+  beforeEach(() => {
+    mockGuardCalls.length = 0;
+    mockGuardRefusal = undefined;
+    sender.send.mockClear();
+  });
+
+  it("checks the discovery role with the import-discover hop and the caller's organisation", async () => {
+    await tagScanDiscover(
+      {
+        discoveryRoleArn: ROLE,
+        discoveryExternalId: "ext-1",
+        org: "Acme",
+      },
+      { stsClient: sts, sender },
+    );
+    expect(mockGuardCalls).toEqual([
+      { ctx: { hop: "import-discover", org: "Acme" }, role: ROLE, id: "ext-1" },
+    ]);
+  });
+
+  it("surfaces a refusal instead of returning an empty scan", async () => {
+    const { CrossAccountTrustError } = jest.requireActual(
+      "../../utils/cross-account-trust-guard",
+    );
+    mockGuardRefusal = new CrossAccountTrustError(ROLE, [
+      `no-externalid-condition: ${ROLE}`,
+    ]);
+    await expect(
+      tagScanDiscover(
+        { discoveryRoleArn: ROLE, discoveryExternalId: "ext-1", org: "Acme" },
+        { stsClient: sts, sender },
+      ),
+    ).rejects.toThrow(/no-externalid-condition/);
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+
+  it("does not run the guard for a same-account scan", async () => {
+    await tagScanDiscover({ org: "Acme" }, { sender });
+    expect(mockGuardCalls).toEqual([]);
   });
 });

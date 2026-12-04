@@ -43,6 +43,11 @@ import {
 } from "../utils/external-id";
 import { isCrossAccountHop } from "../utils/cross-account-hops";
 import {
+  MAX_TRUSTED_ACCOUNTS,
+  TRUSTED_ACCOUNTS_ATTRIBUTE,
+  normalizeAccountIds,
+} from "../utils/trusted-accounts";
+import {
   buildOrganizationTrustPolicy,
   TrustPolicyError,
   type OrganizationTrustPolicy,
@@ -80,6 +85,8 @@ interface Organization {
   enforcementMode?: string | null;
   /** Set once, the first time the mode becomes shadow or strict. */
   enforcementEffectiveAt?: string | null;
+  /** Target AWS accounts exempt from the cross-account trust inspection. */
+  trustedCrossAccountIds?: string[] | null;
 }
 
 interface UserManagementResponse {
@@ -259,6 +266,17 @@ export const handler = async (
         return await setOrganizationEnforcementMode(
           args.orgId,
           args.mode,
+          authContext.userId,
+        );
+      }
+      case "setOrganizationTrustedAccounts": {
+        // Same admin-only gate as setOrganizationEnforcementMode.
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "set the organization trusted accounts");
+        await assertLiveAuthority(event);
+        return await setOrganizationTrustedAccounts(
+          args.orgId,
+          args.accountIds,
           authContext.userId,
         );
       }
@@ -1092,5 +1110,120 @@ async function setOrganizationEnforcementMode(
     createdAt: oldAttrs?.createdAt as string,
     enforcementMode: after,
     enforcementEffectiveAt: effectiveAt,
+  };
+}
+
+// ── Per-organisation allowlist of cross-account target accounts ──────────
+
+/**
+ * Replace the organisation's allowlist of target AWS accounts that skip the
+ * cross-account trust-policy inspection (CIT-573, utils/cross-account-trust-
+ * guard.ts). Admin only (the gate runs in the dispatch case).
+ *
+ * An allowlisted account is an explicit exception: Citadel assumes the
+ * organisation's roles in that account without reading their trust policy, so
+ * only accounts the organisation is known to own belong here. An empty list
+ * clears the allowlist. The write is a full replace, so a retry is idempotent.
+ *
+ * Validation runs before any write: a list of at most
+ * {@link MAX_TRUSTED_ACCOUNTS} 12-digit account ids (duplicates are dropped,
+ * the stored list is sorted). The update is conditioned on an existing
+ * ORGANISATION row, as setOrganizationEnforcementMode is.
+ *
+ * Audit: one governance-ledger row (scope 'org-trusted-accounts'), keyed by
+ * the organisation NAME, written after the update. FAIL-CLOSED like the other
+ * ledger writers: a LedgerWriteError fails the mutation after the change has
+ * been applied and logged, so a retry of the same call is idempotent.
+ */
+async function setOrganizationTrustedAccounts(
+  orgId: unknown,
+  accountIds: unknown,
+  actor: string,
+): Promise<Organization> {
+  if (typeof orgId !== "string" || orgId === "") {
+    throw new Error("ValidationError: orgId is required");
+  }
+  if (!Array.isArray(accountIds)) {
+    throw new Error("ValidationError: accountIds must be a list");
+  }
+  const invalid = accountIds.some(
+    (id) => typeof id !== "string" || !/^\d{12}$/.test(id),
+  );
+  if (invalid) {
+    throw new Error(
+      "ValidationError: every account id must be a 12-digit AWS account id",
+    );
+  }
+  const ids = normalizeAccountIds(accountIds);
+  if (ids.length > MAX_TRUSTED_ACCOUNTS) {
+    throw new Error(
+      `ValidationError: at most ${MAX_TRUSTED_ACCOUNTS} accounts may be trusted per organization`,
+    );
+  }
+
+  let oldAttrs: Record<string, unknown> | undefined;
+  try {
+    const result = await docClient.send(
+      new UpdateCommand({
+        TableName: ORGANIZATIONS_TABLE,
+        Key: { orgId },
+        UpdateExpression:
+          ids.length === 0
+            ? `REMOVE ${TRUSTED_ACCOUNTS_ATTRIBUTE}`
+            : `SET ${TRUSTED_ACCOUNTS_ATTRIBUTE} = :ids`,
+        ConditionExpression:
+          "attribute_exists(orgId) AND attribute_not_exists(itemType)",
+        ...(ids.length > 0
+          ? { ExpressionAttributeValues: { ":ids": ids } }
+          : {}),
+        ReturnValues: "ALL_OLD",
+      }),
+    );
+    oldAttrs = result.Attributes;
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error(`ValidationError: organization ${orgId} does not exist`);
+    }
+    throw error;
+  }
+
+  const before = normalizeAccountIds(oldAttrs?.[TRUSTED_ACCOUNTS_ATTRIBUTE]);
+  const orgName = oldAttrs?.name as string;
+
+  console.info(
+    JSON.stringify({
+      message: "organization-resolver: trusted_accounts_set",
+      orgId,
+      before,
+      after: ids,
+      actor,
+    }),
+  );
+
+  // orgId is the organisation NAME, not the row's UUID: the ledger's
+  // visibility check compares the caller's org name.
+  await writeAuditRow({
+    scope: "org-trusted-accounts",
+    decision: "permit",
+    requestingAgent: "org-trusted-accounts",
+    targetAgent: orgName,
+    reason:
+      `org ${orgName} trusted cross-account ids ` +
+      `${before.length > 0 ? before.join(",") : "none"} -> ` +
+      `${ids.length > 0 ? ids.join(",") : "none"}; set by ${actor}`,
+    orgId: orgName,
+    decidedBy: actor,
+    workflowId: `AUDIT#org-trusted-accounts#${orgId}`,
+  });
+
+  return {
+    orgId,
+    name: orgName,
+    description: oldAttrs?.description as string | undefined,
+    createdAt: oldAttrs?.createdAt as string,
+    trustedCrossAccountIds: ids,
   };
 }

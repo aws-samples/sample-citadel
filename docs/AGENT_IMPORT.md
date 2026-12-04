@@ -662,6 +662,47 @@ The discovery hops run before any record exists, so there is no stored id and no
 
 **Legacy records and migration.** A record imported before org-minted ids carries its own id (Secrets Manager `invocation.externalIdRef`, or inline `invocation.externalId`). **Citadel refuses such a record by default**: the hop throws and says to re-attest it, and nothing is assumed. The refusal applies whenever `EXTERNAL_ID_LEGACY_CUTOFF` is unset, blank, unparseable or in the past. A cross-account hop therefore needs an organisation-minted id, which an admin issues for the organisation before the hop can run (the first admin read of `Query.organizationExternalId` mints it; see Where an admin finds it). To keep stored ids working for a limited time, opt into a grace period by setting `EXTERNAL_ID_LEGACY_CUTOFF` to a future ISO date (for example `2027-03-01T00:00:00Z`) in `backend/.env` or the shell when you run `./deploy.sh`; `deploy.sh` passes it to the synth as `-c externalIdLegacyCutoff=<date>`, and only when the variable is set. Until that date the stored id is used and the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop`) is emitted on every use, so the remaining legacy records are countable; from that date the record is refused again. A value that is not an ISO date fails the deploy, and an unparseable value reaching the Lambda refuses with a warning (a typo never widens access). To migrate a record, add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then re-import the agent so it carries no stored id.
 
+### Trust-policy inspection before a cross-account assume
+
+A successful assume does not show that the customer role is safe to name. The `Null sts:ExternalId` condition on Citadel's own grant forces an external id to be sent, but not what it is, so a customer role whose trust policy has no `sts:ExternalId` condition accepts any id, and any tenant who names that role reaches it. A role that trusts the platform account root is reachable from every role in the platform account, not only the hop roles.
+
+Before a cross-account hop assumes a role, Citadel reads that role's trust policy (`utils/cross-account-trust-guard.ts`) and refuses it when:
+
+| Finding | Meaning |
+|---|---|
+| `no-externalid-condition` | a statement that lets the platform assume the role has no `sts:ExternalId` condition |
+| `externalid-mismatch` | the condition does not accept the id Citadel presents (the organisation's id) |
+| `trusts-account-root` | a statement trusts the platform account root (or `*`) instead of the published hop roles |
+| `analysis-role-missing`, `analysis-role-account-mismatch`, `role-not-found`, `role-arn-mismatch`, `trust-policy-unreadable`, `inspection-failed` | the policy could not be read, so it could not be shown safe |
+
+The trust policy that `Query.organizationTrustPolicy` returns passes this check. A statement for the customer's own principals is ignored. `StringEquals` may list several ids (the overlap period); a `StringLike` value counts only when it is the exact id, never a wildcard.
+
+**Where it runs.**
+
+| Hop | How the policy is read |
+|---|---|
+| `import-invoke`, `import-test` (the invoke role, `invocation.roleArn`) | through `invocation.analysisRoleArn` (`invocationAnalysisRoleArn` on `TestImportedAgentInput`), a read-only role in the same account; checked inside `PolicyManager.assumeScopedRole` before the first STS call |
+| `import-attest` (the analysis role itself) | the role's own trust policy is read with the credentials its assume returned, before they read the invoke role |
+| `import-discover`, `import-describe`, `import-propose` (the discovery role) | the same: the role's own trust policy, read right after its assume and before the scan or describe uses the credentials |
+| `datastore` | through `config.analysisRoleArn` (same account as `config.crossAccountRoleArn`); see [Datastores](DATASTORES_INTEGRATIONS.md#cross-account-roles-and-the-organisation-external-id) |
+
+An analysis role is itself assumed cross-account, so its own trust policy is checked first with the same rules, and the ARN IAM returns for the role it resolved by name must equal the recorded ARN. A role that checks itself needs `iam:GetRole` on its own ARN.
+
+**Enforcement follows the governance mode** (the deployment parameter, tightened by the organisation's override):
+
+| Mode | Unsafe or uninspectable role |
+|---|---|
+| `strict` | refused with `Cross-account role <arn> was refused (<findings>)...`; nothing else is assumed or called |
+| `shadow`, `permissive` | allowed; logged and counted as `CrossAccountTrustWouldBlock` |
+
+An unreadable mode reads as `strict`. A verdict (and an allowlist read) is reused for 60 seconds per organisation, role and analysis role.
+
+**Metrics** (namespace `Citadel/Authz`, dimension `Hop`): `CrossAccountTrustRefused` (strict refusal), `CrossAccountTrustWouldBlock` (shadow or permissive; the property `mode` says which), `CrossAccountTrustAllowlisted`. The finding codes and role ARNs are log properties, never dimensions. Watch `CrossAccountTrustWouldBlock` during shadow to find the customer roles that need their trust policy fixed or an analysis role added before the flip to strict.
+
+**Allowlist.** An administrator can list target accounts for an organisation with `Mutation.setOrganizationTrustedAccounts(orgId: ID!, accountIds: [String!]!)`. It replaces the whole list (an empty list clears it), accepts up to 50 twelve-digit ids, is admin-only (the same gate as `setOrganizationEnforcementMode`) and writes a governance-ledger row (scope `org-trusted-accounts`, keyed by the organisation name). The list is stored on the organisation row as `trustedCrossAccountIds` and `listOrganizations` returns it to admins. An allowlisted account skips the inspection for that organisation only, and each use is counted. Registering an account does not show that its roles are safe; use it for accounts the organisation is known to own. The admin UI for the list comes in a later slice.
+
+**Prerequisites.** In `strict`, a cross-account role is refused unless Citadel can read its trust policy, so each customer account needs a read-only analysis role (IAM read actions, `iam:GetRole` at minimum, and on itself) whose own trust policy follows the organisation trust policy above, and `invocation.analysisRoleArn` must name it. The invoke Lambdas read the enforcement mode from SSM (`/citadel/governance/enforce/<env>`); the invoke handler (`agent-message-handler`) has that read since this change.
+
 ## Invocation Dispatch
 
 The generalization is small but load-bearing, and it shipped: `agent-message-handler` (`backend/src/lambda/agent-message-handler.ts`) no longer assumes the runtime pointer is `{ agentRuntimeArn }`. When the `IMPORT_ENABLED` flag is on, `REGISTRY_ID` is configured, and the resolved Registry record carries an `invocation` block, it routes through `dispatchImportedInvocation`: it reads `invocation.protocol`, resolves the per-protocol adapter from `buildDefaultAgentSourceRegistry()`, invokes, **sanitizes the untrusted response** (`sanitizeUntrustedAgentOutput`), and stores + publishes exactly as the legacy path does. A record with no `invocation` block (or the flag off / no `REGISTRY_ID` / a Registry read error) falls back to the **unchanged** SSM → `InvokeAgentRuntimeCommand` path. An explicit but unregistered protocol throws `UnknownProtocolError` rather than silently falling back — so only the five adapters wired in `registry-factory.ts` (`AGENTCORE_RUNTIME`, `BEDROCK_AGENT`, `LAMBDA_INVOKE`, `HTTP_ENDPOINT`, `MCP`) can be dispatched; `A2A` / `STEP_FUNCTIONS` / `SAGEMAKER_ENDPOINT` / `SQS_ASYNC` resolve to `UnknownProtocolError` (Deferred).

@@ -74,9 +74,9 @@ describe("vendImportCredentials", () => {
     );
 
     expect(assumeScopedRole).toHaveBeenCalledTimes(1);
-    // externalId is the last positional argument and must be undefined here.
+    // externalId is the fifth positional argument and must be undefined here.
     const args = assumeScopedRole.mock.calls[0];
-    expect(args[args.length - 1]).toBeUndefined();
+    expect(args[4]).toBeUndefined();
   });
 
   it("returns minimal credentials and does NOT assume when no roleArn is configured", async () => {
@@ -87,5 +87,51 @@ describe("vendImportCredentials", () => {
 
     expect(assumeScopedRole).not.toHaveBeenCalled();
     expect(creds).toEqual({});
+  });
+});
+
+describe("vendImportCredentials: cross-account trust-guard context (CIT-573)", () => {
+  const ANALYSIS = "arn:aws:iam::222233334444:role/CitadelAnalysis";
+
+  function pm() {
+    const assumeScopedRole = jest.fn().mockResolvedValue({
+      accessKeyId: "AKIA",
+      secretAccessKey: "SECRET",
+      sessionToken: "TOKEN",
+    });
+    return {
+      assumeScopedRole,
+      policyManager: { assumeScopedRole } as unknown as PolicyManager,
+    };
+  }
+
+  it("passes the hop, the organisation and the invocation's analysis role", async () => {
+    const { assumeScopedRole, policyManager } = pm();
+    await vendImportCredentials(
+      invocation({
+        roleArn: ROLE_ARN,
+        externalId: EXTERNAL_ID,
+        analysisRoleArn: ANALYSIS,
+      }),
+      { policyManager, hop: "import-test", org: "Acme" },
+    );
+    expect(assumeScopedRole.mock.calls[0][5]).toEqual({
+      hop: "import-test",
+      org: "Acme",
+      analysisRoleArn: ANALYSIS,
+    });
+  });
+
+  it("defaults the hop to import-invoke and leaves org and analysis role unset", async () => {
+    const { assumeScopedRole, policyManager } = pm();
+    await vendImportCredentials(
+      invocation({ roleArn: ROLE_ARN, externalId: EXTERNAL_ID }),
+      { policyManager },
+    );
+    expect(assumeScopedRole.mock.calls[0][5]).toEqual({
+      hop: "import-invoke",
+      org: undefined,
+      analysisRoleArn: undefined,
+    });
   });
 });

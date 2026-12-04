@@ -137,6 +137,16 @@ jest.mock("../../adapters/agent-source/registry-factory", () => ({
 //    The REAL toInvokeCredentials (from invoke-support) is intentionally NOT
 //    mocked, so the credential mapping is genuinely exercised. ───────────────
 const mockAssumeRoleCredentials = jest.fn();
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts); here it passes the assume straight through.
+const mockGuardCtxs: unknown[] = [];
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  assumeInspectedCredentials: (ctx: unknown, role: string, id: unknown) => {
+    mockGuardCtxs.push(ctx);
+    return mockAssumeRoleCredentials(role, id);
+  },
+}));
+
 jest.mock("../../utils/trust-path", () => {
   const actual = jest.requireActual("../../utils/trust-path");
   return {
@@ -285,6 +295,15 @@ describe("describeAgentCandidate — cross-account describe", () => {
     expect(mockDescribe).toHaveBeenCalledTimes(1);
     expect(typeof res).toBe("string");
     expect(JSON.parse(res)).toEqual(descriptor);
+  });
+
+  it("checks the discovery role with the import-describe hop and the caller's organisation (CIT-573)", async () => {
+    mockGuardCtxs.length = 0;
+    mockAssumeRoleCredentials.mockResolvedValue(assumedOk());
+    await handler(
+      describeEvent({ ref: REF, discoveryRoleArn: DISCOVERY_ROLE }),
+    );
+    expect(mockGuardCtxs).toEqual([{ hop: "import-describe", org: ORG }]);
   });
 
   it("presents the organisation's id even though the request carries none", async () => {
