@@ -101,6 +101,8 @@ jest.mock("@aws-sdk/client-secrets-manager", () => ({
 // ── RegistryService (invocation-block lookup) ───────────────────────────────
 const mockGetResource = jest.fn();
 jest.mock("../../services/registry-service", () => ({
+  // The dispatch gate (CIT-579) compares the record status with this constant.
+  RegistryRecordStatusValues: { APPROVED: "APPROVED" },
   RegistryService: jest.fn().mockImplementation(() => ({
     getResource: mockGetResource,
     deserializeCustomMetadata: (

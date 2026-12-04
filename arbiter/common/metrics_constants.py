@@ -76,6 +76,19 @@ METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'
 # permissive. Counted by the worker when it drains the findings outbox.
 METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'
 
+# Dispatch-time tool ExecutionSpecification gate (CIT-578, finding ef2332be):
+# Count emitted by the worker when the gate refuses a dispatch because it could
+# not run or could not trust its inputs, i.e. the failures that previously let
+# a code-generating tool through unchecked. Dimensioned ONLY by the
+# low-cardinality GateReason below. Any non-zero value means agents are being
+# refused; a persistent ``table_unset`` means a deploy lost the wiring.
+METRIC_TOOL_SPEC_GATE_REFUSED = 'ToolSpecGateRefused'
+DIMENSION_GATE_REASON = 'GateReason'
+# table_unset      - TOOLS_CONFIG_TABLE is not configured on the worker.
+# load_error       - the tool-config read failed or left keys unprocessed.
+# spec_table_unset - a tool has a bound spec but EXECUTION_SPECS_TABLE is unset.
+TOOL_SPEC_GATE_REASONS = ('table_unset', 'load_error', 'spec_table_unset')
+
 # --- Units ---------------------------------------------------------------
 
 UNIT_MILLISECONDS = 'Milliseconds'

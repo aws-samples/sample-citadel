@@ -37,10 +37,8 @@ import {
   hydrateInvocationExternalId,
   redactInvocationExternalIdFromConfig,
 } from "../utils/invocation-external-id";
-import {
-  getGovernanceEnforce,
-  resolveEnforcementModeForOrgName,
-} from "../utils/governance-flag";
+import { getGovernanceEnforce } from "../utils/governance-flag";
+import { evaluateImportActivationGate } from "../utils/import-activation-gate";
 import { publishEvent } from "../utils/events";
 import {
   LedgerWriteError,
@@ -1042,24 +1040,19 @@ async function enforceImportActivationGate(
   customDescriptorContent: string | undefined,
   orgId?: string,
 ): Promise<void> {
-  const meta = registryService.deserializeCustomMetadata<{
-    governanceAttestation?: { status: "pending" | "attested" };
-  }>(customDescriptorContent ?? null, { governanceAttestation: undefined });
-
-  const attestation = meta.governanceAttestation;
+  // The decision (imported? attested? which mode? blocked?) is shared with the
+  // dispatch gate in agent-message-handler (CIT-579); only the telemetry below
+  // is specific to activation.
+  const decision = await evaluateImportActivationGate(
+    registryService,
+    customDescriptorContent,
+    orgId,
+  );
   // (ii) not imported, or (iii) already attested → no-op.
-  if (!attestation || attestation.status === "attested") {
+  if (!decision.applies) {
     return;
   }
-
-  // Deployment mode, tightened by the record's organisation override when
-  // the record carries an org (an org read failure yields the deployment
-  // mode).
-  const gateEnv = process.env.ENVIRONMENT || "unknown";
-  const mode = orgId
-    ? await resolveEnforcementModeForOrgName(orgId, gateEnv)
-    : await getGovernanceEnforce(gateEnv);
-  if (mode === "strict") {
+  if (decision.blocked) {
     throw new Error(
       `Activation blocked: governance attestation pending for imported agent ${agentId}`,
     );
@@ -1075,8 +1068,8 @@ async function enforceImportActivationGate(
       agentId,
       payload: {
         agentId,
-        attestationStatus: attestation.status,
-        mode,
+        attestationStatus: decision.attestationStatus,
+        mode: decision.mode,
         wouldBlock: true,
       },
       timestamp: new Date().toISOString(),

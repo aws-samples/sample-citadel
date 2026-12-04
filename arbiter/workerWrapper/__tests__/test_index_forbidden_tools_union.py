@@ -44,7 +44,8 @@ def _run_process_event(event, agent_config=None):
          patch.object(index, "run_agent_in_subprocess", return_value="ok"), \
          patch.object(index, "post_task_complete"), \
          patch.object(index, "build_subprocess_env", wraps=index.build_subprocess_env) as mock_build_env, \
-         patch.object(index, "TOOLS_CONFIG_TABLE", None):
+         patch.object(index, "TOOLS_CONFIG_TABLE", "fake-tools-table"), \
+         patch.object(index, "load_tool_configs", return_value=[]):
         index.process_event(event, {})
     return mock_build_env
 

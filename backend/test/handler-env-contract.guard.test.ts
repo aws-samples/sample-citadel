@@ -650,6 +650,12 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     // AGENTCORE_RUNTIME_LEGACY_CUTOFF, which CDK no longer sets.
     "IMPORT_INVOKE_LEGACY_CUTOFF",
     "AGENTCORE_RUNTIME_LEGACY_CUTOFF",
+    // utils/import-activation-gate.ts (CIT-579) reads the enforcement mode via
+    // governance-flag.ts: `process.env.GOVERNANCE_FLAG_CACHE_TTL_SECONDS` is an
+    // overridable TTL tunable with a hardcoded 60s default when unset. The SSM
+    // parameters and ORGANIZATIONS_TABLE it also reads are already granted and
+    // set on this function.
+    "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
   ]),
   // seed-eval-suites/index.ts and organization-resolver.ts both import
   // "../types" (a barrel module). types/index.ts re-exports TYPES ONLY

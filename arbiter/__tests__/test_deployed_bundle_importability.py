@@ -302,7 +302,15 @@ _CASES = [
         # package; the store is loaded lazily by the snapshot writer.
         "import approval_policy_gate\n"
         "import governance.approval_policy\n"
-        "import governance.approval_policy_store\n",
+        "import governance.approval_policy_store\n"
+        # CIT-578: the dispatch-time ExecutionSpecification gate needs the
+        # rule predicate and status checker. fabricator/tools_config.py is NOT
+        # in this bundle, so they must resolve from the layer's
+        # common.spec_binding; a None here means the gate cannot run and every
+        # tool dispatch would be refused.\n"
+        "import index as _worker_index\n"
+        "assert _worker_index.is_code_generating is not None, 'spec predicate'\n"
+        "assert _worker_index.assert_spec_approved is not None, 'spec checker'\n",
     ),
 ]
 
