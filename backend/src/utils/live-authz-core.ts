@@ -58,3 +58,66 @@ export async function writeRevocationWatermark(
     throw err;
   }
 }
+
+/**
+ * Stamps the member's platform role (the Cognito group name, see
+ * membership-role.ts) on the membership row, or removes it when the member
+ * holds no group (CIT-551). The role gate reads it in strict mode
+ * (utils/write-gate.ts), so every writer that changes a member's groups calls
+ * this after the Cognito change.
+ *
+ * Setting a role creates the row when it is absent, the same as
+ * writeRevocationWatermark: a member without an organisation still has a
+ * role. Removing a role needs an existing row; a failed condition there means
+ * there is nothing to remove, which is success. Any other error propagates.
+ */
+export async function writeMembershipRole(
+  sub: string,
+  role: string | undefined,
+  updatedBy: string,
+): Promise<void> {
+  if (!sub) throw new Error("Cannot write membership role: empty sub");
+  const table = process.env.USER_ORG_MEMBERSHIP_TABLE;
+  if (!table) {
+    throw new Error(
+      "Cannot write membership role: USER_ORG_MEMBERSHIP_TABLE is not configured",
+    );
+  }
+  const values: Record<string, string> = {
+    ":at": new Date().toISOString(),
+    ":by": updatedBy,
+  };
+  try {
+    if (role) {
+      await docClient.send(
+        new UpdateCommand({
+          TableName: table,
+          Key: { sub },
+          UpdateExpression:
+            "SET #role = :role, updatedAt = :at, updatedBy = :by",
+          ExpressionAttributeNames: { "#role": "role" },
+          ExpressionAttributeValues: { ...values, ":role": role },
+        }),
+      );
+    } else {
+      await docClient.send(
+        new UpdateCommand({
+          TableName: table,
+          Key: { sub },
+          UpdateExpression: "SET updatedAt = :at, updatedBy = :by REMOVE #role",
+          ConditionExpression: "attribute_exists(sub)",
+          ExpressionAttributeNames: { "#role": "role" },
+          ExpressionAttributeValues: values,
+        }),
+      );
+    }
+  } catch (err) {
+    if (
+      !role &&
+      (err as { name?: string })?.name === "ConditionalCheckFailedException"
+    ) {
+      return;
+    }
+    throw err;
+  }
+}

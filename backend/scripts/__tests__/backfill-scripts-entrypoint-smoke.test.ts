@@ -93,6 +93,44 @@ describe("backfill-user-org-membership.ts entrypoint", () => {
   });
 });
 
+describe("backfill-membership-roles.ts entrypoint", () => {
+  it("via `npm run backfill:membership-roles` exits non-zero with a clean env-var error, no crash", () => {
+    const result = spawnSync("npm", ["run", "backfill:membership-roles"], {
+      cwd: BACKEND_ROOT,
+      env: strippedEnv(),
+      encoding: "utf8",
+      timeout: 20000,
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.status).not.toBeNull();
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    expect(output).toContain("USER_POOL_ID env var required");
+    expect(output).not.toContain("Cannot find name");
+    expect(output).not.toContain("ERR_REQUIRE_ESM");
+  });
+
+  it("via `node scripts/backfill-membership-roles.ts` (native TS execution) exits non-zero with the same clean error", () => {
+    const result = spawnSync(
+      process.execPath,
+      ["scripts/backfill-membership-roles.ts"],
+      {
+        cwd: BACKEND_ROOT,
+        env: strippedEnv(),
+        encoding: "utf8",
+        timeout: 20000,
+      },
+    );
+
+    expect(result.status).not.toBe(0);
+    expect(result.status).not.toBeNull();
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    expect(output).toContain("USER_POOL_ID env var required");
+    expect(output).not.toContain("ReferenceError: require is not defined");
+    expect(output).not.toContain("Cannot find name");
+  });
+});
+
 describe("backfill-org-name-reservations.ts entrypoint", () => {
   it("via `npm run backfill:org-name-reservations` exits non-zero with a clean env-var error, no crash", () => {
     const result = spawnSync("npm", ["run", "backfill:org-name-reservations"], {

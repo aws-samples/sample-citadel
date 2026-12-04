@@ -115,8 +115,13 @@ beforeEach(() => {
     return Promise.resolve();
   });
   dynamoMock.on(PutCommand).resolves({});
-  dynamoMock.on(UpdateCommand).callsFake(() => {
-    order.push("watermark");
+  // The role stamp (CIT-551) is also an UpdateItem; tell the two apart.
+  dynamoMock.on(UpdateCommand).callsFake((input) => {
+    order.push(
+      /revokedBefore/.test(String(input.UpdateExpression))
+        ? "watermark"
+        : "role-stamp",
+    );
     return {};
   });
 });
@@ -124,7 +129,11 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 function watermarkCalls() {
-  return dynamoMock.commandCalls(UpdateCommand);
+  return dynamoMock
+    .commandCalls(UpdateCommand)
+    .filter((c) =>
+      /revokedBefore/.test(String(c.args[0].input.UpdateExpression)),
+    );
 }
 
 describe("assignUserRole", () => {
@@ -200,6 +209,7 @@ describe("removeUserRole", () => {
     expect(watermarkCalls()[0].args[0].input.Key).toEqual({ sub: TARGET_SUB });
     expect(order).toEqual([
       "remove-group",
+      "role-stamp",
       "watermark",
       "global-signout",
       "invalidate-subscriptions",
@@ -305,6 +315,7 @@ describe("invalidateUserSubscriptions call (CIT-463)", () => {
     expect(invalidateUserSubscriptionsMock).toHaveBeenCalledWith(TARGET_SUB);
     expect(order).toEqual([
       "remove-group",
+      "role-stamp",
       "watermark",
       "global-signout",
       "invalidate-subscriptions",
