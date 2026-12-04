@@ -1596,7 +1596,7 @@ unset FAKE_RG_MODE
 section "role gate parameter: main flow calls the check after the deploy case, for all and backend modes only"
 rg_case_end=$(grep -n '^esac$' "$DEPLOY_SH" | awk -F: '$1 > 1400 {print $1; exit}')
 rg_call_line=$(grep -n '^  warn_if_role_gate_parameter_missing$' "$DEPLOY_SH" | cut -d: -f1)
-rg_guard_line=$(grep -n 'DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]' "$DEPLOY_SH" | cut -d: -f1)
+rg_guard_line=$(grep -n 'DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]' "$DEPLOY_SH" | cut -d: -f1 | head -1)
 if [ -n "$rg_case_end" ] && [ -n "$rg_call_line" ] && [ "$rg_call_line" -gt "$rg_case_end" ]; then
   pass "check is called after the deploy case statement (line $rg_call_line > $rg_case_end)"
 else
@@ -1606,6 +1606,276 @@ if [ -n "$rg_guard_line" ] && [ "$rg_guard_line" -lt "$rg_call_line" ]; then
   pass "call is guarded by DEPLOY_MODE all|backend"
 else
   fail "call is not guarded by an all|backend DEPLOY_MODE test; guard=$rg_guard_line call=$rg_call_line"
+fi
+
+########################################
+# CIT-561: post-deploy smoke
+########################################
+# Fakes: `aws cloudformation describe-stacks` answers the three backend stack
+# outputs; `npm` logs its argv and the smoke env, writes a JSON report on
+# stdout and exits with FAKE_NPM_RC.
+make_smoke_fakes() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
+  case "$*" in
+    *"'UserPoolId'"*)       [ "${FAKE_SMOKE_OUTPUTS:-yes}" = "yes" ] && echo "us-east-1_abc" || echo "None" ;;
+    *"'UserPoolClientId'"*) [ "${FAKE_SMOKE_OUTPUTS:-yes}" = "yes" ] && echo "client123" || echo "None" ;;
+    *"'GraphQLApiUrl'"*)    [ "${FAKE_SMOKE_OUTPUTS:-yes}" = "yes" ] && echo "https://x.appsync-api.us-east-1.amazonaws.com/graphql" || echo "None" ;;
+  esac
+fi
+exit 0
+FAKE_AWS_EOF
+  cat > "$FAKE_BIN/npm" <<'FAKE_NPM_EOF'
+#!/bin/bash
+echo "npm $*" >> "$FAKE_NPM_LOG"
+{
+  echo "USER_POOL_ID=$USER_POOL_ID"
+  echo "CLIENT_ID=$CLIENT_ID"
+  echo "APPSYNC_URL=$APPSYNC_URL"
+  echo "REGION=$REGION"
+  echo "SMOKE_USERNAME=$SMOKE_USERNAME"
+  echo "SMOKE_PASSWORD=$SMOKE_PASSWORD"
+  echo "PROJECT_ID=$PROJECT_ID"
+  echo "ECHO_WORKFLOW_ID=$ECHO_WORKFLOW_ID"
+  echo "SMOKE_TOOL_ID=$SMOKE_TOOL_ID"
+} > "$FAKE_NPM_ENV"
+if [ "${FAKE_NPM_RC:-0}" = "0" ]; then
+  echo '{"checks":[{"name":"auth","pass":true,"durationMs":1}],"summary":{"total":1,"passed":1,"failed":0}}'
+else
+  echo '{"checks":[{"name":"auth","pass":false,"durationMs":1,"error":"boom"}],"summary":{"total":1,"passed":0,"failed":1}}'
+fi
+exit "${FAKE_NPM_RC:-0}"
+FAKE_NPM_EOF
+  chmod +x "$FAKE_BIN/aws" "$FAKE_BIN/npm"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log" FAKE_NPM_LOG="$TMP_DIR/npm-call-log" FAKE_NPM_ENV="$TMP_DIR/npm-env"
+  rm -f "$FAKE_AWS_LOG" "$FAKE_NPM_LOG" "$FAKE_NPM_ENV"
+  SMOKE_DIR="$TMP_DIR/smoke-run"
+  rm -rf "$SMOKE_DIR"
+  mkdir -p "$SMOKE_DIR"
+}
+
+# Runs run_post_deploy_smoke in $SMOKE_DIR with the full fixture config unless
+# a variable is overridden by the caller. Sets smoke_rc, smoke_out, SMOKE_STATUS.
+run_smoke_case() {
+  local env_name="$1"
+  set +e
+  smoke_out=$(
+    cd "$SMOKE_DIR" || exit 1
+    export ENVIRONMENT="$env_name" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+    export SMOKE_USERNAME="${SMOKE_USERNAME:-smoke-user}" SMOKE_PASSWORD="${SMOKE_PASSWORD:-S3cr3t-pw-value}"
+    export SMOKE_PROJECT_ID="${SMOKE_PROJECT_ID:-proj-1}" SMOKE_ECHO_WORKFLOW_ID="${SMOKE_ECHO_WORKFLOW_ID:-wf-1}" SMOKE_TOOL_ID="${SMOKE_TOOL_ID:-tool-1}"
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+    rc=$?
+    echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+    exit $rc
+  )
+  smoke_rc=$?
+  set -e 2>/dev/null || true
+  smoke_status=$(echo "$smoke_out" | sed -n 's/^SMOKE_STATUS_RESULT=//p')
+  smoke_plain=$(echo "$smoke_out" | strip_ansi)
+}
+
+section "smoke: passing smoke -> rc=0, status passed, report written, env wired from stack outputs"
+make_smoke_fakes
+export FAKE_NPM_RC=0
+run_smoke_case staging
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ]; then
+  pass "passing smoke returns 0 and records status passed"
+else
+  fail "expected rc=0 status=passed; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+if grep -qF "npm run --silent smoke --prefix backend" "$FAKE_NPM_LOG" 2>/dev/null; then
+  pass "runs npm run --silent smoke --prefix backend"
+else
+  fail "smoke command not run as expected: $(cat "$FAKE_NPM_LOG" 2>/dev/null)"
+fi
+if grep -q "^USER_POOL_ID=us-east-1_abc$" "$FAKE_NPM_ENV" \
+  && grep -q "^CLIENT_ID=client123$" "$FAKE_NPM_ENV" \
+  && grep -q "^APPSYNC_URL=https://x.appsync-api.us-east-1.amazonaws.com/graphql$" "$FAKE_NPM_ENV" \
+  && grep -q "^REGION=us-east-1$" "$FAKE_NPM_ENV"; then
+  pass "pool, client, AppSync URL and region come from the backend stack outputs"
+else
+  fail "smoke env not wired from stack outputs: $(cat "$FAKE_NPM_ENV" 2>/dev/null)"
+fi
+if grep -q "^SMOKE_USERNAME=smoke-user$" "$FAKE_NPM_ENV" \
+  && grep -q "^PROJECT_ID=proj-1$" "$FAKE_NPM_ENV" \
+  && grep -q "^ECHO_WORKFLOW_ID=wf-1$" "$FAKE_NPM_ENV" \
+  && grep -q "^SMOKE_TOOL_ID=tool-1$" "$FAKE_NPM_ENV"; then
+  pass "fixture variables are mapped onto the names the smoke script reads"
+else
+  fail "fixture variables not mapped: $(cat "$FAKE_NPM_ENV" 2>/dev/null)"
+fi
+if grep -q "citadel-backend-staging" "$FAKE_AWS_LOG"; then
+  pass "stack outputs are read from citadel-backend-<environment>"
+else
+  fail "backend stack not queried: $(cat "$FAKE_AWS_LOG" 2>/dev/null)"
+fi
+if [ -s "$SMOKE_DIR/deployment-smoke-report.json" ] && grep -q '"failed":0' "$SMOKE_DIR/deployment-smoke-report.json"; then
+  pass "the JSON report is written to deployment-smoke-report.json"
+else
+  fail "report not written: $(cat "$SMOKE_DIR/deployment-smoke-report.json" 2>/dev/null)"
+fi
+if ! echo "$smoke_out" | grep -q "S3cr3t-pw-value" && ! grep -q "S3cr3t-pw-value" "$TMP_DIR/deploy.log" 2>/dev/null; then
+  pass "the smoke password never reaches the output or the deploy log"
+else
+  fail "smoke password leaked into output or the deploy log"
+fi
+
+section "smoke: failing smoke -> rc=1, status failed, failing report kept"
+make_smoke_fakes
+export FAKE_NPM_RC=1
+run_smoke_case staging
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ]; then
+  pass "failing smoke returns 1 and records status failed"
+else
+  fail "expected rc=1 status=failed; rc=$smoke_rc status=$smoke_status"
+fi
+if grep -q '"failed":1' "$SMOKE_DIR/deployment-smoke-report.json" 2>/dev/null; then
+  pass "the failing report is kept for the artifact upload"
+else
+  fail "failing report missing: $(cat "$SMOKE_DIR/deployment-smoke-report.json" 2>/dev/null)"
+fi
+if echo "$smoke_plain" | grep -q "auth" && echo "$smoke_plain" | grep -q "boom"; then
+  pass "the failing check name and error are printed"
+else
+  fail "failing check not printed: $smoke_plain"
+fi
+export FAKE_NPM_RC=0
+
+section "smoke: fixture config missing in dev -> warns, status skipped, rc=0, smoke not run"
+make_smoke_fakes
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+  rc=$?
+  echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+  exit $rc
+)
+smoke_rc=$?
+set -e 2>/dev/null || true
+smoke_status=$(echo "$smoke_out" | sed -n 's/^SMOKE_STATUS_RESULT=//p')
+smoke_plain=$(echo "$smoke_out" | strip_ansi)
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "skipped" ] && echo "$smoke_plain" | grep -q "SMOKE_PROJECT_ID"; then
+  pass "dev with a missing fixture variable warns, names it and skips"
+else
+  fail "expected rc=0 status=skipped naming SMOKE_PROJECT_ID; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+if [ ! -f "$FAKE_NPM_LOG" ]; then
+  pass "the smoke is not run when its fixtures are missing"
+else
+  fail "smoke ran without its fixtures: $(cat "$FAKE_NPM_LOG")"
+fi
+
+section "smoke: fixture config missing outside dev -> refuses, status not_configured, rc=1"
+make_smoke_fakes
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="prod" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="" SMOKE_PASSWORD="" SMOKE_PROJECT_ID="p" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+  rc=$?
+  echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+  exit $rc
+)
+smoke_rc=$?
+set -e 2>/dev/null || true
+smoke_status=$(echo "$smoke_out" | sed -n 's/^SMOKE_STATUS_RESULT=//p')
+smoke_plain=$(echo "$smoke_out" | strip_ansi)
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "not_configured" ] \
+  && echo "$smoke_plain" | grep -q "SMOKE_USERNAME" && echo "$smoke_plain" | grep -q "SMOKE_PASSWORD" \
+  && echo "$smoke_plain" | grep -q -- "--no-verify"; then
+  pass "prod with missing variables fails, names them and points at --no-verify"
+else
+  fail "expected rc=1 status=not_configured naming the variables; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+if [ ! -f "$FAKE_NPM_LOG" ]; then
+  pass "the smoke is not run without its fixtures"
+else
+  fail "smoke ran without its fixtures: $(cat "$FAKE_NPM_LOG")"
+fi
+
+section "smoke: backend stack outputs missing -> refuses, rc=1, smoke not run"
+make_smoke_fakes
+export FAKE_SMOKE_OUTPUTS=no
+run_smoke_case staging
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ] && echo "$smoke_plain" | grep -q "UserPoolId"; then
+  pass "missing stack outputs fail the smoke step and name the output"
+else
+  fail "expected rc=1 status=failed naming UserPoolId; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+if [ ! -f "$FAKE_NPM_LOG" ]; then
+  pass "the smoke is not run without its stack outputs"
+else
+  fail "smoke ran without stack outputs: $(cat "$FAKE_NPM_LOG")"
+fi
+unset FAKE_SMOKE_OUTPUTS
+
+section "smoke: write_manifest records the smoke status"
+reset_fakes
+cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+exit 0
+FAKE_AWS_EOF
+chmod +x "$FAKE_BIN/aws"
+SMOKE_MANIFEST_DIR="$TMP_DIR/smoke-manifest"
+mkdir -p "$SMOKE_MANIFEST_DIR"
+(
+  cd "$SMOKE_MANIFEST_DIR" || exit 1
+  export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export GIT_SHA="abc1234" GIT_BRANCH="main" GIT_DIRTY="clean" DEPLOY_MODE="all" STACK_NAME="" EXPECT_REF="main"
+  SMOKE_STATUS="failed"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" write_manifest >/dev/null 2>&1
+)
+if grep -q '"smoke": "failed"' "$SMOKE_MANIFEST_DIR/deployment-manifest.json" 2>/dev/null; then
+  pass "manifest carries smoke=failed"
+else
+  fail "manifest missing smoke status: $(cat "$SMOKE_MANIFEST_DIR/deployment-manifest.json" 2>/dev/null)"
+fi
+(
+  cd "$SMOKE_MANIFEST_DIR" || exit 1
+  export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export GIT_SHA="abc1234" GIT_BRANCH="main" GIT_DIRTY="clean" DEPLOY_MODE="frontend" STACK_NAME="" EXPECT_REF="main"
+  unset SMOKE_STATUS
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" write_manifest >/dev/null 2>&1
+)
+if grep -q '"smoke": "not_run"' "$SMOKE_MANIFEST_DIR/deployment-manifest.json" 2>/dev/null; then
+  pass "manifest carries smoke=not_run when the smoke step did not run"
+else
+  fail "manifest missing not_run default: $(cat "$SMOKE_MANIFEST_DIR/deployment-manifest.json" 2>/dev/null)"
+fi
+
+section "smoke: main flow runs the smoke after the health check and before the manifest, for all and backend modes only"
+sm_case_end=$(grep -n '^esac$' "$DEPLOY_SH" | awk -F: '$1 > 1400 {print $1; exit}')
+sm_health_line=$(grep -n '\[ -n "\$FRONTEND_URL" \] && health_check' "$DEPLOY_SH" | cut -d: -f1)
+sm_call_line=$(grep -n 'run_post_deploy_smoke' "$DEPLOY_SH" | grep -v '^[0-9]*:run_post_deploy_smoke()' | grep -v '^[0-9]*:#' | head -1 | cut -d: -f1)
+sm_manifest_line=$(grep -n '^write_manifest$' "$DEPLOY_SH" | cut -d: -f1)
+sm_guard_line=$(grep -n 'DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]' "$DEPLOY_SH" | awk -F: -v c="${sm_call_line:-0}" '$1 < c {l=$1} END{print l}')
+if [ -n "$sm_call_line" ] && [ -n "$sm_health_line" ] && [ "$sm_call_line" -gt "$sm_health_line" ]; then
+  pass "smoke runs after the frontend health check (line $sm_call_line > $sm_health_line)"
+else
+  fail "smoke not after the health check; health=$sm_health_line call=$sm_call_line"
+fi
+if [ -n "$sm_call_line" ] && [ -n "$sm_manifest_line" ] && [ "$sm_call_line" -lt "$sm_manifest_line" ]; then
+  pass "smoke runs before the manifest is written (so the manifest records it)"
+else
+  fail "smoke not before write_manifest; call=$sm_call_line manifest=$sm_manifest_line"
+fi
+if [ -n "$sm_guard_line" ] && [ "$sm_guard_line" -gt "$sm_case_end" ]; then
+  pass "smoke call is guarded by DEPLOY_MODE all|backend"
+else
+  fail "smoke call not guarded by an all|backend DEPLOY_MODE test; guard=$sm_guard_line"
+fi
+if sed -n "${sm_guard_line:-1},${sm_manifest_line:-1}p" "$DEPLOY_SH" | grep -q 'NO_VERIFY'; then
+  pass "--no-verify skips the smoke"
+else
+  fail "smoke is not skipped by --no-verify"
 fi
 
 # Summary

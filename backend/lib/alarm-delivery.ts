@@ -32,7 +32,10 @@ import { NagSuppressions } from "./nag-suppressions-compat";
  *                first (this cannot be done by CDK); the resulting workspace
  *                id is what `ALARM_SLACK_WORKSPACE_ID` carries.
  *   - `none`   — no subscription (alarms stay wired to their topic, but no
- *                external destination). The explicit opt-out.
+ *                external destination). The explicit opt-out for dev/test.
+ *                Prod-like environments refuse it unless a dated
+ *                acknowledgement is set (ALARM_DELIVERY_NONE_ACK_UNTIL, see
+ *                "Unconfigured-case policy" below).
  *
  * ## KMS grants are unconditional, not gated on delivery mode
  *
@@ -61,9 +64,19 @@ import { NagSuppressions } from "./nag-suppressions-compat";
  * An unset/placeholder destination is NOT a hard synth failure in
  * dev/test/local, because this OSS dev clone's `backend/.env` holds
  * placeholders and CI has no `.env` at all — both must still `cdk synth`
- * cleanly. It IS a hard synth failure (throw) for `staging`/`prod`, where a
- * muted alarm is an on-call hazard and a mere CDK warning would be ignored.
- * The explicit `ALARM_DELIVERY=none` opt-out is always honoured everywhere.
+ * cleanly. It IS a hard synth failure (throw) for prod-like environments
+ * (see `isProdLikeEnvironment`), where a muted alarm is an on-call hazard and
+ * a mere CDK warning would be ignored.
+ *
+ * The explicit `ALARM_DELIVERY=none` opt-out is honoured in dev/test. In a
+ * prod-like environment it is refused (alarms would reach no human) unless
+ * the operator sets a dated acknowledgement:
+ * `ALARM_DELIVERY_NONE_ACK_UNTIL=<ISO date>` (or `-c
+ * alarmDeliveryNoneAckUntil=...`). The acknowledgement is valid only while the
+ * current time is before that date, so an opt-out has to be renewed on
+ * purpose instead of lasting forever. Same shape as the legacy cutoffs in
+ * `external-id-cutoff.ts`, read from the environment so `deploy.sh` needs no
+ * new flag.
  *
  * This mirrors the repo's existing env-scoped `shouldWarnOnPlaceholder`
  * pattern in `frontend-origin.ts`, but ESCALATES warn->throw for prod-like
@@ -89,11 +102,25 @@ export const ALARM_DELIVERY_ENV = {
   EMAIL: "ALARM_EMAIL",
   SLACK_WORKSPACE_ID: "ALARM_SLACK_WORKSPACE_ID",
   SLACK_CHANNEL_ID: "ALARM_SLACK_CHANNEL_ID",
+  /**
+   * ISO date until which `ALARM_DELIVERY=none` is acknowledged for a
+   * prod-like environment.
+   */
+  NONE_ACK_UNTIL: "ALARM_DELIVERY_NONE_ACK_UNTIL",
 } as const;
 
-/** Environments where an unconfigured/placeholder destination is fatal. */
+/**
+ * Environments where an unconfigured/placeholder destination is fatal and
+ * `ALARM_DELIVERY=none` needs a dated acknowledgement.
+ *
+ * Matches `staging` and any name that starts with `prod` or `prd`
+ * (`prod`, `production`, `prod-eu`, `prd`, ...), case-insensitively. The
+ * deployment docs use `prod`; the prefix match keeps a differently spelled
+ * production name from slipping past as if it were dev. It errs towards
+ * "prod-like": a name such as `product-demo` is treated as prod-like too.
+ */
 export function isProdLikeEnvironment(environment: string): boolean {
-  return environment === "staging" || environment === "prod";
+  return /^(staging|prod|prd)/.test(environment.trim().toLowerCase());
 }
 
 /**
@@ -162,6 +189,8 @@ export interface ResolveAlarmDeliveryOptions {
   readonly env?: Record<string, string | undefined>;
   /** Optional CDK-context reader (e.g. `app.node.tryGetContext`). */
   readonly context?: (key: string) => unknown;
+  /** Clock for the `none` acknowledgement. Defaults to `new Date()`. */
+  readonly now?: () => Date;
 }
 
 function read(
@@ -191,12 +220,62 @@ export function alarmDeliveryRemediation(environment: string): string {
   );
 }
 
+/** Remediation text for `ALARM_DELIVERY=none` in a prod-like environment. */
+export function alarmDeliveryNoneRefusal(environment: string): string {
+  return (
+    `${ALARM_DELIVERY_ENV.MODE}=none is refused for '${environment}': ` +
+    `CloudWatch alarms would reach no human. Set ${ALARM_DELIVERY_ENV.MODE} ` +
+    `to 'email' (+ ${ALARM_DELIVERY_ENV.EMAIL}) or 'slack' (+ ` +
+    `${ALARM_DELIVERY_ENV.SLACK_WORKSPACE_ID} and ` +
+    `${ALARM_DELIVERY_ENV.SLACK_CHANNEL_ID}), or acknowledge the gap for a ` +
+    `limited time with ${ALARM_DELIVERY_ENV.NONE_ACK_UNTIL}=<future ISO ` +
+    `date, e.g. 2027-03-01T00:00:00Z> (or -c alarmDeliveryNoneAckUntil=...).`
+  );
+}
+
+/** ISO 8601 date, or date and time with an optional zone. */
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+/**
+ * Throw unless `ALARM_DELIVERY_NONE_ACK_UNTIL` holds an ISO date that is
+ * still in the future. Called only for `none` in a prod-like environment.
+ */
+function requireNoneAcknowledgement(
+  opts: ResolveAlarmDeliveryOptions,
+  environment: string,
+): void {
+  const raw = read(
+    opts,
+    ALARM_DELIVERY_ENV.NONE_ACK_UNTIL,
+    "alarmDeliveryNoneAckUntil",
+  );
+  if (raw === undefined) {
+    throw new Error(alarmDeliveryNoneRefusal(environment));
+  }
+  const until = ISO_DATE_RE.test(raw) ? Date.parse(raw) : Number.NaN;
+  if (Number.isNaN(until)) {
+    throw new Error(
+      `${ALARM_DELIVERY_ENV.NONE_ACK_UNTIL}='${raw}' is not an ISO date ` +
+        `(for example 2027-03-01T00:00:00Z). ` +
+        alarmDeliveryNoneRefusal(environment),
+    );
+  }
+  const now = (opts.now ?? (() => new Date()))().getTime();
+  if (now >= until) {
+    throw new Error(
+      `${ALARM_DELIVERY_ENV.NONE_ACK_UNTIL}='${raw}' has expired. ` +
+        alarmDeliveryNoneRefusal(environment),
+    );
+  }
+}
+
 /**
  * Resolve the alarm-delivery config from env/context.
  *
  * Throws for prod-like environments when the destination is unset/placeholder
- * or incomplete, or for ANY environment when the value is a recognised-but-
- * invalid mode (a typo, which should never pass silently). Returns
+ * or incomplete or when `none` has no unexpired dated acknowledgement, or
+ * for ANY environment when the value is a recognised-but-invalid mode (a typo, which should never pass silently). Returns
  * `{ mode: 'none' }` for a dev/test/local unset/placeholder destination so
  * the OSS dev clone and CI both synth cleanly.
  */
@@ -220,6 +299,9 @@ export function resolveAlarmDeliveryConfig(
   const mode = rawMode.toLowerCase();
 
   if (mode === "none") {
+    if (isProdLikeEnvironment(environment)) {
+      requireNoneAcknowledgement(opts, environment);
+    }
     return { mode: "none" };
   }
 

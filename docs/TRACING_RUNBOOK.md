@@ -86,13 +86,15 @@ same allowlist/reject-first discipline as `xray-filter.ts`.
 > `spans` backend's schema is fully verified. **The cutover is complete in
 > dev**: `TRACE_BACKEND=spans` is live in dev, spans are annotated, and the
 > waterfall viewer was verified 2026-09-23 against execution `b0931a17`
-> with governance ledger links rendering correctly. The `xray:Get*` IAM
-> grant on the `TraceQueryHandler` role was removed in the same PR that
-> marked this cutover complete — see "Cutover procedure" step 6 below.
-> Rollback: set `TRACE_BACKEND=xray` **and** re-add the
-> `xray:GetTraceSummaries`/`BatchGetTraces` grant (+ NagSuppression) to
-> `telemetry-stack.ts` in a deploy — the grant is no longer present by
-> default, so rollback requires an IAM change, not just an env flip.
+> with governance ledger links rendering correctly. **The IAM grant on the
+> `TraceQueryHandler` role follows `TRACE_BACKEND`** (`telemetry-stack.ts`,
+> `resolveTraceBackend`): `xray` (the default) gets
+> `xray:GetTraceSummaries`/`BatchGetTraces`, `spans` gets the Logs Insights
+> actions, and the role never holds both. An earlier change removed the
+> `xray:Get*` grant outright after the dev cutover, which left a default
+> deployment unable to read traces (CIT-564). Rollback: set
+> `TRACE_BACKEND=xray` and deploy `citadel-telemetry-<env>`; the deploy
+> swaps the grant along with the variable.
 
 ### Cutover procedure (switching an environment's `TRACE_BACKEND` from `xray` to `spans`)
 
@@ -101,15 +103,13 @@ same allowlist/reject-first discipline as `xray-filter.ts`.
 procedure is the recommended path for any adopter choosing `spans` over the
 default `xray`, not merely an internal cutover.
 
-Both IAM permission sets were granted on the `TraceQueryHandler` role during
-the transition; as of the dev cutover (2026-09-23, see the warning above),
-the `xray:Get*` grant has been removed and only the Logs Insights
-permission set (`StartQuery`/`GetQueryResults`/`StopQuery`) remains. In an
-environment that has not yet completed the cutover cleanup, both sets are
-still present, so switching `TRACE_BACKEND` there is an env-only change —
-no IAM/CDK-permission deploy needed at switch time. Once the `xray:Get*`
-grant is removed (step 6), rolling back to `xray` in that environment
-requires re-adding the grant in a deploy, not just an env flip.
+The `TraceQueryHandler` role holds the permission set for the selected
+backend only: `xray:GetTraceSummaries`/`BatchGetTraces` for `xray`, the Logs
+Insights actions (`StartQuery`/`GetQueryResults`/`StopQuery`) for `spans`.
+Switching `TRACE_BACKEND` is therefore one change in `backend/.env` and one
+deploy of `citadel-telemetry-<env>`, which swaps the variable and the grant
+together. Enable CloudWatch Transaction Search first (step 2), because without
+it the `spans` viewer shows an empty trace rather than an error.
 
 1. **Verify the aws/spans schema with a real sample** (blocking,
    pre-requisite — do this BEFORE step 2). In a dev account with
@@ -150,21 +150,19 @@ requires re-adding the grant in a deploy, not just an env flip.
 5. **Reversible**: set `TRACE_BACKEND` back to `xray` instantly if the
    `spans` path misbehaves — this works right up until the account-wide
    Transaction Search switch itself is reverted (which is the actually
-   hard-to-reverse step, not the env var). **Note (post-cutover):** once
-   step 6 below has shipped, an env-only rollback is no longer sufficient
-   in an environment where the `xray:Get*` grant has been removed — the
-   grant must be re-added to `telemetry-stack.ts` in a deploy alongside
-   flipping `TRACE_BACKEND` back to `xray`.
+   hard-to-reverse step, not the env var). Rolling back is the same
+   one-line `.env` change and a telemetry-stack deploy, which restores the
+   `xray:Get*` grant together with the variable.
 6. **Deferred cleanup — DONE for dev (2026-09-23, this PR).** Schema
    verified 2026-09-21/23 against live `aws/spans` samples;
    `TRACE_BACKEND=spans` is live in dev; the waterfall viewer was verified
    2026-09-23 against execution `b0931a17` with governance ledger links
-   rendering correctly. The `xray:GetTraceSummaries`/`BatchGetTraces` grant
-   and its NagSuppression were removed from `telemetry-stack.ts` in this
-   PR — the `TraceQueryHandler` role's only remaining `Resource:*` grant is
-   the Logs Insights `GetQueryResults`/`StopQuery` pair. Rollback = set
-   `TRACE_BACKEND=xray` **and** re-add the `xray:Get*` grant in a deploy
-   (see the warning above). Still open: consider removing the X-Ray
+   rendering correctly. The grant selection (CIT-564) replaced the earlier
+   outright removal of the `xray:GetTraceSummaries`/`BatchGetTraces` grant:
+   with `TRACE_BACKEND=spans` the role's only `Resource:*` grant is the Logs
+   Insights `GetQueryResults`/`StopQuery` pair, and with `xray` it is the
+   X-Ray read pair. Rollback = set `TRACE_BACKEND=xray` and deploy (see the
+   note above). Still open: consider removing the X-Ray
    fetch/parse path (`xray-filter.ts`, `xray-waterfall.ts`, the X-Ray
    branches in `trace-query-handler.ts`) entirely, and repeat this cleanup
    in any other environment once `spans` is confirmed stable there too.
