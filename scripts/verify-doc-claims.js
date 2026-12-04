@@ -20,6 +20,22 @@
  *      every IntegrationType enum value (backend/src/schema/schema.graphql)
  *      that has no connector spec, so an enum-only type is never presented as
  *      a working connector.
+ *   4. The alarm count: the `alarmName` entries of backend/lib/telemetry-stack.ts
+ *      vs. "dashboard and N alarms" in README.md and the `## Alarms (N` heading
+ *      of docs/OBSERVABILITY.md.
+ *   5. The resolver count: the `*-resolver.ts` files in backend/src/lambda vs.
+ *      the count in backend/README.md, and no "N+ resolvers" claim above it.
+ *   6. Toolchain versions: every "Python 3.NN" and "Node.js NN" in README.md,
+ *      backend/README.md and docs/*.md vs. the Lambda runtimes in
+ *      backend/lib/runtime-constants.ts.
+ *   7. Register citations: every `path:line` citation in docs/RISK_REGISTER.md
+ *      names an existing file and a line range inside it.
+ *   8. Runbook environment variables: every UPPER_SNAKE variable
+ *      docs/GOVERNANCE_ROLLOUT_RUNBOOK.md names is mentioned by some source file
+ *      under backend/ or arbiter/, unless the runbook marks it retired.
+ *   9. Runbook freshness: every runbook carries a "Last verified against code:
+ *      YYYY-MM-DD" line with a real, non-future date, and every repository path
+ *      it cites exists.
  *
  * Each check is a pure function over source text (exported for
  * scripts/__tests__/verify-doc-claims.test.js).
@@ -262,11 +278,306 @@ function checkIntegrationClaims(sources) {
   return failures;
 }
 
-const CHECKS = [checkStackClaims, checkDatastoreClaims, checkIntegrationClaims];
+// ---------------------------------------------------------------------------
+// Alarm, resolver, toolchain, citation and runbook checks
+// ---------------------------------------------------------------------------
+
+/** The number of CloudWatch alarms the telemetry stack creates (`alarmName:` entries). */
+function telemetryAlarmCount(telemetryStackSource) {
+  return (telemetryStackSource.match(/^\s*alarmName:\s*`/gm) || []).length;
+}
+
+/** The number of top-level `*-resolver.ts` Lambda entry files (tests excluded). */
+function resolverFileCount(lambdaFileNames) {
+  return lambdaFileNames.filter((f) => /-resolver\.ts$/.test(f) && !/\.test\.ts$/.test(f)).length;
+}
+
+function claimsOnLines(text, pattern) {
+  const claims = [];
+  text.split('\n').forEach((lineText, index) => {
+    for (const match of lineText.matchAll(new RegExp(pattern.source, pattern.flags))) {
+      claims.push({ count: parseInt(match[1], 10), line: index + 1 });
+    }
+  });
+  return claims;
+}
+
+function checkAlarmClaims(sources) {
+  const actual = telemetryAlarmCount(sources.telemetryStackSource);
+  const failures = [];
+  const where = `backend/lib/telemetry-stack.ts has ${actual} alarmName entries`;
+
+  const readmeClaims = claimsOnLines(sources.readme, /dashboard and (\d+) (?:SLO )?alarms/gi);
+  if (readmeClaims.length === 0) {
+    failures.push('README.md has no "dashboard and N alarms" claim to verify against the telemetry stack.');
+  }
+  for (const claim of readmeClaims) {
+    if (claim.count !== actual) {
+      failures.push(`README.md:${claim.line}: claims ${claim.count} alarms, ${where}`);
+    }
+  }
+
+  const observability = (sources.docs || {})['docs/OBSERVABILITY.md'];
+  if (observability !== undefined) {
+    for (const claim of claimsOnLines(observability, /^## Alarms \((\d+)\b/g)) {
+      if (claim.count !== actual) {
+        failures.push(`docs/OBSERVABILITY.md:${claim.line}: claims ${claim.count} alarms, ${where}`);
+      }
+    }
+  }
+  return failures;
+}
+
+function checkResolverClaims(sources) {
+  const actual = resolverFileCount(sources.lambdaFileNames);
+  const where = `backend/src/lambda has ${actual} \`*-resolver.ts\` files`;
+  const failures = [];
+
+  const claims = claimsOnLines(sources.backendReadme, /(\d+)\s+(?:`\*-resolver\.ts`\s+files|resolver files)/g);
+  if (claims.length === 0) {
+    failures.push('backend/README.md has no "N `*-resolver.ts` files" claim to verify against backend/src/lambda.');
+  }
+  for (const claim of claims) {
+    if (claim.count !== actual) {
+      failures.push(`backend/README.md:${claim.line}: claims ${claim.count} resolver files, ${where}`);
+    }
+  }
+
+  for (const [file, text] of [['backend/README.md', sources.backendReadme], ...Object.entries(sources.docs || {})]) {
+    for (const claim of claimsOnLines(text, /(\d+)\+\s+resolvers/g)) {
+      if (claim.count > actual) {
+        failures.push(`${file}:${claim.line}: claims ${claim.count}+ resolvers, ${where}`);
+      }
+    }
+  }
+  return failures;
+}
+
+/** The Python ("3.15") and Node ("26") versions of the Lambda runtimes. */
+function runtimeVersions(runtimeConstantsSource) {
+  const python = runtimeConstantsSource.match(/PYTHON_RUNTIME\s*=\s*lambda\.Runtime\.PYTHON_(\d+)_(\d+)/);
+  if (!python) {
+    throw new Error('could not locate `PYTHON_RUNTIME = lambda.Runtime.PYTHON_N_NN` in runtime-constants.ts.');
+  }
+  const node = runtimeConstantsSource.match(/NODE_RUNTIME\s*=\s*lambda\.Runtime\.NODEJS_(\d+)_X/);
+  if (!node) {
+    throw new Error('could not locate `NODE_RUNTIME = lambda.Runtime.NODEJS_NN_X` in runtime-constants.ts.');
+  }
+  return { python: `${python[1]}.${python[2]}`, node: node[1] };
+}
+
+function checkToolchainClaims(sources) {
+  const { python, node } = runtimeVersions(sources.runtimeConstantsSource);
+  const failures = [];
+  const files = [
+    ['README.md', sources.readme],
+    ['backend/README.md', sources.backendReadme || ''],
+    ...Object.entries(sources.docs || {}),
+  ];
+  for (const [file, text] of files) {
+    text.split('\n').forEach((lineText, index) => {
+      for (const match of lineText.matchAll(/\bPython (3\.\d+)\b/g)) {
+        if (match[1] !== python) {
+          failures.push(
+            `${file}:${index + 1}: names Python ${match[1]}, the Lambda runtime is Python ${python} (backend/lib/runtime-constants.ts)`,
+          );
+        }
+      }
+      for (const match of lineText.matchAll(/\bNode\.js (\d+)/g)) {
+        if (match[1] !== node) {
+          failures.push(
+            `${file}:${index + 1}: names Node.js ${match[1]}, the Lambda runtime is Node.js ${node} (backend/lib/runtime-constants.ts)`,
+          );
+        }
+      }
+    });
+  }
+  return failures;
+}
+
+/**
+ * Backticked `dir/file.ext:first-last` citations in a text, with the 1-based
+ * line of the text they sit on. Only paths with a directory part count, and a
+ * path may carry several ranges (`file:1-2:7-9`).
+ */
+function citedFileLines(text) {
+  const out = [];
+  text.split('\n').forEach((lineText, index) => {
+    for (const match of lineText.matchAll(/`([\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z]+)((?::\d+(?:-\d+)?)+)`/g)) {
+      for (const range of match[2].matchAll(/:(\d+)(?:-(\d+))?/g)) {
+        const first = parseInt(range[1], 10);
+        out.push({ file: match[1], first, last: range[2] ? parseInt(range[2], 10) : first, line: index + 1 });
+      }
+    }
+  });
+  return out;
+}
+
+function checkRegisterCitations(sources) {
+  const file = 'docs/RISK_REGISTER.md';
+  const text = (sources.docs || {})[file];
+  if (text === undefined) return [`${file} is missing.`];
+  const failures = [];
+  for (const cite of citedFileLines(text)) {
+    const range = cite.last !== cite.first ? `${cite.first}-${cite.last}` : `${cite.first}`;
+    const stat = sources.statFile(cite.file);
+    if (!stat) {
+      failures.push(`${file}:${cite.line}: cites ${cite.file}:${range}, which does not exist`);
+    } else if (cite.last > stat.lines) {
+      failures.push(
+        `${file}:${cite.line}: cites ${cite.file}:${range}, but the file has ${stat.lines} lines; update the citation`,
+      );
+    }
+  }
+  return failures;
+}
+
+const RUNBOOK_DOC = /^docs\/(?:[A-Za-z_]*RUNBOOKS?[A-Za-z_]*\.md|runbooks\/[^/]+\.md)$/;
+const REPO_PATH_REFERENCE = /`((?:backend|arbiter|frontend|scripts|docs|service|\.github)\/[^`\s]+)`/g;
+const MODULE_SUFFIXES = ['', '.py', '.ts', '.tsx', '.js', '.mjs', '.sh', '.md', '.json'];
+
+function isValidIsoDate(value) {
+  const [y, m, d] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  return date.getUTCFullYear() === y && date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+}
+
+function checkRunbookFreshness(sources) {
+  const today = sources.today || new Date().toISOString().slice(0, 10);
+  const failures = [];
+  for (const [file, text] of Object.entries(sources.docs || {})) {
+    if (!RUNBOOK_DOC.test(file)) continue;
+
+    const verified = text.match(/Last verified against code:\*{0,2}\s*(\d{4}-\d{2}-\d{2})/);
+    if (!verified) {
+      failures.push(`${file}: no "Last verified against code: YYYY-MM-DD" line`);
+    } else if (!isValidIsoDate(verified[1])) {
+      failures.push(`${file}: last-verified date ${verified[1]} is not a valid date`);
+    } else if (verified[1] > today) {
+      failures.push(`${file}: last-verified date ${verified[1]} is in the future (today is ${today})`);
+    }
+
+    text.split('\n').forEach((lineText, index) => {
+      for (const match of lineText.matchAll(REPO_PATH_REFERENCE)) {
+        const reference = match[1]
+          .replace(/#.*$/, '')
+          .replace(/(?::\d+(?:-\d+)?)+$/, '')
+          .replace(/[.,;:]+$/, '');
+        if (/[*<>{}()$]/.test(reference) || /(^|\/)\.env/.test(reference)) continue;
+        if (!MODULE_SUFFIXES.some((suffix) => sources.statFile(reference + suffix))) {
+          failures.push(`${file}:${index + 1}: cites ${reference}, which does not exist`);
+        }
+      }
+    });
+  }
+  return failures;
+}
+
+/**
+ * Environment variables the rollout runbook names must be read by some code.
+ * The runbook once told operators to set a per-Lambda GOVERNANCE_MODE that no
+ * code reads. A name the runbook lists on purpose as retired carries a
+ * `<!-- doc-claims: retired NAME -->` marker.
+ */
+const ENV_VARIABLE_DOCS = ['docs/GOVERNANCE_ROLLOUT_RUNBOOK.md'];
+
+function envVariableIsMentioned(corpus, name) {
+  return new RegExp(`(?<![A-Z0-9_])${name}(?![A-Z0-9_])`).test(corpus);
+}
+
+function envVariableIsRead(corpus, name) {
+  const read = [
+    `process\\.env\\.${name}(?![A-Z0-9_])`,
+    `process\\.env\\[\\s*['"]${name}['"]`,
+    `environ(?:\\.get)?\\(\\s*['"]${name}['"]`,
+    `environ\\[\\s*['"]${name}['"]`,
+    `getenv\\(\\s*['"]${name}['"]`,
+  ].join('|');
+  return new RegExp(read).test(corpus);
+}
+
+function checkRunbookEnvVariables(sources) {
+  const failures = [];
+  for (const file of ENV_VARIABLE_DOCS) {
+    const text = (sources.docs || {})[file];
+    if (text === undefined) {
+      failures.push(`${file} is missing.`);
+      continue;
+    }
+    const retired = new Set(
+      Array.from(text.matchAll(/<!--\s*doc-claims:\s*retired\s+([A-Z0-9_]+)\s*-->/g)).map((m) => m[1]),
+    );
+    for (const name of retired) {
+      if (envVariableIsRead(sources.codeCorpus, name)) {
+        failures.push(`${file}: marks ${name} retired, but code under backend/ or arbiter/ reads it`);
+      }
+    }
+    const reported = new Set();
+    text.split('\n').forEach((lineText, index) => {
+      for (const match of lineText.matchAll(/`([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:=[^`]*)?`/g)) {
+        const name = match[1];
+        if (retired.has(name) || reported.has(name) || envVariableIsMentioned(sources.codeCorpus, name)) continue;
+        reported.add(name);
+        failures.push(
+          `${file}:${index + 1}: names ${name}, which no source file under backend/ or arbiter/ mentions; ` +
+            'remove it, or mark it retired with <!-- doc-claims: retired NAME -->',
+        );
+      }
+    });
+  }
+  return failures;
+}
+
+const CHECKS = [
+  checkStackClaims,
+  checkDatastoreClaims,
+  checkIntegrationClaims,
+  checkAlarmClaims,
+  checkResolverClaims,
+  checkToolchainClaims,
+  checkRegisterCitations,
+  checkRunbookFreshness,
+  checkRunbookEnvVariables,
+];
 
 // ---------------------------------------------------------------------------
 // I/O
 // ---------------------------------------------------------------------------
+
+const CORPUS_ROOTS = ['backend/lib', 'backend/src', 'backend/bin', 'arbiter'];
+const CORPUS_EXTENSIONS = new Set(['.ts', '.py', '.js', '.mjs', '.sh', '.json', '.yml']);
+const CORPUS_SKIP_DIRS = new Set(['node_modules', '__tests__', 'dist', 'cdk.out', '__pycache__', '.venv']);
+
+/** The text of every non-test source file under backend/ and arbiter/, plus deploy.sh and .env.example. */
+function readCodeCorpus(root) {
+  const chunks = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      // intentional: a source root that does not exist contributes nothing
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!CORPUS_SKIP_DIRS.has(entry.name)) walk(full);
+      } else if (CORPUS_EXTENSIONS.has(path.extname(entry.name)) && !/\.test\./.test(entry.name)) {
+        chunks.push(fs.readFileSync(full, 'utf8'));
+      }
+    }
+  };
+  for (const rel of CORPUS_ROOTS) walk(path.join(root, rel));
+  for (const rel of ['deploy.sh', path.join('backend', '.env.example')]) {
+    try {
+      chunks.push(fs.readFileSync(path.join(root, rel), 'utf8'));
+    } catch (err) {
+      // intentional: optional file
+    }
+  }
+  return chunks.join('\n');
+}
 
 function loadSources(root) {
   const read = (...parts) => {
@@ -278,7 +589,32 @@ function loadSources(root) {
   for (const name of fs.readdirSync(docsDir).filter((f) => f.endsWith('.md')).sort()) {
     docs[`docs/${name}`] = read('docs', name);
   }
+  const runbooksDir = path.join(docsDir, 'runbooks');
+  if (fs.existsSync(runbooksDir)) {
+    for (const name of fs.readdirSync(runbooksDir).filter((f) => f.endsWith('.md')).sort()) {
+      docs[`docs/runbooks/${name}`] = read('docs', 'runbooks', name);
+    }
+  }
+  const codeCorpus = readCodeCorpus(root);
+  const statFile = (rel) => {
+    try {
+      const full = path.join(root, rel);
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) return { lines: 0 };
+      const content = fs.readFileSync(full, 'utf8');
+      return { lines: content.split('\n').length - (content.endsWith('\n') ? 1 : 0) };
+    } catch (err) {
+      // intentional: a missing path is the answer ("does not exist"), not an error
+      return null;
+    }
+  };
   return {
+    backendReadme: read('backend', 'README.md'),
+    lambdaFileNames: fs.readdirSync(path.join(root, 'backend', 'src', 'lambda')),
+    telemetryStackSource: read('backend', 'lib', 'telemetry-stack.ts'),
+    runtimeConstantsSource: read('backend', 'lib', 'runtime-constants.ts'),
+    codeCorpus,
+    statFile,
     readme: read('README.md'),
     docs,
     appTsSource: read('backend', 'bin', 'app.ts'),
@@ -313,7 +649,10 @@ function main() {
   console.log(
     `verify-doc-claims: OK — ${stacks.length} stacks (${stacks.join(', ')}), ` +
       `${adapterEntryCount(sources.adapterRegistrySource)} data store adapters and ` +
-      `${connectorRegistryKeys(sources.connectorRegistrySource).length} integration types match README.md and docs/.`,
+      `${connectorRegistryKeys(sources.connectorRegistrySource).length} integration types, ` +
+      `${telemetryAlarmCount(sources.telemetryStackSource)} alarms and ` +
+      `${resolverFileCount(sources.lambdaFileNames)} resolver files match README.md and docs/; ` +
+      'toolchain versions, register citations and runbook freshness check out.',
   );
 }
 
@@ -330,6 +669,16 @@ module.exports = {
   checkStackClaims,
   checkDatastoreClaims,
   checkIntegrationClaims,
+  telemetryAlarmCount,
+  resolverFileCount,
+  runtimeVersions,
+  checkAlarmClaims,
+  checkResolverClaims,
+  checkToolchainClaims,
+  citedFileLines,
+  checkRegisterCitations,
+  checkRunbookFreshness,
+  checkRunbookEnvVariables,
   collectFailures,
   loadSources,
 };

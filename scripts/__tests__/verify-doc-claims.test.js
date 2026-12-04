@@ -20,6 +20,16 @@ const {
   findCountClaims,
   checkIntegrationClaims,
   checkDatastoreClaims,
+  telemetryAlarmCount,
+  resolverFileCount,
+  runtimeVersions,
+  checkAlarmClaims,
+  checkResolverClaims,
+  checkToolchainClaims,
+  citedFileLines,
+  checkRegisterCitations,
+  checkRunbookFreshness,
+  checkRunbookEnvVariables,
 } = require(SCRIPT);
 
 const REGISTRY_SOURCE = [
@@ -202,6 +212,364 @@ describe('checkDatastoreClaims', () => {
   test('fails when the README has no datastore count', () => {
     const failures = checkDatastoreClaims({ adapterRegistrySource, readme: 'nothing\n', docs: {} });
     expect(failures.join('\n')).toMatch(/Data Store Adapters/);
+  });
+});
+
+describe('telemetryAlarmCount', () => {
+  test('counts the alarmName entries of the telemetry stack', () => {
+    const source = [
+      'new cloudwatch.Alarm(this, "A", {',
+      '  alarmName: `citadel-a-${env}`,',
+      '});',
+      'new cloudwatch.Alarm(this, "B", {',
+      '    alarmName: `citadel-b-${env}`,',
+      '});',
+      '// alarmName: `citadel-commented-${env}` is a comment, not an alarm',
+    ].join('\n');
+    expect(telemetryAlarmCount(source)).toBe(2);
+  });
+});
+
+describe('resolverFileCount', () => {
+  test('counts only top-level *-resolver.ts files', () => {
+    const names = ['a-resolver.ts', 'b-resolver.ts', 'c-resolver.test.ts', 'resolver-helper.ts', 'd-resolver.js'];
+    expect(resolverFileCount(names)).toBe(2);
+  });
+});
+
+describe('checkAlarmClaims', () => {
+  const base = () => ({
+    telemetryStackSource: ['alarmName: `a`', 'alarmName: `b`', 'alarmName: `c`'].join('\n'),
+    readme: 'A dashboard and 3 alarms owned by the telemetry stack.\n',
+    docs: { 'docs/OBSERVABILITY.md': '## Alarms (3 — all → the topic)\n' },
+  });
+
+  test('passes when README and OBSERVABILITY state the stack count', () => {
+    expect(checkAlarmClaims(base())).toEqual([]);
+  });
+
+  test('fails when the README states another alarm count', () => {
+    const failures = checkAlarmClaims({ ...base(), readme: 'A dashboard and six alarms; a dashboard and 6 alarms\n' });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/README\.md:1: claims 6 alarms/);
+    expect(failures[0]).toMatch(/3 alarmName/);
+  });
+
+  test('fails when the OBSERVABILITY heading states another count', () => {
+    const failures = checkAlarmClaims({ ...base(), docs: { 'docs/OBSERVABILITY.md': 'x\n## Alarms (8 — all)\n' } });
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/OBSERVABILITY\.md:2: claims 8 alarms/);
+  });
+
+  test('fails when the README has no alarm count', () => {
+    expect(checkAlarmClaims({ ...base(), readme: 'nothing\n' }).join('\n')).toMatch(/no "dashboard and N alarms" claim/);
+  });
+});
+
+describe('checkResolverClaims', () => {
+  const lambdaFileNames = ['a-resolver.ts', 'b-resolver.ts', 'c-resolver.ts', 'x.ts'];
+
+  test('passes when backend/README states the resolver file count', () => {
+    const sources = {
+      lambdaFileNames,
+      backendReadme: '│   └── ... (3 `*-resolver.ts` files in total)\n',
+      docs: {},
+    };
+    expect(checkResolverClaims(sources)).toEqual([]);
+  });
+
+  test('fails when backend/README states a stale count', () => {
+    const sources = {
+      lambdaFileNames,
+      backendReadme: 'intro\n│   └── ... (13 resolver files total)\n',
+      docs: {},
+    };
+    const failures = checkResolverClaims(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/backend\/README\.md:2: claims 13 resolver files/);
+    expect(failures[0]).toMatch(/3 `\*-resolver\.ts` files/);
+  });
+
+  test('fails when a doc claims more "N+ resolvers" than exist', () => {
+    const sources = {
+      lambdaFileNames,
+      backendReadme: '(3 `*-resolver.ts` files in total)\n',
+      docs: { 'docs/RESOLVER_GUIDE.md': 'All 40+ resolvers follow the same pattern.\n' },
+    };
+    const failures = checkResolverClaims(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/RESOLVER_GUIDE\.md:1: claims 40\+ resolvers/);
+  });
+
+  test('accepts an "N+ resolvers" claim at or below the count', () => {
+    const sources = {
+      lambdaFileNames,
+      backendReadme: '(3 `*-resolver.ts` files in total)\n',
+      docs: { 'docs/RESOLVER_GUIDE.md': 'All 3+ resolvers follow the same pattern.\n' },
+    };
+    expect(checkResolverClaims(sources)).toEqual([]);
+  });
+
+  test('fails when backend/README has no resolver count', () => {
+    expect(checkResolverClaims({ lambdaFileNames, backendReadme: 'x\n', docs: {} }).join('\n')).toMatch(
+      /no "N `\*-resolver\.ts` files" claim/,
+    );
+  });
+});
+
+describe('runtimeVersions', () => {
+  test('reads the Python and Node majors from the CDK runtime constants', () => {
+    const source = [
+      'export const PYTHON_RUNTIME = lambda.Runtime.PYTHON_3_15;',
+      'export const NODE_RUNTIME = lambda.Runtime.NODEJS_26_X;',
+    ].join('\n');
+    expect(runtimeVersions(source)).toEqual({ python: '3.15', node: '26' });
+  });
+
+  test('throws when a runtime constant is missing', () => {
+    expect(() => runtimeVersions('export const NODE_RUNTIME = lambda.Runtime.NODEJS_26_X;')).toThrow(/PYTHON_RUNTIME/);
+  });
+});
+
+describe('checkToolchainClaims', () => {
+  const runtimeConstantsSource = [
+    'export const PYTHON_RUNTIME = lambda.Runtime.PYTHON_3_15;',
+    'export const NODE_RUNTIME = lambda.Runtime.NODEJS_26_X;',
+  ].join('\n');
+
+  test('passes when every Python and Node mention matches the runtimes', () => {
+    const sources = {
+      runtimeConstantsSource,
+      readme: 'Prerequisites: Node.js 26+, Python 3.15, CDK 2.100+\n',
+      backendReadme: 'Lambda (Node.js 26.x, Python 3.15)\n',
+      docs: { 'docs/ARCHITECTURE.md': '(Python 3.15) and (Node.js 26.x)\n' },
+    };
+    expect(checkToolchainClaims(sources)).toEqual([]);
+  });
+
+  test('fails on a stale Python version in a doc', () => {
+    const sources = {
+      runtimeConstantsSource,
+      readme: 'Node.js 26+, Python 3.15\n',
+      backendReadme: '',
+      docs: { 'docs/ARCHITECTURE.md': 'a\n(Python 3.14)\n' },
+    };
+    const failures = checkToolchainClaims(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/ARCHITECTURE\.md:2: names Python 3\.14, the Lambda runtime is Python 3\.15/);
+  });
+
+  test('fails on a stale Node version in backend/README', () => {
+    const sources = {
+      runtimeConstantsSource,
+      readme: 'Node.js 26+, Python 3.15\n',
+      backendReadme: '- Node.js 18.x or later\n',
+      docs: {},
+    };
+    const failures = checkToolchainClaims(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/backend\/README\.md:1: names Node\.js 18, the Lambda runtime is Node\.js 26/);
+  });
+
+  test('accepts a Python minor that only appears in a "cp" wheel tag or a different tool name', () => {
+    const sources = {
+      runtimeConstantsSource,
+      readme: 'Node.js 26+, Python 3.15\n',
+      backendReadme: '',
+      docs: { 'docs/DEPLOYMENT.md': 'a `cp315`-tagged wheel and python:3.15-slim-bookworm\n' },
+    };
+    expect(checkToolchainClaims(sources)).toEqual([]);
+  });
+});
+
+describe('citedFileLines', () => {
+  test('extracts file, first line and last line from backticked citations', () => {
+    const text = 'see `backend/lib/a.ts:10-20`, `backend/lib/a.ts:5` and `docs/X.md` and `ci.yml:3`.';
+    expect(citedFileLines(text)).toEqual([
+      { file: 'backend/lib/a.ts', first: 10, last: 20, line: 1 },
+      { file: 'backend/lib/a.ts', first: 5, last: 5, line: 1 },
+    ]);
+  });
+
+  test('handles several line ranges on one file', () => {
+    expect(citedFileLines('`backend/lib/a.ts:1-2:7-9`')).toEqual([
+      { file: 'backend/lib/a.ts', first: 1, last: 2, line: 1 },
+      { file: 'backend/lib/a.ts', first: 7, last: 9, line: 1 },
+    ]);
+  });
+});
+
+describe('checkRegisterCitations', () => {
+  const stat = (file) => ({ 'backend/lib/a.ts': { lines: 50 } })[file] || null;
+
+  test('passes when every cited range lies inside an existing file', () => {
+    const sources = { docs: { 'docs/RISK_REGISTER.md': '| RR-1 | x | `backend/lib/a.ts:10-50` |\n' }, statFile: stat };
+    expect(checkRegisterCitations(sources)).toEqual([]);
+  });
+
+  test('fails when the cited file does not exist', () => {
+    const sources = { docs: { 'docs/RISK_REGISTER.md': '`backend/lib/gone.ts:1-2`\n' }, statFile: stat };
+    const failures = checkRegisterCitations(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/RISK_REGISTER\.md:1: cites backend\/lib\/gone\.ts:1-2, which does not exist/);
+  });
+
+  test('fails when the cited lines are past the end of the file', () => {
+    const sources = { docs: { 'docs/RISK_REGISTER.md': '`backend/lib/a.ts:40-60`\n' }, statFile: stat };
+    const failures = checkRegisterCitations(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/cites backend\/lib\/a\.ts:40-60, but the file has 50 lines/);
+  });
+
+  test('fails when the register is missing', () => {
+    expect(checkRegisterCitations({ docs: {}, statFile: stat }).join('\n')).toMatch(/RISK_REGISTER\.md is missing/);
+  });
+});
+
+describe('checkRunbookFreshness', () => {
+  const today = '2026-12-04';
+  const stat = (file) => ({ 'backend/lib/a.ts': { lines: 5 } })[file] || null;
+  const doc = (verified, extra = '') =>
+    `# Runbook\n\n> **Last verified against code:** ${verified}. note\n\nSee \`backend/lib/a.ts\`.${extra}\n`;
+
+  test('passes for a dated runbook whose file references exist', () => {
+    const sources = { docs: { 'docs/X_RUNBOOK.md': doc('2026-12-04') }, statFile: stat, today };
+    expect(checkRunbookFreshness(sources)).toEqual([]);
+  });
+
+  test('checks docs/runbooks/*.md and RUNBOOKS.md as runbooks too', () => {
+    const sources = {
+      docs: { 'docs/runbooks/a.md': '# A\n', 'docs/RUNBOOKS.md': '# B\n', 'docs/OTHER.md': '# not a runbook\n' },
+      statFile: stat,
+      today,
+    };
+    const failures = checkRunbookFreshness(sources);
+    expect(failures).toHaveLength(2);
+    expect(failures.join('\n')).toMatch(/docs\/runbooks\/a\.md/);
+    expect(failures.join('\n')).toMatch(/docs\/RUNBOOKS\.md/);
+  });
+
+  test('fails when the last-verified line is missing', () => {
+    const sources = { docs: { 'docs/X_RUNBOOK.md': '# X\n' }, statFile: stat, today };
+    expect(checkRunbookFreshness(sources)[0]).toMatch(/docs\/X_RUNBOOK\.md: no "Last verified against code: YYYY-MM-DD" line/);
+  });
+
+  test('fails when the date is not a real date', () => {
+    const sources = { docs: { 'docs/X_RUNBOOK.md': doc('2026-13-45') }, statFile: stat, today };
+    expect(checkRunbookFreshness(sources)[0]).toMatch(/not a valid date/);
+  });
+
+  test('fails when the date is in the future', () => {
+    const sources = { docs: { 'docs/X_RUNBOOK.md': doc('2027-01-01') }, statFile: stat, today };
+    expect(checkRunbookFreshness(sources)[0]).toMatch(/is in the future/);
+  });
+
+  test('fails when a cited repository path no longer exists', () => {
+    const sources = {
+      docs: { 'docs/X_RUNBOOK.md': doc('2026-12-04', '\nAlso `backend/lib/removed.ts`.') },
+      statFile: stat,
+      today,
+    };
+    const failures = checkRunbookFreshness(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/X_RUNBOOK\.md:6: cites backend\/lib\/removed\.ts, which does not exist/);
+  });
+
+  test('ignores local-only files, globs and placeholders in references', () => {
+    const sources = {
+      docs: { 'docs/X_RUNBOOK.md': doc('2026-12-04', '\n`backend/.env` `backend/lib/*.ts` `backend/lib/<name>.ts`') },
+      statFile: stat,
+      today,
+    };
+    expect(checkRunbookFreshness(sources)).toEqual([]);
+  });
+
+  test('checks the file of a reference that carries a #anchor, not the anchor', () => {
+    const sources = {
+      docs: { 'docs/X_RUNBOOK.md': doc('2026-12-04', '\n`backend/lib/a.ts#section` and `backend/lib/removed.ts#section`') },
+      statFile: stat,
+      today,
+    };
+    const failures = checkRunbookFreshness(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/cites backend\/lib\/removed\.ts, which does not exist/);
+  });
+
+  test('resolves an extensionless module path to a source file', () => {
+    const statModule = (file) => ({ 'arbiter/common/tracing.py': { lines: 9 } })[file] || null;
+    const sources = {
+      docs: { 'docs/X_RUNBOOK.md': doc('2026-12-04', '\n`arbiter/common/tracing`') },
+      statFile: (f) => statModule(f) || stat(f),
+      today,
+    };
+    expect(checkRunbookFreshness(sources)).toEqual([]);
+  });
+});
+
+describe('checkRunbookEnvVariables', () => {
+  const codeCorpus = 'const x = process.env.REGISTRY_ID; os.environ.get("AUTHORITY_UNITS_TABLE")';
+  const doc = (body) => ({ 'docs/GOVERNANCE_ROLLOUT_RUNBOOK.md': `# R\n\n${body}\n` });
+
+  test('passes when every environment variable the rollout runbook names appears in the code', () => {
+    const sources = { docs: doc('Set `REGISTRY_ID` and `AUTHORITY_UNITS_TABLE`.'), codeCorpus };
+    expect(checkRunbookEnvVariables(sources)).toEqual([]);
+  });
+
+  test('fails on a variable that no code reads (the retired per-Lambda GOVERNANCE_MODE)', () => {
+    const sources = { docs: doc('Set `GOVERNANCE_MODE=shadow` on every Lambda.'), codeCorpus };
+    const failures = checkRunbookEnvVariables(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/docs\/GOVERNANCE_ROLLOUT_RUNBOOK\.md:3: names GOVERNANCE_MODE, which no source file under backend\/ or arbiter\/ mentions/);
+  });
+
+  test('accepts a variable the runbook explicitly lists as retired', () => {
+    const sources = {
+      docs: doc('<!-- doc-claims: retired GOVERNANCE_MODE -->\nNo code reads `GOVERNANCE_MODE`.'),
+      codeCorpus,
+    };
+    expect(checkRunbookEnvVariables(sources)).toEqual([]);
+  });
+
+  test('a retired marker for one variable does not excuse another', () => {
+    const sources = {
+      docs: doc('<!-- doc-claims: retired GOVERNANCE_MODE -->\nSet `ROLLOUT_FLAG`.'),
+      codeCorpus,
+    };
+    expect(checkRunbookEnvVariables(sources)).toHaveLength(1);
+  });
+
+  test('matches whole names: GOVERNANCE_MODE_UNRESOLVED_METRIC in the code is not GOVERNANCE_MODE', () => {
+    const sources = {
+      docs: doc('Set `GOVERNANCE_MODE`.'),
+      codeCorpus: `${codeCorpus}\nexport const GOVERNANCE_MODE_UNRESOLVED_METRIC = "x";`,
+    };
+    expect(checkRunbookEnvVariables(sources)).toHaveLength(1);
+  });
+
+  test('fails when a variable marked retired is still read by code', () => {
+    const sources = {
+      docs: doc('<!-- doc-claims: retired REGISTRY_ID -->\nNo code reads `REGISTRY_ID`.'),
+      codeCorpus,
+    };
+    const failures = checkRunbookEnvVariables(sources);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatch(/marks REGISTRY_ID retired, but code under backend\/ or arbiter\/ reads it/);
+  });
+
+  test.each([
+    'process.env.OLD_FLAG',
+    'process.env["OLD_FLAG"]',
+    "os.environ.get('OLD_FLAG')",
+    "os.environ['OLD_FLAG']",
+    'os.getenv("OLD_FLAG")',
+  ])('recognises %s as a read of a retired variable', (read) => {
+    const sources = { docs: doc('<!-- doc-claims: retired OLD_FLAG -->'), codeCorpus: read };
+    expect(checkRunbookEnvVariables(sources)).toHaveLength(1);
+  });
+
+  test('ignores CamelCase metric names, SSM paths and single-word constants', () => {
+    const sources = { docs: doc('`ApprovalDispatchWouldBlock` `/citadel/governance/enforce/<env>` `PERMIT`'), codeCorpus };
+    expect(checkRunbookEnvVariables(sources)).toEqual([]);
   });
 });
 

@@ -180,8 +180,10 @@ Auth is an `x-api-key` header validated by a Lambda authorizer against
 the app's key records (`backend/src/lambda/app-api-authorizer.ts`):
 
 - The default key's plaintext is shown exactly once, at **Confirm
-  Publish**; only its SHA-256 hash is stored, so it can never be
-  retrieved again.
+  Publish**; only its keyed hash is stored (HMAC-SHA-256 with a server-side
+  pepper held in SSM, `backend/src/utils/api-key-hash.ts`), so it can never be
+  retrieved again. Keys issued before the pepper was introduced carry a plain
+  SHA-256 hash, which the authorizer still accepts during a migration window.
 - Create, rotate, revoke, and list keys via the `createAppApiKey`,
   `rotateAppApiKey`, `revokeAppApiKey`, and `listAppApiKeys` GraphQL
   operations (`backend/src/lambda/app-api-key-management.ts`). Rotation

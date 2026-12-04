@@ -1,5 +1,7 @@
 # Runbook: membership role backfill
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 Script: `backend/scripts/backfill-membership-roles.ts`
 (`npm run backfill:membership-roles`). CIT-551, decision 9ebd57b4 (option A).
 

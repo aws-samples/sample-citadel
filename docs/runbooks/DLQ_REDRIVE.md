@@ -1,5 +1,7 @@
 # DLQ Redrive Runbook — Per-Consumer Safety Classification
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 On-call procedure for triaging and redriving dead-letter-queue messages,
 per consumer. This runbook supersedes the one-line "identify the queue,
 read the message, fix the handler, redrive" guidance formerly in the A4 row

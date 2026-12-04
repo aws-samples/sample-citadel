@@ -1,5 +1,7 @@
 # Citadel Alarm Runbooks
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 This document is the triage entry point for every CloudWatch alarm Citadel deploys. Alarm descriptions link here by anchor. During an incident, open the alarm in the CloudWatch console, read its name without the trailing environment suffix, jump to the matching section below, and work through Symptom, First checks, Likely causes, Remediation and Escalation in order. Procedures that already have a dedicated runbook (DLQ redrive, release and rollback, governance mode rollout, trace propagation) are linked, not repeated. All alarms notify the `citadel-alarms` SNS topic unless a section says otherwise; confirm the topic has a subscription before assuming a page went out (see [DLQ_REDRIVE.md section 6](runbooks/DLQ_REDRIVE.md#6-sns-last-mile--the-alarm-may-be-paging-nobody)). Alarm state for the telemetry alarms is also visible on the `citadel-platform-health` dashboard and through the `getPlatformAlarms` GraphQL query.
 
 Unless stated otherwise, every alarm uses a 5 minute period, one evaluation period, and treats missing data as not breaching. Lambda error and throttle metrics are summed per period; SQS depth and DynamoDB throttles use the CDK default statistics (Maximum and Sum respectively).
