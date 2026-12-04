@@ -1804,12 +1804,6 @@ export class BackendStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
-          // CIT-557: PolicyManager sets this boundary on every role it mints.
-          ...boundaryEnvironment(
-            ["integration"],
-            this.account,
-            props.environment,
-          ),
           ENVIRONMENT: props.environment,
           ACCOUNT_ID: this.account,
           GATEWAY_ID_PARAM: gatewayIdParamName,
@@ -1962,21 +1956,11 @@ export class BackendStack extends cdk.Stack {
     // re-fetch the live value via the AWS SDK without a redeploy.
     oauthReturnUrlParam.grantRead(integrationResolverFunction);
 
-    // Grant IAM permissions for PolicyManager (integration scope). Creating a
-    // role or writing its policy needs the family's boundary (CIT-557).
-    for (const statement of roleMintingStatements({
-      family: "integration",
-      account: this.account,
-      environment: props.environment,
-      managementActions: [
-        "iam:DeleteRole",
-        "iam:GetRole",
-        "iam:DeleteRolePolicy",
-        "iam:TagRole",
-      ],
-    })) {
-      integrationResolverFunction.addToRolePolicy(statement);
-    }
+    // The integration resolver mints no IAM role (it never calls
+    // PolicyManager.ensureRole), so it holds no citadel-int-* minting grant
+    // and is told no boundary ARN (CIT-595). The managed IntegrationRoleBoundary
+    // policy stays: PolicyManager's integration scope and
+    // scripts/attach-permissions-boundaries.ts still name it.
 
     // Grant STS permissions for PolicyManager (integration scope)
     integrationResolverFunction.addToRolePolicy(

@@ -1627,6 +1627,28 @@ describe("getRolloutReadiness real checks (Wave 2.B)", () => {
     expect(rbOne.detail).toBe("Mode parameter present, value: shadow");
   });
 
+  test("rb-1 label describes the SSM mode parameter check, not GOVERNANCE_MODE", async () => {
+    setupHappyPath();
+    ddbMock.on(ScanCommand).resolves({ Items: [], ScannedCount: 0 });
+    listResourcesMock.mockRejectedValue(new Error("skip"));
+    cwMock.on(GetMetricStatisticsCommand).rejects(new Error("skip"));
+    ssmMock.on(GetParameterCommand).resolves({
+      Parameter: { Value: "shadow" },
+    });
+
+    const result = (await handler(
+      makeEvent({ fieldName: "getRolloutReadiness" }),
+    )) as { checks: Array<{ id: string; label: string }> };
+
+    const rbOne = findCheck(result.checks, "rb-1") as unknown as {
+      label: string;
+    };
+    expect(rbOne.label).toBe(
+      "Governance mode parameter exists and holds a valid value",
+    );
+    expect(rbOne.label).not.toMatch(/GOVERNANCE_MODE|CFN/);
+  });
+
   test("rb-1 FAIL: enforce param returns 'invalid'", async () => {
     setupHappyPath();
     ddbMock.on(ScanCommand).resolves({ Items: [], ScannedCount: 0 });

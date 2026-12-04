@@ -165,7 +165,7 @@ the result in the change ticket.
 | `tel-1` At least 7 days of shadow traffic | live | Age of the oldest `deny` or `escalate` finding in the ledger (30-day look-back) |
 | `tel-2` Mismatch rate below 0.5 % over 24 h | live | `deny` plus `escalate` findings divided by all findings in the ledger over the last 24 h. Needs at least 100 findings, else it warns |
 | `tel-3` No registry sync failures for 48 h | live | CloudWatch `RegistrySync/SyncFailure`, summed over 48 h |
-| `rb-1` The mode parameter exists and holds a valid value | live | SSM `GetParameter` on `/citadel/governance/enforce/<env>`. The label on the page still says "GOVERNANCE_MODE controllable via CFN parameter"; read it as this check |
+| `rb-1` The mode parameter exists and holds a valid value | live | SSM `GetParameter` on `/citadel/governance/enforce/<env>`. |
 | `rb-2` The `permissive` fallback was exercised within 7 days | live | SSM parameter history of this environment's `enforce` parameter: a transition to `permissive` in the last 7 days passes, so it only passes in an environment whose rollback has been exercised |
 | `own-1` On-call runbook updated, escalation verified | attested | You confirm it |
 | `own-2` Flip announced at least 48 h ahead | attested | You confirm it |
