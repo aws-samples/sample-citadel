@@ -16,6 +16,7 @@ import {
   boundaryPolicyArn,
   boundaryPolicyName,
   buildBoundaryDocument,
+  readBoundaryArn,
   type BoundaryDocument,
   type BoundaryFamily,
   type BoundaryStatement,
@@ -425,5 +426,53 @@ describe("datastore boundary covers every adapter policy that is minted onto a r
         `arn:aws:rds:${REGION}:${ACCOUNT}:cluster:c1`,
       ),
     ).toBe(false);
+  });
+});
+
+describe("readBoundaryArn", () => {
+  const env = (value: string | undefined, family: BoundaryFamily) =>
+    value === undefined ? {} : { [BOUNDARY_ARN_ENV_VAR[family]]: value };
+
+  test("returns the ARN the family variable holds", () => {
+    const arn = boundaryPolicyArn("agent", ACCOUNT, "dev");
+    expect(readBoundaryArn("agent", env(arn, "agent"))).toBe(arn);
+  });
+
+  test("trims surrounding whitespace", () => {
+    const arn = boundaryPolicyArn("datastore", ACCOUNT, "dev");
+    expect(readBoundaryArn("datastore", env(`  ${arn}\n`, "datastore"))).toBe(
+      arn,
+    );
+  });
+
+  test("throws, naming the variable, when it is unset or blank", () => {
+    expect(() => readBoundaryArn("agent", {})).toThrow(
+      /PERMISSIONS_BOUNDARY_ARN_AGENT/,
+    );
+    expect(() => readBoundaryArn("agent", env("  ", "agent"))).toThrow(
+      /PERMISSIONS_BOUNDARY_ARN_AGENT/,
+    );
+  });
+
+  test.each([
+    ["a role ARN", `arn:aws:iam::${ACCOUNT}:role/citadel-boundary-ds-dev`],
+    ["another family's policy", boundaryPolicyArn("agent", ACCOUNT, "dev")],
+    [
+      "a policy with a path",
+      `arn:aws:iam::${ACCOUNT}:policy/x/citadel-boundary-ds-dev`,
+    ],
+    ["a bare name", "citadel-boundary-ds-dev"],
+    ["a short account id", "arn:aws:iam::1234:policy/citadel-boundary-ds-dev"],
+  ])("rejects %s", (_label, value) => {
+    expect(() => readBoundaryArn("datastore", env(value, "datastore"))).toThrow(
+      /PERMISSIONS_BOUNDARY_ARN_DATASTORE/,
+    );
+  });
+
+  test("an ARN built by boundaryPolicyArn is always accepted for its own family", () => {
+    for (const family of BOUNDARY_FAMILIES) {
+      const arn = boundaryPolicyArn(family, ACCOUNT, "prod-eu_1");
+      expect(readBoundaryArn(family, env(arn, family))).toBe(arn);
+    }
   });
 });

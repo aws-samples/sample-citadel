@@ -53,7 +53,10 @@ import {
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
 import { describeAlarm } from "./runbook-links";
-import { roleMintingStatements } from "./permissions-boundaries";
+import {
+  boundaryEnvironment,
+  roleMintingStatements,
+} from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 
 // ---------------------------------------------------------------------------
@@ -883,6 +886,8 @@ export class ArbiterStack extends cdk.Stack {
         memorySize: 256,
         environment: {
           ENVIRONMENT: props.environment,
+          // CIT-557: PolicyManager sets this boundary on every role it mints.
+          ...boundaryEnvironment(["agent"], this.account, props.environment),
           AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
           // Wave 2b (fix/vender-org-scoping): omitted entirely when the
           // stack is constructed without these optional tables (test paths);

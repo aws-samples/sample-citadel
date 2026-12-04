@@ -72,6 +72,34 @@ export function boundaryPolicyArn(
   return `arn:aws:iam::${accountId}:policy/${boundaryPolicyName(family, environment)}`;
 }
 
+/**
+ * The boundary ARN a Lambda must set on the roles it mints for a family,
+ * read from its environment (CDK sets one variable per family the function
+ * mints). Fails closed: an unset, blank or malformed value throws, because a
+ * role created without its boundary would sit outside the cap the whole
+ * control rests on. A value for another family's boundary is malformed too.
+ */
+export function readBoundaryArn(
+  family: BoundaryFamily,
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const variable = BOUNDARY_ARN_ENV_VAR[family];
+  const value = env[variable]?.trim();
+  if (!value) {
+    throw new Error(
+      `${variable} is not set: refusing to mint a ${family} role without its permissions boundary`,
+    );
+  }
+  const parsed = /^arn:aws:iam::\d{12}:policy\/([A-Za-z0-9_-]+)$/.exec(value);
+  const prefix = `citadel-boundary-${BOUNDARY_POLICY_SHORT[family]}-`;
+  if (!parsed || !parsed[1].startsWith(prefix) || parsed[1] === prefix) {
+    throw new Error(
+      `${variable} must be the ARN of the ${family} boundary policy (${prefix}<environment>), got "${value}"`,
+    );
+  }
+  return value;
+}
+
 /** Boundary family of a PolicyManager scope. `eval` has none: it mints no roles. */
 export function boundaryFamilyForScope(
   scope: string,

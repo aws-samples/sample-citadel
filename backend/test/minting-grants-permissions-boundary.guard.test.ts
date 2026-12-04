@@ -35,6 +35,7 @@ import { ArbiterStack } from "../lib/arbiter-stack";
 import { BackendStack } from "../lib/backend-stack";
 import { GatewayStack } from "../lib/gateway-stack";
 import {
+  BOUNDARY_ARN_ENV_VAR,
   BOUNDARY_FAMILIES,
   BOUNDARY_ROLE_PREFIX,
   BOUNDARY_TAMPERING_ACTIONS,
@@ -59,6 +60,8 @@ interface CfnResource {
   Type: string;
   Properties?: {
     PolicyName?: string;
+    Handler?: string;
+    Environment?: { Variables?: Record<string, unknown> };
     PolicyDocument?: { Statement?: CfnStatement[] };
     Policies?: Array<{ PolicyDocument?: { Statement?: CfnStatement[] } }>;
     ManagedPolicyName?: string;
@@ -337,6 +340,67 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
       .filter((n): n is string => typeof n === "string");
     for (const family of BOUNDARY_FAMILIES) {
       expect(names).toContain(boundaryPolicyName(family, ENVIRONMENT));
+    }
+  });
+});
+
+describe("CIT-557 functions that mint roles are told their boundary ARN", () => {
+  // Every function whose code calls PolicyManager.ensureRole, or creates a
+  // role itself, with the families it mints. The Python worker wrapper also
+  // holds an agent grant but never mints a role (it asks the credential
+  // vender), so it is not listed.
+  const minters: Array<[string, string, BoundaryFamily[]]> = [
+    ["BackendStack", "datastore-resolver.handler", ["datastore"]],
+    ["BackendStack", "integration-resolver.handler", ["integration"]],
+    ["ArbiterStack", "agent-credential-vender.handler", ["agent"]],
+    ["GatewayStack", "app-publish-handler.handler", ["agent"]],
+  ];
+  let stacks: Synthesised[];
+
+  beforeAll(() => {
+    stacks = [createBackendStack(), createArbiterStack(), createGatewayStack()];
+  });
+
+  test.each(minters)(
+    "%s: %s carries the boundary ARN of each family it mints",
+    (label, handler, families) => {
+      const template = stacks.find((s) => s.label === label)!.template;
+      const functions = Object.values(
+        template.toJSON().Resources as Record<string, CfnResource>,
+      ).filter(
+        (r) =>
+          r.Type === "AWS::Lambda::Function" &&
+          r.Properties?.Handler === handler,
+      );
+      expect(functions).toHaveLength(1);
+      const variables = functions[0].Properties?.Environment?.Variables ?? {};
+      for (const family of families) {
+        expect(variables[BOUNDARY_ARN_ENV_VAR[family]]).toBe(
+          boundaryPolicyArn(family, ACCOUNT, ENVIRONMENT),
+        );
+      }
+    },
+  );
+
+  test("no function is told the boundary of a family it does not mint", () => {
+    const wanted = new Map<string, BoundaryFamily[]>(
+      minters.map(([label, handler, families]) => [
+        `${label}:${handler}`,
+        families,
+      ]),
+    );
+    for (const { label, template } of stacks) {
+      for (const r of Object.values(
+        template.toJSON().Resources as Record<string, CfnResource>,
+      )) {
+        if (r.Type !== "AWS::Lambda::Function") continue;
+        const variables = r.Properties?.Environment?.Variables ?? {};
+        const told = BOUNDARY_FAMILIES.filter(
+          (f) => BOUNDARY_ARN_ENV_VAR[f] in variables,
+        );
+        const allowed = wanted.get(`${label}:${r.Properties?.Handler}`) ?? [];
+        expect(told.filter((f) => !allowed.includes(f))).toEqual([]);
+      }
     }
   });
 });

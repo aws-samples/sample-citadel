@@ -41,6 +41,7 @@ import { grantLiveRoleRead } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
   PermissionsBoundaries,
+  boundaryEnvironment,
   roleMintingStatements,
 } from "./permissions-boundaries";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
@@ -1803,6 +1804,12 @@ export class BackendStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
+          // CIT-557: PolicyManager sets this boundary on every role it mints.
+          ...boundaryEnvironment(
+            ["integration"],
+            this.account,
+            props.environment,
+          ),
           ENVIRONMENT: props.environment,
           ACCOUNT_ID: this.account,
           GATEWAY_ID_PARAM: gatewayIdParamName,
@@ -3569,6 +3576,13 @@ export class BackendStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           DATASTORES_TABLE: dataStoresTable.tableName,
+          // CIT-557: PolicyManager and the knowledge-base adapter set this
+          // boundary on every role they mint.
+          ...boundaryEnvironment(
+            ["datastore"],
+            this.account,
+            props.environment,
+          ),
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
           // Organisation-minted STS external id (utils/external-id.ts): the

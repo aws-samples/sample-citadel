@@ -6,7 +6,10 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
-import { roleMintingStatements } from "./permissions-boundaries";
+import {
+  boundaryEnvironment,
+  roleMintingStatements,
+} from "./permissions-boundaries";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 
@@ -103,6 +106,8 @@ export class GatewayStack extends cdk.Stack {
       code: lambda.Code.fromAsset("dist/lambda"),
       environment: {
         APPS_TABLE: props.appsTable.tableName,
+        // CIT-557: PolicyManager sets this boundary on every role it mints.
+        ...boundaryEnvironment(["agent"], this.account, props.environment),
         EVENT_BUS_NAME: props.eventBus.eventBusName,
         ENVIRONMENT: props.environment,
         AUTHORIZER_FUNCTION_ARN: this.authorizerFunction.functionArn,
