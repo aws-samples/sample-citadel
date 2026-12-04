@@ -46,13 +46,153 @@ describe("resolveAlarmDeliveryConfig", () => {
     },
   );
 
-  test("explicit 'none' is always honoured, even in prod (the opt-out)", () => {
-    expect(
-      resolveAlarmDeliveryConfig({
-        environment: "prod",
-        env: { ALARM_DELIVERY: "none" },
-      }),
-    ).toEqual({ mode: "none" });
+  test("explicit 'none' is honoured in dev and test without any acknowledgement", () => {
+    for (const environment of ["dev", "test"]) {
+      expect(
+        resolveAlarmDeliveryConfig({
+          environment,
+          env: { ALARM_DELIVERY: "none" },
+        }),
+      ).toEqual({ mode: "none" });
+    }
+  });
+
+  // CIT-564: alarms that reach no human are refused for prod-like
+  // environments unless a dated acknowledgement is set.
+  describe("ALARM_DELIVERY=none in a prod-like environment (CIT-564)", () => {
+    const NOW = new Date("2027-01-15T12:00:00Z");
+    const now = () => NOW;
+
+    test.each(["staging", "prod", "production", "prod-eu", "prd", "PROD"])(
+      "%s: none without an acknowledgement THROWS and names the acknowledgement variable",
+      (environment) => {
+        expect(() =>
+          resolveAlarmDeliveryConfig({
+            environment,
+            env: { ALARM_DELIVERY: "none" },
+            now,
+          }),
+        ).toThrow(/ALARM_DELIVERY_NONE_ACK_UNTIL/);
+      },
+    );
+
+    test("the refusal says alarms would reach no human", () => {
+      expect(() =>
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: { ALARM_DELIVERY: "none" },
+          now,
+        }),
+      ).toThrow(/reach no human/);
+    });
+
+    test("none with a future ISO acknowledgement date is accepted", () => {
+      expect(
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: {
+            ALARM_DELIVERY: "none",
+            ALARM_DELIVERY_NONE_ACK_UNTIL: "2027-02-01T00:00:00Z",
+          },
+          now,
+        }),
+      ).toEqual({ mode: "none" });
+    });
+
+    test("none with a date-only future acknowledgement is accepted", () => {
+      expect(
+        resolveAlarmDeliveryConfig({
+          environment: "staging",
+          env: {
+            ALARM_DELIVERY: "none",
+            ALARM_DELIVERY_NONE_ACK_UNTIL: "2027-03-01",
+          },
+          now,
+        }),
+      ).toEqual({ mode: "none" });
+    });
+
+    test("the acknowledgement can come from CDK context", () => {
+      const context = (k: string) =>
+        ({
+          alarmDelivery: "none",
+          alarmDeliveryNoneAckUntil: "2027-02-01T00:00:00Z",
+        })[k];
+      expect(
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: {},
+          context,
+          now,
+        }),
+      ).toEqual({ mode: "none" });
+    });
+
+    test("an expired acknowledgement THROWS and says it expired", () => {
+      expect(() =>
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: {
+            ALARM_DELIVERY: "none",
+            ALARM_DELIVERY_NONE_ACK_UNTIL: "2027-01-01T00:00:00Z",
+          },
+          now,
+        }),
+      ).toThrow(/expired/);
+    });
+
+    test("an acknowledgement dated exactly now THROWS (valid only strictly before the date)", () => {
+      expect(() =>
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: {
+            ALARM_DELIVERY: "none",
+            ALARM_DELIVERY_NONE_ACK_UNTIL: NOW.toISOString(),
+          },
+          now,
+        }),
+      ).toThrow(/expired/);
+    });
+
+    test.each(["next-week", "2027-13-45", "tomorrow", "1700000000000", "true"])(
+      "an acknowledgement that is not an ISO date (%s) THROWS",
+      (value) => {
+        expect(() =>
+          resolveAlarmDeliveryConfig({
+            environment: "prod",
+            env: {
+              ALARM_DELIVERY: "none",
+              ALARM_DELIVERY_NONE_ACK_UNTIL: value,
+            },
+            now,
+          }),
+        ).toThrow(/not an ISO date/);
+      },
+    );
+
+    test("an acknowledgement does not turn an unset destination into none", () => {
+      expect(() =>
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: { ALARM_DELIVERY_NONE_ACK_UNTIL: "2027-02-01T00:00:00Z" },
+          now,
+        }),
+      ).toThrow(/not configured/);
+    });
+
+    test("an acknowledgement does not weaken email mode (real destination still wins)", () => {
+      expect(
+        resolveAlarmDeliveryConfig({
+          environment: "prod",
+          env: {
+            ALARM_DELIVERY: "email",
+            ALARM_EMAIL: "oncall@citadel.io",
+            ALARM_DELIVERY_NONE_ACK_UNTIL: "2027-02-01T00:00:00Z",
+          },
+          now,
+        }),
+      ).toEqual({ mode: "email", email: "oncall@citadel.io" });
+    });
   });
 
   test("email mode with a real address resolves to email", () => {
@@ -121,12 +261,38 @@ describe("resolveAlarmDeliveryConfig", () => {
     ).toEqual({ mode: "email", email: "ops@citadel.io" });
   });
 
-  test("isProdLikeEnvironment only flags staging/prod", () => {
-    expect(isProdLikeEnvironment("staging")).toBe(true);
-    expect(isProdLikeEnvironment("prod")).toBe(true);
-    expect(isProdLikeEnvironment("dev")).toBe(false);
-    expect(isProdLikeEnvironment("test")).toBe(false);
+  // CIT-564: isProdLikeEnvironment matched only the exact strings staging
+  // and prod, so `production` or `prd` deployed with an unrouted alarm topic.
+  test.each([
+    "staging",
+    "prod",
+    "production",
+    "prod-eu",
+    "prod2",
+    "prd",
+    "prd-us",
+    "PROD",
+    "Production",
+    " prod ",
+  ])("isProdLikeEnvironment(%j) is true", (environment) => {
+    expect(isProdLikeEnvironment(environment)).toBe(true);
   });
+
+  test.each(["dev", "test", "local", "sandbox", "dev-prod", "pre", ""])(
+    "isProdLikeEnvironment(%j) is false",
+    (environment) => {
+      expect(isProdLikeEnvironment(environment)).toBe(false);
+    },
+  );
+
+  test.each(["production", "prd", "prod-eu"])(
+    "an unset destination in %s THROWS like prod",
+    (environment) => {
+      expect(() =>
+        resolveAlarmDeliveryConfig({ environment, env: {} }),
+      ).toThrow(/Alarm delivery is not configured/);
+    },
+  );
 
   test("isPlaceholderValue catches common scaffold shapes", () => {
     expect(isPlaceholderValue(undefined)).toBe(true);
