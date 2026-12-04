@@ -24,6 +24,7 @@ import { ArbiterStack } from "../lib/arbiter-stack";
 function synthArbiter(opts?: {
   context?: Record<string, string>;
   envOverrides?: Record<string, string>;
+  environment?: string;
 }): { template: Template; stack: ArbiterStack; app: cdk.App } {
   // Snapshot then override process.env
   const originals: Record<string, string | undefined> = {};
@@ -89,7 +90,7 @@ function synthArbiter(opts?: {
     });
 
     const stack = new ArbiterStack(app, "TestArbiterStack", {
-      environment: "test",
+      environment: opts?.environment ?? "test",
       env: { account: "123456789012", region: "us-east-1" },
       agentEventBus,
       agentConfigTable,
@@ -172,6 +173,91 @@ describe("APPROVAL_GATE_ENABLED precedence", () => {
         "true",
       );
     }
+  });
+});
+
+// ---------------------------------------------------------------
+// APPROVAL_GATE_ENABLED default per environment (CIT-562)
+// ---------------------------------------------------------------
+describe("APPROVAL_GATE_ENABLED default per environment", () => {
+  const consumers = [
+    "SupervisorAgent",
+    "WorkerAgentWrapper",
+    "StepRunnerFunction",
+  ];
+
+  test.each(["dev", "test"])(
+    "%s leaves the approval gate off when nothing is set",
+    (environment) => {
+      const { template } = synthArbiter({ environment });
+      for (const prefix of consumers) {
+        expect(envVarsFor(template, prefix)).toHaveProperty(
+          "APPROVAL_GATE_ENABLED",
+          "false",
+        );
+      }
+    },
+  );
+
+  test.each(["staging", "prod"])(
+    "%s turns the approval gate on when nothing is set",
+    (environment) => {
+      const { template } = synthArbiter({ environment });
+      for (const prefix of consumers) {
+        expect(envVarsFor(template, prefix)).toHaveProperty(
+          "APPROVAL_GATE_ENABLED",
+          "true",
+        );
+      }
+    },
+  );
+
+  test("an explicit false in the environment still wins on prod, with a warning", () => {
+    const { template, stack } = synthArbiter({
+      environment: "prod",
+      envOverrides: { APPROVAL_GATE_ENABLED: "false" },
+    });
+    for (const prefix of consumers) {
+      expect(envVarsFor(template, prefix)).toHaveProperty(
+        "APPROVAL_GATE_ENABLED",
+        "false",
+      );
+    }
+    Annotations.fromStack(stack).hasWarning(
+      "*",
+      Match.stringLikeRegexp("APPROVAL_GATE_ENABLED is false for .*prod"),
+    );
+  });
+
+  test("an explicit false in context wins on staging, with a warning", () => {
+    const { template, stack } = synthArbiter({
+      environment: "staging",
+      context: { approvalGateEnabled: "false" },
+    });
+    expect(envVarsFor(template, "SupervisorAgent")).toHaveProperty(
+      "APPROVAL_GATE_ENABLED",
+      "false",
+    );
+    Annotations.fromStack(stack).hasWarning(
+      "*",
+      Match.stringLikeRegexp("APPROVAL_GATE_ENABLED is false for .*staging"),
+    );
+  });
+
+  test("no warning when the gate is on for prod", () => {
+    const { stack } = synthArbiter({ environment: "prod" });
+    Annotations.fromStack(stack).hasNoWarning(
+      "*",
+      Match.stringLikeRegexp("APPROVAL_GATE_ENABLED is false"),
+    );
+  });
+
+  test("no warning for dev with the gate off", () => {
+    const { stack } = synthArbiter({ environment: "dev" });
+    Annotations.fromStack(stack).hasNoWarning(
+      "*",
+      Match.stringLikeRegexp("APPROVAL_GATE_ENABLED is false"),
+    );
   });
 });
 

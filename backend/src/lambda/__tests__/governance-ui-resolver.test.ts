@@ -2529,6 +2529,136 @@ describe("setGovernanceMode", () => {
     expect(typeof detail.timestamp).toBe("string");
   });
 
+  describe("current mode read failures refuse the transition (CIT-576)", () => {
+    function enforceReadFails(err: Error) {
+      ssmMock
+        .on(GetParameterCommand)
+        .callsFake((input: GetParameterCommandInput) => {
+          const name: string = input?.Name ?? "";
+          if (name.includes("/enforce/")) return Promise.reject(err);
+          return Promise.resolve({ Parameter: { Value: "__EMPTY__" } });
+        });
+      ssmMock.on(PutParameterCommand).resolves({});
+    }
+
+    function expectNothingWritten() {
+      expect(ssmMock.commandCalls(PutParameterCommand)).toHaveLength(0);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    }
+
+    test.each([
+      ["AccessDeniedException"],
+      ["ThrottlingException"],
+      ["InternalServerError"],
+    ])(
+      "a %s on the enforce read throws and writes nothing",
+      async (errorName) => {
+        process.env.ENVIRONMENT = "dev";
+        const err = new Error(`SSM said ${errorName}`);
+        err.name = errorName;
+        enforceReadFails(err);
+
+        await expect(
+          handler(
+            adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+          ),
+        ).rejects.toThrow(/current governance mode/i);
+        expectNothingWritten();
+      },
+    );
+
+    test("the refusal names the error but not the SDK message", async () => {
+      process.env.ENVIRONMENT = "dev";
+      const err = new Error("arn:aws:ssm:eu-west-1:123456789012:parameter/x");
+      err.name = "AccessDeniedException";
+      enforceReadFails(err);
+
+      await expect(
+        handler(
+          adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+        ),
+      ).rejects.toThrow(/AccessDeniedException/);
+      await expect(
+        handler(
+          adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+        ),
+      ).rejects.not.toThrow(/123456789012/);
+    });
+
+    test("a read error does not let strict→shadow pass as permissive→shadow", async () => {
+      process.env.ENVIRONMENT = "prod";
+      const err = new Error("denied");
+      err.name = "AccessDeniedException";
+      enforceReadFails(err);
+
+      await expect(
+        handler(
+          adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+        ),
+      ).rejects.toThrow(/current governance mode/i);
+      expectNothingWritten();
+    });
+
+    test("a read error on a permissive target is not reported as a no-op", async () => {
+      process.env.ENVIRONMENT = "prod";
+      const err = new Error("denied");
+      err.name = "AccessDeniedException";
+      enforceReadFails(err);
+
+      await expect(
+        handler(
+          adminEvent({ targetMode: "permissive", acknowledgement: ACK_TEXT }),
+        ),
+      ).rejects.toThrow(/current governance mode/i);
+    });
+
+    test.each([["enforce"], [""], ["STRICT"]])(
+      "a stored value of %p is refused, not read as permissive",
+      async (value) => {
+        process.env.ENVIRONMENT = "dev";
+        ssmMock
+          .on(GetParameterCommand)
+          .resolves({ Parameter: { Value: value } });
+        ssmMock.on(PutParameterCommand).resolves({});
+
+        await expect(
+          handler(
+            adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+          ),
+        ).rejects.toThrow(/unrecognised|current governance mode/i);
+        expectNothingWritten();
+      },
+    );
+
+    test("a response without a Parameter is refused", async () => {
+      process.env.ENVIRONMENT = "dev";
+      ssmMock.on(GetParameterCommand).resolves({});
+      ssmMock.on(PutParameterCommand).resolves({});
+
+      await expect(
+        handler(
+          adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+        ),
+      ).rejects.toThrow(/current governance mode/i);
+      expectNothingWritten();
+    });
+
+    test("ParameterNotFound is still read as permissive (a new environment)", async () => {
+      process.env.ENVIRONMENT = "dev";
+      const notFound = new Error("no such parameter");
+      notFound.name = "ParameterNotFound";
+      enforceReadFails(notFound);
+
+      const result = (await handler(
+        adminEvent({ targetMode: "shadow", acknowledgement: ACK_TEXT }),
+      )) as { ok: boolean; previousMode: string; noop: boolean };
+
+      expect(result.ok).toBe(true);
+      expect(result.previousMode).toBe("permissive");
+      expect(result.noop).toBe(false);
+    });
+  });
+
   test("SSM enforce write failure propagates as a thrown error", async () => {
     process.env.ENVIRONMENT = "dev";
     stubSsm({

@@ -45,7 +45,19 @@
     {"name": "app unit with explicit domain wildcard", "input": {"unitId": "u1", "agentId": "agent-1", "registryId": "app-1", "scope": {"decision_type": "invoke_agent", "domain": "*", "conditions": {}, "limits": {}}}, "problems": []},
     {"name": "missing agent", "input": {"unitId": "u1", "registryId": "app-1", "scope": {"decision_type": "x", "domain": "*"}}, "problems": ["missing_agent"]},
     {"name": "missing registry", "input": {"unitId": "u1", "agentId": "a", "scope": {"decision_type": "x", "domain": "*"}}, "problems": ["missing_registry"]},
-    {"name": "unparsable scope string", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": "{oops"}, "problems": ["scope_unparsable"]}
+    {"name": "unparsable scope string", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": "{oops"}, "problems": ["scope_unparsable"]},
+    {"name": "absent expiry means no expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}}, "problems": []},
+    {"name": "null expiry means no expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": null}, "problems": []},
+    {"name": "integer epoch expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": 1893456000}, "problems": []},
+    {"name": "fractional epoch expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": 1893456000.5}, "problems": []},
+    {"name": "numeric string expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": "1893456000"}, "problems": []},
+    {"name": "word expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": "never"}, "problems": ["expiry_not_numeric"]},
+    {"name": "empty string expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": ""}, "problems": ["expiry_not_numeric"]},
+    {"name": "ISO date string expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": "2030-01-01T00:00:00Z"}, "problems": ["expiry_not_numeric"]},
+    {"name": "NaN string expiry never compares as expired", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": "nan"}, "problems": ["expiry_not_numeric"]},
+    {"name": "infinite string expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": "inf"}, "problems": ["expiry_not_numeric"]},
+    {"name": "bool expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": true}, "problems": ["expiry_not_numeric"]},
+    {"name": "list expiry", "input": {"unitId": "u1", "agentId": "a", "registryId": "r", "scope": {"decision_type": "x", "domain": "*"}, "expiryTimestamp": [1]}, "problems": ["expiry_not_numeric"]}
   ],
   "case_law": [
     {"name": "non-empty pattern", "input": {"entryId": "c1", "pattern": {"action_type": "invoke_agent"}, "resolution": "DENY"}, "problems": []},

@@ -43,6 +43,10 @@ import {
   isSkipBundling,
 } from "./runtime-constants";
 import { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
+import {
+  defaultApprovalGateEnabled,
+  isGovernedByDefaultEnvironment,
+} from "./governance-seed-mode";
 import { describeAlarm } from "./runbook-links";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 
@@ -433,12 +437,25 @@ export class ArbiterStack extends cdk.Stack {
     // Approval-gate deployment toggles — env → context → default
     // ----------------------------------------------------------------
     // Precedence: process.env wins over CDK context, which wins over the
-    // hard-coded default.  Values are validated at synth time so a typo
+    // per-environment default (CIT-562): off for dev and test, on for a
+    // production-like environment, so a fresh staging or prod deployment parks
+    // an ESCALATE or REQUIRE_APPROVAL decision for a human instead of letting
+    // it fall through. Values are validated at synth time so a typo
     // ("True" instead of "true") surfaces immediately, not at deploy.
     const resolvedApprovalGateEnabled: string =
       process.env.APPROVAL_GATE_ENABLED ??
       (this.node.tryGetContext("approvalGateEnabled") as string | undefined) ??
-      "false";
+      defaultApprovalGateEnabled(props.environment);
+    if (
+      resolvedApprovalGateEnabled === "false" &&
+      isGovernedByDefaultEnvironment(props.environment)
+    ) {
+      cdk.Annotations.of(this).addWarning(
+        `APPROVAL_GATE_ENABLED is false for the production-like environment '${props.environment}': ` +
+          "escalated and approval-required decisions are not parked for a human. " +
+          "Unset it to restore the default (true), or record why the gate is off.",
+      );
+    }
     if (
       resolvedApprovalGateEnabled !== "true" &&
       resolvedApprovalGateEnabled !== "false"
@@ -2931,6 +2948,46 @@ export class ArbiterStack extends cdk.Stack {
             "ENVIRONMENT and ORGANIZATIONS_TABLE; see " +
             "docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
           "citadel-governance-mode-unresolved",
+        ),
+      }),
+    );
+
+    // A governance policy row failed validation (CIT-576). The loader
+    // (arbiter/governance/hierarchy.py) counts each defective row in
+    // Citadel/Workflows GovernancePolicyInvalid (Count, Dimensions: Kind and
+    // Reason): an unusable authority-unit expiry, a rule with an unknown
+    // operator, a layer without a rules attribute, an unset policy table.
+    // Under strict the row stops granting authority (a defective unit is
+    // dropped, a defective rule or an unset table denies every dispatch), so
+    // without an alarm the operator sees blocked agents and nothing that names
+    // the policy row. Reason is open-ended and a CloudWatch alarm cannot
+    // SEARCH, so the loader also emits a dimension-free total per state load;
+    // this alarm reads that one series. Same threshold shape as the neighbour
+    // above: Sum > 0 over 5 minutes, missing data NOT_BREACHING, shared
+    // `operationalAlarms` action wiring.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "GovernancePolicyInvalidAlarm", {
+        alarmName: `citadel-governance-policy-invalid-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Workflows",
+          metricName: "GovernancePolicyInvalid",
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 0,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "A governance policy row failed validation (unusable authority " +
+            "unit expiry, malformed constitutional rule or case law, a " +
+            "layer without rules, or an unset policy table). Under strict " +
+            "the row grants nothing or every dispatch is refused. Find the " +
+            "row with the governance_policy_invalid log fields; see " +
+            "docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
+          "citadel-governance-policy-invalid",
         ),
       }),
     );

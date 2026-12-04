@@ -41,6 +41,7 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
+import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { describeAlarm } from "./runbook-links";
@@ -213,18 +214,29 @@ export class GovernanceStack extends cdk.Stack {
     // Governance Rollout Flags
     // ============================================================
 
+    // CIT-562: the seed is per environment (lib/governance-seed-mode.ts). A
+    // production-like environment starts in shadow so it records would-block
+    // evidence from the first deploy, and refuses to synth a permissive seed
+    // without a dated acknowledgement; dev and test keep permissive. Synth
+    // throws on a value the environment may not have.
+    const governanceSeedMode = resolveGovernanceSeedMode(
+      this,
+      props.environment,
+    );
+
     const governanceEnforceParam = new ssm.StringParameter(
       this,
       "GovernanceEnforceParam",
       {
         parameterName: `/citadel/governance/enforce/${props.environment}`,
-        stringValue: "permissive",
+        stringValue: governanceSeedMode,
         allowedPattern: "^(permissive|shadow|strict)$",
         description:
           "AI-Accelerated Modernization Governance enforcement mode. " +
-          "permissive = telemetry only (default); shadow = block in logs, allow action; " +
-          "strict = hard block. Flip is data-driven per QD-1; effective_at companion " +
-          "parameter auto-written on first permissive → shadow transition.",
+          "permissive = telemetry only (dev default); shadow = block in logs, allow action " +
+          "(production-like default: staging, prod); strict = hard block. Flip is " +
+          "data-driven per QD-1; effective_at companion parameter auto-written on " +
+          "the first move out of permissive.",
         tier: ssm.ParameterTier.STANDARD,
       },
     );
@@ -354,6 +366,13 @@ exports.handler = async (event) => {
       serviceToken: effectiveAtProvider.serviceToken,
       properties: {
         EnforceParamName: governanceEnforceParam.parameterName,
+        // The mode the template seeds. It is a property so that changing the
+        // seed (permissive → shadow when an existing environment adopts the
+        // production-like default) re-runs the trigger, which stamps
+        // effective_at when the mode is no longer permissive. Without it the
+        // trigger ran only on the first create and effective_at stayed
+        // __EMPTY__, leaving every project grandfathered.
+        SeedMode: governanceSeedMode,
       },
     });
 

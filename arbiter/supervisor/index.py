@@ -1,4 +1,3 @@
-
 if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
@@ -648,21 +647,21 @@ ESCALATION_TOPIC_ARN = os.environ.get('ESCALATION_TOPIC_ARN')
 # lines below, and lets an operator flip this without a redeploy the same
 # way the emergency bypass can be flipped.
 
-# Named seam, not a fabricated multi-tenancy layer: the arbiter's dispatch
-# path (agent_config.py's load_config_from_dynamodb / load_app_scoped_agents,
-# and the orchestration dict itself) carries no orgId anywhere today —
-# org resolution in this codebase happens exclusively at the AppSync/
-# resolver layer from an authenticated Cognito caller (see
-# intake-orchestration-resolver.ts's resolveOrgId), which the arbiter's
-# EventBridge/SQS-driven dispatch has no equivalent of. Rather than
-# fabricate a per-request caller identity that doesn't exist, this env var
-# is the explicit, documented seam: a single org id the deployment's
-# release pointers are scoped under, until a future story threads real
-# per-request org identity into the arbiter. Unset -> the release gate
-# treats every environment as NO_POINTER (see governed_process_agent_call),
-# which is the same safe, backward-compatible outcome as the release
-# tables themselves being unprovisioned. Read live, same rationale as
-# RELEASE_DISPATCH_ENVIRONMENT above.
+# Named seam for the RELEASE pointers only: the release gate keys its pointer
+# lookups by one org id per deployment, because release pointers are written
+# per (org, agent, environment) and the dispatch path has no per-request
+# pointer scope. This is NOT the caller's tenancy. Since CIT-217 and CIT-566
+# the orchestration row carries a server-derived ``orgId`` (the organisation
+# NAME, written from the authenticated task.request), and governed_process_
+# agent_call uses it both to resolve the per-organisation enforcement mode and
+# to stamp ``org_id`` on every finding it writes. This env var is never
+# substituted for it: an org-less orchestration keeps writing org-less
+# findings (admin-only) rather than being attributed to the deployment's
+# release org. Unset -> the release gate treats every environment as
+# NO_POINTER (see governed_process_agent_call), which is the same safe,
+# backward-compatible outcome as the release tables themselves being
+# unprovisioned. Read live, same rationale as RELEASE_DISPATCH_ENVIRONMENT
+# above.
 
 
 def _resolve_agent_created_at(agent_name: str) -> str | None:
@@ -946,6 +945,9 @@ def governed_process_agent_call(
     if isinstance(dispatch_org_id, str) and dispatch_org_id:
         state = load_governance_state(registry_id=app_id, org_id=dispatch_org_id)
     else:
+        # No usable org: the mode is the deployment mode and every finding
+        # this call writes stays org-less (admin-only), never defaulted.
+        dispatch_org_id = None
         state = load_governance_state(registry_id=app_id)
     enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
 
@@ -1055,26 +1057,29 @@ def governed_process_agent_call(
             exc_info=True,
         )
 
+    # 4e. Stamp the organisation (CIT-566; governance ledger SLICE 2, decisions
+    # 7b3f4fe2 / 2dd461f6). ``dispatch_org_id`` is the orchestration row's
+    # server-derived organisation NAME, the same value step 1 used to resolve
+    # the enforcement mode, so the tenancy key on the finding is the key the
+    # mode was looked up under. The row is written from the authenticated
+    # task.request after the resolver-side tenancy gate and never from a
+    # client-supplied field. Best-effort, same try/except discipline as the
+    # stamps above: a failure here leaves finding.org_id as None, which the
+    # ledger serialises as a legacy (org-less, admin-only) row, and never
+    # denies dispatch or alters the decision. An orchestration with no usable
+    # orgId keeps writing org-less rows: an org is never invented from
+    # RELEASE_DEFAULT_ORG_ID, which names a deployment-wide release seam, not
+    # a caller. Tenants list their findings by this attribute.
+    try:
+        if dispatch_org_id:
+            finding.org_id = dispatch_org_id
+    except Exception:
+        logger.debug(
+            "org-id stamp failed; finding written without orgId", exc_info=True
+        )
+
     # 5. Write finding (fail-closed per D9). Any exception halts dispatch,
     # in every mode.
-    #
-    # Governance ledger SLICE 2 (decision 7b3f4fe2 / 2dd461f6): deliberately
-    # NOT stamping finding.org_id here. Unlike trace_id/run_id/eval_run_id
-    # immediately above, there is no genuine per-request org identity
-    # reaching this dispatch path today — see the "Named seam, not a
-    # fabricated multi-tenancy layer" comment near RELEASE_DEFAULT_ORG_ID's
-    # definition earlier in this module: neither `orchestration` nor
-    # load_config_from_dynamodb()/load_app_scoped_agents() (agent_config.py)
-    # carries an orgId anywhere. RELEASE_DEFAULT_ORG_ID is an explicit,
-    # documented DEPLOYMENT-WIDE seam (one org id per deployment's release
-    # pointers), not a per-request caller identity — stamping it onto every
-    # finding here would misrepresent a deployment-wide default as a
-    # genuine tenant attribution, which decision 2dd461f6's discipline
-    # (never invent/default an org) forbids. This finding is therefore
-    # written WITHOUT an org — admin-only by construction, consistent with
-    # the legacy-row ruling, until a future story threads real per-request
-    # org identity into the arbiter (the same future story
-    # RELEASE_DEFAULT_ORG_ID's own comment anticipates).
     write_finding(finding)
 
     # 5b. Release-aware dispatch (this story). A completely separate,
@@ -1231,12 +1236,20 @@ def governed_process_agent_call(
         ).hex
         approval_finding = GovernanceFinding(
             workflow_id=workflow_id,
-            decision=ArbitrationDecision.DENY if approval_decision.refused else ArbitrationDecision.PERMIT,
+            decision=(
+                ArbitrationDecision.DENY
+                if approval_decision.refused
+                else ArbitrationDecision.PERMIT
+            ),
             requesting_agent=requesting_agent_id,
             target_agent=agent_name,
-            reason=approval_decision.reason or 'approval_would_block',
+            reason=approval_decision.reason or "approval_would_block",
             scope_evaluated=approval_resolution.status.value,
             finding_id=approval_finding_id,
+            # CIT-566: same server-derived org as the authority finding (None
+            # for an org-less orchestration). Not part of finding_id, so a
+            # redelivered dispatch still hits the same write-once row.
+            org_id=dispatch_org_id,
         )
         try:
             write_finding(approval_finding)

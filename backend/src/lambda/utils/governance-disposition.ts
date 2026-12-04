@@ -21,18 +21,15 @@
  * this module exists to prevent by construction (mode selects
  * disposition, never whether evaluation runs).
  *
- * Dispositions:
- *   - permissive: no-op. No ledger finding, no block, and — contrary to
- *     a previous version of this comment — no metric either: the sole
- *     caller (environment-release-pointer-resolver.ts's
- *     validateReleaseGate) does not emit anything when
- *     `recordFinding` is false. Corrected here rather than adding a
- *     metric emission, because a permissive-mode metric was never part
- *     of any consumer's contract and inventing one now, purely to match
- *     stale documentation, would be a behavior change with no requester.
- *     If permissive-mode telemetry is wanted later, add it at the call
- *     site (validateReleaseGate) and update this comment to match, in
- *     that order.
+ * Dispositions (CIT-562: every mode records; the mode never decides whether
+ * evidence exists):
+ *   - permissive: the finding is written BEST-EFFORT and nothing blocks. This
+ *     is the same evidence the arbiter records in permissive mode, so an
+ *     environment that starts permissive accumulates the data its flip to
+ *     shadow and strict is judged on. Because permissive is the mode with no
+ *     enforcement, a ledger fault must not stop a promotion: the caller logs
+ *     the failed write and proceeds (`findingWriteFailureBlocks: false`). A
+ *     previous version wrote nothing in permissive.
  *   - shadow: ledger finding written (this is the ONLY record of a
  *     would-block outcome — see release-gate-finding-writer.ts's
  *     module doc for why a failed write here must be surfaced, never
@@ -44,7 +41,8 @@
  *     failed finding write in shadow mode — that failure propagates and
  *     DOES block the promotion, even though this disposition's `block`
  *     field is `false`. This field answers "does a FAIL verdict block
- *     promotion", not "can this mode ever prevent a promotion".
+ *     promotion", not "can this mode ever prevent a promotion"; the
+ *     second question is `findingWriteFailureBlocks`.
  *   - strict: ledger finding written AND the promotion is blocked when
  *     the verdict fails — and, per the same fail-closed decision, ALSO
  *     blocked if the finding write itself fails, even on a PASS verdict.
@@ -57,6 +55,12 @@ export interface GovernanceDisposition {
   /** Whether a FAIL verdict should block the promotion (throw before
    * the pointer write). */
   block: boolean;
+  /**
+   * Whether a failed finding write aborts the promotion (fail-closed). False
+   * means the caller logs the failure and proceeds. Only meaningful when
+   * `recordFinding` is true.
+   */
+  findingWriteFailureBlocks: boolean;
 }
 
 /**
@@ -72,11 +76,23 @@ export function governanceDisposition(
 ): GovernanceDisposition {
   switch (mode) {
     case "permissive":
-      return { recordFinding: false, block: false };
+      return {
+        recordFinding: true,
+        block: false,
+        findingWriteFailureBlocks: false,
+      };
     case "shadow":
-      return { recordFinding: true, block: false };
+      return {
+        recordFinding: true,
+        block: false,
+        findingWriteFailureBlocks: true,
+      };
     case "strict":
-      return { recordFinding: true, block: true };
+      return {
+        recordFinding: true,
+        block: true,
+        findingWriteFailureBlocks: true,
+      };
     default: {
       // Compile-time exhaustiveness: if `GovernanceEnforce` ever gains a
       // fourth literal (or loses/renames one of the three), `mode` here
