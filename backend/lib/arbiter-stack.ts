@@ -1201,7 +1201,9 @@ export class ArbiterStack extends cdk.Stack {
           // Approval policies (CIT-031): the org-scoped policy table. Read by
           // the worker parent only (the agent subprocess has no AWS
           // credentials and gets the rows in the governance snapshot). Unset
-          // skips the policy phase entirely.
+          // skips the policy phase entirely. The admin API's resolver Lambda
+          // (ApprovalPolicyResolverFn) also gets the name, as the table's only
+          // writer.
           APPROVAL_POLICIES_TABLE: approvalPoliciesTable.tableName,
           TOOL_BREAKER_FAILURE_THRESHOLD: "5",
           TOOL_BREAKER_WINDOW_SECONDS: "60",
@@ -1399,7 +1401,8 @@ export class ArbiterStack extends cdk.Stack {
     // single policy). DELIBERATELY NOT grantReadData: no Scan, no
     // BatchGetItem, and no write of any kind. Policies are authored through
     // the governance admin API, never by a worker, so a compromised worker
-    // cannot loosen the rules that bind it. Scoped to this one table ARN as a
+    // cannot loosen the rules that bind it (the admin API's
+    // ApprovalPolicyResolverFn holds the write grant). Scoped to this one table ARN as a
     // DISTINCT statement (the table has no index, so there is no /index/* ARN).
     workerAgentWrapperLambda.addToRolePolicy(
       new iam.PolicyStatement({
@@ -3981,6 +3984,105 @@ export class ArbiterStack extends cdk.Stack {
       decideToolApprovalResolver.addResourceDependency(
         toolApprovalLambdaDataSource,
       );
+
+      // ============================================================
+      // Approval policy admin API (CIT-031) — list / put / delete
+      // ============================================================
+      // The ONE writer of the approval policies table. A dedicated Lambda
+      // rather than a grant on GovernanceUiResolverFn, so the large governance
+      // UI function's role does not widen and a compromise of either does not
+      // reach the other's tables. The worker (declared above) keeps a
+      // read-only grant, so a worker cannot loosen the rules that bind it.
+      // Role gate (decision d13e33a0 D4: admin writes, architect reads) and
+      // the org check are in the handler; the schema directives are
+      // defence-in-depth. Homed in this stack because both tables live here.
+      const approvalPolicyResolverFn = new lambda.Function(
+        this,
+        "ApprovalPolicyResolverFn",
+        {
+          runtime: NODE_RUNTIME,
+          architecture: LAMBDA_ARCHITECTURE,
+          handler: "approval-policy-resolver.handler",
+          code: lambda.Code.fromAsset("dist/lambda"),
+          timeout: cdk.Duration.seconds(30),
+          environment: {
+            ENVIRONMENT: props.environment,
+            APPROVAL_POLICIES_TABLE: approvalPoliciesTable.tableName,
+            // writeAuditRow appends one ledger row per policy change.
+            GOVERNANCE_LEDGER_TABLE: this.governanceLedgerTable.tableName,
+          },
+          logGroup: new logs.LogGroup(this, "ApprovalPolicyResolverFnLogs", {
+            retention: logs.RetentionDays.ONE_WEEK,
+            removalPolicy: cdk.RemovalPolicy.DESTROY,
+          }),
+        },
+      );
+      // Explicit statements, deliberately NOT grantReadWriteData (which adds
+      // Scan, UpdateItem and the batch actions). Get/Query read one org's rows
+      // by key (the table has no index); Put/Delete are the conditional,
+      // version-checked writes. No wildcard, no /index/* ARN.
+      approvalPolicyResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: [
+            "dynamodb:GetItem",
+            "dynamodb:Query",
+            "dynamodb:PutItem",
+            "dynamodb:DeleteItem",
+          ],
+          resources: [approvalPoliciesTable.tableArn],
+        }),
+      );
+      // Append-only audit: PutItem on the ledger and nothing else.
+      approvalPolicyResolverFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [this.governanceLedgerTable.tableArn],
+        }),
+      );
+
+      const approvalPolicyDataSourceRole = new iam.Role(
+        this,
+        "ApprovalPolicyDataSourceRole",
+        { assumedBy: new iam.ServicePrincipal("appsync.amazonaws.com") },
+      );
+      approvalPolicyResolverFn.grantInvoke(approvalPolicyDataSourceRole);
+
+      const approvalPolicyLambdaDataSource = new appsyncCfn.CfnDataSource(
+        this,
+        "ApprovalPolicyLambdaDataSource",
+        {
+          apiId: props.appSyncApi.apiId,
+          name: "ApprovalPolicyLambdaDataSource",
+          type: "AWS_LAMBDA",
+          serviceRoleArn: approvalPolicyDataSourceRole.roleArn,
+          lambdaConfig: {
+            lambdaFunctionArn: approvalPolicyResolverFn.functionArn,
+          },
+        },
+      );
+
+      const approvalPolicyFields: ReadonlyArray<readonly [string, string]> = [
+        ["Query", "listApprovalPolicies"],
+        ["Mutation", "putApprovalPolicy"],
+        ["Mutation", "deleteApprovalPolicy"],
+      ];
+      for (const [typeName, fieldName] of approvalPolicyFields) {
+        const resolver = new appsyncCfn.CfnResolver(
+          this,
+          `ApprovalPolicy_${fieldName}_Resolver`,
+          {
+            apiId: props.appSyncApi.apiId,
+            typeName,
+            fieldName,
+            dataSourceName: approvalPolicyLambdaDataSource.attrName,
+            requestMappingTemplate: LAMBDA_REQUEST_MAPPING,
+            responseMappingTemplate: LAMBDA_RESPONSE_MAPPING,
+          },
+        );
+        resolver.addResourceDependency(approvalPolicyLambdaDataSource);
+      }
 
       const governanceUiDataSourceRole = new iam.Role(
         this,

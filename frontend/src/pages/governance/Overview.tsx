@@ -20,6 +20,7 @@ import {
   Layers,
   KeyRound,
   GitCompare,
+  ShieldCheck,
   type LucideIcon,
 } from 'lucide-react';
 import {
@@ -74,6 +75,8 @@ interface NavTile {
   path: string;
   icon: LucideIcon;
   adminOnly: boolean;
+  /** An adminOnly tile that an architect may also open (read-only there). */
+  architectReadable?: boolean;
 }
 
 // Tile id MUST match the testid suffix that the test suite asserts on.
@@ -175,6 +178,15 @@ const NAV_TILES: NavTile[] = [
     path: '/governance/eval-comparison',
     icon: GitCompare,
     adminOnly: false,
+  },
+  {
+    id: 'approval-policies',
+    label: 'Approval policies',
+    description: 'Which tool calls need approval, by agent, tool and risk class',
+    path: '/governance/approval-policies',
+    icon: ShieldCheck,
+    adminOnly: true,
+    architectReadable: true,
   },
 ];
 
@@ -577,6 +589,7 @@ export function GovernanceOverview() {
   const navigate = useNavigate();
   const org = useOrganization();
   const isAdmin = !!org.isAdmin;
+  const isArchitect = org.currentUser?.role === 'architect';
   const { mode, loading: modeLoading } = useGovernanceMode();
 
   return (
@@ -605,7 +618,7 @@ export function GovernanceOverview() {
         <h3 className="text-foreground text-lg font-semibold">Tools &amp; views</h3>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-        {NAV_TILES.filter((t) => !t.adminOnly || isAdmin).map((tile) => (
+        {NAV_TILES.filter((t) => !t.adminOnly || isAdmin || (t.architectReadable && isArchitect)).map((tile) => (
           <NavTile key={tile.id} tile={tile} onNavigate={navigate} />
         ))}
       </div>

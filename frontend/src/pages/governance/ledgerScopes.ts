@@ -19,6 +19,8 @@ export interface ScopeDisplay {
 const SCOPE_LABELS: Readonly<Record<string, string>> = {
   'app-delete': 'App deleted',
   'agent-delete': 'Agent deleted',
+  'approval-policy-put': 'Approval policy saved',
+  'approval-policy-delete': 'Approval policy deleted',
 };
 
 export function describeScope(scope: string): ScopeDisplay {
@@ -28,6 +30,7 @@ export function describeScope(scope: string): ScopeDisplay {
   return {
     label,
     scope,
-    isDelete: scope === 'app-delete' || scope === 'agent-delete',
+    isDelete:
+      scope === 'app-delete' || scope === 'agent-delete' || scope === 'approval-policy-delete',
   };
 }

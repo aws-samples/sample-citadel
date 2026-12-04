@@ -30,6 +30,7 @@ import { GovernanceCaseLaw } from './pages/governance/CaseLaw';
 import { GovernanceD4Retrospective } from './pages/governance/D4Retrospective';
 import { GovernanceIamTrustPath } from './pages/governance/IamTrustPath';
 import { GovernanceEvalComparison } from './pages/governance/EvalComparison';
+import { GovernanceApprovalPolicies } from './pages/governance/ApprovalPolicies';
 import { Observability } from './pages/Observability';
 import { NotFound } from './components/NotFound';
 import { ProtectedRoute } from './components/ProtectedRoute';
@@ -262,6 +263,7 @@ function App() {
               <Route path="/governance/d4" element={<GovernanceD4Retrospective />} />
               <Route path="/governance/iam" element={<GovernanceIamTrustPath />} />
               <Route path="/governance/eval-comparison" element={<GovernanceEvalComparison />} />
+              <Route path="/governance/approval-policies" element={<GovernanceApprovalPolicies />} />
               <Route path="/team" element={<Team />} />
               <Route
                 path="/approvals"
