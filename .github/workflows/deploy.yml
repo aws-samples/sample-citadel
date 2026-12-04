@@ -19,6 +19,10 @@
 #      replacement in the cdk diff, and it creates the API-key pepper before
 #      the first stack deploys. The diff is printed in the step log and kept
 #      in the uploaded deploy log.
+#   4. After the deploy, deploy.sh runs the deployed smoke test
+#      (backend/scripts/smoke/deployed-smoke.mjs) against the environment and
+#      fails the run when a check fails. Its JSON report is uploaded with the
+#      deploy log as deployment-smoke-report.json.
 #
 # Why deploy.sh passes `--require-approval never` to cdk deploy: that flag
 # only controls cdk's own interactive prompt for IAM and security-group
@@ -37,6 +41,8 @@
 #   - GitHub environment variables: ENVIRONMENT, CDK_DEFAULT_REGION
 #     (ENVIRONMENT must be set on staging and prod; the job refuses to deploy
 #     dev-named stacks under those environments)
+#   - Smoke fixtures: secrets SMOKE_USERNAME, SMOKE_PASSWORD and variables
+#     SMOKE_PROJECT_ID, SMOKE_ECHO_WORKFLOW_ID, SMOKE_TOOL_ID
 name: Deploy
 
 on:
@@ -83,6 +89,15 @@ jobs:
       ENVIRONMENT: ${{ vars.ENVIRONMENT || inputs.environment || 'dev' }}
       CDK_DEFAULT_REGION: ${{ vars.CDK_DEFAULT_REGION || 'us-east-1' }}
       CDK_DEFAULT_ACCOUNT: ${{ secrets.CDK_DEFAULT_ACCOUNT }}
+      # Post-deploy smoke fixtures (CIT-561): a dedicated smoke user and the
+      # project, Echo Demo workflow and smoke tool it exercises; see
+      # backend/scripts/smoke/README.md. Unset in dev: deploy.sh skips the
+      # smoke with a warning. Unset elsewhere: deploy.sh fails the run.
+      SMOKE_USERNAME: ${{ secrets.SMOKE_USERNAME }}
+      SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
+      SMOKE_PROJECT_ID: ${{ vars.SMOKE_PROJECT_ID }}
+      SMOKE_ECHO_WORKFLOW_ID: ${{ vars.SMOKE_ECHO_WORKFLOW_ID }}
+      SMOKE_TOOL_ID: ${{ vars.SMOKE_TOOL_ID }}
       # E23-e: git-provenance.ts reads CITADEL_GIT_SHA for the GitSha stack tag
       CITADEL_GIT_SHA: ${{ github.sha }}
       CITADEL_GIT_REF: ${{ github.ref_name }}
@@ -134,6 +149,7 @@ jobs:
           path: |
             deploy-*.log
             deployment-manifest.json
+            deployment-smoke-report.json
           if-no-files-found: warn
 
       - name: Show deployment manifest

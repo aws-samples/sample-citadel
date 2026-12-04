@@ -17,7 +17,7 @@
 #   --skip-backend       Skip backend build
 #   --profile <name>     Use specific AWS profile
 #   --dry-run            Preview changes without deploying (cdk diff only)
-#   --no-verify          Skip post-deploy health checks
+#   --no-verify          Skip post-deploy health checks and the post-deploy smoke
 #   --admin-email <addr>  Admin email for initial user (overrides ADMIN_EMAIL env var)
 #   --help               Show this help message
 #
@@ -29,6 +29,13 @@
 #                                agents with no vended credentials and no
 #                                platform-target approval; passed to synth as
 #                                -c importInvokeLegacyCutoff. Unset = refused.
+#   SMOKE_USERNAME, SMOKE_PASSWORD, SMOKE_PROJECT_ID, SMOKE_ECHO_WORKFLOW_ID,
+#   SMOKE_TOOL_ID                Fixtures for the post-deploy smoke
+#                                (backend/scripts/smoke/README.md). Missing in
+#                                dev/test: the smoke is skipped with a warning.
+#                                Missing elsewhere: the run fails unless
+#                                --no-verify. SMOKE_TIMEOUT_SECONDS caps the
+#                                smoke (default 600).
 
 set -euo pipefail
 
@@ -824,6 +831,129 @@ health_check() {
   fi
 }
 
+# --- Post-deploy smoke (CIT-561) ---
+# Runs backend/scripts/smoke/deployed-smoke.mjs (`npm run smoke --prefix
+# backend`) against the environment that was just deployed: Cognito auth, the
+# project subscription authorizer (negative probe), a chat round-trip, a tool
+# run, the Echo Demo workflow and the blueprint catalog. Without it a broken
+# connect-time authorizer or chat path is found by a person.
+#
+# Inputs:
+#   - from the backend stack outputs (CloudFormation, not cdk-outputs.json,
+#     which only holds the stacks of the LAST `cdk deploy` call):
+#     UserPoolId, UserPoolClientId, GraphQLApiUrl
+#   - from the environment (a dedicated smoke user and fixtures; see
+#     backend/scripts/smoke/README.md):
+#       SMOKE_USERNAME, SMOKE_PASSWORD, SMOKE_PROJECT_ID,
+#       SMOKE_ECHO_WORKFLOW_ID, SMOKE_TOOL_ID
+#     SMOKE_TOOL_ID names the smoke echo tool, which backend/lib only seeds
+#     outside prod (services-stack.ts `isNonProdSmokeEnv`).
+#   - SMOKE_TIMEOUT_SECONDS (default 600) caps the whole run.
+#
+# Sets SMOKE_STATUS (recorded in deployment-manifest.json):
+#   passed          the smoke ran and every check passed (return 0)
+#   failed          a check failed, the run timed out, or a stack output was
+#                   missing (return 1)
+#   skipped         fixtures not configured in dev/test: warn and continue
+#                   (return 0)
+#   not_configured  fixtures not configured in any other environment: refuse
+#                   (return 1). `--no-verify` is the explicit opt-out.
+# The JSON report is kept in deployment-smoke-report.json (gitignored via the
+# `deployment-*.json` rule) so a pipeline can upload it as an artifact.
+SMOKE_STATUS="not_run"
+SMOKE_REPORT_FILE="deployment-smoke-report.json"
+
+# Prints one output value of a deployed stack; empty when absent. `aws --output
+# text` prints "None" for a missing JMESPath match.
+stack_output() {
+  local stack="$1" key="$2" value
+  value=$(aws cloudformation describe-stacks \
+    --stack-name "$stack" \
+    --region "$CDK_DEFAULT_REGION" \
+    ${AWS_PROFILE:+--profile "$AWS_PROFILE"} \
+    --query "Stacks[0].Outputs[?OutputKey=='${key}'].OutputValue | [0]" \
+    --output text 2>/dev/null || true)
+  [ "$value" = "None" ] && value=""
+  printf '%s' "$value"
+}
+
+run_post_deploy_smoke() {
+  header "Post-deploy smoke"
+  SMOKE_STATUS="failed"
+
+  local missing=() var
+  for var in SMOKE_USERNAME SMOKE_PASSWORD SMOKE_PROJECT_ID SMOKE_ECHO_WORKFLOW_ID SMOKE_TOOL_ID; do
+    [ -n "${!var:-}" ] || missing+=("$var")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    case "$ENVIRONMENT" in
+      dev|test)
+        warn "Post-deploy smoke skipped: ${missing[*]} not set (see backend/scripts/smoke/README.md)"
+        SMOKE_STATUS="skipped"
+        return 0
+        ;;
+      *)
+        SMOKE_STATUS="not_configured"
+        err "Post-deploy smoke cannot run in '$ENVIRONMENT': ${missing[*]} not set."
+        err "Provide the smoke user and fixtures (backend/scripts/smoke/README.md), or pass --no-verify to skip the smoke on purpose."
+        return 1
+        ;;
+    esac
+  fi
+
+  local backend_stack="citadel-backend-$ENVIRONMENT"
+  local user_pool_id client_id appsync_url
+  user_pool_id=$(stack_output "$backend_stack" "UserPoolId")
+  client_id=$(stack_output "$backend_stack" "UserPoolClientId")
+  appsync_url=$(stack_output "$backend_stack" "GraphQLApiUrl")
+  local out_missing=()
+  [ -n "$user_pool_id" ] || out_missing+=("UserPoolId")
+  [ -n "$client_id" ]    || out_missing+=("UserPoolClientId")
+  [ -n "$appsync_url" ]  || out_missing+=("GraphQLApiUrl")
+  if [ ${#out_missing[@]} -gt 0 ]; then
+    err "Post-deploy smoke cannot run: $backend_stack has no output ${out_missing[*]}."
+    return 1
+  fi
+
+  log "Running smoke against $backend_stack (timeout ${SMOKE_TIMEOUT_SECONDS:-600}s)..."
+  rm -f "$SMOKE_REPORT_FILE"
+  local smoke_rc=0 smoke_stderr
+  smoke_stderr=$(mktemp "${TMPDIR:-/tmp}/deploy-smoke-stderr.XXXXXX")
+  # A subshell keeps the smoke credentials out of this script's environment
+  # and off any command line. The smoke script prints its JSON report on
+  # stdout and its diagnostics on stderr.
+  (
+    export USER_POOL_ID="$user_pool_id" CLIENT_ID="$client_id" APPSYNC_URL="$appsync_url" REGION="$CDK_DEFAULT_REGION"
+    export SMOKE_USERNAME SMOKE_PASSWORD
+    export PROJECT_ID="$SMOKE_PROJECT_ID" ECHO_WORKFLOW_ID="$SMOKE_ECHO_WORKFLOW_ID"
+    export SMOKE_TOOL_ID
+    perl -e 'alarm shift; exec @ARGV' "${SMOKE_TIMEOUT_SECONDS:-600}" \
+      npm run --silent smoke --prefix backend
+  ) > "$SMOKE_REPORT_FILE" 2> "$smoke_stderr" || smoke_rc=$?
+  if [ -s "$smoke_stderr" ]; then
+    tee -a "$DEPLOY_LOG" < "$smoke_stderr" >&2
+  fi
+  rm -f "$smoke_stderr"
+
+  if [ $smoke_rc -eq 0 ]; then
+    SMOKE_STATUS="passed"
+    ok "Post-deploy smoke passed (report: $SMOKE_REPORT_FILE)"
+    return 0
+  fi
+
+  err "Post-deploy smoke FAILED (exit $smoke_rc). Report: $SMOKE_REPORT_FILE"
+  # Name each failing check; best effort, the raw report is the source of truth.
+  python3 - "$SMOKE_REPORT_FILE" <<'PY' 2>/dev/null | tee -a "$DEPLOY_LOG" || true
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+for check in report.get("checks", []):
+    if not check.get("pass"):
+        print("  failed check: %s: %s" % (check.get("name"), check.get("error", "no detail")))
+PY
+  return 1
+}
+
 # --- Write deployment manifest ---
 # Provenance record (finding 7f42ae86): after a successful run, capture what
 # is actually running so it can be READ rather than recalled from scrollback.
@@ -860,6 +990,7 @@ write_manifest() {
   "expected_ref": ${expected_ref_json},
   "deployer": "$deployer",
   "deploy_mode": "$DEPLOY_MODE",
+  "smoke": "${SMOKE_STATUS:-not_run}",
   "stacks": ${stacks_json}
 }
 EOF
@@ -1269,7 +1400,7 @@ print_usage() {
   echo "  --skip-backend       Skip backend build"
   echo "  --profile <name>     Use specific AWS profile"
   echo "  --dry-run            Preview changes only (cdk diff)"
-  echo "  --no-verify          Skip post-deploy health checks"
+  echo "  --no-verify          Skip post-deploy health checks and the post-deploy smoke"
   echo "  --expect-ref <ref>   Abort unless HEAD resolves to <ref> (branch name, full or short sha)"
   echo "  --allow-deletions    Proceed even if cdk diff shows resource DELETIONS (default: refuse)"
   echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse; Lambda layer/version replacements are not gated)"
@@ -1545,6 +1676,22 @@ stack = outputs.get('citadel-frontend-$ENVIRONMENT', {})
 print(stack.get('FrontendUrl', ''))
 " 2>/dev/null || echo "")
     [ -n "$FRONTEND_URL" ] && health_check "$FRONTEND_URL"
+  fi
+fi
+
+# Post-deploy smoke (CIT-561): all and backend modes only (frontend-only and
+# single-stack deploys do not exercise the AppSync paths the smoke covers).
+# A failing smoke fails the run. The stacks stay deployed (CloudFormation has
+# already committed them); the manifest records smoke=failed, and the
+# remediation is a fix-forward deploy or the Rollback workflow.
+if [ "$DEPLOY_MODE" = "all" ] || [ "$DEPLOY_MODE" = "backend" ]; then
+  if [ "$NO_VERIFY" = true ]; then
+    SMOKE_STATUS="skipped"
+    warn "Post-deploy smoke skipped (--no-verify)"
+  elif ! run_post_deploy_smoke; then
+    write_manifest
+    err "Post-deploy smoke failed — the stacks are deployed but not verified. Manifest: deployment-manifest.json, report: $SMOKE_REPORT_FILE"
+    exit 1
   fi
 fi
 

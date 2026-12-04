@@ -37,6 +37,26 @@ Or directly:
 node backend/scripts/smoke/deployed-smoke.mjs
 ```
 
+## Running from deploy.sh
+
+`./deploy.sh` runs this smoke after an `--all` or `--backend-only` deploy
+(skip it with `--no-verify`). It reads `USER_POOL_ID`, `CLIENT_ID` and
+`APPSYNC_URL` from the `citadel-backend-<env>` stack outputs and maps the
+fixtures from its own environment:
+
+| deploy.sh reads | Smoke variable |
+|-----------------|----------------|
+| `SMOKE_USERNAME`, `SMOKE_PASSWORD` | same names |
+| `SMOKE_PROJECT_ID` | `PROJECT_ID` |
+| `SMOKE_ECHO_WORKFLOW_ID` | `ECHO_WORKFLOW_ID` |
+| `SMOKE_TOOL_ID` | same name |
+
+A failing check fails the deploy run (exit 1), and the report is kept in
+`deployment-smoke-report.json` at the repo root. In `dev` and `test` the smoke is
+skipped with a warning when a fixture variable is unset; elsewhere the run
+fails. The smoke echo tool is seeded outside `prod` only. Details:
+`docs/DEPLOYMENT.md`, section "Post-deploy smoke".
+
 ## What each step proves
 
 | # | Check | What it proves |

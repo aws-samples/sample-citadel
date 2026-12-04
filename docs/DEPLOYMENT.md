@@ -222,7 +222,7 @@ The Gateway ID is automatically imported from the Services Stack and passed to t
 | `--skip-backend` | Skip backend build |
 | `--profile <name>` | Use specific AWS profile |
 | `--dry-run` | Preview changes only (`cdk diff`) — nothing is deployed |
-| `--no-verify` | Skip post-deploy health checks |
+| `--no-verify` | Skip post-deploy health checks and the post-deploy smoke (the manifest records `smoke: skipped`) |
 | `--expect-ref <ref>` | Abort unless HEAD resolves to `<ref>` (branch name, full or short sha). See Deploy Safety Gates. |
 | `--allow-deletions` | Proceed even if `cdk diff` shows resource DELETIONS (default: refuse). |
 | `--allow-dirty` | Proceed even if the working tree is dirty (default: refuse). |
@@ -231,8 +231,9 @@ The Gateway ID is automatically imported from the Services Stack and passed to t
 
 ## Deploy Safety Gates
 
-Deploys are **manual** (`./deploy.sh`, never CI) into a **shared** environment,
-so `deploy.sh` runs four safety gates BEFORE any CDK work. They exist because
+Deploys go into a **shared** environment through `./deploy.sh`, run by an
+operator or by the deploy pipelines below, so `deploy.sh` runs its safety gates
+BEFORE any CDK work. They exist because
 of two real incidents:
 
 - **Wrong-ref deploy (provenance).** A run deployed a branch from the wrong
@@ -277,10 +278,10 @@ After a successful run, `deploy.sh` writes `deployment-manifest.json` at the
 repo root capturing `environment`, `git_branch`, resolved `git_sha` (short) and
 `git_full_sha` (the same value as the `GitSha` stack tag below),
 `git_dirty`, `expected_ref`, `deployer`, the concrete `stacks` deployed, and
-`started_at`/`completed_at` timestamps — so what is running can be **read**
+`started_at`/`completed_at` timestamps and the `smoke` result — so what is running can be **read**
 rather than recalled from scrollback. The file is **gitignored** (matched by the
 `deployment-*.json` rule in `.gitignore`), so it is never committed. It is
-written ONLY on a successful run — a refused/failed deploy writes no manifest.
+written only after the stacks deployed — a refused or failed deploy writes no manifest. A run whose post-deploy smoke fails still writes it, with `smoke: failed`.
 
 ### 5. Deployment provenance — `GitSha` / `GitRef` stack tags
 
@@ -323,6 +324,46 @@ the `cdk diff` shows a hard replacement (a `[~] ... replace` resource line or a
 `(requires replacement)` property), it prints the lines under
 `✗ Hard replacement detected` and refuses; re-run with `--allow-replacements`
 to proceed. Conditional `may be replaced` annotations do not trigger the gate.
+
+### 6. Post-deploy smoke
+
+After an `--all` or `--backend-only` deploy (and unless `--no-verify` is passed),
+`deploy.sh` runs `npm run smoke --prefix backend`
+(`backend/scripts/smoke/deployed-smoke.mjs`) against the environment it just
+deployed: Cognito auth, the project subscription authorizer, a chat round-trip,
+a tool run, the Echo Demo workflow and the blueprint catalog. A failing check,
+a timeout (`SMOKE_TIMEOUT_SECONDS`, default 600) or a missing backend stack
+output fails the run with exit 1. The stacks stay deployed; fix forward or use
+the Rollback workflow. The JSON report is written to
+`deployment-smoke-report.json` (gitignored) and the manifest records
+`smoke` as `passed`, `failed`, `skipped` or `not_configured`.
+
+The user pool, client and AppSync URL are read from the `citadel-backend-<env>`
+stack outputs. The rest comes from the environment: `SMOKE_USERNAME`,
+`SMOKE_PASSWORD` (a dedicated smoke user), `SMOKE_PROJECT_ID`,
+`SMOKE_ECHO_WORKFLOW_ID` and `SMOKE_TOOL_ID` (see
+`backend/scripts/smoke/README.md`). When any of them is unset, `dev` and `test`
+skip the smoke with a warning; every other environment fails the run, and
+`--no-verify` is the explicit opt-out. The smoke echo tool is seeded outside
+`prod` only, so a prod environment needs its own tool fixture or a decision to
+run with `--no-verify`.
+
+### Deploy pipelines
+
+`.github/workflows/deploy.yml`, `.github/workflows/rollback.yml` and
+`buildspec-deploy.yml` run `./deploy.sh --expect-ref <commit> --all` and
+nothing else that deploys; `scripts/__tests__/no-cdk-deploy-outside-deploy-sh.test.js`
+fails when one of them runs `cdk deploy` itself. In GitHub Actions, `deploy.yml`
+waits for the whole CI workflow (split gates included), then runs in the GitHub
+environment you chose, on an arm64 runner. Configure required reviewers on the
+`staging` and `prod` GitHub environments: that is the approval step, and the
+`deploy.sh` deletion and replacement gates then review the diff. `rollback.yml`
+runs the split gates on the ref it redeploys and takes `allow_deletions` and
+`allow_replacements` inputs (default false). `deploy.sh` passes
+`--require-approval never` to `cdk deploy` because cdk's own broadening prompt
+cannot be answered in a pipeline; the approval and diff gates above replace it.
+The deploy role needs `ssm:PutParameter` for the API-key pepper, and the runner
+needs Docker.
 
 ### RETAIN on data-bearing resources — the tradeoff, and recovery
 

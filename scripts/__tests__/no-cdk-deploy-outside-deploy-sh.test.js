@@ -240,6 +240,48 @@ describe("GitHub deploy pipelines", () => {
     }
   });
 
+  // CIT-561: deploy.sh runs the deployed smoke after the deploy; the
+  // pipelines must feed it the fixtures, keep it enabled and keep its report.
+  test.each([
+    ["deploy.yml", deploy],
+    ["rollback.yml", rollback],
+  ])("%s passes the smoke fixtures to deploy.sh", (_name, text) => {
+    const body = stripComments(text);
+    for (const name of [
+      "SMOKE_USERNAME",
+      "SMOKE_PASSWORD",
+      "SMOKE_PROJECT_ID",
+      "SMOKE_ECHO_WORKFLOW_ID",
+      "SMOKE_TOOL_ID",
+    ]) {
+      expect(body).toMatch(new RegExp(`${name}:\\s*\\$\\{\\{`));
+    }
+  });
+
+  test.each([
+    ["deploy.yml", deploy],
+    ["rollback.yml", rollback],
+  ])("%s never passes --no-verify (it would skip the smoke)", (_name, text) => {
+    expect(stripComments(text)).not.toMatch(/--no-verify/);
+  });
+
+  test.each([
+    ["deploy.yml", deploy],
+    ["rollback.yml", rollback],
+  ])("%s uploads the smoke report even when the run fails", (_name, text) => {
+    const body = stripComments(text);
+    expect(body).toMatch(/deployment-smoke-report\.json/);
+    expect(body).toMatch(
+      /- name: Upload deploy log and manifest\n\s+if: always\(\)/,
+    );
+  });
+
+  test("buildspec-deploy.yml keeps the smoke report as an artifact and never passes --no-verify", () => {
+    const spec = stripComments(read("buildspec-deploy.yml"));
+    expect(spec).toMatch(/deployment-smoke-report\.json/);
+    expect(spec).not.toMatch(/--no-verify/);
+  });
+
   test("deploy.yml pins the same Node and Python versions as ci.yml", () => {
     const ci = read(".github/workflows/ci.yml");
     for (const key of ["NODE_VERSION", "PYTHON_VERSION"]) {
