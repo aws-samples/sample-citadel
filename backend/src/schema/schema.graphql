@@ -2150,6 +2150,9 @@ type AppConnection {
 type DeleteAppResult {
   success: Boolean!
   message: String
+  # Non-fatal notes about the delete, e.g. executions of the app's workflows
+  # that were still running. Empty when there is nothing to report.
+  warnings: [String!]
 }
 
 # --- Execution Types ---

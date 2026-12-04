@@ -141,6 +141,7 @@ function seedApp(
 jest.mock("../../utils/governance-ledger-writer", () => ({
   ...jest.requireActual("../../utils/governance-ledger-writer"),
   writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+  recordDeleteAudit: jest.fn().mockResolvedValue("finding-2"),
 }));
 
 describe("registry-agent-record-resolver — AppsTable #META mirror writes", () => {

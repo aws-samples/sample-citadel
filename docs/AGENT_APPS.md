@@ -123,6 +123,23 @@ How the UI handles it:
 - **App detail view**: a toast "Your change was not saved" with a **Retry** action that repeats the same mutation.
 - **App builder wizard**: Create App is a chain (create the app, then add agents, bind workflows, add permissions, set config). The wizard remembers the app the create returned and the parts it has already saved. On a conflict it shows a message and **Retry**, which continues at the part that failed; it never calls `createApp` a second time, so a retry cannot produce a duplicate app. This also applies to any other failure after the create. From that point the wizard offers **Leave** instead of Back and disables the step links, because the remembered parts must match the form. If the create itself conflicted, nothing exists yet and Retry repeats the create. If the user leaves, the partly built app stays in the app list and can be finished or deleted there.
 
+## Deleting an App
+
+`deleteApp` is owner-or-admin only and permanent: the registry record cannot be restored in place (a re-created app gets a new id). Deprecating an app (`updateApp` with status `DEPRECATED`) retires it but keeps the record and its audit trail.
+
+**Guards.** Before any write, the resolver refuses when:
+
+- the record is not an app (an agent or tool id answers "App not found");
+- the caller is not an owner or admin;
+- the app is still published: its metadata status is `PUBLISHED`, an `apiId` is still attached, any API key row is not `REVOKED`, or `manifest.status` is `PUBLISHED`. If the metadata row or key rows cannot be read, the delete is refused as well (deleting the metadata row of a published app would lose the `apiId` and orphan the API Gateway endpoint). Unpublish first. The frontend does this in one dialog: unpublish, then delete.
+- the delete audit row (ledger scope `app-delete`, kept 365 days) cannot be written. The row is written before the first destructive step. It lists ids and counts only, never key hashes.
+
+**Cascade, in order.** Revoke the app's authority unit (the revoked row is kept). Clear `appId` on the app's workflows (the workflows are kept, as org-level workflows). Delete the `REVOKED` API key rows. Delete the registry record, which is the point of no return. Then delete the app's agents-table projection row and its metadata row, and emit `app.deleted` with the cascade counts. A failure before the registry delete leaves the app in place and can be retried. A failure to remove the projection row after it is reported as a warning. Agents bound to the app are not deleted, because other apps and workflows can use them.
+
+**In the UI.** Delete is in the app detail header and in the menu on each card in Agent Apps. It is shown to admins and to the app's creator; the server still decides, so an owner who was granted access later can delete through the API. The dialog lists what will happen. For an approved, pending-approval or published app it asks for the app name to be typed. For a published app it unpublishes, then deletes; if the unpublish fails, nothing is deleted.
+
+**Warnings.** `deleteApp` returns `warnings`. When executions of the app's workflows are not in a terminal status, it says how many are still in progress. The check reads the newest 50 executions of at most 25 workflows, and says "at least" when it hit a limit. It never blocks the delete, and reports that it could not check when the read fails.
+
 ## Executions
 
 The app detail view's **Executions** tab lists executions of the app's

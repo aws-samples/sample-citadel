@@ -298,6 +298,7 @@ const EXCLUDED: Classified[] = [
       "ORGANIZATIONS_TABLE",
       "MODEL_CATALOG_TABLE",
       "LIST_FROM_PROJECTION",
+      "EXECUTIONS_TABLE",
     ],
     "Sibling-module attribution: intake imports createApp/activateProjectAgents helpers, not updateApp, tag-policy enforcement, model-override validation or the list path.",
     "intake-siblings",
@@ -313,6 +314,7 @@ const EXCLUDED: Classified[] = [
       "TOOLS_CONFIG_TABLE",
       "USER_POOL_ID",
       "WORKFLOWS_TABLE",
+      "EXECUTIONS_TABLE",
     ],
     "registry-agent-record-resolver module consts; this handler imports only assertManifestAccess and getLegacyAgentRow.",
     "publish-siblings",
@@ -436,6 +438,7 @@ function synthAllStacks(): Synthesized {
     organisationTable: backend.organisationTable,
     projectsTable: backend.projectsTable,
     userOrgMembershipTable: backend.userOrgMembershipTable,
+    executionsTable: backend.executionsTable,
   });
 
   const workerWrapperFunctionArn = `arn:aws:lambda:${ENV.region}:${ENV.account}:function:citadel-worker-wrapper-${environment}`;

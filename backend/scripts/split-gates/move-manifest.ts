@@ -2889,6 +2889,21 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: ["GETATT:ProjectsTableAA0A2089:Arn"],
       conditionKeys: [],
     },
+    // deleteApp (CIT-536) warns when executions of the app's workflows are
+    // still running: one bounded Query per workflow on the WorkflowIndex GSI
+    // of the BackendStack-owned executions table, passed in as
+    // props.executionsTable. Deliberately NEW privilege on this role, not a
+    // move: dynamodb:Query on that one index only (no table-level access, no
+    // Scan, no write). Resource form is the normalized cross-stack GetAtt
+    // rail 6 reported.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:Query"],
+      resources: [
+        "JOIN::GETATT:ExecutionsTableA2EE59C2:Arn/index/WorkflowIndex",
+      ],
+      conditionKeys: [],
+    },
   ],
   RegistrySyncLambdaC145524B: [
     {
