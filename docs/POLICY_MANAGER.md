@@ -13,6 +13,7 @@ The Policy Manager is the IAM credential-vending subsystem that enforces least-p
 - [Cross-Account Access](#cross-account-access)
 - [Retry and Resilience](#retry-and-resilience)
 - [CDK Infrastructure Grants](#cdk-infrastructure-grants)
+- [Permissions Boundaries](#permissions-boundaries)
 - [Error Handling](#error-handling)
 - [Testing Strategy](#testing-strategy)
 - [Architectural Decisions](#architectural-decisions)
@@ -142,8 +143,8 @@ This method:
 1. Derives the role name from the scope prefix and resource ID (e.g. `citadel-ds-<uuid>`).
 2. Resolves the calling Lambda's execution role ARN from STS `GetCallerIdentity`.
 3. Builds a trust policy that allows the Lambda execution role (and optionally a cross-account role) to assume the new role.
-4. Calls `iam:CreateRole` with the trust policy and tags (`ManagedBy: citadel`, `ResourceId`, `Scope`).
-5. If the role already exists (`EntityAlreadyExistsException`), it silently continues — making the operation idempotent.
+4. Calls `iam:CreateRole` with the trust policy, the tags (`ManagedBy: citadel`, `ResourceId`, `Scope`) and the family's permissions boundary (see [Permissions Boundaries](#permissions-boundaries)). The boundary ARN comes from the function's environment; if it is missing or belongs to another family, `ensureRole` throws a `PermissionError` before any IAM call.
+5. If the role already exists (`EntityAlreadyExistsException`), it silently continues — making the operation idempotent. It does not change the boundary of an existing role; `scripts/attach-permissions-boundaries.ts` does that.
 6. Calls `iam:PutRolePolicy` to attach an inline policy named `DataStoreAccess` containing exactly the actions and resources from the `PolicyStatement[]` array.
 
 The inline policy document is built by the static `buildPolicyDocument()` method:
@@ -318,24 +319,39 @@ Each Lambda function that uses PolicyManager needs two sets of IAM permissions g
 
 ### 1. IAM Role Management Permissions
 
+The grants are built by `roleMintingStatements()` in `backend/lib/permissions-boundaries.ts`. Each call returns three statements for one role family:
+
 ```typescript
 // backend-stack.ts — datastore resolver
-new iam.PolicyStatement({
-  actions: ['iam:CreateRole', 'iam:DeleteRole', 'iam:GetRole',
-            'iam:PutRolePolicy', 'iam:DeleteRolePolicy', 'iam:TagRole'],
-  resources: [`arn:aws:iam::${account}:role/citadel-ds-*`],
-})
+for (const statement of roleMintingStatements({
+  family: 'datastore',
+  account: this.account,
+  environment: props.environment,
+  managementActions: ['iam:DeleteRole', 'iam:GetRole', 'iam:DeleteRolePolicy',
+                      'iam:TagRole', 'iam:ListRoleTags', 'iam:PassRole'],
+})) {
+  dataStoreResolverFunction.addToRolePolicy(statement);
+}
 ```
 
-```typescript
-// backend-stack.ts — integration resolver
-// Same actions, but scoped to: arn:aws:iam::<account>:role/citadel-int-*
-```
+| Statement | Actions | Condition |
+|-----------|---------|-----------|
+| `MintRolesWithFamilyBoundary` | `iam:CreateRole`, `iam:PutRolePolicy` on `role/citadel-<family>-*` | `StringEquals iam:PermissionsBoundary` = the family's boundary ARN |
+| `ManageFamilyRoles` | the function's read, tag, delete and pass actions | none: none of them can widen a role |
+| `DenyBoundaryTampering` (Deny) | `iam:PutRolePermissionsBoundary`, `iam:DeleteRolePermissionsBoundary` on every role in the account | none |
 
-```typescript
-// arbiter-stack.ts — agent credential vender + worker wrapper
-// Same actions, but scoped to: arn:aws:iam::<account>:role/citadel-agent-*
-```
+`iam:AttachRolePolicy` is never granted. If a grant ever includes it, it needs the same condition: the guard test treats `iam:CreateRole`, `iam:AttachRolePolicy` and `iam:PutRolePolicy` as the minting actions.
+
+Which function holds which family:
+
+| Stack | Function | Family |
+|-------|----------|--------|
+| `backend-stack.ts` | datastore resolver | `citadel-ds-*` |
+| `backend-stack.ts` | integration resolver | `citadel-int-*` |
+| `arbiter-stack.ts` | agent credential vender, worker wrapper | `citadel-agent-*` |
+| `gateway-stack.ts` | app publish handler | `citadel-agent-*` |
+
+The functions that run PolicyManager (the four TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`, `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`).
 
 ### 2. STS Permissions
 
@@ -347,6 +363,64 @@ new iam.PolicyStatement({
 ```
 
 `sts:AssumeRole` uses `resources: ['*']` because the scoped roles are created dynamically and their ARNs aren't known at deploy time. The actual access control is enforced by the trust policy on each scoped role, which only allows the specific Lambda execution role to assume it.
+
+---
+
+## Permissions Boundaries
+
+Every role PolicyManager mints carries a permissions boundary. Without one, a Lambda that can call `iam:CreateRole` and `iam:PutRolePolicy` on `citadel-*` roles, and `sts:AssumeRole` on them, can write an administrator policy onto a role it just created and assume it. A boundary caps what the role can do whatever its inline policy says, and the grants only let a Lambda create a role, or write its policy, while the role carries the boundary.
+
+### One boundary per family
+
+`citadel-boundary-<agent|ds|int>-<environment>` is a managed policy created in `BackendStack` (the stack deployed first), one for each role family. The documents are built by `buildBoundaryDocument()` in `backend/src/utils/permissions-boundary.ts`, sized from what each family is given today:
+
+| Family | Allowed (cap) | Denied |
+|--------|---------------|--------|
+| `citadel-agent-*` | `bedrock:InvokeModel*` on foundation models and this account's inference profiles; `sts:AssumeRole` on this account's `citadel-ds-*` and `citadel-int-*` roles | `iam:*`, `organizations:*`, `account:*`; every `sts:*` on any resource except those two role families |
+| `citadel-ds-*` | the union of every adapter's `connect` policy, the S3 adapter's scoped `provision` policy and the Bedrock knowledge-base service role, on this account's resources in the stack region (S3 buckets and objects are account-neutral) | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
+| `citadel-int-*` | `secretsmanager:GetSecretValue`, `ssm:GetParameter`, `bedrock-agentcore:InvokeGatewayTarget` and `lambda:InvokeFunction` on this account's resources in the stack region | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
+
+No Allow statement names `*` or a `service:*` action, none is open on `Resource: *`, and every allowed ARN names this account, an S3 bucket or a foundation model. A boundary never grants anything: a role can do only what its own policy and its boundary both allow. `src/utils/__tests__/permissions-boundary.test.ts` walks the adapter registry and fails when an adapter asks for an action or resource outside the datastore boundary, so a new adapter cannot ship a policy its role would be denied.
+
+Things the cap changes:
+
+- A legacy role whose inline policy still holds a pre-C3 wildcard (`dynamodb:DeleteTable` on `*`) loses it once the boundary is attached. `attach-permissions-boundaries.ts` lists these before it writes; `migrate-datastore-roles.ts` is the script that narrows the policy itself.
+- An app's `PERMISSION#` rows (read by the publish handler) become part of an agent role's inline policy. Nothing in this repository writes them. Whatever is stored there is now capped to model invocation and assuming ds/int roles.
+- `citadel-eval-*` (the `eval` scope) has no family, so `ensureRole` refuses it. No function holds a grant for it.
+
+### Rolling out the boundaries
+
+Roles minted before this change have no boundary, and the conditioned grants refuse `PutRolePolicy` on a role without one. `ensureRole` writes the policy of an existing role on every call, so the order matters:
+
+1. Deploy the backend stack alone (`./deploy.sh citadel-backend-<env>`). It creates the three boundary policies and the datastore and integration grants.
+2. Run the attach script immediately (dry run first):
+
+   ```bash
+   cd backend
+   npx ts-node --project tsconfig.scripts.json scripts/attach-permissions-boundaries.ts \
+     --environment <env> --region <region>            # lists roles and what the boundary will cut
+   npx ts-node --project tsconfig.scripts.json scripts/attach-permissions-boundaries.ts \
+     --environment <env> --region <region> --apply
+   ```
+
+   `--role-name <name>` limits a run to one role (canary). A role that holds a different boundary is reported as a conflict and never changed. The script is idempotent and exits 1 on any error or conflict.
+3. Deploy the remaining stacks (arbiter, gateway). They carry the agent grants and the environment variables.
+
+Between steps 1 and 2 an existing `citadel-ds-*` role cannot have its policy rewritten, so a datastore connect that has to re-issue the role's policy fails with a `PermissionError` that names the missing boundary and this script. The window is the time it takes to run step 2. A new environment has no existing roles, so a plain `deploy.sh` is enough.
+
+`migrate-datastore-roles.ts` and `resync-datastore-roles.ts` call `ensureRole`, so with `--apply` they need `PERMISSIONS_BOUNDARY_ARN_DATASTORE` set to the `citadel-boundary-ds-<environment>` ARN.
+
+### Defence in depth outside this repository
+
+An organisation SCP is a second layer, not a replacement: it cannot tell a role minted inside the allowed prefix from a legitimate one. For example, deny `iam:CreateRole` and `iam:PutRolePolicy` on `role/citadel-*` unless `iam:PermissionsBoundary` is one of the three `citadel-boundary-*` ARNs, and deny `iam:DeleteRolePermissionsBoundary` and `iam:PutRolePermissionsBoundary` for every principal except the deployment role.
+
+### Guards
+
+| Test | What it fails on |
+|------|------------------|
+| `test/minting-grants-permissions-boundary.guard.test.ts` | a statement in the backend, arbiter or gateway stack that allows `iam:CreateRole`, `iam:AttachRolePolicy`, `iam:PutRolePolicy` (or a wildcard that covers them) without `iam:PermissionsBoundary` equal to its family's ARN, any allow of a boundary change, a function that mints roles without the boundary ARN in its environment, and any raw minting action in `lib/` outside `permissions-boundaries.ts` |
+| `test/create-role-call-sites-boundary.guard.test.ts` | a `CreateRoleCommand` or `.createRole()` call under `src/` or `scripts/` whose input does not name `PermissionsBoundary` |
+| `src/utils/__tests__/policy-manager.permissions-boundary.test.ts` | `ensureRole` creating a role without the boundary, or minting when the variable is missing or belongs to another family |
 
 ---
 
@@ -367,7 +441,8 @@ Key error handling behaviors:
 | Operation | Error | Behavior |
 |-----------|-------|----------|
 | `ensureRole` → `CreateRole` | `EntityAlreadyExistsException` | Silently continues (idempotent) |
-| `ensureRole` → `PutRolePolicy` | Any error | Throws `PermissionError` |
+| `ensureRole` → boundary lookup | Variable missing, blank or for another family; scope without a family (`eval`) | Throws `PermissionError` before any IAM call |
+| `ensureRole` → `PutRolePolicy` | Any error | Throws `PermissionError`; on `AccessDenied` it reads the role and, when the role lacks its boundary, adds the boundary ARN and the attach script to the message |
 | `deleteRole` → `DeleteRolePolicy` | `NoSuchEntityException` | Silently continues (idempotent) |
 | `deleteRole` → `DeleteRole` | `NoSuchEntityException` | Silently continues (idempotent) |
 | `assumeScopedRole` | Any error | Retries with exponential backoff, then throws |
@@ -463,10 +538,11 @@ Agent roles don't get direct resource permissions. Instead, they get `sts:Assume
 Every scoped role contains only the permissions declared by the adapter's `requiredPolicies()` for the specific operation. Policies are resource-scoped to specific ARNs (bucket names, table names, function ARNs) rather than wildcards wherever possible.
 
 ### Defense in Depth
-Three layers of access control:
-1. CDK grants restrict which role name patterns each Lambda can manage
-2. Trust policies on scoped roles restrict which principals can assume them
-3. Inline policies on scoped roles restrict what actions the assumed credentials can perform
+Four layers of access control:
+1. CDK grants restrict which role name patterns each Lambda can manage, and let it create a role or write its policy only while the role carries its family's permissions boundary
+2. The permissions boundary caps what any role in the family can ever do, whatever its inline policy says
+3. Trust policies on scoped roles restrict which principals can assume them
+4. Inline policies on scoped roles restrict what actions the assumed credentials can perform
 
 ### Temporary Credentials
 All resource access uses STS temporary credentials from `AssumeRole`. No long-lived access keys are stored or passed around.
@@ -534,28 +610,32 @@ export async function handler(event: any) {
 
 ### Step 3: Add CDK IAM Grants
 
-In your CDK stack, grant the Lambda permission to manage roles in the appropriate scope:
+In your CDK stack, grant the Lambda permission to manage roles in the appropriate scope with `roleMintingStatements()`. Never write `iam:CreateRole` or `iam:PutRolePolicy` by hand: the guard test fails on a raw minting action in `lib/`.
 
 ```typescript
-myLambda.addToRolePolicy(
-  new iam.PolicyStatement({
-    effect: iam.Effect.ALLOW,
-    actions: [
-      'iam:CreateRole', 'iam:DeleteRole', 'iam:GetRole',
-      'iam:PutRolePolicy', 'iam:DeleteRolePolicy', 'iam:TagRole',
-    ],
-    resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`], // match your scope
-  })
-);
+for (const statement of roleMintingStatements({
+  family: 'datastore', // 'agent' | 'datastore' | 'integration'
+  account: this.account,
+  environment: props.environment,
+  managementActions: ['iam:DeleteRole', 'iam:GetRole', 'iam:DeleteRolePolicy', 'iam:TagRole'],
+})) {
+  myLambda.addToRolePolicy(statement);
+}
+
+// PolicyManager reads the boundary ARN from the function's environment.
+// Add it to the function's `environment`:
+//   ...boundaryEnvironment(['datastore'], this.account, props.environment)
 
 myLambda.addToRolePolicy(
   new iam.PolicyStatement({
     effect: iam.Effect.ALLOW,
     actions: ['sts:AssumeRole', 'sts:GetCallerIdentity'],
-    resources: ['*'],
+    resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`], // match your scope
   })
 );
 ```
+
+If the Lambda mints a role that is not in one of the three families' boundaries, extend the boundary document first (`buildBoundaryDocument()`); the new role's policy is capped by it.
 
 ### Step 4: Register in the Unified Registry (if adding an adapter)
 
@@ -599,7 +679,7 @@ If you need a scope beyond `datastore`, `integration`, and `agent`:
 
 2. Update the `isScope()` type guard to include the new value.
 
-3. Add CDK grants for the new prefix pattern in the appropriate stack.
+3. Add a boundary family for the new prefix (`BoundaryFamily`, `BOUNDARY_ROLE_PREFIX`, `buildBoundaryDocument()` and the environment variable in `permissions-boundary.ts`), a managed policy in `PermissionsBoundaries`, and the grants through `roleMintingStatements()`. `ensureRole` refuses a scope that has no family, so skipping this step makes the new scope unusable rather than unbounded.
 
 4. Add a test in `policy-scope-roles.test.ts` to verify the naming convention.
 

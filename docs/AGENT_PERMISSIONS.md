@@ -88,7 +88,7 @@ When the Python worker wrapper processes a task from SQS, it:
 The TypeScript credential vender Lambda (`backend/src/lambda/agent-credential-vender.ts`):
 
 1. Calls `computeAgentPolicies()` to convert the declared permissions into IAM `PolicyStatement` arrays
-2. Calls `PolicyManager.ensureRole(agentId, policies, accountId, 'agent')` to create or update an IAM role named `citadel-agent-{agentId}` with an inline policy containing exactly those statements
+2. Calls `PolicyManager.ensureRole(agentId, policies, accountId, 'agent')` to create or update an IAM role named `citadel-agent-{agentId}` with an inline policy containing exactly those statements. A new role is created with the agent permissions boundary (see [Permissions boundary](#permissions-boundary))
 3. Calls `PolicyManager.assumeScopedRole(agentId, accountId, 'agent')` to get temporary STS credentials for that role
 4. Returns the credentials to the worker wrapper
 
@@ -131,11 +131,22 @@ The PolicyManager uses scoped prefixes to keep roles organized:
 
 Each role gets a trust policy allowing the creating Lambda's execution role to assume it, and an inline policy with only the declared permissions.
 
+## Permissions boundary
+
+Every `citadel-agent-*` role is created with the managed policy `citadel-boundary-agent-<environment>` as its permissions boundary. The boundary is a cap, not a grant: whatever inline policy an agent role carries (including an app's `PERMISSION#` rows, which the publish handler also writes onto an agent role), the role can do no more than:
+
+- `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on foundation models and this account's inference profiles;
+- `sts:AssumeRole` on this account's `citadel-ds-*` and `citadel-int-*` roles, which is how `dataStores` and `integrations` reach their data.
+
+It explicitly denies `iam:*`, `organizations:*` and `account:*`, and every `sts` action on any other resource, so an agent role cannot assume another agent role or a role in another account. `requiredPermissions` only declares models, data stores and integrations, all of which fit inside the cap; the cap matters for anything else that reaches an agent role's inline policy.
+
+The functions that create agent roles (the credential vender and the app publish handler) hold `iam:CreateRole` and `iam:PutRolePolicy` only on the condition that the role carries this boundary, and they cannot change or remove a role's boundary. See [POLICY_MANAGER.md](POLICY_MANAGER.md#permissions-boundaries) for the boundary documents, the rollout order and the attach script for roles that existed before the boundary.
+
 ## CDK Infrastructure
 
 The arbiter stack (`backend/lib/arbiter-stack.ts`) provisions:
 
-- `AgentCredentialVender` — Node.js Lambda with `iam:CreateRole/DeleteRole/PutRolePolicy` on `citadel-agent-*` and `sts:AssumeRole/GetCallerIdentity` on `*`
+- `AgentCredentialVender` — Node.js Lambda with `iam:CreateRole` and `iam:PutRolePolicy` on `citadel-agent-*` only while the role carries the agent boundary, `iam:DeleteRole/GetRole/DeleteRolePolicy/TagRole` on `citadel-agent-*`, an explicit deny of changing a role's boundary, `sts:AssumeRole` on `citadel-agent-*` and `sts:GetCallerIdentity` on `*`. The function's `PERMISSIONS_BOUNDARY_ARN_AGENT` environment variable names the boundary
 - `WorkerAgentWrapper` — Python Lambda with `lambda:InvokeFunction` on the credential vender (granted via `credentialVenderLambda.grantInvoke`)
 - Environment variable `CREDENTIAL_VENDER_FUNCTION` passed to the worker wrapper
 
@@ -219,7 +230,7 @@ The workflow-execution grants per function:
 | | DynamoDB read | Agent config and execution specifications tables | Config load plus a read-only dispatch-time spec check |
 | | S3 read | Agent code bucket | Downloads `agents/<filename>` for subprocess execution |
 | | `lambda:InvokeFunction` | Credential vender | Scoped-credential vending (see [How It Works](#how-it-works)) |
-| | `iam:CreateRole` / `DeleteRole` / `GetRole` / `PutRolePolicy` / `DeleteRolePolicy` / `TagRole`, `sts:AssumeRole` | `arn:aws:iam::{account}:role/citadel-agent-*` | PolicyManager role lifecycle; `sts:GetCallerIdentity` on `*` |
+| | `iam:CreateRole`, `PutRolePolicy` (only with the agent permissions boundary), `iam:DeleteRole` / `GetRole` / `DeleteRolePolicy` / `TagRole`, `sts:AssumeRole` | `arn:aws:iam::{account}:role/citadel-agent-*` | PolicyManager role lifecycle (the wrapper itself never mints a role; it asks the credential vender); `sts:GetCallerIdentity` on `*` |
 | | `bedrock-agentcore:GetRegistryRecord`, `bedrock-agentcore:ListRegistryRecords` | Registry ARN (when the registry is enabled) | Read-only registry lookups |
 | | `cloudwatch:PutMetricData` | `*`, narrowed to `Citadel/Workflows` | |
 | `WorkflowTimeoutWatchdogFunction` | `dynamodb:Scan`, `dynamodb:UpdateItem` | Executions table | Explicit two-action statement — deliberately not `grantReadWriteData` |

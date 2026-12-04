@@ -15,7 +15,9 @@ import {
   boundaryFamilyForScope,
   boundaryPolicyArn,
   boundaryPolicyName,
+  boundaryPermits,
   buildBoundaryDocument,
+  pairsOutsideBoundary,
   readBoundaryArn,
   type BoundaryDocument,
   type BoundaryFamily,
@@ -38,29 +40,6 @@ function allows(doc: BoundaryDocument): BoundaryStatement[] {
 
 function denies(doc: BoundaryDocument): BoundaryStatement[] {
   return doc.Statement.filter((s) => s.Effect === "Deny");
-}
-
-/** IAM-style glob: `*` matches any run of characters, everything else is literal. */
-function globToRegExp(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`^${escaped.replace(/\*/g, ".*")}$`);
-}
-
-function matchesGlob(pattern: string, value: string): boolean {
-  return globToRegExp(pattern).test(value);
-}
-
-/** True when some Allow statement of the document permits action on resource. */
-function boundaryPermits(
-  doc: BoundaryDocument,
-  action: string,
-  resource: string,
-): boolean {
-  return allows(doc).some(
-    (s) =>
-      s.Action.some((a) => matchesGlob(a, action)) &&
-      (s.Resource ?? []).some((r) => matchesGlob(r, resource)),
-  );
 }
 
 describe("boundary names and ARNs", () => {
@@ -474,5 +453,62 @@ describe("readBoundaryArn", () => {
       const arn = boundaryPolicyArn(family, ACCOUNT, "prod-eu_1");
       expect(readBoundaryArn(family, env(arn, family))).toBe(arn);
     }
+  });
+});
+
+describe("pairsOutsideBoundary", () => {
+  const doc = docOf("datastore");
+
+  test("lists nothing for a policy the boundary covers", () => {
+    expect(
+      pairsOutsideBoundary(doc, [
+        {
+          Effect: "Allow",
+          Action: ["dynamodb:GetItem", "dynamodb:Query"],
+          Resource: [`arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/t1`],
+        },
+      ]),
+    ).toEqual([]);
+  });
+
+  test("lists a pre-C3 wildcard grant and a delete the boundary does not allow", () => {
+    expect(
+      pairsOutsideBoundary(doc, [
+        { Effect: "Allow", Action: "dynamodb:DeleteTable", Resource: "*" },
+        {
+          Effect: "Allow",
+          Action: ["dynamodb:Scan"],
+          Resource: ["arn:aws:dynamodb:us-west-2:999999999999:table/other"],
+        },
+      ]),
+    ).toEqual([
+      "dynamodb:DeleteTable on *",
+      "dynamodb:Scan on arn:aws:dynamodb:us-west-2:999999999999:table/other",
+    ]);
+  });
+
+  test("ignores Deny statements", () => {
+    expect(
+      pairsOutsideBoundary(doc, [
+        { Effect: "Deny", Action: "iam:*", Resource: "*" },
+      ]),
+    ).toEqual([]);
+  });
+
+  test("action names are case-insensitive, resource ARNs are not", () => {
+    expect(
+      boundaryPermits(
+        doc,
+        "DynamoDB:getitem",
+        `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/t1`,
+      ),
+    ).toBe(true);
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:GetItem",
+        `ARN:AWS:DYNAMODB:${REGION}:${ACCOUNT}:TABLE/t1`,
+      ),
+    ).toBe(false);
   });
 });

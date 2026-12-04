@@ -386,3 +386,61 @@ export function buildBoundaryDocument(
 
   return { Version: "2012-10-17", Statement: [...allow, ...deny] };
 }
+
+/** IAM glob: `*` matches any run of characters, `?` one character; case-insensitive. */
+function iamGlob(pattern: string, value: string, caseSensitive: boolean) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const source = `^${escaped.replace(/\*/g, ".*").replace(/\?/g, ".")}$`;
+  return new RegExp(source, caseSensitive ? "" : "i").test(value);
+}
+
+/**
+ * True when some Allow statement of the boundary permits `action` on
+ * `resource`. A resource that itself holds a `*` (an inline policy that names
+ * `table/t1/index/*`) is judged as a literal string: it is inside the boundary
+ * when a boundary pattern covers that whole string.
+ */
+export function boundaryPermits(
+  doc: BoundaryDocument,
+  action: string,
+  resource: string,
+): boolean {
+  return doc.Statement.some(
+    (s) =>
+      s.Effect === "Allow" &&
+      s.Action.some((a) => iamGlob(a, action, false)) &&
+      (s.Resource ?? []).some((r) => iamGlob(r, resource, true)),
+  );
+}
+
+export interface InlinePolicyStatement {
+  readonly Effect?: string;
+  readonly Action?: string | string[];
+  readonly Resource?: string | string[];
+}
+
+/**
+ * The `action on resource` pairs of a role's inline policy that its boundary
+ * will cut. Attaching a boundary to an existing role removes these from what
+ * the role can do; the attach script lists them so an operator sees the effect
+ * before `--apply`. Deny statements and statements without actions are ignored.
+ */
+export function pairsOutsideBoundary(
+  doc: BoundaryDocument,
+  statements: readonly InlinePolicyStatement[],
+): string[] {
+  const out: string[] = [];
+  for (const s of statements) {
+    if (s.Effect !== "Allow") continue;
+    const actions = ([] as string[]).concat(s.Action ?? []);
+    const resources = ([] as string[]).concat(s.Resource ?? []);
+    for (const action of actions) {
+      for (const resource of resources) {
+        if (!boundaryPermits(doc, action, resource)) {
+          out.push(`${action} on ${resource}`);
+        }
+      }
+    }
+  }
+  return out;
+}
