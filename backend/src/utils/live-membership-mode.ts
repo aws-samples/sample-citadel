@@ -3,9 +3,10 @@
  *
  * Reads the SSM parameter named by `LIVE_MEMBERSHIP_PARAMETER`
  * (`/citadel/authz/live-membership/<ENVIRONMENT>`), whose value is one of
- * 'permissive' | 'shadow' | 'strict'. It governs only the privileged-resolver
- * check (utils/live-authz.ts). The subscription authorizer is always strict
- * and never reads it. It is deliberately separate from the role-gate
+ * 'permissive' | 'shadow' | 'strict'. It governs the privileged-resolver
+ * check (utils/live-authz.ts) and which role the role gate judges, the
+ * token's claim or the live role on the membership row (utils/write-gate.ts,
+ * CIT-551). The subscription authorizer is always strict and never reads it. It is deliberately separate from the role-gate
  * parameter so the two rollouts flip independently.
  *
  * An unresolved read falls back to the last-known-good value or 'shadow'

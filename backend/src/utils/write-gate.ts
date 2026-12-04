@@ -28,10 +28,31 @@
  * mutation proceeds; in strict it throws. An unresolved mode reads as strict
  * (role-gate-mode.ts). Only call this from client-facing dispatch;
  * service-to-service callers must not be gated.
+ *
+ * Which role is judged is staged separately by `getLiveMembershipMode()`
+ * (CIT-551, decision 9ebd57b4). The token's `cognito:groups` claim lives as
+ * long as the token, so a demoted caller keeps the old role until it expires.
+ * The live role is the one on the caller's UserOrgMembership row, read once
+ * per invocation through utils/live-authz-read.ts:
+ *   - permissive: the claim role; no read.
+ *   - shadow    : the claim role decides. A live role that differs from it, or
+ *                 that cannot be had, is logged (`live_role_divergence`) and
+ *                 counted (`LiveRoleDivergence`, dimensions Kind and Field).
+ *   - strict    : the live role decides. A missing membership, a missing role
+ *                 or a failed read is a denial (fail closed). Every check
+ *                 below then sees an event whose groups are the live role.
+ * A denial from the live role goes through the role-gate mode like any other.
  */
 import { createAuthContext, hasPermission } from "./auth";
-import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import {
+  extractOrgFromEvent,
+  isAdminFromEvent,
+  readGroups,
+} from "./auth-event";
 import { emitMetrics } from "./emf";
+import { readLiveMembershipRole, type LiveRoleLookup } from "./live-authz-read";
+import { getLiveMembershipMode } from "./live-membership-mode";
+import { selectMembershipRole } from "./membership-role";
 import { assertProjectAccess } from "./project-access";
 import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
@@ -210,6 +231,121 @@ async function evaluateConversation(
   return null;
 }
 
+/**
+ * The caller's live role, read once per invocation: a second gate call on the
+ * same AppSync event reuses the first read. Never rejects.
+ */
+const liveRoleReads = new WeakMap<object, Promise<LiveRoleLookup>>();
+
+function lookupLiveRole(event: unknown): Promise<LiveRoleLookup> {
+  const key = typeof event === "object" && event !== null ? event : null;
+  const cached = key ? liveRoleReads.get(key) : undefined;
+  if (cached) return cached;
+  const read = readLiveMembershipRole(event).catch((err): LiveRoleLookup => {
+    console.error("write-gate: live role read threw", err);
+    return { ok: false, reason: "lookup_failed" };
+  });
+  if (key) liveRoleReads.set(key, read);
+  return read;
+}
+
+/**
+ * A copy of the event whose `cognito:groups` is exactly the live role, so
+ * every check below (createAuthContext, isAdminFromEvent, assertProjectAccess)
+ * judges the live role without knowing where it came from. The caller's event
+ * is not changed. The direct `identity["cognito:groups"]` key is dropped
+ * because readGroups prefers it over `identity.claims`.
+ */
+function withLiveRole(event: unknown, role: string): unknown {
+  const base = (event ?? {}) as {
+    identity?: (Record<string, unknown> & { claims?: unknown }) | null;
+  };
+  const identity: Record<string, unknown> = { ...(base.identity ?? {}) };
+  delete identity["cognito:groups"];
+  identity.claims = {
+    ...((identity.claims as Record<string, unknown> | null | undefined) ?? {}),
+    "cognito:groups": [role],
+  };
+  return { ...base, identity };
+}
+
+const NO_ROLE_MESSAGE =
+  "UnauthorizedError: no active platform role found for this account";
+
+/** A fresh denial per call: a shared Error would carry one stale stack. */
+function liveDenial(
+  reason: Exclude<LiveRoleLookup, { ok: true }>["reason"],
+): Denial {
+  switch (reason) {
+    case "role_missing":
+      return {
+        reason: "live_role_missing",
+        error: new Error(NO_ROLE_MESSAGE),
+      };
+    case "lookup_failed":
+      return {
+        reason: "live_role_lookup_failed",
+        error: new Error(
+          "UnauthorizedError: your platform role could not be verified; try again",
+        ),
+      };
+    default:
+      return {
+        reason: "live_membership_missing",
+        error: new Error(NO_ROLE_MESSAGE),
+      };
+  }
+}
+
+interface RoleSource {
+  /** The event every check judges. */
+  event: unknown;
+  /** Set in strict mode when the live role cannot be had. */
+  denial: Denial | null;
+  source: "claim" | "live";
+}
+
+/** Applies the live-membership mode to the caller's role. */
+async function resolveRoleSource(
+  kind: WriteKind,
+  event: unknown,
+): Promise<RoleSource> {
+  const claim: RoleSource = { event, denial: null, source: "claim" };
+  const mode = await getLiveMembershipMode();
+  if (mode === "permissive") return claim;
+
+  const live = await lookupLiveRole(event);
+  if (mode === "strict") {
+    return live.ok
+      ? { event: withLiveRole(event, live.role), denial: null, source: "live" }
+      : { event, denial: liveDenial(live.reason), source: "live" };
+  }
+
+  // shadow: the claim decides; record where the live role disagrees.
+  const claimRoles = readGroups(event);
+  const claimRole = selectMembershipRole(claimRoles);
+  if (live.ok && live.role === claimRole) return claim;
+  const field = fieldOf(event);
+  console.warn(
+    JSON.stringify({
+      event: "live_role_divergence",
+      kind,
+      field,
+      userId: createAuthContext(event).userId,
+      claimRoles,
+      liveRole: live.ok ? live.role : undefined,
+      reason: live.ok ? "role_differs" : live.reason,
+      mode,
+    }),
+  );
+  emitMetrics({
+    namespace: ROLE_GATE_METRIC_NAMESPACE,
+    metrics: [{ name: "LiveRoleDivergence", value: 1, unit: "Count" }],
+    dimensions: { Kind: kind, Field: field },
+  });
+  return claim;
+}
+
 function fieldOf(event: unknown): string {
   const field = (event as { info?: { fieldName?: unknown } } | undefined)?.info
     ?.fieldName;
@@ -221,21 +357,24 @@ export async function assertWriteAllowed(
   event: unknown,
   row: WriteGateRow,
 ): Promise<void> {
+  const roleSource = await resolveRoleSource(kind, event);
+  const judged = roleSource.event;
   const denial =
-    kind === "project"
-      ? await evaluateProject(event, row)
+    roleSource.denial ??
+    (kind === "project"
+      ? await evaluateProject(judged, row)
       : kind === "workflow"
-        ? await evaluateWorkflow(event, row)
+        ? await evaluateWorkflow(judged, row)
         : kind === "datastore"
-          ? evaluateDatastore(event, row)
+          ? evaluateDatastore(judged, row)
           : kind === "conversation"
-            ? await evaluateConversation(event, row)
-            : evaluateTool(event, row);
+            ? await evaluateConversation(judged, row)
+            : evaluateTool(judged, row));
   if (!denial) return;
 
   const mode = await getRoleGateMode();
   const field = fieldOf(event);
-  const auth = createAuthContext(event);
+  const auth = createAuthContext(judged);
   console.warn(
     JSON.stringify({
       event: "role_gate_denied",
@@ -243,6 +382,9 @@ export async function assertWriteAllowed(
       field,
       userId: auth.userId,
       roles: auth.roles,
+      // Named only when the live role decided, so a claim-decided log keeps
+      // its shape (permissive mode is unchanged).
+      ...(roleSource.source === "live" ? { roleSource: "live" } : {}),
       reason: denial.reason,
       mode,
     }),

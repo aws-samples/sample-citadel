@@ -252,4 +252,60 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
     );
     expect(reads).toBe(true);
   });
+
+  // CIT-551: the gate reads the caller's live role from the membership row,
+  // behind the live-membership mode parameter (owned by BackendStack).
+  describe("live role (CIT-551)", () => {
+    const LIVE_PARAM_NAME = "/citadel/authz/live-membership/test";
+    const LIVE_PARAM_ARN = `arn:aws:ssm:${region}:${account}:parameter${LIVE_PARAM_NAME}`;
+    const GATE_HANDLERS = [
+      "project-resolver.handler",
+      "conversation-resolver.handler",
+      "document-upload-resolver.handler",
+      "intake-consent-resolver.handler",
+    ];
+
+    test.each(GATE_HANDLERS)(
+      "%s names the live-membership parameter, the membership table and the environment",
+      (handler) => {
+        const env = (
+          (functionByHandler(handler).Properties as Json).Environment as Json
+        ).Variables as Json;
+        expect(env.LIVE_MEMBERSHIP_PARAMETER).toBe(LIVE_PARAM_NAME);
+        expect(env.USER_ORG_MEMBERSHIP_TABLE).toBeDefined();
+        expect(env.ENVIRONMENT).toBe("test");
+      },
+    );
+
+    test.each(GATE_HANDLERS)(
+      "%s can read exactly the live-membership parameter, with no wildcard",
+      (handler) => {
+        const reads = roleStatements(handler).filter(
+          (st) =>
+            st.Effect === "Allow" &&
+            actionsOf(st).includes("ssm:GetParameter") &&
+            JSON.stringify(st.Resource).includes("authz/live-membership"),
+        );
+        expect(reads).toHaveLength(1);
+        expect(actionsOf(reads[0])).toEqual(["ssm:GetParameter"]);
+        expect(reads[0].Resource).toBe(LIVE_PARAM_ARN);
+      },
+    );
+
+    test.each(GATE_HANDLERS)(
+      "%s can GetItem on the membership table and cannot write it",
+      (handler) => {
+        const onTable = roleStatements(handler).filter((st) =>
+          JSON.stringify(st.Resource).includes("UserOrgMembershipTable"),
+        );
+        const actions = onTable.flatMap(actionsOf);
+        expect(actions).toContain("dynamodb:GetItem");
+        expect(
+          actions.filter((a) =>
+            /^dynamodb:(Put|Update|Delete|BatchWrite)/.test(a),
+          ),
+        ).toEqual([]);
+      },
+    );
+  });
 });

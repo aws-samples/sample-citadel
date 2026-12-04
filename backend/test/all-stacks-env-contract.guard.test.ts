@@ -389,8 +389,8 @@ const UNREACHED_SECURITY: Classified[] = [
   ...classify(
     "services",
     "intake-orchestration-resolver",
-    "ROLE_GATE_PARAMETER",
-    "Reached via workflow-resolver -> write-gate, but assertWriteAllowed runs only in workflow-resolver's AppSync dispatch, which intake never uses (it calls createWorkflow/publishWorkflow/importBlueprint directly).",
+    ["ROLE_GATE_PARAMETER", "LIVE_MEMBERSHIP_PARAMETER"],
+    "Reached via workflow-resolver -> write-gate, but assertWriteAllowed runs only in workflow-resolver's AppSync dispatch, which intake never uses (it calls createWorkflow/publishWorkflow/importBlueprint directly). The live-role read (CIT-551) sits behind the same call.",
   ),
 ];
 

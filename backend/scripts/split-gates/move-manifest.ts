@@ -2507,13 +2507,25 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // Role gate (utils/write-gate.ts): the project resolver reads the
   // enforcement-mode parameter owned by BackendStack. Read-only, scoped to
   // that one parameter. Confirmed via `bash scripts/split-gates.sh dev`.
+  // CIT-551: the gate also reads the caller's live role, so the function gains
+  // the live-membership mode parameter (CDK merges it into the same
+  // ssm:GetParameter statement, so the allowed statement lists both) and
+  // dynamodb:GetItem on the UserOrgMembership table, one row by `sub`
+  // (backend/lib/live-membership.ts). Confirmed via `npm run split:gates`.
   ProjectResolverFunction1AB69E16: [
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
       ],
+      conditionKeys: [],
+    },
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
       conditionKeys: [],
     },
   ],
@@ -3057,15 +3069,25 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // agent-registry:GetRegistryRecord on the registry ARN, resolved via SSM
     // like the other moved Lambdas). CDK merges the role-gate parameter into
     // the existing ssm:GetParameter statement, so the allowed statement lists
-    // all three parameters. Confirmed via `cdk synth` + run-rails.ts.
+    // every parameter it reads. Confirmed via `cdk synth` + run-rails.ts.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-datasource-id-dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-id-dev",
       ],
+      conditionKeys: [],
+    },
+    // CIT-551: the role gate reads the caller's live role: the live-membership
+    // mode parameter (merged into the statement above) and dynamodb:GetItem on
+    // the UserOrgMembership table, one row by `sub`.
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
       conditionKeys: [],
     },
     {
@@ -3177,12 +3199,22 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // sendMessage. Reads the enforcement-mode parameter owned by BackendStack,
     // read-only and scoped to that one parameter (same statement as the
     // project resolver above). Confirmed via `npm run split:gates`.
+    // CIT-551: plus the live-membership mode parameter (merged into this
+    // statement) and dynamodb:GetItem on the UserOrgMembership table, for the
+    // caller's live role.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
       ],
+      conditionKeys: [],
+    },
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
       conditionKeys: [],
     },
   ],

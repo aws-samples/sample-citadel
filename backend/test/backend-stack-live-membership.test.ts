@@ -12,6 +12,10 @@
  *     parameter name, the same single-parameter SSM read and the same
  *     GetItem grant on the membership table, plus ENVIRONMENT for the metric
  *     dimension. Its write grants on the table are not widened.
+ *   - Every BackendStack function that runs the role gate (tool config,
+ *     workflow, execution, data store; CIT-551) names the parameter and the
+ *     membership table, reads exactly that parameter, and may only GetItem on
+ *     the membership table (the gate reads one row by `sub`).
  *
  * In-process synth, same pattern as backend-stack-role-gate.test.ts.
  */
@@ -211,5 +215,51 @@ describe("live-membership CDK wiring", () => {
       );
       expect(granted).toBe(true);
     });
+  });
+
+  describe("the role gate reads the caller's live role (CIT-551)", () => {
+    const GATE_HANDLERS = [
+      "tool-config-resolver.handler",
+      "workflow-resolver.handler",
+      "execution-resolver.handler",
+      "datastore-resolver.handler",
+    ];
+
+    test.each(GATE_HANDLERS)(
+      "%s names the parameter, the membership table and the environment",
+      (handler) => {
+        const env = functionByHandler(handler).props.Environment.Variables;
+        expect(env.LIVE_MEMBERSHIP_PARAMETER).toBe(PARAM_NAME);
+        expect(JSON.stringify(env.USER_ORG_MEMBERSHIP_TABLE)).toContain(
+          membershipTableLogicalId(),
+        );
+        expect(env.ENVIRONMENT).toBe("test");
+      },
+    );
+
+    test.each(GATE_HANDLERS)(
+      "%s can read exactly the live-membership parameter, besides the role-gate one",
+      (handler) => {
+        const reads = roleStatements(functionByHandler(handler)).filter(
+          (s) =>
+            actionsOf(s).includes("ssm:GetParameter") &&
+            JSON.stringify(s.Resource).includes("live-membership"),
+        );
+        expect(reads).toHaveLength(1);
+        expect(actionsOf(reads[0])).toEqual(["ssm:GetParameter"]);
+        expect(JSON.stringify(reads[0].Resource)).not.toContain("*");
+      },
+    );
+
+    test.each(GATE_HANDLERS)(
+      "%s may only GetItem on the membership table",
+      (handler) => {
+        const tableId = membershipTableLogicalId();
+        const onTable = roleStatements(functionByHandler(handler)).filter((s) =>
+          JSON.stringify(s.Resource).includes(tableId),
+        );
+        expect(onTable.flatMap(actionsOf).sort()).toEqual(["dynamodb:GetItem"]);
+      },
+    );
   });
 });

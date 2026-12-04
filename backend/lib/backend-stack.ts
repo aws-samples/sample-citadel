@@ -37,6 +37,7 @@ import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
+import { grantLiveRoleRead } from "./live-membership";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -1305,6 +1306,21 @@ export class BackendStack extends cdk.Stack {
         "Live-membership enforcement mode for privileged resolvers: permissive | shadow | strict",
     });
     const liveMembershipParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${liveMembershipParameterName}`;
+    // Role gate (utils/write-gate.ts, CIT-551): every function that runs the
+    // gate reads the caller's live role from the membership row behind this
+    // mode. The same two environment variables and two reads for each, so the
+    // wiring is one call (lib/live-membership.ts).
+    const gateLiveRoleEnv = {
+      LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName,
+      USER_ORG_MEMBERSHIP_TABLE: userOrgMembershipTable.tableName,
+    };
+    const grantGateLiveRole = (fn: lambda.Function): void =>
+      grantLiveRoleRead(fn, {
+        environment: props.environment,
+        region: this.region,
+        account: this.account,
+        membershipTableArn: userOrgMembershipTable.tableArn,
+      });
 
     // Governance-ledger audit rows (utils/governance-ledger-writer.ts).
     // The ledger table is owned by ArbiterStack, instantiated AFTER this
@@ -1345,6 +1361,8 @@ export class BackendStack extends cdk.Stack {
           INTEGRATIONS_TABLE: integrationsTable.tableName,
           DATASTORES_TABLE: `citadel-datastores-${props.environment}`,
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Live role (CIT-551): mode parameter and the membership table.
+          ...gateLiveRoleEnv,
           // Approve/reject decisions write a 'registry-approval' ledger row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
@@ -1648,6 +1666,8 @@ export class BackendStack extends cdk.Stack {
         resources: [roleGateParameterArn],
       }),
     );
+    // Live role (CIT-551): the mode parameter and the caller's own row.
+    grantGateLiveRole(toolConfigResolverFunction);
 
     // Task Runner Resolver
     const taskRunnerResolverFunction = new lambda.Function(
@@ -2403,6 +2423,8 @@ export class BackendStack extends cdk.Stack {
           // Role gate (utils/write-gate.ts): enforcement mode, and the
           // registry the app ACL is read from for app-bound workflows.
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Live role (CIT-551): mode parameter and the membership table.
+          ...gateLiveRoleEnv,
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
           // publishWorkflow writes a 'workflow-publish-approval' ledger row and
@@ -2437,6 +2459,8 @@ export class BackendStack extends cdk.Stack {
         resources: [roleGateParameterArn],
       }),
     );
+    // Live role (CIT-551): the mode parameter and the caller's own row.
+    grantGateLiveRole(workflowResolverFunction);
     workflowResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2521,6 +2545,8 @@ export class BackendStack extends cdk.Stack {
           // Role gate (utils/write-gate.ts) on startExecution, cancelExecution
           // and resumeExecution: same wiring as the workflow resolver.
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Live role (CIT-551): mode parameter and the membership table.
+          ...gateLiveRoleEnv,
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
         },
@@ -2545,6 +2571,8 @@ export class BackendStack extends cdk.Stack {
         resources: [roleGateParameterArn],
       }),
     );
+    // Live role (CIT-551): the mode parameter and the caller's own row.
+    grantGateLiveRole(executionResolverFunction);
     executionResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -3509,6 +3537,8 @@ export class BackendStack extends cdk.Stack {
           // Role gate (utils/write-gate.ts, "datastore" kind on
           // create/update/delete/connect).
           ROLE_GATE_PARAMETER: roleGateParameterName,
+          // Live role (CIT-551): mode parameter and the membership table.
+          ...gateLiveRoleEnv,
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3554,6 +3584,8 @@ export class BackendStack extends cdk.Stack {
         resources: [roleGateParameterArn],
       }),
     );
+    // Live role (CIT-551): the mode parameter and the caller's own row.
+    grantGateLiveRole(dataStoreResolverFunction);
 
     // Grant Secrets Manager permissions
     dataStoreResolverFunction.addToRolePolicy(

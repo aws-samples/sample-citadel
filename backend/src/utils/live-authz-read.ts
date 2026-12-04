@@ -17,6 +17,9 @@
  *   1. does the org in the token's claim still equal the row's `orgName`?
  *   2. was the token issued (`iat`) at or after the watermark?
  *
+ * readLiveMembershipRole (below) reads the same row for the member's platform
+ * role; the role gate (utils/write-gate.ts) uses it.
+ *
  * Deliberately has no Cognito client and never reads the `custom:organization`
  * user attribute (client-writable; see decision 00d40a31).
  */
@@ -122,4 +125,58 @@ export async function checkLiveAuthority(
   }
 
   return { allowed: true };
+}
+
+export type LiveRoleReason =
+  "sub_missing" | "membership_missing" | "role_missing" | "lookup_failed";
+
+export type LiveRoleLookup =
+  { ok: true; role: string } | { ok: false; reason: LiveRoleReason };
+
+/**
+ * Reads the caller's platform role from the membership row (CIT-551): the
+ * Cognito group name that assignUserRole / removeUserRole stamp on it. The
+ * role gate (utils/write-gate.ts) uses it instead of the token's
+ * `cognito:groups` claim, which lives as long as the token.
+ *
+ * Never throws; one strongly consistent GetItem by `sub`. The caller decides
+ * what a failure means: strict mode refuses on every `ok: false`, shadow
+ * mode records it. The cases stay apart so the record says which one it was.
+ */
+export async function readLiveMembershipRole(
+  event: unknown,
+): Promise<LiveRoleLookup> {
+  const sub = nonEmptyString(readClaim(event, "sub"));
+  if (!sub) return { ok: false, reason: "sub_missing" };
+
+  const table = process.env.USER_ORG_MEMBERSHIP_TABLE;
+  if (!table) {
+    console.error("live-authz: USER_ORG_MEMBERSHIP_TABLE is not configured");
+    return { ok: false, reason: "lookup_failed" };
+  }
+
+  let row: Record<string, unknown> | undefined;
+  try {
+    const res = await docClient.send(
+      new GetCommand({
+        TableName: table,
+        Key: { sub },
+        // `sub` is always on a row, so a row without a role still comes back
+        // as an Item and is told apart from no row at all. `role` is a
+        // DynamoDB reserved word.
+        ProjectionExpression: "#sub, #role",
+        ExpressionAttributeNames: { "#sub": "sub", "#role": "role" },
+        ConsistentRead: true,
+      }),
+    );
+    row = res?.Item;
+  } catch (err) {
+    console.error("live-authz: membership role lookup failed", err);
+    return { ok: false, reason: "lookup_failed" };
+  }
+
+  if (!row) return { ok: false, reason: "membership_missing" };
+  const role = nonEmptyString(row.role);
+  if (!role) return { ok: false, reason: "role_missing" };
+  return { ok: true, role };
 }

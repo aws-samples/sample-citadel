@@ -25,6 +25,13 @@ import { mockClient } from "aws-sdk-client-mock";
 const dynamoMock = mockClient(DynamoDBDocumentClient);
 const ssmMock = mockClient(SSMClient);
 
+// These tests cover the claim-role gate wiring of the resolver. The live role
+// (CIT-551) is covered by utils/__tests__/write-gate-live-role.test.ts, so the
+// live-membership mode is permissive here and the membership row is not read.
+jest.mock("../../utils/live-membership-mode", () => ({
+  getLiveMembershipMode: jest.fn().mockResolvedValue("permissive"),
+}));
+
 const emitMetricsMock = jest.fn();
 jest.mock("../../utils/emf", () => ({
   emitMetrics: (...args: unknown[]) => emitMetricsMock(...args),
