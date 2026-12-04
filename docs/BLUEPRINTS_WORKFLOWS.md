@@ -213,7 +213,7 @@ Per-node execution overrides are consumed by the Worker Wrapper via exactly two 
 2. The WorkflowCanvas auto-saves edits via `updateWorkflow` with optimistic locking (`version` condition), debounced to one save per 3 seconds
 3. On version conflict, the persistence hook reloads the latest version and presents a conflict resolution dialog
 4. User publishes via `publishWorkflow` — the resolver validates the definition (no disconnected nodes, no cycles, all nodes have valid `agentId` references) and updates `status=PUBLISHED`
-5. Published workflows can be executed; a published workflow cannot be deleted. `unpublishWorkflow` moves it back to `DRAFT` first (refused while a `PUBLISHED` app is still bound to it)
+5. Published workflows can be executed; a published workflow cannot be deleted. `unpublishWorkflow` moves it back to `DRAFT` first (refused while a `PUBLISHED` app is still bound to it). An `updateWorkflow` that changes the definition of a `PUBLISHED` workflow resets it to `DRAFT` the same way (and is refused under the same app condition), so publish validation cannot be bypassed by editing
 6. Each update stores the previous definition in `versionHistory` for audit and rollback
 7. All CRUD operations emit EventBridge events (`workflow.created`, `workflow.updated`, `workflow.deleted`, `workflow.published`, `workflow.unpublished`) with source `citadel.workflows`
 

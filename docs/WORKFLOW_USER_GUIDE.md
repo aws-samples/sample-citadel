@@ -161,6 +161,7 @@ Unpublish moves a `PUBLISHED` workflow back to `DRAFT`, which disables Run and l
 - **Repeat calls are harmless.** Unpublishing a workflow that is already `DRAFT` returns it unchanged and writes nothing.
 - **Audit trail.** Each unpublish emits a `workflow.unpublished` event and writes a `permit` row with scope `workflow-unpublish` to the governance ledger, next to the `workflow-publish-approval` row that publishing writes. If the ledger write fails, the call fails after the workflow is already `DRAFT`; retrying is a no-op, so check the workflow status before retrying.
 - **Version.** The workflow's `version` increases by one, as it does on publish.
+- **Editing the definition of a published workflow.** `updateWorkflow` with a changed `definition` on a `PUBLISHED` workflow moves it back to `DRAFT` in the same write, so it has to pass publish validation again (agents exist, enabled models, structure) before it runs. It writes the same `workflow.unpublished` event and `workflow-unpublish` ledger row as an unpublish. If the workflow is bound to a `PUBLISHED` app the server refuses the change instead, with the same message and remedy as unpublishing. A save with an identical definition, or one that changes only the name, description, configuration or metadata, leaves the workflow `PUBLISHED`.
 
 ### Publishing the app
 
