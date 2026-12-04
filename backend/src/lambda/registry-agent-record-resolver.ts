@@ -124,7 +124,9 @@ import {
 import { getAppMetrics as getAppMetricsImpl } from "./app-metrics-handler";
 import {
   callerMeetsAppRole,
+  grantBlockedReason,
   revokeBlockedReason,
+  type GrantBlockedReason,
   type RevokeBlockedReason,
 } from "../utils/app-manifest-access";
 import {
@@ -405,6 +407,27 @@ function newOrgMatcher(): ReturnType<typeof createOrgMatcher> {
     if (!table) throw new Error("ORGANIZATIONS_TABLE is not configured");
     return listLiveOrganisationNames(getDocClient(), table);
   });
+}
+
+/**
+ * The organisation matcher for one request. The same matcher serves every
+ * caller-versus-app comparison the request makes (the access gate runs more
+ * than once per mutation), so the organisations table is read at most once per
+ * request. A value that is not an object (never the case for an AppSync event)
+ * gets a fresh matcher.
+ */
+const requestOrgMatchers = new WeakMap<
+  object,
+  ReturnType<typeof createOrgMatcher>
+>();
+function orgMatcherFor(event: unknown): ReturnType<typeof createOrgMatcher> {
+  if (typeof event !== "object" || event === null) return newOrgMatcher();
+  let matcher = requestOrgMatchers.get(event);
+  if (!matcher) {
+    matcher = newOrgMatcher();
+    requestOrgMatchers.set(event, matcher);
+  }
+  return matcher;
 }
 
 /**
@@ -1732,7 +1755,12 @@ async function getApp(
   // org" from "doesn't exist" (that distinction is itself a disclosure).
   if (!isAdminFromEvent(event)) {
     const callerOrgId = await extractOrgFromEvent(event);
-    if (!callerOrgId || callerOrgId !== projected.orgId) {
+    // Exact match, or a case-only difference the organisations table proves
+    // is one organisation (utils/org-identity.ts); anything else fails closed.
+    if (
+      !callerOrgId ||
+      !(await orgMatcherFor(event)(callerOrgId, projected.orgId))
+    ) {
       return null;
     }
   }
@@ -2287,7 +2315,12 @@ async function updateApp(
     // Reject unconditionally (not just for non-owners) rather than silently
     // ignoring the field, so a caller sees an explicit error instead of a
     // confusing partial-apply.
-    if (input.orgId !== undefined && input.orgId !== existingManifest.orgId) {
+    // A case-only difference that the organisations table proves is one
+    // organisation is the same organisation, not a reassignment.
+    if (
+      input.orgId !== undefined &&
+      !(await orgMatcherFor(event)(input.orgId, existingManifest.orgId))
+    ) {
       throw new Error(
         "ValidationError: orgId cannot be changed on an existing app",
       );
@@ -3765,15 +3798,26 @@ async function callerMeetsManifestRole(
 
   const callerOrgId = await extractOrgFromEvent(event);
   const manifest = readManifest(record);
-  if (!callerOrgId || callerOrgId !== manifest.orgId) {
+  // Exact match, or a case-only difference the organisations table proves is
+  // one organisation (utils/org-identity.ts); anything else fails closed.
+  if (
+    !callerOrgId ||
+    !(await orgMatcherFor(event)(callerOrgId, manifest.orgId))
+  ) {
     return false;
   }
 
   // Role hierarchy, the same-org requirement and the backward-compat
   // implicit-creator-owner fallback (apps created before owner entries were
   // populated) live in utils/app-manifest-access.ts so the write gate applies
-  // the identical rule.
-  return callerMeetsAppRole(manifest, callerId, callerOrgId, requiredRole);
+  // the identical rule. The organisation was matched above.
+  return callerMeetsAppRole(
+    manifest,
+    callerId,
+    callerOrgId,
+    requiredRole,
+    true,
+  );
 }
 
 /**
@@ -3801,19 +3845,31 @@ async function grantAppAccess(
   const { record: updated } = await commitManifestMutation({
     appId,
     access: { event, role: "owner" },
-    plan: () => ({
-      mutate: (m) => {
-        const access = m.access || {};
-        access[targetUserId] = {
-          role,
-          grantedAt: now,
-          grantedBy: grantingUserId,
-        };
-        m.access = access;
-        m.version = (m.version ?? 1) + 1;
-      },
-      context: undefined,
-    }),
+    plan: (record) => {
+      // Under the manifest lock, against the fresh manifest: a concurrent
+      // grant or revoke cannot make this check stale.
+      const blocked = grantBlockedReason(
+        readManifest(record),
+        targetUserId,
+        role,
+      );
+      if (blocked) {
+        throw new Error(GRANT_BLOCKED_MESSAGES[blocked]);
+      }
+      return {
+        mutate: (m) => {
+          const access = m.access || {};
+          access[targetUserId] = {
+            role,
+            grantedAt: now,
+            grantedBy: grantingUserId,
+          };
+          m.access = access;
+          m.version = (m.version ?? 1) + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.access.granted", {
@@ -3825,6 +3881,13 @@ async function grantAppAccess(
 
   return await projectAgentAppNormalized(updated);
 }
+
+const GRANT_BLOCKED_MESSAGES: Record<GrantBlockedReason, string> = {
+  last_owner:
+    "ValidationError: cannot demote the last owner of an app; grant owner to another user first",
+  creator_implicit_owner_ends:
+    "ValidationError: granting the creator a role below owner would end their implicit owner role and leave the app with no owner; grant owner to another user first",
+};
 
 const REVOKE_BLOCKED_MESSAGES: Record<RevokeBlockedReason, string> = {
   last_owner:
