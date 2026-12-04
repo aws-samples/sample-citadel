@@ -306,10 +306,11 @@ type DdbRow = Record<string, unknown>;
  * falls back to the OLD (snake_case) attribute for rows written before
  * the unification landed.
  *
- * COMPATIBILITY WINDOW: the ledger table has a 90-day TTL (QT1-10), so
- * every pre-unification row will have expired and been purged by DynamoDB
- * on its own by approximately 2026-12-08 (90 days after this slice
- * landed, 2026-09-08). This fallback may be REMOVED after that date —
+ * COMPATIBILITY WINDOW: rows written before this slice carry a 90-day TTL
+ * (QT1-10), so every pre-unification row will have expired and been purged
+ * by DynamoDB on its own by approximately 2026-12-08 (90 days after this
+ * slice landed, 2026-09-08). Rows written since CIT-569 live 365 days, but
+ * they all carry the new names, so the date is unchanged. This fallback may be REMOVED after that date —
  * at that point every live row will already carry the new name and the
  * legacy branch is dead weight. Do not remove it before then: rows
  * written up to the moment this slice deployed still carry ONLY the old

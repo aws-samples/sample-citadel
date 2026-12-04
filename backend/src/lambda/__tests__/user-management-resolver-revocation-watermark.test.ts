@@ -11,6 +11,13 @@ process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  // CIT-568: assignUserRole audits before it writes; the ledger is not under
+  // test here.
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
   assertOrgNameExists: jest.fn().mockResolvedValue(undefined),
@@ -36,6 +43,7 @@ import {
   AdminAddUserToGroupCommand,
   AdminRemoveUserFromGroupCommand,
   AdminSetUserPasswordCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import {
   DynamoDBDocumentClient,
@@ -87,6 +95,11 @@ let order: string[];
 
 beforeEach(() => {
   cognitoMock.reset();
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: ["admin", "developer", "architect", "viewer"].map((GroupName) => ({
+      GroupName,
+    })),
+  });
   dynamoMock.reset();
   assertLiveAuthorityMock.mockReset().mockResolvedValue(undefined);
   invalidateUserSubscriptionsMock.mockReset().mockResolvedValue(undefined);
@@ -147,7 +160,7 @@ describe("assignUserRole", () => {
     });
 
   test("role-only change writes the watermark for the target's sub, before the sign-out", async () => {
-    withTarget();
+    withTarget({ previousOrg: "Acme" });
     await handler(assign());
     expect(watermarkCalls()).toHaveLength(1);
     const input = watermarkCalls()[0].args[0].input;
@@ -191,8 +204,15 @@ describe("assignUserRole", () => {
   });
 
   test("a failed watermark write still attempts the sign-out, then surfaces the error", async () => {
-    withTarget();
-    dynamoMock.on(UpdateCommand).rejects(new Error("throttled"));
+    withTarget({ previousOrg: "Acme" });
+    // Only the watermark UpdateItem fails: the role stamp that precedes the
+    // group change (CIT-568) must succeed for the revoke to be reached.
+    dynamoMock.on(UpdateCommand).callsFake((input) => {
+      if (/revokedBefore/.test(String(input.UpdateExpression))) {
+        throw new Error("throttled");
+      }
+      return {};
+    });
     await expect(handler(assign())).rejects.toThrow("throttled");
     expect(order).toContain("global-signout");
   });

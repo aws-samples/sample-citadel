@@ -384,12 +384,46 @@ data-bearing stores carry `RemovalPolicy.RETAIN` and (for DynamoDB)
 | Resource | Stack | Protected | Rationale |
 |----------|-------|-----------|-----------|
 | `citadel-executions-*` | backend | RETAIN + deletionProtection | Workflow execution history. |
-| `citadel-governance-ledger-*` | arbiter | RETAIN + deletionProtection (keeps 90-day row TTL) | Accountability/audit ledger. |
+| `citadel-governance-ledger-*` | arbiter | RETAIN + deletionProtection (keeps 365-day row TTL) | Accountability/audit ledger. |
+| `citadel-ledger-export-*` (S3) | arbiter | RETAIN, versioned, SSE-KMS (key RETAIN), S3 Object Lock | Archive of every ledger row, written every 6 hours by the ledger export (CIT-569), kept beyond the table TTL. Lock mode and length: see "Ledger export" below. |
 | `citadel-tool-execution-ledger-*` | arbiter | RETAIN + deletionProtection (keeps row TTL) | Live in-flight idempotency state. |
 | `citadel-approval-policies-*` | arbiter | RETAIN + deletionProtection (no TTL) | Per-organisation approval policies (CIT-031). A silent delete would turn every configured `deny` and `require_approval` into allowed. |
 | `citadel-tool-results-*` (S3) | arbiter | RETAIN (KMS key already RETAIN; 7-day object TTL kept) | Offloaded results referenced by unexpired ledger rows. |
 | `citadel-agent-releases-*`, `citadel-environment-release-pointers-*`, `citadel-environment-release-pointer-history-*`, authority/contracts/case-law/constitutional tables | backend/arbiter/governance | RETAIN + deletionProtection (already) | Release + governance state/history. |
 | **`citadel-smoke-idempotency-*`** | arbiter | **EXCLUDED — stays DESTROY** | Disposable, self-cleaning 24h-TTL smoke fixture holding no data worth recovering. Protecting it would only create an orphan that blocks a later re-add. |
+
+### Ledger export (CIT-569)
+
+Governance ledger rows (findings, approval grants, approval consumption markers,
+audit rows) expire through the table's `ttl` after **365 days**
+(`arbiter/governance/retention.py` and `backend/src/utils/ledger-retention.ts`,
+pinned equal by a test). A scheduled Lambda (`arbiter/ledgerExport`, every 6
+hours) copies every inserted row to the `citadel-ledger-export-<env>-<account>-<region>`
+bucket with DynamoDB's own point-in-time export (a full export first, then
+incremental ones; no table read capacity is used). The bucket is versioned,
+SSE-KMS encrypted with its own rotating key, blocks public access, and has S3
+Object Lock with a default retention, so an archived export cannot be altered
+or deleted during that period. Restore and query: [runbooks section
+`citadel-ledger-export-lag`](RUNBOOKS.md#citadel-ledger-export-lag).
+
+Two settings, read at synth time (an invalid value fails the synth); see
+`backend/.env.example`:
+
+| Variable | Values | Default | Notes |
+|---|---|---|---|
+| `LEDGER_EXPORT_LOCK_MODE` | `governance` \| `compliance` (any case; unset or empty means `governance`) | `governance` | Selects the Object Lock mode of the bucket's default retention. Governance lets a principal with `s3:BypassGovernanceRetention` shorten or remove a lock. **Compliance cannot be shortened or removed by anyone, the account root included, until the retention ends.** See the recommendation below. |
+| `LEDGER_EXPORT_RETENTION_DAYS` | positive integer | `2555` (7 years) | Applied as the bucket's default Object Lock retention. Setting it higher later does not extend objects already locked. |
+
+**Which mode to use.** Start with `governance`, the default. It keeps the archive immutable for ordinary principals while a wrong retention length or a mis-targeted export can still be corrected by someone holding `s3:BypassGovernanceRetention`. Once the retention length is settled and the first exports are verified (see below), set `LEDGER_EXPORT_LOCK_MODE=compliance` for a regulated production environment: only compliance protects the archive from a privileged insider or a stolen admin credential, which is what an auditor asks about. Before the switch, agree the retention length (`LEDGER_EXPORT_RETENTION_DAYS`), because a compliance lock cannot be shortened, and the archived data and the bucket cannot be deleted before it ends.
+
+The switch changes only the bucket's default retention, so it applies to objects written after the deploy; objects already locked keep the mode and date they were written with. Set the variable in `backend/.env`, in the shell, or, for the GitHub deploy and rollback workflows, as an environment variable named `LEDGER_EXPORT_LOCK_MODE` (and `LEDGER_EXPORT_RETENTION_DAYS`) on the target GitHub environment. Set the same values on every route that deploys the environment: a deploy or rollback with a different value changes the default retention.
+
+Prerequisites and first run: point-in-time recovery is on for the ledger table
+(it is). The Lambda's first run starts a full export; confirm in a non-production
+environment that it completes and that objects appear under
+`ledger/<env>/full/AWSDynamoDB/` before relying on it in production. The export
+lag alarm (`citadel-ledger-export-lag`) treats missing data as a breach, so it
+also fires when the Lambda stops running.
 
 For the two operational stores (tool-execution ledger, tool-results bucket) the
 prior design deliberately chose DESTROY as "operational, not audit". RETAIN

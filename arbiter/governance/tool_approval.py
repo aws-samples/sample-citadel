@@ -13,7 +13,7 @@ Scope (decision f0056afe): an approval is PRE-GRANTED per the FULL tuple
 (un-grantable before dispatch) and NOT per tool (a standing bearer grant). The
 grant carries a short APPLICATION validity (``expiresAt``) that is DISTINCT
 from the row's DynamoDB ``ttl`` retention attribute: the ``ttl`` keeps the
-audit row for the 90-day accountability window, while ``expiresAt`` is the
+audit row for the accountability window (365 days), while ``expiresAt`` is the
 application-checked validity used here. NEVER conflate the two — a TTL deletion
 must never be the mechanism that "expires" an approval, and an expired approval
 must never delete the audit record.
@@ -71,6 +71,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 # and a bare float reaching DynamoDB is exactly what this boundary prevents.
 from common.ddb_marshalling import marshal_ddb_item
 
+from .retention import LEDGER_RETENTION_DAYS
+
 logger = logging.getLogger(__name__)
 
 
@@ -93,11 +95,11 @@ _CONSUMPTION_ID_PREFIX = "tool-approval-consumption:"
 # the APPLICATION validity, NOT the row's DDB ttl retention (see module doc).
 DEFAULT_APPROVAL_VALIDITY_SECONDS = 3600  # 1h
 
-# Retention window for the consumption marker's DDB ttl attribute. Matches the
-# governance ledger's 90-day accountability retention — the consumption row is
-# an audit artifact of single-use, kept well beyond the approval's validity so
-# TTL deletion never races the audit trail.
-_CONSUMPTION_TTL_DAYS = 90
+# Retention window for the consumption marker's DDB ttl attribute. The same
+# figure as every other governance ledger row (``retention.LEDGER_RETENTION_DAYS``,
+# CIT-569) — the consumption row is an audit artifact of single-use, kept well
+# beyond the approval's validity so TTL deletion never races the audit trail.
+_CONSUMPTION_TTL_DAYS = LEDGER_RETENTION_DAYS
 
 
 def _scope_digest(org_id: str, workflow_definition_id: str, node_id: str, tool_name: str) -> str:

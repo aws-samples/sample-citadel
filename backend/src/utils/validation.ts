@@ -365,10 +365,17 @@ export function validateHTTPSUrl(url: string): void {
  * independent copy of the same literal set (cross-language: no shared
  * module between the TypeScript backend and the Python arbiter), so a
  * change on one side must be mirrored on the other; see
- * arbiter/supervisor/__tests__/test_index_properties.py for the Python-side
- * coverage of the same two strings.
+ * arbiter/common/workflow_tracking.py (the Python source of truth, pinned
+ * against this list by src/utils/__tests__/reserved-workflow-node-id.test.ts).
  */
-export const RESERVED_WORKFLOW_NODE_IDS = ["requestId", "data"] as const;
+export const RESERVED_WORKFLOW_NODE_IDS = [
+  "requestId",
+  "data",
+  // CIT-563: stamps on the tracking row, read by the supervisor watchdog.
+  "createdAt",
+  "ttl",
+  "orchestrationId",
+] as const;
 
 /**
  * True when `name` collides with a reserved workflow tracking-record key

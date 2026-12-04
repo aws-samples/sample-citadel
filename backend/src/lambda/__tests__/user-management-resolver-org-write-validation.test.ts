@@ -8,6 +8,13 @@ process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  // CIT-568: assignUserRole audits before it writes; the ledger is not under
+  // test here.
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
   assertOrgNameExists: jest.fn(),
@@ -21,6 +28,7 @@ import {
   AdminUpdateUserAttributesCommand,
   AdminGetUserCommand,
   AdminListGroupsForUserCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
@@ -50,6 +58,11 @@ function buildEvent(
 
 beforeEach(() => {
   cognitoMock.reset();
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: ["admin", "developer", "architect", "viewer"].map((GroupName) => ({
+      GroupName,
+    })),
+  });
   dynamoMock.reset();
   dynamoMock.on(PutCommand).resolves({});
   mockAssertOrgNameExists.mockReset();
@@ -226,6 +239,15 @@ describe("assignUserRole — validates organization exists before any Cognito wr
     cognitoMock
       .on(AdminListGroupsForUserCommand, { Username: "target-user" })
       .resolves({ Groups: [] });
+    // The target already belongs to an organisation (CIT-568 files the audit
+    // row under it), so none needs to be supplied or validated.
+    cognitoMock.on(AdminGetUserCommand).resolves({
+      Username: "target-user",
+      UserAttributes: [
+        { Name: "sub", Value: "target-sub-0000" },
+        { Name: "custom:organization", Value: "Acme" },
+      ],
+    });
 
     const event = buildEvent(
       "assignUserRole",

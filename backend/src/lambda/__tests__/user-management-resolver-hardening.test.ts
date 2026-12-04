@@ -10,6 +10,13 @@ process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  // CIT-568: assignUserRole audits before it writes; the ledger is not under
+  // test here.
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
   assertOrgNameExists: jest.fn().mockResolvedValue(undefined),
@@ -25,6 +32,7 @@ import {
   AdminRemoveUserFromGroupCommand,
   AdminSetUserPasswordCommand,
   ListUsersCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import {
   DynamoDBDocumentClient,
@@ -54,6 +62,11 @@ function buildEvent(
 
 beforeEach(() => {
   cognitoMock.reset();
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: ["admin", "developer", "architect", "viewer"].map((GroupName) => ({
+      GroupName,
+    })),
+  });
   dynamoMock.reset();
   dynamoMock.on(PutCommand).resolves({});
   dynamoMock.on(ScanCommand).resolves({ Items: [] });

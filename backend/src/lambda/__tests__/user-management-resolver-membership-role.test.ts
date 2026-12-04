@@ -18,6 +18,13 @@ process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  // CIT-568: assignUserRole audits before it writes; the ledger is not under
+  // test here.
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
   assertOrgNameExists: jest.fn().mockResolvedValue(undefined),
@@ -40,6 +47,7 @@ import {
   AdminListGroupsForUserCommand,
   AdminAddUserToGroupCommand,
   AdminRemoveUserFromGroupCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import {
   DynamoDBDocumentClient,
@@ -90,12 +98,21 @@ function watermarkUpdates() {
 
 beforeEach(() => {
   cognitoMock.reset();
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: ["admin", "developer", "architect", "viewer"].map((GroupName) => ({
+      GroupName,
+    })),
+  });
   dynamoMock.reset();
   order = [];
   jest.spyOn(console, "error").mockImplementation(() => undefined);
   cognitoMock.on(AdminGetUserCommand, { Username: "target-user" }).resolves({
     Username: "target-user",
-    UserAttributes: [{ Name: "sub", Value: TARGET_SUB }],
+    UserAttributes: [
+      { Name: "sub", Value: TARGET_SUB },
+      // CIT-568: the audit row is filed under the target's organisation.
+      { Name: "custom:organization", Value: "Acme" },
+    ],
   });
   cognitoMock
     .on(AdminListGroupsForUserCommand, { Username: "target-user" })
@@ -168,7 +185,7 @@ describe("assignUserRole stores the role on the membership row", () => {
     expect(order).toEqual(["role-stamp", "watermark", "global-signout"]);
   });
 
-  test("a failed stamp still revokes the sessions, then surfaces the error", async () => {
+  test("a failed stamp aborts before any group change or revocation (CIT-568), and surfaces the error", async () => {
     dynamoMock.on(UpdateCommand).callsFake((input) => {
       if (/#role/.test(String(input.UpdateExpression))) {
         throw new Error("throttled");
@@ -177,7 +194,15 @@ describe("assignUserRole stores the role on the membership row", () => {
       return {};
     });
     await expect(handler(assign())).rejects.toThrow("throttled");
-    expect(order).toEqual(["watermark", "global-signout"]);
+    // The stamp is the first write: nothing else ran, so there is nothing to
+    // revoke and the user keeps the groups they had.
+    expect(order).toEqual([]);
+    expect(cognitoMock.commandCalls(AdminAddUserToGroupCommand)).toHaveLength(
+      0,
+    );
+    expect(
+      cognitoMock.commandCalls(AdminRemoveUserFromGroupCommand),
+    ).toHaveLength(0);
   });
 });
 

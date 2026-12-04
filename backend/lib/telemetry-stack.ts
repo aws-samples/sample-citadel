@@ -37,6 +37,7 @@ import {
 } from "../src/utils/eval-metrics-constants";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import { resolveAlarmThresholds } from "./alarm-thresholds";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -2211,14 +2212,17 @@ export class TelemetryStack extends cdk.Stack {
     });
 
     // --- Alarms (6 new; all -> props.alarmTopic; §3) -------------------------
-    // Thresholds below are DEV-CALIBRATED STARTING POINTS, not final SLOs.
-    // Tuning path (docs/OBSERVABILITY.md): after 2 weeks of real traffic,
-    // pull p90/p99 of NodeDurationMs/NodeQueueWaitMs and the AppSync 5XX
-    // rate from CloudWatch, set thresholds to baseline x agreed-multiplier,
-    // and record the change as an ADR. No threshold here is final.
+    // The thresholds of A1-A4 (and A4b) are per-environment settings
+    // (lib/alarm-thresholds.ts, CIT-565): a dev set and a prod set chosen by
+    // environment name. Both are STARTING POINTS, not final SLOs. Tuning path
+    // (docs/OBSERVABILITY.md): after 2 weeks of real traffic, pull p90/p99 of
+    // NodeDurationMs/NodeQueueWaitMs and the AppSync 5XX rate from
+    // CloudWatch, set thresholds to baseline x agreed-multiplier, and record
+    // the change as an ADR. No threshold here is final.
+    const alarmThresholds = resolveAlarmThresholds(props.environment);
 
-    // A1 — node-failure: any terminal node failure in 15m is actionable at
-    // dev scale. dev-calibrated; TUNE with prod baseline.
+    // A1 — node-failure: terminal node failures per 5m; the count that pages
+    // is per environment (dev: any one; prod: three). TUNE with prod baseline.
     const nodeFailureAlarm = new cloudwatch.Alarm(this, "NodeFailureAlarm", {
       alarmName: `citadel-workflow-node-failure-${props.environment}`,
       metric: new cloudwatch.MathExpression({
@@ -2226,9 +2230,9 @@ export class TelemetryStack extends cdk.Stack {
         usingMetrics: {},
         period: cdk.Duration.minutes(5),
       }),
-      threshold: 1, // dev-calibrated; TUNE with prod baseline
-      evaluationPeriods: 3,
-      datapointsToAlarm: 1,
+      threshold: alarmThresholds.nodeFailure.threshold,
+      evaluationPeriods: alarmThresholds.nodeFailure.evaluationPeriods,
+      datapointsToAlarm: alarmThresholds.nodeFailure.datapointsToAlarm,
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
@@ -2241,8 +2245,8 @@ export class TelemetryStack extends cdk.Stack {
     });
     nodeFailureAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
-    // A2 — queue-wait: sustained 30s dispatch->worker-start wait indicates
-    // concurrency starvation/throttling. dev-calibrated; TUNE with prod baseline.
+    // A2 — queue-wait: sustained dispatch->worker-start wait (30s in both
+    // sets) indicates concurrency starvation/throttling. TUNE with prod baseline.
     const queueWaitAlarm = new cloudwatch.Alarm(this, "QueueWaitAlarm", {
       alarmName: `citadel-workflow-queue-wait-${props.environment}`,
       metric: new cloudwatch.MathExpression({
@@ -2250,9 +2254,9 @@ export class TelemetryStack extends cdk.Stack {
         usingMetrics: {},
         period: cdk.Duration.minutes(5),
       }),
-      threshold: 30000, // ms; dev-calibrated; TUNE with prod baseline
-      evaluationPeriods: 3,
-      datapointsToAlarm: 3,
+      threshold: alarmThresholds.queueWaitMs.threshold, // ms
+      evaluationPeriods: alarmThresholds.queueWaitMs.evaluationPeriods,
+      datapointsToAlarm: alarmThresholds.queueWaitMs.datapointsToAlarm,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       alarmDescription: describeAlarm(
@@ -2265,7 +2269,7 @@ export class TelemetryStack extends cdk.Stack {
     queueWaitAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
     // A3 — AppSync 5xx: a burst of server errors on the single control-plane
-    // API breaks the acceptance-path chat/resolvers. dev-calibrated; TUNE with prod baseline.
+    // API breaks the acceptance-path chat/resolvers. Per environment; TUNE with prod baseline.
     const appSync5xxAlarm = new cloudwatch.Alarm(this, "AppSync5xxAlarm", {
       alarmName: `citadel-appsync-5xx-${props.environment}`,
       metric: new cloudwatch.Metric({
@@ -2275,9 +2279,9 @@ export class TelemetryStack extends cdk.Stack {
         statistic: "Sum",
         period: cdk.Duration.minutes(5),
       }),
-      threshold: 5, // dev-calibrated; TUNE with prod baseline
-      evaluationPeriods: 1,
-      datapointsToAlarm: 1,
+      threshold: alarmThresholds.appSync5xx.threshold,
+      evaluationPeriods: alarmThresholds.appSync5xx.evaluationPeriods,
+      datapointsToAlarm: alarmThresholds.appSync5xx.datapointsToAlarm,
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
@@ -2290,7 +2294,7 @@ export class TelemetryStack extends cdk.Stack {
     appSync5xxAlarm.addAlarmAction(new cw_actions.SnsAction(props.alarmTopic));
 
     // A4 — dlq-not-empty: any message in any DLQ means an async handler
-    // exhausted retries. dev-calibrated; TUNE with prod baseline.
+    // exhausted retries. Any message pages in both sets.
     const dlqNotEmptyAlarm = new cloudwatch.Alarm(this, "DlqNotEmptyAlarm", {
       alarmName: `citadel-dlq-not-empty-${props.environment}`,
       metric: new cloudwatch.MathExpression({
@@ -2298,9 +2302,9 @@ export class TelemetryStack extends cdk.Stack {
         usingMetrics: dlqDepthMetrics,
         period: cdk.Duration.minutes(5),
       }),
-      threshold: 1, // dev-calibrated; TUNE with prod baseline
-      evaluationPeriods: 1,
-      datapointsToAlarm: 1,
+      threshold: alarmThresholds.dlqNotEmpty.threshold,
+      evaluationPeriods: alarmThresholds.dlqNotEmpty.evaluationPeriods,
+      datapointsToAlarm: alarmThresholds.dlqNotEmpty.datapointsToAlarm,
       comparisonOperator:
         cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
@@ -2349,9 +2353,9 @@ export class TelemetryStack extends cdk.Stack {
           usingMetrics: sharedDlqDepthMetrics,
           period: cdk.Duration.minutes(5),
         }),
-        threshold: 1, // dev-calibrated; TUNE with prod baseline
-        evaluationPeriods: 1,
-        datapointsToAlarm: 1,
+        threshold: alarmThresholds.dlqNotEmpty.threshold,
+        evaluationPeriods: alarmThresholds.dlqNotEmpty.evaluationPeriods,
+        datapointsToAlarm: alarmThresholds.dlqNotEmpty.datapointsToAlarm,
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,

@@ -18,6 +18,13 @@ process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
 
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  // CIT-568: assignUserRole audits before it writes; the ledger is not under
+  // test here.
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
   assertOrgNameExists: jest.fn().mockResolvedValue(undefined),
@@ -31,6 +38,7 @@ import {
   AdminListGroupsForUserCommand,
   AdminAddUserToGroupCommand,
   AdminRemoveUserFromGroupCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
@@ -82,6 +90,11 @@ function assignEvent(organization?: string) {
 
 beforeEach(() => {
   cognitoMock.reset();
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: ["admin", "developer", "architect", "viewer"].map((GroupName) => ({
+      GroupName,
+    })),
+  });
   dynamoMock.reset();
   cognitoMock
     .on(AdminListGroupsForUserCommand, { Username: "admin-user" })
@@ -181,7 +194,7 @@ describe("assignUserRole — membership table is authoritative (decision 00d40a3
   });
 
   test("no organization supplied → no membership Put and no attribute write (role-only assignment)", async () => {
-    withTarget({ sub: TARGET_SUB });
+    withTarget({ sub: TARGET_SUB, previousOrg: "Acme" });
 
     const result = (await handler(assignEvent(undefined))) as {
       success: boolean;

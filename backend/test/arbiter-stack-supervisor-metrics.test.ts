@@ -91,6 +91,8 @@ function createFixture(app: cdk.App) {
   };
 }
 
+const PREFIXES_SUPERVISOR = "SupervisorAgent";
+
 describe("ArbiterStack — supervisor metric publishing grant", () => {
   let template: Template;
 
@@ -115,7 +117,11 @@ describe("ArbiterStack — supervisor metric publishing grant", () => {
         },
       }),
     });
-    const ids = Object.keys(functions);
+    // The supervisor watchdog (CIT-563) reads the same two tables, so the
+    // env vars alone no longer single out the supervisor.
+    const ids = Object.keys(functions).filter((id) =>
+      id.startsWith(PREFIXES_SUPERVISOR),
+    );
     expect(ids).toHaveLength(1);
     const role = (
       functions[ids[0]].Properties as { Role?: { "Fn::GetAtt"?: string[] } }

@@ -351,4 +351,6 @@ class TestDispatchResolvesSanitisedToolName:
         supervisor_mod.invoke_agents_from_conversation(orchestration, config)
 
         assert mock_governed.call_args.args[2] == "Catering Agent!"
-        _mock_track.assert_called_once_with(["Catering Agent!"])
+        _mock_track.assert_called_once_with(
+            ["Catering Agent!"], orchestration_id=orchestration["orchestrationId"]
+        )

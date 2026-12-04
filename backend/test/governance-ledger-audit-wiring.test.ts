@@ -3,7 +3,8 @@
  * governance-ledger audit rows written by:
  *
  *   tool-config-resolver, workflow-resolver,
- *   organization-resolver                     (BackendStack)
+ *   organization-resolver, agent-config-resolver,
+ *   user-management-resolver                  (BackendStack)
  *   registry-agent-record-resolver            (RegistryStack)
  *   app-publish-handler                       (GatewayStack)
  *   intake-orchestration-resolver             (ServicesStack)
@@ -153,6 +154,9 @@ describe("governance ledger audit wiring — BackendStack", () => {
     "organization-resolver.handler",
     // deleteAgentConfig writes an 'agent-delete' row before it deletes.
     "agent-config-resolver.handler",
+    // assignUserRole writes a 'user-role-assignment' row before it changes
+    // anything (CIT-568).
+    "user-management-resolver.handler",
   ])("%s has GOVERNANCE_LEDGER_TABLE and a PutItem-only grant", (handler) => {
     expectLedgerWiring(template, handler);
   });

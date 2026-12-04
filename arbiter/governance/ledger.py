@@ -3,7 +3,8 @@ Governance ledger — write-once legibility records (US-ARB-004).
 
 Every ``GovernanceFinding`` produced by the arbitration engine is written to
 DynamoDB immediately after evaluation. The ledger is write-once: never
-updated, never deleted (TTL-managed retention, QT1-10 = 90 days).
+updated, never deleted (TTL-managed retention, ``retention.LEDGER_RETENTION_DAYS``
+= 365 days; ``arbiter/ledgerExport`` keeps a copy beyond that, CIT-569).
 
 Fail-closed contract (Article 3 of the framework): if the ledger write fails
 for *any* reason — throttling, network, permission, missing env var — the
@@ -42,6 +43,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .models import GovernanceFinding
+from .retention import LEDGER_RETENTION_DAYS
 
 try:
     # Shared marshalling boundary (finding 96d24639). Deployed at
@@ -227,7 +229,9 @@ def _serialize_finding(finding: GovernanceFinding) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def write_finding(finding: GovernanceFinding, *, ttl_days: int = 90) -> None:
+def write_finding(
+    finding: GovernanceFinding, *, ttl_days: int | None = None
+) -> None:
     """Write-once record of a governance finding to the ledger.
 
     Enforces write-once semantics with
@@ -235,8 +239,9 @@ def write_finding(finding: GovernanceFinding, *, ttl_days: int = 90) -> None:
     ``finding_id`` is rejected by DDB as ``ConditionalCheckFailedException``
     and re-raised here as :class:`LedgerWriteError`.
 
-    Sets ``ttl = time.time() + ttl_days * 86400`` seconds (QT1-10 requires a
-    90-day default retention window).
+    Sets ``ttl = time.time() + ttl_days * 86400`` seconds. ``ttl_days``
+    defaults to ``retention.LEDGER_RETENTION_DAYS`` (365; it was 90 before
+    CIT-569, shorter than a regulated tenant's audit trail needs).
 
     Reads the table name from the ``GOVERNANCE_LEDGER_TABLE`` environment
     variable. If it is unset, raises :class:`LedgerWriteError` immediately
@@ -260,8 +265,9 @@ def write_finding(finding: GovernanceFinding, *, ttl_days: int = 90) -> None:
         item = _serialize_finding(finding)
         # ttl as INT epoch seconds — DynamoDB TTL requires an integer attribute
         # (a float ttl is exactly what boto3 rejects). Retention counted from
-        # persist time (QT1-10 = 90 days default).
-        item["ttl"] = int(time.time()) + (ttl_days * 86400)
+        # persist time (``LEDGER_RETENTION_DAYS`` unless overridden).
+        days = LEDGER_RETENTION_DAYS if ttl_days is None else ttl_days
+        item["ttl"] = int(time.time()) + (days * 86400)
         # Single marshalling boundary (finding 96d24639): normalize every float
         # in the item (integral → int, fractional → Decimal, non-finite →
         # reject) so a native float — e.g. the fractional epoch ``timestamp``

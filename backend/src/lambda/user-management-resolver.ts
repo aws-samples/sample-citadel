@@ -28,6 +28,7 @@ import {
   writeRevocationWatermark,
 } from "../utils/live-authz-core";
 import { selectMembershipRole } from "../utils/membership-role";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import { redactingLogger } from "../utils/redact-auth";
 
@@ -415,6 +416,52 @@ async function getCurrentUserProfile(
   return await getUser(username, event);
 }
 
+/**
+ * The Cognito group names that exist in the pool. A role is a group name, so
+ * this is the set `assignUserRole` may assign (CIT-568).
+ */
+async function listPoolGroupNames(): Promise<Set<string>> {
+  const names = new Set<string>();
+  let nextToken: string | undefined;
+  do {
+    const page = await cognitoClient.send(
+      new ListGroupsCommand({ UserPoolId: USER_POOL_ID, NextToken: nextToken }),
+    );
+    for (const group of page?.Groups ?? []) {
+      if (group.GroupName) names.add(group.GroupName);
+    }
+    nextToken = page?.NextToken;
+  } while (nextToken);
+  return names;
+}
+
+/** Message of a caught value, for the partial-completion report. */
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * assignUserRole (CIT-568): an assignment is several writes across two
+ * stores, so it is ordered so that a failure between them can never leave the
+ * user without a role, and a failure after the first write is reported by
+ * step. In order:
+ *
+ *   0. validate `role` (an existing group) and `organization`, resolve the
+ *      target, and write an audit row. Nothing has changed yet, so a failure
+ *      here is clean (the audit row fails closed: no row, no change);
+ *   1. membership row (authoritative org and the role the gate reads);
+ *   2. add the new group      (the user now holds the new role)
+ *   3. remove the other groups (never before step 2: no moment without one)
+ *   4. organisation attribute (display mirror)
+ *   5. revoke sessions        (watermark + global sign-out), whenever a
+ *      Cognito group changed, even after a failure above
+ *
+ * A failed step 2 rolls the membership row back (nothing else changed). A
+ * failure at steps 3 to 5 is not rolled back: the user already holds the new
+ * role, and repeating the assignment finishes the rest (every step is
+ * idempotent). Between steps 2 and 3 the user briefly holds both the old and
+ * the new group; the old tokens are revoked in step 5.
+ */
 async function assignUserRole(
   input: AssignUserRoleInput,
   event: UserManagementResolverEvent,
@@ -440,6 +487,19 @@ async function assignUserRole(
     `Assigning role ${role} and organization ${organization} to user ${userId}`,
   );
 
+  // The role is a Cognito group name. Reject an unknown or blank one BEFORE
+  // any write: it used to fail at AdminAddUserToGroup after the user had been
+  // removed from every group.
+  if (typeof role !== "string" || role.trim().length === 0) {
+    throw new Error("A role is required to assign a user role");
+  }
+  const poolGroups = await listPoolGroupNames();
+  if (!poolGroups.has(role)) {
+    throw new Error(
+      `Unknown role "${role}". Valid roles: ${[...poolGroups].sort().join(", ") || "(none)"}`,
+    );
+  }
+
   // Write-boundary validation (Wave-3B design item 1): reject a
   // non-existent or tombstoned organization name BEFORE any Cognito write —
   // including the group membership mutations below, which are also
@@ -451,132 +511,234 @@ async function assignUserRole(
     await assertOrgNameExists(dynamoClient, ORGANISATION_TABLE, organization);
   }
 
+  // The membership row (authoritative org + the role the role gate reads) is
+  // written for every assignment, so it must be configured before anything
+  // changes, not discovered after the groups did.
+  if (!USER_ORG_MEMBERSHIP_TABLE) {
+    throw new Error(
+      "Cannot assign a role: USER_ORG_MEMBERSHIP_TABLE is not configured",
+    );
+  }
+
   // Resolve the target BEFORE any group change (CIT-463): the sub keys the
   // revocation watermark, and a user whose sessions cannot be revoked must
   // not be half-changed. The same response yields the current organisation.
   const target = await requireTarget(userId);
   const targetSub = target.sub;
+  const previousOrg = target.organization;
   const revokedBefore = nextRevocationWatermark();
 
-  // Get current groups to remove user from old role
+  // The audit row is filed under the tenant the user will belong to.
+  const auditOrg = organization || previousOrg;
+  if (!auditOrg) {
+    throw new Error(
+      `User ${userId} has no organization on record; pass an organization ` +
+        "to assign a role (the assignment is audited under the user's tenant)",
+    );
+  }
+
   const groupsResponse = await cognitoClient.send(
     new AdminListGroupsForUserCommand({
       UserPoolId: USER_POOL_ID,
       Username: userId,
     }),
   );
+  const previousGroups = (groupsResponse?.Groups ?? [])
+    .map((g) => g.GroupName)
+    .filter((name): name is string => !!name);
+  const previousRole = selectMembershipRole(previousGroups);
 
-  // Remove user from all existing groups
-  for (const group of groupsResponse.Groups || []) {
+  // Audit first, fail closed (same rule as recordDeleteAudit): "assignment
+  // committed to". A retry after a partial failure writes another row.
+  await writeAuditRow({
+    scope: "user-role-assignment",
+    decision: "permit",
+    requestingAgent: "user-management",
+    targetAgent: targetSub,
+    reason:
+      `role ${previousGroups.join(",") || "none"} -> ${role}; ` +
+      `org ${previousOrg ?? "none"} -> ${auditOrg}; set by ${callerUsername}`,
+    orgId: auditOrg,
+    decidedBy: callerUsername,
+    workflowId: `AUDIT#user-role-assignment#${targetSub}`,
+    details: {
+      previousGroups,
+      role,
+      previousOrganization: previousOrg ?? null,
+      organization: auditOrg,
+    },
+  });
+
+  const done: string[] = [];
+  // One mutable record (not loose `let`s): the steps below run in closures,
+  // where TypeScript does not track assignments.
+  const state: {
+    failure?: { step: string; error: unknown };
+    rollbackNote: string;
+    cognitoGroupsChanged: boolean;
+  } = { rollbackNote: "", cognitoGroupsChanged: false };
+
+  const step = async (name: string, fn: () => Promise<void>) => {
+    if (state.failure) return;
+    try {
+      await fn();
+      done.push(name);
+    } catch (error) {
+      console.error(
+        `user-management: assignUserRole step ${name} failed`,
+        error,
+      );
+      state.failure = { step: name, error };
+    }
+  };
+
+  // 1. Membership row. With an organisation the whole-row Put carries the
+  // org, the watermark (CIT-463) and the role (CIT-551); without one the role
+  // is stamped on the existing row.
+  await step("membership-write", async () => {
+    if (organization) {
+      await dynamoClient.send(
+        new PutCommand({
+          TableName: USER_ORG_MEMBERSHIP_TABLE,
+          Item: {
+            sub: targetSub,
+            orgName: organization,
+            updatedAt: new Date().toISOString(),
+            updatedBy: callerUsername,
+            revokedBefore,
+            role,
+          },
+        }),
+      );
+    } else {
+      await writeMembershipRole(targetSub, role, callerUsername);
+    }
+  });
+
+  // 2. Add the new group FIRST: the user never has no group.
+  await step("add-group", async () => {
     await cognitoClient.send(
-      new AdminRemoveUserFromGroupCommand({
+      new AdminAddUserToGroupCommand({
         UserPoolId: USER_POOL_ID,
         Username: userId,
-        GroupName: group.GroupName!,
+        GroupName: role,
       }),
     );
+    state.cognitoGroupsChanged = true;
+  });
+
+  // The add is the only step with nothing else changed in Cognito, so a
+  // failure there is rolled back by restoring the membership row.
+  if (state.failure?.step === "add-group") {
+    try {
+      if (organization && previousOrg) {
+        await dynamoClient.send(
+          new PutCommand({
+            TableName: USER_ORG_MEMBERSHIP_TABLE,
+            Item: {
+              sub: targetSub,
+              orgName: previousOrg,
+              updatedAt: new Date().toISOString(),
+              updatedBy: callerUsername,
+              revokedBefore,
+              ...(previousRole ? { role: previousRole } : {}),
+            },
+          }),
+        );
+        state.rollbackNote =
+          "The membership row was restored to its previous role and organization. ";
+      } else {
+        await writeMembershipRole(targetSub, previousRole, callerUsername);
+        state.rollbackNote = organization
+          ? "The membership role was restored, but the organization the row now holds could not be unset (the user had none before). "
+          : "The membership row was restored to its previous role. ";
+      }
+    } catch (rollbackError) {
+      console.error(
+        "user-management: assignUserRole membership rollback failed",
+        rollbackError,
+      );
+      state.rollbackNote =
+        "The membership row could NOT be restored " +
+        `(${describeError(rollbackError)}); it still holds the new role` +
+        `${organization ? " and organization" : ""}. `;
+      // Claims minted from the row changed, so sessions must be revoked.
+      state.cognitoGroupsChanged = true;
+    }
   }
 
-  // Add user to new role group
-  await cognitoClient.send(
-    new AdminAddUserToGroupCommand({
-      UserPoolId: USER_POOL_ID,
-      Username: userId,
-      GroupName: role,
-    }),
-  );
-
-  // Update organization if provided: membership table FIRST (authoritative),
-  // then the custom attribute (display/back-compat mirror).
-  if (organization) {
-    // Detect a REAL organization change (Wave-3B design item 2) against the
-    // target's CURRENT custom:organization (read with the sub above), using
-    // an exact string compare (no normalization — matches the canonical-name
-    // rule this codebase applies to every tenancy comparison; see
-    // auth-event.ts).
-    const previousOrg = target.organization;
-
-    // decision 00d40a31 (option A): the UserOrgMembership table is the
-    // AUTHORITATIVE source of the user's organization — the
-    // pre-token-generation trigger mints the `custom:organization` claim
-    // from it and NEVER reads the user attribute. Write the row BEFORE the
-    // attribute so the two can never disagree in the dangerous direction
-    // (attribute says X, claim says nothing/other). If this write fails,
-    // abort here: the attribute is not touched and the user is not signed
-    // out, so their current (correct) claim keeps working.
-    if (!USER_ORG_MEMBERSHIP_TABLE) {
-      throw new Error(
-        "Cannot assign organization: USER_ORG_MEMBERSHIP_TABLE is not configured",
+  // 3. Remove every group except the one just assigned.
+  await step("remove-other-groups", async () => {
+    for (const group of previousGroups) {
+      if (group === role) continue;
+      await cognitoClient.send(
+        new AdminRemoveUserFromGroupCommand({
+          UserPoolId: USER_POOL_ID,
+          Username: userId,
+          GroupName: group,
+        }),
       );
     }
-    await dynamoClient.send(
-      new PutCommand({
-        TableName: USER_ORG_MEMBERSHIP_TABLE,
-        Item: {
-          sub: targetSub,
-          orgName: organization,
-          updatedAt: new Date().toISOString(),
-          updatedBy: callerUsername,
-          // This Put replaces the whole row, so it must carry the
-          // watermark itself (CIT-463); the next revokeTargetSessions
-          // write is then a no-op rather than the only copy.
-          revokedBefore,
-          // The platform role (the Cognito group just added), read by the
-          // role gate in strict mode (CIT-551). Same reason: a whole-row
-          // Put would otherwise drop it.
-          role,
-        },
-      }),
-    );
+  });
 
-    // Display/back-compat mirror of the membership row (listUsers and the
-    // admin UI read it; no authorization path does).
-    await cognitoClient.send(
-      new AdminUpdateUserAttributesCommand({
-        UserPoolId: USER_POOL_ID,
-        Username: userId,
-        UserAttributes: [
-          {
-            Name: "custom:organization",
-            Value: organization,
-          },
-        ],
-      }),
-    );
-
-    // Sign out the target's existing sessions on a real org change, AFTER
-    // both writes complete. Role-change sign-out is handled below
-    // (unconditionally), so we only need org-specific sign-out here when
-    // the org actually changed AND no role-change sign-out would follow.
-    // However, since role always changes in assignUserRole (all groups are
-    // removed then the new one is added), the unconditional sign-out
-    // below covers this case too — kept for clarity if the flow changes.
-    if (organization !== previousOrg) {
-      // The unconditional sign-out below will handle this.
-    }
+  // 4. Display/back-compat mirror of the membership row (listUsers and the
+  // admin UI read it; no authorization path does).
+  if (organization) {
+    await step("organization-attribute", async () => {
+      await cognitoClient.send(
+        new AdminUpdateUserAttributesCommand({
+          UserPoolId: USER_POOL_ID,
+          Username: userId,
+          UserAttributes: [
+            { Name: "custom:organization", Value: organization },
+          ],
+        }),
+      );
+    });
   }
 
-  // CIT-551: the role gate reads the member's role from the membership row.
-  // With an organisation the Put above already carried it; without one the
-  // row is stamped here. A failed stamp must not skip the revocation below
-  // (the groups have already changed), so the error is held and rethrown
-  // once the sessions are revoked; the admin retries, which is idempotent.
-  let roleStampError: unknown;
-  if (!organization) {
+  // 5. Finding (b): a role change invalidates the target's token claims
+  // (cognito:groups). Revoke whenever a group changed, even after a failure
+  // above: the user may hold the new role already, and their old tokens must
+  // not outlive that. Runs regardless of `failure`.
+  if (state.cognitoGroupsChanged) {
+    invalidateGroupCache(userId);
     try {
-      await writeMembershipRole(targetSub, role, callerUsername);
-    } catch (err) {
-      console.error("user-management: membership role stamp failed", err);
-      roleStampError = err;
+      await revokeTargetSessions(userId, targetSub, revokedBefore);
+      done.push("revoke-sessions");
+    } catch (error) {
+      console.error(
+        "user-management: assignUserRole step revoke-sessions failed",
+        error,
+      );
+      state.failure ??= { step: "revoke-sessions", error };
     }
   }
 
-  // Finding (b): Role change invalidates the target's token claims
-  // (cognito:groups). Sign out the target so the next login picks up the
-  // new group membership. Also invalidate the target's group cache entry.
-  invalidateGroupCache(userId);
-  await revokeTargetSessions(userId, targetSub, revokedBefore);
-  if (roleStampError) throw roleStampError;
+  if (state.failure) {
+    const { step: failedStep, error } = state.failure;
+    if (done.length === 0) {
+      // Nothing was written: report the plain error.
+      throw error instanceof Error ? error : new Error(describeError(error));
+    }
+    const planned = [
+      "membership-write",
+      "add-group",
+      "remove-other-groups",
+      ...(organization ? ["organization-attribute"] : []),
+      "revoke-sessions",
+    ];
+    const notDone = planned.filter((name) => !done.includes(name));
+    throw new Error(
+      `Role assignment for ${userId} did not finish: step "${failedStep}" ` +
+        `failed (${describeError(error)}). ` +
+        `Completed: ${done.join(", ") || "nothing"}. ` +
+        `Not completed: ${notDone.join(", ")}. ` +
+        state.rollbackNote +
+        "It is safe to repeat the assignment; repeating it finishes the remaining steps.",
+      { cause: error },
+    );
+  }
 
   redactingLogger.info(
     `Successfully assigned role ${role} and organization ${organization} to user ${userId}`,

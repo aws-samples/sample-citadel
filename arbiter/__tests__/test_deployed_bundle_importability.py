@@ -45,6 +45,12 @@ Bundles covered (enumerated from arbiter-stack.ts ``layers: [catalogLayer]``)
   as a bundle-root sibling).
 * ``stepRunner`` (timeout watchdog) — same bundle asset as above, different
   handler module (``timeout_watchdog.py``) in the SAME bundle root.
+* ``supervisorWatchdog`` — entry: ``arbiter/supervisorWatchdog``
+  (``lambda.Code.fromAsset``), handler module ``index.py`` at the bundle root
+  (CIT-563; imports ``common.*`` from the layer).
+* ``ledgerExport``      — entry: ``arbiter/ledgerExport``
+  (``lambda.Code.fromAsset``), handler module ``index.py`` at the bundle root
+  (CIT-569; imports ``common.tracing`` from the layer).
 * ``workerWrapper``     — entry: ``arbiter/workerWrapper``, handler module
   ``index.py`` (NOT ``agent_runner.py``/``lambda_handler.py`` — this is the
   Lambda's actual top-level handler, which the original worker-only test
@@ -255,6 +261,19 @@ _CASES = [
         "import executor\n"
         "import dag\n"
         "import common.tracing\n",
+    ),
+    (
+        "supervisorWatchdog",
+        lambda tmp_path: _stage_simple_bundle(tmp_path, "supervisorWatchdog"),
+        "import index\n"
+        "import common.tracing\n"
+        "import common.dynamo_pagination\n"
+        "import common.workflow_tracking\n",
+    ),
+    (
+        "ledgerExport",
+        lambda tmp_path: _stage_simple_bundle(tmp_path, "ledgerExport"),
+        "import index\n" "import common.tracing\n",
     ),
     (
         "workerWrapper-index",

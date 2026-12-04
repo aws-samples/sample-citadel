@@ -11,6 +11,10 @@ Arbiter
 - [citadel-step-runner-errors](#citadel-step-runner-errors)
 - [citadel-workflow-timeout-watchdog-errors](#citadel-workflow-timeout-watchdog-errors)
 - [citadel-worker-dlq-depth](#citadel-worker-dlq-depth)
+- [citadel-stalled-orchestrations](#citadel-stalled-orchestrations)
+- [citadel-supervisor-watchdog-errors](#citadel-supervisor-watchdog-errors)
+- [citadel-ledger-export-lag](#citadel-ledger-export-lag)
+- [citadel-ledger-export-errors](#citadel-ledger-export-errors)
 - [citadel-supervisor-errors](#citadel-supervisor-errors)
 - [citadel-fabricator-errors](#citadel-fabricator-errors)
 - [citadel-eval-judge-errors](#citadel-eval-judge-errors)
@@ -151,6 +155,118 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 **Remediation.** Follow [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md): identify the owning consumer from the envelope (section 2), consult the worker row in the per-consumer redrive matrix (section 3), fix the cause, then redrive (section 4) and verify (section 5). Do not redrive before the cause is fixed; the message will return.
 
 **Escalation.** Record the message count, the affected execution ids, and the redrive decision (redrive, discard, or hold) with the reason. The platform on-call engineer decides on redrive for SAFE consumers; NEEDS-RECONCILE rows require the arbiter service owner's approval.
+
+<a id="citadel-stalled-orchestrations"></a>
+## citadel-stalled-orchestrations
+
+**Symptom.** `Citadel/Arbiter StalledOrchestrations` (dimension `Component=SupervisorWatchdog`) was 1 or more in a 5 minute period. The supervisor watchdog failed at least one orchestration that could no longer finish, and sent its caller a `task.response` with `status: failed`. Two causes produce the metric:
+
+- **`OrchestrationStalled`.** A tracking row in `citadel-worker-state-<env>` still had a node at `false` after `SUPERVISOR_STALL_TIMEOUT_SECONDS` (default 3600). A worker message dead-lettered, or its `task.completion` event was lost.
+- **`ApprovalTimeout`.** An orchestration parked `awaiting_approval` (only when `APPROVAL_GATE_ENABLED=true`) passed the request's `expiresAt`, or `requestedAt` plus `APPROVAL_TIMEOUT_SECONDS` (default 86400), with no decision. Resuming a parked orchestration is not built (CIT-032), so the watchdog ends the wait instead.
+
+The orchestration row in `citadel-agent-orchestration-<env>` now has `status = failed`, `error.type`, `stalledAt` and, for `OrchestrationStalled`, `stalledNodes`. A `task.completion` that arrives later is ignored (logged as `task.completion ignored`), so the caller does not get a second answer.
+
+**First checks.**
+
+1. Search the watchdog's log group (`OrchestrationWatchdogFunction`) for `supervisor watchdog: failed` to get the orchestration ids and open nodes.
+2. Read each orchestration row: `error.type`, `stalledNodes`, `orgId`, `runId`. A row without `orgId` was failed but the caller could not be told (no tenancy); the log says `no orgId`.
+3. For `OrchestrationStalled`, check whether [citadel-worker-dlq-depth](#citadel-worker-dlq-depth) or [citadel-worker-errors](#citadel-worker-errors) fired for the same window, and look for the node's message in the worker DLQ.
+4. For `ApprovalTimeout`, find the approval request on the row (`approvalRequest`) and who it was addressed to.
+
+**Likely causes.**
+
+- A worker tool failed persistently and the message exhausted its retries (the DLQ holds it).
+- The worker Lambda timed out or was throttled before it posted `task.completion`.
+- An EventBridge delivery to the supervisor failed and landed in the arbiter async DLQ ([runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md)).
+- An approval request nobody was notified about, or an approver who did not act in time.
+
+**Remediation.**
+
+1. Fix the cause named by the worker logs first. The caller was already told the task failed and can resubmit.
+2. Do not redrive a dead-lettered worker message for an orchestration the watchdog already failed: the late completion is dropped by design, so the redrive only repeats the worker's side effects. Discard it, or resubmit the task.
+3. If the stall window is too short for a legitimately slow agent, raise `SUPERVISOR_STALL_TIMEOUT_SECONDS` on the watchdog function (keep it well under the 7 day tracking-row TTL) rather than silencing the alarm.
+
+**Escalation.** Record the orchestration ids, the error type, the node names and the org. The platform on-call engineer triages; the owning team of the failing agent or tool fixes it; the arbiter service owner decides on any manual resubmission for an affected tenant.
+
+<a id="citadel-supervisor-watchdog-errors"></a>
+## citadel-supervisor-watchdog-errors
+
+**Symptom.** The supervisor watchdog Lambda, which runs every 5 minutes, errored at least once in a period. A sweep ran, or part of it did: the handler finishes every row it can and re-raises at the end when any row failed, so some stuck orchestrations may not have been failed yet. Every write is conditional, so the next sweep is safe.
+
+**First checks.**
+
+1. Run the shared Lambda error query against `OrchestrationWatchdogFunction`'s log group; the message is `supervisor watchdog: N row(s) failed` followed by a stack trace per row.
+2. Check the EventBridge rule `citadel-supervisor-watchdog-<env>` is enabled.
+3. A `put_events` failure means the orchestration was failed but its caller was not told; the row has `stalledAt` and `error`.
+
+**Likely causes.**
+
+- IAM drift removed the watchdog's grants on the worker-state or orchestration table, or on the event bus.
+- DynamoDB throttling or a scan that outgrew the Lambda timeout.
+- `WATCHDOG_TRACKING_TABLE`, `WATCHDOG_ORCHESTRATION_TABLE` or `EVENT_BUS_NAME` missing from the function environment after a deploy.
+
+**Remediation.**
+
+1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
+2. If the scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded.
+3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
+
+**Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
+
+<a id="citadel-ledger-export-lag"></a>
+## citadel-ledger-export-lag
+
+**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row, or the metric had no data for as long (missing data counts as a breach). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket; the metric is the time since the end of the newest completed export. Ledger rows expire from the table after 365 days, so an export that stays down for months puts audit rows at risk of being lost.
+
+**First checks.**
+
+1. Open the `LedgerExportFunction` log group. Each run logs `ledger export: started ...`, `... still in progress`, `... completed` or `... ended FAILED (<code>)`.
+2. Check the EventBridge rule `citadel-ledger-export-<env>` is enabled and has recent invocations. No data usually means the rule is disabled, the function is failing before it emits, or the function was deleted.
+3. Read the state parameter `/citadel/<env>/ledger-export/state` (JSON): `watermark` is the epoch second up to which rows are archived, `pending` is the export started by the last run.
+4. In the DynamoDB console, open the ledger table, Exports and streams, and read the status and failure reason of the export named in `pending.arn`.
+
+**Likely causes.**
+
+- The export failed: the function's role lost an S3 or KMS permission, the bucket's default Object Lock retention or key policy rejected the write, or point-in-time recovery was switched off on the table (an incremental export needs it).
+- The export has been `IN_PROGRESS` for a long time (a very large table).
+- A gap older than 34 days: the function starts a full export again and the lag stays high until it completes.
+- The rule or the function was disabled during maintenance.
+
+**Remediation.**
+
+1. Fix the cause named by the log or the export's failure reason, then wait for the next run (6 hours) or invoke the function by hand. A failed export keeps the watermark, so the next export re-covers the same window; nothing is skipped.
+2. Never edit the state parameter to move the watermark forward: rows before it would never be archived. To force a fresh full export, delete the parameter; the next run starts a full export.
+3. The lag falls back under the threshold once an export completes and the next run records it.
+
+**Restore and query.** Exports are DynamoDB JSON under `s3://<bucket>/ledger/<env>/full/AWSDynamoDB/<exportId>/data/` (the first export) and `.../incremental/AWSDynamoDB/<exportId>/data/` (later ones), as gzip files with one `{"Item": {...}}` per line (incremental exports use `NewImage` / `OldImage` and `Keys`; a TTL expiry shows as a record with no `NewImage`). The archived rows are the `NewImage` records.
+
+- **Query in place.** Create an Athena table over a prefix with the JSON SerDe, `findingId`, `orgId`, `scope_evaluated`, `decision` and `timestamp` as columns (each value nested under its DynamoDB type, for example `findingId.s`), and select the rows for an organisation and period. Use the workgroup's own KMS-encrypted result location. The Athena role needs `kms:Decrypt` on the `alias/citadel-ledger-export-<env>` key.
+- **Restore a row.** Import with `aws dynamodb import-table` into a NEW table (never into the live ledger, which is write-once), then read from there. Restored rows carry their original `ttl`; clear or extend it before enabling TTL on the restored table.
+- **Retention.** Objects are Object Lock protected for the bucket's default retention (`LEDGER_EXPORT_RETENTION_DAYS`, default 2555), in the mode `LEDGER_EXPORT_LOCK_MODE` selects (default `governance`). Under governance mode only a principal with `s3:BypassGovernanceRetention` can remove one; under compliance mode nobody can, the account root included. The recommendation is `governance` first and `compliance` for regulated production once the retention length is settled; the full guidance is in [DEPLOYMENT.md](DEPLOYMENT.md#ledger-export-cit-569). A mode change applies to new objects only.
+
+**Escalation.** Record the lag, the watermark, the failing export's status and the time it was first noticed. The platform on-call engineer triages; the governance lead decides whether any rows that expired un-archived need to be reconstructed from other sources.
+
+<a id="citadel-ledger-export-errors"></a>
+## citadel-ledger-export-errors
+
+**Symptom.** The ledger export Lambda, which runs every 6 hours, errored at least once in a 5 minute period. A run could not start an export (the error is re-raised, the state is not changed) or could not read or describe the pending one. It is safe to retry: the client token of an export derives from its window, so the same window is the same export.
+
+**First checks.**
+
+1. Run the shared Lambda error query against `LedgerExportFunction`'s log group and read the exception (`ClientError` code and operation).
+2. A `PointInTimeRecoveryUnavailableException` means point-in-time recovery is off on the ledger table; turn it on (it is on in the stack) and wait for the next run.
+3. `AccessDeniedException` on `ExportTableToPointInTime`, S3 or KMS means IAM drift on the function's role.
+4. `ExportConflictException` or `InvalidExportTimeException` means an export is already running for that window or the window was too short; the next run resolves it.
+
+**Likely causes.**
+
+- Point-in-time recovery switched off on the table, or the table was recreated.
+- IAM drift on the function's role, the bucket policy or the key policy.
+- `LEDGER_TABLE_ARN`, `LEDGER_EXPORT_BUCKET`, `LEDGER_EXPORT_KMS_KEY_ARN` or `LEDGER_EXPORT_STATE_PARAM` missing from the function environment after a deploy.
+
+**Remediation.** Restore the grant, the setting or the environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)), then confirm the next run logs `started` or `completed`. See [citadel-ledger-export-lag](#citadel-ledger-export-lag) for the export itself.
+
+**Escalation.** Record how many runs failed and the exception. The platform on-call engineer triages; the arbiter service owner approves any change to the archive bucket or its key.
 
 <a id="citadel-supervisor-errors"></a>
 ## citadel-supervisor-errors
