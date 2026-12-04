@@ -319,7 +319,7 @@ Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `te
 | Health Monitor | `backend/src/lambda/health-monitor.ts` | Scheduled health checks on CONNECTED/ERROR stores |
 | Tool Run Resolver | `backend/src/lambda/tool-run-resolver.ts` | Governed tool execution via synchronous worker-wrapper invoke (`{kind:'tool-run'}`) |
 | Operations Registry | `backend/src/utils/operations-registry.ts` | Static mapping of types to operation descriptors |
-| Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (27 data store adapters + 13 integration adapters) |
+| Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (26 data store adapters + 10 integration adapters) |
 | PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption; creates `citadel-int-{id}` IAM roles |
 | policy-helpers | `backend/src/utils/policy-helpers.ts` | `computeIntegrationPolicies()` for per-integration scoped policies |
 | Credential Vender | `arbiter/workerWrapper/` | Scoped credential resolution for integration bindings |

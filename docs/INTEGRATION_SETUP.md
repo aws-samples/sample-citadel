@@ -4,6 +4,7 @@ This document provides setup instructions and troubleshooting guidance for all s
 
 ## Table of Contents
 
+- [Supported Types](#supported-types)
 - [SaaS Integrations](#saas-integrations)
   - [Confluence](#confluence)
   - [Jira](#jira)
@@ -17,6 +18,19 @@ This document provides setup instructions and troubleshooting guidance for all s
   - [AWS Services (Smithy)](#aws-services-smithy)
   - [MCP Server](#mcp-server)
 - [Troubleshooting](#troubleshooting)
+
+---
+
+## Supported Types
+
+Ten integration types are supported. Each has a connector spec in `BACKEND_CONNECTOR_REGISTRY` (`backend/src/utils/connector-registry.ts`) and a connection test (`backend/src/utils/connection-tester.ts`); the sections below cover each one.
+
+| Category | Types | Authentication |
+|----------|-------|----------------|
+| SaaS (7) | Confluence, Jira, ServiceNow, Slack, Microsoft, Zendesk, PagerDuty | API key (Confluence, Jira, Zendesk), basic auth (ServiceNow), OAuth 2.0 (Slack, Microsoft), bearer token (PagerDuty) |
+| AgentCore (3) | AWS Lambda, AWS Services (Smithy), MCP Server | IAM role (Lambda, Smithy), configurable (MCP Server) |
+
+**Not supported:** the GraphQL `IntegrationType` enum (`backend/src/schema/schema.graphql`) also lists `SHAREPOINT`, `SALESFORCE` and `GITHUB`. None of them has a connector spec, so `createIntegration` rejects them with `Unknown connector type`, and they are not partially implemented. To reach SharePoint files and sites, use the [Microsoft](#microsoft) connector (Graph API). `scripts/verify-doc-claims.js` fails when this document, the README or another doc states a count that differs from `BACKEND_CONNECTOR_REGISTRY`.
 
 ---
 

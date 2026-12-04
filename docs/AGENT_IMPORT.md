@@ -149,7 +149,7 @@ The takeaway: the storage model is already generic, and invocation is already ev
 
 ## Design Pattern: Agent Source Adapter
 
-Import introduces one new abstraction (as-built): the Agent Source Adapter. It mirrors the `ConnectorAdapter` family (`backend/src/adapters/base.ts`) that already sits behind 27 datastore and 13 integration adapters, each with a scoped IAM role and a config-driven `DynamicConnectorForm`. One Agent Source Adapter implements the pattern per substrate.
+Import introduces one new abstraction (as-built): the Agent Source Adapter. It mirrors the `ConnectorAdapter` family (`backend/src/adapters/base.ts`) that already sits behind 26 datastore and 10 integration adapters, each with a scoped IAM role and a config-driven `DynamicConnectorForm`. One Agent Source Adapter implements the pattern per substrate.
 
 ```
 DIAGRAM 2 — Agent Source Adapter pattern (as-built)

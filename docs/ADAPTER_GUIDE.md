@@ -1,21 +1,21 @@
 # Adapter Development Guide
 
-This guide walks through adding a new datastore adapter or integration type to Citadel. The platform uses a unified adapter pattern — all 27 datastore types and 13 integration types implement the same `ConnectorAdapter` interface.
+This guide walks through adding a new datastore adapter or integration type to Citadel. The platform uses a unified adapter pattern — all 26 datastore types and 10 integration types implement the same `ConnectorAdapter` interface.
 
 ## Architecture
 
 ```text
 ConnectorAdapter (interface)          backend/src/adapters/base.ts
-  ├── Datastore Adapters (27)         backend/src/lambda/adapters/*.ts
+  ├── Datastore Adapters (26)         backend/src/lambda/adapters/*.ts
   │     S3, DynamoDB, RDS, Aurora, Redshift, OpenSearch, Neptune,
   │     Timestream, ElastiCache, Keyspaces, DocumentDB, LakeFormation,
   │     S3Tables, SageMakerLakehouse, SageMakerFeatureStore, KnowledgeBase,
-  │     Snowflake, Databricks, QLDB, External (PostgreSQL, MySQL, MongoDB,
+  │     Snowflake, Databricks, External (PostgreSQL, MySQL, MongoDB,
   │     Elasticsearch, Redis, API)
   │
-  └── Integration Adapters (13)       via BaseIntegrationAdapter
+  └── Integration Adapters (10)       via BaseIntegrationAdapter
         Confluence, Jira, ServiceNow, Slack, Microsoft, Zendesk, PagerDuty,
-        SharePoint, Salesforce, GitHub, AWS Lambda, AWS Smithy, MCP Server
+        AWS Lambda, AWS Smithy, MCP Server
 
 UnifiedRegistry (singleton)           backend/src/adapters/registry.ts
   └── Maps type strings → adapter instances

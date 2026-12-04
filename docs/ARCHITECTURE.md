@@ -203,7 +203,7 @@ This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesS
 
 ### Unified Adapter Pattern
 
-All 27 datastore types and 13 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
+All 26 datastore types and 10 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
 
 ### Subprocess Isolation
 

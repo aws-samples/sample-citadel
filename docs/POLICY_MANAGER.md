@@ -420,7 +420,7 @@ Validates `computeIntegrationPolicies()` and `computeAgentPolicies()`:
 
 ### Integration Adapter Policy Tests (`backend/src/adapters/__tests__/integration-adapter-policies.test.ts`)
 
-Validates that all 13 integration adapter types return correct policies through the `UnifiedRegistry`:
+Validates that all 10 integration adapter types return correct policies through the `UnifiedRegistry`:
 
 - SaaS connectors (Confluence, Jira, etc.) return secret-read and SSM-read policies.
 - AgentCore connectors (AWS_LAMBDA, AWS_SMITHY, MCP_SERVER) return gateway target and Lambda invocation policies.
