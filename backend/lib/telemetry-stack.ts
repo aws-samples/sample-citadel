@@ -38,6 +38,7 @@ import {
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { resolveAlarmThresholds } from "./alarm-thresholds";
+import { SLO_SUBSYSTEMS, sloCompositeName } from "./slo-subsystems";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -2198,6 +2199,30 @@ export class TelemetryStack extends cdk.Stack {
       height: 6,
     });
 
+    // Subsystem roll-up: the composite alarms declared with the alarms below
+    // (lib/slo-subsystems.ts), referenced by name like the widget above.
+    const sloRollupWidget = new cloudwatch.AlarmStatusWidget({
+      title: "SLO roll-up per subsystem",
+      alarms: SLO_SUBSYSTEMS.map(
+        (subsystem, i) =>
+          cloudwatch.Alarm.fromAlarmArn(
+            this,
+            `SloRollupAlarmRef${i}`,
+            cdk.Arn.format(
+              {
+                service: "cloudwatch",
+                resource: "alarm",
+                resourceName: sloCompositeName(subsystem, props.environment),
+                arnFormat: cdk.ArnFormat.COLON_RESOURCE_NAME,
+              },
+              this,
+            ),
+          ) as cloudwatch.IAlarm,
+      ),
+      width: 24,
+      height: 4,
+    });
+
     new cloudwatch.Dashboard(this, "PlatformHealthDashboard", {
       dashboardName: this.platformHealthDashboardName,
       widgets: [
@@ -2208,6 +2233,7 @@ export class TelemetryStack extends cdk.Stack {
         costReconciliationWidgets,
         governanceWidgets,
         [...dlqAndErrorBudgetWidgets, alarmStatusWidget],
+        [sloRollupWidget],
       ],
     });
 
@@ -2540,6 +2566,53 @@ export class TelemetryStack extends cdk.Stack {
     appsMetaReconcilerAlarm.addAlarmAction(
       new cw_actions.SnsAction(props.alarmTopic),
     );
+
+    // --- SLO composite alarms (CIT-565) -------------------------------------
+    // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
+    // member is. They roll up state for the dashboard and the console and add
+    // no action: every member already notifies props.alarmTopic, so a second
+    // notification per incident would be noise. A composite that pages
+    // differently from its members needs a second topic (a separate decision,
+    // docs/adr/0001-per-environment-alarm-thresholds.md).
+    const sloAlarmByName: Record<string, cloudwatch.IAlarm> = {
+      "citadel-workflow-node-failure": nodeFailureAlarm,
+      "citadel-workflow-queue-wait": queueWaitAlarm,
+      "citadel-dlq-not-empty": dlqNotEmptyAlarm,
+      "citadel-dlq-not-empty-shared": dlqNotEmptySharedAlarm,
+      "citadel-appsync-5xx": appSync5xxAlarm,
+      "citadel-apps-meta-reconciler": appsMetaReconcilerAlarm,
+      "citadel-cost-reconciler-stalled": reconcilerStalledAlarm,
+      "citadel-cost-drift-high": costDriftHighAlarm,
+      "citadel-eval-drift": evalDriftAlarm,
+      "citadel-role-gate-mode-unresolved": roleGateModeUnresolvedAlarm,
+    };
+    for (const subsystem of SLO_SUBSYSTEMS) {
+      const members = subsystem.alarms.map((name) => {
+        const member = sloAlarmByName[name];
+        if (!member) {
+          throw new Error(
+            `SLO subsystem '${subsystem.id}' names unknown alarm '${name}'`,
+          );
+        }
+        return cloudwatch.AlarmRule.fromAlarm(
+          member,
+          cloudwatch.AlarmState.ALARM,
+        );
+      });
+      new cloudwatch.CompositeAlarm(
+        this,
+        `Slo${subsystem.id[0].toUpperCase()}${subsystem.id.slice(1)}CompositeAlarm`,
+        {
+          compositeAlarmName: sloCompositeName(subsystem, props.environment),
+          alarmRule: cloudwatch.AlarmRule.anyOf(...members),
+          alarmDescription: describeAlarm(
+            `${subsystem.title}: at least one member SLO alarm is in ALARM. ` +
+              "Roll-up only, it does not notify; open the member alarms.",
+            "citadel-slo-subsystem-alarms",
+          ),
+        },
+      );
+    }
 
     // Platform Health Resolver — admin-only, read-only
     // Query.getPlatformAlarms (board task 4cc234d1, moved here from
