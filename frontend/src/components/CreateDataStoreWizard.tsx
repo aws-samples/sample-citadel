@@ -342,6 +342,23 @@ export function CreateDataStoreWizard({
           { key: 'apiKey', label: 'API Key (optional)', placeholder: 'your-api-key', type: 'password' },
         ];
 
+      case DataStoreType.SNOWFLAKE:
+        return [
+          { key: 'accountIdentifier', label: 'Account Identifier', placeholder: 'myorg-myaccount' },
+          { key: 'warehouse', label: 'Warehouse', placeholder: 'COMPUTE_WH' },
+          { key: 'database', label: 'Database', placeholder: 'MY_DB' },
+          { key: 'schema', label: 'Schema (optional)', placeholder: 'PUBLIC' },
+          { key: 'username', label: 'Username', placeholder: 'user' },
+          { key: 'password', label: 'Password', placeholder: '••••••••', type: 'password' },
+        ];
+
+      case DataStoreType.DATABRICKS:
+        return [
+          { key: 'host', label: 'Workspace Host', placeholder: 'myworkspace.cloud.databricks.com' },
+          { key: 'httpPath', label: 'SQL Warehouse HTTP Path', placeholder: '/sql/1.0/warehouses/abc123' },
+          { key: 'token', label: 'Access Token', placeholder: 'dapi...', type: 'password' },
+        ];
+
       case DataStoreType.KNOWLEDGE_BASE:
         return isCreateNew
           ? [{ key: 'name', label: 'Knowledge Base Name', placeholder: 'my-knowledge-base' }]

@@ -25,6 +25,8 @@ export enum DataStoreType {
   EXTERNAL_ELASTICSEARCH = 'EXTERNAL_ELASTICSEARCH',
   EXTERNAL_REDIS = 'EXTERNAL_REDIS',
   EXTERNAL_API = 'EXTERNAL_API',
+  SNOWFLAKE = 'SNOWFLAKE',
+  DATABRICKS = 'DATABRICKS',
 }
 
 export enum DataStoreCategory {
@@ -319,6 +321,22 @@ export const DATA_STORE_TYPE_META: Record<DataStoreType, TypeMeta> = {
     category: DataStoreCategory.EXTERNAL,
     provider: 'Custom API',
     defaultFeatures: ['REST/GraphQL', 'Custom endpoints', 'Authentication', 'Rate limiting'],
+    isAws: false,
+  },
+  [DataStoreType.SNOWFLAKE]: {
+    displayName: 'Snowflake',
+    icon: 'BarChart3',
+    category: DataStoreCategory.DATA_WAREHOUSE,
+    provider: 'Snowflake',
+    defaultFeatures: ['SQL analytics', 'Virtual warehouses', 'Semi-structured data', 'Data sharing'],
+    isAws: false,
+  },
+  [DataStoreType.DATABRICKS]: {
+    displayName: 'Databricks',
+    icon: 'Layers',
+    category: DataStoreCategory.DATA_WAREHOUSE,
+    provider: 'Databricks',
+    defaultFeatures: ['SQL warehouses', 'Lakehouse', 'Delta tables', 'Unity Catalog'],
     isAws: false,
   },
 };

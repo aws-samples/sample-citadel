@@ -1918,6 +1918,8 @@ enum DataStoreType {
   EXTERNAL_ELASTICSEARCH
   EXTERNAL_REDIS
   EXTERNAL_API
+  SNOWFLAKE
+  DATABRICKS
 }
 
 enum DataStoreCategory {
