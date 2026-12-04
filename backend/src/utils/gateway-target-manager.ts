@@ -34,6 +34,7 @@ import {
   GetGatewayTargetCommand,
   GetGatewayTargetCommandOutput,
   OAuthCredentialProvider,
+  UpdateGatewayTargetCommand,
 } from "@aws-sdk/client-bedrock-agentcore-control";
 import type { McpServerOauth2Config } from "./connector-registry";
 import {
@@ -526,6 +527,52 @@ export async function getTarget(
   );
 
   return response;
+}
+
+/** What the caller needs from an UpdateGatewayTarget response. */
+export interface UpdateGatewayTargetResult {
+  status?: string;
+  /** Present when the target needs the user to complete a 3LO consent. */
+  authorizationUrl?: string;
+}
+
+/**
+ * Replace the configuration of an existing AgentCore Gateway target with a
+ * payload built by one of the `build*TargetPayload` functions (CIT-475: an
+ * MCP endpoint change must move the live target to the new serverUrl). The
+ * gateway treats the call as a full replace of the target configuration, so
+ * the payload must be complete. Errors, including `ResourceNotFoundException`
+ * for a target that is gone, are thrown for the caller to judge.
+ */
+export async function updateGatewayTarget(
+  targetId: string,
+  payload: CreateGatewayTargetCommandInput,
+): Promise<UpdateGatewayTargetResult> {
+  const agentCoreClient = new BedrockAgentCoreControlClient({
+    region: process.env.AWS_REGION,
+  });
+
+  const response = await agentCoreClient.send(
+    new UpdateGatewayTargetCommand({
+      gatewayIdentifier: payload.gatewayIdentifier ?? getRequiredGatewayId(),
+      targetId,
+      name: payload.name,
+      description: payload.description,
+      targetConfiguration: payload.targetConfiguration,
+      credentialProviderConfigurations:
+        payload.credentialProviderConfigurations,
+    }),
+  );
+
+  console.log("Gateway target updated:", {
+    targetId,
+    status: response.status,
+  });
+
+  return {
+    status: response.status,
+    authorizationUrl: response.authorizationData?.oauth2?.authorizationUrl,
+  };
 }
 
 // ────────────────────────────────────────────────────────────────────────

@@ -1005,6 +1005,144 @@ describe("EVAL_COMPARISON_NAMESPACE", () => {
   });
 });
 
+// ── CIT-586: a cross-org row reads as a generic not-found ──────────────────
+// The error a caller sees must not carry the other tenant's organisation, the
+// caller's own, or the table name, and must read like the "row is missing"
+// error of the same lookup so it is no existence oracle.
+describe("cross-org errors are a generic not-found (CIT-586)", () => {
+  const computeInput = {
+    orgId: "org-1",
+    suiteId: "suite-1",
+    candidateEvalRunIds: ["candidate-run"],
+    baselineEvalRunId: "baseline-run",
+    idempotencyKey: "idem-1",
+  };
+
+  async function messageOf(promise: Promise<unknown>): Promise<string> {
+    try {
+      await promise;
+    } catch (err) {
+      expect(err).toBeInstanceOf(CrossOrgRowError);
+      return (err as Error).message;
+    }
+    throw new Error("expected a rejection");
+  }
+
+  function expectNoLeak(message: string): void {
+    expect(message).not.toMatch(/org-2|org-1|table=|citadel-eval|Cross-org/);
+  }
+
+  test("a suite of another org reads as EvalSuite not found", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-suites-test" })
+      .resolves({ Item: frozenSuite({ orgId: "org-2" }) });
+    const message = await messageOf(
+      computeEvalComparison(computeInput, authContextFor("architect")),
+    );
+    expectNoLeak(message);
+    expect(message).toBe("EvalSuite not found: suite-1");
+  });
+
+  test("a baseline run of another org reads as EvalRun not found", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-suites-test" })
+      .resolves({ Item: frozenSuite() });
+    ddbMock.on(GetCommand, { TableName: "citadel-eval-runs-test" }).resolves({
+      Item: completedRun({ evalRunId: "baseline-run", orgId: "org-2" }),
+    });
+    const message = await messageOf(
+      computeEvalComparison(computeInput, authContextFor("architect")),
+    );
+    expectNoLeak(message);
+    expect(message).toBe("EvalRun not found: baseline-run");
+  });
+
+  test("a candidate run of another org reads as EvalRun not found", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-suites-test" })
+      .resolves({ Item: frozenSuite() });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-eval-runs-test",
+        Key: { evalRunId: "baseline-run" },
+      })
+      .resolves({ Item: completedRun({ evalRunId: "baseline-run" }) });
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-eval-runs-test",
+        Key: { evalRunId: "candidate-run" },
+      })
+      .resolves({
+        Item: completedRun({ evalRunId: "candidate-run", orgId: "org-2" }),
+      });
+    const message = await messageOf(
+      computeEvalComparison(computeInput, authContextFor("architect")),
+    );
+    expectNoLeak(message);
+    expect(message).toBe("EvalRun not found: candidate-run");
+  });
+
+  test("a baseline row of another org reads as a bare Not found", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-baselines-test" })
+      .resolves({
+        Item: {
+          orgId: "org-2",
+          agentTargetId: "agent-1",
+          suiteId: "suite-1",
+          baselineEvalRunId: "run-1",
+          version: 1,
+        },
+      });
+    const message = await messageOf(
+      getEvalBaseline("org-1", "agent-1", "suite-1"),
+    );
+    expectNoLeak(message);
+    expect(message).toBe("Not found");
+  });
+
+  test("a comparison row of another org reads as a bare Not found", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-comparisons-test" })
+      .resolves({
+        Item: { comparisonId: "cmp-1", orgId: "org-2", suiteId: "suite-1" },
+      });
+    const message = await messageOf(
+      getEvalComparisonHydrated("cmp-1", {
+        identity: { "custom:organization": "org-1" },
+      }),
+    );
+    expectNoLeak(message);
+    expect(message).toBe("Not found");
+  });
+
+  test("the error name does not announce a cross-org cause", async () => {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-baselines-test" })
+      .resolves({ Item: { orgId: "org-2", version: 1 } });
+    await expect(
+      getEvalBaseline("org-1", "agent-1", "suite-1"),
+    ).rejects.toMatchObject({ name: "Error" });
+  });
+
+  test("the operator-side log keeps the table and both org ids", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-eval-baselines-test" })
+      .resolves({ Item: { orgId: "org-2", version: 1 } });
+    await expect(
+      getEvalBaseline("org-1", "agent-1", "suite-1"),
+    ).rejects.toThrow(CrossOrgRowError);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("eval_comparison_cross_org_row"),
+    );
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).toContain("org-2");
+    expect(line).toContain("org-1");
+    warn.mockRestore();
+  });
+});
+
 // ── Cross-org isolation on READ paths (medium finding fix) ─────────────────
 // These read paths must not rely on uuidv5 identifier opacity alone — they
 // must apply the SAME assertRowOrg/CrossOrgRowError discipline already used

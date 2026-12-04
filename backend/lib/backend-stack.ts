@@ -1906,6 +1906,19 @@ export class BackendStack extends cdk.Stack {
     );
     this.agentEventBus.grantPutEventsTo(integrationResolverFunction);
 
+    // CIT-475: updateIntegration moves a live MCP gateway target to the new
+    // serverUrl, which needs the shared gateway's id. Read-only, scoped to the
+    // one parameter the function names in GATEWAY_ID_PARAM.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${gatewayIdParamName}`,
+        ],
+      }),
+    );
+
     // Grant AgentCore Gateway permissions to integration resolver
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
