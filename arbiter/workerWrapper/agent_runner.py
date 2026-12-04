@@ -740,10 +740,37 @@ def _build_approval_decision_fn():
     wired (the phase is then a no-op and every call is implicitly PERMIT at
     that layer).
 
-    This is the single seam CIT-031's approval policy plugs into; it returns
-    ``None`` today, so the park/resume machinery is inert in production.
+    The approval policy (CIT-031) does NOT use this seam: it has its own gate
+    (:func:`_build_approval_policy_gate`) because a policy needs the call's
+    arguments, the organisation and the enforcement mode, not just a tool name.
+    This stays ``None`` in production; it remains so tests can inject a bare
+    decision without a policy table.
     """
     return None
+
+
+def _build_approval_policy_gate(agent_id: str, approved_call_keys):
+    """Build the approval policy gate, or None when the phase is skipped.
+
+    Skipped (None) unless the parent set ``CITADEL_APPROVAL_POLICIES`` (a policy
+    table is configured) AND this is a workflow-node dispatch
+    (``CITADEL_EXECUTION_ID``). The supervisor task path has no node to park and
+    no snapshot, so it is not covered. FAIL-LOUD like the other controls: a gate
+    that cannot be built must not silently disable itself.
+    """
+    if os.environ.get('CITADEL_APPROVAL_POLICIES') != '1':
+        return None
+    if not os.environ.get('CITADEL_EXECUTION_ID'):
+        return None
+    try:
+        from approval_policy_gate import build_approval_policy_gate_from_env
+    except ImportError as exc:
+        raise RuntimeError(
+            'approval policy gate REQUIRED but approval_policy_gate could not be '
+            'imported in the agent_runner subprocess while a policy table is '
+            f'configured (CITADEL_APPROVAL_POLICIES=1): {exc}'
+        ) from exc
+    return build_approval_policy_gate_from_env(agent_id, approved_call_keys)
 
 
 def _read_approved_call_keys() -> set:
@@ -840,6 +867,7 @@ def _install_tool_call_hooks():
                 'subprocess PYTHONPATH (index.py propagates the parent '
                 f'sys.path): {exc}'
             ) from exc
+        approved_call_keys = _read_approved_call_keys()
         governance = GovernanceEvaluator(
             agent_id=agent_id or 'unknown-agent',
             workflow_id=os.environ.get('CITADEL_WORKFLOW_ID', 'unknown-workflow'),
@@ -870,7 +898,12 @@ def _install_tool_call_hooks():
             # calls already approved for this node, so a re-dispatched node
             # resumes the approved call instead of parking on it again.
             governance_engine_decision_fn=_build_approval_decision_fn(),
-            approved_call_keys=_read_approved_call_keys(),
+            approved_call_keys=approved_call_keys,
+            # Approval policies (CIT-031): runs right after the deny-list, ahead
+            # of the breaker and the idempotency reserve. None = table unset.
+            approval_policy_gate=_build_approval_policy_gate(
+                agent_id or 'unknown-agent', approved_call_keys,
+            ),
         )
 
     idempotency = None

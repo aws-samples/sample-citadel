@@ -205,6 +205,7 @@ def build_subprocess_env(
     governance_findings_outbox_path: str | None = None,
     governance_snapshot_sha256: str | None = None,
     approved_tool_calls: list[str] | None = None,
+    approval_policies_enabled: bool = False,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -353,6 +354,13 @@ def build_subprocess_env(
         cleaned_calls = [str(k) for k in approved_tool_calls if k]
         if cleaned_calls:
             env['CITADEL_APPROVED_TOOL_CALLS'] = json.dumps(cleaned_calls)
+
+    # Approval policies (CIT-031): ``1`` tells the child that the parent has a
+    # policy table configured and put the organisation's policies in the
+    # governance snapshot. Absent means the phase is skipped (the table name
+    # itself never reaches the credential-less child).
+    if approval_policies_enabled:
+        env['CITADEL_APPROVAL_POLICIES'] = '1'
 
     # Constitution gate evidence. ``run_id`` is the server-minted correlation
     # id carried on the dispatch message; ``declared_tools`` is the agent's

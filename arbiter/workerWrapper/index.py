@@ -2299,14 +2299,17 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
 
     ``approve_execution`` stores each approved tool call under
     ``nodeResults.<node>.toolApprovals`` in the write that flips the node back
-    to pending. The re-dispatch reads them here, SERVER-SIDE from the execution
-    row (never from the dispatch message), and hands them to the agent child so
-    the approved call runs instead of parking the node again.
+    to pending, and, for a call whose approval policy has ``cache: execution``,
+    the tool's scope key under the execution-level ``toolApprovalsExecution``
+    map. The re-dispatch reads both here, SERVER-SIDE from the execution row
+    (never from the dispatch message), and hands them to the agent child so the
+    approved call runs instead of parking the node again. The child honours a
+    tool-scope key only for a call whose policy asks for that scope.
 
     Strongly consistent (the approval was written an instant before the
-    re-dispatch) and projected to this node's map. Best-effort and fail-safe:
-    any read problem returns ``[]``, which only means a call may park again,
-    never that an unapproved call runs.
+    re-dispatch) and projected to this node's map plus the execution-level map.
+    Best-effort and fail-safe: any read problem returns ``[]``, which only
+    means a call may park again, never that an unapproved call runs.
     """
     table_name = os.environ.get('EXECUTIONS_TABLE')
     if not (table_name and execution_id and node_id) or _approval_requests is None:
@@ -2314,19 +2317,26 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
     try:
         resp = _get_dynamodb().Table(table_name).get_item(
             Key={'executionId': execution_id},
-            ProjectionExpression='nodeResults.#nid.#ta',
+            ProjectionExpression='nodeResults.#nid.#ta, #tae',
             ExpressionAttributeNames={
-                '#nid': node_id, '#ta': _approval_requests.TOOL_APPROVALS_ATTR,
+                '#nid': node_id,
+                '#ta': _approval_requests.TOOL_APPROVALS_ATTR,
+                '#tae': _approval_requests.EXECUTION_TOOL_APPROVALS_ATTR,
             },
             ConsistentRead=True,
         )
         item = resp.get('Item')
-        node_results = item.get('nodeResults') if isinstance(item, dict) else None
-        node = node_results.get(node_id) if isinstance(node_results, dict) else None
-        approvals = node.get(_approval_requests.TOOL_APPROVALS_ATTR) if isinstance(node, dict) else None
-        if not isinstance(approvals, dict):
+        if not isinstance(item, dict):
             return []
-        return _approval_requests.sanitize_call_keys(list(approvals))
+        node_results = item.get('nodeResults')
+        node = node_results.get(node_id) if isinstance(node_results, dict) else None
+        node_approvals = node.get(_approval_requests.TOOL_APPROVALS_ATTR) if isinstance(node, dict) else None
+        exec_approvals = item.get(_approval_requests.EXECUTION_TOOL_APPROVALS_ATTR)
+        keys: list = []
+        for approvals in (node_approvals, exec_approvals):
+            if isinstance(approvals, dict):
+                keys.extend(approvals)
+        return _approval_requests.sanitize_call_keys(keys)
     except Exception as exc:  # noqa: BLE001 — best-effort, fail-safe (nothing approved)
         print(json.dumps({
             'level': 'WARN',
@@ -2337,6 +2347,12 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
             'error': str(exc),
         }))
         return []
+
+
+def _approval_policies_enabled() -> bool:
+    """True when ``APPROVAL_POLICIES_TABLE`` is configured for this worker
+    (CIT-031). Unset means the policy phase is skipped end to end."""
+    return bool((os.environ.get('APPROVAL_POLICIES_TABLE') or '').strip())
 
 
 def _resolve_execution_org_id(execution_id: str) -> str:
@@ -2799,6 +2815,9 @@ def _process_workflow_node(event, message_attributes=None):
                     approved_tool_calls=_read_approved_tool_calls(
                         msg.execution_id, msg.node_id,
                     ),
+                    # Approval policies (CIT-031): tells the child to run the
+                    # policy gate on the snapshot's policies; unset skips it.
+                    approval_policies_enabled=_approval_policies_enabled(),
                 )
 
                 usage_sink: list = []

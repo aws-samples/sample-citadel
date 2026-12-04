@@ -131,6 +131,10 @@ const AMBIENT_OR_SUBPROCESS = new Set<string>([
   // this node, read by the parent from the execution row and handed to the
   // child; absent -> nothing approved (a call parks again, never runs).
   "CITADEL_APPROVED_TOOL_CALLS",
+  // Approval policies (CIT-031): "1" when the parent has APPROVAL_POLICIES_TABLE
+  // configured and put the policies in the governance snapshot; absent -> the
+  // policy phase is skipped.
+  "CITADEL_APPROVAL_POLICIES",
   "CITADEL_DISPATCH_GENERATION",
   "CITADEL_EVAL_RUN_ID",
   "CITADEL_EXECUTION_ID",

@@ -964,6 +964,33 @@ export class ArbiterStack extends cdk.Stack {
         deletionProtection: true,
       },
     );
+    // Approval policies (CIT-031). One row per organisation policy: PK =
+    // orgId, SK = policyId, an optimistic `version` on each row. A policy says
+    // which tool calls (by agent, tool name or glob, risk class and argument
+    // match) need a human, are pre-approved, or are refused; the worker
+    // evaluates them at the tool-call gate. There is no TTL and no stream: the
+    // rows are the organisation's authored governance configuration, and the
+    // worker reads one org's rows by key (no GSI). RETAIN + deletionProtection
+    // + PITR, like the other governance configuration tables, because a
+    // silent whole-table delete on a divergent-branch deploy would turn every
+    // `deny` and `require_approval` an organisation configured into "allowed".
+    // The table is new and empty, and APPROVAL_POLICIES_TABLE (set on the
+    // worker below) is what switches the phase on; unset, the worker behaves
+    // exactly as before the feature.
+    const approvalPoliciesTable = new dynamodb.Table(
+      this,
+      "ApprovalPoliciesTable",
+      {
+        tableName: `citadel-approval-policies-${props.environment}`,
+        partitionKey: { name: "orgId", type: dynamodb.AttributeType.STRING },
+        sortKey: { name: "policyId", type: dynamodb.AttributeType.STRING },
+        billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+        encryption: dynamodb.TableEncryption.AWS_MANAGED,
+        pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+        removalPolicy: cdk.RemovalPolicy.RETAIN,
+        deletionProtection: true,
+      },
+    );
     // Tool-result offload (PR2). Oversized tool results (> inline cap) are
     // offloaded here instead of being truncated, so a deduped/replayed caller
     // receives the FULL recorded body. Security condition C3: a dedicated CMK
@@ -1171,6 +1198,11 @@ export class ArbiterStack extends cdk.Stack {
           // signals. Fail-open: if this table is unreachable the worker
           // proceeds (a breaker-store outage never becomes a fleet outage).
           TOOL_BREAKER_TABLE: toolBreakerStateTable.tableName,
+          // Approval policies (CIT-031): the org-scoped policy table. Read by
+          // the worker parent only (the agent subprocess has no AWS
+          // credentials and gets the rows in the governance snapshot). Unset
+          // skips the policy phase entirely.
+          APPROVAL_POLICIES_TABLE: approvalPoliciesTable.tableName,
           TOOL_BREAKER_FAILURE_THRESHOLD: "5",
           TOOL_BREAKER_WINDOW_SECONDS: "60",
           TOOL_BREAKER_RECOVERY_SECONDS: "30",
@@ -1359,6 +1391,21 @@ export class ArbiterStack extends cdk.Stack {
           "dynamodb:UpdateItem",
         ],
         resources: [toolBreakerStateTable.tableArn],
+      }),
+    );
+
+    // Approval policies (CIT-031): READ-ONLY grant. The worker parent loads one
+    // organisation's rows by key (Query on the partition key, GetItem for a
+    // single policy). DELIBERATELY NOT grantReadData: no Scan, no
+    // BatchGetItem, and no write of any kind. Policies are authored through
+    // the governance admin API, never by a worker, so a compromised worker
+    // cannot loosen the rules that bind it. Scoped to this one table ARN as a
+    // DISTINCT statement (the table has no index, so there is no /index/* ARN).
+    workerAgentWrapperLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem", "dynamodb:Query"],
+        resources: [approvalPoliciesTable.tableArn],
       }),
     );
 

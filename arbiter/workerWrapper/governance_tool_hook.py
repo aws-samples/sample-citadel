@@ -51,6 +51,9 @@ from governed_tool_handler import (  # noqa: E402
     _node_parked_result,
     _parse_approval_required_tools_env,
     _parse_denied_tools_env,
+    _policy_denied_result,
+    _policy_eval_blocked_result,
+    _policy_unavailable_result,
     has_awaiting_approval,
     record_approval_finding,
     record_awaiting_approval,
@@ -196,6 +199,7 @@ class GovernanceEvaluator:
         governance_engine_decision_fn: Any | None = None,
         constitution_gate: Any | None = None,
         approved_call_keys: set[str] | None = None,
+        approval_policy_gate: Any | None = None,
     ):
         self._agent_id = agent_id or 'unknown-agent'
         self._workflow_id = workflow_id or 'unknown-workflow'
@@ -233,6 +237,11 @@ class GovernanceEvaluator:
         # each tool dispatch against the governance constitution AFTER the
         # deny-list and approval gates. ``None`` leaves the layer inert.
         self._constitution_gate = constitution_gate
+        # Approval policy gate (``approval_policy_gate.ApprovalPolicyGate``,
+        # CIT-031 commit 2): decides, from the organisation's policies, whether
+        # a call proceeds, parks for a human or is refused. ``None`` (no policy
+        # table configured) leaves this phase to the decision function above.
+        self._approval_policy_gate = approval_policy_gate
 
     @property
     def denied_tools(self) -> set[str]:  # pragma: no cover — trivial accessor
@@ -319,11 +328,13 @@ class GovernanceEvaluator:
     def evaluate_require_approval(
         self, event: Any, tool_name: str, tool_use_id: str, selected: Any,
     ) -> bool:
-        """REQUIRE_APPROVAL phase (CIT-030 substrate, CIT-031 hook).
+        """REQUIRE_APPROVAL phase (CIT-030 substrate, CIT-031 policies).
 
-        Consults the governance engine decision callback (if configured). When
-        the decision is ``REQUIRE_APPROVAL`` AND the ``APPROVAL_GATE_ENABLED``
-        feature flag is active:
+        The decision comes from the approval policy gate when one is configured
+        (:meth:`_evaluate_policy`), else from the optional
+        ``governance_engine_decision_fn`` callback.  When the decision is
+        ``REQUIRE_APPROVAL`` AND the ``APPROVAL_GATE_ENABLED`` feature flag is
+        active:
 
         * a call a human already approved for this node (its
           :func:`tool_call_key` is in ``approved_call_keys``) is PERMITTED here
@@ -339,30 +350,42 @@ class GovernanceEvaluator:
         decision, so a side effect executed now would run out of order.
 
         When APPROVAL_GATE_ENABLED is off, REQUIRE_APPROVAL is treated as DENY
-        (fail-closed fallback). When no decision callback is configured, this
-        method is a no-op and returns False.
+        (fail-closed fallback). With neither a policy gate nor a decision
+        callback this method is a no-op and returns False.
 
         Called from BOTH composed paths: :meth:`evaluate` (no breaker) and
         ``ComposedToolHook`` (breaker enabled, before the breaker pre-check).
         """
-        if self._governance_engine_decision_fn is None:
+        if self._governance_engine_decision_fn is None and self._approval_policy_gate is None:
             return False
 
         from governance.models import ArbitrationDecision  # noqa: E402 — avoid import cycle
 
         # Read the latch BEFORE this call can record its own signal.
         latched = has_awaiting_approval()
+        policy_verdict = None
 
-        try:
-            decision = self._governance_engine_decision_fn(tool_name)
-        except Exception:  # noqa: BLE001 — engine failure is fail-closed
-            logger.error(
-                'governance engine decision callback failed for tool=%s; '
-                'treating as DENY (fail-closed)', tool_name,
+        if self._approval_policy_gate is not None:
+            refused, policy_verdict = self._evaluate_policy(
+                event, tool_name, tool_use_id, selected, latched,
             )
-            result = _awaiting_approval_result(tool_use_id, tool_name)
-            event.selected_tool = _GovernanceDeniedTool(selected, result)
-            return True
+            if refused:
+                return True
+            decision = (
+                ArbitrationDecision.REQUIRE_APPROVAL
+                if policy_verdict.outcome == 'park' else ArbitrationDecision.PERMIT
+            )
+        else:
+            try:
+                decision = self._governance_engine_decision_fn(tool_name)
+            except Exception:  # noqa: BLE001 — engine failure is fail-closed
+                logger.error(
+                    'governance engine decision callback failed for tool=%s; '
+                    'treating as DENY (fail-closed)', tool_name,
+                )
+                result = _awaiting_approval_result(tool_use_id, tool_name)
+                event.selected_tool = _GovernanceDeniedTool(selected, result)
+                return True
 
         if decision != ArbitrationDecision.REQUIRE_APPROVAL:
             if latched:
@@ -378,13 +401,7 @@ class GovernanceEvaluator:
             event.selected_tool = _GovernanceDeniedTool(selected, result)
             return True
 
-        tool_use = getattr(event, 'tool_use', None)
-        tool_input: Any = {}
-        if tool_use is not None:
-            tool_input = (
-                tool_use.get('input', {}) if hasattr(tool_use, 'get')
-                else getattr(tool_use, 'input', {})
-            )
+        tool_input = self._event_input(event)
         try:
             call_key = tool_call_key(tool_name, tool_input)
             input_hash = args_hash(tool_input)
@@ -412,6 +429,17 @@ class GovernanceEvaluator:
         # signal reaches the worker parent through the subprocess envelope.
         idempotency_key = f'{self._execution_id}#{self._node_id}#{tool_name}#{tool_use_id}'
 
+        policy_fields: dict[str, Any] = {}
+        policy_decision = getattr(policy_verdict, 'decision', None)
+        if policy_decision is not None:
+            policy_fields = dict(
+                policy_id=policy_decision.policy_id,
+                policy_version=policy_decision.policy_version,
+                risk_class=policy_decision.risk_class,
+                cache_scope=policy_decision.cache,
+                approver_role=policy_decision.approver_role,
+                timeout_seconds=policy_decision.timeout_seconds,
+            )
         record_awaiting_approval(
             tool_name,
             reason=f'require_approval:{tool_name}',
@@ -421,11 +449,50 @@ class GovernanceEvaluator:
             call_key=call_key,
             args_hash=input_hash,
             tool_use_id=tool_use_id,
+            **policy_fields,
         )
 
         result = _awaiting_approval_result(tool_use_id, tool_name)
         event.selected_tool = _GovernanceDeniedTool(selected, result)
         return True
+
+    @staticmethod
+    def _event_input(event: Any) -> Any:
+        tool_use = getattr(event, 'tool_use', None)
+        if tool_use is None:
+            return {}
+        return (
+            tool_use.get('input', {}) if hasattr(tool_use, 'get')
+            else getattr(tool_use, 'input', {})
+        )
+
+    def _evaluate_policy(
+        self, event: Any, tool_name: str, tool_use_id: str, selected: Any, latched: bool,
+    ) -> tuple[bool, Any]:
+        """Consult the approval policy gate.
+
+        Returns ``(refused, verdict)``.  ``refused`` is True when the gate
+        refused the call (deny, eval block, unreadable policies or an
+        unwritable finding): ``selected_tool`` is already swapped and nothing
+        parks.  Otherwise ``verdict.outcome`` is ``proceed`` or ``park`` and the
+        caller applies the park latch and the park itself.
+        """
+        verdict = self._approval_policy_gate.evaluate(
+            tool_name, tool_use_id, self._event_input(event),
+        )
+        if verdict.outcome != 'refuse':
+            return False, verdict
+        policy_id = verdict.decision.policy_id if verdict.decision else ''
+        if verdict.audit_write_failed:
+            result = _audit_unavailable_result(tool_use_id, tool_name)
+        elif verdict.unavailable:
+            result = _policy_unavailable_result(tool_use_id, tool_name)
+        elif verdict.eval_blocked:
+            result = _policy_eval_blocked_result(tool_use_id, tool_name, policy_id)
+        else:
+            result = _policy_denied_result(tool_use_id, tool_name, policy_id)
+        event.selected_tool = _GovernanceDeniedTool(selected, result)
+        return True, verdict
 
     @staticmethod
     def _refuse_parked(

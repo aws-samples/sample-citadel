@@ -71,6 +71,11 @@ METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'
 # unknown scope. Any non-zero value means a forged or corrupt outbox line.
 METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'
 
+# Approval policies (Count): tool calls a policy would have denied or held for
+# approval but did not, because the effective enforcement mode is shadow or
+# permissive. Counted by the worker when it drains the findings outbox.
+METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'
+
 # --- Units ---------------------------------------------------------------
 
 UNIT_MILLISECONDS = 'Milliseconds'
