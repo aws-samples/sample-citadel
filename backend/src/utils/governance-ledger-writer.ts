@@ -52,6 +52,9 @@ const RETENTION_DAYS_BY_SCOPE: Readonly<Partial<Record<string, number>>> = {
   // year, like the delete scopes.
   "approval-policy-put": 365,
   "approval-policy-delete": 365,
+  // Who was given which role in which organisation (CIT-568): an access
+  // record, kept a year like the delete scopes.
+  "user-role-assignment": 365,
 };
 
 /** Upper bound for the serialized `details` JSON string, in UTF-16 units. */
@@ -87,7 +90,8 @@ export type AuditScope =
   | "app-delete"
   | "agent-delete"
   | "approval-policy-put"
-  | "approval-policy-delete";
+  | "approval-policy-delete"
+  | "user-role-assignment";
 
 export type AuditDecision = "permit" | "deny";
 

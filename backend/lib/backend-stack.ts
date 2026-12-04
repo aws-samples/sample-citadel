@@ -1709,6 +1709,9 @@ export class BackendStack extends cdk.Stack {
           // Dimension of the LiveAuthzDenied metric (utils/emf.ts); unset
           // would label it with the default "dev".
           ENVIRONMENT: props.environment,
+          // assignUserRole writes a 'user-role-assignment' audit row before
+          // it changes anything (CIT-568).
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -2081,6 +2084,10 @@ export class BackendStack extends cdk.Stack {
     // Read+write: assignUserRole puts the row, every sign-out path raises its
     // revokedBefore watermark (UpdateItem), and the caller check gets it.
     userOrgMembershipTable.grantReadWriteData(userManagementResolverFunction);
+    // Append-only ledger: PutItem only, no grantWriteData.
+    userManagementResolverFunction.addToRolePolicy(
+      auditLedgerPutItemStatement(),
+    );
     userManagementResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
