@@ -85,6 +85,7 @@ const LIST_ORGANIZATIONS = `
       createdAt
       enforcementMode
       enforcementEffectiveAt
+      trustedCrossAccountIds
     }
   }
 `;
@@ -167,6 +168,18 @@ const SET_ORGANIZATION_ENFORCEMENT_MODE = `
   }
 `;
 
+const SET_ORGANIZATION_TRUSTED_ACCOUNTS = `
+  mutation SetOrganizationTrustedAccounts($orgId: ID!, $accountIds: [String!]!) {
+    setOrganizationTrustedAccounts(orgId: $orgId, accountIds: $accountIds) {
+      orgId
+      name
+      description
+      createdAt
+      trustedCrossAccountIds
+    }
+  }
+`;
+
 const DELETE_ORGANIZATION = `
   mutation DeleteOrganization($orgId: String!) {
     deleteOrganization(orgId: $orgId) {
@@ -220,6 +233,11 @@ export interface Organization {
    * selected by listOrganizations; present only after issueOrganizationExternalId.
    */
   externalId?: string | null;
+  /**
+   * Target AWS accounts exempt from the cross-account trust-policy inspection
+   * (CIT-573). Returned to admins only; null for other callers.
+   */
+  trustedCrossAccountIds?: string[] | null;
 }
 
 /** A cross-account hop and the execution role that runs it. */
@@ -443,6 +461,27 @@ export const userManagementService = {
       return response.setOrganizationEnforcementMode;
     } catch (error: unknown) {
       console.error('Error setting organization enforcement mode:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Admin-only. Replace the organisation's trusted cross-account ids; an empty
+   * list clears them. The backend validates the ids (12 digits, at most 50) and
+   * refuses a non-admin caller.
+   */
+  async setOrganizationTrustedAccounts(
+    orgId: string,
+    accountIds: string[]
+  ): Promise<Organization> {
+    try {
+      const response = await serverService.mutate<{
+        setOrganizationTrustedAccounts: Organization;
+      }>(SET_ORGANIZATION_TRUSTED_ACCOUNTS, { orgId, accountIds });
+
+      return response.setOrganizationTrustedAccounts;
+    } catch (error: unknown) {
+      console.error('Error setting organization trusted accounts:', error);
       throw error;
     }
   },

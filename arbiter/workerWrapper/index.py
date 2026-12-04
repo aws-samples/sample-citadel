@@ -2148,28 +2148,56 @@ def _interpret_agent_result(returncode, stdout, *, raise_on_error=False, usage_s
         return parsed.get('response', text)
     return text or "Agent produced no output"
 
-def post_task_complete(response, agent_use_id, agent_name, orchestration_id, *, usage=None):
+def _ledger_org_id(dispatch_org_id, agent_record) -> str | None:
+    """Organisation to stamp on the ``task.completion`` usage event (CIT-580).
+
+    The dispatch payload's server-derived ``orgId`` wins. When the dispatch
+    carries none, the org of the agent row this worker loaded is used. A
+    platform sentinel (``All Organizations`` or the empty-string convention)
+    is never returned: spend filed under a shared sentinel belongs to no
+    tenant, so the ledger writer's own resolution decides instead. Never
+    raises.
+    """
+    from common.tenant_guard import ALL_ORGS
+
+    if isinstance(dispatch_org_id, str) and dispatch_org_id:
+        return dispatch_org_id
+    row_org = agent_record.get('orgId') if isinstance(agent_record, dict) else None
+    if isinstance(row_org, str) and row_org and row_org != ALL_ORGS:
+        return row_org
+    return None
+
+
+def post_task_complete(response, agent_use_id, agent_name, orchestration_id, *, usage=None, org_id=None):
     """Publish the supervisor-task completion event.
 
     ``usage`` is additive and optional: a list of worker usage records
     (or ``None``). The Detail always carries a ``'usage'`` key — ``usage or
     []`` so a missing/None value degrades to an empty list rather than
     omitting the key or passing ``None`` through to consumers.
+
+    ``org_id`` (CIT-580) is the organisation the spend belongs to. The cost
+    ledger files each row under ``ORG#<orgId>``, so an event without it lands
+    under ``ORG#UNKNOWN``. The key is omitted, not nulled, when ``org_id`` is
+    empty, which keeps the Detail byte-identical to the pre-CIT-580 shape.
     """
     client = boto3.client('events')
 
     COMPLETION_BUS_NAME = os.environ.get('COMPLETION_BUS_NAME')
+    detail = {
+        'orchestration_id': orchestration_id,
+        'data': f"Task completed, details: {response}",
+        'agent_use_id': agent_use_id,
+        'node': agent_name,
+        'usage': usage or [],
+    }
+    if org_id:
+        detail['orgId'] = org_id
     event = {
         'Source': 'task.completion',
         'DetailType': 'task.completion',
         'EventBusName': COMPLETION_BUS_NAME,
-        'Detail': json.dumps({
-            'orchestration_id': orchestration_id,
-            'data': f"Task completed, details: {response}",
-            'agent_use_id': agent_use_id,
-            'node': agent_name,
-            'usage': usage or [],
-        })
+        'Detail': json.dumps(detail)
     }
     print(f"posting event, {json.dumps(event)}")
     response = client.put_events(Entries=[event])
@@ -3392,7 +3420,10 @@ def process_event(event, context, message_attributes=None):
     )
     print(f"agent response: {response}")
 
-    post_task_complete(response, agent_use_id, agent_name, orchestration_id, usage=usage_sink)
+    post_task_complete(
+        response, agent_use_id, agent_name, orchestration_id, usage=usage_sink,
+        org_id=_ledger_org_id(org_id, agent),
+    )
 
 def lambda_handler(event, context):
     print(f"processing event {event}")

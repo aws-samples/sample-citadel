@@ -240,7 +240,7 @@ Six sections, top to bottom (on-call reads the health strip first):
 | 2 | Workflow health | `NodeDurationMs`/`NodeQueueWaitMs` p50/p90 (`SEARCH()`), `NodeFailure` breakdown, `NodeColdStart`, worker/supervisor/fabricator Lambda Errors/Throttles/Duration |
 | 3 | Cost & reconciliation | `AbsEstimateDriftPct` (with a 25% SLO annotation), `WindowsReconciled`, `UnmatchedLedgerModels`, `LedgerTokens` vs `MetricTokens`, `TierBActive` |
 | 4 | Governance | `OffFrontierEscalations` + an `AlarmStatusWidget` referencing the existing (arbiter-stack-owned) escalation alarm |
-| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, and the platform-health `AlarmStatusWidget` (A1 to A6; the stack has 10 alarms, see below) |
+| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, the platform-health `AlarmStatusWidget` (A1 to A6; the stack has 10 alarms, see below) and the SLO roll-up `AlarmStatusWidget` (the four composite alarms, see below) |
 
 All `Citadel/Workflows` metric-name/namespace/dimension strings are imported
 from `backend/src/utils/metrics-constants.ts` — never retyped. That module
@@ -338,9 +338,46 @@ so production ran the dev numbers.
   checks the synthesized alarms of a dev and a prod environment against the
   same sets.
 
-Not yet done (CIT-565 stays open for them): the two-week baseline on pilot
-traffic, the ADR, composite paging alarms (they need a second SNS topic to
-tell paging from ticketing) and the recorded SLOs.
+The decision behind these numbers and the recalibration rule are recorded in
+[adr/0001-per-environment-alarm-thresholds.md](adr/0001-per-environment-alarm-thresholds.md).
+A 14 day baseline of the dev environment is in
+[ALARM_THRESHOLD_BASELINE.md](ALARM_THRESHOLD_BASELINE.md); it is too thin to
+change any threshold, so the numbers above stand.
+
+Still not done: the baseline on pilot or production traffic, and composite
+alarms that page. The composites below only roll up state. Paging on a
+composite needs a second SNS topic that separates paging from ticketing.
+
+## SLO composite alarms and SLO table
+
+Four composite alarms group the SLO alarms per subsystem. Each is in ALARM
+while any member is, shows on the dashboard under "SLO roll-up per subsystem",
+and has no action: every member already notifies the `citadel-alarms-${env}`
+topic. Membership lives in `backend/lib/slo-subsystems.ts`, and
+`backend/test/telemetry-slo-composite-alarms.test.ts` fails when a composite
+names an alarm that does not exist, when an alarm belongs to no composite or to
+two, or when the composites gain a cdk-nag finding. Triage:
+[RUNBOOKS.md](RUNBOOKS.md#citadel-slo-subsystem-alarms).
+
+The table records what each SLO alarm measures and the line at which the SLO
+counts as breached. The lines are the alarm thresholds, which are starting
+points (see above), not availability targets: no target such as "99.9% of
+periods" has been set, because there is no production traffic to set one from.
+The last column is the 14 day dev observation from
+[ALARM_THRESHOLD_BASELINE.md](ALARM_THRESHOLD_BASELINE.md).
+
+| Subsystem composite | Alarm | What it measures | Breached when (dev / prod) | 14 day dev observation |
+|---|---|---|---|---|
+| `citadel-slo-workflow-${env}` | A1 `citadel-workflow-node-failure` | Terminal workflow node failures per 5 minutes | ≥ 1 / ≥ 3, in any 1 of 3 periods | 1 failure |
+| | A2 `citadel-workflow-queue-wait` | Longest dispatch-to-worker-start wait per 5 minutes | > 30 s, 3 of 3 periods | maximum 3.4 s, 2 periods with data |
+| | A4 `citadel-dlq-not-empty` | Messages visible in the 7 work, stream and notifier DLQs | ≥ 1 | 47.5% of periods, longest run 6.6 days |
+| | A4b `citadel-dlq-not-empty-shared` | Messages visible in the 7 shared async DLQs | ≥ 1 | 25.5% of periods, longest run 3.6 days |
+| `citadel-slo-api-${env}` | A3 `citadel-appsync-5xx` | AppSync 5XX responses per 5 minutes | ≥ 5 in 1 period / ≥ 10 in 2 of 2 periods | 0 |
+| | A9 `citadel-apps-meta-reconciler` | Records refused or errors in a 6 hour reconciler run | ≥ 1 | 31 across 7 runs |
+| `citadel-slo-cost-${env}` | A5 `citadel-cost-reconciler-stalled` | Reconciliation windows per hour (missing data breaches) | < 1, 3 of 3 hours | 0 stalled hours |
+| | A6 `citadel-cost-drift-high` | Hourly maximum absolute estimate drift | > 25%, 3 of 3 hours | 1 datapoint, 0% |
+| `citadel-slo-governance-${env}` | A7 `citadel-eval-drift` | Hourly maximum eval drift delta | > 0.15, 3 of 3 hours | no datapoints |
+| | A8 `citadel-role-gate-mode-unresolved` | Role gate mode reads that fell back | ≥ 1 | 0 |
 
 ## Tuning path (binding procedure, not a one-time calibration)
 

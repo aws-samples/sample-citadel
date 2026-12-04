@@ -27,6 +27,8 @@ import {
   METRIC_PROJECTION_ORPHAN_DELETED,
   METRIC_PROJECTION_ORPHAN_REFUSED,
   METRIC_PROJECTION_SWEEP_ERRORS,
+  METRIC_COST_LEDGER_ORG_UNRESOLVED,
+  METRIC_NAMESPACE_BACKEND,
 } from "../metrics-constants";
 
 describe("metrics-constants — literal contract", () => {
@@ -70,5 +72,12 @@ describe("metrics-constants — literal contract", () => {
     expect(METRIC_PROJECTION_ORPHAN_DELETED).toBe("ProjectionOrphanDeleted");
     expect(METRIC_PROJECTION_ORPHAN_REFUSED).toBe("ProjectionOrphanRefused");
     expect(METRIC_PROJECTION_SWEEP_ERRORS).toBe("ProjectionSweepErrors");
+  });
+});
+
+describe("metrics-constants — cost-ledger org resolution (CIT-580)", () => {
+  test("the unresolved-org counter is pinned and lives in the backend namespace", () => {
+    expect(METRIC_COST_LEDGER_ORG_UNRESOLVED).toBe("CostLedgerOrgUnresolved");
+    expect(METRIC_NAMESPACE_BACKEND).toBe("Citadel/Backend");
   });
 });

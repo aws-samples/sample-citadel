@@ -38,6 +38,7 @@ import { PageContainer } from '../components/PageContainer';
 import { TagPolicyEditor } from '../components/TagPolicyEditor';
 import { OrgEnforcementModeControl } from '../components/governance/OrgEnforcementModeControl';
 import { OrgExternalIdControl } from '../components/governance/OrgExternalIdControl';
+import { OrgTrustedAccountsControl } from '../components/governance/OrgTrustedAccountsControl';
 import { useGovernanceMode } from '../hooks/useGovernanceMode';
 
 export function Team() {
@@ -395,6 +396,19 @@ export function Team() {
       prev.map((o) => (o.orgId === updated.orgId ? { ...o, ...updated } : o))
     );
     toast.success(`Enforcement mode updated for ${updated.name}`);
+  };
+
+  // The mutation selects only the identity fields and the list, so merge just
+  // the list and leave the row's enforcement fields as they are.
+  const handleOrgTrustedAccountsChanged = (updated: Organization) => {
+    setOrganizations((prev) =>
+      prev.map((o) =>
+        o.orgId === updated.orgId
+          ? { ...o, trustedCrossAccountIds: updated.trustedCrossAccountIds }
+          : o
+      )
+    );
+    toast.success(`Trusted accounts updated for ${updated.name}`);
   };
 
   const handleChangeOrganization = async (user: User) => {
@@ -1349,6 +1363,12 @@ export function Team() {
                         onChanged={handleOrgEnforcementModeChanged}
                       />
                       <OrgExternalIdControl org={org} isAdmin={isAdmin} />
+                      <OrgTrustedAccountsControl
+                        org={org}
+                        isAdmin={isAdmin}
+                        isArchitect={currentUser?.role === 'architect'}
+                        onChanged={handleOrgTrustedAccountsChanged}
+                      />
                     </Card>
                   ))
                 ) : (
