@@ -1609,6 +1609,182 @@ else
 fi
 
 ########################################
+# CIT-558: governance and live-membership mode parameters, read-only post-deploy check
+########################################
+# These three parameters are create-only seeds. The first deploy that carries
+# the seed finds the CloudFormation-managed parameter, skips, and CloudFormation
+# then deletes the managed copy, so the parameter is absent until the operator
+# restores it. Fake aws: FAKE_GM_ABSENT / FAKE_GM_DENIED hold space-separated
+# parameter names whose get-parameter fails with ParameterNotFound / AccessDenied.
+make_governance_mode_fake_aws() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "ssm" ] && [ "$2" = "get-parameter" ]; then
+  name="$4"
+  for n in ${FAKE_GM_ABSENT:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: Parameter $name not found." >&2
+      exit 254
+    fi
+  done
+  for n in ${FAKE_GM_DENIED:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User is not authorized to perform: ssm:GetParameter" >&2
+      exit 254
+    fi
+  done
+  echo "shadow"
+  exit 0
+fi
+if [ "$1" = "ssm" ] && [ "$2" = "put-parameter" ]; then
+  touch "${FAKE_PUT_CALLED:-/dev/null}"
+  exit 0
+fi
+exit 1
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log"
+  export FAKE_PUT_CALLED="$TMP_DIR/put-called"
+}
+
+GM_ENFORCE="/citadel/governance/enforce/test"
+GM_EFFECTIVE_AT="/citadel/governance/effective_at/test"
+GM_LIVE="/citadel/authz/live-membership/test"
+
+section "governance mode parameters: all present -> no warning, three read-only reads, no write"
+make_governance_mode_fake_aws
+unset FAKE_GM_ABSENT FAKE_GM_DENIED
+set +e
+gm_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+gm_rc=$?
+set -e 2>/dev/null || true
+if [ $gm_rc -eq 0 ] && ! echo "$gm_out" | strip_ansi | grep -qi "missing\|put-parameter"; then
+  pass "present parameters: rc=0 and no warning printed"
+else
+  fail "expected rc=0 and no warning; rc=$gm_rc output=$gm_out"
+fi
+gm_missing_read=""
+for gm_name in "$GM_ENFORCE" "$GM_EFFECTIVE_AT" "$GM_LIVE"; do
+  grep -q "ssm get-parameter --name $gm_name " "$TMP_DIR/aws-call-log" || gm_missing_read="$gm_missing_read $gm_name"
+done
+if [ -z "$gm_missing_read" ]; then
+  pass "get-parameter called on enforce, effective_at and live-membership"
+else
+  fail "no get-parameter for:$gm_missing_read; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+if [ ! -f "$TMP_DIR/put-called" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+  pass "exactly three aws calls and put-parameter never called"
+else
+  fail "expected three read-only aws calls; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+
+section "governance mode parameters: enforce absent -> names it, says strict, prints the restore command, rc=0"
+make_governance_mode_fake_aws
+export FAKE_GM_ABSENT="$GM_ENFORCE"
+set +e
+gm_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+gm_rc=$?
+set -e 2>/dev/null || true
+gm_plain=$(echo "$gm_out" | strip_ansi)
+if [ $gm_rc -eq 0 ]; then
+  pass "absent parameter does not fail the deploy (rc=0)"
+else
+  fail "expected rc=0 for an absent parameter; rc=$gm_rc"
+fi
+if echo "$gm_plain" | grep -q "$GM_ENFORCE" && echo "$gm_plain" | grep -qi "strict"; then
+  pass "warning names the enforce parameter and says gates fall back to strict"
+else
+  fail "warning missing parameter name or strict note: $gm_plain"
+fi
+if echo "$gm_plain" | grep -qF -- "aws ssm put-parameter --name $GM_ENFORCE --type String --value <value recorded before the deploy> --region us-east-1"; then
+  pass "warning prints the put-parameter command with the recorded-value placeholder"
+else
+  fail "exact put-parameter command not printed: $gm_plain"
+fi
+if echo "$gm_plain" | grep -qi "create-only seed"; then
+  pass "warning explains the first-deploy migration (managed copy deleted after the seed skipped)"
+else
+  fail "migration caveat not explained: $gm_plain"
+fi
+if ! echo "$gm_plain" | grep -q "$GM_EFFECTIVE_AT\b.*MISSING\|$GM_LIVE\b.*MISSING"; then
+  pass "the present parameters are not reported missing"
+else
+  fail "present parameters reported missing: $gm_plain"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter is never run automatically"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "governance mode parameters: effective_at and live-membership absent -> each is named with its consequence"
+make_governance_mode_fake_aws
+export FAKE_GM_ABSENT="$GM_EFFECTIVE_AT $GM_LIVE"
+set +e
+gm_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+gm_rc=$?
+set -e 2>/dev/null || true
+gm_plain=$(echo "$gm_out" | strip_ansi)
+if [ $gm_rc -eq 0 ] && echo "$gm_plain" | grep -q "$GM_EFFECTIVE_AT" && echo "$gm_plain" | grep -qi "grandfather"; then
+  pass "effective_at warning names the parameter and the grandfathering effect"
+else
+  fail "effective_at warning incomplete; rc=$gm_rc output=$gm_plain"
+fi
+if echo "$gm_plain" | grep -qF -- "aws ssm put-parameter --name $GM_LIVE --type String --value shadow --region us-east-1"; then
+  pass "live-membership warning prints the shadow restore command"
+else
+  fail "live-membership restore command not printed: $gm_plain"
+fi
+if ! echo "$gm_plain" | grep -q "$GM_ENFORCE.*MISSING"; then
+  pass "the enforce parameter, which is present, is not reported missing"
+else
+  fail "present enforce parameter reported missing: $gm_plain"
+fi
+
+section "governance mode parameters: --profile is carried into the reads and the printed command"
+make_governance_mode_fake_aws
+export FAKE_GM_ABSENT="$GM_ENFORCE"
+set +e
+gm_out=$(AWS_PROFILE="citadel-test" PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+set -e 2>/dev/null || true
+if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 3 ] && echo "$gm_out" | strip_ansi | grep -qF -- "--region us-east-1 --profile citadel-test"; then
+  pass "profile used for all three reads and shown in the printed command"
+else
+  fail "profile not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null) output: $gm_out"
+fi
+
+section "governance mode parameters: unreadable (AccessDenied) -> cannot-verify warning, no put command, rc=0"
+make_governance_mode_fake_aws
+export FAKE_GM_DENIED="$GM_ENFORCE"
+unset FAKE_GM_ABSENT
+set +e
+gm_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+gm_rc=$?
+set -e 2>/dev/null || true
+gm_plain=$(echo "$gm_out" | strip_ansi)
+if [ $gm_rc -eq 0 ] && echo "$gm_plain" | grep -qi "could not verify" && ! echo "$gm_plain" | grep -q "put-parameter"; then
+  pass "AccessDenied: warns that it could not verify, prints no put command, rc=0"
+else
+  fail "expected cannot-verify warning without put command; rc=$gm_rc output=$gm_plain"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called on AccessDenied"
+else
+  fail "put-parameter was called on AccessDenied"
+fi
+unset FAKE_GM_ABSENT FAKE_GM_DENIED
+
+section "governance mode parameters: main flow runs the check in the same all|backend post-deploy block as the role gate"
+gm_call_line=$(grep -n '^  warn_if_governance_mode_parameters_missing$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$gm_call_line" ] && [ -n "$rg_call_line" ] && [ "$gm_call_line" -gt "$rg_call_line" ] && [ "$((gm_call_line - rg_call_line))" -le 2 ]; then
+  pass "call follows the role gate check inside its all|backend guard (line $gm_call_line)"
+else
+  fail "check not called next to the role gate check; role gate=$rg_call_line governance=$gm_call_line"
+fi
+
+########################################
 # CIT-561: post-deploy smoke
 ########################################
 # Fakes: `aws cloudformation describe-stacks` answers the three backend stack

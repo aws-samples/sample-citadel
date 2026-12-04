@@ -17,9 +17,9 @@ import type { Construct } from "constructs";
  *     `setGovernanceMode` after the WouldBlock soak (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md,
  *     "Go-live checklist for a production-like environment").
  *
- * The seed is only the value a new environment starts with. Until CIT-558 moves
- * the parameter to a create-only seed, a redeploy resets the parameter to the
- * template value, so an operator's `strict` is not yet durable.
+ * The seed is only the value a new environment starts with. The parameter is a
+ * create-only seed (CIT-558, lib/create-only-ssm-seed.ts): a redeploy never
+ * rewrites an existing value, so an operator's `strict` survives it.
  *
  * Overrides, environment variable first, then CDK context:
  *

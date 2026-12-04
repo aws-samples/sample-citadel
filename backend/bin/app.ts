@@ -632,10 +632,17 @@ if (app.node.tryGetContext("nag") !== "false") {
       backendStack,
       `/${backendStack.stackName}/LogRetentionaae0aa3c5b4d4f87b02d85b201efdd8a`,
     ],
-    // Singleton Lambda behind AwsCustomResource (RoleGateModeSeed).
+    // Singleton Lambda behind AwsCustomResource (RoleGateModeSeed,
+    // LiveMembershipModeSeed).
     [
       backendStack,
       `/${backendStack.stackName}/AWS679f53fac002430cb0da5b7982bd2287`,
+    ],
+    // Singleton Lambda behind AwsCustomResource (GovernanceEnforceSeed,
+    // GovernanceEffectiveAtSeed; CIT-558).
+    [
+      governanceStack,
+      `/${governanceStack.stackName}/AWS679f53fac002430cb0da5b7982bd2287`,
     ],
     [
       servicesStack,
