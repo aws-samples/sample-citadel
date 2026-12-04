@@ -21,7 +21,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-import retry
+from retry import __doc__ as retry_module_doc
 from retry import (
     MAX_BACKOFF_SECONDS_PLATFORM_CAP,
     MAX_RETRIES_PLATFORM_CAP,
@@ -167,6 +167,6 @@ class TestBackoffDelaySeconds:
 
 
 def test_module_documents_the_caps():
-    doc = retry.__doc__ or ''
+    doc = retry_module_doc or ''
     assert 'MAX_RETRIES_PLATFORM_CAP' in doc
     assert 'MAX_BACKOFF_SECONDS_PLATFORM_CAP' in doc
