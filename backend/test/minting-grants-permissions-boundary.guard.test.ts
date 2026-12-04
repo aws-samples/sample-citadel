@@ -434,7 +434,7 @@ describe("CIT-557 no CDK source holds a raw role-minting grant", () => {
         "iam:Put*",
         "iam:Attach*",
       ])
-        .map((a) => a.replace(/[*]/g, "\\*"))
+        .map((a) => a.replace(/[\\*]/g, "\\$&"))
         .join("|")})["'\`]`,
     );
     for (const file of sources(libDir)) {
