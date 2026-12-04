@@ -495,7 +495,7 @@ jobs:
   # green (CIT-559). The job has no `if:` and no `needs:`, so it always runs;
   # require the "Scripts" check in branch protection (a repository setting).
   # scripts/__tests__/ci-runs-script-suites.test.js fails when a suite in that
-  # directory is not run here, and lists the one suite that is not yet.
+  # directory is not run here.
   scripts:
     name: Scripts
     runs-on: ubuntu-latest
@@ -525,6 +525,9 @@ jobs:
         run: |
           pip install -r arbiter/requirements-dev.txt
           python -m pytest scripts/__tests__/test_audit_missing_required_permissions.py -v --tb=short
+
+      - name: Allowlist expiry script tests
+        run: bash scripts/__tests__/check-allowlist-expiry.test.sh
 
   # ── Security scanning ──
   security:
