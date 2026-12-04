@@ -74,6 +74,58 @@ function tcpCheckPinned(
   });
 }
 
+interface ExternalAuth {
+  method: AuthenticationMethod;
+  fields: string[];
+  requiredConfig: string[];
+}
+
+const HOST_PORT_BASIC_AUTH: ExternalAuth = {
+  method: AuthenticationMethod.BASIC_AUTH,
+  fields: ["username", "password"],
+  requiredConfig: ["host", "port"],
+};
+
+/**
+ * Credential auth and required config per external kind (CIT-593). The fields
+ * are the keys the create wizard routes into the credentials bag, and the
+ * required config names are the ones `testConnection` reads.
+ */
+const EXTERNAL_AUTH: Record<string, ExternalAuth> = {
+  postgresql: HOST_PORT_BASIC_AUTH,
+  mysql: HOST_PORT_BASIC_AUTH,
+  elasticsearch: HOST_PORT_BASIC_AUTH,
+  redis: HOST_PORT_BASIC_AUTH,
+  mongodb: {
+    method: AuthenticationMethod.CONFIGURABLE,
+    fields: ["connectionString"],
+    requiredConfig: [],
+  },
+  api: {
+    method: AuthenticationMethod.API_KEY,
+    fields: ["apiKey"],
+    requiredConfig: ["baseUrl"],
+  },
+};
+
+/** A kind with no entry has no `testConnection` branch and takes no credentials. */
+const UNSUPPORTED_KIND_AUTH: ExternalAuth = {
+  method: AuthenticationMethod.IAM_ROLE,
+  fields: [],
+  requiredConfig: [],
+};
+
+/**
+ * External stores have no AWS resource, so the adapter holds no IAM grants and
+ * no scoped role is minted for it. It authenticates with credentials that the
+ * resolver stores in Secrets Manager
+ * (`/citadel/datastores/{orgId}/external_{kind}-{id}`) when the data store is
+ * created and reads back from the stored secretArn on later calls and from the
+ * health monitor. A method other than IAM_ROLE is what makes the resolver's
+ * dispatchCreds pass those stored credentials to the adapter; under IAM_ROLE
+ * it passes only platform-vended scoped credentials, which this adapter never
+ * has (CIT-593, as CIT-572 did for Snowflake and Databricks).
+ */
 export class ExternalDatabaseAdapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
   readonly spec: ConnectorSpec;
@@ -82,16 +134,23 @@ export class ExternalDatabaseAdapter implements ConnectorAdapter {
   _dnsLookup?: DnsLookupFn;
 
   constructor(private kind: string) {
+    const auth = EXTERNAL_AUTH[kind] ?? UNSUPPORTED_KIND_AUTH;
     this.spec = {
       type: `EXTERNAL_${kind.toUpperCase()}`,
       provider: "External",
       category: "datastore",
       authentication: {
-        method: AuthenticationMethod.IAM_ROLE,
-        fields: [],
-        secretStructure: {},
+        method: auth.method,
+        fields: [...auth.fields],
+        secretStructure: Object.fromEntries(
+          auth.fields.map((f) => [f, "string"]),
+        ),
       },
-      configuration: { required: [], optional: [], ssmParameters: [] },
+      configuration: {
+        required: [...auth.requiredConfig],
+        optional: [],
+        ssmParameters: [],
+      },
     };
   }
 

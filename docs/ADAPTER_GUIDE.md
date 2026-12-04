@@ -297,7 +297,7 @@ If the health monitor needs to check this datastore type, ensure the health moni
 
 ### Credential-backed datastores (external SaaS stores)
 
-A datastore that lives outside AWS (Snowflake and Databricks today) has no AWS resource to scope an IAM role to. Do not declare `IAM_ROLE` for it. `dispatchCreds()` in `backend/src/lambda/datastore-resolver.ts` hands an `IAM_ROLE` adapter only the platform-vended scoped credentials and never anything the caller supplied. An adapter with empty `requiredPolicies()` is vended none, so it would receive `undefined` and fail on every call. Declare the credentials the store needs instead:
+A datastore that lives outside AWS (Snowflake, Databricks and the `EXTERNAL_*` types today) has no AWS resource to scope an IAM role to. Do not declare `IAM_ROLE` for it. `dispatchCreds()` in `backend/src/lambda/datastore-resolver.ts` hands an `IAM_ROLE` adapter only the platform-vended scoped credentials and never anything the caller supplied. An adapter with empty `requiredPolicies()` is vended none, so it would receive `undefined` and fail on every call. Declare the credentials the store needs instead:
 
 ```typescript
 authentication: {
