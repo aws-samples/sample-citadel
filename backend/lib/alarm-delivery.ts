@@ -4,7 +4,6 @@ import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import * as kms from "aws-cdk-lib/aws-kms";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as chatbot from "aws-cdk-lib/aws-chatbot";
-import { NagSuppressions } from "./nag-suppressions-compat";
 
 /**
  * Configurable alarm-delivery destination for Citadel's SNS alarm topics.
@@ -477,30 +476,10 @@ export function attachAlarmDelivery(
     if (t.encryptionKey) {
       t.encryptionKey.grantDecrypt(cfg.grantPrincipal);
     }
-    // The Chatbot L2 auto-creates a scoped role/policy (CloudWatch read +
-    // notifications-only). cdk-nag flags the managed-policy/DefaultPolicy
-    // wildcards the construct owns; suppress narrowly on the construct we
-    // just created rather than widening any stack-level suppression.
-    NagSuppressions.addResourceSuppressions(
-      cfg,
-      [
-        {
-          id: "AwsSolutions-IAM4",
-          reason:
-            "AWS Chatbot SlackChannelConfiguration L2 attaches the " +
-            "AWS-managed read-only CloudWatch policy for notification " +
-            "rendering; construct-owned, not application-controlled.",
-        },
-        {
-          id: "AwsSolutions-IAM5",
-          reason:
-            "AWS Chatbot SlackChannelConfiguration L2 role uses the " +
-            "AWS-documented notifications/CloudWatch read wildcards; " +
-            "construct-owned, cannot be narrowed without breaking Chatbot.",
-        },
-      ],
-      true,
-    );
+    // The Chatbot L2 role carries no managed policy and no wildcard grant, so
+    // cdk-nag raises no IAM4 or IAM5 finding for it and nothing is suppressed
+    // here (CIT-571: the blanket IAM4/IAM5 suppressions that used to sit here
+    // were removed; test/alarm-delivery-nag.test.ts pins that none is needed).
   }
 }
 

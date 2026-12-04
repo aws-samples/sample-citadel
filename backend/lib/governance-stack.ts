@@ -404,6 +404,9 @@ exports.handler = async (event) => {
           reason:
             "AWS Lambda basic-execution managed policy is required for CloudWatch Logs; " +
             "scoped role also carries least-privilege SSM permissions on the two governance parameters only.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
         {
           id: "AwsSolutions-L1",
@@ -421,10 +424,16 @@ exports.handler = async (event) => {
         {
           id: "AwsSolutions-IAM4",
           reason: "CDK Provider framework internal role — upstream managed.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
         {
           id: "AwsSolutions-IAM5",
-          reason: "CDK Provider framework internal role — upstream managed.",
+          reason:
+            "CDK Provider framework internal role — upstream managed. Its only " +
+            "wildcard is lambda:InvokeFunction on the on-event handler's version/alias suffix (:*).",
+          appliesTo: [{ regex: "/^Resource::<.+\\.Arn>:\\*$/g" }],
         },
         {
           id: "AwsSolutions-L1",
@@ -766,6 +775,9 @@ exports.handler = async (event) => {
             "AWS Lambda basic-execution managed policy is required for CloudWatch Logs. " +
             "The relay also has a field-scoped appsync:GraphQL grant on the single " +
             "publishGovernanceEvent mutation — no API-wide permissions.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
       ],
       true,
