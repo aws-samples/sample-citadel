@@ -7,7 +7,6 @@ import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as events from "aws-cdk-lib/aws-events";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
-import * as wafv2 from "aws-cdk-lib/aws-wafv2";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import * as fs from "fs";
 import * as path from "path";
@@ -27,6 +26,14 @@ interface FrontendStackProps extends cdk.StackProps {
   environment: string;
   /** Cost query HttpApi endpoint from TelemetryStack (pass 2) — rides the existing aws-exports.json deployment as `aws_cost_api_url`. */
   costApiUrl: string;
+  /**
+   * ARN of the CLOUDFRONT-scoped web ACL owned by EdgeStack (us-east-1)
+   * (CIT-570). Required, so a distribution cannot ship unprotected by
+   * omission. When this stack is not in us-east-1, both stacks must set
+   * `crossRegionReferences: true`; the ARN then arrives through an
+   * SSM-backed cross-region export.
+   */
+  webAclArn: string;
 }
 
 export class FrontendStack extends cdk.Stack {
@@ -62,56 +69,6 @@ export class FrontendStack extends cdk.Stack {
     // Create OAI
     const oai = new cloudfront.OriginAccessIdentity(this, "OAI");
     this.bucket.grantRead(oai);
-
-    // WAF WebACL for CloudFront (S-16 fix)
-    // CloudFront-scoped WAF WebACLs can only be created in us-east-1
-    let webAclArn: string | undefined;
-    if (this.region === "us-east-1") {
-      const webAcl = new wafv2.CfnWebACL(this, "CloudFrontWebAcl", {
-        defaultAction: { allow: {} },
-        scope: "CLOUDFRONT",
-        visibilityConfig: {
-          cloudWatchMetricsEnabled: true,
-          metricName: "CitadelWebAcl",
-          sampledRequestsEnabled: true,
-        },
-        rules: [
-          {
-            name: "AWSManagedRulesCommonRuleSet",
-            priority: 1,
-            overrideAction: { none: {} },
-            statement: {
-              managedRuleGroupStatement: {
-                vendorName: "AWS",
-                name: "AWSManagedRulesCommonRuleSet",
-              },
-            },
-            visibilityConfig: {
-              cloudWatchMetricsEnabled: true,
-              metricName: "CommonRuleSet",
-              sampledRequestsEnabled: true,
-            },
-          },
-          {
-            name: "RateLimitRule",
-            priority: 2,
-            action: { block: {} },
-            statement: {
-              rateBasedStatement: {
-                limit: 2000,
-                aggregateKeyType: "IP",
-              },
-            },
-            visibilityConfig: {
-              cloudWatchMetricsEnabled: true,
-              metricName: "RateLimitRule",
-              sampledRequestsEnabled: true,
-            },
-          },
-        ],
-      });
-      webAclArn = webAcl.attrArn;
-    }
 
     // CloudFront distribution using L1 construct
     const cloudFrontLogsBucket = new s3.Bucket(this, "CloudFrontLogsBucket", {
@@ -263,7 +220,7 @@ export class FrontendStack extends cdk.Stack {
             cloudFrontDefaultCertificate: true,
             minimumProtocolVersion: "TLSv1.2_2021",
           },
-          webAclId: webAclArn,
+          webAclId: props.webAclArn,
           origins: [
             {
               id: "s3-origin",
