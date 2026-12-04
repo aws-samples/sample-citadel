@@ -47,13 +47,26 @@ const FRAMEWORK_LAMBDA_MARKERS = [
   "CustomCDKBucketDeployment",
   "BucketNotificationsHandler",
   "AWS679f53fac002430cb0da5b7982bd2287",
+  // CDK crossRegionReferences providers (CIT-570): the frontend stack reads
+  // the edge stack's web ACL ARN through the Reader; the edge stack holds the
+  // Writer.
+  "CustomCrossRegionExportReader",
+  "CustomCrossRegionExportWriter",
 ];
 
 function isFrameworkLambda(logicalId: string): boolean {
   return FRAMEWORK_LAMBDA_MARKERS.some((marker) => logicalId.includes(marker));
 }
 
-function loadTemplate(stackShortName: string): any | null {
+interface CfnResource {
+  Type: string;
+  Properties?: { TracingConfig?: { Mode?: string } };
+}
+interface CfnTemplate {
+  Resources: Record<string, CfnResource>;
+}
+
+function loadTemplate(stackShortName: string): CfnTemplate | null {
   const templatePath = path.join(
     CDK_OUT,
     `citadel-${stackShortName}-${ENV}.template.json`,
@@ -61,7 +74,7 @@ function loadTemplate(stackShortName: string): any | null {
   if (!fs.existsSync(templatePath)) {
     return null;
   }
-  return JSON.parse(fs.readFileSync(templatePath, "utf-8"));
+  return JSON.parse(fs.readFileSync(templatePath, "utf-8")) as CfnTemplate;
 }
 
 const allTemplatesPresent = IN_SCOPE_STACKS.every(
@@ -79,11 +92,11 @@ describe("tracing foundation — Aspect stack coverage (orchestrator scope amend
   test.each(IN_SCOPE_STACKS)(
     "citadel-%s-<env> — every application Lambda has TracingConfig Mode=Active",
     (stackShortName) => {
-      const template = loadTemplate(stackShortName);
+      const template = loadTemplate(stackShortName)!;
       const lambdaEntries = Object.entries(template.Resources).filter(
-        ([id, r]: [string, any]) =>
+        ([id, r]) =>
           r.Type === "AWS::Lambda::Function" && !isFrameworkLambda(id),
-      ) as Array<[string, any]>;
+      );
 
       // A stack with zero application Lambdas would make this assertion
       // vacuously true and mask a wiring mistake (e.g. Aspect never
@@ -103,8 +116,8 @@ describe("tracing foundation — Aspect stack coverage (orchestrator scope amend
       return; // frontend synth is not required for this suite to be meaningful
     }
     const allLambdaEntries = Object.entries(template.Resources).filter(
-      ([, r]: [string, any]) => r.Type === "AWS::Lambda::Function",
-    ) as Array<[string, any]>;
+      ([, r]) => r.Type === "AWS::Lambda::Function",
+    );
     const appLambdaEntries = allLambdaEntries.filter(
       ([id]) => !isFrameworkLambda(id),
     );
@@ -118,7 +131,7 @@ describe("tracing foundation — Aspect stack coverage (orchestrator scope amend
     // Aspect ran here" from "traced because of a pre-existing direct
     // Tracing.ACTIVE unrelated to this Aspect."
     const tracedCount = allLambdaEntries.filter(
-      ([, r]: [string, any]) => r.Properties?.TracingConfig?.Mode === "Active",
+      ([, r]) => r.Properties?.TracingConfig?.Mode === "Active",
     ).length;
 
     expect(appLambdaEntries.length).toBe(1);
