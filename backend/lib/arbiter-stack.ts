@@ -21,7 +21,12 @@ import { PythonFunction } from "@aws-cdk/aws-lambda-python-alpha";
 import { PolicyStatement, Effect } from "aws-cdk-lib/aws-iam";
 import { Queue } from "aws-cdk-lib/aws-sqs";
 import { SqsEventSource } from "aws-cdk-lib/aws-lambda-event-sources";
-import { BlockPublicAccess, Bucket } from "aws-cdk-lib/aws-s3";
+import {
+  BlockPublicAccess,
+  Bucket,
+  ObjectLockRetention,
+} from "aws-cdk-lib/aws-s3";
+import { resolveLedgerExportConfig } from "./ledger-export-config";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
@@ -291,6 +296,13 @@ const ORG_ENFORCEMENT_READ_ATTRIBUTES = [
 ] as const;
 
 interface ArbiterStackProps extends cdk.StackProps {
+  /**
+   * Shared server-access-logs bucket from BackendStack. The ledger archive
+   * bucket logs to it under `ledger-export/` when given; without it (unit
+   * tests that build the stack alone) the AwsSolutions-S1 finding is
+   * suppressed with a reason instead.
+   */
+  accessLogsBucket?: Bucket;
   agentEventBus: events.EventBus;
   agentConfigTable: dynamodb.Table;
   codeBucket: Bucket;
@@ -504,6 +516,11 @@ export class ArbiterStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // CIT-563: tracking rows are stamped with `ttl` (createdAt + 7 days) by
+      // the supervisor (create_workflow_tracking_record). Without it a row
+      // whose worker message dead-lettered stayed here for ever. Rows written
+      // before this change have no `ttl` and are not aged by it.
+      timeToLiveAttribute: "ttl",
     });
 
     // Shared layer for arbiter root packages so all arbiter PythonFunctions
@@ -922,7 +939,7 @@ export class ArbiterStack extends cdk.Stack {
     venderModelCatalogTable.grantReadData(credentialVenderLambda);
 
     // Tool-call idempotency ledger (PR1). Org-scoped, TTL'd operational
-    // dedupe table — NOT an audit artifact (distinct from the 90-day
+    // dedupe table — NOT an audit artifact (distinct from the 365-day
     // governance ledger). PK = orgId#executionId, SK =
     // nodeId#callIndex#toolName#argsHash. TTL (attribute `ttl`) is 48h,
     // derived server-side at write time by the worker; it exists to bound
@@ -2245,6 +2262,9 @@ export class ArbiterStack extends cdk.Stack {
             "d36fbbf7, same precedent as governance-stack.ts's " +
             "grantEvalArtifactAccess). The wildcard absorbs only " +
             "CloudFormation's own random bucket-name suffix.",
+          appliesTo: [
+            `Resource::${evalJudgeReplayBucketArnPattern}/eval-runs/*`,
+          ],
         },
       ],
       true,
@@ -2762,6 +2782,159 @@ export class ArbiterStack extends cdk.Stack {
       operationalAlarms.push(workflowTimeoutWatchdogErrorAlarm);
     }
 
+    // --- Supervisor watchdog (CIT-563) ---
+    // A worker message that dead-letters, or a task.completion that never
+    // arrives, leaves a WORKER_STATE_TABLE tracking row open for ever and the
+    // orchestration never answers its caller. An orchestration parked
+    // `awaiting_approval` (APPROVAL_GATE_ENABLED=true) has no expiry either:
+    // the approval-timeout watchdog only scans the executions table. This
+    // scheduled sweep (arbiter/supervisorWatchdog/index.py) fails both kinds
+    // after a bounded wait, tells the caller through a failed task.response,
+    // and emits Citadel/Arbiter StalledOrchestrations for the alarm below.
+    // Resuming a parked orchestration stays CIT-032.
+    //
+    // Least privilege, per call the code makes:
+    //   * worker-state table: Scan (find stale open rows) and DeleteItem
+    //     (drop a row once its orchestration is failed or gone). Never
+    //     PutItem/UpdateItem: the watchdog cannot mark a node complete.
+    //   * orchestration table: GetItem, Scan (parked rows), UpdateItem (the
+    //     conditional status flip).
+    //   * PutEvents on the shared bus (the failed task.response).
+    //   * PutMetricData restricted by condition to Citadel/Arbiter.
+    const supervisorStallTimeoutSeconds = "3600";
+    const supervisorWatchdogFunction = new lambda.Function(
+      this,
+      "OrchestrationWatchdogFunction",
+      {
+        runtime: PYTHON_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "index.handler",
+        code: lambda.Code.fromAsset(
+          path.join(ARBITER_ROOT, "supervisorWatchdog"),
+          { exclude: [...PYTHON_ASSET_EXCLUDES] },
+        ),
+        // `common` (tracing, pagination, reserved tracking keys) comes from
+        // the shared layer, like the other asset-based arbiter Lambdas.
+        layers: [catalogLayer],
+        timeout: cdk.Duration.minutes(2),
+        memorySize: 256,
+        environment: {
+          // Named WATCHDOG_* (not WORKER_STATE_TABLE / ORCHESTRATION_TABLE) on
+          // purpose: several arbiter-stack tests identify the Supervisor
+          // function by that env pair, which is Supervisor-only.
+          WATCHDOG_TRACKING_TABLE: workerStateTable.tableName,
+          WATCHDOG_ORCHESTRATION_TABLE: this.orchestrationTable.tableName,
+          EVENT_BUS_NAME: props.agentEventBus.eventBusName,
+          // An open tracking row older than this fails its orchestration.
+          // Above the 900 s worker ceiling plus SQS retries, far below the
+          // 7 day row TTL.
+          SUPERVISOR_STALL_TIMEOUT_SECONDS: supervisorStallTimeoutSeconds,
+          // Fallback expiry for a parked approval request with no expiresAt;
+          // same value and precedence as the approval-timeout watchdog.
+          APPROVAL_TIMEOUT_SECONDS: resolvedApprovalTimeoutSeconds,
+        },
+        deadLetterQueueEnabled: true,
+        deadLetterQueue: arbiterAsyncDlq,
+      },
+    );
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan", "dynamodb:DeleteItem"],
+        resources: [workerStateTable.tableArn],
+      }),
+    );
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
+        resources: [this.orchestrationTable.tableArn],
+      }),
+    );
+    props.agentEventBus.grantPutEventsTo(supervisorWatchdogFunction);
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Arbiter" },
+        },
+      }),
+    );
+    NagSuppressions.addResourceSuppressions(
+      supervisorWatchdogFunction.role!,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "cloudwatch:PutMetricData has no resource-level scoping, so " +
+            "Resource must be *; the statement is narrowed by a " +
+            "cloudwatch:namespace StringEquals condition to Citadel/Arbiter, " +
+            "the only namespace the supervisor watchdog writes.",
+          appliesTo: ["Resource::*"],
+        },
+      ],
+      true,
+    );
+
+    new events.Rule(this, "SupervisorWatchdogSchedule", {
+      ruleName: `citadel-supervisor-watchdog-${props.environment}`,
+      description:
+        "Periodically fails orchestrations whose worker result never arrived and parked approvals that expired.",
+      schedule: events.Schedule.rate(cdk.Duration.minutes(5)),
+      targets: [new targets.LambdaFunction(supervisorWatchdogFunction)],
+    });
+
+    // Page on any orchestration the watchdog had to fail. Sum >= 1 over 5
+    // minutes, missing data NOT_BREACHING (the sweep emits 0 on a quiet run).
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "StalledOrchestrationsAlarm", {
+        alarmName: `citadel-stalled-orchestrations-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Arbiter",
+          metricName: "StalledOrchestrations",
+          dimensionsMap: { Component: "SupervisorWatchdog" },
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The supervisor watchdog failed at least one orchestration whose " +
+            "worker result never arrived (dead-lettered worker message or " +
+            "lost task.completion) or whose approval request expired. The " +
+            "caller was sent a failed task.response.",
+          "citadel-stalled-orchestrations",
+        ),
+      }),
+    );
+
+    // One failed sweep means stale rows are not being reaped (and a per-row
+    // error is re-raised at the end of the sweep), so threshold 1 like the
+    // workflow timeout watchdog's error alarm.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "SupervisorWatchdogErrorAlarm", {
+        alarmName: `citadel-supervisor-watchdog-errors-${props.environment}`,
+        metric: supervisorWatchdogFunction.metricErrors({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Supervisor watchdog Lambda errored; stuck orchestrations are not " +
+            "being failed",
+          "citadel-supervisor-watchdog-errors",
+        ),
+      }),
+    );
+
     // O-03: Enable X-Ray active tracing on all Lambda functions
     // O-02: Add Powertools structured logging env vars
     this.node.findAll().forEach((child) => {
@@ -3184,7 +3357,7 @@ export class ArbiterStack extends cdk.Stack {
     // append-only ledger. All five carry DeletionProtection and
     // RemovalPolicy.RETAIN so the corpus AND the accountability ledger
     // survive stack deletion / divergent-branch reconciliation (findings
-    // 7f42ae86, 9c92a738). The ledger additionally keeps a 90-day TTL
+    // 7f42ae86, 9c92a738). The ledger additionally keeps a 365-day TTL (CIT-569)
     // (`ttl` attr): deletionProtection guards the TABLE while the TTL still
     // expires individual rows, so operational self-cleaning is unchanged —
     // only silent whole-table teardown is now blocked.
@@ -3301,7 +3474,7 @@ export class ArbiterStack extends cdk.Stack {
         // is an accountability/audit store. RETAIN + deletionProtection so a
         // divergent-branch deploy cannot silently DELETE the table (finding
         // 9c92a738's DELETE_COMPLETE path). The `ttl` attribute still expires
-        // individual rows on its 90-day schedule — deletionProtection guards
+        // individual rows on its 365-day schedule (CIT-569; the ledger export keeps a copy beyond it) — deletionProtection guards
         // the TABLE, not the rows — so operational self-cleaning is unchanged;
         // only whole-table teardown-by-reconcile is now blocked. Tradeoff:
         // orphaned-table-on-re-add (AlreadyExists) recovery in docs/DEPLOYMENT.md.
@@ -3322,6 +3495,256 @@ export class ArbiterStack extends cdk.Stack {
       },
     );
     const governanceLedgerTable = this.governanceLedgerTable;
+
+    // ============================================================
+    // Governance ledger export (CIT-569)
+    // ============================================================
+    // Ledger rows expire through the table's `ttl` after 365 days
+    // (arbiter/governance/retention.py). A regulated tenant needs the audit
+    // trail for longer, so a scheduled Lambda copies every inserted row to a
+    // KMS-encrypted, versioned, Object Lock bucket with DynamoDB's own
+    // point-in-time export (arbiter/ledgerExport/index.py): no read capacity,
+    // no table scan. The table has PITR on; the export reads from it.
+    //
+    // Lock mode and retention come from LEDGER_EXPORT_LOCK_MODE (governance |
+    // compliance, default governance) and LEDGER_EXPORT_RETENTION_DAYS
+    // (default 2555, seven years); an invalid value fails the synth. Compliance
+    // mode cannot be undone by anyone for the whole retention period, so it is
+    // an explicit owner decision for production (lib/ledger-export-config.ts).
+    const ledgerExportConfig = resolveLedgerExportConfig();
+    const ledgerExportKey = new kms.Key(this, "LedgerExportKey", {
+      description: "Citadel governance ledger export bucket encryption key",
+      enableKeyRotation: true,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      alias: `alias/citadel-ledger-export-${props.environment}`,
+    });
+    const ledgerExportRetention = cdk.Duration.days(
+      ledgerExportConfig.retentionDays,
+    );
+    const ledgerExportBucket = new Bucket(this, "LedgerExportBucket", {
+      bucketName: `citadel-ledger-export-${props.environment}-${this.account}-${this.region}`,
+      encryption: cdk.aws_s3.BucketEncryption.KMS,
+      encryptionKey: ledgerExportKey,
+      bucketKeyEnabled: true,
+      blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
+      enforceSSL: true,
+      versioned: true,
+      objectLockEnabled: true,
+      objectLockDefaultRetention:
+        ledgerExportConfig.lockMode === "compliance"
+          ? ObjectLockRetention.compliance(ledgerExportRetention)
+          : ObjectLockRetention.governance(ledgerExportRetention),
+      // An audit archive: never torn down with the stack.
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      ...(props.accessLogsBucket && {
+        serverAccessLogsBucket: props.accessLogsBucket,
+        serverAccessLogsPrefix: "ledger-export/",
+      }),
+      lifecycleRules: [
+        {
+          id: "ledger-export-after-lock",
+          enabled: true,
+          // Objects cannot be removed before their lock expires; once it has,
+          // lifecycle clears them (and the old versions) so storage is bounded.
+          expiration: cdk.Duration.days(ledgerExportConfig.retentionDays + 30),
+          noncurrentVersionExpiration: cdk.Duration.days(
+            ledgerExportConfig.retentionDays + 30,
+          ),
+        },
+      ],
+    });
+    // Deny any PutObject that is not SSE-KMS, or that uses another key.
+    ledgerExportBucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        principals: [new iam.AnyPrincipal()],
+        actions: ["s3:PutObject"],
+        resources: [ledgerExportBucket.arnForObjects("*")],
+        conditions: {
+          StringNotEquals: { "s3:x-amz-server-side-encryption": "aws:kms" },
+        },
+      }),
+    );
+    ledgerExportBucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        principals: [new iam.AnyPrincipal()],
+        actions: ["s3:PutObject"],
+        resources: [ledgerExportBucket.arnForObjects("*")],
+        conditions: {
+          StringNotEqualsIfExists: {
+            "s3:x-amz-server-side-encryption-aws-kms-key-id":
+              ledgerExportKey.keyArn,
+          },
+        },
+      }),
+    );
+    if (!props.accessLogsBucket) {
+      NagSuppressions.addResourceSuppressions(ledgerExportBucket, [
+        {
+          id: "AwsSolutions-S1",
+          reason:
+            "No shared access-logs bucket was passed to this stack (unit-test " +
+            "construction); the deployed stack receives BackendStack's access-logs " +
+            "bucket from bin/app.ts and logs under ledger-export/.",
+        },
+      ]);
+    }
+
+    const ledgerExportStateParamName = `/citadel/${props.environment}/ledger-export/state`;
+    const ledgerExportFunction = new lambda.Function(
+      this,
+      "LedgerExportFunction",
+      {
+        runtime: PYTHON_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "index.handler",
+        code: lambda.Code.fromAsset(path.join(ARBITER_ROOT, "ledgerExport"), {
+          exclude: [...PYTHON_ASSET_EXCLUDES],
+        }),
+        // `common.tracing` comes from the shared layer.
+        layers: [catalogLayer],
+        timeout: cdk.Duration.minutes(2),
+        memorySize: 256,
+        environment: {
+          LEDGER_TABLE_ARN: governanceLedgerTable.tableArn,
+          LEDGER_EXPORT_BUCKET: ledgerExportBucket.bucketName,
+          LEDGER_EXPORT_PREFIX: `ledger/${props.environment}/`,
+          LEDGER_EXPORT_KMS_KEY_ARN: ledgerExportKey.keyArn,
+          LEDGER_EXPORT_STATE_PARAM: ledgerExportStateParamName,
+        },
+        deadLetterQueueEnabled: true,
+        deadLetterQueue: arbiterAsyncDlq,
+      },
+    );
+    // Least privilege, per call the code makes: start an export of the ledger
+    // table and describe exports of it; read/write the one state parameter;
+    // put objects into the archive bucket (the caller's rights are what
+    // DynamoDB uses to write the export) and use its key; emit the metric.
+    // No PutItem, no Scan, no DeleteObject, no BypassGovernanceRetention.
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:ExportTableToPointInTime"],
+        resources: [governanceLedgerTable.tableArn],
+      }),
+    );
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:DescribeExport"],
+        resources: [`${governanceLedgerTable.tableArn}/export/*`],
+      }),
+    );
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter", "ssm:PutParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${ledgerExportStateParamName}`,
+        ],
+      }),
+    );
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:PutObject", "s3:AbortMultipartUpload"],
+        resources: [ledgerExportBucket.arnForObjects("*")],
+      }),
+    );
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"],
+        resources: [ledgerExportKey.keyArn],
+      }),
+    );
+    ledgerExportFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/Arbiter" },
+        },
+      }),
+    );
+    NagSuppressions.addResourceSuppressions(
+      ledgerExportFunction.role!,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "cloudwatch:PutMetricData has no resource-level scoping (narrowed by " +
+            "a cloudwatch:namespace condition to Citadel/Arbiter). The export " +
+            "writes objects under keys DynamoDB chooses (<prefix>/AWSDynamoDB/" +
+            "<exportId>/...) in the archive bucket only, and DescribeExport is " +
+            "addressed by export id (<table>/export/<id>), neither known at " +
+            "deploy time.",
+          appliesTo: ["Resource::*", { regex: "/^Resource::.*\\/\\*$/" }],
+        },
+      ],
+      true,
+    );
+
+    new events.Rule(this, "LedgerExportSchedule", {
+      ruleName: `citadel-ledger-export-${props.environment}`,
+      description:
+        "Copies new governance ledger rows to the Object Lock archive bucket.",
+      schedule: events.Schedule.rate(cdk.Duration.hours(6)),
+      targets: [new targets.LambdaFunction(ledgerExportFunction)],
+    });
+
+    // Export lag: now minus the end of the newest COMPLETED export, emitted by
+    // every run. Over 36 h for four 6 h periods in a row, or no data for as
+    // long (the Lambda stopped running), means rows are at risk of expiring
+    // un-archived. Four periods keeps a fresh deploy (no data for the first 6
+    // h) from alarming.
+    // The operationalAlarms action loop above has already run (the ledger
+    // table is created below it), so the topic action is attached here.
+    const ledgerExportAlarms = [
+      new cloudwatch.Alarm(this, "LedgerExportLagAlarm", {
+        alarmName: `citadel-ledger-export-lag-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: "Citadel/Arbiter",
+          metricName: "LedgerExportLagSeconds",
+          dimensionsMap: { Component: "LedgerExport" },
+          statistic: "Maximum",
+          period: cdk.Duration.hours(6),
+        }),
+        threshold: 36 * 3600,
+        evaluationPeriods: 4,
+        datapointsToAlarm: 4,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+        alarmDescription: describeAlarm(
+          "The governance ledger export is more than 36 hours behind, or has " +
+            "stopped reporting. Ledger rows expire after 365 days; an export " +
+            "that stays down risks losing audit rows beyond that.",
+          "citadel-ledger-export-lag",
+        ),
+      }),
+      new cloudwatch.Alarm(this, "LedgerExportErrorAlarm", {
+        alarmName: `citadel-ledger-export-errors-${props.environment}`,
+        metric: ledgerExportFunction.metricErrors({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The governance ledger export Lambda errored; a run could not start " +
+            "or check an export",
+          "citadel-ledger-export-errors",
+        ),
+      }),
+    ];
+    for (const alarm of ledgerExportAlarms) {
+      alarm.addAlarmAction(new cw_actions.SnsAction(operationalAlarmTopic));
+    }
 
     // ============================================================
     // Governance legibility wiring for WorkerAgentWrapper (Bug C)

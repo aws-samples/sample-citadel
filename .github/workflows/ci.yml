@@ -486,6 +486,46 @@ jobs:
         if: steps.changes.outputs.run == 'true'
         run: docker build --platform linux/arm64 -t agent-intake-single:ci service/agent_intake_single
 
+  # ── Repo scripts: deploy.sh gate tests and the root guard suites ──
+  # scripts/test-deploy-sh.sh pins the deploy.sh gates (expected ref, tree state,
+  # deletion and replacement gates, pepper, smoke, mode-parameter warnings). The
+  # root jest suites under scripts/__tests__ pin toolchain parity (Python,
+  # buildspecs), the live-identifier scan and the rule that deploys go through
+  # deploy.sh. None of them ran in CI before, so a regression in a gate merged
+  # green (CIT-559). The job has no `if:` and no `needs:`, so it always runs;
+  # require the "Scripts" check in branch protection (a repository setting).
+  # scripts/__tests__/ci-runs-script-suites.test.js fails when a suite in that
+  # directory is not run here, and lists the one suite that is not yet.
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install workspaces (root lockfile)
+        run: npm ci
+
+      - name: deploy.sh gate tests
+        run: bash scripts/test-deploy-sh.sh
+
+      - name: Root guard suites (parity, live identifiers, deploys only through deploy.sh)
+        run: npx jest --ci
+
+      - name: Missing-permission audit tests
+        run: |
+          pip install -r arbiter/requirements-dev.txt
+          python -m pytest scripts/__tests__/test_audit_missing_required_permissions.py -v --tb=short
+
   # ── Security scanning ──
   security:
     name: Security Scan

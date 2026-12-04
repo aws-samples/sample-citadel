@@ -223,9 +223,12 @@ class TestMixedDispatch:
         return orch
 
     def test_only_dispatched_agents_are_tracked(self, harness):
-        self._run(harness)
+        orch = self._run(harness)
 
-        harness["tracking"].assert_called_once_with(["ok-agent"])
+        # CIT-563: the row also names its orchestration for the watchdog.
+        harness["tracking"].assert_called_once_with(
+            ["ok-agent"], orchestration_id=orch["orchestrationId"]
+        )
 
     def test_no_terminal_response_while_other_agents_are_running(self, harness):
         orch = self._run(harness)
@@ -343,6 +346,8 @@ class TestSuccessPathUnchanged:
 
         index.invoke_agents_from_conversation(orch, _agents_config("ok-agent"))
 
-        harness["tracking"].assert_called_once_with(["ok-agent"])
+        harness["tracking"].assert_called_once_with(
+            ["ok-agent"], orchestration_id=orch["orchestrationId"]
+        )
         assert _published(harness["events"]) == []
         assert "denials" not in orch

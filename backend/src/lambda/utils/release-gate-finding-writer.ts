@@ -59,6 +59,7 @@ import type { GovernanceEnforce } from "../../utils/governance-flag";
 import type { DimensionAggregate } from "./eval-score-aggregate";
 import type { EnvironmentLiteral } from "../../types";
 import type { ReleaseGateReason } from "./release-gate";
+import { LEDGER_RETENTION_DAYS } from "../../utils/ledger-retention";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -67,7 +68,6 @@ function governanceLedgerTable(): string {
   return process.env.GOVERNANCE_LEDGER_TABLE!;
 }
 
-const TTL_DAYS = 90; // Same default retention as eval-drift-finding-writer.ts.
 const REQUESTING_AGENT = "release-quality-gate";
 
 /** The two ArbitrationDecision literals a promotion gate can produce.
@@ -179,7 +179,7 @@ export async function writeReleaseGateFinding(
   const findingId = findingIdFor(input);
   const workflowId = workflowIdFor(input);
   const timestamp = Date.now() / 1000;
-  const ttl = timestamp + TTL_DAYS * 86400;
+  const ttl = timestamp + LEDGER_RETENTION_DAYS * 86400;
 
   const item: Record<string, unknown> = {
     // Unified camelCase convention (decision 2dd461f6, slice 1): findingId

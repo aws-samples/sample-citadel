@@ -101,7 +101,7 @@ guarantee duplicates.
 `citadel-tool-execution-ledger-{env}` — PK `orgId#executionId`, SK
 `nodeId#callIndex#toolName#argsHash`, TTL attribute `ttl` (48h, derived from the
 **server** write time, not a producer clock). It is an **operational dedupe**
-table, **NOT an audit artifact** (distinct from the 90-day governance ledger).
+table, **NOT an audit artifact** (distinct from the 365-day governance ledger).
 `orgId` is resolved server-side from the execution row — never trusted from a
 subprocess payload — so the PK prefix gives structural cross-org isolation.
 

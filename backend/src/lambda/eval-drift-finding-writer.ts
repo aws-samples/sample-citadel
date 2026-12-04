@@ -61,13 +61,12 @@
 import { createHash } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { LEDGER_RETENTION_DAYS } from "../utils/ledger-retention";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
 
 const GOVERNANCE_LEDGER_TABLE = process.env.GOVERNANCE_LEDGER_TABLE!;
-
-const TTL_DAYS = 90; // QT1-10 default retention, same as ledger.py::write_finding.
 
 export interface DimStatLike {
   passRate?: number;
@@ -131,7 +130,7 @@ export async function handleDriftDetected(
   const findingId = findingIdFor(detail);
   const workflowId = workflowIdFor(detail.agentId, detail.dimension);
   const timestamp = Date.now() / 1000;
-  const ttl = timestamp + TTL_DAYS * 86400;
+  const ttl = timestamp + LEDGER_RETENTION_DAYS * 86400;
 
   const item: Record<string, unknown> = {
     // Key-schema aliases (camelCase), required by the table's key schema

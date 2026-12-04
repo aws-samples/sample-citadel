@@ -231,12 +231,15 @@ describe("writeAuditRow retention", () => {
     "workflow-unpublish",
     "intake-privileged-mutation",
     "org-enforcement-mode",
-  ] as const)("keeps the 90 day TTL for existing scope %s", async (scope) => {
-    ddbMock.on(PutCommand).resolves({});
-    await writeAuditRow(input({ scope }));
-    expect(ttlDays(putItem())).toBeCloseTo(90, 5);
-    expect(retentionDaysForScope(scope)).toBe(90);
-  });
+  ] as const)(
+    "keeps %s rows for the shared 365 days (CIT-569)",
+    async (scope) => {
+      ddbMock.on(PutCommand).resolves({});
+      await writeAuditRow(input({ scope }));
+      expect(ttlDays(putItem())).toBeCloseTo(365, 5);
+      expect(retentionDaysForScope(scope)).toBe(365);
+    },
+  );
 
   test.each([
     "app-delete",

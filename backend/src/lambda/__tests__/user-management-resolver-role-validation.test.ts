@@ -7,6 +7,7 @@
 process.env.USER_POOL_ID = "us-east-1_testpool";
 process.env.ORGANISATION_TABLE = "test-orgs";
 process.env.USER_ORG_MEMBERSHIP_TABLE = "test-user-org-membership";
+process.env.GOVERNANCE_LEDGER_TABLE = "test-governance-ledger";
 
 jest.mock("../../utils/org-name", () => ({
   ...jest.requireActual("../../utils/org-name"),
@@ -21,6 +22,7 @@ import {
   AdminGetUserCommand,
   AdminListGroupsForUserCommand,
   AdminUserGlobalSignOutCommand,
+  ListGroupsCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
@@ -45,7 +47,7 @@ function assignEvent(
       claims: { "cognito:groups": [caller] },
     },
     arguments: {
-      input: { userId: "target-user", role, organization: undefined },
+      input: { userId: "target-user", role, organization: "Acme" },
     } as unknown as ResolverEvent["arguments"],
   };
 }
@@ -67,6 +69,9 @@ beforeEach(() => {
   cognitoMock
     .on(AdminListGroupsForUserCommand)
     .resolves({ Groups: [{ GroupName: "developer" }] });
+  cognitoMock.on(ListGroupsCommand).resolves({
+    Groups: PLATFORM_ROLE_NAMES.map((GroupName) => ({ GroupName })),
+  });
   cognitoMock.on(AdminAddUserToGroupCommand).resolves({});
   cognitoMock.on(AdminRemoveUserFromGroupCommand).resolves({});
   cognitoMock.on(AdminUpdateUserAttributesCommand).resolves({});

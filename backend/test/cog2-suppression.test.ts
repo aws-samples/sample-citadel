@@ -15,12 +15,15 @@
  *      metadata block on each pool's `AWS::Cognito::UserPool` resource with
  *      `id: AwsSolutions-COG2` and a non-empty rationale that references the
  *      customer-deployment / M2M context.
- *   2. With `AwsSolutionsChecks` aspect applied, no AwsSolutions-COG2 error
- *      annotation remains on the UserPool/Resource path for either pool.
+ *   2. With the AwsSolutions pack run over the stack, no AwsSolutions-COG2
+ *      violation remains on the UserPool/Resource path for either pool. The
+ *      pack is run directly (`validateScope`), not registered as a synth
+ *      plugin, so unrelated findings that bin/app.ts suppresses by path
+ *      (CIT-571: IAM4/IAM5 now need `appliesTo`) do not stop the synth.
  */
 
 import * as cdk from "aws-cdk-lib";
-import { Annotations, Match, Template } from "aws-cdk-lib/assertions";
+import { Template } from "aws-cdk-lib/assertions";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
 import * as s3 from "aws-cdk-lib/aws-s3";
@@ -68,43 +71,29 @@ function findCog2Suppression(
 }
 
 /**
- * Mirrors the app-wide IAM4/IAM5 stack suppression bin/app.ts applies to
- * every stack (see `appLambdaSuppressions`). This test builds stacks in
- * isolation, outside bin/app.ts's wiring, so without this the unrelated
- * Lambda IAM4/IAM5 findings these stacks legitimately carry are
- * unsuppressed. Under cdk-nag v2 that was merely an unchecked Annotation;
- * under v3's IPolicyValidationPlugin, an unsuppressed finding throws
- * during synth (Template.fromStack), so this test would fail on findings
- * unrelated to the COG2 behavior it actually verifies.
+ * What the AwsSolutions pack reports for the stack, run directly rather than
+ * registered as a synth plugin: this file asserts on COG2 only, and a
+ * registered plugin would also throw on every IAM finding bin/app.ts
+ * suppresses by path (not mirrored here).
  */
-function applyAppWideLambdaSuppressions(stack: cdk.Stack): void {
-  NagSuppressions.addStackSuppressions(
-    stack,
-    [
-      {
-        id: "AwsSolutions-IAM4",
-        reason:
-          "AWSLambdaBasicExecutionRole is the documented default for CloudWatch Logs; scope is logs:CreateLogGroup/Stream/PutLogEvents on the function's own log group. Tracked: AAF-NAG-IAM4.",
-      },
-      {
-        id: "AwsSolutions-IAM5",
-        reason:
-          "Scoped wildcards required by AWS APIs and CDK patterns: DynamoDB GSI /index/*, CloudWatch Logs, Lambda version wildcards (:*), S3 path prefixes, citadel-scoped Secrets/SSM/IAM/bedrock-agentcore ARNs. Each pattern is narrow; unscoped Resource::* is still flagged. Tracked: AAF-NAG-IAM5.",
-      },
-      {
-        id: "AwsSolutions-L1",
-        reason:
-          "CDK framework manages this Lambda runtime version; will update on next CDK bump. Tracked: AAF-NAG-L1.",
-      },
-    ],
-    true,
-  );
+function packViolations(
+  app: cdk.App,
+  stack: cdk.Stack,
+): { ruleNames: string[]; cog2Paths: string[] } {
+  const violations = new AwsSolutionsChecks(app, {
+    verbose: false,
+  }).validateScope(stack).violations;
+  return {
+    ruleNames: violations.map((v) => v.ruleName),
+    cog2Paths: violations
+      .filter((v) => v.ruleName === "AwsSolutions-COG2")
+      .flatMap((v) => v.violatingResources.map((r) => r.constructPath ?? "")),
+  };
 }
 
 /**
  * Mirrors the BackendStack-specific SMG4/COG8 suppressions bin/app.ts
- * applies by construct path (`AdminPasswordSecret`, `UserPool`). Same
- * rationale as applyAppWideLambdaSuppressions above.
+ * applies by construct path (`AdminPasswordSecret`, `UserPool`).
  */
 function applyBackendStackSpecificSuppressions(stack: cdk.Stack): void {
   NagSuppressions.addResourceSuppressionsByPath(
@@ -135,8 +124,7 @@ function applyBackendStackSpecificSuppressions(stack: cdk.Stack): void {
  * Mirrors the ServicesStack-specific SMG4/COG8 suppressions bin/app.ts
  * applies by construct path (`GatewayOAuthSecret`, `GatewayUserPool`). Only
  * needed for the GatewayUserPool (M2M) describe block below — see the same
- * rationale as applyAppWideLambdaSuppressions above (v3 throws on an
- * unsuppressed finding during Template.fromStack; v2 did not).
+ * rationale as applyBackendStackSpecificSuppressions above.
  */
 function applyServicesStackSpecificSuppressions(stack: cdk.Stack): void {
   NagSuppressions.addResourceSuppressionsByPath(
@@ -188,6 +176,7 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
   // ---------------------------------------------------------------------------
 
   describe("backend UserPool", () => {
+    let backendApp: cdk.App;
     let backendStack: BackendStack;
     let backendTemplate: Template;
 
@@ -197,14 +186,8 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
         environment: "test",
         env: { account: "123456789012", region: "us-east-1" },
       });
-      // Apply the AwsSolutions pack (v3: registered via Validations, not
-      // Aspects) so any un-suppressed COG2 finding would surface as a
-      // policy-validation violation rather than a CFN metadata suppression.
-      cdk.Validations.of(app).addPlugins(
-        new AwsSolutionsChecks(app, { verbose: false }),
-      );
-      applyAppWideLambdaSuppressions(backendStack);
       applyBackendStackSpecificSuppressions(backendStack);
+      backendApp = app;
       backendTemplate = Template.fromStack(backendStack);
     });
 
@@ -217,12 +200,11 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
     });
 
     it("suppresses AwsSolutions-COG2 on UserPool with documented rationale", () => {
-      const annotations = Annotations.fromStack(backendStack);
-      // Confirm no AwsSolutions-COG2 errors remain on the UserPool path.
-      annotations.hasNoError(
-        "citadel-backend-test/UserPool/Resource",
-        Match.stringLikeRegexp("AwsSolutions-COG2"),
-      );
+      // The pack reports no AwsSolutions-COG2 violation on the UserPool path,
+      // and it did run: unmirrored IAM findings show up in the same report.
+      const { ruleNames, cog2Paths } = packViolations(backendApp, backendStack);
+      expect(ruleNames.length).toBeGreaterThan(0);
+      expect(cog2Paths).not.toContain("citadel-backend-test/UserPool/Resource");
     });
   });
 
@@ -231,6 +213,7 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
   // ---------------------------------------------------------------------------
 
   describe("GatewayUserPool (M2M)", () => {
+    let servicesApp: cdk.App;
     let servicesStack: ServicesStack;
     let servicesTemplate: Template;
 
@@ -256,11 +239,8 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
         ),
         env: { account: "123456789012", region: "us-east-1" },
       });
-      cdk.Validations.of(app).addPlugins(
-        new AwsSolutionsChecks(app, { verbose: false }),
-      );
-      applyAppWideLambdaSuppressions(servicesStack);
       applyServicesStackSpecificSuppressions(servicesStack);
+      servicesApp = app;
       servicesTemplate = Template.fromStack(servicesStack);
     });
 
@@ -277,10 +257,13 @@ describe("cdk-nag — AwsSolutions-COG2 documented suppressions", () => {
     });
 
     it("suppresses AwsSolutions-COG2 on GatewayUserPool with documented rationale", () => {
-      const annotations = Annotations.fromStack(servicesStack);
-      annotations.hasNoError(
+      const { ruleNames, cog2Paths } = packViolations(
+        servicesApp,
+        servicesStack,
+      );
+      expect(ruleNames.length).toBeGreaterThan(0);
+      expect(cog2Paths).not.toContain(
         "citadel-services-test/GatewayUserPool/Resource",
-        Match.stringLikeRegexp("AwsSolutions-COG2"),
       );
     });
   });

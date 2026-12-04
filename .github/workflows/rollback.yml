@@ -147,6 +147,11 @@ jobs:
       ALARM_SLACK_CHANNEL_ID: ${{ vars.ALARM_SLACK_CHANNEL_ID }}
       ALARM_DELIVERY_NONE_ACK_UNTIL: ${{ vars.ALARM_DELIVERY_NONE_ACK_UNTIL }}
       TRACE_BACKEND: ${{ vars.TRACE_BACKEND }}
+      # Ledger export bucket (CIT-569): Object Lock mode and retention. Unset or
+      # empty means governance and 2555 days; use the same values on deploy
+      # and rollback. See docs/DEPLOYMENT.md, Ledger export.
+      LEDGER_EXPORT_LOCK_MODE: ${{ vars.LEDGER_EXPORT_LOCK_MODE }}
+      LEDGER_EXPORT_RETENTION_DAYS: ${{ vars.LEDGER_EXPORT_RETENTION_DAYS }}
       # Post-deploy smoke fixtures (CIT-561): a dedicated smoke user and the
       # project, Echo Demo workflow and smoke tool it exercises; see
       # backend/scripts/smoke/README.md. Unset in dev: deploy.sh skips the

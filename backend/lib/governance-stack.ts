@@ -18,7 +18,7 @@
  *                 the 6 governance tables, projectsTable (for design
  *                 assessment's PROJECTS_TABLE env var).
  * Outputs (public): governanceTranscriptsKey, governanceTranscriptsBucket,
- *                   governanceEnforceParam, governanceEffectiveAtParam.
+ *                   governanceEnforceParamName, governanceEffectiveAtParamName.
  */
 import * as cdk from "aws-cdk-lib";
 import { CustomResource, Duration } from "aws-cdk-lib";
@@ -41,6 +41,7 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
+import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
@@ -146,8 +147,10 @@ export interface GovernanceStackProps extends cdk.StackProps {
 export class GovernanceStack extends cdk.Stack {
   public readonly governanceTranscriptsKey: cdk.aws_kms.Key;
   public readonly governanceTranscriptsBucket: Bucket;
-  public readonly governanceEnforceParam: ssm.StringParameter;
-  public readonly governanceEffectiveAtParam: ssm.StringParameter;
+  /** Name of the operator-owned enforcement mode parameter (a create-only seed). */
+  public readonly governanceEnforceParamName: string;
+  /** Name of the operator-owned grandfathering cutoff parameter (a create-only seed). */
+  public readonly governanceEffectiveAtParamName: string;
 
   constructor(scope: Construct, id: string, props: GovernanceStackProps) {
     super(scope, id, props);
@@ -224,12 +227,23 @@ export class GovernanceStack extends cdk.Stack {
       props.environment,
     );
 
-    const governanceEnforceParam = new ssm.StringParameter(
+    // CIT-558: both parameters are operator-owned (`setGovernanceMode` writes
+    // them), so they are create-only seeds, not AWS::SSM::Parameter resources
+    // (lib/create-only-ssm-seed.ts). A redeploy never rewrites a value, so an
+    // operator's `strict` survives it. Consumers reference them by name.
+    const governanceEnforceParamName = `/citadel/governance/enforce/${props.environment}`;
+    const governanceEffectiveAtParamName = `/citadel/governance/effective_at/${props.environment}`;
+    const parameterArn = (name: string): string =>
+      `arn:aws:ssm:${this.region}:${this.account}:parameter${name}`;
+    this.governanceEnforceParamName = governanceEnforceParamName;
+    this.governanceEffectiveAtParamName = governanceEffectiveAtParamName;
+
+    const governanceEnforceSeed = createOnlySsmSeed(
       this,
-      "GovernanceEnforceParam",
+      "GovernanceEnforceSeed",
       {
-        parameterName: `/citadel/governance/enforce/${props.environment}`,
-        stringValue: governanceSeedMode,
+        parameterName: governanceEnforceParamName,
+        value: governanceSeedMode,
         allowedPattern: "^(permissive|shadow|strict)$",
         description:
           "AI-Accelerated Modernization Governance enforcement mode. " +
@@ -237,25 +251,21 @@ export class GovernanceStack extends cdk.Stack {
           "(production-like default: staging, prod); strict = hard block. Flip is " +
           "data-driven per QD-1; effective_at companion parameter auto-written on " +
           "the first move out of permissive.",
-        tier: ssm.ParameterTier.STANDARD,
       },
     );
-    this.governanceEnforceParam = governanceEnforceParam;
 
-    const governanceEffectiveAtParam = new ssm.StringParameter(
+    const governanceEffectiveAtSeed = createOnlySsmSeed(
       this,
-      "GovernanceEffectiveAtParam",
+      "GovernanceEffectiveAtSeed",
       {
-        parameterName: `/citadel/governance/effective_at/${props.environment}`,
-        stringValue: "__EMPTY__",
+        parameterName: governanceEffectiveAtParamName,
+        value: "__EMPTY__",
         description:
           "ISO-8601 timestamp of first permissive → shadow flip. " +
           "Projects with createdAt < effective_at bypass new governance gates (grandfathering). " +
           '"__EMPTY__" means no cutoff set; all projects grandfathered.',
-        tier: ssm.ParameterTier.STANDARD,
       },
     );
-    this.governanceEffectiveAtParam = governanceEffectiveAtParam;
 
     const effectiveAtAutoWriterFn = new lambda.Function(
       this,
@@ -338,8 +348,8 @@ exports.handler = async (event) => {
       `.trim(),
         ),
         environment: {
-          ENFORCE_PARAM_NAME: governanceEnforceParam.parameterName,
-          EFFECTIVE_AT_PARAM_NAME: governanceEffectiveAtParam.parameterName,
+          ENFORCE_PARAM_NAME: governanceEnforceParamName,
+          EFFECTIVE_AT_PARAM_NAME: governanceEffectiveAtParamName,
         },
       },
     );
@@ -348,8 +358,8 @@ exports.handler = async (event) => {
       new iam.PolicyStatement({
         actions: ["ssm:GetParameter", "ssm:PutParameter"],
         resources: [
-          governanceEnforceParam.parameterArn,
-          governanceEffectiveAtParam.parameterArn,
+          parameterArn(governanceEnforceParamName),
+          parameterArn(governanceEffectiveAtParamName),
         ],
       }),
     );
@@ -362,19 +372,29 @@ exports.handler = async (event) => {
       },
     );
 
-    new CustomResource(this, "GovernanceEffectiveAtTrigger", {
-      serviceToken: effectiveAtProvider.serviceToken,
-      properties: {
-        EnforceParamName: governanceEnforceParam.parameterName,
-        // The mode the template seeds. It is a property so that changing the
-        // seed (permissive → shadow when an existing environment adopts the
-        // production-like default) re-runs the trigger, which stamps
-        // effective_at when the mode is no longer permissive. Without it the
-        // trigger ran only on the first create and effective_at stayed
-        // __EMPTY__, leaving every project grandfathered.
-        SeedMode: governanceSeedMode,
+    const effectiveAtTrigger = new CustomResource(
+      this,
+      "GovernanceEffectiveAtTrigger",
+      {
+        serviceToken: effectiveAtProvider.serviceToken,
+        properties: {
+          EnforceParamName: governanceEnforceParamName,
+          // The mode the template seeds. It is a property so that changing the
+          // seed re-runs the trigger. The seed never rewrites an existing
+          // parameter (CIT-558), so the re-run reads the CURRENT mode and stamps
+          // effective_at when that mode is no longer permissive and the cutoff
+          // is still empty: an operator flip made outside setGovernanceMode
+          // gets its cutoff on the next deploy that changes the seed.
+          SeedMode: governanceSeedMode,
+        },
       },
-    });
+    );
+    // The trigger reads both parameters, so on a fresh environment the seeds
+    // must have created them first.
+    effectiveAtTrigger.node.addDependency(
+      governanceEnforceSeed,
+      governanceEffectiveAtSeed,
+    );
 
     NagSuppressions.addResourceSuppressions(
       effectiveAtAutoWriterFn,
@@ -384,6 +404,9 @@ exports.handler = async (event) => {
           reason:
             "AWS Lambda basic-execution managed policy is required for CloudWatch Logs; " +
             "scoped role also carries least-privilege SSM permissions on the two governance parameters only.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
         {
           id: "AwsSolutions-L1",
@@ -401,10 +424,16 @@ exports.handler = async (event) => {
         {
           id: "AwsSolutions-IAM4",
           reason: "CDK Provider framework internal role — upstream managed.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
         {
           id: "AwsSolutions-IAM5",
-          reason: "CDK Provider framework internal role — upstream managed.",
+          reason:
+            "CDK Provider framework internal role — upstream managed. Its only " +
+            "wildcard is lambda:InvokeFunction on the on-event handler's version/alias suffix (:*).",
+          appliesTo: [{ regex: "/^Resource::<.+\\.Arn>:\\*$/g" }],
         },
         {
           id: "AwsSolutions-L1",
@@ -746,6 +775,9 @@ exports.handler = async (event) => {
             "AWS Lambda basic-execution managed policy is required for CloudWatch Logs. " +
             "The relay also has a field-scoped appsync:GraphQL grant on the single " +
             "publishGovernanceEvent mutation — no API-wide permissions.",
+          appliesTo: [
+            "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+          ],
         },
       ],
       true,

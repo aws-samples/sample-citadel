@@ -55,16 +55,35 @@
  * exact construct(s) targeted, mirroring v2's own scope; it does not
  * additionally rely on the CFN-metadata-writing aspect.
  *
- * `appliesTo` (v2's per-finding regex/string narrowing) has no v3
- * `acknowledge()` equivalent (no regex primitive); the `Validations`
- * acknowledgment call always uses the bare rule id, which is a strict
- * widening (acknowledges every finding for that rule on that construct,
- * not just ones matching the original regex). The written CFN metadata,
- * however, still records the `appliesTo` value verbatim via
- * `NagSuppressionHelper`-equivalent logic below, preserving the v2 audit
- * trail shape byte-for-byte.
+ * `appliesTo` (v2's per-finding string/regex narrowing) has no v3
+ * `acknowledge()` equivalent (no regex primitive), and acknowledging the bare
+ * rule id for a suppression that carries `appliesTo` is a strict widening: it
+ * silences every finding of that rule on the construct, so a new
+ * `Resource: "*"` grant stopped failing synth (CIT-571). Two rules now hold:
+ *
+ *   1. IAM4 and IAM5 suppressions MUST carry a non-empty `appliesTo`; the
+ *      shim throws when one is added without it, so a blanket acknowledgement
+ *      of either rule cannot be written.
+ *   2. A suppression that carries `appliesTo` is NOT acknowledged by bare id.
+ *      It is recorded against the construct it targets, and
+ *      `AppliesToAwareChecks` (register it in place of `AwsSolutionsChecks`)
+ *      drops from the AwsSolutions report only the violating resources whose
+ *      finding (`RuleId[finding]`) an enclosing suppression names, by exact
+ *      string or regex. A suppression without `appliesTo` (other rules) is
+ *      acknowledged by bare id as before.
+ *
+ * The written CFN metadata still records the `appliesTo` value verbatim via
+ * `NagSuppressionHelper`-equivalent logic below, preserving the v2 audit trail
+ * shape byte-for-byte.
  */
 import { CfnResource, IAspect, Stack, Validations } from "aws-cdk-lib";
+import type {
+  IPolicyValidationContext,
+  IPolicyValidationPlugin,
+  PolicyValidationPluginReport,
+  PolicyViolation,
+} from "aws-cdk-lib";
+import type { NagPack } from "cdk-nag";
 import { IConstruct } from "constructs";
 
 export interface NagPackSuppressionAppliesToRegex {
@@ -135,16 +154,161 @@ function addRulesToMetadata(
   return { rules_to_suppress: deduplicated.map((r) => JSON.parse(r)) };
 }
 
-/** Best-effort v3 acknowledgment so AwsSolutionsChecks (when registered via
- * Validations.of(app).addPlugins(...)) does not throw on this rule for this
- * construct. See appliesTo caveat in the module doc comment above. */
-function acknowledgeForV3Validation(
+/** Rules whose suppressions must name the findings they allow. A bare IAM4 or
+ * IAM5 acknowledgement silences every managed-policy or wildcard finding on the
+ * construct, including ones added later (CIT-571). */
+const RULES_REQUIRING_APPLIES_TO: ReadonlySet<string> = new Set([
+  "AwsSolutions-IAM4",
+  "AwsSolutions-IAM5",
+]);
+
+function assertAppliesToWhereRequired(
+  target: string,
+  suppressions: NagPackSuppression[],
+): void {
+  for (const s of suppressions) {
+    if (RULES_REQUIRING_APPLIES_TO.has(s.id) && !(s.appliesTo?.length ?? 0)) {
+      throw new Error(
+        `${s.id} suppression for ${target} has no appliesTo. A bare ${s.id} ` +
+          `acknowledgement would also silence a new Resource::* grant or an ` +
+          `unlisted managed policy on it. List the findings it allows, for ` +
+          `example appliesTo: ["Resource::*"] or ` +
+          `["Policy::arn:<AWS::Partition>:iam::aws:policy/..."], or a { regex }.`,
+      );
+    }
+  }
+}
+
+type FindingMatcher = string | RegExp;
+
+interface ScopedSuppression {
+  readonly id: string;
+  readonly matchers: FindingMatcher[];
+}
+
+/** Suppressions that carry `appliesTo`, keyed by the construct they were added
+ * to (a CfnResource, or a Stack for stack-level ones). Read by
+ * AppliesToAwareChecks, which walks from a violating resource up to the root. */
+const scopedSuppressions = new WeakMap<IConstruct, ScopedSuppression[]>();
+
+/** v2 wrote regexes as `/pattern/flags`. `g` and `y` make RegExp.test stateful
+ * across calls, so they are dropped; matching is a pure test. */
+function toMatcher(appliesTo: NagPackSuppressionAppliesTo): FindingMatcher {
+  if (typeof appliesTo === "string") return appliesTo;
+  const m = /^\/([\s\S]*)\/([a-z]*)$/.exec(appliesTo.regex);
+  const source = m ? m[1] : appliesTo.regex;
+  const flags = (m ? m[2] : "").replace(/[gy]/g, "");
+  return new RegExp(source, flags);
+}
+
+/** Apply a suppression list to a construct: those with `appliesTo` go to the
+ * scoped registry (filtered by AppliesToAwareChecks), the rest are acknowledged
+ * by bare rule id as before. */
+function suppressForV3Validation(
   construct: IConstruct,
   suppressions: NagPackSuppression[],
 ): void {
   const validations = Validations.of(construct);
   for (const s of suppressions) {
-    validations.acknowledge({ id: s.id, reason: s.reason });
+    if (s.appliesTo?.length) {
+      const existing = scopedSuppressions.get(construct) ?? [];
+      scopedSuppressions.set(construct, [
+        ...existing,
+        { id: s.id, matchers: s.appliesTo.map(toMatcher) },
+      ]);
+    } else {
+      validations.acknowledge({ id: s.id, reason: s.reason });
+    }
+  }
+}
+
+function findingMatches(
+  suppression: ScopedSuppression,
+  ruleName: string,
+): boolean {
+  const prefix = `${suppression.id}[`;
+  if (!ruleName.startsWith(prefix) || !ruleName.endsWith("]")) return false;
+  const finding = ruleName.slice(prefix.length, -1);
+  return suppression.matchers.some((m) =>
+    typeof m === "string" ? m === finding : m.test(finding),
+  );
+}
+
+/** Does any suppression on `construct` or an ancestor name this finding? */
+function isFindingSuppressed(construct: IConstruct, ruleName: string): boolean {
+  let current: IConstruct | undefined = construct;
+  while (current) {
+    if (
+      scopedSuppressions
+        .get(current)
+        ?.some((suppression) => findingMatches(suppression, ruleName))
+    ) {
+      return true;
+    }
+    current = current.node.scope;
+  }
+  return false;
+}
+
+/**
+ * Wraps a cdk-nag pack so `appliesTo` suppressions narrow what they silence.
+ *
+ * cdk-nag v3 acknowledges by rule id (or `RuleId[finding]` for an exact
+ * finding) and has no regex form. This plugin runs the wrapped pack and then
+ * removes each violating resource that an enclosing suppression (added through
+ * NagSuppressions with `appliesTo`) names, by exact string or regex. A
+ * violation with no resource left is dropped, and the report's `success` is
+ * recomputed. Only violations of the form `RuleId[finding]` can be matched;
+ * a violation of the bare rule id is never filtered here.
+ */
+export class AppliesToAwareChecks implements IPolicyValidationPlugin {
+  readonly name: string;
+  readonly version?: string;
+  readonly ruleIds?: string[];
+
+  constructor(private readonly inner: NagPack) {
+    this.name = inner.name;
+    this.version = inner.version;
+    this.ruleIds = inner.ruleIds;
+  }
+
+  validate(context: IPolicyValidationContext): PolicyValidationPluginReport {
+    const root = (context as { appConstruct?: IConstruct }).appConstruct;
+    if (!root) {
+      throw new Error(
+        "AppliesToAwareChecks needs the construct tree on the validation context (appConstruct).",
+      );
+    }
+    return this.filter(root, this.inner.validate(context));
+  }
+
+  /** Validate a construct tree directly (tests, direct invocation). */
+  validateScope(scope: IConstruct): PolicyValidationPluginReport {
+    return this.filter(scope, this.inner.validateScope(scope));
+  }
+
+  private filter(
+    root: IConstruct,
+    report: PolicyValidationPluginReport,
+  ): PolicyValidationPluginReport {
+    const byPath = new Map<string, IConstruct>();
+    for (const c of root.node.findAll()) byPath.set(c.node.path, c);
+
+    const violations: PolicyViolation[] = [];
+    for (const violation of report.violations) {
+      const remaining = violation.violatingResources.filter((resource) => {
+        const construct = resource.constructPath
+          ? byPath.get(resource.constructPath)
+          : undefined;
+        return !(
+          construct && isFindingSuppressed(construct, violation.ruleName)
+        );
+      });
+      if (remaining.length > 0) {
+        violations.push({ ...violation, violatingResources: remaining });
+      }
+    }
+    return { ...report, violations, success: violations.length === 0 };
   }
 }
 
@@ -159,6 +323,7 @@ export class NagSuppressions {
     suppressions: NagPackSuppression[],
     applyToNestedStacks = false,
   ): void {
+    assertAppliesToWhereRequired(`stack ${stack.node.path}`, suppressions);
     const stacks = applyToNestedStacks
       ? stack.node.findAll().filter((x): x is Stack => x instanceof Stack)
       : [stack];
@@ -170,7 +335,7 @@ export class NagSuppressions {
         s.templateOptions.metadata = {};
       }
       s.templateOptions.metadata.cdk_nag = metadata;
-      acknowledgeForV3Validation(s, suppressions);
+      suppressForV3Validation(s, suppressions);
     }
   }
 
@@ -191,6 +356,7 @@ export class NagSuppressions {
       throw new Error("Construct cannot be an empty array.");
     }
     for (const c of constructs) {
+      assertAppliesToWhereRequired(c.node.path, suppressions);
       const targets = applyToChildren ? c.node.findAll() : [c];
       for (const child of targets) {
         const possibleL1 = child.node.defaultChild
@@ -202,7 +368,7 @@ export class NagSuppressions {
             CdkNagMetadata | undefined;
           const metadata = addRulesToMetadata(existing, suppressions);
           resource.addMetadata("cdk_nag", metadata);
-          acknowledgeForV3Validation(resource, suppressions);
+          suppressForV3Validation(resource, suppressions);
         }
       }
     }
@@ -224,6 +390,7 @@ export class NagSuppressions {
       throw new Error("Path cannot be an empty array.");
     }
     for (const p of paths) {
+      assertAppliesToWhereRequired(p, suppressions);
       let added = false;
       const fixedPath = p.replace(/^\//, "");
       for (const child of stack.node.findAll()) {

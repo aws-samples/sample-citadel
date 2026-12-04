@@ -2,8 +2,9 @@
  * Live-membership CDK wiring (CIT-463; utils/live-authz.ts,
  * utils/live-membership-mode.ts):
  *   - BackendStack owns a SEPARATE enforcement-mode SSM parameter
- *     (/citadel/authz/live-membership/<env>), seeded 'shadow', distinct from
- *     the role-gate parameter so the two flip independently.
+ *     (/citadel/authz/live-membership/<env>), seeded 'shadow' ONLY when absent
+ *     (a create-only custom resource, CIT-558), distinct from the role-gate
+ *     parameter so the two flip independently.
  *   - The user-management resolver gets LIVE_MEMBERSHIP_PARAMETER, a read of
  *     only that parameter, and read+write (GetItem and UpdateItem) on the
  *     UserOrgMembership table: the caller check reads the row and every
@@ -95,14 +96,66 @@ function membershipTableLogicalId(): string {
 }
 
 describe("live-membership CDK wiring", () => {
-  test("creates the enforcement-mode parameter seeded at shadow", () => {
-    const param = Object.values(resources).find(
-      (r) =>
-        r.Type === "AWS::SSM::Parameter" && r.Properties?.Name === PARAM_NAME,
-    );
-    expect(param).toBeDefined();
-    expect(param?.Properties?.Value).toBe("shadow");
-    expect(param?.Properties?.Type).toBe("String");
+  describe("the live-membership parameter is a create-only seed (CIT-558)", () => {
+    function liveSeedCall(
+      which: "Create" | "Update" | "Delete",
+    ): Json | undefined {
+      const hit = Object.values(resources).find(
+        (r) =>
+          r.Type === "Custom::AWS" &&
+          JSON.stringify(r.Properties?.Create ?? "").includes(PARAM_NAME),
+      );
+      if (!hit)
+        throw new Error("no custom resource seeds the live-membership param");
+      const raw = hit.Properties?.[which];
+      if (raw === undefined) return undefined;
+      return JSON.parse(
+        typeof raw === "string" ? raw : JSON.stringify(raw),
+      ) as Json;
+    }
+
+    test("the template holds no CloudFormation-managed live-membership parameter", () => {
+      const managed = Object.values(resources).filter(
+        (r) =>
+          r.Type === "AWS::SSM::Parameter" && r.Properties?.Name === PARAM_NAME,
+      );
+      expect(managed).toEqual([]);
+    });
+
+    test("a Create call puts the parameter at shadow with Overwrite=false", () => {
+      expect(liveSeedCall("Create")).toMatchObject({
+        service: "SSM",
+        action: "putParameter",
+        parameters: {
+          Name: PARAM_NAME,
+          Value: "shadow",
+          Type: "String",
+          Overwrite: false,
+        },
+        ignoreErrorCodesMatching: "ParameterAlreadyExists",
+      });
+    });
+
+    test("the seed defines no Update or Delete call", () => {
+      expect(liveSeedCall("Update")).toBeUndefined();
+      expect(liveSeedCall("Delete")).toBeUndefined();
+    });
+
+    test("the seeding role can write only that one parameter", () => {
+      const puts = Object.values(resources)
+        .filter((r) => r.Type === "AWS::IAM::Policy")
+        .flatMap((r) => r.Properties?.PolicyDocument.Statement as Json[])
+        .filter(
+          (st) =>
+            actionsOf(st).includes("ssm:PutParameter") &&
+            JSON.stringify(st.Resource).includes("authz/live-membership"),
+        );
+      expect(puts).toHaveLength(1);
+      expect(JSON.stringify(puts[0].Resource)).toContain(
+        "parameter/citadel/authz/live-membership/test",
+      );
+      expect(JSON.stringify(puts[0].Resource)).not.toContain("*");
+    });
   });
 
   describe("the role-gate parameter is a separate create-only seed", () => {
@@ -127,7 +180,7 @@ describe("live-membership CDK wiring", () => {
         .filter((r) => r.Type === "AWS::SSM::Parameter")
         .map((r) => r.Properties?.Name);
       expect(names).not.toContain(ROLE_GATE_PARAM);
-      expect(names).toContain(PARAM_NAME);
+      expect(names).not.toContain(PARAM_NAME);
     });
 
     test("a Create call puts the role-gate parameter with Overwrite=false", () => {

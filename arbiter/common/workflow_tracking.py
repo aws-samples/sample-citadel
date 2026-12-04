@@ -10,6 +10,13 @@ key (``requestId``) and the nested per-node payload map (``data``) written
 by ``create_workflow_tracking_record`` and read by
 ``update_orchestration_with_results`` in ``arbiter/supervisor/index.py``.
 
+CIT-563 added three more: ``createdAt`` and ``orchestrationId`` (read by the
+supervisor watchdog to age a stuck row and find its orchestration) and
+``ttl`` (the table's DynamoDB TTL attribute). A node flag overwritten by one
+of these would read as "complete" (or be expired by TTL), so an agent can
+never take these names. Mirror any change in
+``backend/src/utils/validation.ts`` (``RESERVED_WORKFLOW_NODE_IDS``).
+
 Previously an agent named ``data`` or ``requestId`` was only rejected much
 later, when the supervisor tried to create the workflow tracking record —
 after the fabricator had already persisted the agent config to DynamoDB
@@ -19,4 +26,6 @@ collision be rejected at the source, before any write.
 """
 from __future__ import annotations
 
-RESERVED_WORKFLOW_TRACKING_KEYS = frozenset({"requestId", "data"})
+RESERVED_WORKFLOW_TRACKING_KEYS = frozenset(
+    {"requestId", "data", "createdAt", "ttl", "orchestrationId"}
+)

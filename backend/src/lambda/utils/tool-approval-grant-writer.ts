@@ -20,7 +20,7 @@
  * carries TWO distinct time attributes that must NEVER be conflated:
  *   * `expiresAt` — the APPLICATION validity window (short, checked in
  *     application code by the worker). An expired grant is refused.
- *   * `ttl`       — the DynamoDB retention attribute (90 days, same as
+ *   * `ttl`       — the DynamoDB retention attribute (LEDGER_RETENTION_DAYS, same as
  *     every other ledger row). This keeps the AUDIT record long after the
  *     approval stops being usable; TTL deletion must never be the mechanism
  *     that "expires" an approval, and expiry must never delete the audit row.
@@ -46,6 +46,7 @@
 import { createHash } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { LEDGER_RETENTION_DAYS } from "../../utils/ledger-retention";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -54,7 +55,6 @@ function governanceLedgerTable(): string {
   return process.env.GOVERNANCE_LEDGER_TABLE!;
 }
 
-const TTL_DAYS = 90; // Retention — DISTINCT from the approval validity window.
 const REQUESTING_AGENT = "tool-approval";
 export const APPROVAL_GRANT_CATEGORY = "tool-approval";
 /** Default application validity window (seconds) when the caller does not
@@ -133,7 +133,7 @@ export async function writeToolApprovalGrant(
   // INTEGER epoch seconds for both time attributes (finding 96d24639).
   const nowSeconds = Math.floor(Date.now() / 1000);
   const expiresAt = nowSeconds + clampValidity(input.validitySeconds);
-  const ttl = nowSeconds + TTL_DAYS * 86400;
+  const ttl = nowSeconds + LEDGER_RETENTION_DAYS * 86400;
 
   const item: Record<string, unknown> = {
     findingId,

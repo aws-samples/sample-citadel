@@ -38,6 +38,7 @@ import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
 import { grantLiveRoleRead } from "./live-membership";
+import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -1298,10 +1299,13 @@ export class BackendStack extends cdk.Stack {
     // moves it to 'strict' once the LiveAuthzDenied metric shows no
     // legitimate caller denied. The subscription authorizer does NOT read it:
     // that check is always strict.
+    // Create-only seed, like the role gate above (CIT-558): an
+    // AWS::SSM::Parameter here was reapplied by CloudFormation on a deploy and
+    // would revert an operator's `strict`.
     const liveMembershipParameterName = `/citadel/authz/live-membership/${props.environment}`;
-    new ssm.StringParameter(this, "LiveMembershipModeParam", {
+    createOnlySsmSeed(this, "LiveMembershipModeSeed", {
       parameterName: liveMembershipParameterName,
-      stringValue: "shadow",
+      value: "shadow",
       description:
         "Live-membership enforcement mode for privileged resolvers: permissive | shadow | strict",
     });
@@ -1709,6 +1713,9 @@ export class BackendStack extends cdk.Stack {
           // Dimension of the LiveAuthzDenied metric (utils/emf.ts); unset
           // would label it with the default "dev".
           ENVIRONMENT: props.environment,
+          // assignUserRole writes a 'user-role-assignment' audit row before
+          // it changes anything (CIT-568).
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -2081,6 +2088,10 @@ export class BackendStack extends cdk.Stack {
     // Read+write: assignUserRole puts the row, every sign-out path raises its
     // revokedBefore watermark (UpdateItem), and the caller check gets it.
     userOrgMembershipTable.grantReadWriteData(userManagementResolverFunction);
+    // Append-only ledger: PutItem only, no grantWriteData.
+    userManagementResolverFunction.addToRolePolicy(
+      auditLedgerPutItemStatement(),
+    );
     userManagementResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

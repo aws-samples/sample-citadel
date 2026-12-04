@@ -262,9 +262,9 @@ BackendStack, so this added zero new stack edges.
 
 | # | Alarm name | Metric / expression | Threshold | Period × Eval (datapoints) | `treatMissingData` | Action |
 |---|---|---|---|---|---|---|
-| A1 | `citadel-workflow-node-failure-${env}` | Metrics Insights `SUM(NodeFailure)` across `WorkflowId`/`AgentId` | ≥ 1 | 5m × 3 (1) | `notBreaching` | Trace viewer + DLQ check |
+| A1 | `citadel-workflow-node-failure-${env}` | Metrics Insights `SUM(NodeFailure)` across `WorkflowId`/`AgentId` | ≥ 1 (dev), ≥ 3 (prod), see [per-environment thresholds](#alarm-thresholds-per-environment) | 5m × 3 (1) | `notBreaching` | Trace viewer + DLQ check |
 | A2 | `citadel-workflow-queue-wait-${env}` | Metrics Insights `MAX(NodeQueueWaitMs)` | > 30000 ms | 5m × 3 (3) | `notBreaching` | Worker concurrency/throttles |
-| A3 | `citadel-appsync-5xx-${env}` | `AWS/AppSync 5XXError` (dim `GraphQLAPIId`) | ≥ 5 | 5m × 1 (1) | `notBreaching` | Resolver logs / X-Ray |
+| A3 | `citadel-appsync-5xx-${env}` | `AWS/AppSync 5XXError` (dim `GraphQLAPIId`) | ≥ 5 in 1 period (dev), ≥ 10 in 2 consecutive periods (prod) | 5m × 1 (1) dev, 5m × 2 (2) prod | `notBreaching` | Resolver logs / X-Ray |
 | A4 | `citadel-dlq-not-empty-${env}` (see DLQ-alarm note below) | Math expression: sum of `ApproximateNumberOfMessagesVisible` (Maximum) across the explicit, test-drift-guarded list of every `citadel-*dlq*` queue (CloudWatch rejects an Insights `LIKE` filter at alarm create) | ≥ 1 | 5m × 1 (1) | `notBreaching` | Per-consumer redrive procedure: [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) |
 | A5 | `citadel-cost-reconciler-stalled-${env}` | `Citadel/CostReconciler WindowsReconciled` (dim `Environment`) | < 1 | 1h × 3 (3) | **`breaching`** — absence IS the failure | Check reconciler Lambda/schedule |
 | A6 | `citadel-cost-drift-high-${env}` | `Citadel/CostReconciler AbsEstimateDriftPct` (dim `Environment`) | > 25% | 1h × 3 (3) | `notBreaching` | Pricing catalog freshness |
@@ -299,10 +299,48 @@ closed to the last-known-good mode, else `strict`, and emit
 on Sum > 0 over 5 minutes (`notBreaching` on missing data), routed through
 the same alarm topic as the other ArbiterStack alarms.
 
-Every alarm carries an in-code comment marking its threshold as a
-**dev-calibrated starting point**. The existing `OffFrontierEscalations`
+Every alarm threshold is a **starting point**, not a calibrated value; A1–A4
+read theirs from the per-environment settings below, the others are still
+dev-calibrated constants in `telemetry-stack.ts`. The existing `OffFrontierEscalations`
 alarm (arbiter-stack) and the backend-stack Lambda error/throttle alarms are
 retained unchanged — they are surfaced on the dashboard, not re-created here.
+
+## Alarm thresholds per environment
+
+The thresholds of A1–A4 and the shared-DLQ alarm are per-environment settings
+in `backend/lib/alarm-thresholds.ts` (CIT-565), chosen by environment name at
+synth time. They used to be dev-calibrated numbers inlined next to each alarm,
+so production ran the dev numbers.
+
+| Profile | A1 node failures per 5m | A2 queue wait (ms) | A3 AppSync 5XX per 5m | A4 DLQ messages | Periods (datapoints) A1 / A2 / A3 / A4 |
+|---|---|---|---|---|---|
+| dev | 1 | 30000 | 5 | 1 | 3 (1) / 3 (3) / 1 (1) / 1 (1) |
+| prod | 3 | 30000 | 10 | 1 | 3 (1) / 3 (3) / 2 (2) / 1 (1) |
+
+- **Which environment gets which.** `prod`: `staging`, and `prod`, `production`
+  or `prd` on their own or followed by `-`, `_`, `.` or a digit and more
+  (`prod-eu`, `prd1`). `dev`: everything else (`dev`, `test`, a PR stack, a
+  sandbox). A name that only starts with those letters (`product-demo`) is not
+  production. `ALARM_THRESHOLD_PROFILE=dev|prod` at synth time forces a profile
+  for any environment, for example a load-test environment that should alarm
+  like production; any other value fails the synth.
+- **Why the prod set differs.** A single failed node, or a lone 5XX burst, is
+  expected noise at production volume and should not page an on-call, so the
+  node-failure count rises to 3 and A3 must breach in two consecutive 5 minute
+  periods at 10. The queue-wait bound (30 s) and "any message in a DLQ" are
+  user-visible or lost-work conditions and stay the same.
+- **They are defaults, not calibrated values.** The prod numbers are reasoned
+  starting points chosen before real traffic existed. Calibrate them with the
+  procedure below and record the change as an ADR.
+- **Changing a number** means changing `backend/lib/alarm-thresholds.ts`, this
+  table and `backend/test/alarm-thresholds.test.ts` together; the test fails
+  if the code and this table disagree, and `backend/test/telemetry-stack.test.ts`
+  checks the synthesized alarms of a dev and a prod environment against the
+  same sets.
+
+Not yet done (CIT-565 stays open for them): the two-week baseline on pilot
+traffic, the ADR, composite paging alarms (they need a second SNS topic to
+tell paging from ticketing) and the recorded SLOs.
 
 ## Tuning path (binding procedure, not a one-time calibration)
 

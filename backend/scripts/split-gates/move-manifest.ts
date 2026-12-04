@@ -2052,14 +2052,25 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
   },
   // Live membership check enforcement-mode SSM parameter (CIT-463,
   // utils/live-membership-mode.ts). Separate from the role gate so the two
-  // flip independently. Logical ID confirmed via a live
-  // `bash scripts/split-gates.sh dev` run.
+  // flip independently. CIT-558: it is no longer a CloudFormation-managed
+  // AWS::SSM::Parameter (the former LiveMembershipModeParam75C2298F entry is
+  // gone: that resource was removed, and CFN would revert an operator's
+  // `strict` on a redeploy). BackendStack seeds it ONLY WHEN ABSENT through
+  // lib/create-only-ssm-seed.ts, the same shape as RoleGateModeSeed above.
+  // Logical IDs confirmed via a live `bash scripts/split-gates.sh dev` run.
   {
-    logicalId: "LiveMembershipModeParam75C2298F",
+    logicalId: "LiveMembershipModeSeed30CBCD29",
     justification:
-      "Live membership check enforcement mode (permissive|shadow|strict) for " +
-      "the privileged user-management mutations; seeded at shadow. Additive " +
-      "SSM parameter, no existing resource changes (CIT-463).",
+      "Seed-if-absent custom resource for the live-membership mode " +
+      "parameter: Create-only PutParameter with Overwrite=false, so a deploy " +
+      "never changes an existing value. Additive (CIT-558).",
+  },
+  {
+    logicalId: "LiveMembershipModeSeedCustomResourcePolicy4225BE23",
+    justification:
+      "Inline policy of the AwsCustomResource singleton role: " +
+      "ssm:PutParameter on the one live-membership parameter ARN, no " +
+      "wildcard (CIT-558).",
   },
   // ═══════════════════════════════════════════════════════════════════════
   // Board task 4cc234d1 — Query.getPlatformAlarms cross-stack AppSync
