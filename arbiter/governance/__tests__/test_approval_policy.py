@@ -620,3 +620,13 @@ class TestRiskClassMap:
         table = {'aws_*': 'medium', 'aws_s3_delete_*': 'high'}
         assert ap.resolve_risk_class('aws_s3_delete_object', tool_map=table) == 'high'
         assert ap.resolve_risk_class('aws_s3_get_object', tool_map=table) == 'medium'
+
+
+class TestAsScalarFloats:
+    @pytest.mark.parametrize('bad', [float('nan'), float('inf'), float('-inf')])
+    def test_non_finite_floats_are_rejected(self, bad):
+        assert ap._as_scalar(bad) is ap._BAD
+
+    @pytest.mark.parametrize('good', [0.0, -1.5, 3.25, 1e308])
+    def test_finite_floats_pass_through(self, good):
+        assert ap._as_scalar(good) == good

@@ -22,7 +22,6 @@ from governance.ledger import LedgerWriteError  # noqa: E402
 from governance.models import ArbitrationDecision  # noqa: E402
 
 import approval_policy_gate as gate_mod  # noqa: E402
-from approval_policy_gate import ApprovalPolicyGate  # noqa: E402
 from constitution_gate import KNOWN_CHILD_SCOPES  # noqa: E402
 
 
@@ -99,7 +98,7 @@ def make_gate(
         write_finding_fn=findings,
     )
     kwargs.update(over)
-    return ApprovalPolicyGate(**kwargs), findings
+    return gate_mod.ApprovalPolicyGate(**kwargs), findings
 
 
 @pytest.fixture(autouse=True)

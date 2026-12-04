@@ -44,7 +44,6 @@ from common.approval_requests import (
     TOOL_APPROVALS_ATTR,
     build_approval_request,
     earliest_timeout_seconds,
-    is_awaiting,
     sanitize_pending_calls,
     strictest_approver_role,
     tool_scope_key,

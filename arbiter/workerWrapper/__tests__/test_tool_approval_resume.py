@@ -38,7 +38,10 @@ from governed_tool_handler import (  # noqa: E402
     drain_awaiting_approval,
 )
 from governance_tool_hook import GovernanceEvaluator, tool_call_key  # noqa: E402
-from tool_idempotency_hook import ComposedToolHook  # noqa: E402
+from tool_idempotency_hook import (  # noqa: E402
+    ComposedToolHook,
+    drain_governance_refusals,
+)
 
 try:
     import strands
@@ -355,8 +358,7 @@ class TestSignalCrossesSubprocessBoundary:
         parsed, code = _run_main(source)
         assert code not in (None, 0)
         assert 'awaitingApproval' not in parsed
-        import tool_idempotency_hook as hook
-        hook.drain_governance_refusals()
+        drain_governance_refusals()
 
 
 _E2E_MODULE = textwrap.dedent('''

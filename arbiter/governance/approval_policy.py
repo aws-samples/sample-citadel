@@ -47,6 +47,7 @@ constitution gate applies to declared tools); over-matching is the safe side.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -262,11 +263,7 @@ def _as_scalar(value: Any) -> Any:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return (
-            value
-            if value == value and value not in (float('inf'), float('-inf'))
-            else _BAD
-        )
+        return value if math.isfinite(value) else _BAD
     if isinstance(value, Decimal):
         if not value.is_finite():
             return _BAD

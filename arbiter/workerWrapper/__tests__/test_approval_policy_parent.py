@@ -32,7 +32,6 @@ if _WORKER_DIR not in sys.path:
 
 from governance.models import ArbitrationDecision, GovernanceFinding  # noqa: E402
 
-import constitution_gate  # noqa: E402
 from constitution_gate import (  # noqa: E402
     OutboxIdentity,
     drain_findings_outbox,
