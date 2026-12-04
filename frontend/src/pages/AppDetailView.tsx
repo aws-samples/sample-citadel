@@ -83,13 +83,15 @@ import {
 import { PageContainer } from '../components/PageContainer';
 import { ExecutionDetailSheet } from '../components/ExecutionDetailSheet';
 import { ExecutionDecisionDialog, ExecutionDecisionKind } from '../components/ExecutionDecisionDialog';
-import { normalizeExecutionStatus, isRunning, isAwaitingApproval } from '../lib/execution-status';
+import { normalizeExecutionStatus, isRunning, isAwaitingApproval, isTerminal } from '../lib/execution-status';
 import {
   isAppManifestConflict,
   APP_MANIFEST_CONFLICT_TITLE,
   APP_MANIFEST_CONFLICT_DESCRIPTION,
 } from '../lib/app-manifest-conflict';
 import { RunWorkflowDialog } from '../components/RunWorkflowDialog';
+import { DeleteAppDialog, type DeleteAppTarget } from '../components/DeleteAppDialog';
+import { canDeleteApp } from '../utils/appDeletePermission';
 
 // ---- Types ----
 
@@ -504,7 +506,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
   const [editBindingSaving, setEditBindingSaving] = useState(false);
 
   // Bind workflow dialog
-  const { canApproveExecutions, loading: orgLoading, selectedOrganization } = useOrganization();
+  const { canApproveExecutions, loading: orgLoading, selectedOrganization, isAdmin, currentUser } = useOrganization();
   const [bindWorkflowDialogOpen, setBindWorkflowDialogOpen] = useState(false);
   const [unboundWorkflows, setUnboundWorkflows] = useState<Array<{ workflowId: string; name: string; status: string; version: number; createdAt: string; shortId: string; hasPlaceholders: boolean; appId?: string | null }>>([]);
   const [loadingUnboundWorkflows, setLoadingUnboundWorkflows] = useState(false);
@@ -534,6 +536,10 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
   const [createKeyDialogOpen, setCreateKeyDialogOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('');
   const [creatingKey, setCreatingKey] = useState(false);
+
+  // Delete flow state: a snapshot of the app taken when the dialog opens, so
+  // a reload mid-flow (after an unpublish) does not change what it asks for.
+  const [deleteTarget, setDeleteTarget] = useState<DeleteAppTarget | null>(null);
 
   // Unpublish flow state
   const [unpublishDialogOpen, setUnpublishDialogOpen] = useState(false);
@@ -2419,6 +2425,26 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 </Button>
               </>
             )}
+            {canDeleteApp(app, currentUser, isAdmin) && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1 text-xs flex-shrink-0 ml-6 text-destructive border-destructive/50 hover:bg-destructive/10"
+                onClick={() =>
+                  setDeleteTarget({
+                    appId: app.appId,
+                    name: app.name,
+                    status: app.status,
+                    agentCount: app.agentBindings?.length ?? 0,
+                    workflowCount: app.workflowIds?.length ?? 0,
+                  })
+                }
+                data-testid="delete-app-button"
+              >
+                <Trash2 className="size-4" />
+                Delete
+              </Button>
+            )}
           </div>
 
           {/* Tabs */}
@@ -2487,6 +2513,23 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
           onRun={handleRunWorkflow}
         />
       )}
+
+      {/* Delete dialog (a published app is unpublished first) */}
+      <DeleteAppDialog
+        app={deleteTarget}
+        inFlightExecutions={executions.filter((e) => !isTerminal(e.status)).length}
+        onDeleted={(warnings) => {
+          toast.success(`Deleted ${deleteTarget?.name ?? 'app'}`);
+          warnings.forEach((w) => toast.warning(w));
+          setDeleteTarget(null);
+          onBack();
+        }}
+        onClose={(changed) => {
+          setDeleteTarget(null);
+          // The app was unpublished on the way; show its new state.
+          if (changed) void loadApp();
+        }}
+      />
 
       {/* Unpublish dialog */}
       <Dialog open={unpublishDialogOpen} onOpenChange={(open) => {

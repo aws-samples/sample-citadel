@@ -124,7 +124,9 @@ import {
 import { getAppMetrics as getAppMetricsImpl } from "./app-metrics-handler";
 import {
   callerMeetsAppRole,
+  grantBlockedReason,
   revokeBlockedReason,
+  type GrantBlockedReason,
   type RevokeBlockedReason,
 } from "../utils/app-manifest-access";
 import {
@@ -142,7 +144,18 @@ import {
   type AppMetaRow,
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  recordDeleteAudit,
+  writeAuditRow,
+} from "../utils/governance-ledger-writer";
+import {
+  countRunningExecutions,
+  deleteAppProjectionRow,
+  deleteRevokedKeyRows,
+  loadAppRows,
+  publishedSignals,
+  runningExecutionsWarning,
+} from "../utils/app-delete-cascade";
 import { assertEnabledCatalogModel as assertEnabledCatalogModelShared } from "../utils/model-catalog";
 
 // ---------------------------------------------------------------------------
@@ -394,6 +407,27 @@ function newOrgMatcher(): ReturnType<typeof createOrgMatcher> {
     if (!table) throw new Error("ORGANIZATIONS_TABLE is not configured");
     return listLiveOrganisationNames(getDocClient(), table);
   });
+}
+
+/**
+ * The organisation matcher for one request. The same matcher serves every
+ * caller-versus-app comparison the request makes (the access gate runs more
+ * than once per mutation), so the organisations table is read at most once per
+ * request. A value that is not an object (never the case for an AppSync event)
+ * gets a fresh matcher.
+ */
+const requestOrgMatchers = new WeakMap<
+  object,
+  ReturnType<typeof createOrgMatcher>
+>();
+function orgMatcherFor(event: unknown): ReturnType<typeof createOrgMatcher> {
+  if (typeof event !== "object" || event === null) return newOrgMatcher();
+  let matcher = requestOrgMatchers.get(event);
+  if (!matcher) {
+    matcher = newOrgMatcher();
+    requestOrgMatchers.set(event, matcher);
+  }
+  return matcher;
 }
 
 /**
@@ -897,7 +931,7 @@ interface ManifestWritePlan<C> {
  * writer of the app's `customDescriptorContent`: this function, and the
  * workflow-binding mirror (`bindWorkflowToApp` / `unbindWorkflowFromApp`
  * hold the lock across re-authorization, the DynamoDB write and the mirror;
- * the reconciler and other binding callers take it inside the mirror).
+ * other binding callers take it inside the mirror).
  * Status writes (`updateResourceStatus`, `submitForApproval`,
  * `decideRecord`) do not take it because they do not write the descriptor:
  * they call the registry's status APIs, which change only the record
@@ -1049,7 +1083,11 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
     orgId: manifest.orgId ?? descriptor.orgId ?? "",
     createdBy: manifest.createdBy ?? descriptor.createdBy ?? "",
     version: toIntVersion(manifest.version ?? descriptor.version),
-    workflowIds: manifest.workflowIds ?? [],
+    // The app's workflow list is owned by the AppsTable #META row. The
+    // manifest's `workflowIds` is an informational mirror that goes stale,
+    // so it is never read here; callers overlay the #META list
+    // (getApp, projectAgentAppNormalized).
+    workflowIds: [],
     agentBindings: manifest.agentBindings ?? [],
     permissions: manifest.permissions ?? [],
     configSchema: manifest.configSchema ?? null,
@@ -1079,10 +1117,48 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
  * (e.g. importBlueprint's GetItem) miss deterministically. Always return the
  * 12-char recordId as appId — mirrors the normalization getApp applies.
  */
-function projectAgentAppNormalized(record: RegistryRecord): ProjectedAgentApp {
+async function projectAgentAppNormalized(
+  record: RegistryRecord,
+): Promise<ProjectedAgentApp> {
   const projected = projectAgentApp(record);
   projected.appId = record.recordId;
+  projected.workflowIds = await readMetaWorkflowIds(record.recordId);
   return projected;
+}
+
+/**
+ * The app's workflow list, read from its AppsTable #META row, the only owner
+ * of that list. Strongly consistent so a response built right after a bind or
+ * unbind sees the write. A missing row, a row without the attribute or a
+ * failed read all give an empty list: the registry manifest's `workflowIds`
+ * is an informational mirror and is never a fallback.
+ */
+async function readMetaWorkflowIds(appId: string): Promise<string[]> {
+  try {
+    const result = await getDocClient().send(
+      new GetCommand({
+        TableName: APPS_TABLE,
+        Key: { appId },
+        ProjectionExpression: "workflowIds",
+        ConsistentRead: true,
+      }),
+    );
+    return metaWorkflowIds(result?.Item);
+  } catch (err) {
+    console.warn("readMetaWorkflowIds: #META read failed, returning no ids", {
+      appId,
+      err: String(err),
+    });
+    return [];
+  }
+}
+
+/** The string ids in a #META row's `workflowIds`, or `[]` when absent. */
+function metaWorkflowIds(meta: Record<string, unknown> | undefined): string[] {
+  const ids = meta?.workflowIds;
+  return Array.isArray(ids)
+    ? ids.filter((id): id is string => typeof id === "string")
+    : [];
 }
 
 /**
@@ -1679,7 +1755,12 @@ async function getApp(
   // org" from "doesn't exist" (that distinction is itself a disclosure).
   if (!isAdminFromEvent(event)) {
     const callerOrgId = await extractOrgFromEvent(event);
-    if (!callerOrgId || callerOrgId !== projected.orgId) {
+    // Exact match, or a case-only difference the organisations table proves
+    // is one organisation (utils/org-identity.ts); anything else fails closed.
+    if (
+      !callerOrgId ||
+      !(await orgMatcherFor(event)(callerOrgId, projected.orgId))
+    ) {
       return null;
     }
   }
@@ -1698,10 +1779,13 @@ async function getApp(
       if (meta.status) projected.status = meta.status;
       if (meta.endpointUrl) projected.endpointUrl = meta.endpointUrl;
       if (meta.apiId) projected.apiId = meta.apiId;
-      if (meta.workflowIds?.length) projected.workflowIds = meta.workflowIds;
     }
+    // #META owns the workflow list: an absent row or attribute is an empty
+    // list, never the manifest's stale mirror.
+    projected.workflowIds = metaWorkflowIds(meta);
   } catch {
-    // DDB read failure is non-fatal — return Registry-only projection.
+    // DDB read failure is non-fatal — return Registry-only projection (the
+    // projection carries no workflow ids, so the list is empty).
   }
 
   // Server-side resolution of createdBy -> display name and per-binding
@@ -1921,7 +2005,7 @@ export async function findAppBySourceProjectId(
         // Type-mismatched record — treat as stale, same as a missing one.
       }
       if (record) {
-        return projectAgentAppNormalized(record);
+        return await projectAgentAppNormalized(record);
       }
       // deleteApp removes the registry record first and the mirror row
       // best-effort; a surviving mirror row must not resurrect a deleted
@@ -2138,7 +2222,7 @@ export async function createApp(
   // Always return the 12-char recordId as appId (not the UUID from
   // customDescriptorContent) — the mirror row, authority unit, and event
   // above are all keyed by record.recordId. Mirrors getApp's normalization.
-  return projectAgentAppNormalized(record);
+  return await projectAgentAppNormalized(record);
 }
 
 /**
@@ -2231,7 +2315,12 @@ async function updateApp(
     // Reject unconditionally (not just for non-owners) rather than silently
     // ignoring the field, so a caller sees an explicit error instead of a
     // confusing partial-apply.
-    if (input.orgId !== undefined && input.orgId !== existingManifest.orgId) {
+    // A case-only difference that the organisations table proves is one
+    // organisation is the same organisation, not a reassignment.
+    if (
+      input.orgId !== undefined &&
+      !(await orgMatcherFor(event)(input.orgId, existingManifest.orgId))
+    ) {
       throw new Error(
         "ValidationError: orgId cannot be changed on an existing app",
       );
@@ -2571,7 +2660,7 @@ async function updateApp(
 
     // Overlay decision fields onto the projection so the response includes
     // them even before a subsequent read hydrates them from DDB.
-    const projected = projectAgentAppNormalized(finalRecord);
+    const projected = await projectAgentAppNormalized(finalRecord);
     (projected as unknown as Record<string, unknown>).decidedBy =
       result.decidedBy;
     (projected as unknown as Record<string, unknown>).statusReason =
@@ -2758,40 +2847,133 @@ async function updateApp(
     }
   }
 
-  return projectAgentAppNormalized(finalRecord);
+  return await projectAgentAppNormalized(finalRecord);
 }
 
+/** Strings of an unknown value, in order, without duplicates. */
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((v): v is string => typeof v === "string"))];
+}
+
+/**
+ * Deletes an app and finishes the cascade (CIT-536, CIT-541).
+ *
+ * Guards, all before the first destructive write (a refusal has no side
+ * effects):
+ *   1. kind: only an app record. Any other recordId is "App not found", the
+ *      same answer as a missing one.
+ *   2. access: owner or admin (assertManifestOwnerAccess).
+ *   3. publish state: refused while any signal says the app is published (the
+ *      METADATA status, an apiId, a key row that is not REVOKED, or
+ *      manifest.status). Deleting the METADATA row of a published app would
+ *      lose the apiId and orphan the API Gateway endpoint, so an unreadable
+ *      row or key listing fails closed. The caller unpublishes first.
+ *   4. the delete audit row (scope app-delete), written before anything is
+ *      destructive; a ledger failure refuses the delete.
+ *
+ * Cascade: revoke the authority unit (the row is kept), clear appId on the
+ * bound workflows (kept), delete the REVOKED key rows, delete the registry
+ * record (point of no return), then the agents-table projection row, the
+ * METADATA row and the app.deleted event. Bound agents are never deleted.
+ * Executions still running for the app's workflows only produce a warning.
+ */
 async function deleteApp(
   appId: string,
   userId: string,
   event: unknown,
 ): Promise<unknown> {
   const existing = await getRegistryService().getResource("agent", appId);
-  if (!existing) {
+  if (!existing || resolveKind(existing) !== "app") {
     throw new Error("App not found");
   }
   const projection = projectAgentApp(existing);
 
   // Finding 6400b440: deleteApp is destructive and irreversible — gate it
   // at 'owner' (matching grant/revoke's requirement, NOT the editor-level
-  // lifecycle mutations from 8f8fd119) BEFORE any side effect. Must run
-  // before revokeFabricatorAuthority and before deleteResource so a refused
-  // caller triggers zero calls to either.
+  // lifecycle mutations from 8f8fd119) BEFORE any side effect. Runs before
+  // the publish-state read so a refused caller learns nothing about it.
   await assertManifestOwnerAccess(appId, existing, event);
+
+  const manifest = readManifest(existing);
+  const doc = getDocClient();
+  const rows = await loadAppRows(doc, APPS_TABLE, appId);
+  const signals = publishedSignals(rows, manifest.status);
+  if (signals.length > 0) {
+    throw new Error(
+      `App ${appId} is published (${signals.join("; ")}). Unpublish it before deleting it.`,
+    );
+  }
+
+  const warnings: string[] = [];
+  const boundAgentIds = stringList(
+    (manifest.agentBindings ?? []).map((b) => b?.agentId),
+  );
+  const unboundWorkflowIds = stringList(rows.meta?.workflowIds);
+  const keyIds = rows.keyRows.map((k) => k.keyId);
+  const executionWorkflowIds = stringList([
+    ...unboundWorkflowIds,
+    ...stringList(manifest.workflowIds),
+  ]);
+  if (executionWorkflowIds.length > 0) {
+    const warning = runningExecutionsWarning(
+      await countRunningExecutions(
+        doc,
+        process.env.EXECUTIONS_TABLE,
+        executionWorkflowIds,
+      ),
+    );
+    if (warning) warnings.push(warning);
+  }
+
+  // The ledger refuses a row without an organisation. A legacy record may
+  // carry none, so fall back to the caller's own.
+  const orgId = projection.orgId || (await extractOrgFromEvent(event)) || "";
+  if (!orgId) {
+    throw new Error(
+      `Cannot delete app ${appId}: it has no organisation and the caller's organisation could not be determined, so the deletion cannot be recorded.`,
+    );
+  }
+  const cascade = {
+    workflowsUnbound: unboundWorkflowIds.length,
+    keyRowsRemoved: keyIds.length,
+    boundAgentsKept: boundAgentIds.length,
+  };
+  await recordDeleteAudit({
+    kind: "app",
+    recordId: appId,
+    orgId,
+    actor: { sub: userId, role: isAdminFromEvent(event) ? "admin" : "owner" },
+    ids: { boundAgentIds, workflowIds: unboundWorkflowIds, keyIds },
+    cascade,
+    reason: `prior status ${existing.status ?? "unknown"}; ${cascade.workflowsUnbound} workflows unbound; ${cascade.keyRowsRemoved} key rows removed; ${cascade.boundAgentsKept} bound agents kept`,
+  });
 
   // US-ARB-014: revoke the per-app fabricator authority unit BEFORE the
   // registry delete. If revoke throws an unrecoverable error we do NOT
   // continue to the delete — this prevents the dangerous state "record gone
   // but authority unit still active". Benign ConditionalCheckFailedException
   // (already revoked / missing) is swallowed inside revokeFabricatorAuthority.
+  // The revoked row is kept as an audit record.
   await revokeFabricatorAuthority(appId);
 
   // CIT-286: clear workflow.appId on every bound workflow BEFORE the
   // registry record and #META row are deleted. Best-effort per-workflow;
-  // errors are logged but not thrown (the app is about to be deleted).
+  // errors are logged but not thrown. The workflows themselves are kept.
   await bindingServiceUnbindAll(getBindingDeps(), appId, { userId });
 
+  // Revoked key rows hold hashes only. Removed before the registry delete so
+  // a failure here is still retryable (the app record exists).
+  await deleteRevokedKeyRows(doc, APPS_TABLE, appId, rows.keyRows);
+
   await getRegistryService().deleteResource("agent", appId);
+
+  // Past the point of no return: the remaining steps never throw.
+  if (!(await deleteAppProjectionRow(doc, AGENT_CONFIG_TABLE, appId))) {
+    warnings.push(
+      "The agents-table projection row of this app could not be removed and may need cleaning up.",
+    );
+  }
 
   // Eventually-consistent mirror: drop the AppsTable #META row so OrgIndex
   // (Step 3) stops surfacing the deleted app. Helper never throws.
@@ -2801,9 +2983,10 @@ async function deleteApp(
     appId,
     orgId: projection.orgId,
     userId,
+    cascade,
   });
 
-  return { success: true, message: `App ${appId} deleted` };
+  return { success: true, message: `App ${appId} deleted`, warnings };
 }
 
 // `event` is OPTIONAL and gates on 'editor' when present (finding
@@ -2827,7 +3010,7 @@ async function bindWorkflowToApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
-  return projectAgentAppNormalized(updated ?? record);
+  return await projectAgentAppNormalized(updated ?? record);
 }
 
 /**
@@ -2896,7 +3079,7 @@ async function unbindWorkflowFromApp(
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
-  return projectAgentAppNormalized(updated ?? record);
+  return await projectAgentAppNormalized(updated ?? record);
 }
 
 // Exported for reuse by intake-orchestration-resolver (via
@@ -3105,7 +3288,7 @@ export async function updateAgentBinding(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 // Exported for reuse by intake-orchestration-resolver (via
@@ -3214,7 +3397,7 @@ export async function addAppComponent(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 /** Itemized outcome of `ensureAppAgentBindings` (partial success by design). */
@@ -3388,7 +3571,7 @@ async function removeAppComponent(
     userId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppConfigSchema(
@@ -3445,7 +3628,7 @@ async function setAppConfigSchema(
 
   await emitEvent("app.config.schema.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppConfigValues(
@@ -3504,7 +3687,7 @@ async function setAppConfigValues(
 
   await emitEvent("app.config.values.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 async function setAppAuthConfig(
@@ -3534,7 +3717,7 @@ async function setAppAuthConfig(
 
   await emitEvent("app.auth.config.set", { appId, userId });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 /**
@@ -3615,15 +3798,26 @@ async function callerMeetsManifestRole(
 
   const callerOrgId = await extractOrgFromEvent(event);
   const manifest = readManifest(record);
-  if (!callerOrgId || callerOrgId !== manifest.orgId) {
+  // Exact match, or a case-only difference the organisations table proves is
+  // one organisation (utils/org-identity.ts); anything else fails closed.
+  if (
+    !callerOrgId ||
+    !(await orgMatcherFor(event)(callerOrgId, manifest.orgId))
+  ) {
     return false;
   }
 
   // Role hierarchy, the same-org requirement and the backward-compat
   // implicit-creator-owner fallback (apps created before owner entries were
   // populated) live in utils/app-manifest-access.ts so the write gate applies
-  // the identical rule.
-  return callerMeetsAppRole(manifest, callerId, callerOrgId, requiredRole);
+  // the identical rule. The organisation was matched above.
+  return callerMeetsAppRole(
+    manifest,
+    callerId,
+    callerOrgId,
+    requiredRole,
+    true,
+  );
 }
 
 /**
@@ -3651,19 +3845,31 @@ async function grantAppAccess(
   const { record: updated } = await commitManifestMutation({
     appId,
     access: { event, role: "owner" },
-    plan: () => ({
-      mutate: (m) => {
-        const access = m.access || {};
-        access[targetUserId] = {
-          role,
-          grantedAt: now,
-          grantedBy: grantingUserId,
-        };
-        m.access = access;
-        m.version = (m.version ?? 1) + 1;
-      },
-      context: undefined,
-    }),
+    plan: (record) => {
+      // Under the manifest lock, against the fresh manifest: a concurrent
+      // grant or revoke cannot make this check stale.
+      const blocked = grantBlockedReason(
+        readManifest(record),
+        targetUserId,
+        role,
+      );
+      if (blocked) {
+        throw new Error(GRANT_BLOCKED_MESSAGES[blocked]);
+      }
+      return {
+        mutate: (m) => {
+          const access = m.access || {};
+          access[targetUserId] = {
+            role,
+            grantedAt: now,
+            grantedBy: grantingUserId,
+          };
+          m.access = access;
+          m.version = (m.version ?? 1) + 1;
+        },
+        context: undefined,
+      };
+    },
   });
 
   await emitEvent("app.access.granted", {
@@ -3673,8 +3879,15 @@ async function grantAppAccess(
     grantedBy: grantingUserId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
+
+const GRANT_BLOCKED_MESSAGES: Record<GrantBlockedReason, string> = {
+  last_owner:
+    "ValidationError: cannot demote the last owner of an app; grant owner to another user first",
+  creator_implicit_owner_ends:
+    "ValidationError: granting the creator a role below owner would end their implicit owner role and leave the app with no owner; grant owner to another user first",
+};
 
 const REVOKE_BLOCKED_MESSAGES: Record<RevokeBlockedReason, string> = {
   last_owner:
@@ -3717,7 +3930,7 @@ async function revokeAppAccess(
     revokedBy: revokingUserId,
   });
 
-  return projectAgentAppNormalized(updated);
+  return await projectAgentAppNormalized(updated);
 }
 
 // ===========================================================================

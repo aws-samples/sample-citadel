@@ -151,6 +151,18 @@ jest.mock("../../services/registry-service", () => {
   };
 });
 
+// The hardened delete writes an audit row and checks references before it
+// deletes; these suites test other behaviour, so both are stubbed to the
+// permissive case. agent-config-resolver-delete-hardening.test.ts covers them.
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  recordDeleteAudit: jest.fn().mockResolvedValue("finding-1"),
+}));
+jest.mock("../../utils/agent-referrers", () => ({
+  ...jest.requireActual("../../utils/agent-referrers"),
+  findAgentReferrers: jest.fn().mockResolvedValue([]),
+}));
+
 // ── Mock the project-org-access gate for activateProjectAgents dispatch ──
 const mockAssertProjectOrgAccess = jest.fn();
 jest.mock("../../utils/project-org-access", () => ({

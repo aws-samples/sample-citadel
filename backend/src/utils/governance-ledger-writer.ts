@@ -16,8 +16,13 @@
  *   - optional camelCase aliases emitted only when present: orgId, runId,
  *     traceId.
  *
- * Additive attributes `decided_by` and `ttl` follow the sibling TS writers;
- * projectFinding ignores unknown attributes.
+ * Additive attributes `decided_by`, `ttl` and `details` follow the sibling TS
+ * writers; projectFinding ignores unknown attributes. `details` is an optional
+ * JSON string (ids and counts only, secret-looking keys and values redacted,
+ * see sanitizeDetails) that is written only when the caller passes it.
+ *
+ * Retention is 90 days unless the scope has an entry in
+ * RETENTION_DAYS_BY_SCOPE (the delete scopes keep rows for 365 days).
  *
  * `decision` is lowercase `permit` | `deny` (the ArbitrationDecision literals
  * Ledger.tsx filters on). `orgId` is REQUIRED: an org-less row is visible to
@@ -39,6 +44,34 @@ const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
 const TTL_DAYS = 90; // Same default retention as the sibling writers.
 
+/** Per-scope retention overrides. Scopes not listed use TTL_DAYS. */
+const RETENTION_DAYS_BY_SCOPE: Readonly<Partial<Record<string, number>>> = {
+  "app-delete": 365,
+  "agent-delete": 365,
+};
+
+/** Upper bound for the serialized `details` JSON string, in UTF-16 units. */
+const MAX_DETAILS_CHARS = 8192;
+/** Arrays longer than this are cut, with a sibling `<key>Omitted` count. */
+const MAX_DETAILS_ARRAY = 50;
+const MAX_DETAILS_DEPTH = 5;
+const REDACTED = "[REDACTED]";
+
+/** Object keys whose value is replaced wholesale, at any depth. */
+const SECRET_KEY_RE =
+  /hash|secret|token|passw(or)?d|credential|api[-_]?key|authoriz|bearer|private[-_]?key|signature/i;
+/** String values that look like a digest, bearer token or JWT. */
+const SECRET_VALUE_RES: readonly RegExp[] = [
+  /\b[0-9a-f]{40,}\b/i,
+  /\bBearer\s+\S+/i,
+  /\beyJ[\w-]+\.[\w-]+\.[\w-]+/,
+];
+
+/** Retention in days for a scope: its override, else the 90 day default. */
+export function retentionDaysForScope(scope: string): number {
+  return RETENTION_DAYS_BY_SCOPE[scope] ?? TTL_DAYS;
+}
+
 /** Ledger scopes written by this module (stored as `scope_evaluated`). */
 export type AuditScope =
   | "registry-approval"
@@ -46,7 +79,9 @@ export type AuditScope =
   | "workflow-publish-approval"
   | "workflow-unpublish"
   | "intake-privileged-mutation"
-  | "org-enforcement-mode";
+  | "org-enforcement-mode"
+  | "app-delete"
+  | "agent-delete";
 
 export type AuditDecision = "permit" | "deny";
 
@@ -64,6 +99,11 @@ export interface AuditRowInput {
   workflowId?: string;
   runId?: string;
   traceId?: string;
+  /**
+   * Optional structured context (ids and counts only). Stored as a JSON
+   * string after redaction; never put key hashes or credentials here.
+   */
+  details?: Record<string, unknown>;
 }
 
 /** Raised when an audit row cannot be recorded. Callers must fail the mutation. */
@@ -106,12 +146,81 @@ function validate(input: AuditRowInput): void {
   }
 }
 
+function sanitizeValue(value: unknown, depth: number): unknown {
+  if (value === null) return null;
+  if (typeof value === "string") {
+    return SECRET_VALUE_RES.some((re) => re.test(value)) ? REDACTED : value;
+  }
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "boolean") return value;
+  if (depth >= MAX_DETAILS_DEPTH) return "[TRUNCATED]";
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, MAX_DETAILS_ARRAY)
+      .map((entry) => sanitizeValue(entry, depth + 1));
+  }
+  if (typeof value === "object") {
+    return sanitizeObject(value as Record<string, unknown>, depth + 1);
+  }
+  return "[UNSUPPORTED]";
+}
+
+function sanitizeObject(
+  obj: Record<string, unknown>,
+  depth: number,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) continue;
+    if (SECRET_KEY_RE.test(key)) {
+      out[key] = REDACTED;
+      continue;
+    }
+    out[key] = sanitizeValue(value, depth);
+    if (Array.isArray(value) && value.length > MAX_DETAILS_ARRAY) {
+      out[`${key}Omitted`] = value.length - MAX_DETAILS_ARRAY;
+    }
+  }
+  return out;
+}
+
+/**
+ * Redacts and serializes the optional `details` object. Secret-looking keys
+ * and digest/bearer/JWT-looking string values are replaced with "[REDACTED]"
+ * at any depth, long arrays are cut, and a result over MAX_DETAILS_CHARS is
+ * refused (never truncated, a cut JSON string would not parse).
+ */
+function sanitizeDetails(details: unknown, label: string): string {
+  if (
+    details === null ||
+    typeof details !== "object" ||
+    Array.isArray(details)
+  ) {
+    throw new LedgerWriteError(
+      `Ledger audit row refused (${label}): details must be a plain object`,
+    );
+  }
+  const json = JSON.stringify(
+    sanitizeObject(details as Record<string, unknown>, 0),
+  );
+  if (json.length > MAX_DETAILS_CHARS) {
+    throw new LedgerWriteError(
+      `Ledger audit row refused (${label}): details exceed ${MAX_DETAILS_CHARS} characters`,
+    );
+  }
+  return json;
+}
+
 /**
  * Writes one write-once GovernanceFinding row. Resolves to the findingId.
  * Throws LedgerWriteError on any validation or write failure (fail-closed).
  */
 export async function writeAuditRow(input: AuditRowInput): Promise<string> {
   validate(input);
+  const details =
+    input.details === undefined
+      ? undefined
+      : sanitizeDetails(input.details, `scope=${input.scope}`);
 
   const table = process.env.GOVERNANCE_LEDGER_TABLE;
   if (!table) {
@@ -135,13 +244,16 @@ export async function writeAuditRow(input: AuditRowInput): Promise<string> {
     scope_evaluated: input.scope,
     decided_by: input.decidedBy,
     orgId: input.orgId,
-    ttl: timestamp + TTL_DAYS * 86400,
+    ttl: timestamp + retentionDaysForScope(input.scope) * 86400,
   };
   if (input.runId !== undefined) {
     item.runId = input.runId;
   }
   if (input.traceId !== undefined) {
     item.traceId = input.traceId;
+  }
+  if (details !== undefined) {
+    item.details = details;
   }
 
   try {
@@ -160,4 +272,86 @@ export async function writeAuditRow(input: AuditRowInput): Promise<string> {
     );
   }
   return findingId;
+}
+
+export interface DeleteAuditInput {
+  kind: "app" | "agent";
+  recordId: string;
+  /** Server-derived tenant of the record. */
+  orgId: string;
+  /** Server-derived caller identity and role, never client input. */
+  actor: { sub: string; role: string };
+  /** Related record ids by label, e.g. boundAgentIds, keyIds. Ids only. */
+  ids?: Record<string, string[]>;
+  /** Cascade summary counts by label, e.g. workflowsUnbound. Counts only. */
+  cascade?: Record<string, number>;
+  /** Extra human text appended to the row reason. */
+  reason?: string;
+  runId?: string;
+  traceId?: string;
+}
+
+const DELETE_SCOPE: Readonly<Record<DeleteAuditInput["kind"], AuditScope>> = {
+  app: "app-delete",
+  agent: "agent-delete",
+};
+
+function validateDeleteAudit(input: DeleteAuditInput): void {
+  const refuse = (what: string): never => {
+    throw new LedgerWriteError(
+      `Delete audit row refused (kind=${String(input.kind)}): ${what}`,
+    );
+  };
+  if (input.kind !== "app" && input.kind !== "agent") {
+    refuse("kind must be app or agent");
+  }
+  if (isBlank(input.recordId)) refuse("recordId is required");
+  if (isBlank(input.orgId)) refuse("orgId is required");
+  if (isBlank(input.actor?.sub)) refuse("actor.sub is required");
+  if (isBlank(input.actor?.role)) refuse("actor.role is required");
+  for (const [label, list] of Object.entries(input.ids ?? {})) {
+    if (!Array.isArray(list) || list.some((id) => typeof id !== "string")) {
+      refuse(`ids.${label} must be an array of strings`);
+    }
+  }
+  for (const [label, n] of Object.entries(input.cascade ?? {})) {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+      refuse(`cascade.${label} must be a non-negative integer`);
+    }
+  }
+}
+
+/**
+ * Records that an app or agent record is about to be deleted. Delete paths
+ * MUST await this BEFORE their first destructive write: it throws
+ * LedgerWriteError on any validation or write failure (fail closed), and the
+ * caller must then abort without deleting anything. Resolves to the findingId.
+ *
+ * A retry after a mid-cascade failure writes another row, so rows mean
+ * "delete committed to", not "exactly once". Retention is 365 days.
+ */
+export async function recordDeleteAudit(
+  input: DeleteAuditInput,
+): Promise<string> {
+  validateDeleteAudit(input);
+  const scope = DELETE_SCOPE[input.kind];
+  const base = `Delete of ${input.kind} ${input.recordId} by ${input.actor.sub} (role: ${input.actor.role})`;
+  return writeAuditRow({
+    scope,
+    decision: "permit",
+    requestingAgent: scope,
+    targetAgent: input.recordId,
+    reason: isBlank(input.reason) ? base : `${base}; ${input.reason}`,
+    orgId: input.orgId,
+    decidedBy: input.actor.sub,
+    runId: input.runId,
+    traceId: input.traceId,
+    details: {
+      kind: input.kind,
+      recordId: input.recordId,
+      actor: { sub: input.actor.sub, role: input.actor.role },
+      ids: input.ids ?? {},
+      cascade: input.cascade ?? {},
+    },
+  });
 }

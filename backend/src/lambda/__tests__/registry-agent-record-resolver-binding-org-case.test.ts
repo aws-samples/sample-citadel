@@ -163,9 +163,9 @@ const orgScans = () =>
     .commandCalls(ScanCommand)
     .filter((c) => c.args[0].input.TableName === ORGS_TABLE);
 
-// An admin caller: the editor gate compares the caller's organisation claim
-// with the manifest's by `===`, which is a separate comparison from the one
-// under test (see the commit body).
+// An admin caller, so the editor gate (covered by
+// registry-agent-record-resolver-caller-org-and-last-owner.test.ts) is out of
+// the way of the comparison under test.
 const addAgent = () =>
   invokeHandler(
     makeEvent(

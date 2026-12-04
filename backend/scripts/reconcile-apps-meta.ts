@@ -37,10 +37,17 @@
  *        both --dry-run and --apply.
  *
  * Repair policy:
- *   - --dry-run (default) : log every drift line and a summary; no writes.
+ *   - --dry-run (default) : log every drift line, the planned writes and a
+ *                           summary; no writes.
  *   - --apply             : write the `#META` row for every 'missing' case
- *                           via `upsertAppMeta` (safe, additive). 'stale'
- *                           and 'orphan' are LOGGED ONLY — admins decide
+ *                           via `upsertAppMeta` (safe, additive), and
+ *                           rewrite the lagging comparison fields of every
+ *                           'stale' row via `updateAppMetaFields`, with the
+ *                           values of the same projection used for seeding
+ *                           (`projectRegistryRecordToMeta`). The Registry is
+ *                           the source of truth. Fields outside the
+ *                           comparison set are not touched. 'orphan' and
+ *                           'refused' are LOGGED ONLY — admins decide
  *                           whether to fix or remove them.
  *
  * Usage:
@@ -78,6 +85,7 @@ import { extractCitadelKind } from "../src/utils/citadel-kind";
 import {
   AppMetaRow,
   upsertAppMeta,
+  updateAppMetaFields,
   APP_META_SORT_VALUE,
 } from "../src/utils/apps-table-meta";
 
@@ -88,24 +96,18 @@ import {
 export type DriftKind = "missing" | "stale" | "in-sync" | "orphan" | "refused";
 
 /**
- * Comparison set: the fields that drive 'stale' classification. Matches
- * the contract called out in the Step 4 task description, plus
- * `workflowIds` (finding 4d69104a): `bindWorkflowToApp`/
- * `unbindWorkflowFromApp` now write `workflowIds` to BOTH the registry
- * manifest and this mirror synchronously, but a failed/partial mirror
- * write (upsertAppMeta/updateAppMetaFields return false rather than throw)
- * would otherwise drift silently forever — the reconciler is the only
- * backstop for that case, so `workflowIds` must be a comparison field, not
- * a tolerated one. Differences in other fields (description,
- * routingConfig, …) are still tolerated to keep noise low.
+ * Comparison set: the fields that drive 'stale' classification. Differences
+ * in other fields (description, routingConfig, …) are tolerated to keep noise
+ * low.
+ *
+ * `workflowIds` is deliberately NOT compared. The #META row owns an app's
+ * workflow list (bind/unbind and deleteWorkflow write it atomically with
+ * workflow.appId), and the registry manifest's `workflowIds` is an
+ * informational mirror that goes stale, so a difference between the two is
+ * not drift. The list is repaired from the workflow rows by
+ * `reconcile-legacy-rows --reconcile-bindings`, not from the manifest.
  */
-const DRIFT_FIELDS = [
-  "name",
-  "status",
-  "orgId",
-  "version",
-  "workflowIds",
-] as const;
+const DRIFT_FIELDS = ["name", "status", "orgId", "version"] as const;
 export type DriftField = (typeof DRIFT_FIELDS)[number];
 
 /**
@@ -113,16 +115,8 @@ export type DriftField = (typeof DRIFT_FIELDS)[number];
  * are coerced (DDB DocumentClient returns JS numbers; the projection is
  * always a JS number) and null/undefined are normalised to '' so a missing
  * field on either side compares equal to an empty string on the other.
- * Arrays (workflowIds) are compared order-insensitively by value — the
- * registry manifest and the mirror do not guarantee identical insertion
- * order for the same logical set of bound workflow ids.
  */
 function fieldsEqual(_field: DriftField, a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) || Array.isArray(b)) {
-    const aArr = Array.isArray(a) ? [...a].map(String).sort() : [];
-    const bArr = Array.isArray(b) ? [...b].map(String).sort() : [];
-    return aArr.length === bArr.length && aArr.every((v, i) => v === bArr[i]);
-  }
   if (typeof a === "number" || typeof b === "number") {
     return Number(a) === Number(b);
   }
@@ -182,6 +176,30 @@ export function firstDifferingField(
   return null;
 }
 
+/** Fields `updateAppMetaFields` can write that are also comparison fields. */
+export type StaleFieldUpdates = Partial<
+  Pick<AppMetaRow, "name" | "status" | "orgId" | "version" | "workflowIds">
+>;
+
+/**
+ * Returns the comparison fields on which the `#META` row differs from the
+ * projection, with the projection's value for each. Empty when the row is
+ * in sync. Only comparison fields are returned, so a repair never rewrites
+ * description, routingConfig or the timestamps. Pure.
+ */
+export function staleFieldUpdates(
+  projection: AppMetaRow,
+  metaRow: Partial<AppMetaRow>,
+): StaleFieldUpdates {
+  const updates: Record<string, unknown> = {};
+  for (const field of DRIFT_FIELDS) {
+    const a = (projection as unknown as Record<string, unknown>)[field];
+    const b = (metaRow as unknown as Record<string, unknown>)[field];
+    if (!fieldsEqual(field, a, b)) updates[field] = a;
+  }
+  return updates as StaleFieldUpdates;
+}
+
 /**
  * Local, side-effect-free copy of the resolver's human-description
  * extractor. Inlined here rather than imported so the CLI does not pull in
@@ -226,7 +244,8 @@ function extractHumanDescription(raw: string | null | undefined): string {
  *   - status       : manifest.status → record.status → 'DRAFT'
  *                    (manifest mirrors the user-facing status incl. PUBLISHED;
  *                    record.status is the underlying Registry SDK enum)
- *   - workflowIds  : manifest.workflowIds → []
+ *   - workflowIds  : always [] (the #META row owns the list; the manifest
+ *                    mirror is never read, and is not a drift field)
  *   - routingConfig: serialised JSON of manifest.routingConfig (or empty)
  *   - createdBy    : descriptor.createdBy (server-stamped; NEVER manifest) → ''
  *   - createdAt    : record.createdAt.toISOString() → ''
@@ -248,7 +267,7 @@ export function projectRegistryRecordToMeta(
   // Pre-existing dynamic-shape typing (predates finding 4d69104a): the
   // descriptor/manifest blob is untyped JSON with dozens of dotted
   // accesses below (manifest.orgId, .status, .createdBy, .version,
-  // .workflowIds, .routingConfig, …) — narrowing to Record<string,
+  // .routingConfig, …) — narrowing to Record<string,
   // unknown> here would just push an `as` cast onto every one of those
   // accesses with no behavior change. Left as `any` with an explicit
   // suppression rather than a drive-by retype unrelated to this fix.
@@ -286,9 +305,11 @@ export function projectRegistryRecordToMeta(
         ? descriptor.version
         : 1;
 
-  const workflowIds = Array.isArray(manifest.workflowIds)
-    ? (manifest.workflowIds as string[])
-    : [];
+  // The #META row owns an app's workflow list. The manifest's `workflowIds`
+  // is an informational mirror and is never read, so a row written for a
+  // missing app starts with no ids and `reconcile-legacy-rows
+  // --reconcile-bindings` rebuilds the list from the workflow rows.
+  const workflowIds: string[] = [];
 
   // routingConfig is stored as a serialised JSON string in the META row.
   // The manifest may carry it as a structured object; normalise either form.
@@ -473,7 +494,7 @@ interface Summary {
   missing: number;
   stale: number;
   orphan: number;
-  fixed: number; // only mutated under --apply for 'missing'
+  fixed: number; // only mutated under --apply, for 'missing' and 'stale'
   errors: number;
   /** App records refused: forged/mismatched or unstamped identity fields. */
   refused: number;
@@ -615,6 +636,11 @@ async function reconcileFromRegistry(
   // Rows to write (kind=app, server-stamped identity, missing from #META).
   // Collected first so the full plan is printed before any write.
   const planned: AppMetaRow[] = [];
+  // Stale rows: the lagging comparison fields, taken from the projection.
+  const plannedRepairs: Array<{
+    appId: string;
+    updates: StaleFieldUpdates;
+  }> = [];
 
   for (const record of records) {
     summary.scannedRegistry++;
@@ -682,6 +708,10 @@ async function reconcileFromRegistry(
           "info",
           `[agent] appId=${appId} drift=stale    field=${field ?? "<none>"} registry=${String(registryValue)} meta=${String(metaValue)}`,
         );
+        plannedRepairs.push({
+          appId,
+          updates: staleFieldUpdates(projection, metaRow!),
+        });
         break;
       }
       case "orphan":
@@ -702,9 +732,26 @@ async function reconcileFromRegistry(
     log("info", `[plan] planned mirror appId=${row.appId} orgId=${row.orgId}`);
   }
 
+  // Field names only: the values of identity fields are not echoed.
+  log("info", `--- Planned stale repairs: ${plannedRepairs.length} ---`);
+  for (const { appId, updates } of plannedRepairs) {
+    log(
+      "info",
+      `[plan] planned stale repair appId=${appId} fields=${Object.keys(updates).join(",")}`,
+    );
+  }
+
   if (!apply) return;
   for (const row of planned) {
     const ok = await upsertAppMeta(tableName, row);
+    if (ok) {
+      summary.fixed++;
+    } else {
+      summary.errors++;
+    }
+  }
+  for (const { appId, updates } of plannedRepairs) {
+    const ok = await updateAppMetaFields(tableName, appId, updates);
     if (ok) {
       summary.fixed++;
     } else {

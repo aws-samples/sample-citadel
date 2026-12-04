@@ -98,6 +98,7 @@ import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 
 export interface RegistryStackProps extends cdk.StackProps {
   environment: string;
@@ -123,6 +124,13 @@ export interface RegistryStackProps extends cdk.StackProps {
   projectsTable: dynamodb.ITable;
   /** Live membership check (CIT-463) for the fabrication-event subscription authorizer. */
   userOrgMembershipTable: dynamodb.ITable;
+  /**
+   * Query-only here, on the WorkflowIndex GSI: deleteApp counts executions of
+   * the app's workflows that are still running, to warn the caller. Optional
+   * so stack fixtures that predate it keep synthesizing; bin/app.ts always
+   * passes it. Unset, the function reports that it could not check.
+   */
+  executionsTable?: dynamodb.ITable;
 }
 
 export class RegistryStack extends cdk.Stack {
@@ -1176,9 +1184,7 @@ $extensions.setSubscriptionFilter({
     }]
   }]
 })
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`;
 
     const onFabricationEventResolver = new appsyncCfn.CfnResolver(
@@ -1281,6 +1287,21 @@ $util.toJson($ctx.result)`;
       },
     );
 
+    if (props.executionsTable) {
+      registryAgentRecordResolverFunction.addEnvironment(
+        "EXECUTIONS_TABLE",
+        props.executionsTable.tableName,
+      );
+      // Query on the one GSI the in-flight check reads; no table-level or
+      // write access to executions.
+      registryAgentRecordResolverFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:Query"],
+          resources: [`${props.executionsTable.tableArn}/index/WorkflowIndex`],
+        }),
+      );
+    }
     props.appsTable.grantReadWriteData(registryAgentRecordResolverFunction);
     props.workflowsTable.grantReadWriteData(
       registryAgentRecordResolverFunction,

@@ -219,13 +219,13 @@ excludes them because they don't carry both `orgId` and `createdAt`.
 `--apply` mode. It walks the Registry and the AppsTable `#META` rows and
 classifies each record:
 
-| Classification | Meaning                                                             | Reconciler action       |
-| -------------- | ------------------------------------------------------------------- | ----------------------- |
-| `in-sync`      | both sides match on the comparison set                              | nothing                 |
-| `missing`      | Registry record exists, no `#META` row                              | upserts the `#META` row |
-| `stale`        | both sides exist but `name` / `status` / `orgId` / `version` differ | logs only               |
-| `orphan`       | `#META` row exists, no Registry record                              | logs only               |
-| `refused`      | `#META` row exists, its Registry record exists but was refused      | logs only               |
+| Classification | Meaning                                                             | Reconciler action                                          |
+| -------------- | ------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `in-sync`      | both sides match on the comparison set                              | nothing                                                    |
+| `missing`      | Registry record exists, no `#META` row                              | upserts the `#META` row                                    |
+| `stale`        | both sides exist but `name` / `status` / `orgId` / `version` differ | rewrites the differing fields from the Registry projection |
+| `orphan`       | `#META` row exists, no Registry record                              | logs only                                                  |
+| `refused`      | `#META` row exists, its Registry record exists but was refused      | logs only                                                  |
 
 A record is refused when its server-stamped `orgId` or `createdBy` is absent,
 or when its manifest disagrees with them (rules in the header of
@@ -234,11 +234,17 @@ or when its manifest disagrees with them (rules in the header of
 the run summary), not as `orphan`, so a record that exists is never reported as
 a deleted one. The record itself is counted in `refused`.
 
-`stale` and `orphan` stay log-only by design. They are admin-judgment cases:
-`stale` could mean the legacy row is intentionally newer; `orphan` could
-mean the deletion path's `#META` cleanup failed but the user wants a
-tombstone rather than a silent disappearance. Operators inspect logs and
-clean up manually.
+In apply mode a `stale` row has only its differing comparison fields (`name`,
+`status`, `orgId`, `version`, `workflowIds`) rewritten, with the values of the
+same Registry projection used to seed missing rows. Other fields are not
+touched, and each repair counts in `fixed`. Dry run prints the planned repair
+(app id and field names) and writes nothing. The Registry is the source of
+truth, so a `#META` row that is ahead of its record (for example version 19
+against 1) is moved back to the record's value.
+
+`orphan` stays log-only by design: it could mean the deletion path's `#META`
+cleanup failed but the user wants a tombstone rather than a silent
+disappearance. Operators inspect logs and clean up manually.
 
 ### Apps the reconciler refuses (`server-fields-missing`)
 

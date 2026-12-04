@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Pause, Play, Settings, Bot, AlertTriangle } from 'lucide-react';
+import { Pause, Play, Settings, Bot, AlertTriangle, Trash2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -20,6 +20,14 @@ interface AgentCardProps {
   agent: AgentConfig;
   onToggleState: (agent: AgentConfig) => void;
   onConfigure: (agentId: string) => void;
+  /**
+   * Deprecates a registry-backed record. Falls back to `onToggleState` when
+   * absent. The catalogue supplies it so an inactive record (which
+   * `onToggleState` would "activate") deprecates correctly.
+   */
+  onDeprecate?: (agent: AgentConfig) => void;
+  /** Deletes the record. The Delete action is not rendered without it. */
+  onDelete?: (agent: AgentConfig) => void;
   userRole?: string;
 }
 
@@ -38,8 +46,9 @@ function isRegistryBacked(agent: AgentConfig): boolean {
   return agent.registryStatus !== undefined && agent.registryStatus !== null;
 }
 
-export function AgentCard({ agent, onToggleState, onConfigure, userRole }: AgentCardProps) {
+export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDelete, userRole }: AgentCardProps) {
   const [showDeprecateConfirm, setShowDeprecateConfirm] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // Parse config if it's a string
   const config = typeof agent.config === 'string' ? (() => { try { return JSON.parse(agent.config); } catch { return {}; } })() : (agent.config ?? {});
@@ -47,23 +56,45 @@ export function AgentCard({ agent, onToggleState, onConfigure, userRole }: Agent
   // Display name: prefer agent.name (from registry), then config.name, then agentId
   const displayName = (agent as any).name || config?.name || agent.agentId;
 
-  // Only show config button for admin and developer roles
-  const canConfigure = userRole === 'admin' || userRole === 'developer';
+  // Configure is offered to admin, architect and developer roles.
+  const canConfigure = userRole === 'admin' || userRole === 'architect' || userRole === 'developer';
+  // Deprecate (on an inactive record) and Delete are admin/architect actions,
+  // the same roles the backend requires to delete an agent.
+  const canAdminister = userRole === 'admin' || userRole === 'architect';
 
   const registryBacked = isRegistryBacked(agent);
-  // Registry-backed DEPRECATED/REJECTED records surface as internal state
-  // 'inactive' (toInternalState) but are terminal at the registry — no
-  // action can move them anywhere. Legacy 'inactive' stays reversible
-  // (Activate). Decision 3d5843e9 (supersedes a3fb5542): 'maintenance' is
-  // no longer produced by Deactivate, so it is displayed as-is ("Draft" /
-  // "Maintenance" per the existing mapping used on the workflow canvas,
-  // e.g. AgentNode/AgentTrayItem) rather than relabeled to "inactive".
-  const isTerminalDeprecated = registryBacked && agent.state === 'inactive';
+  // Only a record the Registry has DEPRECATED is terminal: no action can move
+  // it anywhere. Other registry-backed records surface as internal state
+  // 'inactive' too (REJECTED, CREATE_FAILED, UPDATE_FAILED, and any record
+  // whose config is incomplete, see demoteIncompleteAgentConfig), but they
+  // can still be configured, deprecated or deleted. Legacy 'inactive' stays
+  // reversible (Activate). Decision 3d5843e9 (supersedes a3fb5542):
+  // 'maintenance' is no longer produced by Deactivate, so it is displayed
+  // as-is ("Draft" / "Maintenance" per the existing mapping used on the
+  // workflow canvas, e.g. AgentNode/AgentTrayItem) rather than relabeled
+  // to "inactive".
+  const isTerminalDeprecated = registryBacked && agent.registryStatus === 'DEPRECATED';
+  const isInactiveRegistryRecord = registryBacked && !isTerminalDeprecated && agent.state === 'inactive';
+  const hasIncompleteConfig = isInactiveRegistryRecord && agent.configStatus === 'incomplete';
+  // Delete is offered once an agent is no longer active; an active agent is
+  // deprecated first.
+  const canDelete = canAdminister && onDelete !== undefined && agent.state !== 'active';
 
   const handleDeprecateConfirm = () => {
     setShowDeprecateConfirm(false);
-    onToggleState(agent);
+    (onDeprecate ?? onToggleState)(agent);
   };
+
+  const handleDeleteConfirm = () => {
+    setShowDeleteConfirm(false);
+    onDelete?.(agent);
+  };
+
+  const stateLabel = isTerminalDeprecated
+    ? 'Deprecated'
+    : hasIncompleteConfig
+      ? 'Incomplete config'
+      : agent.state;
 
   const badgeLabel = registryStatusLabel(agent.registryStatus);
 
@@ -112,7 +143,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, userRole }: Agent
                   : 'bg-muted/20 text-muted-foreground border-0'
               }
             >
-              {isTerminalDeprecated ? 'Deprecated' : agent.state}
+              {stateLabel}
             </Badge>
           </div>
         </div>
@@ -164,8 +195,8 @@ export function AgentCard({ agent, onToggleState, onConfigure, userRole }: Agent
         )}
         
         <div className="flex gap-2 pt-2">
-          {isTerminalDeprecated ? null : agent.state === 'active' && registryBacked ? (
-            <>
+          {isTerminalDeprecated ? null : isInactiveRegistryRecord ? (
+            canAdminister && (
               <Button
                 variant="outline"
                 size="sm"
@@ -175,24 +206,17 @@ export function AgentCard({ agent, onToggleState, onConfigure, userRole }: Agent
                 <AlertTriangle className="size-4 mr-1" />
                 Deprecate
               </Button>
-              <AlertDialog open={showDeprecateConfirm} onOpenChange={setShowDeprecateConfirm}>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>Deprecate {displayName}?</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      This is irreversible. Once deprecated, this agent will no longer be
-                      dispatchable or releasable, and it cannot be reactivated.
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>Cancel</AlertDialogCancel>
-                    <AlertDialogAction onClick={handleDeprecateConfirm}>
-                      Deprecate
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-            </>
+            )
+          ) : agent.state === 'active' && registryBacked ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+              onClick={() => setShowDeprecateConfirm(true)}
+            >
+              <AlertTriangle className="size-4 mr-1" />
+              Deprecate
+            </Button>
           ) : agent.state === 'active' ? (
             <Button
               variant="outline"
@@ -218,13 +242,64 @@ export function AgentCard({ agent, onToggleState, onConfigure, userRole }: Agent
             <Button
               variant="outline"
               size="sm"
+              aria-label="Configure"
+              title="Configure"
               className="bg-transparent border-border text-foreground hover:bg-accent"
               onClick={() => onConfigure(agent.agentId)}
             >
               <Settings className="size-4" />
             </Button>
           )}
+          {canDelete && (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label="Delete"
+              title="Delete"
+              className="bg-transparent border-destructive text-destructive hover:bg-destructive/10"
+              onClick={() => setShowDeleteConfirm(true)}
+            >
+              <Trash2 className="size-4" />
+            </Button>
+          )}
         </div>
+
+        <AlertDialog open={showDeprecateConfirm} onOpenChange={setShowDeprecateConfirm}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Deprecate {displayName}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This is irreversible. Once deprecated, this agent will no longer be
+                dispatchable or releasable, and it cannot be reactivated.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction onClick={handleDeprecateConfirm}>
+                Deprecate
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+
+        <AlertDialog open={showDeleteConfirm} onOpenChange={setShowDeleteConfirm}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete {displayName}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This permanently deletes the agent record and cannot be undone. The
+                delete is refused while an app or workflow still uses the agent, and the
+                message names them.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction onClick={handleDeleteConfirm}>
+                Delete
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </CardContent>
     </Card>
   );

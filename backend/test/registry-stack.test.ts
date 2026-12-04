@@ -35,6 +35,8 @@ import { assertSharedAsyncDlqShape } from "./helpers/shared-dlq-shape";
 scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
 
 import { RegistryStack } from "../lib/registry-stack";
+import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
+import { subscriptionFieldsWithInvalidationFilter } from "./helpers/subscription-invalidation";
 
 // Minimal shapes for the raw CloudFormation JSON returned by
 // Template.findResources()/findResources() — aws-cdk-lib/assertions does
@@ -1307,6 +1309,12 @@ describe("RegistryStack — live membership + subscription invalidation (CIT-463
   test("the authorizer role no longer holds the dead cognito-idp:AdminGetUser grant", () => {
     expect(authorizerRoleActions(template)).not.toContain(
       "cognito-idp:AdminGetUser",
+    );
+  });
+
+  test("this stack's subscription resolvers with a userSub filter are exactly its group of the shared list", () => {
+    expect(subscriptionFieldsWithInvalidationFilter(template)).toEqual(
+      [...USER_SUB_INVALIDATION_FIELDS.registry].sort(),
     );
   });
 

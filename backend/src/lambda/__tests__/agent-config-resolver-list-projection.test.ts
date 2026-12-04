@@ -252,6 +252,29 @@ describe("listAgentConfigsRegistry — list-from-projection", () => {
     expect(result[0].statusReason).toBe("Looks good");
   });
 
+  test("configStatus from the projection row is passed through (CIT-537)", async () => {
+    process.env.LIST_FROM_PROJECTION = "true";
+
+    dynamoMock
+      .on(ScanCommand)
+      .resolvesOnce({
+        Items: [
+          PROJECTION_ROW("rec-1", "Agent1", "org-a", {
+            state: "inactive",
+            configStatus: "incomplete",
+          }),
+          PROJECTION_ROW("rec-2", "Agent2", "org-a"),
+        ],
+      })
+      .resolvesOnce({ Items: [] });
+
+    const result = await listAgentConfigsRegistry(nonAdminEvent("org-a"));
+    const byId = Object.fromEntries(result.map((c) => [c.agentId, c]));
+    expect(byId["rec-1"].configStatus).toBe("incomplete");
+    // A complete row carries no configStatus attribute.
+    expect(byId["rec-2"].configStatus).toBeUndefined();
+  });
+
   test("citadelKind filter excludes non-agent projection rows", async () => {
     process.env.LIST_FROM_PROJECTION = "true";
 

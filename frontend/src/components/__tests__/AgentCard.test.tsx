@@ -228,3 +228,210 @@ describe('AgentCard — registry status badge (finding c5df5322)', () => {
     expect(screen.queryByText('Approved')).not.toBeInTheDocument();
   });
 });
+
+describe('AgentCard — admin actions for inactive registry records (CIT-537)', () => {
+  const noop = () => {};
+
+  function renderCard(
+    agent: AgentConfig,
+    userRole: string | undefined,
+    handlers: { onDeprecate?: jest.Mock; onDelete?: jest.Mock; onToggleState?: jest.Mock; onConfigure?: jest.Mock } = {},
+  ) {
+    return render(
+      <AgentCard
+        agent={agent}
+        userRole={userRole}
+        onToggleState={handlers.onToggleState ?? noop}
+        onConfigure={handlers.onConfigure ?? noop}
+        onDeprecate={handlers.onDeprecate ?? noop}
+        onDelete={handlers.onDelete ?? noop}
+      />,
+    );
+  }
+
+  const incomplete = (): AgentConfig => ({
+    ...makeRegistryAgent('inactive', 'APPROVED'),
+    configStatus: 'incomplete',
+  });
+
+  describe.each([
+    ['REJECTED', makeRegistryAgent('inactive', 'REJECTED')],
+    ['CREATE_FAILED', makeRegistryAgent('inactive', 'CREATE_FAILED')],
+    ['UPDATE_FAILED', makeRegistryAgent('inactive', 'UPDATE_FAILED')],
+    ['APPROVED with an incomplete config', incomplete()],
+  ])('%s record', (_label, agent) => {
+    it.each(['admin', 'architect'])('shows Configure, Deprecate and Delete to %s', (role) => {
+      renderCard(agent, role);
+
+      expect(screen.getByRole('button', { name: 'Configure' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deprecate' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    });
+
+    it('hides Deprecate and Delete from a developer, who keeps Configure', () => {
+      renderCard(agent, 'developer');
+
+      expect(screen.getByRole('button', { name: 'Configure' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Deprecate' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    });
+
+    it('is not labelled "Deprecated"', () => {
+      renderCard(agent, 'admin');
+
+      expect(screen.queryByText('Deprecated')).not.toBeInTheDocument();
+    });
+  });
+
+  it('labels an incomplete-config record "Incomplete config" instead of "inactive"', () => {
+    renderCard(incomplete(), 'admin');
+
+    expect(screen.getByText('Incomplete config')).toBeInTheDocument();
+  });
+
+  it('keeps the plain state label for a rejected record', () => {
+    renderCard(makeRegistryAgent('inactive', 'REJECTED'), 'admin');
+
+    expect(screen.getByText('inactive')).toBeInTheDocument();
+  });
+
+  describe('DEPRECATED record (the only terminal one)', () => {
+    const deprecated = () => makeRegistryAgent('inactive', 'DEPRECATED');
+
+    it('is labelled "Deprecated"', () => {
+      renderCard(deprecated(), 'admin');
+
+      const badges = screen.getAllByTestId('state-badge').map((b) => b.textContent);
+      // The registry status badge and the state badge both read "Deprecated".
+      expect(badges.filter((text) => text === 'Deprecated')).toHaveLength(2);
+    });
+
+    it('offers neither Configure nor Deprecate, even to an admin', () => {
+      renderCard(deprecated(), 'admin');
+
+      expect(screen.queryByRole('button', { name: 'Configure' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Deprecate' })).not.toBeInTheDocument();
+    });
+
+    it('still offers Delete to an admin and an architect', () => {
+      const { unmount } = renderCard(deprecated(), 'admin');
+      expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+      unmount();
+      renderCard(deprecated(), 'architect');
+      expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    });
+
+    it('hides Delete from a developer', () => {
+      renderCard(deprecated(), 'developer');
+
+      expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    });
+  });
+
+  describe('Deprecate on an inactive record', () => {
+    it('asks for confirmation and then calls onDeprecate, not onToggleState', () => {
+      const onDeprecate = jest.fn();
+      const onToggleState = jest.fn();
+      const agent = makeRegistryAgent('inactive', 'REJECTED');
+      renderCard(agent, 'admin', { onDeprecate, onToggleState });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+      expect(onDeprecate).not.toHaveBeenCalled();
+      expect(screen.getByText(/irreversible/i)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('deprecate-confirm'));
+      expect(onDeprecate).toHaveBeenCalledWith(agent);
+      expect(onToggleState).not.toHaveBeenCalled();
+    });
+
+    it('does not call onDeprecate when the dialog is cancelled', () => {
+      const onDeprecate = jest.fn();
+      renderCard(makeRegistryAgent('inactive', 'REJECTED'), 'admin', { onDeprecate });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+      fireEvent.click(screen.getByTestId('deprecate-cancel'));
+
+      expect(onDeprecate).not.toHaveBeenCalled();
+    });
+
+    it('falls back to onToggleState when no onDeprecate is given', () => {
+      const onToggleState = jest.fn();
+      const agent = makeRegistryAgent('inactive', 'REJECTED');
+      render(<AgentCard agent={agent} userRole="admin" onToggleState={onToggleState} onConfigure={noop} />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Deprecate' }));
+      fireEvent.click(screen.getByTestId('deprecate-confirm'));
+
+      expect(onToggleState).toHaveBeenCalledWith(agent);
+    });
+  });
+
+  describe('Delete', () => {
+    it('asks for confirmation, naming the agent, before calling onDelete', () => {
+      const onDelete = jest.fn();
+      const agent = makeRegistryAgent('inactive', 'REJECTED');
+      renderCard(agent, 'admin', { onDelete });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+      expect(onDelete).not.toHaveBeenCalled();
+      expect(screen.getByText('Delete Test Agent?')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('deprecate-confirm'));
+      expect(onDelete).toHaveBeenCalledWith(agent);
+    });
+
+    it('does not call onDelete when the dialog is cancelled', () => {
+      const onDelete = jest.fn();
+      renderCard(makeRegistryAgent('inactive', 'REJECTED'), 'admin', { onDelete });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+      fireEvent.click(screen.getByTestId('deprecate-cancel'));
+
+      expect(onDelete).not.toHaveBeenCalled();
+    });
+
+    it('is not offered for an active agent, which is deprecated first', () => {
+      renderCard(makeRegistryAgent('active', 'APPROVED'), 'admin');
+
+      expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Deprecate' })).toBeInTheDocument();
+    });
+
+    it('is offered for an inactive legacy agent to an admin', () => {
+      renderCard(makeLegacyAgent('inactive'), 'admin');
+
+      expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    });
+
+    it('is not rendered when the parent supplies no onDelete', () => {
+      render(
+        <AgentCard
+          agent={makeRegistryAgent('inactive', 'REJECTED')}
+          userRole="admin"
+          onToggleState={noop}
+          onConfigure={noop}
+        />,
+      );
+
+      expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+    });
+  });
+
+  describe('Configure', () => {
+    it('is offered to an architect on an active agent too', () => {
+      renderCard(makeRegistryAgent('active', 'APPROVED'), 'architect');
+
+      expect(screen.getByRole('button', { name: 'Configure' })).toBeInTheDocument();
+    });
+
+    it('calls onConfigure with the agent id', () => {
+      const onConfigure = jest.fn();
+      renderCard(makeRegistryAgent('inactive', 'REJECTED'), 'admin', { onConfigure });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Configure' }));
+
+      expect(onConfigure).toHaveBeenCalledWith('agent-1');
+    });
+  });
+});

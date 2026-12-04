@@ -277,7 +277,7 @@ See [TENANCY.md](./TENANCY.md) for the full organisation model: org resolution p
 
 ### App-Level RBAC
 
-Published apps support owner/editor/viewer roles via the `grantAppAccess` / `revokeAppAccess` mutations, stored in the Registry record manifest's `access` map. The `assertManifestAccess` gate in `registry-agent-record-resolver.ts` enforces these roles on app-specific operations, including `listAppAccessEntries` (viewer-and-above). `revokeAppAccess` refuses to remove the last owner entry (and a creator's entry while the app has no owner), because the creator would otherwise regain owner through the implicit-creator fallback; grant another owner first.
+Published apps support owner/editor/viewer roles via the `grantAppAccess` / `revokeAppAccess` mutations, stored in the Registry record manifest's `access` map. The `assertManifestAccess` gate in `registry-agent-record-resolver.ts` enforces these roles on app-specific operations, including `listAppAccessEntries` (viewer-and-above). `revokeAppAccess` refuses to remove the last owner entry (and a creator's entry while the app has no owner), because the creator would otherwise regain owner through the implicit-creator fallback; grant another owner first. `grantAppAccess` refuses the matching demotion: a role below owner for the only owner entry, or for the creator while the app has no owner entry. App role gates (`getApp`, `assertManifestAccess`) and the `updateApp` orgId check treat a caller organisation that differs from the app's only by letter case as the same organisation when the organisations table proves both names are one live organisation (`utils/org-identity.ts`); otherwise they compare exactly.
 
 ### API Key Authentication (Published Apps)
 

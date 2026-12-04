@@ -151,8 +151,38 @@ describe("governance ledger audit wiring — BackendStack", () => {
     "tool-config-resolver.handler",
     "workflow-resolver.handler",
     "organization-resolver.handler",
+    // deleteAgentConfig writes an 'agent-delete' row before it deletes.
+    "agent-config-resolver.handler",
   ])("%s has GOVERNANCE_LEDGER_TABLE and a PutItem-only grant", (handler) => {
     expectLedgerWiring(template, handler);
+  });
+
+  describe("agent-config-resolver delete reference check", () => {
+    const WRITE = /^dynamodb:(PutItem|UpdateItem|DeleteItem|BatchWriteItem)$/;
+
+    test("has the apps and workflows table names in its environment", () => {
+      const vars =
+        fnFor(template, "agent-config-resolver.handler").Properties?.Environment
+          ?.Variables ?? {};
+      expect(vars.APPS_TABLE).toBeDefined();
+      expect(vars.WORKFLOWS_TABLE).toBeDefined();
+    });
+
+    test.each(["AppsTable", "WorkflowsTable"])(
+      "reads the %s but never writes it",
+      (logicalIdPrefix) => {
+        const stmts = statementsFor(
+          template,
+          fnFor(template, "agent-config-resolver.handler"),
+        ).filter((st) =>
+          JSON.stringify(st.Resource ?? "").includes(logicalIdPrefix),
+        );
+        const actions = stmts.flatMap(actionsOf);
+        expect(actions).toContain("dynamodb:Query");
+        expect(actions).toContain("dynamodb:Scan");
+        expect(actions.filter((a) => WRITE.test(a))).toEqual([]);
+      },
+    );
   });
 });
 

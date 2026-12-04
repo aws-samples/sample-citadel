@@ -101,6 +101,41 @@ export function AgentCatalog() {
     }
   };
 
+  // Deprecate is irreversible and registry-only, so it names its target
+  // directly. handleToggleState derives the target from the current state and
+  // would send "active" for an inactive (REJECTED, failed or incomplete)
+  // record. 'maintenance' is the deprecate-intent wire value (see
+  // registry-service.ts's toRegistryStatus).
+  const handleDeprecate = async (agent: AgentConfig) => {
+    try {
+      setError(null);
+      await agentConfigService.updateAgentConfig({
+        agentId: agent.agentId,
+        state: 'maintenance',
+      });
+      await loadAgents();
+    } catch (err: any) {
+      setError(err.message || 'Failed to deprecate agent');
+    }
+  };
+
+  // The resolver reports a refused delete as { success: false, message }
+  // instead of throwing, and the message names the apps and workflows that
+  // still use the agent, so show it.
+  const handleDelete = async (agent: AgentConfig) => {
+    try {
+      setError(null);
+      const result = await agentConfigService.deleteAgentConfig(agent.agentId);
+      if (!result.success) {
+        setError(result.message || 'Failed to delete agent');
+        return;
+      }
+      await loadAgents();
+    } catch (err: any) {
+      setError(err.message || 'Failed to delete agent');
+    }
+  };
+
   const handleConfigureAgent = (agentId: string) => {
     setSelectedAgentId(agentId);
     setSubView('details');
@@ -424,6 +459,8 @@ export function AgentCatalog() {
                 key={agent.agentId}
                 agent={agent}
                 onToggleState={handleToggleState}
+                onDeprecate={handleDeprecate}
+                onDelete={handleDelete}
                 onConfigure={handleConfigureAgent}
                 userRole={currentUser?.role}
               />
