@@ -378,7 +378,14 @@ def handler(event, context):
 
     try {
       setError(null);
-      await agentConfigService.deleteAgentConfig(agent.agentId);
+      const result = await agentConfigService.deleteAgentConfig(agent.agentId);
+      // The resolver reports a refusal as { success: false, message } instead
+      // of throwing. The message names the apps and workflows that still use
+      // the agent, so show it and stay on the page.
+      if (!result.success) {
+        setError(result.message || 'Failed to delete agent');
+        return;
+      }
       if (onSave) {
         onSave();
       }

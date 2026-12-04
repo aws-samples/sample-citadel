@@ -447,11 +447,23 @@ describe("agent-config-resolver", () => {
 
   describe("deleteAgentConfig", () => {
     test("returns success on delete", async () => {
+      // The legacy path is gated like the Registry path (organisation, role,
+      // kind); agent-config-resolver-delete-hardening.test.ts covers refusals.
+      dynamoMock.on(GetCommand).resolves({
+        Item: { agentId: "a1", orgId: "org-a", config: { name: "A1" } },
+      });
       dynamoMock.on(DeleteCommand).resolves({});
 
-      const result = await handler(
-        makeEvent("deleteAgentConfig", { agentId: "a1" }),
-      );
+      const result = await handler({
+        ...makeEvent("deleteAgentConfig", { agentId: "a1" }),
+        identity: {
+          sub: "u1",
+          claims: {
+            "custom:organization": "org-a",
+            "cognito:groups": ["architect"],
+          },
+        },
+      });
       expect(result.success).toBe(true);
     });
   });
