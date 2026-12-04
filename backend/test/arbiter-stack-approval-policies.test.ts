@@ -16,6 +16,11 @@ scaffoldArbiterStubs();
 
 import { ArbiterStack } from "../lib/arbiter-stack";
 
+// This stack is built WITHOUT the AppSync API, so the admin API's resolver
+// Lambda (the table's only writer) is absent and the worker is the only holder
+// of the table. The full picture with the API is in
+// arbiter-stack-approval-policy-admin.test.ts.
+//
 // CIT-031: the org-scoped approval policy table (RETAIN + PITR + deletion
 // protection, key orgId/policyId), the env var that switches the worker's
 // policy phase on, and the read-only worker grant scoped to that one table.

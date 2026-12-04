@@ -238,18 +238,20 @@ describe("writeAuditRow retention", () => {
     expect(retentionDaysForScope(scope)).toBe(90);
   });
 
-  test.each(["app-delete", "agent-delete"] as const)(
-    "keeps %s rows for 365 days",
-    async (scope) => {
-      ddbMock.on(PutCommand).resolves({});
-      await writeAuditRow(input({ scope, requestingAgent: scope }));
-      const item = putItem();
-      expect(item.scope_evaluated).toBe(scope);
-      expect(item.workflowId).toBe(`AUDIT#${scope}#agent-record-1`);
-      expect(ttlDays(item)).toBeCloseTo(365, 5);
-      expect(retentionDaysForScope(scope)).toBe(365);
-    },
-  );
+  test.each([
+    "app-delete",
+    "agent-delete",
+    "approval-policy-put",
+    "approval-policy-delete",
+  ] as const)("keeps %s rows for 365 days", async (scope) => {
+    ddbMock.on(PutCommand).resolves({});
+    await writeAuditRow(input({ scope, requestingAgent: scope }));
+    const item = putItem();
+    expect(item.scope_evaluated).toBe(scope);
+    expect(item.workflowId).toBe(`AUDIT#${scope}#agent-record-1`);
+    expect(ttlDays(item)).toBeCloseTo(365, 5);
+    expect(retentionDaysForScope(scope)).toBe(365);
+  });
 });
 
 describe("writeAuditRow details", () => {

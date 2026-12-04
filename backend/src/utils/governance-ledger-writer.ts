@@ -48,6 +48,10 @@ const TTL_DAYS = 90; // Same default retention as the sibling writers.
 const RETENTION_DAYS_BY_SCOPE: Readonly<Partial<Record<string, number>>> = {
   "app-delete": 365,
   "agent-delete": 365,
+  // A policy edit changes what a human must approve; keep the record for a
+  // year, like the delete scopes.
+  "approval-policy-put": 365,
+  "approval-policy-delete": 365,
 };
 
 /** Upper bound for the serialized `details` JSON string, in UTF-16 units. */
@@ -81,7 +85,9 @@ export type AuditScope =
   | "intake-privileged-mutation"
   | "org-enforcement-mode"
   | "app-delete"
-  | "agent-delete";
+  | "agent-delete"
+  | "approval-policy-put"
+  | "approval-policy-delete";
 
 export type AuditDecision = "permit" | "deny";
 

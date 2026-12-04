@@ -246,7 +246,7 @@ Cedar fits two parts of the model: `covers()` (`arbiter/governance/models.py:64-
 
 Approval policies let an organisation say which tool calls need a human, which are pre-approved and which are refused, per agent, tool and risk class. They are a separate layer from sections 1 to 8: the engine, the constitutional layers and case law are not involved, and a policy never changes an engine decision. Policies are rows in a new DynamoDB table, `citadel-approval-policies-{env}`, keyed by `orgId` and `policyId`. The worker evaluates them on each tool call inside the agent subprocess (`arbiter/workerWrapper/approval_policy_gate.py:126-331`).
 
-The phase is off until the worker function has `APPROVAL_POLICIES_TABLE` set. CDK sets it on the worker and on no other function (`backend/lib/arbiter-stack.ts:1205`). Unset, the parent writes no policy data to the snapshot, sets no flag for the child, and the child builds no gate, so a tool call behaves exactly as it did before the feature (`arbiter/workerWrapper/constitution_gate.py:152-161`, `arbiter/workerWrapper/agent_runner.py:752-773`).
+The phase is off until the worker function has `APPROVAL_POLICIES_TABLE` set. CDK sets it on the worker (`backend/lib/arbiter-stack.ts:1207`) and on the admin API's resolver (section 9.8), and on no other function. Unset, the parent writes no policy data to the snapshot, sets no flag for the child, and the child builds no gate, so a tool call behaves exactly as it did before the feature (`arbiter/workerWrapper/constitution_gate.py:152-161`, `arbiter/workerWrapper/agent_runner.py:752-773`).
 
 ### 9.1 Policy shape
 
@@ -329,8 +329,36 @@ The gate fails closed (`arbiter/workerWrapper/approval_policy_gate.py:199-245`):
 - A policy set the parent could not read, or a snapshot without one while `APPROVAL_POLICIES_TABLE` is set, refuses the call under `strict`. Under `shadow` and `permissive` it logs a warning and proceeds.
 - More than 1000 policies for one organisation is a load error, not a truncation (`arbiter/governance/approval_policy_store.py:39`).
 
-### 9.8 Limits
+### 9.8 Administering policies
 
-- Policy rows are written directly for now. There is no admin API or page, and `approverRole` is recorded on the request but not yet enforced when the request is approved or denied (commit 3 of CIT-031).
-- A policy edit reaches a warm worker after the 60-second per-organisation cache expires, on the next dispatch. This includes edits that loosen a policy (`arbiter/governance/approval_policy_store.py:38`).
+An admin manages the organisation's policies through three AppSync operations and the **Approval policies** page under Governance (`/governance/approval-policies`). The resolver is `backend/src/lambda/approval-policy-resolver.ts`; the page is `frontend/src/pages/governance/ApprovalPolicies.tsx`.
+
+| Operation                                   | Admin | Architect | Others  |
+| ------------------------------------------- | ----- | --------- | ------- |
+| `listApprovalPolicies(orgId)`               | yes   | yes       | refused |
+| `putApprovalPolicy(input)` (create, update) | yes   | refused   | refused |
+| `deleteApprovalPolicy(orgId, policyId)`     | yes   | refused   | refused |
+
+Decision d13e33a0 (D4): an approver does not edit the rules that bind them, so an architect reads and an admin writes. The role comes from the `cognito:groups` claim only, never from `custom:role` (`backend/src/lambda/approval-policy-resolver.ts:82-91`). The gate runs before any table or ledger call, and the schema carries the matching `@aws_cognito_user_pools` directives as defence in depth (`backend/src/schema/schema.graphql`).
+
+**Organisation.** The organisation is derived from the caller's token (`extractOrgFromEvent`). The `orgId` in the arguments must equal it, admins included, and rows are keyed by the derived value (`backend/src/lambda/approval-policy-resolver.ts:103-109`). An admin therefore manages their own organisation's policies only, not the organisation chosen in the admin organisation picker, and a caller with no organisation claim is refused. A policy binds one tenant's tool calls, so there is no platform-wide or cross-organisation write.
+
+**Validation.** `validateApprovalPolicyInput` applies the worker's own rules, so a row the API accepts is a row the worker applies (`backend/src/lambda/utils/approval-policy-validation.ts:277`). The limits are the constants in `arbiter/governance/approval_policy.py` (pinned by a test). `action` is required and must be one of `require_approval`, `auto_approve`, `deny`; `toolName` is `*`, an exact name, or a name with one trailing `*`; `argMatch` takes at most 5 entries with an AWSJSON `value` that must fit its `op`. The API is stricter than the worker in two places: a trailing newline in a tool pattern or policy id is refused (the worker's regular expressions accept it), and an agent id is limited to printable ASCII without spaces. The enum fields are Strings in the schema, validated in the resolver, because `*` is not a valid GraphQL enum value.
+
+**Server-owned fields.** `version`, `createdBy`, `createdAt`, `updatedBy` and `updatedAt` are set by the resolver; the validator copies only the known body fields, so no input can set them. A create omits `expectedVersion` and is conditioned on the id not existing. An update names the `expectedVersion` it read and the write is conditioned on it, so a stale editor gets a `ConflictError` instead of overwriting a newer edit. `policyId` is generated (`pol-<uuid>`) when a create omits it. Deleting a policy that is not there answers `deleted: false`, changes nothing and writes no audit row.
+
+**Limit per organisation.** The API refuses a create once an organisation holds 500 policies (`backend/src/lambda/approval-policy-resolver.ts:64`). The worker's loader treats more than 1000 as a load error and, under `strict`, refuses every tool call (section 9.7), so the API stops at half of that to leave room for creates that raced past the count.
+
+**Audit.** Every change writes one governance-ledger row, `approval-policy-put` or `approval-policy-delete`, kept for 365 days, with the organisation, the acting user's subject, the policy id and a `details` object of ids and enums (the action, the selector, the versions before and after). Argument match values are never written to it (`backend/src/lambda/approval-policy-resolver.ts:308-332`). The row is written BEFORE the table change and fails the mutation closed: if the ledger write fails, nothing is changed. A policy edit can loosen enforcement, so an unaudited change is the worse failure. The cost is that a change which then loses a race leaves a `permit` row saying it was requested; the resolver adds a second row with decision `deny` saying it was not applied (`backend/src/lambda/approval-policy-resolver.ts:339-355`). Attempts refused at the role gate are not written to the ledger.
+
+**Rows the worker ignores.** The list returns every row of the organisation, including one the worker's parser would reject (written outside the API, or damaged), with `valid: false`. The page marks it "Ignored by workers" so an admin can fix or delete it instead of seeing an organisation with no policy while a broken row sits in the table.
+
+**Infrastructure.** The resolver is its own Lambda, `ApprovalPolicyResolverFn`, with its own data source, so the governance UI resolver's role does not widen (`backend/lib/arbiter-stack.ts:3999-4043`). Its role holds `GetItem`, `Query`, `PutItem` and `DeleteItem` on the policy table and `PutItem` on the ledger, and nothing else: no `Scan`, `UpdateItem` or batch action, no index ARN (`backend/lib/arbiter-stack.ts:4024-4043`). The worker keeps its read-only grant (`backend/lib/arbiter-stack.ts:1407-1413`). `APPROVAL_POLICIES_TABLE` is set on the worker and on this Lambda only (`backend/lib/arbiter-stack.ts:4010`).
+
+### 9.9 Limits
+
+- `approverRole` is recorded on the approval request but not yet enforced when the request is approved or denied: an architect can still decide a request whose policy names `admin`. The page says so next to the field. Enforcement in `approveExecution` and `denyExecution` is a follow-up.
+- There is no preview of which policy a given call would hit.
+- A policy edit reaches a warm worker after the 60-second per-organisation cache expires, on the next dispatch. This includes edits that loosen a policy, and a delete (`arbiter/governance/approval_policy_store.py:38`).
 - With `APPROVAL_GATE_ENABLED` off, a `require_approval` outcome is a refusal, not a park.
+- Risk classes still come from the interim map in 9.6, so a tool that is not on it matches only `riskClass: '*'`.

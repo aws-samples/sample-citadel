@@ -354,6 +354,57 @@ describe('GovernanceOverview', () => {
     expect(screen.queryByTestId('governance-link-iam')).toBeNull();
   });
 
+  it('shows the approval policies quick link to admins', async () => {
+    setMode({ enforce: 'shadow', effectiveAt: null, env: 'dev' });
+    setOrg(true);
+
+    await act(async () => {
+      render(React.createElement(GovernanceOverview));
+    });
+
+    expect(screen.getByTestId('governance-link-approval-policies')).toHaveTextContent(
+      'Approval policies',
+    );
+  });
+
+  it('shows the approval policies quick link to an architect, who sees nothing else admin-only', async () => {
+    setMode({ enforce: 'shadow', effectiveAt: null, env: 'dev' });
+    mockUseOrganization.mockReturnValue({
+      selectedOrganization: 'TestOrg',
+      setSelectedOrganization: jest.fn(),
+      organizations: ['TestOrg'],
+      currentUser: { role: 'architect', organization: 'TestOrg' },
+      isAdmin: false,
+      loading: false,
+    });
+
+    await act(async () => {
+      render(React.createElement(GovernanceOverview));
+    });
+
+    expect(screen.getByTestId('governance-link-approval-policies')).toBeInTheDocument();
+    expect(screen.queryByTestId('governance-link-case-law')).toBeNull();
+    expect(screen.queryByTestId('governance-link-iam')).toBeNull();
+  });
+
+  it('hides the approval policies quick link from other roles', async () => {
+    setMode({ enforce: 'shadow', effectiveAt: null, env: 'dev' });
+    mockUseOrganization.mockReturnValue({
+      selectedOrganization: 'TestOrg',
+      setSelectedOrganization: jest.fn(),
+      organizations: ['TestOrg'],
+      currentUser: { role: 'developer', organization: 'TestOrg' },
+      isAdmin: false,
+      loading: false,
+    });
+
+    await act(async () => {
+      render(React.createElement(GovernanceOverview));
+    });
+
+    expect(screen.queryByTestId('governance-link-approval-policies')).toBeNull();
+  });
+
   it('calls listGovernanceFindings with sinceTs in the last 24h on mount', async () => {
     setMode({ enforce: 'shadow', effectiveAt: null, env: 'dev' });
     setOrg(false);
