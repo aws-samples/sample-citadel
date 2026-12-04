@@ -66,9 +66,23 @@ export class FrontendStack extends cdk.Stack {
       serverAccessLogsPrefix: "frontend/",
     });
 
-    // Create OAI
-    const oai = new cloudfront.OriginAccessIdentity(this, "OAI");
-    this.bucket.grantRead(oai);
+    // Origin Access Control (CIT-570): replaces the legacy Origin Access
+    // Identity. CloudFront signs origin requests with sigv4 as the CloudFront
+    // service principal; the bucket policy below scopes read access to this
+    // one distribution.
+    const oac = new cloudfront.CfnOriginAccessControl(
+      this,
+      "OriginAccessControl",
+      {
+        originAccessControlConfig: {
+          name: `citadel-frontend-oac-${props.environment}`,
+          description: "Frontend bucket access for the Citadel distribution",
+          originAccessControlOriginType: "s3",
+          signingBehavior: "always",
+          signingProtocol: "sigv4",
+        },
+      },
+    );
 
     // CloudFront distribution using L1 construct
     const cloudFrontLogsBucket = new s3.Bucket(this, "CloudFrontLogsBucket", {
@@ -225,9 +239,9 @@ export class FrontendStack extends cdk.Stack {
             {
               id: "s3-origin",
               domainName: this.bucket.bucketRegionalDomainName,
-              s3OriginConfig: {
-                originAccessIdentity: `origin-access-identity/cloudfront/${oai.originAccessIdentityId}`,
-              },
+              // OAC replaces the OAI: the OAI field must be present but empty.
+              originAccessControlId: oac.attrId,
+              s3OriginConfig: { originAccessIdentity: "" },
             },
           ],
           defaultCacheBehavior: {
@@ -260,6 +274,29 @@ export class FrontendStack extends cdk.Stack {
           ],
         },
       },
+    );
+
+    // Read access for this distribution only. GetObject alone: a missing key
+    // answers 403 instead of 404, and customErrorResponses below map both to
+    // /index.html for the SPA router.
+    this.bucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: "AllowCloudFrontServiceReadOnly",
+        effect: iam.Effect.ALLOW,
+        principals: [new iam.ServicePrincipal("cloudfront.amazonaws.com")],
+        actions: ["s3:GetObject"],
+        resources: [this.bucket.arnForObjects("*")],
+        conditions: {
+          StringEquals: {
+            "AWS:SourceArn": this.formatArn({
+              service: "cloudfront",
+              region: "",
+              resource: "distribution",
+              resourceName: cfnDistribution.ref,
+            }),
+          },
+        },
+      }),
     );
 
     this.distribution = cloudfront.Distribution.fromDistributionAttributes(

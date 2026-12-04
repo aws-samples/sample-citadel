@@ -717,24 +717,37 @@ if (app.node.tryGetContext("nag") !== "false") {
     NagSuppressions.addStackSuppressions(stack, appLambdaSuppressions, true);
   }
 
-  // SMG4 — rotation deferred. Build rotation Lambdas is multi-day work; tracked
-  // separately. Both secrets are admin/bootstrap credentials, not user-facing.
-  const smg4Suppressions = [
-    {
-      id: "AwsSolutions-SMG4",
-      reason:
-        "Bootstrap/admin secret. Automatic rotation requires a dedicated rotation Lambda. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2026-10-22.",
-    },
-  ];
+  // SMG4 — renewed with a reason, not closed (CIT-570). Neither secret can be
+  // rotated by a plain Secrets Manager rotation schedule:
+  //  - AdminPasswordSecret holds only the TEMPORARY password the seed Lambda
+  //    gives the first admin. Cognito forces a change at first sign-in, so the
+  //    stored value stops being a credential then, and rotating the secret
+  //    would not change any Cognito password.
+  //  - GatewayOAuthSecret mirrors the Cognito app client secret that
+  //    CognitoSecretSync copies in at create time. Rotating it means rotating
+  //    the app client secret and updating its consumers together; no such
+  //    Lambda exists.
   NagSuppressions.addResourceSuppressionsByPath(
     backendStack,
     `/${backendStack.stackName}/AdminPasswordSecret/Resource`,
-    smg4Suppressions,
+    [
+      {
+        id: "AwsSolutions-SMG4",
+        reason:
+          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+      },
+    ],
   );
   NagSuppressions.addResourceSuppressionsByPath(
     servicesStack,
     `/${servicesStack.stackName}/GatewayOAuthSecret/Resource`,
-    smg4Suppressions,
+    [
+      {
+        id: "AwsSolutions-SMG4",
+        reason:
+          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. Rotation means rotating the app client secret and updating its consumers together, and no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+      },
+    ],
   );
 
   // IAM5 — Cognito smsRole requires sns:Publish on * (any phone number). AWS-documented pattern.
@@ -780,13 +793,14 @@ if (app.node.tryGetContext("nag") !== "false") {
     accessLogsSuppression,
   );
 
-  // COG8 — FeaturePlan.PLUS adds ~.05/MAU with ~/mo minimum. Platform is
-  // internal-only; ESSENTIALS meets authentication needs. Tracked: AAF-NAG-COG8-plus.
+  // COG8 — Cognito threat protection needs FeaturePlan.PLUS, which adds a
+  // per-MAU cost. Not enabled; the decision and its review date are recorded
+  // in docs/DEPLOYMENT.md ("Edge hardening decisions"). Tracked: AAF-NAG-COG8-plus.
   const cog8Suppression = [
     {
       id: "AwsSolutions-COG8",
       reason:
-        "FeaturePlan.PLUS has material per-MAU cost. Platform is internal; ESSENTIALS sufficient. Revisit if exposed externally. reviewBy: 2026-10-22.",
+        "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
     },
   ];
   NagSuppressions.addResourceSuppressionsByPath(
@@ -803,12 +817,12 @@ if (app.node.tryGetContext("nag") !== "false") {
   // IAM5 Resource::* — residual after narrowing sts:AssumeRole to citadel-*.
   // sts:GetCallerIdentity and similar account-scoped admin/Bedrock/Cognito/Lambda
   // management actions cannot be resource-scoped per AWS IAM. Each path listed
-  // below has been individually reviewed. Tracked: AAF-NAG-IAM5-star. reviewBy: 2026-10-22.
+  // below has been individually reviewed. Tracked: AAF-NAG-IAM5-star. reviewBy: 2027-03-31.
   const resourceStarSuppression = [
     {
       id: "AwsSolutions-IAM5",
       reason:
-        "sts:GetCallerIdentity and similar account-scoped admin actions (Bedrock inference discovery, Cognito listing, Lambda management) have no resource-level support per AWS IAM. sts:AssumeRole narrowed separately.",
+        "sts:GetCallerIdentity and similar account-scoped admin actions (Bedrock inference discovery, Cognito listing, Lambda management) have no resource-level support per AWS IAM. sts:AssumeRole narrowed separately. Tracked: AAF-NAG-IAM5-star. reviewBy: 2027-03-31.",
       appliesTo: ["Resource::*"],
     },
   ];
@@ -996,8 +1010,9 @@ if (app.node.tryGetContext("nag") !== "false") {
     ],
   );
 
-  // CloudFront — partial hardening. TLS 1.2 and access logging applied; the
-  // rest require follow-up work.
+  // CloudFront — CFR2 (WAF, now attached from the us-east-1 EdgeStack) and
+  // CFR7 (OAI, now OAC) are fixed, so their suppressions are gone (CIT-570).
+  // The two that remain cannot be met in code today.
   NagSuppressions.addResourceSuppressionsByPath(
     frontendStack,
     `/${frontendStack.stackName}/FrontendDistribution`,
@@ -1005,22 +1020,12 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-CFR1",
         reason:
-          "Geo restrictions not required; platform is internal enterprise. Tracked: AAF-NAG-CFR1. reviewBy: 2026-10-22.",
-      },
-      {
-        id: "AwsSolutions-CFR2",
-        reason:
-          "WAFv2 WebACL for CloudFront must be deployed to us-east-1; current stack deploys to ap-southeast-2. Cross-region WAF deployment tracked: AAF-NAG-CFR2. reviewBy: 2026-07-22.",
+          "Geo restriction is not applied: the allowed countries differ per deployment, so no list can be set in code. The EdgeStack web ACL adds IP-reputation and per-IP rate rules. Tracked: AAF-NAG-CFR1. reviewBy: 2027-03-31.",
       },
       {
         id: "AwsSolutions-CFR4",
         reason:
-          "Uses CloudFront default *.cloudfront.net certificate which pins to TLSv1 regardless of minimumProtocolVersion. Clearing requires an ACM cert + custom domain (DNS decision). minimumProtocolVersion already set to TLSv1.2_2021 so a custom cert will take effect when attached. Tracked: AAF-NAG-CFR4. reviewBy: 2026-10-22.",
-      },
-      {
-        id: "AwsSolutions-CFR7",
-        reason:
-          "Distribution uses OAI (legacy); migration to OAC requires CfnDistribution refactor and S3 bucket policy update. Tracked: AAF-NAG-CFR7. reviewBy: 2026-07-22.",
+          "The default *.cloudfront.net certificate pins the viewer protocol to TLSv1 regardless of minimumProtocolVersion; clearing it needs an ACM certificate and a custom domain (CIT-327, a DNS decision). minimumProtocolVersion is already TLSv1.2_2021, so a custom certificate takes effect when attached. Tracked: AAF-NAG-CFR4. reviewBy: 2027-03-31.",
       },
     ],
   );
