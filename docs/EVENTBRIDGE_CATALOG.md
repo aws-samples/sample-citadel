@@ -652,10 +652,14 @@ Published by the Worker Wrapper after agent execution. Consumed by the Superviso
     "orchestration_id": "string",
     "agent_use_id": "string",
     "node": "string (agent name)",
-    "data": { }
+    "data": { },
+    "usage": [ ],
+    "orgId": "string (optional)"
   }
 }
 ```
+
+`usage` is the worker's usage records (empty list when none). `orgId` is the organisation the spend belongs to, stamped from the dispatch payload or the agent row (CIT-580) and omitted when neither is a tenant org. The cost-ledger writer files the usage rows under it; the Supervisor ignores it and reads the org from its orchestration row. See [COST_QUERY.md](./COST_QUERY.md#which-organisation-a-row-is-filed-under).
 
 ## Supervisor Events (source: `supervisor`)
 

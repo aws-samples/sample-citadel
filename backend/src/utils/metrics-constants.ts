@@ -110,6 +110,16 @@ export const METRIC_BEST_EFFORT_READ_FAILED = "BestEffortReadFailed";
 export const DIMENSION_SOURCE = "Source";
 
 /**
+ * Cost-ledger org-resolution failure (Count, namespace
+ * `METRIC_NAMESPACE_BACKEND`, dimensioned by Environment). Emitted once per
+ * `task.completion` event that carried no `orgId` AND whose agent-row lookup
+ * also failed to yield a tenant org, so its spend is written under
+ * `ORG#UNKNOWN` (CIT-580). A non-zero value means spend is going unattributed
+ * to any customer.
+ */
+export const METRIC_COST_LEDGER_ORG_UNRESOLVED = "CostLedgerOrgUnresolved";
+
+/**
  * Environment dimension shared by the scheduled-reconciler metrics. Low
  * cardinality (one value per deployment), matching the Citadel/CostReconciler
  * metrics.
