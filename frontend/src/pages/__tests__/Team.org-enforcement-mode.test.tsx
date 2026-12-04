@@ -13,6 +13,7 @@ import type {
 } from 'react';
 import type { OrgEnforcementModeControlProps } from '@/components/governance/OrgEnforcementModeControl';
 import type { OrgExternalIdControlProps } from '@/components/governance/OrgExternalIdControl';
+import type { OrgTrustedAccountsControlProps } from '@/components/governance/OrgTrustedAccountsControl';
 
 jest.mock('@/components/ui/card', () => ({
   Card: ({ children, className }: { children?: ReactNode; className?: string }) => (
@@ -111,6 +112,29 @@ jest.mock('@/components/governance/OrgExternalIdControl', () => ({
   ),
 }));
 
+jest.mock('@/components/governance/OrgTrustedAccountsControl', () => ({
+  OrgTrustedAccountsControl: (props: OrgTrustedAccountsControlProps) => (
+    <div
+      data-testid={`trusted-accounts-control-${props.org.orgId}`}
+      data-admin={String(props.isAdmin)}
+      data-architect={String(props.isArchitect)}
+      data-ids={(props.org.trustedCrossAccountIds ?? []).join(',')}
+    >
+      <button
+        onClick={() =>
+          props.onChanged?.({
+            orgId: props.org.orgId,
+            name: props.org.name,
+            trustedCrossAccountIds: ['333333333333'],
+          })
+        }
+      >
+        {`trust-${props.org.orgId}`}
+      </button>
+    </div>
+  ),
+}));
+
 let mockGovernanceMode: { enforce: string } | null = { enforce: 'shadow' };
 jest.mock('@/hooks/useGovernanceMode', () => ({
   useGovernanceMode: () => ({
@@ -156,6 +180,7 @@ const mockOrgs = [
     createdAt: '2025-01-01',
     enforcementMode: null,
     enforcementEffectiveAt: null,
+    trustedCrossAccountIds: [],
   },
   {
     orgId: 'org-2',
@@ -164,6 +189,7 @@ const mockOrgs = [
     createdAt: '2025-01-01',
     enforcementMode: 'shadow',
     enforcementEffectiveAt: '2026-06-01T00:00:00Z',
+    trustedCrossAccountIds: ['111111111111'],
   },
 ];
 
@@ -291,5 +317,75 @@ describe('Team page — organisation external id control', () => {
     await act(async () => {});
 
     expect(screen.queryByTestId('external-id-control-org-1')).not.toBeInTheDocument();
+  });
+});
+
+describe('Team page — organisation trusted accounts control', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockIsAdmin = true;
+    mockGovernanceMode = { enforce: 'shadow' };
+    mockUserManagement.listUsers.mockResolvedValue(mockUsers);
+    mockUserManagement.listAvailableRoles.mockResolvedValue(['admin', 'developer', 'viewer']);
+    mockUserManagement.listOrganizations.mockResolvedValue(mockOrgs as never);
+  });
+
+  test('renders one control per organisation row for an admin', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    expect(screen.getByTestId('trusted-accounts-control-org-1')).toHaveAttribute(
+      'data-admin',
+      'true',
+    );
+    expect(screen.getByTestId('trusted-accounts-control-org-2')).toHaveAttribute(
+      'data-ids',
+      '111111111111',
+    );
+  });
+
+  test('sits beside the enforcement mode and external id controls in the same row', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    const mode = screen.getByTestId('mode-control-org-1');
+    const trusted = screen.getByTestId('trusted-accounts-control-org-1');
+    expect(trusted.parentElement).toBe(mode.parentElement);
+  });
+
+  test('does not offer Manage Organizations, and so no control, to a non-admin', async () => {
+    mockIsAdmin = false;
+    render(<Team />);
+    await waitFor(() => expect(mockUserManagement.listOrganizations).toHaveBeenCalled());
+    await act(async () => {});
+
+    expect(screen.queryByTestId('trusted-accounts-control-org-1')).not.toBeInTheDocument();
+  });
+
+  test('merges only the trusted ids into the row and keeps the enforcement fields', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    fireEvent.click(screen.getByText('trust-org-2'));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('trusted-accounts-control-org-2')).toHaveAttribute(
+        'data-ids',
+        '333333333333',
+      ),
+    );
+    expect(screen.getByTestId('mode-control-org-2')).toHaveAttribute('data-mode', 'shadow');
+    expect(screen.getByTestId('dialog')).toBeInTheDocument();
+  });
+
+  test('tells the admin the trusted accounts were updated', async () => {
+    render(<Team />);
+    await openManageOrganizations();
+
+    fireEvent.click(screen.getByText('trust-org-1'));
+
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith('Trusted accounts updated for Default'),
+    );
   });
 });

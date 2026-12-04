@@ -55,6 +55,14 @@ describe('userManagementService organisations', () => {
       expect(doc).toContain('enforcementEffectiveAt');
     });
 
+    it('selects trustedCrossAccountIds', async () => {
+      mockQuery.mockResolvedValue({ listOrganizations: [] });
+
+      await userManagementService.listOrganizations();
+
+      expect(mockQuery.mock.calls[0][0]).toContain('trustedCrossAccountIds');
+    });
+
     it('does not select the external id', async () => {
       mockQuery.mockResolvedValue({ listOrganizations: [] });
 
@@ -161,6 +169,78 @@ describe('userManagementService organisations', () => {
 
       await expect(
         userManagementService.setOrganizationEnforcementMode('org-1', 'strict'),
+      ).rejects.toThrow('Not authorized');
+    });
+  });
+
+  describe('setOrganizationTrustedAccounts', () => {
+    const updated = {
+      orgId: 'org-1',
+      name: 'Acme',
+      description: null,
+      createdAt: '2026-01-01T00:00:00Z',
+      trustedCrossAccountIds: ['111111111111', '222222222222'],
+    };
+
+    it('sends the mutation with the org id and the account ids', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+
+      await userManagementService.setOrganizationTrustedAccounts('org-1', [
+        '111111111111',
+        '222222222222',
+      ]);
+
+      expect(mockMutate).toHaveBeenCalledTimes(1);
+      expect(mockMutate).toHaveBeenCalledWith(
+        expect.stringContaining('setOrganizationTrustedAccounts'),
+        { orgId: 'org-1', accountIds: ['111111111111', '222222222222'] },
+      );
+    });
+
+    it('sends an empty list to clear the allowlist', async () => {
+      mockMutate.mockResolvedValue({
+        setOrganizationTrustedAccounts: { ...updated, trustedCrossAccountIds: [] },
+      });
+
+      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+
+      expect(mockMutate.mock.calls[0][1]).toEqual({ orgId: 'org-1', accountIds: [] });
+    });
+
+    it('returns the updated organisation', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+
+      const result = await userManagementService.setOrganizationTrustedAccounts('org-1', [
+        '111111111111',
+        '222222222222',
+      ]);
+
+      expect(result).toEqual(updated);
+    });
+
+    it('selects the list but not the external id', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+
+      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+
+      const doc = mockMutate.mock.calls[0][0] as string;
+      expect(doc).toContain('trustedCrossAccountIds');
+      expect(doc).not.toContain('externalId');
+    });
+
+    it('validates against the backend schema', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+
+      expect(validationMessages(mockMutate.mock.calls[0][0])).toEqual([]);
+    });
+
+    it('rethrows the server error so the caller can show it', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockMutate.mockRejectedValue(new Error('Not authorized'));
+
+      await expect(
+        userManagementService.setOrganizationTrustedAccounts('org-1', []),
       ).rejects.toThrow('Not authorized');
     });
   });
