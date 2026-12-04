@@ -204,6 +204,7 @@ def build_subprocess_env(
     governance_snapshot_path: str | None = None,
     governance_findings_outbox_path: str | None = None,
     governance_snapshot_sha256: str | None = None,
+    approved_tool_calls: list[str] | None = None,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -342,6 +343,16 @@ def build_subprocess_env(
             env['APPROVAL_REQUIRED_TOOLS'] = ','.join(cleaned_approval)
     if isinstance(workflow_definition_id, str) and workflow_definition_id:
         env['CITADEL_WORKFLOW_DEFINITION_ID'] = workflow_definition_id
+
+    # Parked tool-call approvals (CIT-031): the call keys a human already
+    # approved for THIS node, read by the parent from the execution row (never
+    # from the dispatch message). The REQUIRE_APPROVAL phase lets a call whose
+    # key is listed run instead of parking the node again. Absent/empty leaves
+    # the pre-feature env untouched.
+    if approved_tool_calls:
+        cleaned_calls = [str(k) for k in approved_tool_calls if k]
+        if cleaned_calls:
+            env['CITADEL_APPROVED_TOOL_CALLS'] = json.dumps(cleaned_calls)
 
     # Constitution gate evidence. ``run_id`` is the server-minted correlation
     # id carried on the dispatch message; ``declared_tools`` is the agent's

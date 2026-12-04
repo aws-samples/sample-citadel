@@ -37,7 +37,14 @@ from dag import (
     topological_sort,
     propagate_skips,
 )
-from common.approval_requests import AWAITING_APPROVAL, EXECUTION_SENTINEL, build_approval_request, is_awaiting
+from common.approval_requests import (
+    AWAITING_APPROVAL,
+    EXECUTION_SENTINEL,
+    TOOL_APPROVALS_ATTR,
+    build_approval_request,
+    is_awaiting,
+    sanitize_pending_calls,
+)
 from condition import evaluate_condition, resolve_field_path, diagnose_resolution_failure
 from retry import calculate_backoff, should_retry
 from common import workflow_contract
@@ -1040,6 +1047,7 @@ def handle_node_awaiting_approval(
     tool_name: str = '',
     reason: str = '',
     idempotency_key: str = '',
+    calls: list | None = None,
 ) -> None:
     """Handle a ``workflow.node.awaiting_approval`` event from the worker.
 
@@ -1054,6 +1062,15 @@ def handle_node_awaiting_approval(
     conditional expression on ``status = running`` (the worker dispatched
     from running), so a duplicate event or a node already parked by a
     concurrent path is a no-op.
+
+    ``calls`` (CIT-031) lists EVERY tool call the worker held in this run, so
+    one request carries all pending calls of the node: ``metadata.calls`` holds
+    the sanitised list and one approval decides them together. The first call
+    still fills the legacy ``metadata.toolName`` / ``idempotencyKey`` fields the
+    resolver and UI read. Approving the request stores each call under
+    ``nodeResults.<node>.toolApprovals`` (see :func:`approve_execution`); that
+    map, not this single ``approvalRequests[node]`` slot, is what remembers an
+    earlier round's approvals when a later round parks on another call.
     """
     execution = _load_execution(execution_id)
     if not execution:
@@ -1082,10 +1099,11 @@ def handle_node_awaiting_approval(
         metadata={
             'toolName': tool_name,
             'idempotencyKey': idempotency_key,
+            'calls': sanitize_pending_calls(calls),
         },
     )
 
-    try:
+    def _park_write() -> None:
         _executions_table.update_item(
             Key={'executionId': execution_id},
             UpdateExpression=(
@@ -1109,6 +1127,27 @@ def handle_node_awaiting_approval(
                 ':Y': 'Y',
             },
         )
+
+    try:
+        try:
+            _park_write()
+        except ClientError as exc:
+            # Nothing creates the top-level ``approvalRequests`` map at
+            # execution start, so the first tool-approval park of an execution
+            # finds no parent for ``approvalRequests.<node>`` and DynamoDB
+            # rejects the path (ValidationException). Create the empty map
+            # (``if_not_exists`` never clobbers existing requests) and retry
+            # once; the common case with the map present stays one write.
+            if exc.response.get('Error', {}).get('Code') != 'ValidationException':
+                raise
+            _executions_table.update_item(
+                Key={'executionId': execution_id},
+                UpdateExpression=(
+                    'SET approvalRequests = if_not_exists(approvalRequests, :emptyMap)'
+                ),
+                ExpressionAttributeValues={':emptyMap': {}},
+            )
+            _park_write()
     except ClientError as exc:
         if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
             _log_event(
@@ -1969,9 +2008,52 @@ def approve_execution(
         _remove_clause += ', #pendingApproval'
         _names['#pendingApproval'] = 'pendingApproval'
 
+    # Tool-call approvals (CIT-031): a parked tool_approval request lists the
+    # calls it holds. Approving it remembers each one on the node so the
+    # re-dispatch passes them instead of parking on them again. The map is
+    # written in THIS fenced write (resumeToken + status) together with the
+    # pending flip: a crash between two writes would resume with no approval
+    # (and park again) or record an approval for a node still parked. Earlier
+    # rounds' entries are merged in, never replaced, and keep their original
+    # decision metadata.
+    _tool_approvals_clause = ''
+    _tool_approvals_value = None
+    _record = _approval_requests.get(node_id)
+    _pending_calls = sanitize_pending_calls(
+        ((_record or {}).get('metadata') or {}).get('calls')
+        if isinstance(_record, dict) else None
+    )
+    if _pending_calls:
+        _existing = ((_pre.get('nodeResults') or {}).get(node_id) or {}).get(TOOL_APPROVALS_ATTR)
+        _tool_approvals_value = dict(_existing) if isinstance(_existing, dict) else {}
+        for _call in _pending_calls:
+            _tool_approvals_value.setdefault(_call['callKey'], {
+                'decidedBy': decided_by,
+                'decidedAt': now,
+                'toolName': _call['toolName'],
+                'argsHash': _call['argsHash'],
+            })
+        _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
+        _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
+
     # Terminal executions are absorbing: this write sets the execution status
     # to running, so it must not run against a completed/failed/cancelled row.
     _not_terminal, _not_terminal_values = _status_guard()
+    _approve_values = {
+        ':pending': 'pending',
+        ':awaiting': AWAITING_APPROVAL,
+        ':decidedBy': decided_by,
+        ':decidedAt': now,
+        ':decision': 'approved',
+        ':token': resume_token,
+        ':org': org_id,
+        ':undecided': None,
+        ':running': 'running',
+        ':pausedSeconds': _new_paused_seconds,
+        **_not_terminal_values,
+    }
+    if _tool_approvals_value is not None:
+        _approve_values[':toolApprovals'] = _tool_approvals_value
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
@@ -1981,7 +2063,8 @@ def approve_execution(
                 'approvalRequests.#nid.#decidedAt = :decidedAt, '
                 'approvalRequests.#nid.#decision = :decision, '
                 '#status = :running, '
-                '#pausedSeconds = :pausedSeconds '
+                '#pausedSeconds = :pausedSeconds'
+                f'{_tool_approvals_clause} '
                 f'REMOVE {_remove_clause}'
             ),
             ConditionExpression=(
@@ -1994,19 +2077,7 @@ def approve_execution(
                 f'AND {_not_terminal}'
             ),
             ExpressionAttributeNames=_names,
-            ExpressionAttributeValues={
-                ':pending': 'pending',
-                ':awaiting': AWAITING_APPROVAL,
-                ':decidedBy': decided_by,
-                ':decidedAt': now,
-                ':decision': 'approved',
-                ':token': resume_token,
-                ':org': org_id,
-                ':undecided': None,
-                ':running': 'running',
-                ':pausedSeconds': _new_paused_seconds,
-                **_not_terminal_values,
-            },
+            ExpressionAttributeValues=_approve_values,
         )
     except ClientError as exc:
         if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':

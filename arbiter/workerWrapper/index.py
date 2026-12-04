@@ -89,6 +89,16 @@ try:
 except ImportError: # pragma: no cover — Lambda bundle path before follow-up
     workflow_contract = None # type: ignore[assignment]
 
+# Park-signal sanitiser (CIT-031): the awaiting-approval list the agent child
+# reports is model-influenced, so the parent re-validates it with the same
+# helpers the step runner uses. Without them a reported park cannot be
+# validated, so ``_interpret_agent_result`` fails the node rather than park on
+# unvalidated data.
+try:
+    from common import approval_requests as _approval_requests # noqa: E402
+except ImportError: # pragma: no cover — Lambda bundle path before follow-up
+    _approval_requests = None # type: ignore[assignment]
+
 # CIT-123 slice 5 (scope A, closing the missing worker-side compensation
 # seam): same deferred-bundling situation as workflow_contract above. A
 # missing import must NOT break the (overwhelmingly common, non-
@@ -1733,7 +1743,7 @@ def _spawn_agent_child(argv, runner_input, child_env, *, timeout, cwd=None):
         sweep_stray_processes()  # setsid() escapees are outside the group kill
 
 
-def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, credential_mode: str) -> str:
+def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, awaiting_sink: list | None = None, credential_mode: str) -> str:
     """
     Execute the agent code in an isolated subprocess.
 
@@ -1774,6 +1784,11 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     ``{"response": ...}``-only stdout and legacy non-JSON stdout still parse
     exactly as before, leaving ``usage_sink`` unchanged (empty). Malformed
     usage data never raises here — ``parse_usage_array`` degrades to ``[]``.
+
+    ``awaiting_sink`` (CIT-031) is the same pattern for the park signal: when
+    the child held a tool call for approval, its envelope carries
+    ``awaitingApproval`` and the sanitised calls are appended to the sink, so
+    the signal recorded inside the child reaches the caller.
     """
     # Build the child's environment: scrub every ambient AWS credential env
     # var from the inherited parent env, then inject exactly the credential
@@ -1838,6 +1853,7 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     return _interpret_agent_result(
         result.returncode, result.stdout,
         raise_on_error=raise_on_error, usage_sink=usage_sink,
+        awaiting_sink=awaiting_sink,
     )
 
 
@@ -1860,7 +1876,27 @@ def _extend_usage_sink(usage_sink, parsed) -> None:
         }))
 
 
-def _interpret_agent_result(returncode, stdout, *, raise_on_error=False, usage_sink=None):
+def _extend_awaiting_sink(awaiting_sink, parsed) -> None:
+    """Extend ``awaiting_sink`` from a parsed stdout envelope's
+    ``awaitingApproval`` list (CIT-031), keeping only well-formed calls.
+
+    Raises ``AgentExecutionError`` when the child reported a park but the
+    sanitiser is not bundled: parking on unvalidated data is not an option and
+    completing the node would drop the held calls silently.
+    """
+    raw = parsed.get('awaitingApproval')
+    if not raw:
+        return
+    if _approval_requests is None:  # pragma: no cover — bundle misconfiguration
+        raise AgentExecutionError(
+            'ApprovalSanitizerUnavailable',
+            'agent reported a tool call awaiting approval but '
+            'common.approval_requests is not bundled with the worker',
+        )
+    awaiting_sink.extend(_approval_requests.sanitize_pending_calls(raw))
+
+
+def _interpret_agent_result(returncode, stdout, *, raise_on_error=False, usage_sink=None, awaiting_sink=None):
     """Pure result-builder mapping a subprocess ``(returncode, stdout)`` to a
     success response string OR an ``AgentExecutionError`` (finding 56d763d4).
 
@@ -1909,6 +1945,14 @@ def _interpret_agent_result(returncode, stdout, *, raise_on_error=False, usage_s
             parsed.get('errorClass'),
             parsed.get('error'),
         )
+
+    # A tool call held for approval (CIT-031): the hook runs inside the agent
+    # child, so the park signal reaches this process only through the stdout
+    # envelope. Read AFTER the failure-marker guard above (a failed run never
+    # parks) and BEFORE the response is returned, sanitised because the child
+    # is model-influenced.
+    if awaiting_sink is not None and isinstance(parsed, dict) and returncode == 0:
+        _extend_awaiting_sink(awaiting_sink, parsed)
 
     if returncode != 0:
         print(f"Agent subprocess exited with code {returncode}")
@@ -2145,23 +2189,26 @@ def _emit_awaiting_approval_event(
     failed — the step runner parks it as ``awaiting_approval`` and waits for
     a future approval-decision event to resume it.
 
-    ``awaiting_signals`` is the drained list from
-    ``governed_tool_handler.drain_awaiting_approval()`` — one entry per tool
-    call that was held. The first entry drives the event payload (a node has
-    at most one awaiting-approval signal per run).
+    ``awaiting_signals`` is the sanitised list the agent child reported in its
+    stdout envelope (``run_agent_in_subprocess(awaiting_sink=...)``) — one
+    entry per tool call that was held. EVERY call goes into ``calls`` so one
+    decision covers them all; the first call also drives the legacy top-level
+    ``toolName`` / ``reason`` / ``idempotencyKey`` fields. Scope ids always
+    come from the dispatch message, never from the child.
     """
     if not awaiting_signals:
         return
 
     signal = awaiting_signals[0]
     detail = {
-        'executionId': getattr(msg, 'execution_id', '') or signal.get('executionId', ''),
-        'nodeId': getattr(msg, 'node_id', '') or signal.get('nodeId', ''),
+        'executionId': msg.execution_id,
+        'nodeId': msg.node_id,
         'workflowId': getattr(msg, 'workflow_id', ''),
         'requestType': 'tool_approval',
         'toolName': signal.get('toolName', ''),
-        'reason': signal.get('reason', ''),
+        'reason': f"require_approval:{signal.get('toolName', '')}",
         'idempotencyKey': signal.get('idempotencyKey', ''),
+        'calls': awaiting_signals,
     }
     client = boto3.client('events')
     entry = {
@@ -2246,6 +2293,51 @@ def _extract_worker_trace_context(event, message_attributes):
     except Exception:  # noqa: BLE001 — extraction must never raise
         pass
     return extract_carried(event)
+
+def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
+    """Call keys approved for ``node_id`` of ``execution_id`` (CIT-031).
+
+    ``approve_execution`` stores each approved tool call under
+    ``nodeResults.<node>.toolApprovals`` in the write that flips the node back
+    to pending. The re-dispatch reads them here, SERVER-SIDE from the execution
+    row (never from the dispatch message), and hands them to the agent child so
+    the approved call runs instead of parking the node again.
+
+    Strongly consistent (the approval was written an instant before the
+    re-dispatch) and projected to this node's map. Best-effort and fail-safe:
+    any read problem returns ``[]``, which only means a call may park again,
+    never that an unapproved call runs.
+    """
+    table_name = os.environ.get('EXECUTIONS_TABLE')
+    if not (table_name and execution_id and node_id) or _approval_requests is None:
+        return []
+    try:
+        resp = _get_dynamodb().Table(table_name).get_item(
+            Key={'executionId': execution_id},
+            ProjectionExpression='nodeResults.#nid.#ta',
+            ExpressionAttributeNames={
+                '#nid': node_id, '#ta': _approval_requests.TOOL_APPROVALS_ATTR,
+            },
+            ConsistentRead=True,
+        )
+        item = resp.get('Item')
+        node_results = item.get('nodeResults') if isinstance(item, dict) else None
+        node = node_results.get(node_id) if isinstance(node_results, dict) else None
+        approvals = node.get(_approval_requests.TOOL_APPROVALS_ATTR) if isinstance(node, dict) else None
+        if not isinstance(approvals, dict):
+            return []
+        return _approval_requests.sanitize_call_keys(list(approvals))
+    except Exception as exc:  # noqa: BLE001 — best-effort, fail-safe (nothing approved)
+        print(json.dumps({
+            'level': 'WARN',
+            'component': 'WorkerWrapper',
+            'action': 'approved_tool_calls_read_failed',
+            'executionId': execution_id,
+            'nodeId': node_id,
+            'error': str(exc),
+        }))
+        return []
+
 
 def _resolve_execution_org_id(execution_id: str) -> str:
     """Resolve an execution's ``orgId`` SERVER-SIDE from the execution row.
@@ -2700,12 +2792,23 @@ def _process_workflow_node(event, message_attributes=None):
                     # dispatch message and the agent's declared tool list.
                     run_id=getattr(msg, 'run_id', None),
                     declared_tools=list(config.get('tools') or []),
+                    # Tool calls a human already approved for THIS node on an
+                    # earlier park (CIT-031), read server-side from the
+                    # execution row so the re-run passes them instead of parking
+                    # on them again.
+                    approved_tool_calls=_read_approved_tool_calls(
+                        msg.execution_id, msg.node_id,
+                    ),
                 )
 
                 usage_sink: list = []
+                # Calls the agent child held for approval: the hook runs in the
+                # child, so they come back through its stdout envelope.
+                awaiting_sink: list = []
                 response = run_agent_in_subprocess(
                     msg.input, scoped_credentials, extra_env, raise_on_error=True,
-                    usage_sink=usage_sink, credential_mode=credential_mode,
+                    usage_sink=usage_sink, awaiting_sink=awaiting_sink,
+                    credential_mode=credential_mode,
                 )
             finally:
                 # Identity is built before the snapshot is removed: the scope
@@ -2773,11 +2876,7 @@ def _process_workflow_node(event, message_attributes=None):
         # awaiting event and return WITHOUT completing the node. The node stays
         # running from the step runner's perspective; the step runner will park
         # it when it receives the awaiting_approval event.
-        try:
-            from governed_tool_handler import drain_awaiting_approval
-            awaiting_signals = drain_awaiting_approval()
-        except ImportError:
-            awaiting_signals = []
+        awaiting_signals = awaiting_sink
         if awaiting_signals:
             print(json.dumps({
                 'level': 'INFO',
@@ -2787,6 +2886,7 @@ def _process_workflow_node(event, message_attributes=None):
                 'nodeId': msg.node_id,
                 'workflowId': msg.workflow_id,
                 'toolName': awaiting_signals[0].get('toolName', ''),
+                'pendingCalls': len(awaiting_signals),
             }))
             _emit_awaiting_approval_event(msg, awaiting_signals=awaiting_signals)
             return

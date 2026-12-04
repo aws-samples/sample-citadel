@@ -1081,16 +1081,14 @@ describe("staleFieldUpdates", () => {
     expect(staleFieldUpdates(makeProjection(), makeMetaRow())).toEqual({});
   });
 
-  it("includes name, orgId and workflowIds when they differ", () => {
+  it("includes name and orgId when they differ, and never workflowIds", () => {
+    // The #META row owns the workflow list; a manifest mirror that differs is
+    // not drift (DRIFT_FIELDS), so a repair must not overwrite it.
     const updates = staleFieldUpdates(
       makeProjection({ name: "New", orgId: "org-2", workflowIds: ["wf-2"] }),
       makeMetaRow({ name: "Old", orgId: "org-1", workflowIds: ["wf-1"] }),
     );
-    expect(updates).toEqual({
-      name: "New",
-      orgId: "org-2",
-      workflowIds: ["wf-2"],
-    });
+    expect(updates).toEqual({ name: "New", orgId: "org-2" });
   });
 
   it("does not include fields outside the comparison set", () => {

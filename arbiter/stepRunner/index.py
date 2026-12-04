@@ -69,6 +69,9 @@ def handler(event, context):
                 tool_name=detail.get('toolName', ''),
                 reason=detail.get('reason', ''),
                 idempotency_key=detail.get('idempotencyKey', ''),
+                # Every held call of the park (CIT-031); omitted when the
+                # worker predates it so the call shape is unchanged.
+                **({'calls': detail['calls']} if 'calls' in detail else {}),
             )
         elif detail_type in (
             workflow_contract.COMPENSATION_COMPLETED_DETAIL_TYPE,

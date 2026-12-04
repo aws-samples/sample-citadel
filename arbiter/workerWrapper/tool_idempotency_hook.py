@@ -699,7 +699,7 @@ class ComposedToolHook:
             return
 
         # BREAKER-ENABLED path. Ordering (task 28d624b1), exactly:
-        #   deny-list → breaker pre-check → approval-consume →
+        #   deny-list → require-approval → breaker pre-check → approval-consume →
         #   idempotency reserve/execute/finalize → outermost breaker observer.
         # A breaker fast-fail happens BEFORE approval-consume and BEFORE the
         # reserve, so it burns no approval single-use and leaves no reservation.
@@ -713,6 +713,17 @@ class ComposedToolHook:
                 return  # DENY: no breaker read, no approval, no reserve
             logger.info("tool-governance decision=permit tool=%s", _event_tool_name(event))
             token = outcome.token
+
+        # 1b) REQUIRE_APPROVAL phase — the same position as in
+        # ``GovernanceEvaluator.evaluate`` (right after the deny-list pass), but
+        # BEFORE the breaker so a parked call is never counted as a tool outcome
+        # and never reads breaker state. A no-op until a decision function is
+        # configured.
+        if self._governance is not None and token is not None:
+            if self._governance.evaluate_require_approval(
+                event, token.tool_name, token.tool_use_id, token.selected,
+            ):
+                return  # parked / refused: no breaker, no approval-consume, no reserve
 
         # 2) Breaker pre-check — BEFORE approval-consume and BEFORE reserve.
         pre = self._breaker.pre_check(event)
