@@ -125,7 +125,7 @@ jest.mock('@/components/governance/OrgTrustedAccountsControl', () => ({
           props.onChanged?.({
             orgId: props.org.orgId,
             name: props.org.name,
-            trustedCrossAccountIds: ['333333333333'],
+            trustedCrossAccountIds: ['444455556666'],
           })
         }
       >
@@ -371,7 +371,7 @@ describe('Team page — organisation trusted accounts control', () => {
     await waitFor(() =>
       expect(screen.getByTestId('trusted-accounts-control-org-2')).toHaveAttribute(
         'data-ids',
-        '333333333333',
+        '444455556666',
       ),
     );
     expect(screen.getByTestId('mode-control-org-2')).toHaveAttribute('data-mode', 'shadow');
