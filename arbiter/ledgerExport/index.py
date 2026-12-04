@@ -47,7 +47,11 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 
-import common.tracing as tracing  # noqa: F401 — activate tracing before clients
+import common.tracing as tracing  # activate tracing before clients
+
+# Importing common.tracing activates X-Ray patching; configure() is idempotent
+# and keeps the module in use.
+tracing.configure()
 
 METRIC_NAMESPACE = "Citadel/Arbiter"
 LAG_METRIC_NAME = "LedgerExportLagSeconds"

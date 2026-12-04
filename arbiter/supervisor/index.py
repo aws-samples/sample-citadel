@@ -318,7 +318,9 @@ Your goal is to behave as a highly autonomous supervisory system that can manage
 TRACKING_ROW_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
-def create_workflow_tracking_record(nodes: list[str], orchestration_id: str | None = None):
+def create_workflow_tracking_record(
+    nodes: list[str], orchestration_id: str | None = None,
+) -> str | None:
     """Create a DynamoDB tracking item for a set of dispatched agent nodes.
 
     Reserved attribute names (finding 679abf74): the tracking item carries
@@ -356,7 +358,7 @@ def create_workflow_tracking_record(nodes: list[str], orchestration_id: str | No
 
     request_id = str(uuid.uuid4())
     if len(nodes) == 0:
-        return
+        return None
 
     created_at = int(time.time())
     item = {

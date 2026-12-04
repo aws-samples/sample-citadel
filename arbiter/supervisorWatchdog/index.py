@@ -51,9 +51,13 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.exceptions import ClientError
 
-import common.tracing as tracing  # noqa: F401 — activate tracing before clients
+import common.tracing as tracing  # activate tracing before clients
 from common.dynamo_pagination import collect_items
 from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS
+
+# Importing common.tracing activates X-Ray patching; configure() is idempotent
+# and keeps the module in use.
+tracing.configure()
 
 DEFAULT_STALL_TIMEOUT_SECONDS = 3600  # 1 hour: past the 900 s worker ceiling + retries
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 86_400  # 24 hours, same as the approval watchdog
