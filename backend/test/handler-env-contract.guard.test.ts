@@ -102,6 +102,13 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
     "ENVIRONMENT",
   ]),
 
+  // agent-resolver reaches REGISTRY_ID through utils/write-gate.ts (role gate
+  // on updateAgentStatus, CIT-584), whose workflow branch reads the app ACL
+  // from the registry. This handler only ever calls
+  // assertWriteAllowed("conversation", ...), which never enters that branch
+  // (same unused-sibling attribution as project-resolver above).
+  "agent-resolver": new Set(["REGISTRY_ID"]),
+
   // conversation-resolver's agent organization check (assertAgentOrgAccess)
   // now gets REGISTRY_ID and the GetRegistryRecord grant from ProjectsStack
   // (real wiring, asserted in projects-stack.test.ts), so REGISTRY_ID is no
