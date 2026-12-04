@@ -127,6 +127,10 @@ const AMBIENT_OR_SUBPROCESS = new Set<string>([
   // env at launch (never a CDK function env var): see workerWrapper subprocess
   // launch. All CITADEL_* + MODEL_OVERRIDE are in this class.
   "CITADEL_AGENT_ID",
+  // Parked tool-approval resume (CIT-031): the call keys a human approved for
+  // this node, read by the parent from the execution row and handed to the
+  // child; absent -> nothing approved (a call parks again, never runs).
+  "CITADEL_APPROVED_TOOL_CALLS",
   "CITADEL_DISPATCH_GENERATION",
   "CITADEL_EVAL_RUN_ID",
   "CITADEL_EXECUTION_ID",
