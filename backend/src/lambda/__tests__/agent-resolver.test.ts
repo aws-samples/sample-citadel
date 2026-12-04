@@ -26,6 +26,12 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+// The role gate has its own suite (agent-resolver-role-gate.test.ts); these
+// tests exercise the handler's own behaviour with the gate allowing.
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../agent-resolver";
 
 type HandlerEvent = Parameters<typeof handler>[0];

@@ -12,6 +12,7 @@ import {
 } from "@aws-sdk/client-eventbridge";
 import { getUserId } from "../utils/appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { assertWriteAllowed } from "../utils/write-gate";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -162,6 +163,16 @@ async function updateAgentStatus(
   _userId: string,
   event: AgentResolverEvent,
 ): Promise<AgentStatus | null> {
+  // Role gate (CIT-584, remainder of CIT-427), like the project, conversation
+  // and document writes. An agent status is a progress report that every
+  // platform role may send, so this uses the "conversation" kind (admin,
+  // project_manager, architect, developer) rather than project:update, which
+  // would refuse developers. It runs first so a denied caller learns nothing
+  // from the project read; the org reconciliation below still decides the
+  // tenant boundary. Staged by the role-gate mode: shadow and permissive log
+  // and proceed, strict throws.
+  await assertWriteAllowed("conversation", event, { action: "write" });
+
   // Project-membership check (tenant isolation) — write path, fail-closed.
   //
   // Mirrors getAgentStatus: load the parent Project, return null if missing

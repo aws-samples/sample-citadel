@@ -408,6 +408,20 @@ export class ProjectsStack extends cdk.Stack {
           CONVERSATIONS_TABLE: props.conversationsTable.tableName,
           AGENT_STATUS_TABLE: props.agentStatusTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
+          // Dimension of the role-gate and live-role metrics (utils/emf.ts);
+          // unset would label them with the default "dev".
+          ENVIRONMENT: props.environment,
+          // Role gate (utils/write-gate.ts, "conversation" kind on
+          // updateAgentStatus, CIT-584): the parameter is owned by
+          // BackendStack and referenced here by deterministic name, as for
+          // the conversation resolver.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack and
+          // referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AgentResolverFunctionLogs", {
@@ -420,6 +434,27 @@ export class ProjectsStack extends cdk.Stack {
     props.agentStatusTable.grantReadWriteData(agentResolverFunction);
     props.projectsTable.grantReadData(agentResolverFunction);
     props.agentEventBus.grantPutEventsTo(agentResolverFunction);
+
+    // Role gate: read the enforcement-mode parameter only. The "conversation"
+    // kind needs no registry read.
+    agentResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
+
+    // Live role (CIT-551): the live-membership mode parameter and the caller's own
+    // membership row.
+    grantLiveRoleRead(agentResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+    });
 
     const agentLambdaDataSource = makeLambdaDataSource(
       "Agent",
@@ -436,7 +471,8 @@ export class ProjectsStack extends cdk.Stack {
     // updateAgentStatus (finding 0018a6d7): sibling of getAgentStatus on the
     // same agent-resolver.ts handler, same Lambda, same datasource. Handler
     // enforces the identical project-membership/org check as getAgentStatus
-    // (see agent-resolver.ts updateAgentStatus doc comment) before writing.
+    // (see agent-resolver.ts updateAgentStatus doc comment) before writing,
+    // after the role gate (CIT-584).
     makeResolver(
       "UpdateAgentStatusResolver",
       "Mutation",

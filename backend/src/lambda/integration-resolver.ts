@@ -51,6 +51,8 @@ import { enforceTagPolicy } from "./tag-policy-check";
 import {
   provisionCredentialProvider,
   deprovisionCredentialProvider,
+  buildMCPServerTargetPayload,
+  updateGatewayTarget,
 } from "../utils/gateway-target-manager";
 import { PermissionError } from "./adapters/errors";
 import {
@@ -936,6 +938,224 @@ async function rebindCredentialProvider(
   }
 }
 
+type IntegrationRow = Awaited<ReturnType<typeof getIntegration>>;
+
+/**
+ * The id of the gateway target an MCP_SERVER integration is serving through,
+ * or undefined when it has none. A DISCONNECTED row keeps the id of the
+ * target that disconnect deleted, so it does not count; any other stale id
+ * surfaces as ResourceNotFoundException and is tolerated by the caller.
+ */
+function liveGatewayTargetId(integration: IntegrationRow): string | undefined {
+  if (integration.integrationType !== "MCP_SERVER") return undefined;
+  if (integration.status === "DISCONNECTED") return undefined;
+  return typeof integration.gatewayTargetId === "string" &&
+    integration.gatewayTargetId !== ""
+    ? integration.gatewayTargetId
+    : undefined;
+}
+
+/**
+ * The shared gateway's id, read from the SSM parameter named by
+ * GATEWAY_ID_PARAM (the id is only known after deploy) and bridged into
+ * process.env.AGENTCORE_GATEWAY_ID, which the target payload builder reads.
+ * Read per call: an endpoint change is rare.
+ */
+async function bridgeGatewayId(): Promise<void> {
+  const name = process.env.GATEWAY_ID_PARAM;
+  if (!name) {
+    throw new Error(
+      "AgentCore Gateway not configured: GATEWAY_ID_PARAM is unset",
+    );
+  }
+  const resp = await ssm.send(new GetParameterCommand({ Name: name }));
+  const gatewayId = resp.Parameter?.Value;
+  if (!gatewayId) {
+    throw new Error("AgentCore Gateway not configured: no gateway id found");
+  }
+  process.env.AGENTCORE_GATEWAY_ID = gatewayId;
+}
+
+/**
+ * Moves a live MCP gateway target onto the endpoint and credential provider
+ * an update just set (CIT-475). The gateway replaces the whole target
+ * configuration, so the payload is rebuilt from the merged config, the
+ * rebound provider and, for OAUTH2, the new scopes and grant type. A target
+ * that is already gone is not an error: the next connect creates it from the
+ * stored row.
+ */
+async function syncGatewayTarget(
+  integration: IntegrationRow,
+  targetId: string,
+  credentials: IntegrationCredentialsInput,
+  config: Record<string, unknown>,
+): Promise<void> {
+  await bridgeGatewayId();
+
+  const providerType = integration.credentialProviderType as
+    "API_KEY" | "OAUTH2" | undefined;
+  const payload = buildMCPServerTargetPayload({
+    integrationId: integration.integrationId,
+    config,
+    ...(providerType && integration.credentialProviderArn
+      ? {
+          credentialProviderArn: integration.credentialProviderArn,
+          credentialProviderType: providerType,
+        }
+      : {}),
+    ...(providerType === "OAUTH2"
+      ? {
+          oauthSettings: {
+            scopes: Array.isArray(credentials.scopes)
+              ? [...(credentials.scopes as string[])]
+              : [],
+            grantType: (credentials.grantType ??
+              "CLIENT_CREDENTIALS") as "CLIENT_CREDENTIALS",
+            ...(process.env.OAUTH_DEFAULT_RETURN_URL
+              ? { defaultReturnUrl: process.env.OAUTH_DEFAULT_RETURN_URL }
+              : {}),
+          },
+        }
+      : {}),
+  });
+
+  try {
+    const result = await updateGatewayTarget(targetId, payload);
+    if (result.status) integration.targetStatus = result.status;
+    if (result.authorizationUrl) {
+      integration.authorizationUrl = result.authorizationUrl;
+    }
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === "ResourceNotFoundException") {
+      console.warn("Gateway target is gone; nothing to update:", {
+        integrationId: integration.integrationId,
+        targetId,
+      });
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Applies an endpoint change to the three places that hold the credentials
+ * and the endpoint outside the row: the AgentCore credential provider, the
+ * secret and, for an MCP integration with a live target, the gateway target.
+ * They are separate services, so the change is not one transaction. Order is
+ * provider, secret, target, and a failure of the secret write or the target
+ * update puts back what was already changed (target last because a half-done
+ * rollback then leaves the new credentials behind the old host, not the old
+ * credentials behind the new one). The row is written by the caller only
+ * after this returns, so a failed update, rolled back or not, can be retried
+ * as the same endpoint change.
+ *
+ * The previous secret is read before anything changes when there is
+ * something to restore. A read failure refuses the update.
+ */
+async function applyEndpointChange(
+  integration: IntegrationRow,
+  credentials: IntegrationCredentialsInput,
+  secretValue: Record<string, unknown>,
+  mergedConfig: Record<string, unknown>,
+): Promise<void> {
+  const targetId = liveGatewayTargetId(integration);
+  const priorProviderType = inferCredentialProviderType(integration);
+
+  let priorSecret: string | undefined;
+  let priorCredentials: IntegrationCredentialsInput | undefined;
+  if (priorProviderType || targetId) {
+    const existing = await secretsManager.send(
+      new GetSecretValueCommand({ SecretId: integration.secretArn }),
+    );
+    priorSecret = existing?.SecretString;
+    if (!priorSecret) {
+      throw new Error(
+        "Cannot change the endpoint: the stored credentials could not be read, so a failed update could not be rolled back",
+      );
+    }
+    if (priorProviderType) {
+      try {
+        priorCredentials = JSON.parse(priorSecret);
+      } catch {
+        throw new Error(
+          "Cannot change the endpoint: the stored credentials are not readable, so a failed update could not be rolled back",
+        );
+      }
+    }
+  }
+
+  await rebindCredentialProvider(integration, credentials);
+
+  let secretWritten = false;
+  try {
+    // Replace the secret outright: nothing stored for the old endpoint may
+    // ride along to the new one.
+    await secretsManager.send(
+      new UpdateSecretCommand({
+        SecretId: integration.secretArn,
+        SecretString: JSON.stringify(secretValue),
+      }),
+    );
+    secretWritten = true;
+
+    if (targetId) {
+      await syncGatewayTarget(integration, targetId, credentials, mergedConfig);
+    }
+  } catch (err: unknown) {
+    const failures: string[] = [];
+    if (secretWritten && priorSecret !== undefined) {
+      try {
+        await secretsManager.send(
+          new UpdateSecretCommand({
+            SecretId: integration.secretArn,
+            SecretString: priorSecret,
+          }),
+        );
+      } catch (restoreErr: unknown) {
+        failures.push(
+          `restoring the previous secret: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+        );
+      }
+    }
+    try {
+      await restoreCredentialProvider(integration, priorCredentials);
+    } catch (restoreErr: unknown) {
+      failures.push(
+        `restoring the credential provider: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+      );
+    }
+    if (failures.length === 0) throw err;
+    console.error("Endpoint change rollback failed:", {
+      integrationId: integration.integrationId,
+      failures,
+    });
+    throw new Error(
+      `${err instanceof Error ? err.message : String(err)}. Rolling back also failed (${failures.join("; ")}); ` +
+        `the credential provider or secret of integration ${integration.integrationId} may be out of sync, so retry the update with the intended credentials`,
+    );
+  }
+}
+
+/**
+ * Undoes rebindCredentialProvider: the provider of the previous credentials
+ * is created again (and the one the rebind made removed when the type
+ * differs), or, when the integration had no provider, the one the rebind
+ * created is removed.
+ */
+async function restoreCredentialProvider(
+  integration: IntegrationRow,
+  priorCredentials: IntegrationCredentialsInput | undefined,
+): Promise<void> {
+  if (priorCredentials) {
+    await rebindCredentialProvider(integration, priorCredentials);
+    return;
+  }
+  const currentType = inferCredentialProviderType(integration);
+  if (currentType) {
+    await deprovisionCredentialProvider(integration.integrationId, currentType);
+  }
+}
+
 async function updateIntegration(
   input: UpdateIntegrationInput,
   event: unknown,
@@ -995,21 +1215,16 @@ async function updateIntegration(
         `Invalid credentials: ${credValidation.errors.join(", ")}`,
       );
     }
-
-    // The AgentCore credential provider holds its own copy of the API key /
-    // OAuth client and the gateway sends it to the integration's host, so it
-    // has to move to the fresh credentials together with the endpoint. This
-    // runs before the secret, SSM and row writes so a failure leaves them
-    // untouched.
-    await rebindCredentialProvider(integration, input.credentials);
   }
 
-  if (input.credentials) {
+  const buildSecretValue = (
+    credentials: IntegrationCredentialsInput,
+  ): Record<string, unknown> => {
     const secretValue: Record<string, unknown> = {};
 
     for (const field of spec.authentication.fields) {
-      if (input.credentials[field]) {
-        secretValue[field] = input.credentials[field];
+      if (credentials[field]) {
+        secretValue[field] = credentials[field];
       }
     }
 
@@ -1020,35 +1235,42 @@ async function updateIntegration(
         secretValue[configField] = configVal;
       }
     }
+    return secretValue;
+  };
 
-    if (endpointChanged) {
-      // Replace the secret outright: nothing stored for the old endpoint may
-      // ride along to the new one.
-      await secretsManager.send(
-        new UpdateSecretCommand({
-          SecretId: integration.secretArn,
-          SecretString: JSON.stringify(secretValue),
-        }),
-      );
-    } else {
-      const existing = await secretsManager.send(
-        new GetSecretValueCommand({ SecretId: integration.secretArn }),
-      );
+  if (endpointChanged && input.credentials) {
+    // The AgentCore credential provider holds its own copy of the API key /
+    // OAuth client and the gateway sends it to the integration's host, so it
+    // has to move to the fresh credentials together with the endpoint, and
+    // a live MCP gateway target has to move to the new serverUrl (CIT-475).
+    // applyEndpointChange runs before the SSM and row writes so a failure
+    // leaves them untouched, and puts back the provider (and secret) it had
+    // already changed.
+    await applyEndpointChange(
+      integration,
+      input.credentials,
+      buildSecretValue(input.credentials),
+      { ...integration.config, ...config },
+    );
+  } else if (input.credentials) {
+    const secretValue = buildSecretValue(input.credentials);
+    const existing = await secretsManager.send(
+      new GetSecretValueCommand({ SecretId: integration.secretArn }),
+    );
 
-      const existingData = existing.SecretString
-        ? JSON.parse(existing.SecretString)
-        : {};
-      const mergedData = { ...existingData, ...secretValue };
+    const existingData = existing.SecretString
+      ? JSON.parse(existing.SecretString)
+      : {};
+    const mergedData = { ...existingData, ...secretValue };
 
-      // Update the integration's own secret in place: it is the one
-      // testIntegration reads and deletion removes.
-      await secretsManager.send(
-        new UpdateSecretCommand({
-          SecretId: integration.secretArn,
-          SecretString: JSON.stringify(mergedData),
-        }),
-      );
-    }
+    // Update the integration's own secret in place: it is the one
+    // testIntegration reads and deletion removes.
+    await secretsManager.send(
+      new UpdateSecretCommand({
+        SecretId: integration.secretArn,
+        SecretString: JSON.stringify(mergedData),
+      }),
+    );
   }
 
   if (config) {

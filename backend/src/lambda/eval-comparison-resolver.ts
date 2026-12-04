@@ -230,15 +230,22 @@ function requireEvalRunPermission(
  * check is `hasPermission(authContext, "eval:approve")` at each call
  * site — see designateEvalBaseline and setEvalComparisonThresholdConfig
  * below. */
+const GENERIC_NOT_FOUND_MESSAGE = "Not found";
+
 /** Cross-org guard (design §8, mirrors replay-package-builder.ts's
  * CrossOrgRowError/assertRowOrg). Thrown when a loaded row's orgId does
- * not match the caller-resolved orgId. */
+ * not match the caller-resolved orgId.
+ *
+ * CIT-586: the caller sees a generic not-found. The message names neither
+ * organisation nor the table, and where the lookup has a "row is missing"
+ * message of its own (`EvalRun not found: <id>`) the caller passes that text,
+ * so a row of another tenant reads like an absent one. The name stays
+ * "Error" for the same reason (it is the error type AppSync returns). The
+ * detail goes to the operator log in assertRowOrg. */
 export class CrossOrgRowError extends Error {
-  constructor(table: string, rowOrgId: string, expectedOrgId: string) {
-    super(
-      `Cross-org row encountered while computing eval comparison: table=${table} rowOrgId=${rowOrgId} expectedOrgId=${expectedOrgId}`,
-    );
-    this.name = "CrossOrgRowError";
+  constructor(notFoundMessage: string = GENERIC_NOT_FOUND_MESSAGE) {
+    super(notFoundMessage);
+    this.name = "Error";
   }
 }
 
@@ -246,11 +253,20 @@ function assertRowOrg(
   table: string,
   row: { orgId?: unknown } | undefined,
   expectedOrgId: string,
+  notFoundMessage?: string,
 ): void {
   if (!row) return;
   const rowOrgId = typeof row.orgId === "string" ? row.orgId : undefined;
   if (rowOrgId !== undefined && rowOrgId !== expectedOrgId) {
-    throw new CrossOrgRowError(table, rowOrgId, expectedOrgId);
+    console.warn(
+      JSON.stringify({
+        event: "eval_comparison_cross_org_row",
+        table,
+        rowOrgId,
+        expectedOrgId,
+      }),
+    );
+    throw new CrossOrgRowError(notFoundMessage);
   }
 }
 
@@ -423,7 +439,12 @@ export async function designateEvalBaseline(
   if (!baselineRun) {
     throw new Error(`EvalRun not found: ${input.baselineEvalRunId}`);
   }
-  assertRowOrg(EVAL_RUNS_TABLE, baselineRun, orgId);
+  assertRowOrg(
+    EVAL_RUNS_TABLE,
+    baselineRun,
+    orgId,
+    `EvalRun not found: ${input.baselineEvalRunId}`,
+  );
   if (baselineRun.status !== "COMPLETED") {
     throw new Error(
       `ValidationError: baseline run ${input.baselineEvalRunId} must be COMPLETED (status=${baselineRun.status})`,
@@ -907,7 +928,12 @@ export async function computeEvalComparison(
   if (!suite) {
     throw new Error(`EvalSuite not found: ${input.suiteId}`);
   }
-  assertRowOrg(EVAL_SUITES_TABLE, suite, orgId);
+  assertRowOrg(
+    EVAL_SUITES_TABLE,
+    suite,
+    orgId,
+    `EvalSuite not found: ${input.suiteId}`,
+  );
 
   let baselineEvalRunId = input.baselineEvalRunId;
   if (!baselineEvalRunId) {
@@ -928,7 +954,12 @@ export async function computeEvalComparison(
   if (!baselineRun) {
     throw new Error(`EvalRun not found: ${baselineEvalRunId}`);
   }
-  assertRowOrg(EVAL_RUNS_TABLE, baselineRun, orgId);
+  assertRowOrg(
+    EVAL_RUNS_TABLE,
+    baselineRun,
+    orgId,
+    `EvalRun not found: ${baselineEvalRunId}`,
+  );
   if (baselineRun.status !== "COMPLETED") {
     throw new Error(
       `ValidationError: baseline run ${baselineEvalRunId} must be COMPLETED (status=${baselineRun.status})`,
@@ -951,7 +982,7 @@ export async function computeEvalComparison(
     if (!run) {
       throw new Error(`EvalRun not found: ${runId}`);
     }
-    assertRowOrg(EVAL_RUNS_TABLE, run, orgId);
+    assertRowOrg(EVAL_RUNS_TABLE, run, orgId, `EvalRun not found: ${runId}`);
     if (run.status !== "COMPLETED") {
       throw new Error(
         `ValidationError: candidate run ${runId} must be COMPLETED (status=${run.status})`,

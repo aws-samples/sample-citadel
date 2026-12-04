@@ -199,6 +199,8 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
   const HANDLERS = [
     "conversation-resolver.handler",
     "intake-consent-resolver.handler",
+    // CIT-584: updateAgentStatus runs the gate (conversation kind).
+    "agent-resolver.handler",
   ];
 
   test.each(HANDLERS)(
@@ -263,6 +265,7 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
       "conversation-resolver.handler",
       "document-upload-resolver.handler",
       "intake-consent-resolver.handler",
+      "agent-resolver.handler",
     ];
 
     test.each(GATE_HANDLERS)(

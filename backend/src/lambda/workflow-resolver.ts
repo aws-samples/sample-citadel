@@ -568,6 +568,8 @@ async function updateWorkflow(
   expressionAttributeValues[":historyEntry"] = [historyEntry];
   expressionAttributeValues[":emptyList"] = [];
 
+  let resetToDraft = false;
+
   if (input.name !== undefined) {
     updateExpression.push("#name = :name");
     expressionAttributeNames["#name"] = "name";
@@ -596,6 +598,26 @@ async function updateWorkflow(
     );
     if (invalidOverride) {
       throw new Error(`Invalid workflow definition: ${invalidOverride}`);
+    }
+    // CIT-588: publish validation (agents exist, enabled models, structure)
+    // ran against the stored definition, so a changed definition on a
+    // PUBLISHED workflow must not stay PUBLISHED. It goes back to DRAFT in
+    // this same conditional write and has to be published again. A workflow
+    // bound to a PUBLISHED app is refused instead, as unpublishWorkflow
+    // refuses, so a live endpoint never serves a DRAFT workflow. An
+    // identical definition is not a change.
+    if (existing.status === "PUBLISHED" && definition !== existing.definition) {
+      const publishedAppId = await publishedBoundAppId(existing);
+      if (publishedAppId) {
+        throw new Error(
+          `Cannot change the definition of workflow ${input.workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
+            `Unpublish the app first, or unbind the workflow from the app.`,
+        );
+      }
+      resetToDraft = true;
+      updateExpression.push("#status = :draftStatus");
+      expressionAttributeNames["#status"] = "status";
+      expressionAttributeValues[":draftStatus"] = "DRAFT";
     }
     updateExpression.push("#definition = :definition");
     expressionAttributeNames["#definition"] = "definition";
@@ -647,6 +669,15 @@ async function updateWorkflow(
       changes: input,
       orgId: existing.orgId,
     });
+
+    if (resetToDraft) {
+      await recordUnpublish(
+        input.workflowId,
+        existing.orgId,
+        userId,
+        `Workflow ${input.workflowId} reset to DRAFT by ${userId}: its definition changed while PUBLISHED, so it must be published again`,
+      );
+    }
 
     return result.Attributes;
   } catch (error: unknown) {
@@ -1146,6 +1177,68 @@ export async function publishWorkflow(
 }
 
 /**
+ * The id of the app a workflow is bound to when that app's #META status is
+ * PUBLISHED, else null. A workflow with no (or a placeholder) appId, an app
+ * row that is gone, or an app in any other status gives null. The app is read
+ * with a consistent read, and a failed read rejects, so callers fail closed.
+ * Shared by unpublishWorkflow and updateWorkflow, which both refuse to take a
+ * workflow out of PUBLISHED underneath a live app.
+ */
+async function publishedBoundAppId(workflow: {
+  appId?: unknown;
+}): Promise<string | null> {
+  const appId =
+    typeof workflow.appId === "string" &&
+    workflow.appId !== "" &&
+    workflow.appId !== "undefined"
+      ? workflow.appId
+      : null;
+  if (!appId) return null;
+  const appResult = await docClient.send(
+    new GetCommand({
+      TableName: APPS_TABLE,
+      Key: { appId },
+      ConsistentRead: true,
+    }),
+  );
+  return appResult.Item?.status === "PUBLISHED" ? appId : null;
+}
+
+/**
+ * The audit trail of a PUBLISHED -> DRAFT move: the workflow.unpublished event
+ * and the governance-ledger row (scope 'workflow-unpublish'), the counterpart
+ * of publishWorkflow's 'workflow-publish-approval' row. Shared by
+ * unpublishWorkflow and by updateWorkflow's reset on a definition change, so
+ * both leave the same record. Call it after the workflow is DRAFT, before the
+ * response. FAIL-CLOSED: a LedgerWriteError fails the mutation. The tenant is
+ * the workflow row's own org (never client input); a blank org is refused by
+ * the writer.
+ */
+async function recordUnpublish(
+  workflowId: string,
+  orgId: string | undefined,
+  userId: string,
+  reason: string,
+): Promise<void> {
+  await emitEvent("workflow.unpublished", {
+    workflowId,
+    orgId,
+    userId,
+  });
+
+  await writeAuditRow({
+    scope: "workflow-unpublish",
+    decision: "permit",
+    requestingAgent: "workflow-unpublish",
+    targetAgent: workflowId,
+    reason,
+    orgId: orgId ?? "",
+    decidedBy: userId,
+    workflowId,
+  });
+}
+
+/**
  * Moves a PUBLISHED workflow back to DRAFT so it can be edited or deleted
  * (deleteWorkflow refuses PUBLISHED). Same access and role-gate category as
  * publishWorkflow.
@@ -1178,26 +1271,12 @@ async function unpublishWorkflow(
     return workflow;
   }
 
-  const appId =
-    typeof workflow.appId === "string" &&
-    workflow.appId !== "" &&
-    workflow.appId !== "undefined"
-      ? workflow.appId
-      : null;
-  if (appId) {
-    const appResult = await docClient.send(
-      new GetCommand({
-        TableName: APPS_TABLE,
-        Key: { appId },
-        ConsistentRead: true,
-      }),
+  const publishedAppId = await publishedBoundAppId(workflow);
+  if (publishedAppId) {
+    throw new Error(
+      `Cannot unpublish workflow ${workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
+        `Unpublish the app first, or unbind the workflow from the app.`,
     );
-    if (appResult.Item?.status === "PUBLISHED") {
-      throw new Error(
-        `Cannot unpublish workflow ${workflowId}: it is bound to app ${appId}, which is PUBLISHED. ` +
-          `Unpublish the app first, or unbind the workflow from the app.`,
-      );
-    }
   }
 
   const now = new Date().toISOString();
@@ -1237,27 +1316,12 @@ async function unpublishWorkflow(
     throw error;
   }
 
-  await emitEvent("workflow.unpublished", {
+  await recordUnpublish(
     workflowId,
-    orgId: workflow.orgId,
+    workflow.orgId,
     userId,
-  });
-
-  // Governance-ledger audit row (scope 'workflow-unpublish'), the counterpart
-  // of publishWorkflow's 'workflow-publish-approval' row. Written after the
-  // workflow is DRAFT, before the response. FAIL-CLOSED: a LedgerWriteError
-  // fails the mutation. The tenant is the workflow row's own org (never
-  // client input); a blank org is refused by the writer.
-  await writeAuditRow({
-    scope: "workflow-unpublish",
-    decision: "permit",
-    requestingAgent: "workflow-unpublish",
-    targetAgent: workflowId,
-    reason: `Workflow ${workflowId} unpublished by ${userId}`,
-    orgId: workflow.orgId ?? "",
-    decidedBy: userId,
-    workflowId,
-  });
+    `Workflow ${workflowId} unpublished by ${userId}`,
+  );
 
   return updated;
 }

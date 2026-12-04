@@ -645,6 +645,7 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 | Connection test failure | Returns `IntegrationTestResult` with `success: false` and error message |
 | Duplicate integration | Conditional write prevents duplicates |
 | Credentials expired | Connection test fails, status updated to ERROR |
+| Endpoint change (`updateIntegration`) | Needs fresh credentials in the same request. The credential provider is rebound, the secret replaced and, for an MCP integration with a live gateway target (not `DISCONNECTED`), the target is updated to the new `serverUrl` before the row is written. If the secret write or the target update fails, the secret and the credential provider are put back to their previous values and the error is returned; if that rollback also fails the error says so and the update can be retried. A target that no longer exists is skipped |
 
 ### ToolConfig Resolver (Integration Bindings)
 
