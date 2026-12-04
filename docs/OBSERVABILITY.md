@@ -240,7 +240,7 @@ Six sections, top to bottom (on-call reads the health strip first):
 | 2 | Workflow health | `NodeDurationMs`/`NodeQueueWaitMs` p50/p90 (`SEARCH()`), `NodeFailure` breakdown, `NodeColdStart`, worker/supervisor/fabricator Lambda Errors/Throttles/Duration |
 | 3 | Cost & reconciliation | `AbsEstimateDriftPct` (with a 25% SLO annotation), `WindowsReconciled`, `UnmatchedLedgerModels`, `LedgerTokens` vs `MetricTokens`, `TierBActive` |
 | 4 | Governance | `OffFrontierEscalations` + an `AlarmStatusWidget` referencing the existing (arbiter-stack-owned) escalation alarm |
-| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, and the platform-health `AlarmStatusWidget` (all 6 new alarms) |
+| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, and the platform-health `AlarmStatusWidget` (A1 to A6; the stack has 10 alarms, see below) |
 
 All `Citadel/Workflows` metric-name/namespace/dimension strings are imported
 from `backend/src/utils/metrics-constants.ts` — never retyped. That module
@@ -252,7 +252,7 @@ into it; the TS side just didn't have these three yet). Cross-dimension
 **widgets** use `SEARCH()`; cross-dimension **alarms** use CloudWatch
 Metrics Insights, because `SEARCH()` results are not alarmable.
 
-## Alarms (8 — all → the existing `citadel-alarms-${env}` topic)
+## Alarms (10 — all → the existing `citadel-alarms-${env}` topic)
 
 No new SNS topic was created. `BackendStack.alarmTopic` (previously a local
 `const`) was promoted to `public readonly` and threaded into
@@ -271,7 +271,7 @@ BackendStack, so this added zero new stack edges.
 | A8 | `citadel-role-gate-mode-unresolved-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Authz RoleGateModeUnresolved` (Sum, dim `Reason` = `ssm_error` \| `invalid_value` \| `not_configured`) | ≥ 1 | 5m × 1 (1) | `notBreaching` | Parameter exists? Re-put per the role gate section of [RUNBOOKS.md](RUNBOOKS.md#citadel-role-gate-mode-unresolved) |
 | A9 | `citadel-apps-meta-reconciler-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Reconciler Refused` and `Citadel/Reconciler Errors` (Sum, dim `Environment`) | ≥ 1 | 6h × 1 (1) | `notBreaching` | Find refused app ids and reason codes in the reconciler log; see [RUNBOOKS.md](RUNBOOKS.md#citadel-apps-meta-reconciler) |
 
-The numbering follows the telemetry stack tests. A7 is `citadel-eval-drift-${env}` and the shared-DLQ alarm `citadel-dlq-not-empty-shared-${env}` has no letter; both are triaged in [RUNBOOKS.md](RUNBOOKS.md). A8 sits beside A1–A6 because it pages on the fail-closed role gate fallback, which otherwise leaves writes refused with nothing alerting. A9 pages on the scheduled apps-meta reconciler, which returns success even when it refused records or counted errors.
+The table lists 8 of the 10 alarms `backend/lib/telemetry-stack.ts` creates. The numbering follows the telemetry stack tests. A7 is `citadel-eval-drift-${env}` and the shared-DLQ alarm `citadel-dlq-not-empty-shared-${env}` has no letter; both are triaged in [RUNBOOKS.md](RUNBOOKS.md). `scripts/verify-doc-claims.js` counts the `alarmName` entries in that file and fails when this heading or the README states another number. A8 sits beside A1–A6 because it pages on the fail-closed role gate fallback, which otherwise leaves writes refused with nothing alerting. A9 pages on the scheduled apps-meta reconciler, which returns success even when it refused records or counted errors.
 
 **Reconciler metrics (A9).** Each run of `ReconcileAppsMetaScheduledFunction` (every 6 hours) publishes `InSync`, `Orphan`, `Refused`, `Errors` and `SkippedNonApp` to the `Citadel/Reconciler` namespace (Count, dimension `Environment`); a run that throws publishes `Errors` = 1 and zeros for the rest. Only `Refused` and `Errors` alarm. The function's role may write to that one namespace only (`cloudwatch:namespace` condition). The alarm period is one run, so a synthetic datapoint takes up to 6 hours to move the alarm.
 

@@ -1,5 +1,7 @@
 # Tracing Runbook — Cross-Service Trace Propagation
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 Operator reference for finding the full set of per-Lambda / per-worker
 traces belonging to one logical flow (a workflow execution, an intake
 session), and the stable API contract the waterfall-viewer UI story depends

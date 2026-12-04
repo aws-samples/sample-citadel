@@ -96,9 +96,10 @@ the header of every governance page.
   on top of a permit converts to a deny. This is the production
   state. The badge renders green.
 
-The mode is controlled by the `GOVERNANCE_MODE` SSM parameter. When
-an SRE flips that parameter via CDK or the console, every governance
-Lambda picks up the new value within roughly thirty seconds and the
+The mode is the SSM parameter `/citadel/governance/enforce/<env>`, changed
+with the `setGovernanceMode` mutation (the Rollout page below). Governance
+Lambdas pick up the new value when their cache expires, within 60 seconds for
+the TypeScript readers and within 5 minutes for the Python arbiter, and the
 ModeBadge updates on the next page load. This guide describes how to
 **monitor** the flip from the UI; the runbook describes how the flip
 is actually performed and is the source of truth for the mechanics.
@@ -250,10 +251,11 @@ needing to ask the platform team.
   fixing the underlying sync error before continuing.
 
 - **`rb-1` — Mode is controllable via SSM.** Verifies that the
-  `GOVERNANCE_MODE` SSM parameter exists and currently holds one of
-  the three recognised values (`permissive`, `shadow`, `strict`).
-  **FAIL** means the parameter is missing or holds an unexpected
-  value; remediate via the runbook step that creates the parameter.
+  `/citadel/governance/enforce/<env>` SSM parameter exists and currently
+  holds one of the three recognised values (`permissive`, `shadow`,
+  `strict`). **FAIL** means the parameter holds an unexpected value; a
+  missing parameter reads as **UNKNOWN**. Recreate or correct it as described
+  in [RUNBOOKS.md, Mode parameters after a deploy](RUNBOOKS.md#mode-parameters-after-deploy).
 
 - **`rb-2` — Permissive fallback exercised in non-prod.** Verifies
   that within the last seven days you have, in at least one

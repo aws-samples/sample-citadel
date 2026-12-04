@@ -1,4 +1,5 @@
 import { DatabricksAdapter } from "../databricks-adapter";
+import { AuthenticationMethod } from "../../../adapters/base";
 import {
   ProvisioningError,
   ConnectionError,
@@ -32,6 +33,47 @@ describe("DatabricksAdapter", () => {
     adapter = new DatabricksAdapter();
     mockConnect.mockReset();
     mockClose.mockReset();
+  });
+
+  describe("spec", () => {
+    it("authenticates with an access token, not an IAM role", () => {
+      expect(adapter.spec.authentication.method).toBe(
+        AuthenticationMethod.BEARER_TOKEN,
+      );
+      expect(adapter.spec.authentication.fields).toEqual(["token"]);
+      expect(Object.keys(adapter.spec.authentication.secretStructure)).toEqual([
+        "token",
+      ]);
+    });
+
+    it("lists host and httpPath, the fields testConnection reads, as required", () => {
+      expect(adapter.spec.configuration.required).toEqual(["host", "httpPath"]);
+      expect(adapter.spec.configuration.required).not.toContain(
+        "serverHostname",
+      );
+    });
+
+    it.each(["host", "httpPath"])(
+      "testConnection rejects a config that omits required field %s",
+      async (field) => {
+        const config: Record<string, unknown> = { ...validConfig };
+        delete config[field];
+        await expect(
+          adapter.testConnection(config, validCredentials),
+        ).rejects.toThrow(new RegExp(field));
+      },
+    );
+
+    it("testConnection accepts a config with only the required fields", async () => {
+      mockConnect.mockResolvedValue(undefined);
+      mockClose.mockResolvedValue(undefined);
+      const config = Object.fromEntries(
+        adapter.spec.configuration.required.map((f) => [f, `value-${f}`]),
+      );
+      await expect(
+        adapter.testConnection(config, validCredentials),
+      ).resolves.toMatchObject({ success: true });
+    });
   });
 
   describe("requiredPolicies", () => {
@@ -229,14 +271,15 @@ describe("DatabricksAdapter", () => {
   });
 
   describe("getMetrics", () => {
-    it("returns placeholder metrics", async () => {
-      const result = await adapter.getMetrics(
-        validConfig,
-        undefined,
-        MOCK_SCOPED_CREDENTIALS,
-      );
-      expect(result.size).toBe("0 MB");
-      expect(result.records).toBe(0);
+    it("reports metrics as unavailable instead of a fabricated 0 MB", async () => {
+      await expect(
+        adapter.getMetrics(validConfig, undefined, validCredentials),
+      ).rejects.toMatchObject({
+        name: "ConnectorError",
+        code: "METRICS_UNAVAILABLE",
+        retryable: false,
+        message: expect.stringMatching(/not available.*Databricks/i),
+      });
     });
   });
 });

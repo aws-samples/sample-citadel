@@ -33,15 +33,10 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const SUITES_DIR = path.join("scripts", "__tests__");
 
 /**
- * Suites that exist but do not run in CI yet, each with the reason. Remove an
- * entry when the suite joins the job.
+ * Suites that exist but do not run in CI yet, each with the reason. Empty: every
+ * suite runs in the job. Remove an entry when its suite joins the job.
  */
-const NOT_YET_IN_CI = {
-  "check-allowlist-expiry.test.sh":
-    "fails on main: it pins 6 dated entries in audit-ci-allowlist-justifications.md, " +
-    "and check-allowlist-expiry.sh does not skip RESOLVED and STALE sections " +
-    "(the CIT-559 follow-up that fixes the script, then adds the suite to the job)",
-};
+const NOT_YET_IN_CI = {};
 
 function read(relPath) {
   return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");

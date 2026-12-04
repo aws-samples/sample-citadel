@@ -12,16 +12,27 @@ approval** already covers it.
 
 ## ⚠️ What v1 is NOT
 
-**In-flight / mid-run approval is UNSUPPORTED.** This is **check-and-refuse**
-(decision 6ac67191), not pause-and-resume. There is **no human-in-the-loop
-pause**: a gated tool call that lacks a valid pre-existing approval is
-**refused** — the agent subprocess cannot pause its turn to wait for a human to
-approve, and the workflow does not park in an `awaiting_approval` state. The
-approver must grant the approval **ahead of time**; a human granting an approval
-**during** a run does not unblock the in-flight call — grant, then re-run.
+**This pre-grant gate does not park and resume.** It is **check-and-refuse**
+(decision 6ac67191): a gated tool call that lacks a valid pre-existing approval
+is **refused**. The call is not held, the node does not enter `awaiting_approval`
+because of it, and a human granting an approval **during** a run does not
+unblock the in-flight call. The approver must grant the approval **ahead of
+time**; grant, then re-run.
 
-Do not describe or market v1 as "request-and-approve" or a "human-in-the-loop
-pause". It is a **pre-authorization gate**.
+Do not describe or market this gate as "request-and-approve" or a
+"human-in-the-loop pause". It is a **pre-authorization gate**.
+
+**Parking exists elsewhere in the platform.** Three mechanisms park work and
+none of them is this gate:
+
+| Mechanism | What parks | How it resumes or ends |
+|---|---|---|
+| Approval policies with action `require_approval` (`arbiter/workerWrapper/approval_policy_gate.py`; enforced in `strict` only, in `shadow` and `permissive` the finding says `would_require_approval` and the call proceeds) | The workflow node, as `awaiting_approval` (`arbiter/common/approval_requests.py`) | `approveExecution` or `denyExecution` (admin or architect, `backend/src/schema/schema.graphql`); `listAwaitingApprovals` lists them; `arbiter/timeoutWatchdog/index.py` expires an unanswered request |
+| `pauseExecution` | A running execution, at the next dispatch boundary | `resumeExecution` |
+| Supervisor `ESCALATE` decision with `APPROVAL_GATE_ENABLED=true` | The orchestration, as `awaiting_approval` | No resume path yet (CIT-032). `arbiter/supervisorWatchdog/index.py` fails an orchestration whose approval request is past `expiresAt` or `APPROVAL_TIMEOUT_SECONDS` (default 86400), so the wait ends (CIT-563) |
+
+The approval policies are described in
+[GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#9-approval-policies-tool-call-gate).
 
 ## Model
 

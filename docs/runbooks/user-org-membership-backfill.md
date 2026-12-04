@@ -1,5 +1,7 @@
 # Runbook: UserOrgMembership backfill
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 Script: `backend/scripts/backfill-user-org-membership.ts`
 (`npm run backfill:user-org-membership`). Decision 00d40a31 (server-derived
 `custom:organization` claim). Background: `docs/ORG_SCOPING.md`, section

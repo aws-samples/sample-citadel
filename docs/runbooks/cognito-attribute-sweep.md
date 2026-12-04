@@ -1,5 +1,7 @@
 # Runbook: Cognito custom-attribute sweep
 
+> **Last verified against code:** 2026-12-04, for file references only. `scripts/verify-doc-claims.js` checks in CI that every repository path this document cites exists. Behaviour claims were last read against the code when the section that makes them last changed.
+
 Script: `backend/scripts/audit-cognito-custom-attributes.ts`
 (`npm run audit:cognito-custom-attributes`). Ticket CIT-210, finding 7aa877f8.
 

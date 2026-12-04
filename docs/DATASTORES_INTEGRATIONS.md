@@ -323,7 +323,7 @@ The datastore resolver's IAM role can assume only `citadel-ds-*` roles today (`b
 | Health Monitor | `backend/src/lambda/health-monitor.ts` | Scheduled health checks on CONNECTED/ERROR stores |
 | Tool Run Resolver | `backend/src/lambda/tool-run-resolver.ts` | Governed tool execution via synchronous worker-wrapper invoke (`{kind:'tool-run'}`) |
 | Operations Registry | `backend/src/utils/operations-registry.ts` | Static mapping of types to operation descriptors |
-| Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (27 data store adapters + 13 integration adapters) |
+| Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (26 data store adapters + 10 integration adapters) |
 | PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption; creates `citadel-int-{id}` IAM roles |
 | policy-helpers | `backend/src/utils/policy-helpers.ts` | `computeIntegrationPolicies()` for per-integration scoped policies |
 | Credential Vender | `arbiter/workerWrapper/` | Scoped credential resolution for integration bindings |
@@ -364,6 +364,8 @@ The datastore resolver's IAM role can assume only `citadel-ds-*` roles today (`b
 4. The resolver validates usage at the enum layer (GraphQL) and resolver layer (defense in depth)
 5. The adapter provisions or connects the resource, creates a scoped IAM role, stores credentials in Secrets Manager
 6. The store appears on the DataStores page with a usage badge
+
+AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. External SaaS stores that have no AWS resource, Snowflake (`BASIC_AUTH`: username and password) and Databricks (`BEARER_TOKEN`: access token), mint no role: their credentials are kept in Secrets Manager at `/citadel/datastores/{orgId}/{type}-{id}` and read back from the record's `secretArn` for later connect, test and health checks (`dispatchCreds` in `backend/src/lambda/datastore-resolver.ts`). Both report metrics as unavailable (`METRICS_UNAVAILABLE`, shown as `errorMessage: "Metrics unavailable: ..."` on a `CONNECTED` store) instead of a size and record count. The GraphQL `DataStoreType` enum does not list `SNOWFLAKE` or `DATABRICKS` yet, so these two cannot be created from a client until it does. See the credential-backed section of [ADAPTER_GUIDE.md](ADAPTER_GUIDE.md).
 
 ### Creating a Tool from an Integration
 
@@ -435,7 +437,9 @@ The datastore resolver's IAM role can assume only `citadel-ds-*` roles today (`b
 EventBridge (15 min) → Health Monitor Lambda
   → DynamoDB Scan (CONNECTED + ERROR stores)
   → For each batch of 10 (parallel):
-      → getAdapter(store.type).testConnection(config, credentials)
+      → IAM_ROLE adapters: assume citadel-ds-{id}, testConnection(config, scopedCredentials)
+      → BASIC_AUTH / BEARER_TOKEN adapters (Snowflake, Databricks): read secretArn,
+        testConnection(config, storedCredentials); no role is assumed
       → Success: Update status=CONNECTED, clear errorMessage
       → Failure: Update status=ERROR, set errorMessage
   → Log structured results

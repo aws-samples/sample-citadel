@@ -19,7 +19,7 @@ The Backend layer provides:
 - **Authentication**: Amazon Cognito (User Pools + Identity Pools)
 - **Database**: Amazon DynamoDB
 - **Event Bus**: Amazon EventBridge
-- **Compute**: AWS Lambda (Node.js 26.x, Python 3.14)
+- **Compute**: AWS Lambda (Node.js 26.x, Python 3.15)
 - **Frontend Hosting**: Amazon S3 + CloudFront
 - **Infrastructure**: AWS CDK (TypeScript)
 
@@ -48,7 +48,7 @@ backend/
 │   │   ├── integration-resolver.ts
 │   │   ├── agent-config-resolver.ts
 │   │   ├── conversation-resolver.ts
-│   │   └── ... (13 resolver files total)
+│   │   └── ... (45 `*-resolver.ts` files in total)
 │   ├── schema/
 │   │   └── schema.graphql     # GraphQL schema definition
 │   ├── types/
@@ -80,7 +80,7 @@ Tests are colocated with source code in `__tests__/` directories adjacent to the
 
 ### Prerequisites
 
-- Node.js 18.x or later
+- Node.js 26 or later
 - AWS CLI configured with appropriate credentials
 - AWS CDK CLI installed globally: `npm install -g aws-cdk`
 

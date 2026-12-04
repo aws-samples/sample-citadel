@@ -735,7 +735,7 @@ absent, malformed, or lacks a `sourceProjectId` field.
 
 ## Python Bridge — `arbiter/catalog/registry_client.py`
 
-The arbiter layer (Python 3.14) reads registry records via
+The arbiter layer (Python 3.15) reads registry records via
 `arbiter/catalog/registry_client.py`. This module is read-only in PR 1 —
 writes still land against `AppsTable` — and ships three public functions
 with a strict graceful-degrade contract.

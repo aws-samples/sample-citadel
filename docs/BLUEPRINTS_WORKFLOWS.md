@@ -1,6 +1,6 @@
 # Blueprints & Workflows
 
-The Blueprints & Workflows system provides server-side workflow persistence, a reusable blueprint catalog, and an event-driven execution engine for multi-agent DAG workflows. It uses topological sorting to determine execution order, EventBridge for async node invocation, and DynamoDB for durable execution state. The system supports sequential and parallel execution, conditional branching, per-node retry policies with exponential backoff, and real-time execution progress via GraphQL subscriptions. A separate Step Runner Lambda handles workflow execution independently from the existing Supervisor, preserving backward compatibility while adding DAG-based orchestration. For a task-oriented walkthrough aimed at users and operators, see [WORKFLOW_USER_GUIDE.md](./WORKFLOW_USER_GUIDE.md).
+The Blueprints & Workflows system provides server-side workflow persistence, a reusable blueprint catalog, and an event-driven execution engine for multi-agent DAG workflows. It uses topological sorting to determine execution order, an SQS queue for node dispatch to the worker, EventBridge for lifecycle events, and DynamoDB for durable execution state. The system supports sequential and parallel execution, conditional branching, per-node retry policies (the backoff delay is computed and reported, but not yet waited out; see [Per-Node Retry Policies](#per-node-retry-policies)), and real-time execution progress via GraphQL subscriptions. A separate Step Runner Lambda handles workflow execution independently from the existing Supervisor, preserving backward compatibility while adding DAG-based orchestration. For a task-oriented walkthrough aimed at users and operators, see [WORKFLOW_USER_GUIDE.md](./WORKFLOW_USER_GUIDE.md).
 
 ## Table of Contents
 
@@ -99,7 +99,7 @@ The Blueprints & Workflows system provides server-side workflow persistence, a r
 ┌─────────▼─────────────────────────────────────────▼─────────────────┐
 │                    EventBridge (citadel-agents-{env})               │
 │                                                                     │
-│  workflow.created │ workflow.published │ workflow.node.invoke       │
+│  workflow.created │ workflow.published │ workflow.node.failed       │
 │  workflow.started │ workflow.node.completed │ workflow.failed       │
 │                                                                     │
 │  ┌──────────────────────┐    ┌──────────────────────────────────┐   │
@@ -108,7 +108,7 @@ The Blueprints & Workflows system provides server-side workflow persistence, a r
 │             │                               │                       │
 │  ┌──────────▼───────────┐    ┌──────────────▼───────────────────┐   │
 │  │ Step Runner λ        │    │ Subscription Fan-out λ           │   │
-│  │ (Python 3.14)        │    │ (Node.js 26.x)                   │   │
+│  │ (Python 3.15)        │    │ (Node.js 26.x)                   │   │
 │  └──────────────────────┘    └──────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -137,7 +137,7 @@ A WorkflowEdge with an optional `condition` field containing an expression evalu
 
 ### Retry Policy
 
-A per-node configuration specifying `maxRetries`, `backoffBase` (seconds), `backoffMax` (seconds), and `retryableErrors` (array of error type strings). The Step Runner retries failed nodes using exponential backoff with full jitter: `delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))`. When retries are exhausted, the node is marked as `failed`.
+A per-node configuration specifying `maxRetries`, `backoffBase` (seconds, default 1), `backoffMax` (seconds, default 60), and `retryableErrors` (array of error type strings). The Step Runner computes a delay with exponential backoff and full jitter, `delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))`, and reports it on the `workflow.node.retrying` event. It does not wait for that delay (see [Per-Node Retry Policies](#per-node-retry-policies)). When retries are exhausted, the node is marked as `failed`.
 
 ### Compensation Actions (CIT-123)
 
@@ -256,10 +256,10 @@ At runtime, node configuration merges over workflow configuration per key, and t
 1. User clicks "Run Workflow" on the canvas toolbar (enabled only for `PUBLISHED` workflows)
 2. The `startExecution` mutation creates an Execution item with `status=pending`, initializes all `nodeResults` as `pending`, snapshots the `workflowVersion`, and publishes an `execution.start.requested` EventBridge event
 3. The Step Runner picks up the event, performs topological sort on the DAG, and identifies root nodes (in-degree 0)
-4. Root nodes are invoked by publishing `workflow.node.invoke` events — the Worker Wrapper picks these up and runs the agent
+4. Root nodes are dispatched as messages on the worker SQS queue (`WORKER_QUEUE_URL`) — the Worker Wrapper picks these up and runs the agent
 5. On node completion, the Worker Wrapper publishes `workflow.node.completed` — the Step Runner picks this up, evaluates conditional edges on outgoing connections, and identifies the next ready nodes
 6. For convergence nodes (in-degree > 1), the Step Runner waits for all predecessors to reach `completed` or `skipped` status before invoking
-7. Independent branches execute concurrently — multiple `workflow.node.invoke` events are published simultaneously
+7. Independent branches execute concurrently — multiple dispatch messages are sent to the worker queue simultaneously
 8. When all nodes complete, the Step Runner marks the execution as `completed` and publishes `workflow.completed`
 9. If a node fails and retries are exhausted, the execution is marked as `failed` with the error recorded in the `nodeResults` map
 
@@ -282,13 +282,13 @@ startExecution mutation
   → Step Runner picks up event
       → Topological sort on DAG
       → Find root nodes (in-degree 0)
-      → Invoke root nodes via workflow.node.invoke events
+      → Dispatch root nodes to the worker SQS queue (WORKER_QUEUE_URL)
   → Worker Wrapper runs agent, publishes workflow.node.completed
   → Step Runner picks up completion
       → Evaluate conditional edges
       → Find ready downstream nodes
       → Check convergence barriers
-      → Invoke ready nodes
+      → Dispatch ready nodes to the worker SQS queue
   → Cycle repeats until all nodes complete or failure halts execution
   → Step Runner publishes workflow.completed or workflow.failed
 ```
@@ -296,15 +296,15 @@ startExecution mutation
 ### Node Invocation Flow
 
 ```
-Step Runner → workflow.node.invoke (EventBridge)
-  → Worker Wrapper picks up event
+Step Runner → node dispatch message on the worker SQS queue (WORKER_QUEUE_URL)
+  → Worker Wrapper picks up the message
       → Load agent config from citadel-agents-{env}
       → Resolve tool bindings and scoped credentials
       → Apply workflow configuration as execution context
       → Run agent subprocess
-  → On success: publish workflow.node.completed with output
-  → On failure: publish workflow.node.failed with error
-  → Step Runner picks up result, advances execution
+  → On success: publish workflow.node.completed with output (EventBridge)
+  → On failure: publish workflow.node.failed with error (EventBridge)
+  → Step Runner's EventBridge rules pick up the result, advance the execution
 ```
 
 ### Conditional Branching Flow
@@ -400,7 +400,9 @@ Each workflow node can declare a `retryPolicy` with `maxRetries`, `backoffBase`,
 delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))
 ```
 
-The backoff result is always bounded: `0 ≤ delay ≤ backoffMax`. When retries are exhausted, the node is marked as `failed` with the final error and `retryCount` recorded in the `nodeResults` map. A `workflow.node.retrying` event is published on each retry attempt.
+The backoff result is always bounded: `0 ≤ delay ≤ backoffMax` (`calculate_backoff` in `arbiter/stepRunner/retry.py`). When retries are exhausted, the node is marked as `failed` with the final error and `retryCount` recorded in the `nodeResults` map. A `workflow.node.retrying` event is published on each retry attempt.
+
+**Current limit: the delay is reported, not applied.** `handle_node_failure` (`arbiter/stepRunner/executor.py`) increments `retryCount`, resets the node to `pending`, publishes `workflow.node.retrying` with the computed `backoff`, and returns. It neither sleeps nor schedules a delayed message. The node is dispatched again the next time the executor evaluates the frontier: when another node completes, or on the next sweep of the workflow timeout watchdog (`arbiter/stepRunner/timeout_watchdog.py`, every 5 minutes, `backend/lib/arbiter-stack.ts`), which re-drives a pending node whose predecessors are all terminal. A retry therefore starts at the next of those triggers, not after `delay` seconds. A retry that is blocked by the failure taxonomy (a settled policy denial never retries, `arbiter/common/failure_taxonomy.py`) fails the node at once.
 
 ### Execution Idempotency
 
@@ -412,7 +414,9 @@ Independent branches execute concurrently. If one branch fails, other independen
 
 ### Workflow-Level Timeout
 
-The Workflow item supports an optional `timeout` field (seconds). When total execution time exceeds the timeout, the Step Runner cancels all running nodes, marks the execution as `failed` with a timeout error, and publishes a `workflow.failed` event. Per-node execution timeout defaults to 60 seconds.
+The Workflow item stores an optional `timeout` field (seconds), but the Step Runner does not read it. The execution timeout is one deployment-wide value, the `WORKFLOW_TIMEOUT_SECONDS` environment variable of the timeout watchdog (3600 seconds in `backend/lib/arbiter-stack.ts`; the code default is also 3600). Every 5 minutes the watchdog (`arbiter/stepRunner/timeout_watchdog.py`) first reconciles a lost-event frontier, then handles a stalled node, and only then fails an execution whose running time (excluding paused time) exceeds the timeout: the execution is marked `failed` with a timeout error and a `workflow.failed` event is published. It does not cancel nodes that are still running on the worker.
+
+There is no per-node timeout setting (decision O6 defers it). The worker runs the agent subprocess with a 14-minute limit (`arbiter/workerWrapper/index.py`), and the watchdog treats a node that has been `running` for `NODE_STALL_TIMEOUT_SECONDS × NODE_STALL_FACTOR` (900 × 2 = 1800 seconds) with no recorded completion as stalled: it re-dispatches the node while retries remain in its `retryPolicy`, and otherwise fails it.
 
 ### Subscription Fan-out Resilience
 
@@ -529,9 +533,9 @@ Opening the execution in the execution detail sheet shows:
 | Scenario | Behavior |
 |----------|----------|
 | Agent not found in config table | Node marked as `failed` with "agent not found" error |
-| Node execution timeout (>60s) | Node marked as `failed` with timeout error |
-| Workflow-level timeout exceeded | All running nodes cancelled, execution marked as `failed` |
-| Retryable error within policy | Node retried with exponential backoff, `workflow.node.retrying` event published |
+| Node `running` for over 1800 s with no completion | Watchdog re-dispatches it while `retryPolicy` retries remain, otherwise marks the node and the execution `failed` |
+| Execution running longer than `WORKFLOW_TIMEOUT_SECONDS` (3600 s) | Watchdog marks the execution `failed` and publishes `workflow.failed`; running nodes are not cancelled |
+| Retryable error within policy | Node reset to `pending`, `workflow.node.retrying` event published with the computed backoff; re-dispatched at the next frontier evaluation |
 | Retries exhausted | Node marked as `failed`, execution marked as `failed` |
 | Convergence node — upstream failed | Convergence node marked as `failed` |
 | All conditional edges evaluate false | Downstream subgraph marked as `skipped` |

@@ -1,5 +1,7 @@
 # Release Promotion Runbook
 
+> **Last verified against code:** 2026-12-04. Sections 16 and 17 (canary and auto-rollback) were re-read against the code in CIT-575; the other sections were verified for file references only, which `scripts/verify-doc-claims.js` checks in CI.
+
 How an agent release moves through environments (dev → staging → prod) in
 Citadel, who may do it, what gates it, and how to answer "what ran in prod
 on date D". Sibling to [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md).
@@ -224,10 +226,14 @@ the platform-health SLO alarms in [OBSERVABILITY.md](OBSERVABILITY.md).
 
 ## 16. Canary agent releases (attribution-only interim)
 
-Canary lets an operator run a *candidate* release alongside the current
-*stable* release for one `(agent, environment)` and route a bounded,
-deterministic fraction of dispatch to the candidate — then promote it to
-100% or abort back to 0% as a single, audited pointer move.
+Canary lets an operator mark a *candidate* release alongside the current
+*stable* release for one `(agent, environment)` and **label** a bounded,
+deterministic fraction of dispatch as belonging to the candidate arm — then
+promote the candidate to 100% or abort back to 0% as a single, audited
+pointer move. **Canary does not serve traffic from the candidate today**: the
+label is an attribution, and every dispatch runs the same live agent config
+(see the scoping note below; `arbiter/governance/release_resolution.py`,
+"ATTRIBUTION ONLY").
 
 > **HONEST SCOPING — read this before using canary.** This is an
 > **attribution-only** interim (decision D2). **Both arms run the identical
@@ -271,9 +277,9 @@ salt)` (mirrored byte-for-byte in TS `canary-assignment.ts` and Python
 
 | Action | Permission | Gate |
 |---|---|---|
-| `startCanary` | `release:canary` | Full ladder adjacency (D7) + quality gate + approval — identical to a promotion, because the candidate starts serving real traffic. Also enforces the org ceiling (below). |
+| `startCanary` | `release:canary` | Full ladder adjacency (D7) + quality gate + approval — identical to a promotion, so a candidate cannot be labelled on traffic that skipped the ladder. The candidate does not serve the traffic it is labelled on (attribution only). Also enforces the org ceiling (below). |
 | `reweightCanary` | `release:canary` | Ceiling only; salt preserved; NO re-gate. |
-| `promoteCanary` (→100%) | `release:canary` **AND** `release:promote` | Re-runs the FULL ladder + quality gate + approval (decision D4) — max blast radius, freshest evidence. Sets `stable := candidate`, clears canary. |
+| `promoteCanary` (→100%) | `release:canary` **AND** `release:promote` | Re-runs the FULL ladder + quality gate + approval (decision D4) — max blast radius, freshest evidence. Sets `stable := candidate`, clears canary. This is the move that changes what the pointer says is live. |
 | `abortCanary` (→0%) | `release:canary` | None (reverting to the already-live stable is always safe). Clears canary. |
 
 Every transition is ONE version-gated atomic `TransactWriteItems` (pointer
@@ -286,7 +292,7 @@ with `ConcurrentPromotionError` and writes nothing.
 (25%)**; raise it explicitly per-org/per-agent/per-env through the existing
 `PromotionPolicy` override chain. It is a **tightening** ceiling
 (`prod ≤ staging`, enforced by the same monotonicity check as latency/cost/
-evidence-age), so a prod canary can never expose a wider fraction than
+evidence-age), so a prod canary can never label a wider fraction than
 staging. An UNREADABLE policy refuses the canary change fail-closed —
 `CanaryCeilingError`.
 
@@ -309,6 +315,12 @@ canary-abort-only** in v1.
 
 ### What it does (and does NOT do)
 
+- **Attribution-only canaries (§16).** Both arms run the same agent config
+  today, so the per-arm cost and latency signals compare two labels of one
+  release. An abort here reverts a label and the pointer, not a behaviour.
+  Treat the evaluator as plumbing that is ready for the release→config
+  binding, and do not read a quiet evaluator as evidence the candidate is
+  healthy.
 - **Action scope (decision D4): `AUTO_ABORT_CANARY` ONLY.** The evaluator
   can only zero a candidate arm (leaving the stable `releaseId`
   untouched). It has **no promote path and cannot flip the stable

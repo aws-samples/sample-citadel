@@ -23,7 +23,7 @@ Citadel is a multi-agent AI platform for enterprise application transformation. 
            ▼                   ▼                  ▼
 ┌─────────────────┐  ┌─────────────────┐  ┌──────────────────────────────┐
 │  Arbiter Layer  │  │  Gateway Layer  │  │  Services Layer              │
-│  (Python 3.14)  │  │  (per-app APIs) │  │  (Bedrock AgentCore)         │
+│  (Python 3.15)  │  │  (per-app APIs) │  │  (Bedrock AgentCore)         │
 │                 │  │                 │  │                              │
 │  Supervisor     │  │  Publish Handler│  │  AgentCore Runtime           │
 │  Fabricator     │  │  Authorizer     │  │  (agent_intake_single)       │
@@ -112,7 +112,7 @@ Frontend: "Run Workflow" button
       → Publishes execution.start.requested to EventBridge
   → Step Runner Lambda picks up event
       → start_execution(): topological sort, find root nodes, invoke them
-      → Publishes workflow.node.invoke events
+      → Sends one dispatch message per node to the worker SQS queue
   → Worker Wrapper executes agent nodes
       → Publishes workflow.node.completed or workflow.node.failed
   → Step Runner picks up completion
@@ -205,7 +205,7 @@ This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesS
 
 ### Unified Adapter Pattern
 
-All 27 datastore types and 13 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
+All 26 datastore types and 10 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
 
 ### Subprocess Isolation
 
