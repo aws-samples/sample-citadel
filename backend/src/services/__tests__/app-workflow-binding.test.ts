@@ -667,7 +667,6 @@ describe("reconcileBindings", () => {
     expect(report.missingFromList).toHaveLength(0);
     expect(report.danglingEntries).toHaveLength(0);
     expect(report.crossRefMismatches).toHaveLength(0);
-    expect(report.manifestDrift).toHaveLength(0);
   });
 
   // Regression: missing-from-list fix must not be clobbered by cross-ref pass.
@@ -714,7 +713,7 @@ describe("reconcileBindings", () => {
     seedApp("app-1", ["wf-ok", "wf-dangling"]); // wf-missing absent, wf-dangling gone
     seedApp("app-2", []); // wf-xref points here but not in list
     seedApp("app-3", ["wf-xref"]); // cross-ref: wf-xref.appId = app-2
-    // Seed registry mirrors that are stale — manifest drift on app-1 and app-2.
+    // Registry mirrors that differ from the #META lists: informational only.
     seedRegistry("app-1", { workflowIds: ["wf-ok"], version: 1 }); // missing wf-missing
     seedRegistry("app-2", { workflowIds: [], version: 1 }); // missing wf-xref
     seedRegistry("app-3", { workflowIds: ["wf-xref"], version: 1 }); // stale cross-ref
@@ -726,7 +725,7 @@ describe("reconcileBindings", () => {
     });
     expect(fixReport.errors).toBe(0);
 
-    // Second dry-run: must report zero issues in ALL classes incl. manifestDrift.
+    // Second dry-run: must report zero issues in every class.
     const dryReport = await reconcileBindings({
       deps: makeDeps(),
       fix: false,
@@ -735,64 +734,71 @@ describe("reconcileBindings", () => {
     expect(dryReport.missingFromList).toHaveLength(0);
     expect(dryReport.danglingEntries).toHaveLength(0);
     expect(dryReport.crossRefMismatches).toHaveLength(0);
-    expect(dryReport.manifestDrift).toHaveLength(0);
   });
 
-  // Manifest-drift-only: DDB is correct, only the registry mirror is stale.
-  it("detects manifest drift when DDB is consistent but registry mirror is stale", async () => {
+  // The #META row owns an app's workflow list; the registry manifest's
+  // workflowIds is an informational mirror. A difference is not drift, and
+  // the reconciler never writes it (a manifest write would also invalidate
+  // an approved app).
+  it("does not report a manifest workflowIds difference as drift", async () => {
     seedWorkflow("wf-1", "app-1");
     seedWorkflow("wf-2", "app-1");
-    seedApp("app-1", ["wf-1", "wf-2"]); // DDB correct
-    // Registry mirror is stale — still has old list.
+    seedApp("app-1", ["wf-1", "wf-2"]);
     seedRegistry("app-1", { workflowIds: ["wf-old", "wf-1"], version: 1 });
 
     const report = await reconcileBindings({
       deps: makeDeps(),
       fix: false,
     });
-    // No DDB-level mismatches.
+
     expect(report.orphanAppIds).toHaveLength(0);
     expect(report.missingFromList).toHaveLength(0);
     expect(report.danglingEntries).toHaveLength(0);
     expect(report.crossRefMismatches).toHaveLength(0);
-    // Manifest drift detected.
-    expect(report.manifestDrift).toHaveLength(1);
-    expect(report.manifestDrift[0]).toContain("app-1");
+    expect(report).not.toHaveProperty("manifestDrift");
+  });
 
-    // Fix mode — write the correct mirror.
-    const fixReport = await reconcileBindings({
+  it("leaves a stale manifest workflowIds untouched in fix mode", async () => {
+    seedWorkflow("wf-1", "app-1");
+    seedApp("app-1", ["wf-1"]);
+    seedRegistry("app-1", { workflowIds: ["wf-old"], version: 3 });
+    const updateResource = jest.spyOn(fakeRegistryService, "updateResource");
+
+    const report = await reconcileBindings({
       deps: makeDeps(),
       fix: true,
     });
-    expect(fixReport.manifestDrift).toHaveLength(1);
-    expect(fixReport.fixed).toBeGreaterThanOrEqual(1);
-    expect(fixReport.errors).toBe(0);
 
-    // Verify the registry mirror is now correct.
+    expect(report.fixed).toBe(0);
+    expect(report.errors).toBe(0);
+    expect(updateResource).not.toHaveBeenCalled();
     const manifest = readRegistryManifest("app-1");
-    expect([...(manifest.workflowIds as string[])].sort()).toEqual([
-      "wf-1",
-      "wf-2",
-    ]);
-
-    // Second dry-run: zero across all classes.
-    const dryReport2 = await reconcileBindings({
-      deps: makeDeps(),
-      fix: false,
-    });
-    expect(dryReport2.manifestDrift).toHaveLength(0);
+    expect(manifest.workflowIds).toEqual(["wf-old"]);
+    expect(manifest.version).toBe(3);
+    updateResource.mockRestore();
   });
 
-  // When registryService is absent, manifestDrift is skipped (no errors).
-  it("skips manifest drift check when registryService is absent", async () => {
+  it("does not read the registry at all", async () => {
     seedWorkflow("wf-1", "app-1");
     seedApp("app-1", ["wf-1"]);
+    seedRegistry("app-1", { workflowIds: ["wf-1"], version: 1 });
+    const getResource = jest.spyOn(fakeRegistryService, "getResource");
 
-    const report = await reconcileBindings({
-      deps: makeDeps({ registryService: undefined }),
-      fix: false,
-    });
-    expect(report.manifestDrift).toHaveLength(0);
+    await reconcileBindings({ deps: makeDeps(), fix: false });
+
+    expect(getResource).not.toHaveBeenCalled();
+    getResource.mockRestore();
+  });
+
+  it("still repairs the #META list from the workflow rows", async () => {
+    seedWorkflow("wf-1", "app-1"); // bound, missing from the list
+    seedApp("app-1", []);
+    seedRegistry("app-1", { workflowIds: ["wf-1"], version: 1 });
+
+    const report = await reconcileBindings({ deps: makeDeps(), fix: true });
+
+    expect(report.missingFromList).toContain("wf-1");
+    expect(appsTable.get("app-1")?.workflowIds).toEqual(["wf-1"]);
   });
 });
 

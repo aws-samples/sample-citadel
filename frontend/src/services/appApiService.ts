@@ -137,6 +137,7 @@ const DELETE_APP = `
     deleteApp(appId: $appId) {
       success
       message
+      warnings
     }
   }
 `;
@@ -444,7 +445,7 @@ class AppApiService {
   }
 
   async deleteApp(appId: string) {
-    const response = await serverService.mutate<{ deleteApp: { success: boolean; message?: string } }>(
+    const response = await serverService.mutate<{ deleteApp: { success: boolean; message?: string; warnings?: string[] | null } }>(
       DELETE_APP,
       { appId }
     );

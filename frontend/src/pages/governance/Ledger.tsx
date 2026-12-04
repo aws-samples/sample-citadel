@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, Link2, FileText, Layers, Workflow } from 'lucide-react';
+import { Copy, Link2, FileText, Layers, Trash2, Workflow } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { PageContainer } from '../../components/PageContainer';
 import { GovernanceBreadcrumbs } from '../../components/governance/GovernanceBreadcrumbs';
@@ -43,6 +43,7 @@ import {
   governanceService,
   GovernanceFinding,
 } from '../../services/governanceService';
+import { describeScope } from './ledgerScopes';
 
 type DecisionFilter = 'all' | 'permit' | 'deny' | 'escalate' | 'halt';
 type RangeFilter = '24h' | '7d' | '30d' | 'custom';
@@ -422,13 +423,23 @@ export function GovernanceLedger() {
             </TableCell>
             <TableCell>
               {scopeOrContract ? (
-                <span className="inline-flex items-center gap-1 font-mono text-xs">
+                <span
+                  className="inline-flex items-center gap-1 font-mono text-xs"
+                  title={scopeOrContract.value}
+                  data-testid="ledger-scope"
+                >
                   {scopeOrContract.kind === 'scope' ? (
-                    <Layers className="size-3 text-muted-foreground" />
+                    describeScope(scopeOrContract.value).isDelete ? (
+                      <Trash2 className="size-3 text-muted-foreground" />
+                    ) : (
+                      <Layers className="size-3 text-muted-foreground" />
+                    )
                   ) : (
                     <FileText className="size-3 text-muted-foreground" />
                   )}
-                  {scopeOrContract.value}
+                  {scopeOrContract.kind === 'scope'
+                    ? describeScope(scopeOrContract.value).label
+                    : scopeOrContract.value}
                 </span>
               ) : (
                 <span className="text-muted-foreground text-xs">—</span>

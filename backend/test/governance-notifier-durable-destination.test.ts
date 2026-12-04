@@ -35,6 +35,9 @@ import {
   type GovernanceStackProps,
 } from "../lib/governance-stack";
 import { CRITICAL_GOVERNANCE_DETAIL_TYPES } from "../src/utils/notifier-base";
+import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
+import { subscriptionFieldsWithInvalidationFilter } from "./helpers/subscription-invalidation";
+import * as fs from "fs";
 
 interface IamStatement {
   Effect?: string;
@@ -370,4 +373,80 @@ describe("secondary finding 163d4776: lock-step CRITICAL detail-types in the Eve
     const types = ruleDetailTypes(template);
     expect(types).toContain("governance.release.auto_rollback");
   });
+});
+
+describe("R12: admin-only governance subscriptions register the userSub invalidation filter", () => {
+  const template = () => synthGovernanceStack("R12");
+
+  const resolver = (t: Template, field: string): Record<string, unknown> => {
+    const hits = Object.values(
+      t.findResources("AWS::AppSync::Resolver", {
+        Properties: { TypeName: "Subscription", FieldName: field },
+      }),
+    ) as CfnResource[];
+    expect(hits).toHaveLength(1);
+    return hits[0].Properties as Record<string, unknown>;
+  };
+
+  test.each([...USER_SUB_INVALIDATION_FIELDS.governance])(
+    "%s has a NONE data source resolver",
+    (field) => {
+      const t = template();
+      const props = resolver(t, field);
+      const none = Object.values(
+        t.findResources("AWS::AppSync::DataSource", {
+          Properties: { Type: "NONE" },
+        }),
+      ).map((d) => (d as CfnResource).Properties?.Name);
+      expect(none.length).toBeGreaterThan(0);
+      expect(JSON.stringify(props.DataSourceName)).toMatch(
+        /GovernanceEventNoneDataSource/,
+      );
+    },
+  );
+
+  test.each([...USER_SUB_INVALIDATION_FIELDS.governance])(
+    "%s sets the same userSub invalidation filter and returns null",
+    (field) => {
+      const props = resolver(template(), field);
+      const tpl = props.ResponseMappingTemplate as string;
+      expect(tpl).toContain("$extensions.setSubscriptionInvalidationFilter(");
+      expect(tpl).toContain("$util.transform.toSubscriptionFilter(");
+      expect(tpl).toMatch(
+        /"userSub":\s*\{\s*"eq":\s*\$ctx\.identity\.sub\s*\}/,
+      );
+      expect(tpl.trim().endsWith("$util.toJson(null)")).toBe(true);
+      expect(tpl).not.toContain("$ctx.result");
+      expect(props.RequestMappingTemplate as string).toContain(
+        '"version": "2017-02-28"',
+      );
+    },
+  );
+
+  test("the governance stack's subscription resolvers with a userSub filter are exactly its group of the shared list", () => {
+    expect(subscriptionFieldsWithInvalidationFilter(template())).toEqual(
+      [...USER_SUB_INVALIDATION_FIELDS.governance].sort(),
+    );
+  });
+
+  test.each([...USER_SUB_INVALIDATION_FIELDS.governance])(
+    "%s keeps its admin-group directive in the schema",
+    (field) => {
+      const sdl = fs.readFileSync(
+        path.resolve(__dirname, "../src/schema/schema.graphql"),
+        "utf8",
+      );
+      const decl = sdl.match(
+        new RegExp(
+          `^  ${field}\\([^)]*\\)[^\\n]*\\n((?:    @[^\\n]*\\n)+)`,
+          "m",
+        ),
+      );
+      expect(decl).not.toBeNull();
+      expect(decl![1]).toContain(
+        '@aws_cognito_user_pools(cognito_groups: ["admin"])',
+      );
+      expect(decl![1]).not.toContain("@aws_iam");
+    },
+  );
 });

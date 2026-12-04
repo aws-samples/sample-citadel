@@ -33,6 +33,7 @@ import {
   resolveBackendSrcDir,
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
@@ -1187,6 +1188,15 @@ export class BackendStack extends cdk.Stack {
           // Legacy external-id cutoff for the attestation analysis-role hop
           // (utils/external-id.ts); unset by default.
           ...externalIdLegacyCutoffEnv(this),
+          // deleteAgentConfig (utils/agent-referrers.ts) refuses while an app
+          // binding or a workflow node still references the agent: the apps
+          // table names the apps, the workflows table holds the nodes.
+          APPS_TABLE: this.appsTable.tableName,
+          WORKFLOWS_TABLE: this.workflowsTable.tableName,
+          // deleteAgentConfig writes an 'agent-delete' ledger row first. The
+          // table is owned by ArbiterStack, so it is named, not referenced
+          // (see auditLedgerTableName below).
+          GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1423,6 +1433,13 @@ export class BackendStack extends cdk.Stack {
     // Project-org reconciliation gate: read-only access to the projects
     // table (assertProjectOrgAccess only ever calls GetCommand).
     this.projectsTable.grantReadData(agentConfigResolverFunction);
+    // Delete reference check: Query on the apps OrgIndex and the workflows
+    // OrgStatusIndex (a Scan for an agent shared across organisations).
+    // Read-only; the resolver never writes either table.
+    this.appsTable.grantReadData(agentConfigResolverFunction);
+    this.workflowsTable.grantReadData(agentConfigResolverFunction);
+    // Delete audit row: PutItem only on the append-only ledger.
+    agentConfigResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
 
     // Grant agent-config-resolver permission to call Registry APIs
     agentConfigResolverFunction.addToRolePolicy(
@@ -2663,8 +2680,8 @@ export class BackendStack extends cdk.Stack {
 
     // CIT-463: the two Lambdas that change or sweep a user's membership call
     // the IAM-only invalidateUserSubscriptions mutation (utils/
-    // appsync-publish.ts) to close that user's open onChatter /
-    // onFabricationEvent streams. The API is created after these functions,
+    // appsync-publish.ts) to close that user's open subscriptions (every field
+    // in src/utils/subscription-invalidation.ts). The API is created after these functions,
     // so the endpoint is added here. appsync:GraphQL is scoped to that one
     // field, the same shape as the fan-out grant above.
     for (const fn of [
@@ -4077,9 +4094,7 @@ export class BackendStack extends cdk.Stack {
     // registers the caller's sub so a future invalidation mutation can
     // force-close these subscriptions when membership changes.
     const BACKEND_SUB_RESPONSE_MAPPING = appsync.MappingTemplate.fromString(`
-$extensions.setSubscriptionInvalidationFilter($util.transform.toSubscriptionFilter({
-  "userSub": { "eq": $ctx.identity.sub }
-}))
+${USER_SUB_INVALIDATION_FILTER_VTL}
 $util.toJson($ctx.result)`);
 
     backendSubAuthDataSource.createResolver(

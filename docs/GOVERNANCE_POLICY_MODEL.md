@@ -182,13 +182,16 @@ The agent subprocess has its AWS credentials scrubbed. The parent therefore load
 
 ### Human approval and intake audit rows
 
-Five resolver paths write a write-once ledger row with `backend/src/utils/governance-ledger-writer.ts` (`writeAuditRow`). The row uses the same attribute names as the Python finding (`findingId`, `workflowId`, `timestamp`, `decision` of `permit` or `deny`, `requesting_agent`, `target_agent`, `reason`, `scope_evaluated`, `orgId`). A failed write raises `LedgerWriteError` and fails the mutation, after the mutation itself has succeeded. The `scope_evaluated` values are:
+Seven row types are written as write-once ledger rows with `backend/src/utils/governance-ledger-writer.ts` (`writeAuditRow`). The row uses the same attribute names as the Python finding (`findingId`, `workflowId`, `timestamp`, `decision` of `permit` or `deny`, `requesting_agent`, `target_agent`, `reason`, `scope_evaluated`, `orgId`). A failed write raises `LedgerWriteError` and fails the mutation, after the mutation itself has succeeded. The `scope_evaluated` values are:
 
 - `registry-approval`: an admin approved or rejected an app (`registry-agent-record-resolver.ts`) or a tool (`tool-config-resolver.ts`). `permit` is APPROVED and `deny` is REJECTED.
 - `app-publish-approval`: `publishApp` published an app (`app-publish-handler.ts`). The row is always `permit`.
 - `workflow-publish-approval`: `publishWorkflow` published a workflow (`workflow-resolver.ts`). The row is always `permit`.
 - `workflow-unpublish`: `unpublishWorkflow` moved a published workflow back to draft (`workflow-resolver.ts`). The row is always `permit`.
 - `intake-privileged-mutation`: one of `intakeActivateProjectAgents`, `intakeCreateApp`, `intakeCreateBlueprint` or `intakeImportBlueprintToApp` completed (`intake-orchestration-resolver.ts`). `requesting_agent` is `intake` and `workflowId` is the intake session id.
+- `app-delete` and `agent-delete`: an app or an agent record is being deleted. Delete paths call `recordDeleteAudit` (same file) BEFORE their first destructive write, so a `LedgerWriteError` aborts the delete with nothing removed (fail closed). This differs from the other scopes, which are written after the mutation. `requesting_agent` is the scope, `target_agent` is the record id, `decided_by` is the caller's sub, and the row is always `permit`. A retry after a partial cascade writes another row, so a row means the delete was committed to, not that it ran exactly once. These rows are kept for 365 days; every other scope keeps 90 days (`RETENTION_DAYS_BY_SCOPE`). The Ledger page shows them as "App deleted" and "Agent deleted"; any other scope string is shown as is.
+
+The writer also accepts an optional `details` attribute, a JSON string that is added to the row only when the caller passes it. The delete rows carry `kind`, `recordId`, `actor` (`sub` and `role`), `ids` (related record ids such as bound agents, workflows and key ids) and `cascade` (summary counts). Ids and counts only: object keys that look like secrets (hash, secret, token, password, credential, api key, authorization, signature) and string values that look like a digest, bearer token or JWT are replaced with `[REDACTED]` at any depth, arrays are cut at 50 entries (with a `<key>Omitted` count), and details over 8192 characters are refused. `details` is not part of the GraphQL `GovernanceFinding` type, so the UI does not show it yet; it is readable in the ledger table.
 
 ## 7. Known fail-open behaviours
 

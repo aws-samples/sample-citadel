@@ -1,5 +1,6 @@
 import {
   callerMeetsAppRole,
+  grantBlockedReason,
   readAppManifest,
   revokeBlockedReason,
   type AppManifestAcl,
@@ -238,5 +239,93 @@ describe("revokeBlockedReason — the last owner cannot be revoked", () => {
         OTHER,
       ),
     ).toBeNull();
+  });
+});
+
+describe("callerMeetsAppRole — callerOrgMatches", () => {
+  const m = manifest({ [OTHER]: { role: "editor" } }, { orgId: "default" });
+
+  it("refuses a case-only organisation difference by default (exact equality)", () => {
+    expect(callerMeetsAppRole(m, OTHER, "Default", "editor")).toBe(false);
+  });
+
+  it("accepts it once the caller has proven the two names are one organisation", () => {
+    expect(callerMeetsAppRole(m, OTHER, "Default", "editor", true)).toBe(true);
+  });
+
+  it("still applies the role: a proven organisation does not lift the role", () => {
+    expect(callerMeetsAppRole(m, OTHER, "Default", "owner", true)).toBe(false);
+  });
+
+  it("still refuses a caller with no organisation", () => {
+    expect(callerMeetsAppRole(m, OTHER, undefined, "editor", true)).toBe(false);
+    expect(callerMeetsAppRole(m, OTHER, "", "editor", true)).toBe(false);
+  });
+});
+
+describe("grantBlockedReason — the last owner cannot be demoted", () => {
+  it("refuses a lower role for the only owner entry", () => {
+    const m = manifest({ [OTHER]: { role: "owner" } });
+    expect(grantBlockedReason(m, OTHER, "editor")).toBe("last_owner");
+    expect(grantBlockedReason(m, OTHER, "viewer")).toBe("last_owner");
+  });
+
+  it("refuses an unrecognised role for the only owner entry", () => {
+    const m = manifest({ [OTHER]: { role: "owner" } });
+    expect(grantBlockedReason(m, OTHER, "admin")).toBe("last_owner");
+  });
+
+  it("allows owner for the only owner (a no-op re-grant)", () => {
+    const m = manifest({ [OTHER]: { role: "owner" } });
+    expect(grantBlockedReason(m, OTHER, "owner")).toBeNull();
+  });
+
+  it("allows demoting one of two owners", () => {
+    const m = manifest({
+      [OTHER]: { role: "owner" },
+      [CREATOR]: { role: "owner" },
+    });
+    expect(grantBlockedReason(m, OTHER, "editor")).toBeNull();
+  });
+
+  it("allows changing a non-owner entry while an owner exists", () => {
+    const m = manifest({
+      [CREATOR]: { role: "owner" },
+      [OTHER]: { role: "editor" },
+    });
+    expect(grantBlockedReason(m, OTHER, "viewer")).toBeNull();
+  });
+
+  it("refuses a lower role for the creator with no entry while no owner entry exists", () => {
+    const m = manifest({ [OTHER]: { role: "editor" } });
+    expect(grantBlockedReason(m, CREATOR, "viewer")).toBe(
+      "creator_implicit_owner_ends",
+    );
+  });
+
+  it("refuses it when the manifest has no access map at all", () => {
+    expect(grantBlockedReason(manifest(undefined), CREATOR, "editor")).toBe(
+      "creator_implicit_owner_ends",
+    );
+  });
+
+  it("allows a lower role for the creator when another owner exists", () => {
+    const m = manifest({ [OTHER]: { role: "owner" } });
+    expect(grantBlockedReason(m, CREATOR, "viewer")).toBeNull();
+  });
+
+  it("allows a lower role for a non-creator with no entry while no owner exists", () => {
+    const m = manifest({ [CREATOR]: { role: "editor" } });
+    expect(grantBlockedReason(m, OTHER, "viewer")).toBeNull();
+  });
+
+  it("allows a creator who already holds a non-owner entry to change role", () => {
+    const m = manifest({ [CREATOR]: { role: "editor" } });
+    expect(grantBlockedReason(m, CREATOR, "viewer")).toBeNull();
+  });
+
+  it("does not treat an inherited property name as an entry", () => {
+    const m = manifest({ [OTHER]: { role: "owner" } });
+    expect(grantBlockedReason(m, "constructor", "viewer")).toBeNull();
   });
 });

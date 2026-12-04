@@ -64,18 +64,19 @@ The binding state is stored on **two DynamoDB sides**:
 | Side | Table | Field | Role |
 |---|---|---|---|
 | Workflow side | WORKFLOWS_TABLE | `workflow.appId` | Scalar back-reference (used by `startExecution` to stamp executions) |
-| App side | AppsTable `#META` row | `workflowIds` list | Forward reference (used by `listAppWorkflows`, the OrgIndex list) |
+| App side | AppsTable `#META` row | `workflowIds` list | Forward reference and the only owner of an app's workflow list (used by `getApp`, `listApps`, `listAppWorkflows`, the publish preconditions, app invoke) |
 
-Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as a **best-effort mirror** with 3× retry. When the caller does not already hold the app's manifest lock (see [Manifest write conflicts](#manifest-write-conflicts)), the mirror takes it with a **bounded wait of 4 attempts and a 200 ms backoff base: 200 + 400 + 800 ms, about 1.4 s at most** (the manifest writers in the resolver wait 7 attempts, about 7 s). A mirror that cannot get the lock within that wait is skipped, not retried, and is treated like any other mirror failure. If the mirror write fails or is skipped:
+Both sides are written **atomically** in a single `TransactWriteCommand` by the shared binding service (`backend/src/services/app-workflow-binding.ts`). After the DynamoDB transaction succeeds, the Registry manifest `workflowIds` is updated as an **informational, best-effort mirror** with 3× retry. When the caller does not already hold the app's manifest lock (see [Manifest write conflicts](#manifest-write-conflicts)), the mirror takes it with a **bounded wait of 4 attempts and a 200 ms backoff base: 200 + 400 + 800 ms, about 1.4 s at most** (the manifest writers in the resolver wait 7 attempts, about 7 s). A mirror that cannot get the lock within that wait is skipped, not retried, and is treated like any other mirror failure. If the mirror write fails or is skipped:
 
 - A `Citadel/Apps BindingMirrorFailed` CloudWatch metric is emitted.
-- The DynamoDB side is **authoritative for readers** (`listAppWorkflows` reads the `#META` row).
-- The 6-hourly `reconcile-apps-meta` reconciler drifts the manifest back into alignment.
+- No reader is affected, because none reads the mirror (see below). Nothing repairs it.
 - The failure is logged but **not thrown** — the bind/unbind mutation succeeds from the caller's perspective.
 
 All callers that mutate the binding — `bindWorkflowToApp`, `unbindWorkflowFromApp`, `importBlueprint`, `deleteWorkflow`, `deleteApp` — go through the binding service. Direct writes to `workflowIds` or `workflow.appId` outside the service are a bug, enforced by a grep-guard test.
 
-A `--reconcile-bindings` mode in `reconcile-legacy-rows` detects and optionally repairs: orphan `appId` (app deleted), missing-from-list, dangling list entries (workflow deleted), cross-reference mismatches, and manifest drift (registry manifest mirror diverging from the authoritative DynamoDB list). When `REGISTRY_ID` is set in the environment, the reconciler reads each app's registry manifest and compares `manifest.workflowIds` against the desired list; `--apply` writes the corrected mirror via the same retry-with-backoff path used by bind/unbind.
+A `--reconcile-bindings` mode in `reconcile-legacy-rows` detects and optionally repairs: orphan `appId` (app deleted), missing-from-list, dangling list entries (workflow deleted), and cross-reference mismatches, comparing only the two DynamoDB sides.
+
+**An app's workflow list comes from its `#META` row only.** `getApp`, `listApps`, the response of every app mutation (including bind and unbind), the publish preconditions and app invoke all read `#META.workflowIds`, and `getApp` returns an empty list when the row or the attribute is missing (an emptied list is never refilled from the manifest). `manifest.workflowIds` is written on bind and unbind but never read: `deleteWorkflow` clears the `#META` list and skips the mirror, so the manifest list goes stale. The key is kept because its presence marks a record as an app (`backend/src/utils/citadel-kind.ts`), and because the manifest rewrite on bind and unbind (which bumps `manifest.version` and invalidates an approved app's approval) is unchanged. A difference between the manifest list and the `#META` list is not drift: `reconcile-apps-meta` does not compare it, a row it creates for a missing app starts with an empty list, and `--reconcile-bindings` neither reports nor rewrites it.
 
 The app detail view (Agent Apps → select an app) includes a **Workflows**
 tab for managing the workflows bound to the app:
@@ -121,6 +122,23 @@ How the UI handles it:
 
 - **App detail view**: a toast "Your change was not saved" with a **Retry** action that repeats the same mutation.
 - **App builder wizard**: Create App is a chain (create the app, then add agents, bind workflows, add permissions, set config). The wizard remembers the app the create returned and the parts it has already saved. On a conflict it shows a message and **Retry**, which continues at the part that failed; it never calls `createApp` a second time, so a retry cannot produce a duplicate app. This also applies to any other failure after the create. From that point the wizard offers **Leave** instead of Back and disables the step links, because the remembered parts must match the form. If the create itself conflicted, nothing exists yet and Retry repeats the create. If the user leaves, the partly built app stays in the app list and can be finished or deleted there.
+
+## Deleting an App
+
+`deleteApp` is owner-or-admin only and permanent: the registry record cannot be restored in place (a re-created app gets a new id). Deprecating an app (`updateApp` with status `DEPRECATED`) retires it but keeps the record and its audit trail.
+
+**Guards.** Before any write, the resolver refuses when:
+
+- the record is not an app (an agent or tool id answers "App not found");
+- the caller is not an owner or admin;
+- the app is still published: its metadata status is `PUBLISHED`, an `apiId` is still attached, any API key row is not `REVOKED`, or `manifest.status` is `PUBLISHED`. If the metadata row or key rows cannot be read, the delete is refused as well (deleting the metadata row of a published app would lose the `apiId` and orphan the API Gateway endpoint). Unpublish first. The frontend does this in one dialog: unpublish, then delete.
+- the delete audit row (ledger scope `app-delete`, kept 365 days) cannot be written. The row is written before the first destructive step. It lists ids and counts only, never key hashes.
+
+**Cascade, in order.** Revoke the app's authority unit (the revoked row is kept). Clear `appId` on the app's workflows (the workflows are kept, as org-level workflows). Delete the `REVOKED` API key rows. Delete the registry record, which is the point of no return. Then delete the app's agents-table projection row and its metadata row, and emit `app.deleted` with the cascade counts. A failure before the registry delete leaves the app in place and can be retried. A failure to remove the projection row after it is reported as a warning. Agents bound to the app are not deleted, because other apps and workflows can use them.
+
+**In the UI.** Delete is in the app detail header and in the menu on each card in Agent Apps. It is shown to admins and to the app's creator; the server still decides, so an owner who was granted access later can delete through the API. The dialog lists what will happen. For an approved, pending-approval or published app it asks for the app name to be typed. For a published app it unpublishes, then deletes; if the unpublish fails, nothing is deleted.
+
+**Warnings.** `deleteApp` returns `warnings`. When executions of the app's workflows are not in a terminal status, it says how many are still in progress. The check reads the newest 50 executions of at most 25 workflows, and says "at least" when it hit a limit. It never blocks the delete, and reports that it could not check when the read fails.
 
 ## Executions
 

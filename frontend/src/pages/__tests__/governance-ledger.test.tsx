@@ -225,3 +225,71 @@ describe('GovernanceLedger custom date range', () => {
     expect(governanceService.listGovernanceFindings).not.toHaveBeenCalled();
   });
 });
+
+function finding(over: Record<string, unknown>) {
+  return {
+    findingId: 'f-1',
+    workflowId: 'AUDIT#x#y',
+    decision: 'permit',
+    reason: 'r',
+    requestingAgent: 'req',
+    targetAgent: 'tgt',
+    scopeEvaluated: null,
+    contractEvaluated: null,
+    escalationTarget: null,
+    residualAuthorityDenial: null,
+    timestamp: Math.floor(Date.now() / 1000),
+    traceId: null,
+    ...over,
+  };
+}
+
+describe('GovernanceLedger scope display', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  async function renderWith(items: unknown[]) {
+    (governanceService.listGovernanceFindings as jest.Mock).mockResolvedValue({
+      items,
+      nextCursor: null,
+    });
+    await act(async () => {
+      render(React.createElement(GovernanceLedger));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('ledger-scope').length).toBe(items.length);
+    });
+  }
+
+  it('shows a readable label for the app-delete and agent-delete scopes', async () => {
+    await renderWith([
+      finding({ findingId: 'f-app', scopeEvaluated: 'app-delete' }),
+      finding({ findingId: 'f-agent', scopeEvaluated: 'agent-delete' }),
+    ]);
+    const cells = screen.getAllByTestId('ledger-scope');
+    expect(cells[0]).toHaveTextContent('App deleted');
+    expect(cells[0]).toHaveAttribute('title', 'app-delete');
+    expect(cells[1]).toHaveTextContent('Agent deleted');
+    expect(cells[1]).toHaveAttribute('title', 'agent-delete');
+  });
+
+  it('renders an unknown scope as its raw string instead of hiding the row', async () => {
+    await renderWith([
+      finding({ findingId: 'f-new', scopeEvaluated: 'some-future-scope' }),
+    ]);
+    const cell = screen.getByTestId('ledger-scope');
+    expect(cell).toHaveTextContent('some-future-scope');
+    expect(cell).toHaveAttribute('title', 'some-future-scope');
+  });
+
+  it('keeps showing existing scopes and contracts unchanged', async () => {
+    await renderWith([
+      finding({ findingId: 'f-a', scopeEvaluated: 'registry-approval' }),
+      finding({ findingId: 'f-b', contractEvaluated: 'contract-7' }),
+    ]);
+    const cells = screen.getAllByTestId('ledger-scope');
+    expect(cells[0]).toHaveTextContent('registry-approval');
+    expect(cells[1]).toHaveTextContent('contract-7');
+  });
+});

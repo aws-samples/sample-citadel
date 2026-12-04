@@ -25,6 +25,13 @@ export interface AgentConfig {
    * do not infer it from `name` or any other field (finding 414f8013).
    */
   registryStatus?: string | null;
+  /**
+   * "incomplete" when the record's config cannot yield a supervisor tool, in
+   * which case the record is projected `inactive` whatever its Registry
+   * status says. Absent on a complete config and on records read from the
+   * Registry directly (only list reads from the projection carry it).
+   */
+  configStatus?: 'complete' | 'incomplete' | string | null;
   /** Cognito userId of the admin who approved/rejected (set server-side). */
   decidedBy?: string | null;
   /** ISO timestamp of the approval/rejection decision (set server-side). */
@@ -55,6 +62,7 @@ const listAgentConfigsQuery = `
       categories
       tags
       registryStatus
+      configStatus
       decidedBy
       decidedAt
       statusReason

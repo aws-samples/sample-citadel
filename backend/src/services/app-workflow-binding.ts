@@ -9,23 +9,34 @@
  *
  * ## Consistency model
  *
- *   DynamoDB (authoritative for readers)
+ *   AppsTable #META row (the ONLY owner of an app's workflow list)
  *   ├─ WORKFLOWS_TABLE  workflow.appId   ← scalar, 1:1, condition-guarded
  *   └─ AppsTable        #META.workflowIds ← list, updated atomically with
  *                                            workflow.appId via TransactWrite
  *
- *   Registry manifest (authoritative long-term, reconciler backstop)
+ *   Registry manifest (informational only, never read)
  *   └─ manifest.workflowIds              ← mirror, best-effort, retried 3×
+ *
+ * Every reader of an app's workflows (getApp, listApps, the bind/unbind
+ * responses, the publish preconditions, the app invoke path, the reconcilers)
+ * uses #META.workflowIds. Nothing reads manifest.workflowIds: deleteWorkflow
+ * clears the #META list and skips the mirror, so the manifest list goes
+ * stale, and a stale mirror is not drift. The mirror is still written on
+ * bind/unbind (and the key is still created empty on createApp) for two
+ * reasons: the presence of `manifest.workflowIds` marks a record as an app
+ * (utils/citadel-kind.ts), and the manifest rewrite bumps manifest.version
+ * and invalidates an approved app's approval, which bind/unbind have always
+ * done and this change does not alter.
  *
  * The DDB TransactWrite guarantees workflow.appId and #META.workflowIds are
  * always consistent. The registry manifest update is a separate API call
  * (cannot participate in DDB transactions). If the mirror write fails:
  * - It is logged and a CloudWatch metric (Citadel/Apps BindingMirrorFailed)
  *   is emitted.
- * - The DDB side is authoritative for readers (listAppWorkflows reads #META).
- * - The 6-hourly reconciler (reconcile-apps-meta) drifts the manifest back
- *   into alignment. The --reconcile-bindings mode in reconcile-legacy-rows
- *   catches any remaining cross-reference mismatches.
+ * - Readers are unaffected, because none of them read the mirror.
+ * - Nothing repairs the mirror: neither reconcile-apps-meta nor
+ *   reconcileBindings compares or rewrites it (a repair write would also
+ *   invalidate an approved app's approval for no reader's benefit).
  * - The failure is NOT thrown to the caller — the bind/unbind mutation
  *   succeeds from the caller's perspective.
  *
@@ -74,7 +85,7 @@ export interface BindingServiceDeps {
   workflowsTable: string;
   appsTable: string;
   /** Registry service for manifest mirror writes. Optional — when absent the
-   *  mirror is skipped and the 6-hourly reconciler is the sole backstop. */
+   *  mirror is skipped (the mirror is informational, so nothing repairs it). */
   registryService?: RegistryLike;
   /** EventBridge emitter. Optional — omit in tests. */
   emitEvent?: (type: string, detail: unknown) => Promise<void>;
@@ -109,9 +120,6 @@ export interface ReconcileBindingsReport {
   missingFromList: string[];
   danglingEntries: string[];
   crossRefMismatches: string[];
-  /** Apps whose registry manifest.workflowIds mirror diverges from the
-   *  authoritative DynamoDB list. Format: "appId:mirror:[...]:desired:[...]". */
-  manifestDrift: string[];
   fixed: number;
   errors: number;
 }
@@ -192,8 +200,8 @@ async function emitMetric(
  * 200 + 400 + 800 ms, 1.4 s at most (jitter only shortens it). A manifest
  * writer in the resolver waits 7 attempts, about 7 s
  * (utils/app-manifest-lock.ts). The mirror is best-effort and runs inside a
- * bind request whose DynamoDB write has already committed, and the 6-hourly
- * reconciler repairs a skipped mirror, so a long wait would only delay the
+ * bind request whose DynamoDB write has already committed, and the mirror is
+ * informational and never read, so a long wait would only delay the
  * response. The first sleep stays at 200 ms (not shorter) so a mirror still
  * reads the manifest after a writer that held the lock briefly has finished.
  */
@@ -254,7 +262,7 @@ async function mirrorToRegistry(
         err instanceof AppLockContentionError ||
         err instanceof AppLockLostError
       ) {
-        // Best-effort mirror: the 6-hourly reconciler repairs drift, so do
+        // Best-effort mirror: it is informational and never read, so do
         // not stack a second retry budget on top of the lock's own, and do
         // not write once the lock is lost.
         console.warn(
@@ -710,6 +718,9 @@ export interface ReconcileBindingsOptions {
  *   3. App's #META.workflowIds contains a workflowId that doesn't exist → remove it.
  *   4. App's list has workflowId W but W.appId = Y (different app) → report conflict.
  *
+ * The registry manifest's workflowIds is not compared: the #META list is the
+ * only owner of an app's workflow list, and the manifest copy is informational.
+ *
  * Fix strategy: compute each app's DESIRED workflowIds list exactly once
  * from the authoritative side (every existing workflow whose appId points
  * at this app), then write the list in a single UpdateItem per app with a
@@ -727,7 +738,6 @@ export async function reconcileBindings(
     missingFromList: [],
     danglingEntries: [],
     crossRefMismatches: [],
-    manifestDrift: [],
     fixed: 0,
     errors: 0,
   };
@@ -899,82 +909,6 @@ export async function reconcileBindings(
               appId,
               err,
             });
-            report.errors++;
-          }
-        }
-      }
-    }
-  }
-
-  // --- Pass 4: Manifest drift detection (registry mirror vs DDB desired) ---
-
-  if (deps.registryService) {
-    for (const app of apps) {
-      const appId = app.appId as string;
-
-      // Skip non-metadata rows (component/APIKEY rows sharing the table)
-      // and legacy UUID-keyed rows. Component rows have '#' in their key
-      // (e.g. appId#AGENT#name, appId#APIKEY#uuid). Legacy UUID rows are
-      // 36-char strings with dashes that the registry rejects.
-      if (
-        !appId ||
-        appId.includes("#") ||
-        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-          appId,
-        )
-      )
-        continue;
-
-      // The desired list is the one the DDB side should already hold after
-      // Pass 3 applied its fixes. For apps that were not in the fix map
-      // (already consistent), the current DDB list IS the desired list.
-      const desired = desiredListPerApp.get(appId) || [];
-
-      let record: RegistryRecordLike | null = null;
-      try {
-        record = await deps.registryService!.getResource("agent", appId);
-      } catch (err) {
-        console.error(
-          "[reconcile-bindings] manifest drift: registry read failed",
-          { appId, error: err instanceof Error ? err.message : String(err) },
-        );
-        // Skip this app — cannot compare without a registry read.
-        continue;
-      }
-
-      if (!record) continue; // No registry record for this app.
-
-      const descriptor = parseDescriptor(record);
-      const manifest = (descriptor.manifest as Record<string, unknown>) || {};
-      const mirrorIds: string[] = Array.isArray(manifest.workflowIds)
-        ? (manifest.workflowIds as string[])
-        : [];
-
-      const sortedMirror = [...mirrorIds].sort();
-      const sortedDesired = [...desired].sort();
-
-      const mirrorMatch =
-        sortedMirror.length === sortedDesired.length &&
-        sortedMirror.every((v, i) => v === sortedDesired[i]);
-
-      if (!mirrorMatch) {
-        const tag = `${appId}:mirror:${JSON.stringify(sortedMirror)}:desired:${JSON.stringify(sortedDesired)}`;
-        report.manifestDrift.push(tag);
-        console.log(
-          `[reconcile-bindings] MANIFEST DRIFT: app=${appId} mirror=${JSON.stringify(sortedMirror)} desired=${JSON.stringify(sortedDesired)}`,
-        );
-
-        if (fix) {
-          const ok = await mirrorToRegistry(deps, appId, desired);
-          if (ok) {
-            report.fixed++;
-          } else {
-            console.error("[reconcile-bindings] manifest drift fix failed", {
-              appId,
-            });
-            await emitMetric(deps.cloudwatch, "BindingMirrorFailed", [
-              { Name: "AppId", Value: appId },
-            ]);
             report.errors++;
           }
         }

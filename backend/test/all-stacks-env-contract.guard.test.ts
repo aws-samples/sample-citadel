@@ -278,8 +278,15 @@ const EXCLUDED: Classified[] = [
   ...classify(
     "registry",
     "agent-import-resolver",
-    ["ADR_REOPEN_ATTEMPTS_TABLE", "PROJECTS_TABLE", "LIST_FROM_PROJECTION"],
-    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these.",
+    [
+      "ADR_REOPEN_ATTEMPTS_TABLE",
+      "PROJECTS_TABLE",
+      "LIST_FROM_PROJECTION",
+      "APPS_TABLE",
+      "WORKFLOWS_TABLE",
+      "GOVERNANCE_LEDGER_TABLE",
+    ],
+    "Sibling-module attribution: only getRegistryService/validateImportDescriptor and adr helpers are used, not the paths that read these (deleteAgentConfigRegistry's reference check and audit row included).",
     "import-resolver-siblings",
   ),
   ...classify(
@@ -295,9 +302,9 @@ const EXCLUDED: Classified[] = [
       "APPSYNC_ENDPOINT",
       "DLQ_URL",
       "TOOLS_CONFIG_TABLE",
-      "ORGANIZATIONS_TABLE",
       "MODEL_CATALOG_TABLE",
       "LIST_FROM_PROJECTION",
+      "EXECUTIONS_TABLE",
     ],
     "Sibling-module attribution: intake imports createApp/activateProjectAgents helpers, not updateApp, tag-policy enforcement, model-override validation or the list path.",
     "intake-siblings",
@@ -313,6 +320,7 @@ const EXCLUDED: Classified[] = [
       "TOOLS_CONFIG_TABLE",
       "USER_POOL_ID",
       "WORKFLOWS_TABLE",
+      "EXECUTIONS_TABLE",
     ],
     "registry-agent-record-resolver module consts; this handler imports only assertManifestAccess and getLegacyAgentRow.",
     "publish-siblings",
@@ -436,6 +444,7 @@ function synthAllStacks(): Synthesized {
     organisationTable: backend.organisationTable,
     projectsTable: backend.projectsTable,
     userOrgMembershipTable: backend.userOrgMembershipTable,
+    executionsTable: backend.executionsTable,
   });
 
   const workerWrapperFunctionArn = `arn:aws:lambda:${ENV.region}:${ENV.account}:function:citadel-worker-wrapper-${environment}`;

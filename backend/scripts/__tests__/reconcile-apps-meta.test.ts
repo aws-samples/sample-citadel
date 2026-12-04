@@ -14,6 +14,7 @@ import {
   runReconciliation,
   planRegistryRecord,
   exitCodeForSummary,
+  staleFieldUpdates,
 } from "../reconcile-apps-meta";
 import { AppMetaRow } from "../../src/utils/apps-table-meta";
 
@@ -39,9 +40,13 @@ jest.mock("../../src/services/registry-service", () => ({
 // upsertAppMeta is the ONLY write path of the reconciler; stub it so tests can
 // assert exactly which rows would be written (and that dry-run writes none).
 const mockUpsertAppMeta = jest.fn();
+
+// updateAppMetaFields is the write path for 'stale' rows in apply mode.
+const mockUpdateAppMetaFields = jest.fn();
 jest.mock("../../src/utils/apps-table-meta", () => ({
   ...jest.requireActual("../../src/utils/apps-table-meta"),
   upsertAppMeta: (...args: unknown[]) => mockUpsertAppMeta(...args),
+  updateAppMetaFields: (...args: unknown[]) => mockUpdateAppMetaFields(...args),
 }));
 
 const ddbMock = mockClient(DynamoDBClient);
@@ -145,40 +150,48 @@ describe("classifyDrift", () => {
     ).toBe("stale");
   });
 
-  // workflowIds drift (finding 4d69104a): bindWorkflowToApp/
-  // unbindWorkflowFromApp now write workflowIds to both the registry
-  // manifest and the #META mirror synchronously — a failed mirror write
-  // must be caught as 'stale' rather than silently tolerated.
-  it("returns 'stale' when workflowIds differs", () => {
+  // The #META row owns an app's workflow list; the registry manifest's
+  // workflowIds is an informational mirror that goes stale. A difference
+  // between the two is not drift, in either direction.
+  it("returns 'in-sync' when the manifest list has entries the #META row lacks", () => {
     expect(
       classifyDrift(
         makeProjection({ workflowIds: ["wf-1", "wf-2"] }),
         makeMetaRow({ workflowIds: ["wf-1"] }),
       ),
-    ).toBe("stale");
+    ).toBe("in-sync");
   });
 
-  it("treats workflowIds as equal regardless of element order", () => {
+  it("returns 'in-sync' when the #META row has entries the manifest list lacks", () => {
     expect(
       classifyDrift(
-        makeProjection({ workflowIds: ["wf-1", "wf-2"] }),
-        makeMetaRow({ workflowIds: ["wf-2", "wf-1"] }),
+        makeProjection({ workflowIds: [] }),
+        makeMetaRow({ workflowIds: ["wf-1"] }),
       ),
     ).toBe("in-sync");
   });
 
-  it("returns 'stale' when the mirror has an empty workflowIds array but the registry has entries", () => {
+  it("does not name workflowIds as the differing field", () => {
+    expect(
+      firstDifferingField(
+        makeProjection({ workflowIds: ["wf-old"] }),
+        makeMetaRow({ workflowIds: ["wf-new"] }),
+      ),
+    ).toBeNull();
+  });
+
+  it("still reports 'stale' for a real field when workflowIds also differs", () => {
     expect(
       classifyDrift(
-        makeProjection({ workflowIds: ["wf-1"] }),
-        makeMetaRow({ workflowIds: [] }),
+        makeProjection({ name: "Renamed", workflowIds: ["wf-old"] }),
+        makeMetaRow({ workflowIds: ["wf-new"] }),
       ),
     ).toBe("stale");
   });
 
   it("returns 'in-sync' when fields differ on a key NOT in the comparison set", () => {
     // description, routingConfig, createdBy, createdAt, updatedAt all live
-    // OUTSIDE the (name, status, orgId, version, workflowIds) drift
+    // OUTSIDE the (name, status, orgId, version) drift
     // comparison set — they must not promote 'in-sync' to 'stale'.
     const projection = makeProjection();
     const metaRow = {
@@ -313,7 +326,8 @@ describe("projectRegistryRecordToMeta", () => {
       description: "a human description",
       // manifest.status wins over record.status — matches resolver write.
       status: "PUBLISHED",
-      workflowIds: ["wf-a", "wf-b"],
+      // The manifest list is never read: the #META row owns the workflow list.
+      workflowIds: [],
       // routingConfig serialised to a string (resolver-side contract).
       routingConfig: '{"strategy":"round-robin"}',
       createdBy: "user-1",
@@ -499,14 +513,14 @@ describe("projectRegistryRecordToMeta", () => {
     expect(meta.workflowIds).toEqual([]);
   });
 
-  it("coerces non-array workflowIds to an empty array", () => {
+  it("never takes workflowIds from the manifest", () => {
     const record = {
       recordId: "app-1",
       name: "App",
       description: "",
       status: "DRAFT",
       customDescriptorContent: JSON.stringify({
-        manifest: { workflowIds: "not-an-array" },
+        manifest: { workflowIds: ["wf-stale"] },
       }),
     };
     expect(projectRegistryRecordToMeta(record).workflowIds).toEqual([]);
@@ -1047,5 +1061,239 @@ describe("runReconciliation (refused records' #META rows)", () => {
     expect(lines.some((l) => /refused-meta:\s+1\b/.test(l))).toBe(true);
     expect(lines.some((l) => /orphan:\s+0\b/.test(l))).toBe(true);
     process.exitCode = 0;
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stale rows: --apply rewrites the lagging fields from the projection.
+// ---------------------------------------------------------------------------
+
+describe("staleFieldUpdates", () => {
+  it("returns only the comparison fields that differ, taken from the projection", () => {
+    const updates = staleFieldUpdates(
+      makeProjection({ version: 1, status: "APPROVED" }),
+      makeMetaRow({ version: 19, status: "DRAFT" }),
+    );
+    expect(updates).toEqual({ version: 1, status: "APPROVED" });
+  });
+
+  it("returns an empty object when every comparison field matches", () => {
+    expect(staleFieldUpdates(makeProjection(), makeMetaRow())).toEqual({});
+  });
+
+  it("includes name, orgId and workflowIds when they differ", () => {
+    const updates = staleFieldUpdates(
+      makeProjection({ name: "New", orgId: "org-2", workflowIds: ["wf-2"] }),
+      makeMetaRow({ name: "Old", orgId: "org-1", workflowIds: ["wf-1"] }),
+    );
+    expect(updates).toEqual({
+      name: "New",
+      orgId: "org-2",
+      workflowIds: ["wf-2"],
+    });
+  });
+
+  it("does not include fields outside the comparison set", () => {
+    const updates = staleFieldUpdates(
+      makeProjection({ description: "new", version: 2 }),
+      makeMetaRow({ description: "old", version: 1 }),
+    );
+    expect(updates).toEqual({ version: 2 });
+  });
+});
+
+describe("runReconciliation (stale rows)", () => {
+  const ORIGINAL_ENV = { ...process.env };
+  let logSpy: jest.SpyInstance;
+
+  /** The #META row serverApp() projects to, with `overrides` applied. */
+  const metaFor = (appId: string, overrides: Record<string, unknown> = {}) => ({
+    appId,
+    orgId: "org-A",
+    name: `Name ${appId}`,
+    status: "DRAFT",
+    workflowIds: [],
+    version: 1,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    ddbMock.reset();
+    docClientMock.reset();
+    mockListResources.mockReset();
+    mockUpsertAppMeta.mockReset();
+    mockUpsertAppMeta.mockResolvedValue(true);
+    mockUpdateAppMetaFields.mockReset();
+    mockUpdateAppMetaFields.mockResolvedValue(true);
+    process.env = { ...ORIGINAL_ENV };
+    process.env.REGISTRY_ID = "reg-test";
+    process.env.APPS_TABLE = "citadel-apps-test";
+    process.env.AWS_REGION = "us-west-2";
+    docClientMock.on(ScanCommand).resolves({ Items: [] });
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+  });
+
+  afterAll(() => {
+    process.env = ORIGINAL_ENV;
+  });
+
+  it("apply rewrites a row whose version lags the registry (19 vs 1) and counts it as fixed", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { version: 19 }) });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields).toHaveBeenCalledTimes(1);
+    expect(mockUpdateAppMetaFields).toHaveBeenCalledWith(
+      "citadel-apps-test",
+      "app-1",
+      { version: 1 },
+    );
+    expect(mockUpsertAppMeta).not.toHaveBeenCalled();
+    expect(summary.stale).toBe(1);
+    expect(summary.fixed).toBe(1);
+    expect(summary.errors).toBe(0);
+  });
+
+  it("apply rewrites a row whose status lags the registry projection", async () => {
+    mockListResources.mockResolvedValue([
+      makeAppRecord("app-1", {
+        citadelKind: "app",
+        orgId: "org-A",
+        createdBy: "user-a",
+        manifest: { orgId: "org-A", createdBy: "user-a", status: "PUBLISHED" },
+      }),
+    ]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { status: "DRAFT" }) });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields).toHaveBeenCalledWith(
+      "citadel-apps-test",
+      "app-1",
+      { status: "PUBLISHED" },
+    );
+    expect(summary.fixed).toBe(1);
+  });
+
+  it("apply writes only the lagging fields of a stale row", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock.on(GetCommand).resolves({
+      Item: metaFor("app-1", { version: 19, status: "APPROVED" }),
+    });
+
+    await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields.mock.calls[0][2]).toEqual({
+      version: 1,
+      status: "DRAFT",
+    });
+  });
+
+  it("dry run reports the stale row but performs no write", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { version: 19 }) });
+
+    const summary = await runReconciliation({ apply: false });
+
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(mockUpsertAppMeta).not.toHaveBeenCalled();
+    expect(summary.stale).toBe(1);
+    expect(summary.fixed).toBe(0);
+  });
+
+  it("apply leaves an in-sync row alone", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock.on(GetCommand).resolves({ Item: metaFor("app-1") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
+    expect(summary.inSync).toBe(1);
+    expect(summary.fixed).toBe(0);
+  });
+
+  it("counts a failed stale repair as an error, not as fixed", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { version: 19 }) });
+    mockUpdateAppMetaFields.mockResolvedValue(false);
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.stale).toBe(1);
+    expect(summary.fixed).toBe(0);
+    expect(summary.errors).toBe(1);
+  });
+
+  it("repairs stale rows and mirrors missing rows in the same run", async () => {
+    mockListResources.mockResolvedValue([
+      serverApp("stale-1"),
+      serverApp("missing-1"),
+    ]);
+    docClientMock
+      .on(GetCommand, { Key: { appId: "stale-1" } })
+      .resolves({ Item: metaFor("stale-1", { version: 19 }) })
+      .on(GetCommand, { Key: { appId: "missing-1" } })
+      .resolves({});
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(mockUpdateAppMetaFields).toHaveBeenCalledTimes(1);
+    expect(mockUpsertAppMeta).toHaveBeenCalledTimes(1);
+    expect(mockUpsertAppMeta.mock.calls[0][1].appId).toBe("missing-1");
+    expect(summary.fixed).toBe(2);
+  });
+
+  it("prints the planned stale repair (id and field names) before the first write", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { version: 19 }) });
+
+    await runReconciliation({ apply: true });
+
+    const planIdx = logSpy.mock.calls.findIndex((c: unknown[]) =>
+      /planned stale repair appId=app-1\b.*fields=version/.test(String(c[0])),
+    );
+    expect(planIdx).toBeGreaterThanOrEqual(0);
+    expect(logSpy.mock.invocationCallOrder[planIdx]).toBeLessThan(
+      mockUpdateAppMetaFields.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("dry run also prints the planned stale repair", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock
+      .on(GetCommand)
+      .resolves({ Item: metaFor("app-1", { version: 19 }) });
+
+    await runReconciliation({ apply: false });
+
+    const lines = logSpy.mock.calls.map((c: unknown[]) => String(c[0]));
+    expect(
+      lines.some((l) => /planned stale repair appId=app-1\b/.test(l)),
+    ).toBe(true);
+  });
+
+  it("a second apply pass over the repaired row is a no-op", async () => {
+    mockListResources.mockResolvedValue([serverApp("app-1")]);
+    docClientMock.on(GetCommand).resolves({ Item: metaFor("app-1") });
+
+    const summary = await runReconciliation({ apply: true });
+
+    expect(summary.stale).toBe(0);
+    expect(mockUpdateAppMetaFields).not.toHaveBeenCalled();
   });
 });

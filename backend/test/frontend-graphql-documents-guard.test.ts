@@ -227,4 +227,13 @@ describe("frontend GraphQL documents guard", () => {
     expect(fields.decidedAt).toBeDefined();
     expect(fields.statusReason).toBeDefined();
   });
+
+  it("schema declares configStatus on AgentConfig (catalogue incomplete-config label)", () => {
+    const agentConfigType = schema.getType("AgentConfig");
+    expect(agentConfigType).toBeDefined();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const fields = (agentConfigType as any).getFields();
+    expect(fields.configStatus).toBeDefined();
+    expect(String(fields.configStatus.type)).toBe("String");
+  });
 });

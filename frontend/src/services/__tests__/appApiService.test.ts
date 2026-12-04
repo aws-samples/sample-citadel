@@ -159,6 +159,17 @@ describe('appApiService', () => {
       );
       expect(result).toEqual(mockResult);
     });
+
+    it('asks the server for the delete warnings and returns them', async () => {
+      const mockResult = { success: true, message: 'Deleted', warnings: ['2 executions are still in progress'] };
+      (serverService.mutate as jest.Mock).mockResolvedValue({ deleteApp: mockResult });
+
+      const result = await appApiService.deleteApp('app-1');
+
+      const [mutation] = (serverService.mutate as jest.Mock).mock.calls[0];
+      expect(mutation).toMatch(/deleteApp\(appId: \$appId\) \{[^}]*\bwarnings\b/);
+      expect(result.warnings).toEqual(['2 executions are still in progress']);
+    });
   });
 
   describe('bindWorkflowToApp', () => {
