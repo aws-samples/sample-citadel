@@ -3274,4 +3274,27 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
     },
   ],
+
+  // CIT-584: role gate (utils/write-gate.ts, "conversation" kind) on
+  // updateAgentStatus. Same two statements as the conversation resolver above:
+  // the role-gate and live-membership mode parameters (one merged read-only
+  // ssm:GetParameter statement) and dynamodb:GetItem on the UserOrgMembership
+  // table. Confirmed via `npm run split:gates`.
+  AgentResolverFunctionEF491ADF: [
+    {
+      effect: "Allow",
+      actions: ["ssm:GetParameter"],
+      resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+      ],
+      conditionKeys: [],
+    },
+    {
+      effect: "Allow",
+      actions: ["dynamodb:GetItem"],
+      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
+      conditionKeys: [],
+    },
+  ],
 };

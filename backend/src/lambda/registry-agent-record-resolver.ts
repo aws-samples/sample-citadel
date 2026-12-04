@@ -84,7 +84,7 @@ import {
 import { isSystemOrg } from "../utils/org-constants";
 import {
   createOrgMatcher,
-  listLiveOrganisationNames,
+  listOrganisationDirectory,
 } from "../utils/org-identity";
 import {
   isAdminFromEvent,
@@ -405,7 +405,7 @@ function newOrgMatcher(): ReturnType<typeof createOrgMatcher> {
   return createOrgMatcher(async () => {
     const table = process.env.ORGANIZATIONS_TABLE;
     if (!table) throw new Error("ORGANIZATIONS_TABLE is not configured");
-    return listLiveOrganisationNames(getDocClient(), table);
+    return listOrganisationDirectory(getDocClient(), table);
   });
 }
 
