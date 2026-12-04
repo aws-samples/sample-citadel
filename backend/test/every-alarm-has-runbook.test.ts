@@ -134,7 +134,7 @@ describe("every CloudWatch alarm links to an existing runbook section", () => {
   });
 
   test("ArbiterStack: every alarm links to a documented runbook anchor", () => {
-    arbiterTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 12);
+    arbiterTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 14);
     expect(findRunbookProblems(arbiterTemplate.toJSON().Resources)).toEqual([]);
   });
 });

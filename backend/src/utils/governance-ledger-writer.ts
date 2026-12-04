@@ -21,8 +21,9 @@
  * JSON string (ids and counts only, secret-looking keys and values redacted,
  * see sanitizeDetails) that is written only when the caller passes it.
  *
- * Retention is 90 days unless the scope has an entry in
- * RETENTION_DAYS_BY_SCOPE (the delete scopes keep rows for 365 days).
+ * Retention is LEDGER_RETENTION_DAYS (365, utils/ledger-retention.ts) unless
+ * the scope has a longer entry in RETENTION_DAYS_BY_SCOPE; an entry can only
+ * extend the shared figure, never shorten it.
  *
  * `decision` is lowercase `permit` | `deny` (the ArbitrationDecision literals
  * Ledger.tsx filters on). `orgId` is REQUIRED: an org-less row is visible to
@@ -39,12 +40,14 @@
 import { randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import { LEDGER_RETENTION_DAYS } from "./ledger-retention";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
-const TTL_DAYS = 90; // Same default retention as the sibling writers.
-
-/** Per-scope retention overrides. Scopes not listed use TTL_DAYS. */
+/**
+ * Per-scope retention overrides. Scopes not listed use LEDGER_RETENTION_DAYS;
+ * a listed scope keeps the longer of the two.
+ */
 const RETENTION_DAYS_BY_SCOPE: Readonly<Partial<Record<string, number>>> = {
   "app-delete": 365,
   "agent-delete": 365,
@@ -74,9 +77,12 @@ const SECRET_VALUE_RES: readonly RegExp[] = [
   /\beyJ[\w-]+\.[\w-]+\.[\w-]+/,
 ];
 
-/** Retention in days for a scope: its override, else the 90 day default. */
+/** Retention in days for a scope: the shared figure, or its longer override. */
 export function retentionDaysForScope(scope: string): number {
-  return RETENTION_DAYS_BY_SCOPE[scope] ?? TTL_DAYS;
+  return Math.max(
+    LEDGER_RETENTION_DAYS,
+    RETENTION_DAYS_BY_SCOPE[scope] ?? LEDGER_RETENTION_DAYS,
+  );
 }
 
 /** Ledger scopes written by this module (stored as `scope_evaluated`). */

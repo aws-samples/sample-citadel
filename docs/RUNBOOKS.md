@@ -13,6 +13,8 @@ Arbiter
 - [citadel-worker-dlq-depth](#citadel-worker-dlq-depth)
 - [citadel-stalled-orchestrations](#citadel-stalled-orchestrations)
 - [citadel-supervisor-watchdog-errors](#citadel-supervisor-watchdog-errors)
+- [citadel-ledger-export-lag](#citadel-ledger-export-lag)
+- [citadel-ledger-export-errors](#citadel-ledger-export-errors)
 - [citadel-supervisor-errors](#citadel-supervisor-errors)
 - [citadel-fabricator-errors](#citadel-fabricator-errors)
 - [citadel-eval-judge-errors](#citadel-eval-judge-errors)
@@ -210,6 +212,61 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
 
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
+
+<a id="citadel-ledger-export-lag"></a>
+## citadel-ledger-export-lag
+
+**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row, or the metric had no data for as long (missing data counts as a breach). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket; the metric is the time since the end of the newest completed export. Ledger rows expire from the table after 365 days, so an export that stays down for months puts audit rows at risk of being lost.
+
+**First checks.**
+
+1. Open the `LedgerExportFunction` log group. Each run logs `ledger export: started ...`, `... still in progress`, `... completed` or `... ended FAILED (<code>)`.
+2. Check the EventBridge rule `citadel-ledger-export-<env>` is enabled and has recent invocations. No data usually means the rule is disabled, the function is failing before it emits, or the function was deleted.
+3. Read the state parameter `/citadel/<env>/ledger-export/state` (JSON): `watermark` is the epoch second up to which rows are archived, `pending` is the export started by the last run.
+4. In the DynamoDB console, open the ledger table, Exports and streams, and read the status and failure reason of the export named in `pending.arn`.
+
+**Likely causes.**
+
+- The export failed: the function's role lost an S3 or KMS permission, the bucket's default Object Lock retention or key policy rejected the write, or point-in-time recovery was switched off on the table (an incremental export needs it).
+- The export has been `IN_PROGRESS` for a long time (a very large table).
+- A gap older than 34 days: the function starts a full export again and the lag stays high until it completes.
+- The rule or the function was disabled during maintenance.
+
+**Remediation.**
+
+1. Fix the cause named by the log or the export's failure reason, then wait for the next run (6 hours) or invoke the function by hand. A failed export keeps the watermark, so the next export re-covers the same window; nothing is skipped.
+2. Never edit the state parameter to move the watermark forward: rows before it would never be archived. To force a fresh full export, delete the parameter; the next run starts a full export.
+3. The lag falls back under the threshold once an export completes and the next run records it.
+
+**Restore and query.** Exports are DynamoDB JSON under `s3://<bucket>/ledger/<env>/full/AWSDynamoDB/<exportId>/data/` (the first export) and `.../incremental/AWSDynamoDB/<exportId>/data/` (later ones), as gzip files with one `{"Item": {...}}` per line (incremental exports use `NewImage` / `OldImage` and `Keys`; a TTL expiry shows as a record with no `NewImage`). The archived rows are the `NewImage` records.
+
+- **Query in place.** Create an Athena table over a prefix with the JSON SerDe, `findingId`, `orgId`, `scope_evaluated`, `decision` and `timestamp` as columns (each value nested under its DynamoDB type, for example `findingId.s`), and select the rows for an organisation and period. Use the workgroup's own KMS-encrypted result location. The Athena role needs `kms:Decrypt` on the `alias/citadel-ledger-export-<env>` key.
+- **Restore a row.** Import with `aws dynamodb import-table` into a NEW table (never into the live ledger, which is write-once), then read from there. Restored rows carry their original `ttl`; clear or extend it before enabling TTL on the restored table.
+- **Retention.** Objects are Object Lock protected for the bucket's default retention (`LEDGER_EXPORT_RETENTION_DAYS`, default 2555). Under governance mode only a principal with `s3:BypassGovernanceRetention` can remove one; under compliance mode nobody can, the account root included.
+
+**Escalation.** Record the lag, the watermark, the failing export's status and the time it was first noticed. The platform on-call engineer triages; the governance lead decides whether any rows that expired un-archived need to be reconstructed from other sources.
+
+<a id="citadel-ledger-export-errors"></a>
+## citadel-ledger-export-errors
+
+**Symptom.** The ledger export Lambda, which runs every 6 hours, errored at least once in a 5 minute period. A run could not start an export (the error is re-raised, the state is not changed) or could not read or describe the pending one. It is safe to retry: the client token of an export derives from its window, so the same window is the same export.
+
+**First checks.**
+
+1. Run the shared Lambda error query against `LedgerExportFunction`'s log group and read the exception (`ClientError` code and operation).
+2. A `PointInTimeRecoveryUnavailableException` means point-in-time recovery is off on the ledger table; turn it on (it is on in the stack) and wait for the next run.
+3. `AccessDeniedException` on `ExportTableToPointInTime`, S3 or KMS means IAM drift on the function's role.
+4. `ExportConflictException` or `InvalidExportTimeException` means an export is already running for that window or the window was too short; the next run resolves it.
+
+**Likely causes.**
+
+- Point-in-time recovery switched off on the table, or the table was recreated.
+- IAM drift on the function's role, the bucket policy or the key policy.
+- `LEDGER_TABLE_ARN`, `LEDGER_EXPORT_BUCKET`, `LEDGER_EXPORT_KMS_KEY_ARN` or `LEDGER_EXPORT_STATE_PARAM` missing from the function environment after a deploy.
+
+**Remediation.** Restore the grant, the setting or the environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)), then confirm the next run logs `started` or `completed`. See [citadel-ledger-export-lag](#citadel-ledger-export-lag) for the export itself.
+
+**Escalation.** Record how many runs failed and the exception. The platform on-call engineer triages; the arbiter service owner approves any change to the archive bucket or its key.
 
 <a id="citadel-supervisor-errors"></a>
 ## citadel-supervisor-errors

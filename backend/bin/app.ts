@@ -277,6 +277,8 @@ const governanceStack = new GovernanceStack(
 const arbiterStack = new ArbiterStack(app, `citadel-arbiter-${environment}`, {
   ...stackProps,
   description: `Arbiter infrastructure for Citadel - ${environment}`,
+  // CIT-569: the governance ledger archive bucket logs its access here.
+  accessLogsBucket: backendStack.accessLogsBucket,
   agentEventBus: backendStack.agentEventBus,
   agentConfigTable: backendStack.agentConfigTable,
   codeBucket: backendStack.codeBucket,

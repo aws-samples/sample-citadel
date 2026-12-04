@@ -347,6 +347,13 @@ const TARGETS: Target[] = [
     optional: new Set<string>([]),
   },
   {
+    // CIT-569: asset is arbiter/ledgerExport (handler index.handler).
+    name: "LedgerExportFunction",
+    logicalIdPrefix: "LedgerExportFunction",
+    sources: ["ledgerExport/index.py"],
+    optional: new Set<string>([]),
+  },
+  {
     // CIT-563: asset is arbiter/supervisorWatchdog (handler index.handler).
     name: "OrchestrationWatchdogFunction",
     logicalIdPrefix: "OrchestrationWatchdogFunction",

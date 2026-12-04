@@ -49,6 +49,8 @@ import { ArbiterStack } from "../lib/arbiter-stack";
  *     Citadel/StepRunner stepRunner/timeout_watchdog.py
  *   OrchestrationWatchdogFunction (arbiter/supervisorWatchdog)
  *     Citadel/Arbiter    supervisorWatchdog/index.py (StalledOrchestrations)
+ *   LedgerExportFunction (arbiter/ledgerExport)
+ *     Citadel/Arbiter    ledgerExport/index.py (LedgerExportLagSeconds, LedgerExportFailures)
  *   GovernanceGraphSnapshotFn / GovernanceGraphSnapshotOnChangeFn
  *     Citadel/Governance/GraphSnapshot (src/lambda/governance-graph-snapshot*.ts)
  *   GovernanceModeRefresherFn
@@ -71,6 +73,7 @@ const EXPECTED_NAMESPACES: Array<{ prefix: string; namespaces: string[] }> = [
     namespaces: ["Citadel/StepRunner", "Citadel/Workflows"],
   },
   { prefix: "OrchestrationWatchdogFunction", namespaces: ["Citadel/Arbiter"] },
+  { prefix: "LedgerExportFunction", namespaces: ["Citadel/Arbiter"] },
   {
     prefix: "GovernanceGraphSnapshotFn",
     namespaces: ["Citadel/Governance/GraphSnapshot"],
