@@ -32,6 +32,7 @@ production, including the permissive → shadow → strict mode flip.
     - [Log queries](#log-queries)
     - [SLOs](#slos)
   - [FAQ / Common Pitfalls](#faq--common-pitfalls)
+  - [Go-live checklist for a production-like environment](#go-live-checklist-for-a-production-like-environment)
   - [References](#references)
     - [In-repo references](#in-repo-references)
     - [Decision record](#decision-record)
@@ -472,6 +473,43 @@ flip.
 A: The mode is read per-invocation, so a flip affects any dispatch that
 begins after the configuration change lands. In-flight dispatches
 complete under their original mode. There is no drain window required.
+
+## Go-live checklist for a production-like environment
+
+A production-like environment is `staging`, `stage`, `preprod`, or any name that starts with `prod` or `prd`. A fresh deployment of one is governed from the first deploy (CIT-562):
+
+| Control | dev, test and other names | staging, prod |
+| --- | --- | --- |
+| `/citadel/governance/enforce/<env>` seed (`GovernanceEnforceParam`) | `permissive` | `shadow` |
+| `APPROVAL_GATE_ENABLED` on the Supervisor, worker and step runner | `false` | `true` |
+| `effective_at` | stamped by the `GovernanceEffectiveAtTrigger` custom resource when the seed is `shadow` or `strict` | same, so a fresh `shadow` seed gets a cutoff on its first deploy |
+
+`shadow` does not block a dispatch. It evaluates every dispatch, writes the finding, and counts what `strict` would have refused. The environment therefore accumulates the evidence the flip to `strict` is judged on from day one, instead of starting in `permissive`. A production-like environment never seeds `strict`: it moves there through `shadow`, as `setGovernanceMode` already enforces for `prod*` (Decision #8).
+
+**Seeding permissive on purpose.** Set `GOVERNANCE_SEED_MODE=permissive` and `GOVERNANCE_PERMISSIVE_ACK_UNTIL=<ISO date>` (or `-c governanceSeedMode=permissive -c governancePermissiveAckUntil=<ISO date>`). Synth fails without the date, with a malformed date, and once the date has passed, so the choice is revisited. A date-only value holds through the end of that UTC day.
+
+**Existing environments.** The seed only matters for the value a template writes. Changing it from `permissive` to `shadow` rewrites the parameter on the next deploy, and it also re-runs the effective_at trigger, which stamps the cutoff if none exists. Until CIT-558 makes the three mode parameters create-only seeds, any deploy resets `/citadel/governance/enforce/<env>` to the template value, which would undo a `strict` flip. Read the parameter after every deploy until CIT-558 lands.
+
+**Not turned on by this change.** `RELEASE_DISPATCH_ENVIRONMENT` is not set by any CDK code, so the release dispatch gate stays a no-op, and `APPROVAL_REQUIRED_TOOLS` is empty, so no tool requires approval until a policy says so. Both are outside what a fresh deployment gets. A parked supervisor orchestration (an `ESCALATE` decision with the gate on) has no resume path and no expiry yet; that is CIT-032 and CIT-563.
+
+### Checklist
+
+1. **Before the first deploy.** Set `ALARM_DELIVERY` (a production-like environment refuses to synth without it) and leave `GOVERNANCE_SEED_MODE` and `APPROVAL_GATE_ENABLED` unset.
+2. **After the deploy.** Confirm the seed and the cutoff:
+
+   ```bash
+   aws ssm get-parameter --name /citadel/governance/enforce/<env> --query Parameter.Value --output text      # shadow
+   aws ssm get-parameter --name /citadel/governance/effective_at/<env> --query Parameter.Value --output text # an ISO timestamp, not __EMPTY__
+   ```
+
+   `__EMPTY__` means every project is grandfathered and no new gate applies to it. Find out why the trigger did not run before going further.
+3. **Confirm the gate is evaluating.** `ApprovalDispatchEvaluated` and, when the release gate is wired, `ReleaseDispatchEvaluated` must be non-zero within the first day of real traffic. Zero means the gate is not being reached.
+4. **Confirm nothing is unresolved.** `GovernanceModeUnresolved` and `GovernancePolicyInvalid` stay at zero. A non-zero `GovernancePolicyInvalid` means a policy row is unusable and `strict` would refuse or drop it; fix it first ([citadel-governance-policy-invalid](RUNBOOKS.md#citadel-governance-policy-invalid)).
+5. **Soak.** Run at least 7 days in `shadow` (longer needs no sign-off, shorter needs a tech-lead sign-off in the change ticket). Read the would-block counters every day: `ApprovalDispatchWouldBlock`, `ReleaseDispatchWouldBlock` (when wired), `ApprovalPolicyWouldBlock` and `TagPolicyWouldBlock`. Each non-zero day is a request `strict` would have refused. Find the caller, then fix the data or the policy, or accept the refusal. The soak restarts after any fix that changes what would be blocked.
+6. **Flip to strict.** Run the `setGovernanceMode` mutation (Governance UI, Rollout page) with target `strict` and the acknowledgement text, or follow [Flipping an environment to strict, and rolling back](#flipping-an-environment-to-strict-and-rolling-back). A warm Lambda container sees the new value within 5 minutes.
+7. **Watch for a day.** `ApprovalDispatchRefused` and `ReleaseDispatchRefused` are the refusals now taking effect. The rollback is `strict` to `permissive` (`strict` to `shadow` is not allowed); see [Rollback Procedure](#rollback-procedure).
+
+The TypeScript promotion gate (`environment-release-pointer-resolver.ts`) records its finding in every mode. In `permissive` the write is best-effort and a ledger outage is logged, not raised; in `shadow` and `strict` a failed write stops the promotion.
 
 ## Supervisor Dispatch Enforcement Mode (SSM-Backed)
 
