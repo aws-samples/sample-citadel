@@ -2262,6 +2262,9 @@ export class ArbiterStack extends cdk.Stack {
             "d36fbbf7, same precedent as governance-stack.ts's " +
             "grantEvalArtifactAccess). The wildcard absorbs only " +
             "CloudFormation's own random bucket-name suffix.",
+          appliesTo: [
+            `Resource::${evalJudgeReplayBucketArnPattern}/eval-runs/*`,
+          ],
         },
       ],
       true,

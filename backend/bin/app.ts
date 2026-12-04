@@ -18,7 +18,11 @@ import * as cdk from "aws-cdk-lib";
 // (cdk-nag v3 rewrote NagPacks as IPolicyValidationPlugin; see
 // node_modules/cdk-nag/MIGRATION.md).
 import { AwsSolutionsChecks } from "cdk-nag";
-import { NagSuppressions } from "../lib/nag-suppressions-compat";
+import { appLambdaSuppressions } from "../lib/nag-app-suppressions";
+import {
+  AppliesToAwareChecks,
+  NagSuppressions,
+} from "../lib/nag-suppressions-compat";
 import { EnableLambdaTracing } from "../lib/tracing-aspect";
 import { ServicesStack } from "../lib/services-stack";
 import { BackendStack } from "../lib/backend-stack";
@@ -607,8 +611,11 @@ if (app.node.tryGetContext("nag") !== "false") {
   // acknowledgment onto it), producing a strictly larger, divergent
   // metadata set. See the shim's module doc comment for the measured
   // before/after diff that caught this.
+  // AppliesToAwareChecks (CIT-571) makes `appliesTo` real: a suppression that
+  // names findings silences only those, so a new Resource::* grant fails
+  // synth even though a stack-wide IAM5 suppression exists.
   cdk.Validations.of(app).addPlugins(
-    new AwsSolutionsChecks(app, { verbose: true }),
+    new AppliesToAwareChecks(new AwsSolutionsChecks(app, { verbose: true })),
   );
 
   // Framework-generated constructs (CDK-owned). Scoped to exact paths, not stack-wide.
@@ -617,11 +624,15 @@ if (app.node.tryGetContext("nag") !== "false") {
       id: "AwsSolutions-IAM4",
       reason:
         "CDK framework Lambda uses AWSLambdaBasicExecutionRole; not controlled by application code.",
+      appliesTo: [
+        "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
+      ],
     },
     {
       id: "AwsSolutions-IAM5",
       reason:
-        "CDK framework Lambda uses wildcards against CloudWatch Logs and CDK asset bucket; not controlled by application code.",
+        "CDK framework Lambda uses wildcards against CloudWatch Logs and CDK asset bucket; not controlled by application code. Resource::* is the LogRetention function's logs:PutRetentionPolicy/DeleteRetentionPolicy (the log group is created at deploy time) and the BucketDeployment function's cloudfront:CreateInvalidation/GetInvalidation.",
+      appliesTo: ["Resource::*"],
     },
     {
       id: "AwsSolutions-L1",
@@ -634,10 +645,17 @@ if (app.node.tryGetContext("nag") !== "false") {
       backendStack,
       `/${backendStack.stackName}/LogRetentionaae0aa3c5b4d4f87b02d85b201efdd8a`,
     ],
-    // Singleton Lambda behind AwsCustomResource (RoleGateModeSeed).
+    // Singleton Lambda behind AwsCustomResource (RoleGateModeSeed,
+    // LiveMembershipModeSeed).
     [
       backendStack,
       `/${backendStack.stackName}/AWS679f53fac002430cb0da5b7982bd2287`,
+    ],
+    // Singleton Lambda behind AwsCustomResource (GovernanceEnforceSeed,
+    // GovernanceEffectiveAtSeed; CIT-558).
+    [
+      governanceStack,
+      `/${governanceStack.stackName}/AWS679f53fac002430cb0da5b7982bd2287`,
     ],
     [
       servicesStack,
@@ -665,76 +683,6 @@ if (app.node.tryGetContext("nag") !== "false") {
     );
   }
 
-  // Legitimate repeated patterns across app Lambdas. `appliesTo` narrows each
-  // suppression so unrelated wildcards still fire. Track-for-followup:
-  // AAF-TODO replace AWSLambdaBasicExecutionRole with explicit inline logs
-  // policies and narrow grant-generated wildcards.
-  const appLambdaSuppressions = [
-    {
-      id: "AwsSolutions-IAM4",
-      reason:
-        "AWSLambdaBasicExecutionRole is the documented default for CloudWatch Logs; scope is logs:CreateLogGroup/Stream/PutLogEvents on the function's own log group. Tracked: AAF-NAG-IAM4.",
-      appliesTo: [
-        "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole",
-        "Policy::arn:<AWS::Partition>:iam::aws:policy/service-role/AWSAppSyncPushToCloudWatchLogs",
-      ],
-    },
-    {
-      id: "AwsSolutions-IAM5",
-      reason:
-        "Scoped wildcards required by AWS APIs and CDK patterns: DynamoDB GSI /index/*, CloudWatch Logs, Lambda version wildcards (:*), S3 path prefixes, citadel-scoped Secrets/SSM/IAM/bedrock-agentcore ARNs. Each pattern is narrow; unscoped Resource::* is still flagged. Tracked: AAF-NAG-IAM5.",
-      appliesTo: [
-        { regex: "/^Resource::<.+\\.Arn>\\/index\\/\\*$/g" },
-        {
-          regex:
-            "/^Resource::arn:<AWS::Partition>:logs:.*:.*:log-group:\\/aws\\/lambda\\/\\*.*$/g",
-        },
-        { regex: "/^Resource::arn:aws:logs:.*:.*:log-group:\\*.*$/g" },
-        { regex: "/^Resource::<.+\\.Arn>:\\*$/g" },
-        { regex: "/^Resource::arn:aws:lambda:.*:.*:function:.+:\\*$/g" },
-        { regex: "/^Resource::arn:aws:s3:::.+\\/\\*$/g" },
-        {
-          regex:
-            "/^Resource::arn:aws:secretsmanager:.*:.*:secret:\\/citadel\\/.+\\/\\*$/g",
-        },
-        {
-          regex: "/^Resource::arn:aws:ssm:.*:.*:parameter\\/citadel\\/.+\\*$/g",
-        },
-        { regex: "/^Resource::arn:aws:bedrock-agentcore:.*:.*:.+\\/\\*$/g" },
-        { regex: "/^Resource::arn:aws:iam::.*:role\\/citadel-.+\\*$/g" },
-        {
-          regex:
-            "/^Action::s3:(GetBucket|GetObject|List|Abort|DeleteObject|PutObject)\\*$/g",
-        },
-        {
-          regex: "/^Resource::arn:aws:bedrock:.*::foundation-model\\/.+\\*$/g",
-        },
-        {
-          regex: "/^Resource::arn:aws:bedrock:.*:.*:inference-profile\\/\\*$/g",
-        },
-        {
-          regex:
-            "/^Resource::arn:aws:logs:.*:.*:log-group:\\/aws\\/bedrock-agentcore\\/.+.*$/g",
-        },
-        {
-          regex:
-            "/^Resource::arn:aws:secretsmanager:.*:.*:secret:bedrock-agentcore-identity!.+\\*$/g",
-        },
-        { regex: "/^Resource::<.+\\.Arn>\\/\\*$/g" },
-        { regex: "/^Resource::<.+\\.Arn>\\/tool-results\\/\\*$/g" },
-        { regex: "/^Resource::<.+\\.Arn>\\/tools\\/\\*$/g" },
-        {
-          regex:
-            "/^Resource::arn:aws:bedrock-agentcore:.*:.*:workload-identity-directory\\/.+-\\*$/g",
-        },
-        {
-          regex:
-            "/^Resource::arn:aws:bedrock-agentcore:.*:.*:credential-provider\\/integration-\\*$/g",
-        },
-        { regex: "/^Resource::arn:aws:apigateway:.*::\\/apis\\*$/g" },
-      ],
-    },
-  ];
   for (const stack of [
     backendStack,
     projectsStack,
@@ -1089,6 +1037,70 @@ if (app.node.tryGetContext("nag") !== "false") {
     ],
   );
 
+  // IAM5 — cloudwatch:PutMetricData has no resource-level scoping, so Resource
+  // must be *. Each statement is narrowed by a cloudwatch:namespace
+  // StringEquals condition to the namespaces the function writes (CIT-571:
+  // named here instead of riding on the bare stack-wide IAM5 acknowledgement).
+  const putMetricDataPaths: Array<[string, string]> = [
+    ["ReconcileAppsMetaScheduledFunction", "Citadel/Reconciler"],
+    ["AgentConfigResolverFunction", "Citadel/Resolvers"],
+    ["ToolConfigResolverFunction", "Citadel/Resolvers"],
+    ["ExecutionResolverFunction", "Citadel/Workflows and Citadel/Resolvers"],
+    ["WorkflowProgressFanoutFunction", "Citadel/Workflows"],
+  ];
+  for (const [fn, namespaces] of putMetricDataPaths) {
+    NagSuppressions.addResourceSuppressionsByPath(
+      backendStack,
+      `/${backendStack.stackName}/${fn}/ServiceRole/DefaultPolicy/Resource`,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "cloudwatch:PutMetricData has no resource-level scoping, so Resource must be *; the statement is narrowed by a cloudwatch:namespace StringEquals condition to " +
+            namespaces +
+            ", the only namespaces the function writes.",
+          appliesTo: ["Resource::*"],
+        },
+      ],
+    );
+  }
+
+  // IAM5 — role-name wildcards on the vended role families (citadel-agent-*,
+  // citadel-ds-*, citadel-int-*). They were allowed stack-wide by a pattern in
+  // appLambdaSuppressions, so any function in any stack could add one without
+  // synth noticing. Each function that holds one is named here with the
+  // families it may name (CIT-571); a new function, or a function that widens
+  // to another family, fails synth.
+  const roleFamilyPaths: Array<[cdk.Stack, string, string[]]> = [
+    [arbiterStack, "AgentCredentialVender", ["agent"]],
+    [arbiterStack, "WorkerAgentWrapper", ["agent"]],
+    [arbiterStack, "GovernanceUiResolverFn", ["agent", "ds", "int"]],
+    [backendStack, "DataStoreResolverFunction", ["ds"]],
+    [backendStack, "IntegrationResolverFunction", ["int"]],
+    [gatewayStack, "AppPublishHandler", ["agent"]],
+    [servicesStack, "HealthMonitorFunction", ["ds"]],
+  ];
+  for (const [stack, fn, families] of roleFamilyPaths) {
+    NagSuppressions.addResourceSuppressionsByPath(
+      stack,
+      `/${stack.stackName}/${fn}/ServiceRole/DefaultPolicy/Resource`,
+      [
+        {
+          id: "AwsSolutions-IAM5",
+          reason:
+            "Role-name wildcard on the platform-vended role families " +
+            families.map((f) => `citadel-${f}-*`).join(", ") +
+            " in this account (sts:AssumeRole / iam:GetRole style grants whose target role id is generated at runtime). The family list is the one this function uses; another family fails synth.",
+          appliesTo: [
+            {
+              regex: `/^Resource::arn:aws:iam::(<AWS::AccountId>|[0-9]{12}):role\\/citadel-(${families.join("|")})-\\*$/g`,
+            },
+          ],
+        },
+      ],
+    );
+  }
+
   // IAM5 — Registry ARN wildcards for AgentCore registry CRUD operations.
   //
   // appliesTo regex covers TWO token shapes for the same underlying
@@ -1154,6 +1166,28 @@ if (app.node.tryGetContext("nag") !== "false") {
     [
       backendStack,
       "ReconcileAppsMetaScheduledFunction/ServiceRole/DefaultPolicy/Resource",
+    ],
+    // Workflow and execution resolvers read the registry record for the app
+    // ACL (utils/write-gate.ts); the conversation and document-upload
+    // resolvers read it to resolve the agent behind a conversation or an
+    // upload. GetRegistryRecord only, scoped to the registry ARN + its
+    // records. Previously covered by the bare stack-wide IAM5 acknowledgement
+    // (CIT-571).
+    [
+      backendStack,
+      "WorkflowResolverFunction/ServiceRole/DefaultPolicy/Resource",
+    ],
+    [
+      backendStack,
+      "ExecutionResolverFunction/ServiceRole/DefaultPolicy/Resource",
+    ],
+    [
+      projectsStack,
+      "ConversationResolverFunction/ServiceRole/DefaultPolicy/Resource",
+    ],
+    [
+      projectsStack,
+      "DocumentUploadResolverFunction/ServiceRole/DefaultPolicy/Resource",
     ],
     // Tier-3 agent import (B1): the manifest RESULT handler reads the
     // DRAFT import record and updates only its custom metadata

@@ -514,6 +514,60 @@ warn_if_role_gate_parameter_missing() {
   return 0
 }
 
+# --- Warn when a governance or live-membership mode parameter is missing ---
+# CIT-558. /citadel/governance/enforce/<env>, /citadel/governance/effective_at/<env>
+# and /citadel/authz/live-membership/<env> are operator-owned: setGovernanceMode
+# and `aws ssm put-parameter --overwrite` write them. CDK seeds each one only
+# when absent (a create-only seed, like the role gate), so a deploy never
+# rewrites an operator's value. The first deploy that moves a parameter from a
+# CloudFormation-managed resource to the seed has one side effect: the seed
+# finds the parameter and skips, and CloudFormation then deletes the managed
+# copy because the resource left the template. The parameter is missing until
+# the operator restores it. Record the three values BEFORE that deploy (docs/RUNBOOKS.md,
+# "Mode parameters after a deploy"). Like the role gate check this is read-only
+# (ssm get-parameter): it NEVER writes a parameter, because the value is the
+# operator's call, and it always returns 0 so a warning cannot fail a deploy
+# that already finished.
+warn_if_governance_mode_parameters_missing() {
+  local profile_flag=""
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+
+  log "Checking governance and live-membership mode parameters..."
+
+  # name|restore value|what a missing parameter does
+  local specs=(
+    "/citadel/governance/enforce/${ENVIRONMENT}|<value recorded before the deploy>|every governance gate reads 'strict' and can refuse dispatches until it exists"
+    "/citadel/governance/effective_at/${ENVIRONMENT}|<value recorded before the deploy>|it reads as no cutoff, so every project counts as grandfathered and the newer governance gates apply to none"
+    "/citadel/authz/live-membership/${ENVIRONMENT}|shadow|the live-membership check reads 'shadow' (logged, not enforced), so a 'strict' flip stops applying"
+  )
+  local spec param_name restore_value consequence stderr_output rc
+  for spec in "${specs[@]}"; do
+    IFS='|' read -r param_name restore_value consequence <<<"$spec"
+    rc=0
+    stderr_output=$(aws ssm get-parameter \
+      --name "$param_name" \
+      --region "$CDK_DEFAULT_REGION" \
+      $profile_flag \
+      2>&1 >/dev/null) || rc=$?
+
+    if [ $rc -eq 0 ]; then
+      ok "Mode parameter present at $param_name"
+      continue
+    fi
+
+    if echo "$stderr_output" | grep -q "ParameterNotFound"; then
+      warn "Mode parameter $param_name is MISSING: $consequence."
+      warn "If this is the first deploy that moved it to a create-only seed, CloudFormation deleted its managed copy after the seed skipped. Restore it with the value you recorded before the deploy:"
+      warn "  aws ssm put-parameter --name $param_name --type String --value $restore_value --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+      warn "See docs/RUNBOOKS.md, \"Mode parameters after a deploy\"."
+      continue
+    fi
+
+    warn "Could not verify mode parameter $param_name: $stderr_output"
+  done
+  return 0
+}
+
 # --- Classify a failed deploy attempt's captured output ---
 # Echoes "retry" if the failure looks like a CloudFormation-side transient
 # (worth a retry), or "fail-fast:<root-cause-line>" if the failure is a
@@ -1642,9 +1696,12 @@ case "$DEPLOY_MODE" in
 esac
 
 # Post-deploy: the role gate fails closed when its mode parameter is absent
-# (a migration deploy can remove it). Warn only; never write it here.
+# (a migration deploy can remove it), and the governance and live-membership
+# mode parameters read as strict, no cutoff or shadow when absent (CIT-558).
+# Warn only; never write them here.
 if [ "$DEPLOY_MODE" = "all" ] || [ "$DEPLOY_MODE" = "backend" ]; then
   warn_if_role_gate_parameter_missing
+  warn_if_governance_mode_parameters_missing
 fi
 
 # Post-deploy: CloudFront invalidation + verification

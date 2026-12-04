@@ -57,6 +57,7 @@ Telemetry
 Procedures
 
 - [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip)
+- [Mode parameters after a deploy](#mode-parameters-after-deploy)
 
 ## Shared Lambda error triage
 
@@ -978,3 +979,36 @@ A warm Lambda container re-reads the parameter after its 300 second cache expire
 **Existing environments, first deploy of the seed-if-absent change.** Earlier templates managed the parameter as a CloudFormation `AWS::SSM::Parameter`. Removing that resource makes CloudFormation delete the parameter in the update's cleanup phase, after the seed step has found it present and skipped. Record the value before deploying (`aws ssm get-parameter ...`), and right after the deploy confirm the parameter exists (`deploy.sh` does this read-only check after an all or backend-only deploy and prints a warning with the `put-parameter` command when the parameter is absent; it never writes it); if it does not, recreate it with the recorded value (`aws ssm put-parameter --name ... --type String --value <recorded>`). Until then the gate reads `strict`, and warm containers keep their cached value for up to 5 minutes. New environments are not affected.
 
 **Stack deletion.** The seed has no delete call, so deleting the backend stack leaves the parameter in place. Delete it by hand if the environment is being retired.
+
+<a id="mode-parameters-after-deploy"></a>
+## Mode parameters after a deploy
+
+This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode that an operator flips: `/citadel/authz/role-gate/<ENVIRONMENT>` (see [Role gate](#role-gate-strict-flip)), `/citadel/authz/live-membership/<ENVIRONMENT>`, `/citadel/governance/enforce/<ENVIRONMENT>` and `/citadel/governance/effective_at/<ENVIRONMENT>`. The governance pair is written by the `setGovernanceMode` mutation; the others by `aws ssm put-parameter --overwrite`.
+
+**What a deploy does.** Each one is a create-only seed (`backend/lib/create-only-ssm-seed.ts`): a custom resource that calls `ssm:PutParameter` with `Overwrite=false` and tolerates `ParameterAlreadyExists`. It defines no update or delete call, so a redeploy, a change to the seed value, or removing the seed from the template never writes or deletes the parameter. An operator's `strict` survives every deploy. The seed value only matters for a new environment (`shadow` for role-gate and live-membership; for `enforce`, `permissive` in dev and test and `shadow` in a production-like environment; `__EMPTY__` for `effective_at`; see [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-checklist-for-a-production-like-environment)). Earlier templates managed these as CloudFormation `AWS::SSM::Parameter` resources, and a deploy rewrote them with the template value because the `GitSha` tag changes on every commit.
+
+**First deploy after the change (existing environments).** The seed finds the parameter and skips. CloudFormation then deletes the old managed parameter in the update's cleanup phase, because the resource left the template. The three parameters are therefore absent after that one deploy, and the role gate parameter was the same when it moved. What a missing parameter does until it is restored:
+
+| Parameter | Reads as when missing |
+| --- | --- |
+| `/citadel/governance/enforce/<env>` | `strict` (fail closed): the governance gates can refuse dispatches. `GovernanceModeUnresolved` fires. |
+| `/citadel/governance/effective_at/<env>` | no cutoff: every project counts as grandfathered, so the newer gates apply to none. |
+| `/citadel/authz/live-membership/<env>` | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires. |
+
+**Steps.**
+
+1. Before the deploy, record the three values:
+
+   ```bash
+   for p in governance/enforce governance/effective_at authz/live-membership; do
+     aws ssm get-parameter --name /citadel/$p/<ENVIRONMENT> --query Parameter.Value --output text
+   done
+   ```
+
+2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing. It never writes one.
+3. For each missing parameter, write back the recorded value, for example `aws ssm put-parameter --name /citadel/governance/enforce/<ENVIRONMENT> --type String --value <recorded> --region <region>`. `enforce` accepts only `permissive`, `shadow` or `strict`. `effective_at` takes the recorded ISO-8601 timestamp, or `__EMPTY__` if it was empty. Warm containers re-read within 5 minutes (governance flag: 60 seconds).
+4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it every project is grandfathered.
+
+**Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
+
+**Stack deletion.** The seeds have no delete call, so deleting the backend or governance stack leaves the parameters in place. Delete them by hand if the environment is being retired.

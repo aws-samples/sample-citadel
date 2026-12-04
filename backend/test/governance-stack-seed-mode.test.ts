@@ -21,16 +21,33 @@ function synth(
   return Template.fromStack(stack);
 }
 
+/**
+ * The value a seed custom resource puts when the parameter is absent. The
+ * parameters are create-only seeds (CIT-558), not AWS::SSM::Parameter
+ * resources, so the seeded value lives in the custom resource's Create call.
+ */
+function seededValue(
+  template: Template,
+  parameterName: string,
+): { Value: string; Description: string } {
+  const seeds = Object.values(template.findResources("Custom::AWS")).filter(
+    (r) =>
+      JSON.stringify(
+        (r.Properties as Record<string, unknown>).Create ?? "",
+      ).includes(`\\"Name\\":\\"${parameterName}\\"`),
+  );
+  expect(seeds).toHaveLength(1);
+  const create = JSON.parse(
+    (seeds[0].Properties as Record<string, string>).Create,
+  ) as { parameters: { Value: string; Description: string } };
+  return create.parameters;
+}
+
 function enforceParam(
   template: Template,
   environment: string,
 ): { Value: string; Description: string } {
-  const params = template.findResources("AWS::SSM::Parameter", {
-    Properties: { Name: `/citadel/governance/enforce/${environment}` },
-  });
-  const entries = Object.values(params);
-  expect(entries).toHaveLength(1);
-  return entries[0].Properties as { Value: string; Description: string };
+  return seededValue(template, `/citadel/governance/enforce/${environment}`);
 }
 
 describe("GovernanceEnforceParam seed per environment", () => {
@@ -70,11 +87,9 @@ describe("GovernanceEnforceParam seed per environment", () => {
   });
 
   test("effective_at still starts empty: the trigger stamps it, not the template", () => {
-    const params = synth("prod").findResources("AWS::SSM::Parameter", {
-      Properties: { Name: "/citadel/governance/effective_at/prod" },
-    });
-    const [only] = Object.values(params);
-    expect((only.Properties as { Value: string }).Value).toBe("__EMPTY__");
+    expect(
+      seededValue(synth("prod"), "/citadel/governance/effective_at/prod").Value,
+    ).toBe("__EMPTY__");
   });
 
   test("staging refuses permissive without an acknowledgement", () => {
