@@ -285,7 +285,7 @@ The History control on the canvas run-controls bar shows past executions of the 
 
 ### Timeout watchdog
 
-A scheduled Lambda (`arbiter/stepRunner/timeout_watchdog.py`) sweeps the executions table and fails any execution that has been `running` longer than `WORKFLOW_TIMEOUT_SECONDS` (default 3600). The sweep is idempotent — a conditional update guarding `status == 'running'` means concurrent sweeps, redelivered schedule ticks, or races with the executor resolve to a no-op. Each sweep emits the `WorkflowTimedOut` CloudWatch metric, and the alarm `citadel-workflow-timeout-watchdog-errors-<env>` fires on watchdog errors. Timed-out executions emit a normal `workflow.failed` event, so the UI and metrics react as they would to any terminal failure.
+A scheduled Lambda (`arbiter/stepRunner/timeout_watchdog.py`) sweeps the executions table and fails any execution that has been `running` longer than its timeout: the workflow's own `timeout` field (seconds, at most 86400) when set, else `WORKFLOW_TIMEOUT_SECONDS` (default 3600). The check runs before the watchdog re-drives any node, so a run past its timeout is failed instead of retried again. The sweep is idempotent — a conditional update guarding `status == 'running'` means concurrent sweeps, redelivered schedule ticks, or races with the executor resolve to a no-op. Each sweep emits the `WorkflowTimedOut` CloudWatch metric, and the alarm `citadel-workflow-timeout-watchdog-errors-<env>` fires on watchdog errors. Timed-out executions emit a normal `workflow.failed` event, so the UI and metrics react as they would to any terminal failure.
 
 ### Cancellation semantics
 

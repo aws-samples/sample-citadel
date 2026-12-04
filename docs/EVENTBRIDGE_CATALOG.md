@@ -221,6 +221,8 @@ These events are published by the Step Runner via `arbiter/stepRunner/events.py`
 }
 ```
 
+`backoff` is the delay the retry waits before the agent starts: it is applied as the SQS delay of the worker message, at most 900 seconds.
+
 #### workflow.completed
 
 ```json

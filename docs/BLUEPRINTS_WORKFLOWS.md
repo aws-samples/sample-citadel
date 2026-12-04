@@ -1,6 +1,6 @@
 # Blueprints & Workflows
 
-The Blueprints & Workflows system provides server-side workflow persistence, a reusable blueprint catalog, and an event-driven execution engine for multi-agent DAG workflows. It uses topological sorting to determine execution order, an SQS queue for node dispatch to the worker, EventBridge for lifecycle events, and DynamoDB for durable execution state. The system supports sequential and parallel execution, conditional branching, per-node retry policies (the backoff delay is computed and reported, but not yet waited out; see [Per-Node Retry Policies](#per-node-retry-policies)), and real-time execution progress via GraphQL subscriptions. A separate Step Runner Lambda handles workflow execution independently from the existing Supervisor, preserving backward compatibility while adding DAG-based orchestration. For a task-oriented walkthrough aimed at users and operators, see [WORKFLOW_USER_GUIDE.md](./WORKFLOW_USER_GUIDE.md).
+The Blueprints & Workflows system provides server-side workflow persistence, a reusable blueprint catalog, and an event-driven execution engine for multi-agent DAG workflows. It uses topological sorting to determine execution order, an SQS queue for node dispatch to the worker, EventBridge for lifecycle events, and DynamoDB for durable execution state. The system supports sequential and parallel execution, conditional branching, per-node retry policies (capped at 5 retries, with the backoff applied as the queue delay; see [Per-Node Retry Policies](#per-node-retry-policies)), and real-time execution progress via GraphQL subscriptions. A separate Step Runner Lambda handles workflow execution independently from the existing Supervisor, preserving backward compatibility while adding DAG-based orchestration. For a task-oriented walkthrough aimed at users and operators, see [WORKFLOW_USER_GUIDE.md](./WORKFLOW_USER_GUIDE.md).
 
 ## Table of Contents
 
@@ -137,7 +137,7 @@ A WorkflowEdge with an optional `condition` field containing an expression evalu
 
 ### Retry Policy
 
-A per-node configuration specifying `maxRetries`, `backoffBase` (seconds, default 1), `backoffMax` (seconds, default 60), and `retryableErrors` (array of error type strings). The Step Runner computes a delay with exponential backoff and full jitter, `delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))`, and reports it on the `workflow.node.retrying` event. It does not wait for that delay (see [Per-Node Retry Policies](#per-node-retry-policies)). When retries are exhausted, the node is marked as `failed`.
+A per-node configuration specifying `maxRetries`, `backoffBase` (seconds, default 1), `backoffMax` (seconds, default 60), and `retryableErrors` (array of error type strings). The Step Runner computes a delay with exponential backoff and full jitter, `delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))`, and reports it on the `workflow.node.retrying` event. The retry waits for that delay: it is applied as the delay of the worker-queue message (see [Per-Node Retry Policies](#per-node-retry-policies)). `maxRetries` is capped at 5 and the delay at 900 seconds, whatever the policy says. When retries are exhausted, the node is marked as `failed`.
 
 ### Compensation Actions (CIT-123)
 
@@ -402,7 +402,18 @@ delay = uniform(0, min(backoffBase × 2^attempt, backoffMax))
 
 The backoff result is always bounded: `0 ≤ delay ≤ backoffMax` (`calculate_backoff` in `arbiter/stepRunner/retry.py`). When retries are exhausted, the node is marked as `failed` with the final error and `retryCount` recorded in the `nodeResults` map. A `workflow.node.retrying` event is published on each retry attempt.
 
-**Current limit: the delay is reported, not applied.** `handle_node_failure` (`arbiter/stepRunner/executor.py`) increments `retryCount`, resets the node to `pending`, publishes `workflow.node.retrying` with the computed `backoff`, and returns. It neither sleeps nor schedules a delayed message. The node is dispatched again the next time the executor evaluates the frontier: when another node completes, or on the next sweep of the workflow timeout watchdog (`arbiter/stepRunner/timeout_watchdog.py`, every 5 minutes, `backend/lib/arbiter-stack.ts`), which re-drives a pending node whose predecessors are all terminal. A retry therefore starts at the next of those triggers, not after `delay` seconds. A retry that is blocked by the failure taxonomy (a settled policy denial never retries, `arbiter/common/failure_taxonomy.py`) fails the node at once.
+**Platform limits.** `retryPolicy` is written by the workflow author, so the Step Runner clamps it (constants in `arbiter/stepRunner/retry.py`):
+
+| Setting | Platform limit | Behaviour beyond the limit |
+|---------|----------------|----------------------------|
+| `maxRetries` | `MAX_RETRIES_PLATFORM_CAP` = 5 | Clamped to 5. A negative, non-numeric or malformed value means no retries. |
+| `backoffBase`, `backoffMax` | `MAX_BACKOFF_SECONDS_PLATFORM_CAP` = 900 s | Clamped to 900 s, the SQS `DelaySeconds` ceiling. A missing or non-positive value uses the default (1 s, 60 s). |
+
+The cap applies both when a node fails and when the watchdog re-dispatches a stalled node. The 900 s ceiling also keeps a delayed retry below the node stall threshold (1800 s), so it is not taken for a stalled node.
+
+**The delay is applied.** `handle_node_failure` (`arbiter/stepRunner/executor.py`) increments `retryCount`, resets the node to `pending`, records `nodeResults.<node>.retryNotBefore` (now plus the delay), publishes `workflow.node.retrying` with the computed `backoff`, and re-dispatches the node at once through `schedule_frontier`. The worker-queue message carries the delay as its SQS `DelaySeconds` (rounded up to whole seconds), so the agent starts after the delay and nothing sleeps in a Lambda. The message's `dispatchedAt` is the end of the delay, so the queue-wait metric does not count the deliberate wait. While `retryNotBefore` is in the future, `schedule_frontier` and the watchdog leave the node alone, so another node completing or a sweep cannot start the retry early. If the re-dispatch itself fails, the failure is logged, the node stays `pending`, and the watchdog (`arbiter/stepRunner/timeout_watchdog.py`, every 5 minutes) re-drives it once `retryNotBefore` has passed. A retry that is blocked by the failure taxonomy (a settled policy denial never retries, `arbiter/common/failure_taxonomy.py`) fails the node at once.
+
+The re-dispatch carries an empty input, the same as a watchdog re-drive.
 
 ### Execution Idempotency
 
@@ -414,7 +425,7 @@ Independent branches execute concurrently. If one branch fails, other independen
 
 ### Workflow-Level Timeout
 
-The Workflow item stores an optional `timeout` field (seconds), but the Step Runner does not read it. The execution timeout is one deployment-wide value, the `WORKFLOW_TIMEOUT_SECONDS` environment variable of the timeout watchdog (3600 seconds in `backend/lib/arbiter-stack.ts`; the code default is also 3600). Every 5 minutes the watchdog (`arbiter/stepRunner/timeout_watchdog.py`) first reconciles a lost-event frontier, then handles a stalled node, and only then fails an execution whose running time (excluding paused time) exceeds the timeout: the execution is marked `failed` with a timeout error and a `workflow.failed` event is published. It does not cancel nodes that are still running on the worker.
+The Workflow item stores an optional `timeout` field (seconds), and the timeout watchdog honours it. The execution timeout is the workflow's `timeout` when it is a positive number, clamped to `MAX_WORKFLOW_TIMEOUT_SECONDS` (86400 s, 24 hours, in `arbiter/stepRunner/timeout_watchdog.py`); otherwise it is the deployment-wide `WORKFLOW_TIMEOUT_SECONDS` environment variable of the watchdog (3600 seconds in `backend/lib/arbiter-stack.ts`; the code default is also 3600). The watchdog reads the field from the live workflow row, so editing it applies to runs already in flight. Every 5 minutes the watchdog (`arbiter/stepRunner/timeout_watchdog.py`) checks the timeout before it re-drives anything: an execution whose running time (excluding paused time) exceeds its timeout is marked `failed` with a timeout error and a `workflow.failed` event is published, and none of its nodes are reconciled or re-dispatched. An execution inside its timeout first has a lost-event frontier reconciled, then a stalled node handled. An execution whose nodes are all terminal is still finalized past its timeout, because that dispatches nothing. The watchdog does not cancel nodes that are still running on the worker. Enforcement granularity is the 5-minute sweep.
 
 There is no per-node timeout setting (decision O6 defers it). The worker runs the agent subprocess with a 14-minute limit (`arbiter/workerWrapper/index.py`), and the watchdog treats a node that has been `running` for `NODE_STALL_TIMEOUT_SECONDS × NODE_STALL_FACTOR` (900 × 2 = 1800 seconds) with no recorded completion as stalled: it re-dispatches the node while retries remain in its `retryPolicy`, and otherwise fails it.
 
@@ -534,9 +545,9 @@ Opening the execution in the execution detail sheet shows:
 |----------|----------|
 | Agent not found in config table | Node marked as `failed` with "agent not found" error |
 | Node `running` for over 1800 s with no completion | Watchdog re-dispatches it while `retryPolicy` retries remain, otherwise marks the node and the execution `failed` |
-| Execution running longer than `WORKFLOW_TIMEOUT_SECONDS` (3600 s) | Watchdog marks the execution `failed` and publishes `workflow.failed`; running nodes are not cancelled |
-| Retryable error within policy | Node reset to `pending`, `workflow.node.retrying` event published with the computed backoff; re-dispatched at the next frontier evaluation |
-| Retries exhausted | Node marked as `failed`, execution marked as `failed` |
+| Execution running longer than its timeout (the workflow's `timeout`, else `WORKFLOW_TIMEOUT_SECONDS`, 3600 s) | Watchdog marks the execution `failed` and publishes `workflow.failed` before it re-drives any node; running nodes are not cancelled |
+| Retryable error within policy | Node reset to `pending` with `retryNotBefore` set, `workflow.node.retrying` event published with the computed backoff, node re-dispatched with the backoff as the queue message delay |
+| Retries exhausted, or `maxRetries` above the platform cap (5) reached | Node marked as `failed`, execution marked as `failed` |
 | Convergence node — upstream failed | Convergence node marked as `failed` |
 | All conditional edges evaluate false | Downstream subgraph marked as `skipped` |
 | Lambda timeout mid-execution | Execution remains in `running` with accurate `nodeResults`; manual retry resumes from last incomplete node |

@@ -49,7 +49,15 @@ from common.approval_requests import (
     tool_scope_key,
 )
 from condition import evaluate_condition, resolve_field_path, diagnose_resolution_failure
-from retry import calculate_backoff, should_retry
+from retry import (
+    DEFAULT_BACKOFF_BASE_SECONDS,
+    DEFAULT_BACKOFF_MAX_SECONDS,
+    backoff_delay_seconds,
+    calculate_backoff,
+    effective_backoff_seconds,
+    effective_max_retries,
+    should_retry,
+)
 from common import workflow_contract
 from common import failure_taxonomy
 from common.usage import aggregate_usage, parse_usage_array
@@ -234,6 +242,30 @@ def _get_cloudwatch_client():
 def _now_iso() -> str:
     """Return current UTC time as ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def retry_backoff_pending(node_result, now: datetime | None = None) -> bool:
+    """True while a retried node is still inside its backoff window.
+
+    ``handle_node_failure`` stamps ``nodeResults.<node>.retryNotBefore`` (ISO
+    8601) when it schedules a retry. A pending node whose stamp is in the
+    future must not be dispatched by ``schedule_frontier`` or re-driven by the
+    watchdog yet: the delayed SQS message that ``handle_node_failure`` already
+    sent is its dispatch. A missing, unreadable or past stamp means the node
+    may run (an unreadable stamp never holds a node back).
+    """
+    if not isinstance(node_result, dict):
+        return False
+    raw = node_result.get('retryNotBefore')
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        not_before = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if not_before.tzinfo is None:
+        not_before = not_before.replace(tzinfo=timezone.utc)
+    return not_before > (now or datetime.now(timezone.utc))
 
 
 def _extract_dispatch_generation(update_response, node_id: str):
@@ -1189,7 +1221,7 @@ def handle_node_awaiting_approval(
 def invoke_node(
     execution_id: str, workflow_id: str, node: dict, input_data: dict, configuration: dict,
     *, run_id: str | None = None, pause_requested: bool = False,
-    org_id: str | None = None,
+    org_id: str | None = None, retry_delay_seconds: int | None = None,
 ) -> None:
     """Invoke a single workflow node.
 
@@ -1205,6 +1237,13 @@ def invoke_node(
     events and the SQS dispatch message. Never fabricated — a caller that
     passes ``None`` (a pre-runId execution row) produces byte-identical
     events/messages to the pre-runId code path.
+
+    ``retry_delay_seconds`` is set only when ``handle_node_failure`` re-dispatches
+    a failed node (CIT-594): the retry backoff, in whole seconds, becomes the
+    SQS ``DelaySeconds`` of the worker message (no sleep in a Lambda), and the
+    message's ``dispatchedAt`` moves to the end of the delay so the queue-wait
+    metric does not count the deliberate wait. ``None`` or ``0`` sends the
+    message immediately, byte-identical to a first dispatch.
 
     ``org_id`` mirrors ``run_id``'s threading contract (chatter-producer
     orgId stamping fix): the caller's own execution row's ``orgId``,
@@ -1415,6 +1454,14 @@ def invoke_node(
         )
         return
 
+    # Retry backoff (CIT-594): the SQS delay, and the instant the worker can
+    # first see the message (what the queue-wait metric measures from).
+    _delay_seconds = max(0, int(retry_delay_seconds or 0))
+    _dispatched_at = (
+        (datetime.fromisoformat(now) + timedelta(seconds=_delay_seconds)).isoformat()
+        if _delay_seconds else now
+    )
+
     message = workflow_contract.build_node_dispatch_message(
         execution_id=execution_id,
         node_id=node_id,
@@ -1427,7 +1474,7 @@ def invoke_node(
         # the node.started event/state update rather than taking a second
         # "now" reading — dispatch and node.started are the same instant for
         # this purpose.
-        dispatched_at=now,
+        dispatched_at=_dispatched_at,
         # PR2 dispatch-generation fence: carry the generation this dispatch
         # just wrote so the worker's tool-call reserve can be fenced against
         # the execution row's current generation. None (omitted) when the
@@ -1462,6 +1509,8 @@ def invoke_node(
     # dispatch stays byte-identical to the pre-feature message
     # (property-tested).
     send_kwargs = {'QueueUrl': queue_url, 'MessageBody': json.dumps(message)}
+    if _delay_seconds:
+        send_kwargs['DelaySeconds'] = _delay_seconds
     trace_context = message.get('traceContext')
     if trace_context and trace_context.get('xrayTraceHeader'):
         send_kwargs['MessageAttributes'] = {
@@ -1769,7 +1818,7 @@ def _finalize_execution(execution, output) -> bool:
     return True
 
 
-def schedule_frontier(execution, workflow, *, default_input=None) -> list:
+def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=None) -> list:
     """Shared, idempotent DAG re-entry primitive (design §1).
 
     Re-derives the ready frontier purely from the persisted node statuses on
@@ -1789,6 +1838,12 @@ def schedule_frontier(execution, workflow, *, default_input=None) -> list:
     — the completing node's output for completion-advance; ``{}`` for resume /
     reconcile (matching a fresh root dispatch, where no single triggering
     output exists). Returns the list of node_ids dispatched this pass.
+
+    ``retry_delays`` maps a node id to the retry backoff in whole seconds and is
+    passed only by ``handle_node_failure`` (CIT-594): that node is dispatched
+    with the delay applied to its queue message. Any other pending node that
+    is still inside its retry backoff (``retryNotBefore`` in the future) is
+    left pending, so a racing frontier evaluation cannot skip the wait.
     """
     execution_id = execution['executionId']
     workflow_id = execution.get('workflowId', '')
@@ -1815,6 +1870,12 @@ def schedule_frontier(execution, workflow, *, default_input=None) -> list:
     }
 
     ready_ids = find_ready_nodes(nodes, edges, status_map)
+    retry_delays = retry_delays or {}
+    _now_dt = datetime.now(timezone.utc)
+    ready_ids = [
+        rid for rid in ready_ids
+        if rid in retry_delays or not retry_backoff_pending(node_results.get(rid), _now_dt)
+    ]
 
     configuration = workflow.get('configuration', '{}')
     if isinstance(configuration, str):
@@ -1834,7 +1895,9 @@ def schedule_frontier(execution, workflow, *, default_input=None) -> list:
                         merge_node_configuration(configuration, node),
                         run_id=execution.get('runId'),
                         pause_requested=_pause_requested,
-                        org_id=execution.get('orgId') or None)
+                        org_id=execution.get('orgId') or None,
+                        **({'retry_delay_seconds': retry_delays[ready_id]}
+                           if ready_id in retry_delays else {}))
             # Track the effective status after invoke_node for the
             # execution-level transition check below.
             if _pause_requested or (
@@ -2770,8 +2833,11 @@ def resume_execution(execution_id: str, *, approval_decision: dict | None = None
 def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
     """Handle a failed node — retry or fail the execution.
 
-    1. Check retry policy for the node
-    2. If retryable → increment retryCount, calculate backoff, schedule retry
+    1. Check retry policy for the node (``maxRetries`` is capped at
+       ``retry.MAX_RETRIES_PLATFORM_CAP``)
+    2. If retryable → increment retryCount, calculate backoff, record
+       ``retryNotBefore`` and re-dispatch the node with the backoff applied as
+       the SQS ``DelaySeconds`` of the worker message (CIT-594; nothing sleeps)
     3. If not retryable or retries exhausted → mark node failed
     4. Publish appropriate events
     5. Mark execution as failed if no retry
@@ -2805,7 +2871,11 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
 
     node_data = node_results.get(node_id, {})
     agent_id = node_data.get('agentId', '')
-    retry_count = node_data.get('retryCount', 0)
+    try:
+        # DynamoDB hands numbers back as Decimal; the backoff arithmetic needs int.
+        retry_count = int(node_data.get('retryCount', 0))
+    except (TypeError, ValueError, ArithmeticError):
+        retry_count = 0
 
     # Idempotency guard against duplicate deliveries. If the persisted node
     # status is already the terminal 'failed' (retries exhausted), this is a
@@ -2819,11 +2889,20 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
     # Find the node definition to check retry policy
     node_def = next((n for n in nodes if n['id'] == node_id), None)
     retry_policy = node_def.get('data', {}).get('retryPolicy', {}) if node_def else {}
+    if not isinstance(retry_policy, dict):
+        retry_policy = {}
 
-    max_retries = retry_policy.get('maxRetries', 0)
+    # retryPolicy is author-controlled: clamp every number to the platform
+    # limits before use (CIT-582) — retries to MAX_RETRIES_PLATFORM_CAP, the
+    # backoff to the SQS DelaySeconds ceiling it is applied through (CIT-594).
+    max_retries = effective_max_retries(retry_policy.get('maxRetries', 0))
     retryable_errors = retry_policy.get('retryableErrors', [])
-    backoff_base = retry_policy.get('backoffBase', 1.0)
-    backoff_max = retry_policy.get('backoffMax', 60.0)
+    backoff_base = effective_backoff_seconds(
+        retry_policy.get('backoffBase', DEFAULT_BACKOFF_BASE_SECONDS), DEFAULT_BACKOFF_BASE_SECONDS,
+    )
+    backoff_max = effective_backoff_seconds(
+        retry_policy.get('backoffMax', DEFAULT_BACKOFF_MAX_SECONDS), DEFAULT_BACKOFF_MAX_SECONDS,
+    )
 
     now = _now_iso()
 
@@ -2859,6 +2938,12 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
         # Retry the node
         backoff = calculate_backoff(retry_count, backoff_base, backoff_max)
         new_retry_count = retry_count + 1
+        # The wait is applied as the queue delay below; ``retryNotBefore``
+        # records when it ends so no other path dispatches the node earlier.
+        delay_seconds = backoff_delay_seconds(backoff)
+        retry_not_before = (
+            datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)
+        ).isoformat()
 
         # Never schedule a retry into an execution that has ended since the
         # read above (the node would be reset to pending with nothing left to
@@ -2867,15 +2952,20 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
         try:
             _executions_table.update_item(
                 Key={'executionId': execution_id},
-                UpdateExpression='SET nodeResults.#nid.#rc = :rc, nodeResults.#nid.#status = :status',
+                UpdateExpression=(
+                    'SET nodeResults.#nid.#rc = :rc, nodeResults.#nid.#status = :status, '
+                    'nodeResults.#nid.#rnb = :rnb'
+                ),
                 ConditionExpression=_not_terminal,
                 ExpressionAttributeNames={
                     '#nid': node_id,
                     '#rc': 'retryCount',
                     '#status': 'status',
+                    '#rnb': 'retryNotBefore',
                 },
                 ExpressionAttributeValues={
-                    ':rc': new_retry_count, ':status': 'pending', **_not_terminal_values,
+                    ':rc': new_retry_count, ':status': 'pending',
+                    ':rnb': retry_not_before, **_not_terminal_values,
                 },
             )
         except ClientError as exc:
@@ -2912,7 +3002,25 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
             nodeId=node_id,
             agentId=agent_id or None,
             retryCount=new_retry_count,
+            backoffSeconds=delay_seconds,
         )
+
+        # Re-dispatch now, with the backoff as the queue delay. The node is
+        # already 'pending' with its retry marker, so if this dispatch fails the
+        # watchdog re-drives it once ``retryNotBefore`` has passed. It must NOT
+        # re-raise: EventBridge would redeliver the node-failed event and the
+        # redelivery would consume a second retry for the same failure.
+        try:
+            schedule_frontier(
+                _load_execution(execution_id) or execution, workflow,
+                retry_delays={node_id: delay_seconds},
+            )
+        except Exception:  # noqa: BLE001 — see comment above
+            _logger.exception(
+                'handle_node_failure: delayed re-dispatch failed for execution=%s node=%s; '
+                'the watchdog will re-drive it after retryNotBefore',
+                execution_id, node_id,
+            )
     else:
         # No retry — mark node and execution as failed.
         # The single ``#status`` alias ('status') is reused for BOTH the node
