@@ -1,44 +1,59 @@
 /**
  * TRIPWIRE — pins the "single GLOBAL admin tier" assumption.
  *
- * WHY THIS EXISTS (finding 59e5a79c + the promotion-policy cross-org
- * policy write): two accepted risks are safe ONLY while `admin` means
- * platform-wide admin, i.e. while there is exactly one, org-blind admin
- * tier:
+ * WHY THIS EXISTS (finding 59e5a79c): an accepted risk is safe ONLY while
+ * `admin` means platform-wide admin, i.e. while there is exactly one,
+ * org-blind admin tier:
  *
  *   1. `assignUserRole` / `removeUserRole` in
  *      backend/src/lambda/user-management-resolver.ts perform NO org
  *      confinement — an admin caller may mutate group membership (and
  *      `custom:organization`) of ANY user in ANY org, and may grant the
- *      `admin` group itself.
- *   2. `setPromotionPolicy(orgId, ...)` in
- *      backend/src/lambda/promotion-policy-resolver.ts writes a policy row
- *      for a CLIENT-SUPPLIED orgId behind a bare `requireAdmin` — no
- *      caller-org vs target-org check.
+ *      `admin` group itself. (`assignUserRole` now rejects a `role` that is
+ *      not one of the four platform roles before it writes anything; that
+ *      is input validation, not org confinement.)
  *
- * Both are harmless today precisely because any admin is a platform admin.
- * The moment an ORG-SCOPED admin tier exists (a tenant-level admin who is
- * an admin only within their own org), both become cross-tenant
- * escalation paths: an org admin of tenant A could grant themselves roles
- * in tenant B, or overwrite tenant B's promotion policy. The same applies
- * to every org gate that grants admins a bypass (e.g. `assertRowOrg` in
- * backend/src/utils/auth-event.ts returns early for admins).
+ * CLOSED SINCE THE TRIPWIRE WAS WRITTEN (decision c5c8429a): the second
+ * accepted risk, `setPromotionPolicy(orgId, ...)` writing a policy row for a
+ * CLIENT-SUPPLIED orgId behind a bare `requireAdmin`, no longer exists.
+ * `handler` in backend/src/lambda/promotion-policy-resolver.ts calls
+ * `requireCallerOrgMatches` before BOTH `setPromotionPolicy` and
+ * `getPromotionPolicy`, and an admin is not exempt: it compares the supplied
+ * orgId with the caller's server-derived org and refuses a mismatch or an
+ * unresolvable caller org. That control does not rely on the single global
+ * tier, and P6 below pins it, so an org-scoped tier cannot reopen it by
+ * accident.
+ *
+ * The remaining risk is harmless today precisely because any admin is a
+ * platform admin. The moment an ORG-SCOPED admin tier exists (a tenant-level
+ * admin who is an admin only within their own org), it becomes a
+ * cross-tenant escalation path: an org admin of tenant A could grant
+ * themselves roles in tenant B. The same applies to every org gate that
+ * grants admins a bypass (e.g. `assertRowOrg` in
+ * backend/src/utils/auth-event.ts returns early for admins), and to the other
+ * user-management mutations (`adminCreateUser`, `adminResetUserPassword`,
+ * `adminResendInvitation`, `listUsers`, `listOrganizations`).
+ *
+ * REVIEW 2026-12-04 (CIT-567, RR-08 in docs/RISK_REGISTER.md): the org-admin
+ * tier is deferred until a second tenant exists; see docs/TENANCY.md. The
+ * tier model below is unchanged.
  *
  * Nothing in the codebase enforces the single-global-tier assumption, so
  * an org-scoped tier would silently inherit these bypasses. This test
  * makes the assumption explicit and FAILS LOUDLY when it breaks.
  *
  * WHAT TO DO WHEN THIS TEST FAILS
- * Do NOT simply update the pinned expectations. First close the two
- * accepted risks that the failing pin has just invalidated:
+ * Do NOT simply update the pinned expectations. First close the accepted
+ * risk that the failing pin has just invalidated:
  *   (a) add target-org vs caller-org reconciliation to `assignUserRole`
  *       and `removeUserRole` (user-management-resolver.ts) — a non-global
  *       admin must not mutate users outside their own org, and must never
- *       grant a tier broader than their own;
- *   (b) add a caller-org check to `setPromotionPolicy`
- *       (promotion-policy-resolver.ts) — the client-supplied `orgId` must
- *       be reconciled against the caller's server-derived org unless the
- *       caller is a PLATFORM admin;
+ *       grant a tier broader than their own — and decide the same for the
+ *       other user-management mutations and for `listUsers` and
+ *       `listOrganizations`, which return every organisation to an admin;
+ *   (b) keep the caller-org check on `setPromotionPolicy`
+ *       (promotion-policy-resolver.ts, pinned by P6): it already confines
+ *       every caller, admin included, to their own org;
  *   (c) audit every admin bypass keyed on `isAdminFromEvent` /
  *       `roles.includes("admin")` (e.g. `assertRowOrg`) and decide per
  *       site whether the new org-scoped tier may use it.
@@ -142,15 +157,16 @@ const backendTemplateExists = fs.existsSync(BACKEND_TEMPLATE_PATH);
 function tripwire(condition: boolean, detail: string): void {
   if (!condition) {
     throw new Error(
-      `TRIPWIRE FIRED — single-global-admin assumption broken (finding 59e5a79c / promotion-policy cross-org write).\n` +
+      `TRIPWIRE FIRED — single-global-admin assumption broken (finding 59e5a79c / RR-08).\n` +
         `${detail}\n` +
-        `An org-scoped or per-tenant admin tier appears to be introduced. The accepted risks this ` +
-        `assumption protected are now live cross-tenant escalation paths. Before updating this test, ` +
+        `An org-scoped or per-tenant admin tier appears to be introduced. The accepted risk this ` +
+        `assumption protected (RR-08) is now a live cross-tenant escalation path. Before updating this test, ` +
         `you MUST: (1) add target-org vs caller-org reconciliation to assignUserRole/removeUserRole in ` +
-        `backend/src/lambda/user-management-resolver.ts; (2) add a caller-org check to setPromotionPolicy ` +
-        `in backend/src/lambda/promotion-policy-resolver.ts (it writes to a client-supplied orgId behind ` +
-        `bare requireAdmin); (3) audit every isAdminFromEvent / roles.includes("admin") bypass of org ` +
-        `gates (e.g. assertRowOrg in backend/src/utils/auth-event.ts). See the header comment of ` +
+        `backend/src/lambda/user-management-resolver.ts, and decide the same for the other user-management ` +
+        `mutations and for listUsers/listOrganizations; (2) keep the caller-org check on setPromotionPolicy ` +
+        `in backend/src/lambda/promotion-policy-resolver.ts (P6 pins it); (3) audit every ` +
+        `isAdminFromEvent / roles.includes("admin") bypass of org gates (e.g. assertRowOrg in ` +
+        `backend/src/utils/auth-event.ts). See the header comment of ` +
         `backend/test/single-global-admin-tier-tripwire.test.ts. Do NOT simply update the expected values.`,
     );
   }
@@ -523,6 +539,94 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
           `Role key ${JSON.stringify(k)} looks admin-like or org-qualified.`,
         );
       }
+    });
+  });
+
+  // ————————————————————————————————————————————————————————————————————
+  // P6 — promotion-policy reads and writes are confined to the caller's org
+  // ————————————————————————————————————————————————————————————————————
+  describe("P6 — promotion-policy resolver confines every caller to their own organisation (decision c5c8429a)", () => {
+    const RESOLVER_PATH = path.resolve(
+      __dirname,
+      "../src/lambda/promotion-policy-resolver.ts",
+    );
+
+    /** Ordered names of the relevant calls made inside `handler`. */
+    function handlerCallOrder(): string[] {
+      const sf = ts.createSourceFile(
+        RESOLVER_PATH,
+        fs.readFileSync(RESOLVER_PATH, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const interesting = new Set([
+        "requireCallerOrgMatches",
+        "setPromotionPolicy",
+        "getPromotionPolicy",
+      ]);
+      const order: string[] = [];
+      let found = false;
+      const visitHandler = (node: ts.Node): void => {
+        if (
+          ts.isCallExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          interesting.has(node.expression.text)
+        ) {
+          order.push(node.expression.text);
+        }
+        ts.forEachChild(node, visitHandler);
+      };
+      const find = (node: ts.Node): void => {
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.name.text === "handler" &&
+          node.initializer
+        ) {
+          found = true;
+          visitHandler(node.initializer);
+          return;
+        }
+        ts.forEachChild(node, find);
+      };
+      find(sf);
+      tripwire(
+        found,
+        `The exported 'handler' was not found in promotion-policy-resolver.ts; re-locate it and re-point P6.`,
+      );
+      return order;
+    }
+
+    test("the handler reconciles orgId with the caller's org before each delegate, for the write and the read", () => {
+      tripwire(
+        JSON.stringify(handlerCallOrder()) ===
+          JSON.stringify([
+            "requireCallerOrgMatches",
+            "setPromotionPolicy",
+            "requireCallerOrgMatches",
+            "getPromotionPolicy",
+          ]),
+        `promotion-policy-resolver.ts handler no longer calls requireCallerOrgMatches immediately before ` +
+          `setPromotionPolicy and getPromotionPolicy (saw ${JSON.stringify(handlerCallOrder())}). A ` +
+          `client-supplied orgId would reach the policy table unreconciled: with an org-scoped admin tier ` +
+          `that is a cross-tenant policy write.`,
+      );
+    });
+
+    test("requireCallerOrgMatches has no admin bypass (an admin of one org cannot name another)", () => {
+      const src = fs.readFileSync(RESOLVER_PATH, "utf8");
+      const start = src.indexOf("async function requireCallerOrgMatches");
+      const end = src.indexOf("export interface PromotionPolicyConfig");
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      const body = src.slice(start, end);
+      tripwire(
+        !/isAdminFromEvent|roles\??\.includes\(["']admin["']\)|hasRoleFromEvent/.test(
+          body,
+        ),
+        `requireCallerOrgMatches in promotion-policy-resolver.ts now consults the caller's admin role. ` +
+          `It must confine every caller, admin included, to their own organisation.`,
+      );
     });
   });
 });

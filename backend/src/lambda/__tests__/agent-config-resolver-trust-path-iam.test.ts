@@ -70,6 +70,16 @@ jest.mock("../../services/registry-service", () => {
 
 const mockComputeTrustPath = jest.fn();
 const mockAssumeAnalysisRoleClient = jest.fn();
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts); here it passes the assume straight through.
+const mockGuardCtxs: unknown[] = [];
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  assumeInspectedAnalysisClient: (ctx: unknown, role: string, id: unknown) => {
+    mockGuardCtxs.push(ctx);
+    return mockAssumeAnalysisRoleClient(role, id);
+  },
+}));
+
 jest.mock("../../utils/trust-path", () => ({
   ...jest.requireActual("../../utils/trust-path"),
   computeTrustPath: mockComputeTrustPath,
@@ -442,6 +452,12 @@ describe("activation trust-path attestation from IAM", () => {
       ANALYSIS_ROLE_ARN,
       "ext-1",
     );
+    // CIT-573: the analysis role is checked under the import-attest hop for
+    // the record's organisation before it reads the invoke role.
+    expect(mockGuardCtxs).toContainEqual({
+      hop: "import-attest",
+      org: "org-1",
+    });
     expect(mockComputeTrustPath).toHaveBeenCalledWith(CROSS_ROLE_ARN, {
       iamClient: fakeIamClient,
       bindRoleArn: true,

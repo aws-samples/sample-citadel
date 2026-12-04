@@ -279,6 +279,11 @@ describe("cross-account imported invoke", () => {
       externalId: "ext-1",
       account: FOREIGN_ACCOUNT,
     });
+    // CIT-573: the trust guard learns the hop and the record's organisation.
+    expect(mockVend.mock.calls[0][1]).toEqual({
+      hop: "import-invoke",
+      org: "test-org",
+    });
 
     // The data-plane LambdaClient was built with the ASSUMED credentials.
     const cfg = lambdaCtor().mock.calls[0][0] as {

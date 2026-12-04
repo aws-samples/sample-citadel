@@ -98,6 +98,13 @@ jest.mock("../../adapters/agent-source/invoke-support", () => ({
 
 // ── trust-path: stub ONLY assumeRoleCredentials (real pure helpers) ──────
 const mockAssumeRoleCredentials = jest.fn();
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts); here it passes the assume straight through.
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  assumeInspectedCredentials: (_ctx: unknown, role: string, id: unknown) =>
+    mockAssumeRoleCredentials(role, id),
+}));
+
 jest.mock("../../utils/trust-path", () => ({
   __esModule: true,
   ...jest.requireActual("../../utils/trust-path"),

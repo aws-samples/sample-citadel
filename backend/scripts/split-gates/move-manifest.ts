@@ -1929,6 +1929,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "AgenticAIApiSetOrganizationEnforcementModeResolver980916F1.",
   },
   {
+    logicalId: "Mutation.setOrganizationTrustedAccounts",
+    justification:
+      "CIT-573 (decision f73e9c30): see ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiSetOrganizationTrustedAccountsResolverC9E6EDD6.",
+  },
+  {
     logicalId: "Mutation.invalidateUserSubscriptions",
     justification:
       "CIT-463: IAM-only mutation that force-closes a user's open onChatter " +
@@ -2490,6 +2496,14 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
     justification:
       "Decision 5e1498bc: per-organisation governance enforcement mode — " +
       "Mutation.setOrganizationEnforcementMode resolver on the existing " +
+      "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
+  },
+  {
+    logicalId: "AgenticAIApiSetOrganizationTrustedAccountsResolverC9E6EDD6",
+    justification:
+      "CIT-573 (decision f73e9c30): per-organisation allowlist of " +
+      "cross-account target accounts that skip the trust-policy inspection — " +
+      "Mutation.setOrganizationTrustedAccounts resolver on the existing " +
       "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
   },
 ];

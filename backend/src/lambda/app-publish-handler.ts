@@ -56,6 +56,7 @@ import { assertRecordApprovedForAction } from "./record-approval-check";
 import { REGISTRY_STATUS_FIELD } from "./approval-cache-fields";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
+import { resolveInvokeThrottle } from "../utils/app-api-throttle";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -352,6 +353,9 @@ async function ensureAccessLogGroup(
   return `arn:aws:logs:${region}:*:log-group:${logGroupName}:*`;
 }
 
+/** The one public route on every per-app API; its stage throttle is keyed by it. */
+const INVOKE_ROUTE_KEY = "POST /invoke";
+
 /**
  * Provisions a per-app API Gateway HTTP API with EventBridge integration.
  * Returns the apiId and endpointUrl on success.
@@ -367,6 +371,11 @@ export async function provisionApiGateway(
   cwLogsClient: CloudWatchLogsClient = getCwLogsClient(),
 ): Promise<{ apiId: string; endpointUrl: string }> {
   const apiName = deriveApiGatewayName(appId, env);
+  const invokeThrottle = resolveInvokeThrottle();
+  const invokeRouteSettings = {
+    ThrottlingRateLimit: invokeThrottle.rateLimit,
+    ThrottlingBurstLimit: invokeThrottle.burstLimit,
+  };
   let apiId: string | undefined;
 
   try {
@@ -400,10 +409,12 @@ export async function provisionApiGateway(
         StageName: "$default",
         AutoDeploy: true,
         StageVariables: { appId },
-        DefaultRouteSettings: {
-          ThrottlingBurstLimit: 5000,
-          ThrottlingRateLimit: 1000,
-        },
+        // Route-level throttling (CIT-570): AWS WAF cannot attach to an HTTP
+        // API, so this is the per-app protection for the public POST /invoke.
+        // The default carries the same limits so a route added later is never
+        // unthrottled.
+        DefaultRouteSettings: invokeRouteSettings,
+        RouteSettings: { [INVOKE_ROUTE_KEY]: invokeRouteSettings },
         AccessLogSettings: {
           DestinationArn: logGroupArn,
           Format: ACCESS_LOG_FORMAT,
@@ -453,7 +464,7 @@ export async function provisionApiGateway(
     await client.send(
       new CreateRouteCommand({
         ApiId: apiId,
-        RouteKey: "POST /invoke",
+        RouteKey: INVOKE_ROUTE_KEY,
         Target: `integrations/${integrationId}`,
         AuthorizationType: "CUSTOM",
         AuthorizerId: authorizerId,

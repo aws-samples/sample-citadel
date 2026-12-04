@@ -594,15 +594,72 @@ describe("provisionApiGateway", () => {
     });
   });
 
-  test("creates $default stage with auto-deploy and throttle settings", async () => {
+  test("creates $default stage with auto-deploy", async () => {
     await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
 
     const stageCall = apiGwMock.commandCalls(CreateStageCommand)[0];
     const input = stageCall.args[0].input;
     expect(input.StageName).toBe("$default");
     expect(input.AutoDeploy).toBe(true);
-    expect(input.DefaultRouteSettings?.ThrottlingRateLimit).toBe(1000);
-    expect(input.DefaultRouteSettings?.ThrottlingBurstLimit).toBe(5000);
+  });
+
+  describe("route throttling (CIT-570)", () => {
+    const savedRate = process.env.APP_API_INVOKE_RATE_LIMIT;
+    const savedBurst = process.env.APP_API_INVOKE_BURST_LIMIT;
+
+    afterEach(() => {
+      if (savedRate === undefined) delete process.env.APP_API_INVOKE_RATE_LIMIT;
+      else process.env.APP_API_INVOKE_RATE_LIMIT = savedRate;
+      if (savedBurst === undefined)
+        delete process.env.APP_API_INVOKE_BURST_LIMIT;
+      else process.env.APP_API_INVOKE_BURST_LIMIT = savedBurst;
+    });
+
+    test("throttles POST /invoke at the route level, not only the stage default", async () => {
+      delete process.env.APP_API_INVOKE_RATE_LIMIT;
+      delete process.env.APP_API_INVOKE_BURST_LIMIT;
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      expect(input.RouteSettings?.["POST /invoke"]).toEqual({
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 200,
+      });
+    });
+
+    test("the stage default carries the same limits so a future route is never unthrottled", async () => {
+      delete process.env.APP_API_INVOKE_RATE_LIMIT;
+      delete process.env.APP_API_INVOKE_BURST_LIMIT;
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      expect(input.DefaultRouteSettings).toEqual({
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 200,
+      });
+    });
+
+    test("takes the limits the gateway stack configures", async () => {
+      process.env.APP_API_INVOKE_RATE_LIMIT = "40";
+      process.env.APP_API_INVOKE_BURST_LIMIT = "80";
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const input = apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      expect(input.RouteSettings?.["POST /invoke"]).toEqual({
+        ThrottlingRateLimit: 40,
+        ThrottlingBurstLimit: 80,
+      });
+    });
+
+    test("the route key matches the route that is created", async () => {
+      await provisionApiGateway("app-1", "dev", "arn:auth", "bus", "us-east-1");
+
+      const stageInput =
+        apiGwMock.commandCalls(CreateStageCommand)[0].args[0].input;
+      const routeKey =
+        apiGwMock.commandCalls(CreateRouteCommand)[0].args[0].input.RouteKey;
+      expect(Object.keys(stageInput.RouteSettings ?? {})).toEqual([routeKey]);
+    });
   });
 
   test("creates $default stage with StageVariables.appId", async () => {

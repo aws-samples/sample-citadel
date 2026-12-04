@@ -117,6 +117,13 @@ jest.mock("../../services/registry-service", () => {
 // for real, driven by process.env.ACCOUNT_ID.
 const mockComputeTrustPath = jest.fn();
 const mockAssumeAnalysisRoleClient = jest.fn();
+// The trust guard has its own suite (utils/__tests__/cross-account-trust-guard
+// .test.ts); here it passes the assume straight through.
+jest.mock("../../utils/cross-account-trust-guard", () => ({
+  assumeInspectedAnalysisClient: (_ctx: unknown, role: string, id: unknown) =>
+    mockAssumeAnalysisRoleClient(role, id),
+}));
+
 jest.mock("../../utils/trust-path", () => ({
   ...jest.requireActual("../../utils/trust-path"),
   computeTrustPath: mockComputeTrustPath,

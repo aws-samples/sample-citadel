@@ -73,10 +73,9 @@ import {
   isImportInvokeProtocol,
   stampPlatformTargetApproval,
 } from "../utils/import-invoke-identity";
-import {
-  assumeRoleCredentials,
-  isCrossAccountRoleArn,
-} from "../utils/trust-path";
+import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { assumeInspectedCredentials } from "../utils/cross-account-trust-guard";
+import type { CrossAccountHop } from "../utils/cross-account-hops";
 import {
   rejectClientExternalId,
   resolveHopExternalId,
@@ -822,6 +821,10 @@ export const handler = async (
           ref,
           discoveryRoleArn,
           discoveryExternalId,
+          {
+            hop: "import-describe",
+            org: (await extractOrgFromEvent(event)) ?? undefined,
+          },
         );
       }
       default:
@@ -1153,6 +1156,7 @@ async function discoverAgents(
         tagValue: asNonEmptyString(flat.tagValue),
         discoveryRoleArn,
         discoveryExternalId,
+        org: (await extractOrgFromEvent(event)) ?? undefined,
       });
       return candidates.map(toFlatCandidate);
     }
@@ -1192,6 +1196,12 @@ async function discoverAgents(
   }
 }
 
+/** Who is describing: the hop (metric dimension) and the caller's organisation. */
+interface DescribeTrust {
+  hop: Extract<CrossAccountHop, "import-describe" | "import-propose">;
+  org: string | undefined;
+}
+
 /**
  * Resolve the cross-account `credentialProvider` for the DESCRIBE path, or
  * `undefined` for a same-account describe (no `discoveryRoleArn`).
@@ -1212,6 +1222,7 @@ async function discoverAgents(
 async function resolveDescribeCredentialProvider(
   discoveryRoleArn: string | undefined,
   discoveryExternalId: string | undefined,
+  trust: DescribeTrust,
 ): Promise<InvokeCredentials | undefined> {
   if (!discoveryRoleArn) {
     // Same-account — current behaviour, no assumed credentials.
@@ -1220,7 +1231,11 @@ async function resolveDescribeCredentialProvider(
   // Cross-account: assume the operator-supplied READ-ONLY discovery role
   // (externalId-gated). A throw here propagates to the caller (the handler),
   // surfacing a clean GraphQL error. The assumed credentials are NEVER logged.
-  const assumed = await assumeRoleCredentials(
+  // CIT-573: the role's own trust policy is checked with the credentials the
+  // assume returned, before the describe uses them (strict refuses an unsafe
+  // role; see utils/cross-account-trust-guard.ts).
+  const assumed = await assumeInspectedCredentials(
+    { hop: trust.hop, org: trust.org },
     discoveryRoleArn,
     discoveryExternalId,
   );
@@ -1278,8 +1293,9 @@ function buildDescribeRegistry(
  */
 async function describeAgentCandidate(
   rawRef: string,
-  rawDiscoveryRoleArn?: string,
-  discoveryExternalId?: string,
+  rawDiscoveryRoleArn: string | undefined,
+  discoveryExternalId: string | undefined,
+  trust: DescribeTrust,
 ): Promise<string> {
   // Normalise once, before any comparison below (and before the source ref is
   // resolved), so the admin gate and the describe act on the same string.
@@ -1309,6 +1325,7 @@ async function describeAgentCandidate(
   const credentialProvider = await resolveDescribeCredentialProvider(
     discoveryRoleArn,
     discoveryExternalId,
+    trust,
   );
 
   // DISCOVERY-SUBSTRATE dispatch (US-IMP-018): ECS (and future EKS/EC2) describe
@@ -2419,6 +2436,11 @@ function buildTestInvocationDescriptor(
   // behaviour, unchanged. Never a secret — the role must trust Citadel.
   const roleArn = asTrimmedString(flat.invocationRoleArn);
   if (roleArn) invocation.roleArn = roleArn;
+  // Optional read-only analysis role in the invoke role's account (CIT-573):
+  // the trust guard reads the invoke role's trust policy through it before the
+  // assume. Absent, strict mode refuses an uninspectable cross-account role.
+  const analysisRoleArn = asTrimmedString(flat.invocationAnalysisRoleArn);
+  if (analysisRoleArn) invocation.analysisRoleArn = analysisRoleArn;
   // The external id is the organisation's, minted by the platform and applied
   // when the role is assumed (see buildInvokeRegistryFor); a tenant-supplied
   // value is rejected.
@@ -2491,7 +2513,10 @@ async function buildInvokeRegistryFor(
     org: callerOrg ?? "",
     hop: "import-test",
   });
-  const vended = await vendImportCredentials({ ...invocation, externalId });
+  const vended = await vendImportCredentials(
+    { ...invocation, externalId },
+    { hop: "import-test", org: callerOrg ?? undefined },
+  );
   const credentialProvider: InvokeCredentials | undefined =
     toInvokeCredentials(vended);
   if (!credentialProvider) {
@@ -3023,7 +3048,10 @@ export async function proposeAgentManifestTier3(
     "import-propose",
   );
   const descriptor = JSON.parse(
-    await describeAgentCandidate(ref, discoveryRoleArn, orgExternalId),
+    await describeAgentCandidate(ref, discoveryRoleArn, orgExternalId, {
+      hop: "import-propose",
+      org: (await extractOrgFromEvent(event)) ?? undefined,
+    }),
   ) as DescribedDescriptor;
   const signals = buildTier3ProposalSignals(ref, descriptor);
 

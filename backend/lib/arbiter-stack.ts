@@ -3290,7 +3290,7 @@ export class ArbiterStack extends cdk.Stack {
     // GenerateDataKey and GenerateDataKeyWithoutPlaintext) and
     // kms:ReEncrypt* to the caller's DefaultPolicy. Standard AWS
     // pattern — cannot be narrowed without losing SNS publish
-    // functionality. Tracked: AAF-NAG-IAM5-kms. reviewBy: 2026-10-22.
+    // functionality. Tracked: AAF-NAG-IAM5-kms. reviewBy: 2027-03-31.
     const kmsPublishSuppression = [
       {
         id: "AwsSolutions-IAM5",
@@ -3298,7 +3298,8 @@ export class ArbiterStack extends cdk.Stack {
           "Topic.grantPublish() on KMS-encrypted SNS topic attaches " +
           "kms:GenerateDataKey* and kms:ReEncrypt* wildcards via AWS SDK " +
           "defaults; these cannot be narrowed without breaking publish. " +
-          "Resource is scoped to the escalation topic CMK only.",
+          "Resource is scoped to the escalation topic CMK only. " +
+          "Tracked: AAF-NAG-IAM5-kms. reviewBy: 2027-03-31.",
         appliesTo: ["Action::kms:GenerateDataKey*", "Action::kms:ReEncrypt*"],
       },
     ];

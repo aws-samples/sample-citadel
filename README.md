@@ -98,7 +98,7 @@ Service (AgentCore Runtime · Gateway · Knowledge Base)
 Gateway (per-app API Gateway · authorizer · metrics)
 ```
 
-Deployed as focused CDK stacks: `backend`, `projects`, `registry`, `services`, `governance`, `arbiter`, `frontend`, `gateway`, and `telemetry`.
+Deployed as focused CDK stacks: `backend`, `projects`, `registry`, `services`, `governance`, `arbiter`, `frontend`, `gateway`, `telemetry`, and `edge`.
 
 ## Getting started
 

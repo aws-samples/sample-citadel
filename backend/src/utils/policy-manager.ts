@@ -28,6 +28,7 @@ import {
 } from "./arn-safety";
 import { markScopedCredentials } from "../lambda/adapters/credential-guard";
 import { assertCrossAccountExternalId } from "./trust-path";
+import type { CrossAccountTrustContext } from "./cross-account-hops";
 
 export type PolicyScope = "datastore" | "integration" | "agent" | "eval";
 
@@ -95,13 +96,47 @@ export interface RoleTagInput {
   agentId?: string;
 }
 
+/** Loads the guard on first use; see the constructor. */
+const defaultTrustGuard: CrossAccountTrustGuard = async (
+  ctx,
+  targetRoleArn,
+  externalId,
+) => {
+  const { assertCrossAccountTrust } =
+    await import("./cross-account-trust-guard");
+  await assertCrossAccountTrust(ctx, targetRoleArn, externalId);
+};
+
+/** Who is assuming a cross-account role; the target is passed separately. */
+export type CrossAccountTrustGuard = (
+  ctx: CrossAccountTrustContext,
+  targetRoleArn: string,
+  externalId: string | undefined,
+) => Promise<void>;
+
+/** The caller's side of {@link TrustGuardContext}; the hop defaults by scope. */
+export type AssumeTrustContext = Partial<CrossAccountTrustContext>;
+
 export class PolicyManager {
   private iamClient: IAMClient;
   private stsClient: STSClient;
+  private trustGuard: CrossAccountTrustGuard;
 
-  constructor(iamClient?: IAMClient, stsClient?: STSClient) {
+  /**
+   * @param trustGuard runs before the first AssumeRole of a cross-account hop
+   *   and throws to refuse it (CIT-573). Defaults to
+   *   `assertCrossAccountTrust`, loaded on first use so a function that only
+   *   assumes in-account roles never loads the guard (or its environment and
+   *   IAM needs); tests inject a stub.
+   */
+  constructor(
+    iamClient?: IAMClient,
+    stsClient?: STSClient,
+    trustGuard?: CrossAccountTrustGuard,
+  ) {
     this.iamClient = iamClient ?? new IAMClient({});
     this.stsClient = stsClient ?? new STSClient({});
+    this.trustGuard = trustGuard ?? defaultTrustGuard;
   }
 
   async getAccountContext(): Promise<{ accountId: string; region: string }> {
@@ -445,6 +480,7 @@ export class PolicyManager {
     scopeOrCrossAccountArn?: PolicyScope | string,
     crossAccountRoleArn?: string,
     externalId?: string,
+    trust?: AssumeTrustContext,
   ): Promise<ScopedCredentials> {
     // Backward compat: if 3rd arg looks like an ARN, treat it as crossAccountRoleArn
     let scope: PolicyScope = "datastore";
@@ -478,6 +514,25 @@ export class PolicyManager {
       roleArn,
       externalId,
     );
+
+    // CIT-573: show the customer role safe to assume (its trust policy needs an
+    // sts:ExternalId condition equal to the id presented and must not trust the
+    // platform account root) before any STS call. Only hop 1 is Citadel's to
+    // judge: hop 2 is the customer's own role assuming the role in their
+    // account. The guard skips a same-account target by itself.
+    if (crossArn) {
+      await this.trustGuard(
+        {
+          hop:
+            trust?.hop ??
+            (scope === "datastore" ? "datastore" : "import-invoke"),
+          org: trust?.org,
+          analysisRoleArn: trust?.analysisRoleArn,
+        },
+        crossArn,
+        externalId,
+      );
+    }
 
     if (crossArn) {
       const crossAccountCreds = await this.retryWithBackoff(
