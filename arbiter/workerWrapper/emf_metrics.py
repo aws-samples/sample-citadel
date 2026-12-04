@@ -19,7 +19,9 @@ try:
     from common.metrics_constants import (  # noqa: E402
         METRIC_APPROVAL_POLICY_WOULD_BLOCK,
         METRIC_GOVERNANCE_OUTBOX_REJECTED,
+        DIMENSION_GATE_REASON,
         METRIC_NAMESPACE,
+        METRIC_TOOL_SPEC_GATE_REFUSED,
         METRIC_WORKER_STRAY_PROCESSES_KILLED,
         UNIT_COUNT,
     )
@@ -28,22 +30,38 @@ except ImportError:  # pragma: no cover — Lambda bundle path before common is 
     METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'  # type: ignore[assignment]
     METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'  # type: ignore[assignment]
     METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'  # type: ignore[assignment]
+    METRIC_TOOL_SPEC_GATE_REFUSED = 'ToolSpecGateRefused'  # type: ignore[assignment]
+    DIMENSION_GATE_REASON = 'GateReason'  # type: ignore[assignment]
     UNIT_COUNT = 'Count'  # type: ignore[assignment]
 
 
-def emit_count(name: str, value: int | float, *, print_fn=print) -> None:
-    """Emit one dimensionless Count metric as an EMF log line. Never raises."""
+def emit_count(
+    name: str,
+    value: int | float,
+    *,
+    dimensions: dict | None = None,
+    print_fn=print,
+) -> None:
+    """Emit one Count metric as an EMF log line. Never raises.
+
+    ``dimensions`` is an optional ``{key: value}`` map of LOW-cardinality
+    dimensions (never an execution or node id); without it the metric is
+    dimensionless, exactly as before.
+    """
     try:
-        print_fn(json.dumps({
+        dims = dict(dimensions or {})
+        doc = {
             '_aws': {
                 'Timestamp': int(time.time() * 1000),
                 'CloudWatchMetrics': [{
                     'Namespace': METRIC_NAMESPACE,
-                    'Dimensions': [[]],
+                    'Dimensions': [sorted(dims)],
                     'Metrics': [{'Name': name, 'Unit': UNIT_COUNT}],
                 }],
             },
             name: value,
-        }))
+        }
+        doc.update(dims)
+        print_fn(json.dumps(doc))
     except Exception:  # noqa: BLE001 — telemetry must never raise
         pass  # intentional-empty-catch: metrics are best-effort

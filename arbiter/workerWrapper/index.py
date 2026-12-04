@@ -11,6 +11,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 import boto3
+from boto3.dynamodb.types import TypeDeserializer
 from botocore.exceptions import ClientError
 
 # Tracing foundation (architect task 5459301e-1e7b-4bfd-bccb-b106aba2748c):
@@ -167,25 +168,30 @@ except ImportError: # pragma: no cover — Lambda bundle path before follow-up
 
 # QT3-6: dispatch-time defence-in-depth for the code-generating
 # tool / ExecutionSpecification binding rule. We depend on the rule predicate
-# ``is_code_generating`` and the status checker ``assert_spec_approved`` from
-# the fabricator's ``tools_config`` module so that worker dispatch and
-# fabricator manifest validation stay in lockstep — do NOT duplicate the rule.
+# ``is_code_generating`` and the status checker ``assert_spec_approved`` so
+# that worker dispatch and fabricator manifest validation stay in lockstep —
+# do NOT duplicate the rule.
 #
-# Import strategy: try at module load (fast-fail in tests where
-# ``arbiter/conftest.py`` adds ``fabricator/`` to ``sys.path``), but fall back
-# to a lazy import inside the dispatch path. In Lambda the bundling currently
-# ships only ``arbiter/workerWrapper/``; a follow-up deployment task (tracked
-#) must either:
-# (a) copy ``tools_config.py`` into the worker bundle at build time, or
-# (b) extract the governance predicates into a shared ``arbiter/shared/``
-# layer consumed by both Lambdas.
-# Until then this import succeeds in unit tests (sys.path wired by conftest)
-# and the lazy fallback below is used in Lambda. When the bundle wiring lands
-# the top-level import will cover both paths with no code change.
+# Both live in ``common.spec_binding``: ``common`` ships in the shared
+# ArbiterCatalogLayer, whereas this Lambda's own bundle contains only
+# ``arbiter/workerWrapper/`` (CIT-578; ``fabricator/tools_config.py``, where
+# the rule used to live, is not deployed with the worker, so the dispatch gate
+# could never resolve it). The ``tools_config`` fallback keeps a layer that
+# predates ``common.spec_binding`` working in local runs.
 try:
-    from tools_config import is_code_generating # noqa: E402
-except ImportError: # pragma: no cover — Lambda bundle path before follow-up
-    is_code_generating = None # type: ignore[assignment]
+    from common.spec_binding import ( # noqa: E402
+        assert_spec_approved,
+        is_code_generating,
+    )
+except ImportError: # pragma: no cover — layer without common.spec_binding
+    try:
+        from tools_config import ( # noqa: E402
+            assert_spec_approved,
+            is_code_generating,
+        )
+    except ImportError: # pragma: no cover — neither location is bundled
+        assert_spec_approved = None # type: ignore[assignment]
+        is_code_generating = None # type: ignore[assignment]
 
 CONFIG_TABLE = os.environ.get('AGENT_CONFIG_TABLE')
 TOOLS_CONFIG_TABLE = os.environ.get('TOOLS_CONFIG_TABLE')
@@ -556,8 +562,8 @@ def assert_tool_spec_binding(tool_config: dict, spec_id: str | None) -> None:
     ``outputs`` value falls through as a ``ValueError`` from ``is_code_generating``
     — intentional: malformed manifests should fail loudly at dispatch.
 
-    If ``tools_config`` is unavailable (module-load import miss — see deployment
-    note at the top of this file), we attempt a lazy re-import here. If it is
+    If the predicate is unavailable (module-load import miss — see the note
+    above the imports at the top of this file), we attempt a lazy re-import here. If it is
     still unavailable, we fail closed: a missing governance predicate must
     never silently allow a code-generating tool through dispatch. The error
     surface is ``SpecificationNotBoundError`` to keep the caller contract
@@ -566,14 +572,13 @@ def assert_tool_spec_binding(tool_config: dict, spec_id: str | None) -> None:
     predicate = is_code_generating
     if predicate is None:
         try:
-            from tools_config import is_code_generating as predicate # noqa: WPS433
+            from common.spec_binding import is_code_generating as predicate # noqa: WPS433
         except ImportError as exc: # pragma: no cover — deployment misconfig
             raise SpecificationNotBoundError(
                 "Governance predicate 'is_code_generating' is unavailable; "
                 "refusing to dispatch tool "
                 f"'{tool_config.get('name', '<unknown>')}'. "
-                "Deployment bundling of arbiter/fabricator/tools_config.py "
-                "into the worker Lambda is required (follow-up)."
+                "common/spec_binding.py must be in the shared layer."
             ) from exc
 
     if predicate(tool_config) and not spec_id:
@@ -1057,12 +1062,38 @@ def load_config_from_dynamodb(agent_name: str):
 
     return item
 
-def load_tool_configs(tool_ids: list[str], table_name: str) -> list[dict]:
+#: How many times a strict tool-config read re-asks for keys DynamoDB left
+#: unprocessed (throttling) before giving up. The first call counts.
+TOOL_CONFIG_LOAD_ATTEMPTS = 3
+
+
+class ToolConfigLoadError(Exception):
+    """A strict tool-config read could not be completed (CIT-578).
+
+    Raised by ``load_tool_configs(..., strict=True)`` when the batch read
+    fails or keys stay unprocessed after ``TOOL_CONFIG_LOAD_ATTEMPTS``. The
+    dispatch gate cannot tell "no tool needs a spec" from "the read failed",
+    so it refuses. ``error_class`` feeds the step runner's retry
+    classification like ``CredentialRefusal.error_class`` does; the supervisor
+    path lets the exception propagate so SQS redelivers a transient failure.
+    """
+
+    error_class = 'ToolConfigLoadError'
+
+
+def load_tool_configs(tool_ids: list[str], table_name: str, *, strict: bool = False) -> list[dict]:
     """Load tool configs via BatchGetItem for minimal latency (Req 10.6).
 
     Uses a single DynamoDB round-trip instead of individual GetItem calls.
     Missing tool configs are logged and skipped (Req 10.5).
     BatchGetItem supports max 100 keys per call; we chunk accordingly.
+
+    ``strict=False`` (default, used by the single-tool run path) keeps the
+    historical best-effort contract: a failed read or unprocessed keys are
+    logged and the rows that did load are returned. ``strict=True`` (the
+    dispatch gate) never returns a partial result silently: a failed read, or
+    keys still unprocessed after ``TOOL_CONFIG_LOAD_ATTEMPTS`` tries, raises
+    :class:`ToolConfigLoadError`. A tool with no row is still just absent.
     """
     if not tool_ids:
         return []
@@ -1070,40 +1101,57 @@ def load_tool_configs(tool_ids: list[str], table_name: str) -> list[dict]:
     results: list[dict] = []
     # BatchGetItem supports max 100 keys per request
     chunk_size = 100
+    attempts = TOOL_CONFIG_LOAD_ATTEMPTS if strict else 1
     for i in range(0, len(tool_ids), chunk_size):
         chunk = tool_ids[i:i + chunk_size]
-        keys = [{'toolId': {'S': tid}} for tid in chunk]
-        try:
-            response = boto3.client('dynamodb').batch_get_item(
-                RequestItems={
-                    table_name: {
-                        'Keys': keys,
+        pending = [{'toolId': {'S': tid}} for tid in chunk]
+        for attempt in range(1, attempts + 1):
+            try:
+                response = boto3.client('dynamodb').batch_get_item(
+                    RequestItems={
+                        table_name: {
+                            'Keys': pending,
+                        }
                     }
-                }
-            )
+                )
+            except Exception as e:
+                print(json.dumps({
+                    'level': 'ERROR',
+                    'component': 'WorkerWrapper',
+                    'error': f"Failed to load tool configs: {e}",
+                    'action': 'failed',
+                }))
+                if strict:
+                    raise ToolConfigLoadError(
+                        f"tool config batch read failed: {e}"
+                    ) from e
+                pending = []
+                break
             raw_items = response.get('Responses', {}).get(table_name, [])
             # Deserialize DynamoDB items to plain dicts
-            deserializer = boto3.dynamodb.types.TypeDeserializer()
+            deserializer = TypeDeserializer()
             for raw in raw_items:
                 item = {k: deserializer.deserialize(v) for k, v in raw.items()}
                 results.append(item)
 
             # Handle unprocessed keys (DynamoDB throttling)
             unprocessed = response.get('UnprocessedKeys', {}).get(table_name)
-            if unprocessed:
-                print(json.dumps({
-                    'level': 'WARN',
-                    'component': 'WorkerWrapper',
-                    'error': f"BatchGetItem had {len(unprocessed.get('Keys', []))} unprocessed keys",
-                    'action': 'degraded',
-                }))
-        except Exception as e:
+            pending = (unprocessed or {}).get('Keys', [])
+            if not pending:
+                break
             print(json.dumps({
-                'level': 'ERROR',
+                'level': 'WARN',
                 'component': 'WorkerWrapper',
-                'error': f"Failed to load tool configs: {e}",
-                'action': 'failed',
+                'error': f"BatchGetItem had {len(pending)} unprocessed keys",
+                'action': 'degraded',
             }))
+            if attempt < attempts:
+                time.sleep(0.05 * (2 ** attempt))
+        if strict and pending:
+            raise ToolConfigLoadError(
+                f"tool config batch read left {len(pending)} unprocessed "
+                f"key(s) after {attempts} attempt(s)"
+            )
     return results
 
 def aggregate_tool_bindings(tool_configs: list[dict]) -> dict:
@@ -1477,6 +1525,138 @@ def _refuse_dispatch_fail_closed(
         agent_id=agent_id, reason=reason, workflow_id=workflow_id, org_id=org_id,
     )
     raise CredentialRefusal(reason, agent_id)
+
+
+def _refuse_tool_spec_gate(
+    reason: str, detail: str, *, agent_id: str, workflow_id: str | None, org_id: str | None,
+) -> None:
+    """Refuse a dispatch because the tool ExecutionSpecification gate could
+    not run (CIT-578). Always raises.
+
+    Emits the ``ToolSpecGateRefused`` metric (one of
+    ``common.metrics_constants.TOOL_SPEC_GATE_REASONS``) and a structured log
+    line carrying the same reason, so a misconfigured worker shows up on a
+    dashboard and not only in an agent's failure text. A configuration gap
+    (``table_unset``, ``spec_table_unset``) never self-heals, so it raises the
+    non-retryable ``CredentialRefusal`` through the shared refusal path
+    (ledger finding included). A failed read (``load_error``) may be
+    transient: it raises ``ToolConfigLoadError`` so the supervisor path's SQS
+    message is redelivered and a workflow node reports a classified failure.
+    """
+    full_reason = f"tool_spec_gate_{reason}: {detail}"
+    print(json.dumps({
+        'level': 'ERROR',
+        'component': 'WorkerWrapper',
+        'action': 'tool_spec_gate_refused',
+        'reason': full_reason,
+        'agentId': agent_id,
+        'workflowId': workflow_id,
+        'metric': emf_metrics.METRIC_TOOL_SPEC_GATE_REFUSED,
+    }))
+    emf_metrics.emit_count(
+        emf_metrics.METRIC_TOOL_SPEC_GATE_REFUSED, 1,
+        dimensions={emf_metrics.DIMENSION_GATE_REASON: reason},
+    )
+    if reason == 'load_error':
+        raise ToolConfigLoadError(full_reason)
+    _refuse_dispatch_fail_closed(
+        agent_id=agent_id, reason=full_reason, workflow_id=workflow_id, org_id=org_id,
+    )
+
+
+def _enforce_tool_spec_gate(
+    *, agent_id: str, tool_ids: list, org_id: str | None, workflow_id: str | None,
+) -> list[dict]:
+    """Dispatch-time ExecutionSpecification gate for an agent's declared tools
+    (QT3-6 + H2 hardening, made unskippable by CIT-578).
+
+    Runs on BOTH worker dispatch paths (supervisor task and workflow node).
+    Returns the loaded tool configs so the caller can aggregate their
+    bindings. FAILS CLOSED when the gate cannot run:
+
+    * ``TOOLS_CONFIG_TABLE`` unset: refused (it used to skip the gate);
+    * the tool-config read fails or leaves keys unprocessed: refused (it used
+      to return a short list that looked like "no tool needs a spec").
+
+    A declared tool with no config row is skipped with a WARN (a built-in
+    tool has none). Spec resolution never reads the event: the spec id comes
+    from the SERVER-SIDE tool config record (finding 01a1ebbc4847 site 1).
+    Layers: (1) a code-generating tool needs a stored spec id; (2) that spec
+    must be APPROVED in EXECUTION_SPECS_TABLE, which must be configured;
+    (3) the spec's org and tool must match this dispatch.
+    """
+    if not tool_ids:
+        return []
+    if not TOOLS_CONFIG_TABLE:
+        _refuse_tool_spec_gate(
+            'table_unset',
+            f"TOOLS_CONFIG_TABLE is not configured; cannot verify the "
+            f"{len(tool_ids)} declared tool(s)",
+            agent_id=agent_id, workflow_id=workflow_id, org_id=org_id,
+        )
+    print(f"Loading tool configs for {len(tool_ids)} tools...")
+    try:
+        tool_configs = load_tool_configs(tool_ids, TOOLS_CONFIG_TABLE, strict=True)
+    except ToolConfigLoadError as exc:
+        _refuse_tool_spec_gate(
+            'load_error', str(exc),
+            agent_id=agent_id, workflow_id=workflow_id, org_id=org_id,
+        )
+
+    # Log missing tool configs (Req 10.5)
+    loaded_tool_ids = {tc.get('toolId') for tc in tool_configs}
+    for tid in tool_ids:
+        if tid not in loaded_tool_ids:
+            print(json.dumps({
+                'level': 'WARN',
+                'component': 'WorkerWrapper',
+                'agentId': agent_id,
+                'toolId': tid,
+                'error': 'Tool config not found in DynamoDB',
+                'action': 'skipped',
+            }))
+
+    for tool_cfg in tool_configs:
+        stored_spec = (
+            tool_cfg.get('specId')
+            or (tool_cfg.get('config') or {}).get('specId')
+        )
+        tool_name = tool_cfg.get('name') or tool_cfg.get('toolId') or '<unknown>'
+
+        # Layer 1: binding check (mirrors fabricator's validate_code_tool_binding)
+        assert_tool_spec_binding(tool_cfg, stored_spec)
+
+        # Layer 2+3: mandatory DDB-backed approval + scope check
+        if stored_spec:
+            if not EXECUTION_SPECS_TABLE:
+                # FAIL CLOSED: a tool with a spec binding but no table
+                # configured (decision 5750aeec).
+                _refuse_tool_spec_gate(
+                    'spec_table_unset',
+                    f"{tool_name} — EXECUTION_SPECS_TABLE not configured; "
+                    f"cannot verify spec '{stored_spec}'",
+                    agent_id=agent_id, workflow_id=workflow_id, org_id=org_id,
+                )
+            try:
+                if assert_spec_approved is None:
+                    raise SpecificationNotBoundError(
+                        "spec status checker 'assert_spec_approved' is unavailable"
+                    )
+                assert_spec_approved(
+                    stored_spec,
+                    table_name=EXECUTION_SPECS_TABLE,
+                    org_id=org_id,
+                    tool_id=tool_cfg.get('toolId') or tool_name,
+                )
+            except SpecificationNotBoundError:
+                raise
+            except Exception as spec_err:
+                raise SpecificationNotBoundError(
+                    f"ExecutionSpecification '{stored_spec}' for tool "
+                    f"'{tool_name}' is not APPROVED or cannot be "
+                    f"resolved: {spec_err}"
+                ) from spec_err
+    return tool_configs
 
 
 def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: str | None = None, org_id: str | None = None) -> dict | None:
@@ -2663,6 +2843,17 @@ def _process_workflow_node(event, message_attributes=None):
             _check_approval_gate(agent, msg.agent_id, _wf_exec_org)
             config = _parse_agent_config(config, agent_id=msg.agent_id, field_name='config')
 
+            # CIT-578: this path used to skip the tool / ExecutionSpecification
+            # gate the supervisor path runs. Refuse BEFORE any credential vend,
+            # S3 load or subprocess spawn; any raise below is turned into
+            # workflow.node.failed by the except-Exception block.
+            _enforce_tool_spec_gate(
+                agent_id=msg.agent_id,
+                tool_ids=list(config.get('tools') or []),
+                org_id=_wf_exec_org,
+                workflow_id=msg.workflow_id,
+            )
+
             # A node's modelOverride gets the same enabled-model-catalog check
             # agent-binding overrides get. Fail closed BEFORE any credential
             # vend, S3 load, or subprocess spawn; the CredentialRefusal below
@@ -3051,79 +3242,21 @@ def process_event(event, context, message_attributes=None):
     # Aggregate tool-level bindings into requiredPermissions (Req 2.1, 2.5)
     # Short-circuit: skip tool config loading when agent has no tools (Req 10.7)
     tool_ids = config.get('tools', [])
-    if tool_ids and TOOLS_CONFIG_TABLE:
-        print(f"Loading tool configs for {len(tool_ids)} tools...")
-        tool_configs = load_tool_configs(tool_ids, TOOLS_CONFIG_TABLE)
-
-        # Log missing tool configs (Req 10.5)
-        loaded_tool_ids = {tc.get('toolId') for tc in tool_configs}
-        for tid in tool_ids:
-            if tid not in loaded_tool_ids:
-                print(json.dumps({
-                    'level': 'WARN',
-                    'component': 'WorkerWrapper',
-                    'agentId': agent_name,
-                    'toolId': tid,
-                    'error': 'Tool config not found in DynamoDB',
-                    'action': 'skipped',
-                }))
-
-        # QT3-6 + H2 hardening: dispatch-time spec-binding gate.
-        # Resolve the spec_id from the SERVER-SIDE tool config record,
-        # NEVER from the agent-supplied event.  Each code-generating tool's
-        # spec binding was persisted at registration time (H2 hardening).
-        # An event-supplied spec_id is deliberately ignored: it is an
-        # untrusted surface (finding 01a1ebbc4847 site 1).
-        #
-        # Three enforcement layers:
-        # 1) Per-tool stored binding check: a code-generating tool without
-        #    a stored specId is refused (fail closed, decision 5750aeec).
-        # 2) DDB-backed status + org + tool scope check (mandatory):
-        #    when EXECUTION_SPECS_TABLE is unset, code-generating tools
-        #    with a stored spec are refused (fail closed).
-        # 3) Cross-org / cross-tool linkage: the spec's orgId must match
-        #    the dispatch org, and its toolId (if set) must match the tool.
-        for tool_cfg in tool_configs:
-            stored_spec = (
-                tool_cfg.get('specId')
-                or (tool_cfg.get('config') or {}).get('specId')
+    if tool_ids:
+        try:
+            tool_configs = _enforce_tool_spec_gate(
+                agent_id=agent_name, tool_ids=tool_ids,
+                org_id=org_id, workflow_id=orchestration_id,
             )
-            tool_name = tool_cfg.get('name') or tool_cfg.get('toolId') or '<unknown>'
-
-            # Layer 1: binding check (mirrors fabricator's validate_code_tool_binding)
-            assert_tool_spec_binding(tool_cfg, stored_spec)
-
-            # Layer 2+3: mandatory DDB-backed approval + scope check
-            if stored_spec:
-                if not EXECUTION_SPECS_TABLE:
-                    # FAIL CLOSED: code-generating tool with a spec binding
-                    # but no table configured (decision 5750aeec).
-                    _refuse_dispatch_fail_closed(
-                        agent_id=agent_name,
-                        reason=(
-                            f"spec_gate_missing_table:{tool_name} — "
-                            "EXECUTION_SPECS_TABLE not configured; cannot "
-                            f"verify spec '{stored_spec}'"
-                        ),
-                        workflow_id=orchestration_id,
-                        org_id=org_id,
-                    )
-                try:
-                    from tools_config import assert_spec_approved  # noqa: WPS433
-                    assert_spec_approved(
-                        stored_spec,
-                        table_name=EXECUTION_SPECS_TABLE,
-                        org_id=org_id,
-                        tool_id=tool_cfg.get('toolId') or tool_name,
-                    )
-                except SpecificationNotBoundError:
-                    raise
-                except Exception as spec_err:
-                    raise SpecificationNotBoundError(
-                        f"ExecutionSpecification '{stored_spec}' for tool "
-                        f"'{tool_name}' is not APPROVED or cannot be "
-                        f"resolved: {spec_err}"
-                    ) from spec_err
+        except CredentialRefusal as refusal:
+            # Same notify-then-propagate contract as the credential gates
+            # below: the orchestration learns of the terminal refusal, and
+            # lambda_handler acks the message rather than retrying it.
+            post_task_complete(
+                f"Task refused: {refusal.message}", agent_use_id, agent_name,
+                orchestration_id,
+            )
+            raise
 
         tool_bindings = aggregate_tool_bindings(tool_configs)
 

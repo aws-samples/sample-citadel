@@ -1627,6 +1627,25 @@ export class ArbiterStack extends cdk.Stack {
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
     });
 
+    // CIT-578: the worker's dispatch-time ExecutionSpecification gate loads the
+    // declared tools' config rows from this table (BatchGetItem by toolId). The
+    // env var was never set on the worker, so the gate was skipped in every
+    // environment; the worker now fails closed without it. Read-only and
+    // exactly the two actions the gate and the single-tool run path use: no
+    // Scan/Query, no writes, no index wildcard. The table is defined after the
+    // worker function, hence addEnvironment rather than the props.
+    workerAgentWrapperLambda.addEnvironment(
+      "TOOLS_CONFIG_TABLE",
+      toolsConfigTable.tableName,
+    );
+    workerAgentWrapperLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:BatchGetItem", "dynamodb:GetItem"],
+        resources: [toolsConfigTable.tableArn],
+      }),
+    );
+
     const fabricatorDLQ = new Queue(this, `fabricatorDLQ`, {
       queueName: `citadel-fabricator-dlq-${props.environment}`,
       retentionPeriod: cdk.Duration.days(14),

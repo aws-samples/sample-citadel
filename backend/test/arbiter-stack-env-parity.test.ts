@@ -253,8 +253,9 @@ const TARGETS: Target[] = [
     ],
     optional: new Set<string>([
       // Feature-gated / defensive reads (os.environ.get(...) with None/default,
-      // never fail-closed for the core path):
-      "TOOLS_CONFIG_TABLE", // dynamic-tools config; None-guarded, feature-gated
+      // never fail-closed for the core path). TOOLS_CONFIG_TABLE is NOT here:
+      // the dispatch-time spec gate fails closed without it (CIT-578), so the
+      // function must carry it.
       "DENIED_TOOLS", // optional deny list; '' default
       "EVENT_BUS_NAME", // legacy alias; the worker emits on COMPLETION_BUS_NAME (which IS set)
       "WORKER_MAX_PROMPT_ADDITION_CHARS", // size cap tunable; has a default
