@@ -62,8 +62,11 @@ def _run_process_event(event, agent_row):
     ), patch.object(
         index, "post_task_complete"
     ) as mock_post, patch.object(
-        index, "TOOLS_CONFIG_TABLE", None
-    ):
+        # CIT-578: the dispatch gate refuses an agent that declares tools when
+        # TOOLS_CONFIG_TABLE is unset; this test is about org stamping, so give
+        # the gate a table and an empty, successful strict read.
+        index, "TOOLS_CONFIG_TABLE", "fake-tools-table"
+    ), patch.object(index, "load_tool_configs", return_value=[]):
         index.process_event(event, {})
     return mock_post
 
