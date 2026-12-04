@@ -63,21 +63,6 @@ const mockIntegrations: Integration[] = [
     protocol: "REST"
   },
   {
-    id: "4",
-    name: "Salesforce",
-    description: "Sync customer data and automate CRM workflows with AI insights",
-    category: "crm",
-    provider: "Salesforce",
-    status: "disconnected",
-    icon: "Users",
-    isPopular: true,
-    lastSync: "Never",
-    features: ["Lead management", "Contact sync", "Opportunity tracking", "Custom fields"],
-    pricing: "paid",
-    setupComplexity: "advanced",
-    protocol: "REST"
-  },
-  {
     id: "5",
     name: "Stripe",
     description: "Process payments and handle billing automation for AI services",
@@ -226,21 +211,6 @@ const mockIntegrations: Integration[] = [
     pricing: "free",
     setupComplexity: "easy",
     protocol: "MCP"
-  },
-  {
-    id: "15",
-    name: "GitHub",
-    description: "API integration for GitHub - repository management, issues, pull requests, and actions",
-    category: "productivity",
-    provider: "GitHub",
-    status: "connected",
-    icon: "GitBranch",
-    isPopular: true,
-    lastSync: "4 minutes ago",
-    features: ["Repository management", "Issue tracking", "Pull requests", "Actions", "Webhooks", "Code search"],
-    pricing: "freemium",
-    setupComplexity: "medium",
-    protocol: "REST"
   },
   {
     id: "16",
