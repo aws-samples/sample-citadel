@@ -236,7 +236,7 @@ The naming convention is critical because:
 
 The delete in the `finally` is best-effort. A failed delete is logged (`failed to delete provisioner role`) and does not change the provisioning outcome. A Lambda timeout or crash between creating the role and the `finally` skips the delete altogether. Either way the role is orphaned, with `s3:CreateBucket` and similar permissions still attached, trusted only by the platform role.
 
-**Orphan sweeper.** `ProvisionerRoleSweeperFunction` (`backend/src/lambda/provisioner-role-sweeper-handler.ts`, defined in `backend/lib/backend-stack.ts` next to the resolver that creates the role) runs hourly and deletes a role only when all three hold:
+**Orphan sweeper.** `ProvisionerRoleSweeperFunction` (`backend/src/lambda/provisioner-role-sweeper-handler.ts`, defined in `backend/lib/telemetry-stack.ts` with the other scheduled reconcilers, because the backend stack is being split and must not gain resources) runs hourly and deletes a role only when all three hold:
 
 1. the name starts with `citadel-ds-prov-`;
 2. the role carries the tag `citadel:transient=true`;

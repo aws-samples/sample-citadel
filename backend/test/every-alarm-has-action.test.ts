@@ -107,8 +107,8 @@ describe("every CloudWatch alarm has at least one action (muted-alarm regression
     arbiterTemplate = Template.fromStack(arbiter);
   });
 
-  test("BackendStack: 13 alarms, none actionless", () => {
-    backendTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 13);
+  test("BackendStack: 12 alarms, none actionless", () => {
+    backendTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 12);
     expect(findActionlessAlarms(backendTemplate.toJSON().Resources)).toEqual(
       [],
     );

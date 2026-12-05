@@ -32,7 +32,6 @@ Backend
 - [citadel-\<Function\>-throttles (shared)](#citadel-function-throttles)
 - [citadel-\<Table\>-read-throttles (shared)](#citadel-table-read-throttles)
 - [citadel-appsync-4xx](#citadel-appsync-4xx)
-- [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 
 Governance
 
@@ -56,6 +55,7 @@ Telemetry
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
+- [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
 
 Procedures
@@ -636,7 +636,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 <a id="citadel-provisioner-role-sweeper"></a>
 ## citadel-provisioner-role-sweeper
 
-**Symptom.** The sum of `Citadel/Reconciler ProvisionerRoleSweepErrors` (dimension `Environment`) was 1 or more in a 1 hour period. The scheduled `ProvisionerRoleSweeperFunction` (hourly) removes orphaned transient provisioner roles `citadel-ds-prov-<dataStoreId>`: roles that `createDataStore` created to provision a resource and failed to delete (see [POLICY_MANAGER.md](POLICY_MANAGER.md#transient-provisioner-role)). The metric counts a role it could not delete and a run that could not list roles. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-backend-async-dlq` (see [citadel-dlq-not-empty](#citadel-dlq-not-empty)). The same run publishes `ProvisionerRolesSwept`, the number of roles it deleted; a value above 0 means a `finally` delete failed or a resolver invocation died since the last run, which is worth a look even when the alarm is OK.
+**Symptom.** The sum of `Citadel/Reconciler ProvisionerRoleSweepErrors` (dimension `Environment`) was 1 or more in a 1 hour period. The scheduled `ProvisionerRoleSweeperFunction` (hourly) removes orphaned transient provisioner roles `citadel-ds-prov-<dataStoreId>`: roles that `createDataStore` created to provision a resource and failed to delete (see [POLICY_MANAGER.md](POLICY_MANAGER.md#transient-provisioner-role)). The metric counts a role it could not delete and a run that could not list roles. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-telemetry-async-dlq` (see [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)). The same run publishes `ProvisionerRolesSwept`, the number of roles it deleted; a value above 0 means a `finally` delete failed or a resolver invocation died since the last run, which is worth a look even when the alarm is OK.
 
 **First checks.**
 
@@ -981,7 +981,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 1. Open the composite in the CloudWatch console. Its alarm rule lists the members; the ones in ALARM are the cause.
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
-   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler).
+   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
    - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved).
 

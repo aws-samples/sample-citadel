@@ -1,22 +1,14 @@
 /**
  * CIT-602: the orphan sweeper for transient citadel-ds-prov-* provisioner
- * roles. It is a small scheduled function in the backend stack (the stack of
- * the datastore resolver that mints the role) with an hourly schedule, an
- * async DLQ, IAM scoped to the provisioner role family, a namespace-bound
- * PutMetricData grant and an alarm that links to a runbook section.
+ * roles. It is a small scheduled function in the telemetry stack, with the
+ * other scheduled reconcilers (the backend stack is being split and must not
+ * gain resources), with an hourly schedule, an async DLQ, IAM scoped to the
+ * provisioner role family, a namespace-bound PutMetricData grant and an alarm
+ * that links to a runbook section.
  */
-import * as cdk from "aws-cdk-lib";
 import * as fs from "fs";
 import * as path from "path";
-import {
-  scaffoldBackendAssetDirs,
-  scaffoldArbiterStubs,
-} from "./helpers/scaffold-stub-assets";
-
-scaffoldBackendAssetDirs(["dist/lambda", "src/schema"]);
-scaffoldArbiterStubs();
-
-import { BackendStack } from "../lib/backend-stack";
+import { createTelemetryTestStack } from "./helpers/telemetry-stack-fixture";
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -25,16 +17,9 @@ const ACCOUNT = "123456789012";
 let resources: Record<string, Json>;
 
 beforeAll(() => {
-  const app = new cdk.App();
-  const stack = new BackendStack(app, "SweeperT", {
-    environment: "test",
-    env: { account: ACCOUNT, region: "us-east-1" },
-  });
-  resources = (
-    cdk.assertions.Template.fromStack(stack).toJSON() as {
-      Resources: Record<string, Json>;
-    }
-  ).Resources;
+  const { template } = createTelemetryTestStack("test");
+  resources = (template.toJSON() as { Resources: Record<string, Json> })
+    .Resources;
 });
 
 const entries = (type: string) =>
@@ -72,10 +57,10 @@ describe("provisioner role sweeper (CIT-602)", () => {
     expect(rule![1].Properties.ScheduleExpression).toBe("rate(1 hour)");
   });
 
-  test("a failed invocation lands in the backend async DLQ", () => {
+  test("a failed invocation lands in the telemetry async DLQ", () => {
     const [, fn] = sweeperFunction();
     expect(JSON.stringify(fn.Properties.DeadLetterConfig)).toContain(
-      "BackendAsyncDlq",
+      "TelemetryAsyncDlq",
     );
   });
 

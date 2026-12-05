@@ -313,7 +313,6 @@ const PINNED_COVERED_CONSUMERS: Record<string, readonly string[]> = {
     "DeadLetterConfig:AppInvokeHandlerFD7933F8->citadel-backend-async-dlq",
     "DeadLetterConfig:GatewayRegistrationHandler00584901->citadel-backend-async-dlq",
     "DeadLetterConfig:ModelCatalogSyncFunction25BE66F5->citadel-backend-async-dlq",
-    "DeadLetterConfig:ProvisionerRoleSweeperFunction59ECA127->citadel-backend-async-dlq",
     "DeadLetterConfig:ReconcileAppsMetaScheduledFunction4D0CB960->citadel-backend-async-dlq",
     "DeadLetterConfig:WorkflowProgressFanoutFunctionB24A2000->citadel-backend-async-dlq",
   ],
@@ -327,6 +326,7 @@ const PINNED_COVERED_CONSUMERS: Record<string, readonly string[]> = {
     "DeadLetterConfig:EvalRunAggregatorFunction0C2BA6F9->citadel-telemetry-async-dlq",
     "DeadLetterConfig:EvalSampleScorerFunctionFCFB43C5->citadel-telemetry-async-dlq",
     "DeadLetterConfig:EvalSamplingSelectorFunction221FE615->citadel-telemetry-async-dlq",
+    "DeadLetterConfig:ProvisionerRoleSweeperFunction59ECA127->citadel-telemetry-async-dlq",
   ],
   governance: [
     "DeadLetterConfig:AgentReleaseRollbackEvaluatorFunction1ABEF5A3->citadel-governance-async-dlq",

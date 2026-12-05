@@ -1010,6 +1010,33 @@ if (app.node.tryGetContext("nag") !== "false") {
     ],
   );
 
+  // IAM5 — ProvisionerRoleSweeperFunction (CIT-602, TelemetryStack: the backend
+  // stack is being split and must not gain resources). iam:ListRoles has no
+  // resource-level scoping, so it needs Resource::* (the sweeper filters the
+  // listing by name prefix in code); every other IAM action is scoped to the
+  // transient provisioner role family citadel-ds-prov-*. cloudwatch:PutMetricData
+  // has no resource-level scoping either and is narrowed by a cloudwatch:namespace
+  // StringEquals condition to Citadel/Reconciler. Named here so no other function
+  // is covered.
+  NagSuppressions.addResourceSuppressionsByPath(
+    telemetryStack,
+    `/${telemetryStack.stackName}/ProvisionerRoleSweeperFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "iam:ListRoles supports no resource-level scoping, so Resource must be *; the sweeper keeps only roles named citadel-ds-prov-*. The delete, detach and read actions are scoped to arn:aws:iam::<account>:role/citadel-ds-prov-*, the transient provisioner role family; no role-minting action is granted. cloudwatch:PutMetricData has no resource-level scoping and is narrowed by a cloudwatch:namespace StringEquals condition to Citadel/Reconciler.",
+        appliesTo: [
+          "Resource::*",
+          {
+            regex:
+              "/^Resource::arn:aws:iam::(<AWS::AccountId>|[0-9]{12}):role\\/citadel-ds-prov-\\*$/g",
+          },
+        ],
+      },
+    ],
+  );
+
   // CloudFront — CFR2 (WAF, now attached from the us-east-1 EdgeStack) and
   // CFR7 (OAI, now OAC) are fixed, so their suppressions are gone (CIT-570).
   // The two that remain cannot be met in code today.
@@ -1068,7 +1095,6 @@ if (app.node.tryGetContext("nag") !== "false") {
   // named here instead of riding on the bare stack-wide IAM5 acknowledgement).
   const putMetricDataPaths: Array<[string, string]> = [
     ["ReconcileAppsMetaScheduledFunction", "Citadel/Reconciler"],
-    ["ProvisionerRoleSweeperFunction", "Citadel/Reconciler"],
     ["AgentConfigResolverFunction", "Citadel/Resolvers"],
     ["ToolConfigResolverFunction", "Citadel/Resolvers"],
     ["ExecutionResolverFunction", "Citadel/Workflows and Citadel/Resolvers"],
@@ -1126,30 +1152,6 @@ if (app.node.tryGetContext("nag") !== "false") {
       ],
     );
   }
-
-  // IAM5 — ProvisionerRoleSweeperFunction (CIT-602). iam:ListRoles has no
-  // resource-level scoping, so it needs Resource::* (the sweeper filters the
-  // listing by name prefix in code); every other IAM action is scoped to the
-  // transient provisioner role family citadel-ds-prov-*. Named here so no
-  // other function is covered.
-  NagSuppressions.addResourceSuppressionsByPath(
-    backendStack,
-    `/${backendStack.stackName}/ProvisionerRoleSweeperFunction/ServiceRole/DefaultPolicy/Resource`,
-    [
-      {
-        id: "AwsSolutions-IAM5",
-        reason:
-          "iam:ListRoles supports no resource-level scoping, so Resource must be *; the sweeper keeps only roles named citadel-ds-prov-*. The delete, detach and read actions are scoped to arn:aws:iam::<account>:role/citadel-ds-prov-*, the transient provisioner role family; no role-minting action is granted.",
-        appliesTo: [
-          "Resource::*",
-          {
-            regex:
-              "/^Resource::arn:aws:iam::(<AWS::AccountId>|[0-9]{12}):role\\/citadel-ds-prov-\\*$/g",
-          },
-        ],
-      },
-    ],
-  );
 
   // IAM5 — Registry ARN wildcards for AgentCore registry CRUD operations.
   //
