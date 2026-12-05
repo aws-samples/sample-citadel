@@ -258,7 +258,11 @@ class TestTriggerGating:
         row = ex_table.current('exec1')
         assert row['status'] == 'running'  # not yet failed — still retrying
         assert 'compensationStatus' not in row
-        sqs.send_message.assert_not_called()
+        # The only message is the node's own (delayed) retry dispatch; no
+        # compensation message is sent while the node can still retry.
+        sent = _sent_messages(sqs)
+        assert [m['message_type'] for m in sent] == [workflow_contract.MESSAGE_TYPE_WORKFLOW_NODE]
+        assert [m['node_id'] for m in sent] == ['n1']
 
     def test_enabled_triggers_unwind_on_terminal_failure(self, monkeypatch):
         nodes, edges = _chain([('n0', 'create_ticket'), ('n1', None)])

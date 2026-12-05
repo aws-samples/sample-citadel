@@ -30,14 +30,31 @@ Design contract (Decision O4):
   * Best-effort telemetry: a CloudWatch metric of the number of reconciled
     executions is emitted per sweep but never allowed to break the sweep.
 
+Timeout semantics (CIT-582 / CIT-594):
+  * The execution timeout is checked BEFORE the watchdog re-drives a node. A run
+    past its timeout is failed, not reconciled or re-dispatched, so a failing
+    node cannot keep a run alive past its limit sweep after sweep. A run whose
+    nodes are all terminal is still finalized: that records what the nodes
+    already did and re-drives nothing.
+  * The workflow's own ``timeout`` field (seconds, on the workflows table item)
+    overrides the deployment default ``WORKFLOW_TIMEOUT_SECONDS``. It is clamped
+    to ``MAX_WORKFLOW_TIMEOUT_SECONDS`` (24 h); a missing or unusable value
+    falls back to the default. The timeout is read from the live workflow row,
+    so editing it applies to runs already in flight. Enforcement granularity is
+    the sweep interval (5 minutes).
+  * ``retryPolicy.maxRetries`` is capped at ``retry.MAX_RETRIES_PLATFORM_CAP``
+    when a stalled node is re-dispatched.
+
 All timestamps are ISO 8601 UTC, matching the executor's ``startedAt`` writes.
 """
 
 import boto3
 import json
 import logging
+import math
 import os
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
 
 from botocore.exceptions import ClientError
 
@@ -61,6 +78,7 @@ import events
 # target "a lost node-completed event reconciles within one watchdog cycle".
 import executor
 from dag import find_ready_nodes
+from retry import effective_max_retries
 
 # DynamoDB table name from environment (same convention as executor.py).
 EXECUTIONS_TABLE = os.environ.get('EXECUTIONS_TABLE', 'citadel-executions-dev')
@@ -74,6 +92,11 @@ TIMEOUT_METRIC_NAME = 'WorkflowTimedOut'
 # Sensible default timeout: 1 hour. A workflow still running after an hour is
 # almost certainly stuck (a lost node-completed event, a crashed worker, etc.).
 DEFAULT_TIMEOUT_SECONDS = 3600
+
+# Upper bound for a workflow's own ``timeout`` field (24 hours, equal to the
+# approval-pause default). The field is author-controlled; without a ceiling an
+# author could set it so high that the watchdog never fails a looping run.
+MAX_WORKFLOW_TIMEOUT_SECONDS = 86400
 
 # Per-node stall detection (decisions O6). A node still 'running' with no
 # persisted completion after NODE_STALL_TIMEOUT_SECONDS * NODE_STALL_FACTOR is
@@ -123,6 +146,29 @@ def _timeout_seconds() -> int:
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT_SECONDS
     return value if value > 0 else DEFAULT_TIMEOUT_SECONDS
+
+
+def resolve_workflow_timeout(raw, default: int) -> int:
+    """Resolve a workflow's ``timeout`` field (seconds) to the execution timeout.
+
+    A positive number is used (fractions round down, at least 1 s) and clamped
+    to ``MAX_WORKFLOW_TIMEOUT_SECONDS``. Anything else (absent, zero, negative,
+    NaN, a bool, a string) returns ``default``, so a malformed field can
+    neither disable the timeout nor fail runs at once.
+    """
+    if isinstance(raw, bool):
+        return default
+    try:
+        number = float(raw) if isinstance(raw, (int, float, Decimal)) else None
+    except OverflowError:
+        number = math.inf if raw > 0 else -math.inf
+    except (InvalidOperation, ValueError):
+        number = None
+    if number is None or math.isnan(number) or number < 1:
+        return default
+    if number >= MAX_WORKFLOW_TIMEOUT_SECONDS:
+        return MAX_WORKFLOW_TIMEOUT_SECONDS
+    return int(number)
 
 
 def _parse_iso(ts: str):
@@ -323,21 +369,34 @@ def _definition_nodes_edges(workflow: dict) -> tuple[list, list]:
     return definition.get('nodes', []) or [], definition.get('edges', []) or []
 
 
-def _has_reconcilable_frontier(execution: dict, nodes: list, edges: list) -> bool:
-    """True when persisted state shows a lost-event frontier to re-drive: a
-    pending node whose predecessors are all terminal (its dispatch signal was
-    lost), OR all nodes terminal while the execution is still 'running' (a lost
-    finalize). This is checked BEFORE any fail path so a lost event never fails
-    a healthy run."""
+def _has_ready_node(execution: dict, nodes: list, edges: list, now: datetime | None = None) -> bool:
+    """True when a pending node has all predecessors terminal (its dispatch
+    signal was lost) and is not waiting out a retry backoff. Re-driving it
+    dispatches a node, so the caller checks the execution timeout first."""
     node_results = execution.get('nodeResults', {})
     status_map = {n['id']: node_results.get(n['id'], {}).get('status', 'pending') for n in nodes}
-    if find_ready_nodes(nodes, edges, status_map):
-        return True
-    if nodes and all(
-        status_map.get(n['id'], 'pending') in ('completed', 'skipped', 'failed', 'unreachable') for n in nodes
-    ):
-        return execution.get('status') == 'running'
-    return False
+    return any(
+        not executor.retry_backoff_pending(node_results.get(nid), now)
+        for nid in find_ready_nodes(nodes, edges, status_map)
+    )
+
+
+def _is_lost_finalize(execution: dict, nodes: list) -> bool:
+    """True when every node is terminal but the execution is still 'running'
+    (a lost finalize). Re-driving it dispatches nothing: it only records the
+    outcome the nodes already reached."""
+    node_results = execution.get('nodeResults', {})
+    return bool(nodes) and all(
+        node_results.get(n['id'], {}).get('status', 'pending') in ('completed', 'skipped', 'failed', 'unreachable')
+        for n in nodes
+    ) and execution.get('status') == 'running'
+
+
+def _has_reconcilable_frontier(execution: dict, nodes: list, edges: list) -> bool:
+    """True when persisted state shows a lost-event frontier to re-drive: a
+    ready pending node (see ``_has_ready_node``), OR all nodes terminal while
+    the execution is still 'running' (a lost finalize)."""
+    return _has_ready_node(execution, nodes, edges) or _is_lost_finalize(execution, nodes)
 
 
 def _find_stalled_node(execution: dict, now: datetime, node_stall: int):
@@ -371,7 +430,10 @@ def _reconcile_or_fail_node(execution: dict, workflow: dict, node_id: str) -> st
     nodes, _edges = _definition_nodes_edges(workflow)
     node_def = next((n for n in nodes if n['id'] == node_id), None)
     retry_policy = (node_def or {}).get('data', {}).get('retryPolicy', {}) if node_def else {}
-    max_retries = retry_policy.get('maxRetries', 0)
+    # Author-controlled: capped at the platform maximum (CIT-582).
+    max_retries = effective_max_retries(
+        retry_policy.get('maxRetries', 0) if isinstance(retry_policy, dict) else 0
+    )
     retry_count = execution.get('nodeResults', {}).get(node_id, {}).get('retryCount', 0)
 
     if retry_count < max_retries:
@@ -448,14 +510,50 @@ def _effective_age_seconds(execution: dict, started: datetime, now: datetime) ->
     return max(effective, 0.0)
 
 
-def _process_execution(execution: dict, now: datetime, exec_timeout: int, node_stall: int) -> str:
+def _execution_timeout_seconds(execution: dict, default: int, cache: dict | None = None) -> int:
+    """The timeout that applies to this execution: the workflow's own
+    ``timeout`` field when it is usable, else ``default`` (the deployment-wide
+    ``WORKFLOW_TIMEOUT_SECONDS``). Reads the live workflow row once per
+    workflow per sweep when ``cache`` is passed. A failed read falls back to
+    ``default`` and is logged; it never stops the sweep."""
+    workflow_id = execution.get('workflowId', '')
+    if not workflow_id:
+        return default
+    if cache is not None and workflow_id in cache:
+        raw = cache[workflow_id]
+    else:
+        try:
+            raw = _load_workflow(workflow_id).get('timeout')
+        except ClientError as exc:
+            _logger.error(
+                'watchdog: workflow timeout lookup failed for workflowId=%s: %s; using default',
+                workflow_id, exc,
+            )
+            raw = None
+        if cache is not None:
+            cache[workflow_id] = raw
+    return resolve_workflow_timeout(raw, default)
+
+
+def _process_execution(execution: dict, now: datetime, exec_timeout: int, node_stall: int,
+                       timeout_cache: dict | None = None) -> str:
     """Give one running execution a DEFINITE disposition (never silence a stuck
-    run). Ordered: reconcile lost-event frontier BEFORE any fail path, then
-    stalled-node reconcile-or-fail, then the execution-level backstop.
+    run). Ordered: the execution timeout first, so a run past its timeout is
+    never re-driven; then reconcile a lost-event frontier, then stalled-node
+    reconcile-or-fail.
+
+    ``exec_timeout`` is the deployment default; the workflow's own ``timeout``
+    field overrides it (see ``_execution_timeout_seconds``).
 
     Returns one of: reconciled, re_dispatched, node_progressed, node_failed,
     execution_failed, healthy, skipped, race_noop."""
     node_results = execution.get('nodeResults') or {}
+    exec_timeout = _execution_timeout_seconds(execution, exec_timeout, timeout_cache)
+
+    # Effective age excludes time spent parked (pausedSeconds accumulated by
+    # the step runner, plus any ongoing pause measured from pausedAt).
+    started = _parse_iso(execution.get('startedAt', ''))
+    timed_out = started is not None and _effective_age_seconds(execution, started, now) > exec_timeout
 
     # Per-node reconcile/stall only when we have per-node state AND a workflow
     # to read the graph from. (Executions without nodeResults fall straight to
@@ -464,25 +562,29 @@ def _process_execution(execution: dict, now: datetime, exec_timeout: int, node_s
         workflow = _load_workflow_for_execution(execution)
         if workflow:
             nodes, edges = _definition_nodes_edges(workflow)
-            if _has_reconcilable_frontier(execution, nodes, edges):
+            # A lost finalize re-drives no node: it records the outcome the
+            # nodes already reached, so it is allowed even past the timeout.
+            if _is_lost_finalize(execution, nodes):
                 return _reconcile(execution, workflow)
-            stalled = _find_stalled_node(execution, now, node_stall)
-            if stalled is not None:
-                return _reconcile_or_fail_node(execution, workflow, stalled)
+            # Every path below re-dispatches a node. Past the timeout none of
+            # them runs (CIT-594): the run is failed by the backstop instead,
+            # so a failing node cannot keep it alive sweep after sweep.
+            if not timed_out:
+                if _has_ready_node(execution, nodes, edges, now):
+                    return _reconcile(execution, workflow)
+                stalled = _find_stalled_node(execution, now, node_stall)
+                if stalled is not None:
+                    return _reconcile_or_fail_node(execution, workflow, stalled)
 
-    # Execution-level backstop: fail an execution with no reconcilable/stalled
-    # state whose *effective* running time exceeds the exec timeout.
-    # Effective age excludes time spent parked (pausedSeconds accumulated by
-    # the step runner, plus any ongoing pause measured from pausedAt).
-    started = _parse_iso(execution.get('startedAt', ''))
+    # Execution-level backstop: fail an execution whose *effective* running
+    # time exceeds its timeout.
     if started is None:
         _logger.info(
             'watchdog: execution executionId=%s has no parseable startedAt; skipping',
             execution.get('executionId'),
         )
         return 'skipped'
-    effective = _effective_age_seconds(execution, started, now)
-    if effective > exec_timeout:
+    if timed_out:
         return 'execution_failed' if _fail_stuck(execution, now, exec_timeout) else 'race_noop'
     return 'healthy'
 
@@ -514,10 +616,11 @@ def handler(event, context):
     re_dispatched = 0
     node_failed = 0
     errors: list[str] = []
+    timeout_cache: dict = {}  # workflowId -> raw ``timeout`` field, one read per sweep
     for execution in _scan_running():
         scanned += 1
         try:
-            disposition = _process_execution(execution, now, timeout, node_stall)
+            disposition = _process_execution(execution, now, timeout, node_stall, timeout_cache)
             if disposition == 'execution_failed':
                 timed_out += 1
             elif disposition == 'reconciled':

@@ -18,7 +18,7 @@ import pytest
 from hypothesis import given, settings, assume
 from hypothesis import strategies as st
 
-from retry import calculate_backoff, should_retry
+from retry import MAX_RETRIES_PLATFORM_CAP, calculate_backoff, should_retry
 from common.failure_taxonomy import is_retry_forbidden_by_taxonomy
 
 
@@ -193,7 +193,9 @@ class TestShouldRetryTrue:
         """
         error_type = retryable_errors[0]  # Pick a known retryable error
         assume(not is_retry_forbidden_by_taxonomy(error_type))
-        attempt = max_retries - 1  # One attempt remaining
+        # One attempt remaining under the policy limit AND the platform cap
+        # (CIT-582: should_retry clamps max_retries to MAX_RETRIES_PLATFORM_CAP).
+        attempt = min(max_retries, MAX_RETRIES_PLATFORM_CAP) - 1
         result = should_retry(error_type, retryable_errors, attempt, max_retries)
         assert result is True, (
             f"should_retry returned False for retryable error '{error_type}' "
