@@ -5,11 +5,14 @@
  */
 
 import * as fc from "fast-check";
+import * as fs from "fs";
+import * as path from "path";
 import {
   getConnectorSpec,
   validateCredentials,
   validateConfiguration,
   getAllConnectorTypes,
+  BACKEND_CONNECTOR_REGISTRY,
   isConnectorTypeSupported,
   AuthenticationMethod,
   validateMcpServerOauth2Config,
@@ -18,6 +21,22 @@ import {
   DEFAULT_MCP_SERVER_CLIENT_AUTH_METHOD,
   McpServerOauth2Config,
 } from "../connector-registry";
+
+const SCHEMA_PATH = path.resolve(__dirname, "../../schema/schema.graphql");
+
+function readIntegrationTypeSdl(): string {
+  return fs.readFileSync(SCHEMA_PATH, "utf8");
+}
+
+/** Values of `enum <name> { ... }` in an SDL string, comments stripped. */
+function parseEnumValues(sdl: string, name: string): string[] {
+  const block = new RegExp(`enum\\s+${name}\\s*\\{([^}]*)\\}`).exec(sdl);
+  if (!block) throw new Error(`enum ${name} not found`);
+  return block[1]
+    .split("\n")
+    .map((line) => line.replace(/#.*$/, "").trim())
+    .filter((line) => line.length > 0);
+}
 
 describe("Connector Registry - Property-Based Tests", () => {
   /**
@@ -29,19 +48,40 @@ describe("Connector Registry - Property-Based Tests", () => {
    * Validates: Requirements 4.5
    */
   describe("Property 10: Connector type support", () => {
-    // Define all connector types from GraphQL schema
-    const graphqlConnectorTypes = [
-      "CONFLUENCE",
-      "SLACK",
-      "JIRA",
-      "SERVICENOW",
-      "ZENDESK",
-      "PAGERDUTY",
-      "MICROSOFT",
-      "AWS_LAMBDA",
-      "AWS_SMITHY",
-      "MCP_SERVER",
-    ];
+    // Connector types come from the GraphQL schema itself, so the properties
+    // below cannot drift from the enum.
+    const graphqlConnectorTypes = parseEnumValues(
+      readIntegrationTypeSdl(),
+      "IntegrationType",
+    );
+
+    test("should parse a non-empty IntegrationType enum from schema.graphql", () => {
+      expect(graphqlConnectorTypes.length).toBeGreaterThan(0);
+    });
+
+    // Guard (CIT-574): the enum and the registry must list the same types. An
+    // enum value without a connector is accepted by AppSync and then rejected
+    // by createIntegration with "Unknown connector type"; a connector without
+    // an enum value cannot be created through the API at all.
+    test("IntegrationType enum values equal the connector registry keys", () => {
+      const enumValues = [...graphqlConnectorTypes].sort();
+      const registryKeys = Object.keys(BACKEND_CONNECTOR_REGISTRY).sort();
+      const enumOnly = enumValues.filter((t) => !registryKeys.includes(t));
+      const registryOnly = registryKeys.filter((t) => !enumValues.includes(t));
+      expect({ enumOnly, registryOnly }).toEqual({
+        enumOnly: [],
+        registryOnly: [],
+      });
+    });
+
+    test("parseEnumValues rejects an enum value that has no connector (negative control)", () => {
+      const sdl = "enum IntegrationType {\n  SLACK\n  GITHUB\n}\n";
+      const values = parseEnumValues(sdl, "IntegrationType");
+      expect(values).toEqual(["SLACK", "GITHUB"]);
+      expect(values.filter((t) => !(t in BACKEND_CONNECTOR_REGISTRY))).toEqual([
+        "GITHUB",
+      ]);
+    });
 
     test("should have connector spec for every GraphQL IntegrationType", () => {
       fc.assert(

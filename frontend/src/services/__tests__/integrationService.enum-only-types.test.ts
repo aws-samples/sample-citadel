@@ -1,9 +1,10 @@
 /**
- * CIT-596: Salesforce and GitHub are enum-only integration types.
+ * CIT-596 / CIT-574: Salesforce and GitHub are not integration types.
  *
- * The GraphQL `IntegrationType` enum lists them, but no connector exists, so
- * `createIntegration` rejects them with `Unknown connector type`. The static
- * sample list must not present them as integrations a user can pick.
+ * They once appeared in the GraphQL `IntegrationType` enum without a connector,
+ * and `createIntegration` rejected them with `Unknown connector type`. The enum
+ * no longer lists them. The static sample list must not present them as
+ * integrations a user can pick.
  */
 import { integrationService } from "../integrationService";
 

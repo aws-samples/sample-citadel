@@ -239,15 +239,15 @@ describeOrSkip("Integration Resolver — Real AWS Integration Tests", () => {
 
     beforeAll(async () => {
       configuredOnly = await insertTestIntegration({
-        integrationType: "GITHUB",
-        name: "Configured GitHub",
+        integrationType: "ZENDESK",
+        name: "Configured Zendesk",
         status: "CONFIGURED",
       });
       createdItems.push({ PK: configuredOnly.PK, SK: configuredOnly.SK });
     });
 
     test("returns empty when filtering for CONNECTED and none exist", async () => {
-      const all = await queryIntegrations(TEST_ORG_ID, "GITHUB");
+      const all = await queryIntegrations(TEST_ORG_ID, "ZENDESK");
       const connected = all.filter((item) => item.status === "CONNECTED");
       expect(connected.length).toBe(0);
     });
