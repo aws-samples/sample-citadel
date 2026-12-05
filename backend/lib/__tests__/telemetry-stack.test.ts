@@ -1123,8 +1123,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // 8th (DlqNotEmptySharedAlarm) is CIT-125 slice A's shared-DLQ alarm,
     // the 9th (RoleGateModeUnresolvedAlarm) pages on an unreadable
     // role gate mode parameter, and the 10th (AppsMetaReconcilerAlarm)
-    // pages on a refusal or error in the apps-meta reconciler run.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 10);
+    // pages on a refusal or error in the apps-meta reconciler run, and the
+    // 11th (ProvisionerRoleSweeperAlarm, CIT-602) pages on an orphaned
+    // provisioner role the sweeper could not delete.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 11);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1427,8 +1429,8 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     // 6 platform-health alarms (decision ab73ae1b) + 1 Phase 3 eval-drift
     // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
-    // + 1 apps-meta reconciler alarm.
-    expect(Object.keys(alarms)).toHaveLength(10);
+    // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm.
+    expect(Object.keys(alarms)).toHaveLength(11);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);

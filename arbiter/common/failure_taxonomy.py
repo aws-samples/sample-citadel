@@ -161,6 +161,24 @@ _CLASSNAME_TO_CLASS: dict[str, FailureClass] = {
     "InternalServerException": FailureClass.TRANSIENT,
     "ModelStreamErrorException": FailureClass.TRANSIENT,
     "ModelTimeoutException": FailureClass.TIMEOUT,
+    # CIT-604 (Continuum 2026-12-04): further service-side Bedrock codes and
+    # botocore transport errors. They were UNKNOWN, so a real outage would stop
+    # counting toward the shared circuit once caller-caused errors were excluded.
+    "TooManyRequestsException": FailureClass.THROTTLE,
+    # Account/model quota exhaustion is a capacity signal, treated as THROTTLE.
+    "ServiceQuotaExceededException": FailureClass.THROTTLE,
+    # ModelNotReadyException is deliberately NOT mapped here: it classifies
+    # UNKNOWN, so is_auto_retryable() is False and the fabricator does not
+    # retry it. The circuit breaker still counts it, via
+    # _CIRCUIT_COUNTING_CODES below.
+    # ModelErrorException is Bedrock's "the model processing the request failed"
+    # code. The taxonomy cannot tell an input-caused model error from a service
+    # fault, so it is classified service-side (TRANSIENT).
+    "ModelErrorException": FailureClass.TRANSIENT,
+    "EndpointConnectionError": FailureClass.TRANSIENT,
+    "ConnectionClosedError": FailureClass.TRANSIENT,
+    "ConnectTimeoutError": FailureClass.TIMEOUT,
+    "ReadTimeoutError": FailureClass.TIMEOUT,
     "ValidationException": FailureClass.VALIDATION,
     "AccessDeniedException": FailureClass.AUTHZ,
     # --- governance approval gate (tool_approval.py) ------------------------
@@ -263,6 +281,40 @@ def is_auto_retryable(fc: FailureClass) -> bool:
     backoff). The circuit breaker and the transient-retry helper gate on this.
     ``UNKNOWN`` -> False (fail-safe)."""
     return disposition(fc) is RetryDisposition.RETRY_WITH_BACKOFF
+
+
+# Classes that indicate the SERVICE (or the network path to it) is unhealthy and
+# therefore count toward opening a circuit breaker. Caller-caused classes
+# (VALIDATION, AUTHZ, POLICY_DENIED, ...) and UNKNOWN never count: one tenant's
+# malformed request must not open a breaker shared by every tenant (CIT-604).
+_CIRCUIT_COUNTING_CLASSES = frozenset(
+    {FailureClass.TRANSIENT, FailureClass.THROTTLE, FailureClass.TIMEOUT}
+)
+
+
+# Service-side codes the breaker counts even though the taxonomy does not
+# classify them as auto-retryable. The retry predicate and the breaker predicate
+# answer different questions: "will an immediate retry help?" versus "is the
+# service unhealthy?". ModelNotReadyException (the model is still loading or
+# warming up) is the second but not the first: the fabricator deliberately does
+# not retry it, so classifying it TRANSIENT would change fabricator retries
+# (is_auto_retryable feeds ``fabricator/transient_retry.py``). Matched
+# case-insensitively, like the taxonomy table.
+_CIRCUIT_COUNTING_CODES = frozenset({"modelnotreadyexception"})
+
+
+def counts_toward_circuit_class(fc: FailureClass) -> bool:
+    """True iff a failure of class ``fc`` is service-side and may trip a breaker."""
+    return fc in _CIRCUIT_COUNTING_CLASSES
+
+
+def counts_toward_circuit(err: Any) -> bool:
+    """True iff ``err`` (exception or code string) is service-side and may trip
+    a breaker: its class counts, or its code is in ``_CIRCUIT_COUNTING_CODES``."""
+    if counts_toward_circuit_class(classify(err)):
+        return True
+    code = _extract_code(err)
+    return code is not None and code.lower() in _CIRCUIT_COUNTING_CODES
 
 
 def is_retry_forbidden_by_taxonomy(err: Any) -> bool:

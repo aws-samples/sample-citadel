@@ -40,6 +40,7 @@ import type {
 } from "../adapters/agent-source/base";
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { isHttpSigv4Invocation } from "../utils/import-invoke-identity";
 import { hydrateInvocationExternalId } from "../utils/invocation-external-id";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
@@ -133,7 +134,14 @@ async function resolveImportRegistry(
   recordOrgId?: string,
 ): Promise<AgentSourceAdapterRegistry> {
   const roleArn = invocation.roleArn;
-  if (!roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID)) {
+  // CIT-608: a SIGV4 HTTP record signs as its own role, same-account included,
+  // so its role is assumed whatever account it is in.
+  const assumeRole =
+    roleArn !== undefined &&
+    roleArn !== "" &&
+    (isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID) ||
+      isHttpSigv4Invocation(invocation));
+  if (!assumeRole) {
     // Same-account path: rebuild per-invocation so org-scoping is applied.
     return buildImportRegistry(undefined, recordOrgId);
   }

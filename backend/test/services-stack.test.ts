@@ -713,3 +713,81 @@ describe("AgentIntakeSingleRuntime — stable aws-cdk-lib/aws-bedrockagentcore m
     expect(runtime.Type).toBe("AWS::BedrockAgentCore::Runtime");
   });
 });
+
+describe("ServicesStack AGENT_MODEL / EXTRACTION_MODEL region-prefix warning (CIT-618)", () => {
+  const WARNING_ID = "citadel:agent-model-region-prefix";
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    saved.AGENT_MODEL = process.env.AGENT_MODEL;
+    saved.EXTRACTION_MODEL = process.env.EXTRACTION_MODEL;
+    delete process.env.AGENT_MODEL;
+    delete process.env.EXTRACTION_MODEL;
+  });
+
+  afterEach(() => {
+    for (const key of ["AGENT_MODEL", "EXTRACTION_MODEL"]) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  function warningsFor(region: string): string[] {
+    const app = new cdk.App();
+    const prereq = new cdk.Stack(app, "WarnPrereq", {
+      env: { account: "123456789012", region },
+    });
+    const bus = new events.EventBus(prereq, "WarnBus", {
+      eventBusName: "warn-bus",
+    });
+    const bucket = new s3.Bucket(prereq, "WarnDocBucket");
+    const stack = new ServicesStack(app, "citadel-services-dev", {
+      environment: "dev",
+      agentEventBus: bus,
+      documentBucket: bucket,
+      userOrgMembershipTable: dynamodb.Table.fromTableName(
+        prereq,
+        "UserOrgMembership",
+        "citadel-user-org-membership-dev",
+      ),
+      env: { account: "123456789012", region },
+    });
+    return stack.node.metadata
+      .filter((m) => m.type === "aws:cdk:warning")
+      .map((m) => String(m.data))
+      .filter((d) => d.includes(WARNING_ID) || d.includes("prefix"));
+  }
+
+  test("warns, naming both prefixes, when AGENT_MODEL's prefix differs from the region's", () => {
+    process.env.AGENT_MODEL = "us.anthropic.claude-sonnet-4-6";
+    const warnings = warningsFor("ap-southeast-2");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("AGENT_MODEL");
+    expect(warnings[0]).toContain('"us"');
+    expect(warnings[0]).toContain('"au"');
+  });
+
+  test("warns for EXTRACTION_MODEL with a mismatched prefix", () => {
+    process.env.EXTRACTION_MODEL =
+      "eu.anthropic.claude-haiku-4-5-20251001-v1:0";
+    const warnings = warningsFor("us-west-2");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("EXTRACTION_MODEL");
+  });
+
+  test("does not warn when the prefix matches the region's", () => {
+    process.env.AGENT_MODEL = "au.anthropic.claude-sonnet-4-6";
+    process.env.EXTRACTION_MODEL =
+      "au.anthropic.claude-haiku-4-5-20251001-v1:0";
+    expect(warningsFor("ap-southeast-2")).toEqual([]);
+  });
+
+  test("does not warn when both are unset", () => {
+    expect(warningsFor("ap-southeast-2")).toEqual([]);
+  });
+
+  test("never throws on a mismatch", () => {
+    process.env.AGENT_MODEL = "garbage";
+    expect(() => warningsFor("us-west-2")).not.toThrow();
+  });
+});

@@ -59,6 +59,7 @@ from retry import (
     should_retry,
 )
 from common import workflow_contract
+from common import workflow_timeout
 from common import failure_taxonomy
 from common.usage import aggregate_usage, parse_usage_array
 from common.metrics_constants import (
@@ -851,11 +852,21 @@ def start_execution(execution_id: str, workflow_id: str) -> None:
     try:
         _executions_table.update_item(
             Key={'executionId': execution_id},
-            UpdateExpression='SET #status = :status, #startedAt = :startedAt',
+            # CIT-601: pin the workflow timeout (clamped to the contract's
+            # maximum; 0 = none set) in the same write that starts the run, so
+            # the watchdog's deadline does not follow later blueprint edits.
+            UpdateExpression=(
+                'SET #status = :status, #startedAt = :startedAt, #timeoutPin = :timeoutPin'
+            ),
             ConditionExpression=_not_terminal,
-            ExpressionAttributeNames={'#status': 'status', '#startedAt': 'startedAt'},
+            ExpressionAttributeNames={
+                '#status': 'status', '#startedAt': 'startedAt',
+                '#timeoutPin': workflow_timeout.PINNED_TIMEOUT_ATTR,
+            },
             ExpressionAttributeValues={
-                ':status': 'running', ':startedAt': now, **_not_terminal_values,
+                ':status': 'running', ':startedAt': now,
+                ':timeoutPin': workflow_timeout.pinned_timeout_seconds(workflow.get('timeout')),
+                **_not_terminal_values,
             },
         )
     except ClientError as exc:
@@ -1818,7 +1829,59 @@ def _finalize_execution(execution, output) -> bool:
     return True
 
 
-def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=None) -> list:
+def _plain_json(value):
+    """DynamoDB hands numbers back as ``Decimal``; the dispatch message is
+    ``json.dumps``-ed, so convert them (whole numbers to ``int``, others to
+    ``float``) before a stored value is re-dispatched."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, dict):
+        return {k: _plain_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain_json(v) for v in value]
+    return value
+
+
+def _rebuild_node_input(execution: dict, nodes: list, edges: list, node_id: str) -> dict:
+    """Re-derive the input ``node_id`` was dispatched with the first time (CIT-601).
+
+    The dispatch input is not stored on the node, so it is rebuilt from the
+    execution row with the rule the first dispatch used:
+
+    * a root node (no incoming edge) gets the execution input;
+    * any other node gets the output of the predecessor whose completion
+      released it. With several completed predecessors that is the one that
+      completed last (greatest ``completedAt``, node id as the tie-break).
+
+    Anything missing or not a JSON object yields ``{}``, the value a retry
+    used before this fix.
+    """
+    incoming = {e.get('source') for e in edges if e.get('target') == node_id}
+    if not incoming:
+        raw_input = execution.get('input')
+        if isinstance(raw_input, str) and raw_input:
+            try:
+                raw_input = json.loads(raw_input)
+            except ValueError:
+                return {}
+        return _plain_json(raw_input) if isinstance(raw_input, dict) else {}
+
+    node_results = execution.get('nodeResults') or {}
+    released_by = [
+        (str(node_results[src].get('completedAt') or ''), src)
+        for src in incoming
+        if isinstance(node_results.get(src), dict)
+        and node_results[src].get('status') == 'completed'
+        and isinstance(node_results[src].get('output'), dict)
+    ]
+    if not released_by:
+        return {}
+    _, source_id = max(released_by)
+    return _plain_json(node_results[source_id]['output'])
+
+
+def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=None,
+                      retry_inputs=None) -> list:
     """Shared, idempotent DAG re-entry primitive (design §1).
 
     Re-derives the ready frontier purely from the persisted node statuses on
@@ -1844,6 +1907,11 @@ def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=N
     with the delay applied to its queue message. Any other pending node that
     is still inside its retry backoff (``retryNotBefore`` in the future) is
     left pending, so a racing frontier evaluation cannot skip the wait.
+
+    ``retry_inputs`` maps a node id to the input that node is dispatched with,
+    overriding ``default_input`` for that node only (CIT-601). It is passed only
+    by ``handle_node_failure`` so a retry carries the input of the first
+    dispatch; every other ready node keeps ``default_input``.
     """
     execution_id = execution['executionId']
     workflow_id = execution.get('workflowId', '')
@@ -1871,6 +1939,7 @@ def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=N
 
     ready_ids = find_ready_nodes(nodes, edges, status_map)
     retry_delays = retry_delays or {}
+    retry_inputs = retry_inputs or {}
     _now_dt = datetime.now(timezone.utc)
     ready_ids = [
         rid for rid in ready_ids
@@ -1891,7 +1960,8 @@ def schedule_frontier(execution, workflow, *, default_input=None, retry_delays=N
         if node:
             # Per-node configuration overrides workflow-level per-key
             # (decision 59376546) — same merge as the root-dispatch site.
-            invoke_node(execution_id, workflow_id, node, input_data,
+            invoke_node(execution_id, workflow_id, node,
+                        retry_inputs[ready_id] if ready_id in retry_inputs else input_data,
                         merge_node_configuration(configuration, node),
                         run_id=execution.get('runId'),
                         pause_requested=_pause_requested,
@@ -2108,12 +2178,36 @@ def approve_execution(
         _existing = ((_pre.get('nodeResults') or {}).get(node_id) or {}).get(TOOL_APPROVALS_ATTR)
         _tool_approvals_value = dict(_existing) if isinstance(_existing, dict) else {}
         for _call in _pending_calls:
-            _tool_approvals_value.setdefault(_call['callKey'], {
+            _fresh_entry = {
                 'decidedBy': decided_by,
                 'decidedAt': now,
                 'toolName': _call['toolName'],
                 'argsHash': _call['argsHash'],
-            })
+            }
+            _prior_entry = _tool_approvals_value.get(_call['callKey'])
+            if isinstance(_prior_entry, dict) and _prior_entry.get('consumedAt'):
+                # CIT-606: an approved call is single-use. This call parked
+                # again after its grant was consumed, and this decision
+                # re-approves it, so replace the entry (dropping consumedAt):
+                # it may run exactly once more.
+                _tool_approvals_value[_call['callKey']] = _fresh_entry
+            else:
+                _tool_approvals_value.setdefault(_call['callKey'], _fresh_entry)
+        # CIT-606: the node's unfinished turn is replayed from its start, so a
+        # sibling grant consumed earlier in this turn must be armed again, or
+        # a node with two gated calls parks on them in turn forever. The
+        # dispatch-time conditional consume spends them again, and the tool
+        # idempotency ledger keeps an already-run call from running twice.
+        _pending_keys = {_c['callKey'] for _c in _pending_calls}
+        for _key, _sibling in list(_tool_approvals_value.items()):
+            if _key in _pending_keys or not isinstance(_sibling, dict) or not _sibling.get('consumedAt'):
+                continue
+            _tool_approvals_value[_key] = {
+                'decidedBy': decided_by,
+                'decidedAt': now,
+                'toolName': _sibling.get('toolName', ''),
+                'argsHash': _sibling.get('argsHash', ''),
+            }
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
 
@@ -2867,6 +2961,7 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
 
     definition = _parse_definition(workflow)
     nodes = definition.get('nodes', [])
+    edges = definition.get('edges', [])
     node_results = execution.get('nodeResults', {})
 
     node_data = node_results.get(node_id, {})
@@ -3011,9 +3106,13 @@ def handle_node_failure(execution_id: str, node_id: str, error: str) -> None:
         # re-raise: EventBridge would redeliver the node-failed event and the
         # redelivery would consume a second retry for the same failure.
         try:
+            _retry_execution = _load_execution(execution_id) or execution
             schedule_frontier(
-                _load_execution(execution_id) or execution, workflow,
+                _retry_execution, workflow,
                 retry_delays={node_id: delay_seconds},
+                # CIT-601: carry the first dispatch's input, not ``{}``.
+                retry_inputs={node_id: _rebuild_node_input(
+                    _retry_execution, nodes, edges, node_id)},
             )
         except Exception:  # noqa: BLE001 — see comment above
             _logger.exception(

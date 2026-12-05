@@ -5,6 +5,9 @@ import {
   RUN_INPUT_PREFIX,
   WORKFLOW_AUTOSAVE_PREFIX,
   WORKFLOW_OFFLINE_PREFIX,
+  LEGACY_WORKFLOW_OFFLINE_PREFIX,
+  STORAGE_OWNER_KEY,
+  claimStorageForUser,
   runInputStorageKey,
   workflowAutosaveStorageKey,
   workflowOfflineStorageKey,
@@ -59,27 +62,48 @@ describe('userScopedStorage', () => {
     expect(workflowAutosaveStorageKey('u').startsWith(WORKFLOW_AUTOSAVE_PREFIX)).toBe(true);
   });
 
-  // CIT-590: useWorkflowPersistence's offline fallback is keyed by workflowId
-  // alone and replays on the next `online` event. If sign-out leaves it behind,
-  // the next user on this browser replays the previous user's draft.
-  describe('offline workflow cache (CIT-590)', () => {
-    it('builds the offline key from the workflow id under the offline prefix', () => {
-      expect(workflowOfflineStorageKey('wf-1')).toBe('workflow-wf-1');
-      expect(workflowOfflineStorageKey('wf-1').startsWith(WORKFLOW_OFFLINE_PREFIX)).toBe(true);
+  // CIT-590 / CIT-602: useWorkflowPersistence's offline fallback replays on the
+  // next `online` event. It is scoped by user and organisation and cleared
+  // whenever the session ends or the user changes.
+  describe('offline workflow cache (CIT-590, CIT-602)', () => {
+    const userA = { userId: 'sub-a', organization: 'org-1' };
+
+    it('builds the offline key from user, organisation and workflow under the offline prefix', () => {
+      expect(workflowOfflineStorageKey(userA, 'wf-1')).toBe('workflow-offline:sub-a:org-1:wf-1');
+      expect(workflowOfflineStorageKey(userA, 'wf-1').startsWith(WORKFLOW_OFFLINE_PREFIX)).toBe(true);
     });
 
-    it('clearSignedOutUserStorage removes every offline workflow draft', () => {
+    it('builds distinct keys for two users, two organisations and two workflows', () => {
+      const base = workflowOfflineStorageKey(userA, 'wf-1');
+      expect(workflowOfflineStorageKey({ userId: 'sub-b', organization: 'org-1' }, 'wf-1')).not.toBe(base);
+      expect(workflowOfflineStorageKey({ userId: 'sub-a', organization: 'org-2' }, 'wf-1')).not.toBe(base);
+      expect(workflowOfflineStorageKey(userA, 'wf-2')).not.toBe(base);
+    });
+
+    it('keeps a colon in an organisation name from shifting the key segments', () => {
+      const a = workflowOfflineStorageKey({ userId: 'u', organization: 'x:y' }, 'z');
+      const b = workflowOfflineStorageKey({ userId: 'u', organization: 'x' }, 'y:z');
+      expect(a).not.toBe(b);
+    });
+
+    it('uses a fixed placeholder for a user without an organisation', () => {
+      expect(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1')).toBe('workflow-offline:sub-a:_none:wf-1');
+    });
+
+    it('clearSignedOutUserStorage removes every offline workflow draft, scoped and legacy', () => {
       localStorage.setItem(
-        workflowOfflineStorageKey('wf-1'),
+        workflowOfflineStorageKey(userA, 'wf-1'),
         JSON.stringify({ workflowId: 'wf-1', version: 3, definition: '{"nodes":["secret"]}' })
       );
-      localStorage.setItem(workflowOfflineStorageKey('wf-2'), '{"workflowId":"wf-2"}');
+      localStorage.setItem(workflowOfflineStorageKey({ userId: 'sub-b' }, 'wf-2'), '{"workflowId":"wf-2"}');
+      localStorage.setItem(`${LEGACY_WORKFLOW_OFFLINE_PREFIX}wf-3`, '{"workflowId":"wf-3"}');
       localStorage.setItem('unrelated-key', 'keep-me');
 
       clearSignedOutUserStorage();
 
-      expect(localStorage.getItem(workflowOfflineStorageKey('wf-1'))).toBeNull();
-      expect(localStorage.getItem(workflowOfflineStorageKey('wf-2'))).toBeNull();
+      expect(localStorage.getItem(workflowOfflineStorageKey(userA, 'wf-1'))).toBeNull();
+      expect(localStorage.getItem(workflowOfflineStorageKey({ userId: 'sub-b' }, 'wf-2'))).toBeNull();
+      expect(localStorage.getItem('workflow-wf-3')).toBeNull();
       expect(localStorage.getItem('unrelated-key')).toBe('keep-me');
     });
 
@@ -91,6 +115,46 @@ describe('userScopedStorage', () => {
 
       expect(localStorage.getItem('my-workflow-prefs')).toBe('keep-me');
       expect(localStorage.getItem('workflows-view')).toBe('keep-me-too');
+    });
+  });
+
+  describe('claimStorageForUser (CIT-602)', () => {
+    it('records the first user without clearing anything', () => {
+      localStorage.setItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'), '{}');
+
+      expect(claimStorageForUser('sub-a')).toBe(false);
+
+      expect(localStorage.getItem(STORAGE_OWNER_KEY)).toBe('sub-a');
+      expect(localStorage.getItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'))).toBe('{}');
+    });
+
+    it('keeps drafts when the same user signs in again', () => {
+      claimStorageForUser('sub-a');
+      localStorage.setItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'), '{}');
+
+      expect(claimStorageForUser('sub-a')).toBe(false);
+
+      expect(localStorage.getItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'))).toBe('{}');
+    });
+
+    it('clears every user-bound key when a different user signs in, and records the new owner', () => {
+      claimStorageForUser('sub-a');
+      localStorage.setItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'), '{}');
+      localStorage.setItem(workflowAutosaveStorageKey('sub-a'), '{}');
+      localStorage.setItem('unrelated-key', 'keep-me');
+
+      expect(claimStorageForUser('sub-b')).toBe(true);
+
+      expect(localStorage.getItem(workflowOfflineStorageKey({ userId: 'sub-a' }, 'wf-1'))).toBeNull();
+      expect(localStorage.getItem(workflowAutosaveStorageKey('sub-a'))).toBeNull();
+      expect(localStorage.getItem('unrelated-key')).toBe('keep-me');
+      expect(localStorage.getItem(STORAGE_OWNER_KEY)).toBe('sub-b');
+    });
+
+    it('forgets the owner on sign-out so the next user starts clean', () => {
+      claimStorageForUser('sub-a');
+      clearSignedOutUserStorage();
+      expect(localStorage.getItem(STORAGE_OWNER_KEY)).toBeNull();
     });
   });
 });

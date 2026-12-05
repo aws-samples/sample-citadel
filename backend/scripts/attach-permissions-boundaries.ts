@@ -14,10 +14,18 @@
  *
  * Dry-run by default. Pass --apply to write.
  *   --role-name <name>  one role only (canary).
+ *   --check             read-only preflight (CIT-612), mutually exclusive with
+ *                       --apply. deploy.sh runs it before the grant-bearing
+ *                       stacks (gateway, arbiter) deploy.
  * Idempotent: a second run finds every role already attached.
  * A role that holds a different boundary is reported as a conflict and never
  * changed. citadel-eval-* roles have no family and are left alone.
  * Exit 0 clean, exit 1 on any error or conflict.
+ * With --check: exit 0 when every minted role carries its family boundary,
+ * exit 1 when a role lacks it (or on any error or conflict), exit 3 when the
+ * boundary policies do not exist yet (deploy citadel-backend-<env> first). The
+ * last report line is machine-readable:
+ *   BOUNDARY_CHECK attached=<n> missing=<n> conflicts=<n> errors=<n>
  *
  * Rollout order (docs/POLICY_MANAGER.md, "Rolling out the boundaries"):
  *   1. deploy the backend stack (creates the three boundary policies);
@@ -58,10 +66,11 @@ import { resolveRegionOrExit } from "./lib/resolve-region";
 // ---------------------------------------------------------------------------
 
 const USAGE =
-  "Usage: --environment <env> [--region <region>] [--apply] [--role-name <name>]";
+  "Usage: --environment <env> [--region <region>] [--apply | --check] [--role-name <name>]";
 const KNOWN_FLAGS = new Set([
   "--environment",
   "--apply",
+  "--check",
   "--dry-run",
   "--role-name",
 ]);
@@ -69,12 +78,15 @@ const KNOWN_FLAGS = new Set([
 export interface AttachArgs {
   environment: string;
   apply: boolean;
+  /** Read-only preflight: the exit code says whether any role lacks its boundary. */
+  check: boolean;
   roleName: string | undefined;
 }
 
 export function parseArgs(argv: string[]): AttachArgs {
   let environment = "";
   let apply = false;
+  let check = false;
   let roleName: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
@@ -85,6 +97,7 @@ export function parseArgs(argv: string[]): AttachArgs {
     }
     if (arg === "--environment") environment = argv[++i] ?? "";
     else if (arg === "--apply") apply = true;
+    else if (arg === "--check") check = true;
     else if (arg === "--dry-run") apply = false;
     else if (arg === "--role-name") roleName = argv[++i] ?? "";
   }
@@ -93,7 +106,13 @@ export function parseArgs(argv: string[]): AttachArgs {
     console.error(`--environment is required.\n${USAGE}`);
     process.exit(1);
   }
-  return { environment, apply, roleName };
+  if (check && apply) {
+    console.error(
+      `--check is read-only and cannot be combined with --apply.\n${USAGE}`,
+    );
+    process.exit(1);
+  }
+  return { environment, apply, check, roleName };
 }
 
 // ---------------------------------------------------------------------------
@@ -142,6 +161,20 @@ export interface AttachOptions {
 /** The name of the inline policy PolicyManager.ensureRole writes. */
 const INLINE_POLICY_NAME = "DataStoreAccess";
 
+/** Exit code of --check when the boundary policies do not exist yet. */
+export const EXIT_BOUNDARY_POLICIES_MISSING = 3;
+
+/**
+ * Thrown when a family's boundary policy does not exist, which means
+ * citadel-backend-<env> has not been deployed yet.
+ */
+export class BoundaryPoliciesMissingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BoundaryPoliciesMissingError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Reading roles
 // ---------------------------------------------------------------------------
@@ -156,7 +189,7 @@ async function assertBoundaryPoliciesExist(
       await iam.send(new GetPolicyCommand({ PolicyArn: arns[family] }));
     } catch (error) {
       if ((error as Error).name === "NoSuchEntityException") {
-        throw new Error(
+        throw new BoundaryPoliciesMissingError(
           `The ${family} boundary policy ${arns[family]} does not exist. ` +
             `Deploy the citadel-backend-${environment} stack first (it creates the boundary policies), then re-run.`,
         );
@@ -334,6 +367,48 @@ export function formatReport(summary: AttachSummary, apply: boolean): string {
   return lines.join("\n");
 }
 
+/** The one-line summary deploy.sh and other tooling can parse. */
+export function formatCheckLine(summary: AttachSummary): string {
+  return `BOUNDARY_CHECK attached=${summary.alreadyAttached} missing=${summary.wouldAttach} conflicts=${summary.conflicts} errors=${summary.errors}`;
+}
+
+/**
+ * The exit code of a run. Without --check a dry run exits 0 even when roles
+ * lack a boundary (only an error or a conflict fails it); with --check any
+ * role that lacks its boundary fails too.
+ */
+export function exitCodeFor(summary: AttachSummary, check: boolean): number {
+  if (summary.errors > 0 || summary.conflicts > 0) return 1;
+  if (check && summary.wouldAttach > 0) return 1;
+  return 0;
+}
+
+/**
+ * Run the script's logic and return its exit code. Prints the report through
+ * `deps.log`. Under --check a missing boundary policy returns exit 3 with the
+ * rollout hint instead of throwing.
+ */
+export async function runCli(
+  args: AttachArgs,
+  deps: AttachDeps,
+): Promise<number> {
+  const log = deps.log ?? ((line: string) => console.log(line));
+  let summary: AttachSummary;
+  try {
+    summary = await runAttach(args, deps);
+  } catch (error) {
+    if (args.check && error instanceof BoundaryPoliciesMissingError) {
+      log(error.message);
+      log("BOUNDARY_CHECK policies=missing");
+      return EXIT_BOUNDARY_POLICIES_MISSING;
+    }
+    throw error;
+  }
+  log(formatReport(summary, args.apply));
+  if (args.check) log(formatCheckLine(summary));
+  return exitCodeFor(summary, args.check);
+}
+
 // ---------------------------------------------------------------------------
 // Entrypoint
 // ---------------------------------------------------------------------------
@@ -346,13 +421,12 @@ async function main(): Promise<void> {
   const { Account } = await sts.send(new GetCallerIdentityCommand({}));
   if (!Account) throw new Error("Could not resolve the AWS account id");
 
-  const summary = await runAttach(args, {
+  const code = await runCli(args, {
     iam: new IAMClient({ region }),
     accountId: Account,
     region,
   });
-  console.log(formatReport(summary, args.apply));
-  process.exit(summary.errors > 0 || summary.conflicts > 0 ? 1 : 0);
+  process.exit(code);
 }
 
 /**

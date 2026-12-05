@@ -235,7 +235,11 @@ The Gateway ID is automatically imported from the Services Stack and passed to t
 | `--dry-run` | Preview changes only (`cdk diff`) — nothing is deployed |
 | `--no-verify` | Skip post-deploy health checks and the post-deploy smoke (the manifest records `smoke: skipped`) |
 | `--expect-ref <ref>` | Abort unless HEAD resolves to `<ref>` (branch name, full or short sha). See Deploy Safety Gates. |
-| `--allow-deletions` | Proceed even if `cdk diff` shows resource DELETIONS (default: refuse). |
+| `--allow-deletions` | Proceed even if `cdk diff` shows resource DELETIONS (default: refuse). Does not lift the mode parameter gate below. |
+| `--allow-replacements` | Proceed even if `cdk diff` shows hard resource REPLACEMENTS (default: refuse; Lambda layer and version replacements are not gated). |
+| `--allow-unsnapshotted-mode-parameters` | Proceed although the diff deletes a governance or authz mode parameter whose value `deploy.sh` could not read beforehand (default: refuse). See [Mode parameter snapshot](#7-mode-parameter-snapshot). |
+| `--allow-unbounded-roles` | Deploy the gateway and arbiter stacks although a minted role lacks its permissions boundary (default: refuse). See [Permissions boundary preflight](#8-permissions-boundary-preflight). |
+| `--allow-untracked` | Proceed even if non-ignored untracked files exist (default: refuse). |
 | `--allow-dirty` | Proceed even if the working tree is dirty (default: refuse). |
 | `--admin-email <addr>` | Admin email for initial user (overrides `ADMIN_EMAIL` env var) |
 | `--help` | Show help message |
@@ -261,7 +265,7 @@ Everything else is allowed. Each rule publishes CloudWatch metrics named `citade
 
 **Prerequisites**
 
-- Bootstrap us-east-1 once per account, even if you deploy elsewhere: `cdk bootstrap aws://ACCOUNT-ID/us-east-1 --profile your-profile`. The edge stack and the cross-region export both use CDK assets.
+- Bootstrap us-east-1 once per account, even if you deploy elsewhere: `cdk bootstrap aws://ACCOUNT-ID/us-east-1 --profile your-profile`. The edge stack and the cross-region export both use CDK assets. `deploy.sh` checks this before any build (see [CDK bootstrap preflight](#9-cdk-bootstrap-preflight)) and prints the exact `npx cdk bootstrap aws://<account>/us-east-1` command when it is missing, instead of failing after the backend stacks have deployed.
 - The deploying role needs the WAF logging permissions `logs:CreateLogDelivery`, `logs:PutResourcePolicy` and `logs:DescribeResourcePolicies` in addition to `wafv2:*`. AWS WAF creates the log delivery resource policy itself. CloudWatch Logs allows 10 resource policies per region, so an account near that limit fails the first deploy here.
 
 **Deploy order.** `deploy.sh` deploys the edge stack immediately before the frontend stack (`--all` and `--frontend-only`), skips the frontend when the edge stack fails, and checks the edge stack's status in us-east-1 (not `CDK_DEFAULT_REGION`). `--backend-only` does not touch it. Tear down in the reverse order: delete the frontend stack first. CloudFormation does not stop you deleting the edge stack first, but the distribution would then point at a deleted web ACL and the next frontend update would fail.
@@ -393,10 +397,12 @@ stack outputs. The rest comes from the environment: `SMOKE_USERNAME`,
 `SMOKE_ECHO_WORKFLOW_ID` and `SMOKE_TOOL_ID` (see
 `backend/scripts/smoke/README.md`). When any of them is unset, `dev` and `test`
 skip the smoke with a warning; every other environment fails the run, and
-`--no-verify` is the explicit opt-out.
+`--no-verify` is the explicit opt-out. `SMOKE_TOOL_ID` is optional: `deploy.sh`
+defaults it to `smoke-echo-tool`, the id the seeder registers, so only the user
+and project fixtures are operator-supplied.
 
 The smoke echo tool is seeded in every environment, `prod` included, as the
-registry record `smoke-echo-tool` (set `SMOKE_TOOL_ID=smoke-echo-tool`).
+registry record `smoke-echo-tool`.
 <a id="smoke-fixture-approval"></a>**Smoke fixture approval.** In an
 environment whose registry has no auto-approval the record lands
 `PENDING_APPROVAL`; an admin approves it once per environment on the
@@ -406,6 +412,68 @@ seeder adopts or updates only a record carrying its marker
 (`citadelFixture=smoke-echo-tool`); a same-named record without it is left
 untouched, so rename or delete that record first. The smoke user should be a
 dedicated user with access only to the smoke project (no customer data).
+
+### 7. Mode parameter snapshot
+
+Four SSM parameters hold an enforcement mode that an operator sets:
+`/citadel/governance/enforce/<env>`, `/citadel/governance/effective_at/<env>`,
+`/citadel/authz/live-membership/<env>` and `/citadel/authz/role-gate/<env>`.
+The first deploy that moves one of them to a create-only seed deletes its
+CloudFormation-managed copy ([RUNBOOKS.md](RUNBOOKS.md#mode-parameters-after-deploy)),
+and `effective_at` holds a timestamp nobody can guess. So before the diff,
+in `--all` and `--backend-only` runs and in a single-stack run of the backend or
+governance stack, `deploy.sh`:
+
+- reads the four parameters (`ssm:GetParameter`, read-only; each ends `present`,
+  `absent` or `error`), writes them to `deployment-mode-parameters.json`
+  (gitignored by the `deployment-*.json` rule, uploaded by `deploy.yml` and
+  `rollback.yml`, and named in the manifest as `mode_parameters_snapshot`), and
+  prints one ready-to-run restore command per present parameter, for example
+  `aws ssm put-parameter --name /citadel/governance/enforce/<env> --type String --value 'strict' --overwrite --region <region>`;
+- uses the recorded value in the post-deploy warning when a parameter is
+  missing afterwards;
+- refuses the deploy when the `cdk diff` deletes one of the four parameters and
+  its snapshot ended in `error` (not `absent`), because the value would be lost.
+  `--allow-deletions` does not lift this refusal; `--allow-unsnapshotted-mode-parameters`
+  does, once you have recorded the value yourself. A snapshot error for a
+  parameter the diff leaves alone is only a warning.
+
+`deploy.sh` never writes a mode parameter. The values are not secrets.
+
+### 8. Permissions boundary preflight
+
+The gateway stack (publish handler) and the arbiter stack (credential vender,
+worker wrapper) hold the role-minting grants, which only work on roles that carry
+their family permissions boundary
+([POLICY_MANAGER.md](POLICY_MANAGER.md#rolling-out-the-boundaries)). Right after
+the backend stack (it creates the boundary policies), `--all` and
+`--backend-only` runs `npm run boundaries:check --prefix backend`, and a
+single-stack deploy of the arbiter or gateway stack runs it first. The check
+lists the `citadel-agent-*`, `citadel-ds-*` and `citadel-int-*` roles read-only
+(`iam:ListRoles`, `iam:GetRole`, `iam:GetPolicy`) and ends:
+
+| Exit | Meaning | `deploy.sh` |
+|------|---------|-------------|
+| 0 | every minted role carries its family boundary | continues; the stack order is unchanged |
+| 1 | a role lacks its boundary, or an error or conflict | skips the gateway and arbiter stacks (and what depends on the arbiter), fails the run and prints the attach command (`--dry-run`, then `--apply`) |
+| 3 | the boundary policies do not exist yet (first rollout) | same, with the hint to deploy `citadel-backend-<env>` first |
+| other, or no `npm` | the check could not run | fails closed, same as exit 1 |
+
+`--allow-unbounded-roles` turns the refusal into a warning. Stacks that mint no
+roles (projects, registry, services, governance) still deploy.
+
+### 9. CDK bootstrap preflight
+
+Before any build, `deploy.sh` reads `/cdk-bootstrap/<qualifier>/version` (the
+parameter the CDK CLI reads) in `CDK_DEFAULT_REGION` and, when the edge stack is
+in scope (`--all`, `--frontend-only`, or a single edge or frontend stack), in
+us-east-1. The qualifier is `@aws-cdk/core:bootstrapQualifier` from
+`backend/cdk.json` when set (today it is not), else `hnb659fds`. A missing
+parameter stops the run with the exact `npx cdk bootstrap aws://<account>/<region>`
+command; an `AccessDenied`, expired credentials or a region error fails closed
+and names the cause. The check is read-only and also runs under `--dry-run`.
+`deploy.sh` never bootstraps for you: `cdk bootstrap` creates IAM roles, a bucket
+and a repository.
 
 ### Deploy pipelines
 
@@ -418,11 +486,18 @@ environment you chose, on an arm64 runner. Configure required reviewers on the
 `staging` and `prod` GitHub environments: that is the approval step, and the
 `deploy.sh` deletion and replacement gates then review the diff. `rollback.yml`
 runs the split gates on the ref it redeploys and takes `allow_deletions` and
-`allow_replacements` inputs (default false). `deploy.sh` passes
+`allow_replacements` inputs (default false). `deploy.yml` takes the same two
+inputs plus `no_verify` (skip the post-deploy smoke), all default false, and
+turns each into the matching `deploy.sh` flag; `--no-verify` reaches `deploy.sh`
+only through that gated input. A diff that deletes the governance or authz mode
+parameters (the create-only seed migration) needs `allow_deletions`; read the
+snapshot in `deployment-mode-parameters.json` first. `deploy.sh` passes
 `--require-approval never` to `cdk deploy` because cdk's own broadening prompt
 cannot be answered in a pipeline; the approval and diff gates above replace it.
 The deploy role needs `ssm:PutParameter` for the API-key pepper, and the runner
-needs Docker.
+needs Docker. The preflights add read-only permissions: `ssm:GetParameter` on
+the four mode parameters and on `/cdk-bootstrap/*/version` in the home region and
+in us-east-1, and `iam:ListRoles`, `iam:GetRole` and `iam:GetPolicy`.
 
 ### RETAIN on data-bearing resources — the tradeoff, and recovery
 
@@ -693,6 +768,19 @@ aws cloudformation describe-stacks \
   --query 'Stacks[0].Outputs[?OutputKey==`AdminPasswordSecretArn`].OutputValue' \
   --output text
 ```
+
+#### After the first sign-in, tombstone the spent value
+
+The stored password is only a temporary one. Once the admin has signed in and set a new password, it is spent, but it stays readable in Secrets Manager. Overwrite it with a tombstone:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id citadel/admin-password-<env> \
+  --secret-string '{"email":"<admin email>","password":"SPENT-<ISO date>"}' \
+  --region <region>
+```
+
+Overwrite the value instead of deleting the secret. CloudFormation manages the secret, so deleting it drifts the stack from its template, and the seed custom resource reads the secret when it creates the admin user. The tombstone keeps the secret in place and removes the usable credential. The step is manual and the cdk-nag SMG4 suppression for `AdminPasswordSecret` in `backend/bin/app.ts` cites it.
 
 ### 3. Access Application
 
@@ -982,8 +1070,8 @@ What the cdk-nag suppressions for the edge hide, what was done, and what remains
 | CFR7: legacy OAI | **Closed** | The origin uses Origin Access Control; the bucket policy grants `s3:GetObject` to `cloudfront.amazonaws.com` for this distribution's ARN only. |
 | CFR1: no geo restriction | Open, review by 2027-03-31 | The allowed countries differ per deployment, so no list can be set in code. Set `geoRestriction` on the distribution if your deployment has one. |
 | CFR4: default certificate pins TLSv1 | Open, review by 2027-03-31 | Needs an ACM certificate and a custom domain (CIT-327). `minimumProtocolVersion` is already `TLSv1.2_2021`, so a custom certificate takes effect when attached. |
-| SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. |
-| SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. Rotation means rotating the client secret and its consumers together; no rotation Lambda for that exists. |
+| SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. The operator tombstones the spent value after first sign-in (see [Retrieve Admin Password](#2-retrieve-admin-password)). |
+| SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. The Confluence path that reads it is Disabled (stack output `ConfluenceIntegrationStatus`). Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. |
 | COG8: Cognito threat protection | Open, review by 2027-03-31 | Needs `FeaturePlan.PLUS` (per-MAU cost); the pools stay on `ESSENTIALS`. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. Revisit before enabling external sign-up. |
 | IAM5 `Resource::*` (account-scoped actions) | Open, review by 2027-03-31 | Actions such as `sts:GetCallerIdentity` have no resource-level support. Each path was reviewed individually. |
 | IAM5 KMS wildcards on the escalation topic | Open, review by 2027-03-31 | `Topic.grantPublish()` on a KMS-encrypted topic attaches `kms:GenerateDataKey*` and `kms:ReEncrypt*`; the resource is the topic key only. |

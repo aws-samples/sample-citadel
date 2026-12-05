@@ -96,4 +96,28 @@ describe("BackendStack: integration resolver gateway id read (CIT-475)", () => {
     );
     expect(grants).toBe(true);
   });
+
+  // CIT-600: compensation and the Confluence target re-sync.
+  test("can move a secret's AWSCURRENT label back, on integration secrets only", () => {
+    const grants = statements("integration-resolver.handler").filter(
+      (st) =>
+        st.Effect === "Allow" &&
+        actionsOf(st).includes("secretsmanager:UpdateSecretVersionStage"),
+    );
+    expect(grants).toHaveLength(1);
+    expect(JSON.stringify(grants[0].Resource)).toContain(
+      "secret:/citadel/integrations/*",
+    );
+  });
+
+  test("can read the Confluence OpenAPI schema from the schemas bucket", () => {
+    const grants = statements("integration-resolver.handler").filter(
+      (st) => st.Effect === "Allow" && actionsOf(st).includes("s3:GetObject"),
+    );
+    expect(grants).toHaveLength(1);
+    expect(actionsOf(grants[0])).toEqual(["s3:GetObject"]);
+    expect(grants[0].Resource).toBe(
+      `arn:aws:s3:::citadel-schemas-test-${account}-${region}/*`,
+    );
+  });
 });

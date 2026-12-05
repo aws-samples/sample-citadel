@@ -151,6 +151,25 @@ export class ServicesStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ServicesStackProps) {
     super(scope, id, props);
 
+    // CIT-618: a model id whose inference-profile prefix does not match this
+    // stack's region is not invokable here. Warn at synth, never throw: the
+    // value may be a deliberate override.
+    const regionPrefix = crossRegionPrefix(this.region);
+    for (const variable of ["AGENT_MODEL", "EXTRACTION_MODEL"]) {
+      const value = process.env[variable];
+      if (!value) continue;
+      const modelPrefix = value.split(".")[0];
+      if (modelPrefix !== regionPrefix) {
+        cdk.Annotations.of(this).addWarningV2(
+          "citadel:agent-model-region-prefix",
+          `${variable} "${value}" has inference-profile prefix "${modelPrefix}" ` +
+            `but region ${this.region} resolves to prefix "${regionPrefix}". ` +
+            `Unset ${variable} to use the region-derived default, or set a ` +
+            `model id that starts with "${regionPrefix}.".`,
+        );
+      }
+    }
+
     const registryId = ssm.StringParameter.valueForStringParameter(
       this,
       `/citadel/${props.environment}/registry/id`,

@@ -53,7 +53,7 @@ fixtures from its own environment:
 | `SMOKE_USERNAME`, `SMOKE_PASSWORD` | same names |
 | `SMOKE_PROJECT_ID` | `PROJECT_ID` |
 | `SMOKE_ECHO_WORKFLOW_ID` | `ECHO_WORKFLOW_ID` |
-| `SMOKE_TOOL_ID` | same name |
+| `SMOKE_TOOL_ID` (optional, default `smoke-echo-tool`) | same name |
 
 A failing check fails the deploy run (exit 1), and the report is kept in
 `deployment-smoke-report.json` at the repo root. In `dev` and `test` the smoke is

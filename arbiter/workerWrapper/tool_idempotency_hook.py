@@ -664,6 +664,9 @@ class ComposedToolHook:
         self._governance = governance
         self._idempotency = idempotency
         self._breaker = breaker
+        # Number of BeforeToolCallEvents this hook handled; the agent_runner
+        # post-run backstop (CIT-605) reads it to detect a hook that never fired.
+        self.invocations = 0
 
     @property
     def governance(self) -> Any | None:  # pragma: no cover — accessor
@@ -684,6 +687,7 @@ class ComposedToolHook:
         registry.add_callback(BeforeToolCallEvent, self._on_before_tool_call)
 
     def _on_before_tool_call(self, event: Any) -> None:
+        self.invocations += 1
         # LEGACY path (no breaker configured): byte-identical to the pre-breaker
         # behaviour — governance.evaluate() (deny-list THEN approval) then
         # idempotency. Preserves the finding-027c4a89 / c947aa77 invariants and

@@ -227,12 +227,67 @@ describe("validateImportDescriptor: BEDROCK_AGENT invoke identity", () => {
 describe("validateImportDescriptor: protocols outside the rule", () => {
   it.each(["HTTP_ENDPOINT", "MCP"])("does not apply the rules to %s", (p) => {
     const r = validateImportDescriptor(
-      descriptor({ protocol: p, target: "https://agent.example.com/invoke" }),
+      descriptor({
+        protocol: p,
+        target: "https://agent.example.com/invoke",
+        auth: { mode: "NONE" },
+      }),
       asArchitect,
     );
     expect(r.valid).toBe(true);
     expect(r.platformTargetApproved).toBeFalsy();
   });
+});
+
+describe("validateImportDescriptor: HTTP_ENDPOINT SIGV4 needs an invoke role (CIT-608)", () => {
+  const http = (invocation: Record<string, unknown> = {}, top = {}) =>
+    descriptor(
+      {
+        protocol: "HTTP_ENDPOINT",
+        target: "https://agent.example.com/invoke",
+        auth: { mode: "SIGV4" },
+        ...invocation,
+      },
+      top,
+    );
+
+  it.each([
+    ["an architect", asArchitect],
+    ["an admin", asAdmin],
+  ])("refuses a roleless SIGV4 target for %s", (_label, caller) => {
+    const r = validateImportDescriptor(http(), caller);
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/SIGV4.*invoke role/);
+  });
+
+  it("refuses a roleless SIGV4 target whatever the caller's identity rules say", () => {
+    const r = validateImportDescriptor(http({ roleArn: "  " }), asAdmin);
+    expect(r.valid).toBe(false);
+  });
+
+  it("accepts SIGV4 with a role on the invocation block", () => {
+    const r = validateImportDescriptor(
+      http({ roleArn: roleArn(CUSTOMER) }),
+      asArchitect,
+    );
+    expect(r.valid).toBe(true);
+  });
+
+  it("accepts SIGV4 with the flat invocationRoleArn", () => {
+    const r = validateImportDescriptor(
+      http({}, { invocationRoleArn: roleArn(PLATFORM) }),
+      asArchitect,
+    );
+    expect(r.valid).toBe(true);
+  });
+
+  it.each(["NONE", "API_KEY", "BEARER"])(
+    "leaves %s auth without a role unaffected",
+    (mode) => {
+      const r = validateImportDescriptor(http({ auth: { mode } }), asArchitect);
+      expect(r.valid).toBe(true);
+    },
+  );
 });
 
 describe("validateImportDescriptor: client-supplied approval marker", () => {

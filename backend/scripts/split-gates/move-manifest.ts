@@ -1942,6 +1942,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "NONE data source and resolver live in CitadelProjectsStack (a rail 1 " +
       "backend-template addition is therefore not involved).",
   },
+  {
+    logicalId: "Mutation.reconcileIntegration",
+    justification:
+      "CIT-600: see ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiReconcileIntegrationResolverF948F31B.",
+  },
 ];
 
 /**
@@ -2536,6 +2542,13 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "CIT-557: permissions boundary for citadel-int-* roles (secret, " +
       "parameter, gateway-target and lambda reads; denies " +
       "iam/organizations/account/sts).",
+  },
+  {
+    logicalId: "AgenticAIApiReconcileIntegrationResolverF948F31B",
+    justification:
+      "CIT-600: Mutation.reconcileIntegration resolver on the existing " +
+      "IntegrationLambdaDataSource (integration-resolver.ts), which already " +
+      "lives in BackendStack alongside its updateIntegration sibling.",
   },
 ];
 

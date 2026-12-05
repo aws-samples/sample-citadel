@@ -14,6 +14,13 @@ jest.mock('../../services/workflowApiService', () => ({
 import { renderHook, act } from '@testing-library/react';
 import { useWorkflowPersistence } from '../useWorkflowPersistence';
 import { workflowApiService } from '../../services/workflowApiService';
+import { workflowOfflineStorageKey } from '../../utils/userScopedStorage';
+
+// Signed-in user handed to the hook (OrganizationContext currentUser in the app).
+function asUser(userId: string, organization: string | undefined = 'org-1') {
+  return { userId, organization };
+}
+const USER_A = { userId: 'sub-a', organization: 'org-1' };
 
 describe('useWorkflowPersistence', () => {
   beforeEach(() => {
@@ -31,7 +38,7 @@ describe('useWorkflowPersistence', () => {
       const mockWorkflow = { workflowId: 'wf-1', name: 'Test', version: 1 };
       (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue(mockWorkflow);
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       // Wait for the useEffect load to complete
       await act(async () => {
@@ -60,7 +67,7 @@ describe('useWorkflowPersistence', () => {
       (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue(mockWorkflow);
       (workflowApiService.updateWorkflow as jest.Mock).mockResolvedValue(mockUpdated);
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       await act(async () => {
         await Promise.resolve();
@@ -99,7 +106,7 @@ describe('useWorkflowPersistence', () => {
         new Error('Conflict: workflow was modified concurrently. Please retry.')
       );
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       await act(async () => {
         await Promise.resolve();
@@ -130,7 +137,7 @@ describe('useWorkflowPersistence', () => {
         new Error('Network error')
       );
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       await act(async () => {
         await Promise.resolve();
@@ -147,7 +154,7 @@ describe('useWorkflowPersistence', () => {
         await Promise.resolve();
       });
 
-      const stored = localStorage.getItem('workflow-wf-1');
+      const stored = localStorage.getItem(workflowOfflineStorageKey(USER_A, 'wf-1'));
       expect(stored).not.toBeNull();
       expect(JSON.parse(stored!)).toEqual(saveData);
     });
@@ -162,7 +169,7 @@ describe('useWorkflowPersistence', () => {
         .mockRejectedValueOnce(new Error('Network error'))
         .mockResolvedValueOnce(mockUpdated);
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       await act(async () => {
         await Promise.resolve();
@@ -181,7 +188,7 @@ describe('useWorkflowPersistence', () => {
       });
 
       // Verify it was stored in localStorage
-      expect(localStorage.getItem('workflow-wf-1')).not.toBeNull();
+      expect(localStorage.getItem(workflowOfflineStorageKey(USER_A, 'wf-1'))).not.toBeNull();
 
       // Simulate coming back online
       await act(async () => {
@@ -193,7 +200,85 @@ describe('useWorkflowPersistence', () => {
       // Should have retried the save
       expect(workflowApiService.updateWorkflow).toHaveBeenCalledTimes(2);
       // localStorage should be cleared after successful retry
+      expect(localStorage.getItem(workflowOfflineStorageKey(USER_A, 'wf-1'))).toBeNull();
+    });
+  });
+
+  describe('draft isolation (CIT-602)', () => {
+    const park = async (user: ReturnType<typeof asUser>) => {
+      (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue({ workflowId: 'wf-1', version: 1 });
+      (workflowApiService.updateWorkflow as jest.Mock).mockRejectedValueOnce(new Error('Network error'));
+      const hook = renderHook(() => useWorkflowPersistence('wf-1', undefined, user));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      act(() => {
+        hook.result.current.save({ workflowId: 'wf-1', name: 'A draft', version: 1 });
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(3000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      hook.unmount();
+    };
+
+    it('stores the draft under a key scoped to the signed-in user and organisation', async () => {
+      await park(asUser('sub-a'));
+
+      expect(localStorage.getItem(workflowOfflineStorageKey(USER_A, 'wf-1'))).not.toBeNull();
       expect(localStorage.getItem('workflow-wf-1')).toBeNull();
+    });
+
+    it('does not let a different user replay or remove another user\'s draft', async () => {
+      await park(asUser('sub-a'));
+      (workflowApiService.updateWorkflow as jest.Mock).mockClear();
+      (workflowApiService.updateWorkflow as jest.Mock).mockResolvedValue({ workflowId: 'wf-1', version: 2 });
+
+      const other = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-b')));
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(workflowApiService.updateWorkflow).not.toHaveBeenCalled();
+      expect(localStorage.getItem(workflowOfflineStorageKey(USER_A, 'wf-1'))).not.toBeNull();
+      other.unmount();
+    });
+
+    it('does not let a user in another organisation replay the draft', async () => {
+      await park(asUser('sub-a', 'org-1'));
+      (workflowApiService.updateWorkflow as jest.Mock).mockClear();
+
+      const other = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a', 'org-2')));
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+        await Promise.resolve();
+      });
+
+      expect(workflowApiService.updateWorkflow).not.toHaveBeenCalled();
+      other.unmount();
+    });
+
+    it('parks no draft when no user is signed in', async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      (workflowApiService.getWorkflow as jest.Mock).mockResolvedValue({ workflowId: 'wf-1', version: 1 });
+      (workflowApiService.updateWorkflow as jest.Mock).mockRejectedValue(new Error('Network error'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      act(() => {
+        result.current.save({ workflowId: 'wf-1', name: 'Anon', version: 1 });
+      });
+      await act(async () => {
+        jest.advanceTimersByTime(3000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(localStorage.length).toBe(0);
     });
   });
 
@@ -270,7 +355,7 @@ describe('useWorkflowPersistence', () => {
         .mockResolvedValueOnce({ workflowId: 'wf-1', name: 'First', version: 2 })
         .mockResolvedValueOnce({ workflowId: 'wf-1', name: 'Second', version: 3 });
 
-      const { result } = renderHook(() => useWorkflowPersistence('wf-1'));
+      const { result } = renderHook(() => useWorkflowPersistence('wf-1', undefined, asUser('sub-a')));
 
       await act(async () => {
         await Promise.resolve();

@@ -1881,6 +1881,9 @@ export class BackendStack extends cdk.Stack {
         actions: [
           "secretsmanager:CreateSecret",
           "secretsmanager:UpdateSecret",
+          // CIT-600: a failed update moves AWSCURRENT back to the version
+          // it captured before writing.
+          "secretsmanager:UpdateSecretVersionStage",
           "secretsmanager:DeleteSecret",
           "secretsmanager:GetSecretValue",
           "secretsmanager:TagResource",
@@ -1916,6 +1919,19 @@ export class BackendStack extends cdk.Stack {
         actions: ["ssm:GetParameter"],
         resources: [
           `arn:aws:ssm:${this.region}:${this.account}:parameter${gatewayIdParamName}`,
+        ],
+      }),
+    );
+
+    // CIT-600: a Confluence endpoint change re-syncs the Confluence gateway
+    // target, an OpenAPI target whose schema sits in the schemas bucket. The
+    // registration handler holds the same read for its create call.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:GetObject"],
+        resources: [
+          `arn:aws:s3:::citadel-schemas-${props.environment}-${this.account}-${this.region}/*`,
         ],
       }),
     );
@@ -3579,6 +3595,13 @@ export class BackendStack extends cdk.Stack {
         responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
       },
     );
+
+    integrationLambdaDataSource.createResolver("ReconcileIntegrationResolver", {
+      typeName: "Mutation",
+      fieldName: "reconcileIntegration",
+      requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+      responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+    });
 
     // NOTE: assessmentCompletionResolverFunction, assessmentProgressResolverFunction,
     // designProgressResolverFunction, and generateReportUrlFunction (+ their

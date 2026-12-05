@@ -55,6 +55,7 @@ Telemetry
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
+- [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
 
 Procedures
@@ -632,6 +633,29 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 
 **Escalation.** Record the top error types, the fields, and the caller identity if identifiable. The platform on-call engineer triages; the backend service owner decides on rollback; the security architect reviews any cross-tenant access attempts.
 
+<a id="citadel-provisioner-role-sweeper"></a>
+## citadel-provisioner-role-sweeper
+
+**Symptom.** The sum of `Citadel/Reconciler ProvisionerRoleSweepErrors` (dimension `Environment`) was 1 or more in a 1 hour period. The scheduled `ProvisionerRoleSweeperFunction` (hourly) removes orphaned transient provisioner roles `citadel-ds-prov-<dataStoreId>`: roles that `createDataStore` created to provision a resource and failed to delete (see [POLICY_MANAGER.md](POLICY_MANAGER.md#transient-provisioner-role)). The metric counts a role it could not delete and a run that could not list roles. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-telemetry-async-dlq` (see [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)). The same run publishes `ProvisionerRolesSwept`, the number of roles it deleted; a value above 0 means a `finally` delete failed or a resolver invocation died since the last run, which is worth a look even when the alarm is OK.
+
+**First checks.**
+
+1. Open the log group of `ProvisionerRoleSweeperFunction` and read the last `summary:` line. It carries `scanned`, `eligible`, `swept`, `skippedUntagged` and `errors`.
+2. Find the failures: filter for `failed to sweep`. Each line names the role and the IAM error.
+3. Find roles the sweeper skipped: filter for `skipping`. A `citadel-ds-prov-*` role without the `citadel:transient` tag is never deleted by the sweeper; it was not created by the current `createDataStore`.
+4. In IAM, list roles named `citadel-ds-prov-` and compare their creation dates with the log.
+
+**Likely causes.**
+
+- `AccessDenied`: the function role lost a grant on `arn:aws:iam::<account>:role/citadel-ds-prov-*`, or a permissions boundary or SCP now blocks `iam:DeleteRole`, `iam:DeleteRolePolicy` or `iam:DetachRolePolicy`.
+- `DeleteConflict`: the role still has an instance profile or a policy the sweeper does not remove. The sweeper removes inline policies and detaches managed policies only.
+- `Throttling`: IAM rate limits. The next hourly run retries.
+- Repeated `swept` above 0: `createDataStore` keeps failing between creating the provisioner role and its `finally`. Check the `DataStoreResolverFunction` logs for `failed to delete provisioner role` and for timeouts.
+
+**Remediation.** Fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. A role the sweeper cannot remove can be deleted by hand once its policies are gone: confirm it is older than 2 hours and no `createDataStore` for its data store id is running, delete its inline policy and detach managed ones, then delete the role. To stop deletions while investigating, set `PROVISIONER_SWEEP_DRY_RUN` to `true` on the function; the run then logs `would sweep` for each role and deletes nothing. `PROVISIONER_SWEEP_MAX_ROLES` (default 25) caps the roles deleted per run; a backlog larger than the cap clears over several runs, oldest first.
+
+**Escalation.** Record the role names and the IAM error. The platform on-call engineer owns the IAM grant and the resolver failure. A `citadel-ds-prov-*` role whose trust policy names a principal other than the datastore resolver role goes to the security owner.
+
 <a id="citadel-governance-notifier-outcome-write-failure"></a>
 ## citadel-governance-notifier-outcome-write-failure
 
@@ -957,7 +981,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 1. Open the composite in the CloudWatch console. Its alarm rule lists the members; the ones in ALARM are the cause.
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
-   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler).
+   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
    - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved).
 
@@ -1020,7 +1044,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 
 **Steps.**
 
-1. Before the deploy, record the three values:
+1. Before the deploy, `deploy.sh` records the four mode parameters for you: it writes them to `deployment-mode-parameters.json` and prints a `put-parameter` command with the real value for each (see [Mode parameter snapshot](DEPLOYMENT.md#7-mode-parameter-snapshot)). If a parameter cannot be read and the diff deletes it, the deploy refuses. Without `deploy.sh`, or as a manual fallback, record the three values yourself:
 
    ```bash
    for p in governance/enforce governance/effective_at authz/live-membership; do
@@ -1028,7 +1052,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
    done
    ```
 
-2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing. It never writes one.
+2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing, using the recorded value when the snapshot holds one. It never writes one. The deploy pipeline needs `allow_deletions` for this migration, because the diff shows the old parameters as deletions.
 3. For each missing parameter, write back the recorded value, for example `aws ssm put-parameter --name /citadel/governance/enforce/<ENVIRONMENT> --type String --value <recorded> --region <region>`. `enforce` accepts only `permissive`, `shadow` or `strict`. `effective_at` takes the recorded ISO-8601 timestamp, or `__EMPTY__` if it was empty. Warm containers re-read within 5 minutes (governance flag: 60 seconds).
 4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it every project is grandfathered.
 

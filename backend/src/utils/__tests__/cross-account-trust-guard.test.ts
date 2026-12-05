@@ -278,6 +278,119 @@ describe("evaluateTrustPolicy", () => {
   });
 });
 
+describe("evaluateTrustPolicy action matching (CIT-609)", () => {
+  // A trust statement for the platform hop role with NO ExternalId condition:
+  // when the action grants sts:AssumeRole the guard must flag it.
+  function noCondition(action: Record<string, unknown>) {
+    return evalPolicy(
+      policy({
+        Effect: "Allow",
+        Principal: { AWS: HOP_ROLE },
+        ...action,
+      }),
+    );
+  }
+
+  it.each([
+    "sts:AssumeRole",
+    "sts:*",
+    "*",
+    "sts:Assume*",
+    "sts:AssumeRole*",
+    "sts:Assume*Role",
+    "sts:AssumeR*",
+    "sts:*Role",
+    "sts:as*",
+    "sts:?ssumeRole",
+    "STS:ASSUMEROLE",
+    "sts:AssumeRol?",
+    "s*:AssumeRole",
+  ])("treats Action %s as granting sts:AssumeRole", (action) => {
+    expect(noCondition({ Action: action })).toEqual([
+      "no-externalid-condition",
+    ]);
+  });
+
+  it("accepts Action as an array and matches any element", () => {
+    expect(
+      noCondition({ Action: ["s3:GetObject", "sts:AssumeRole*"] }),
+    ).toEqual(["no-externalid-condition"]);
+  });
+
+  it.each([
+    "sts:AssumeRoleWithSAML",
+    "sts:AssumeRoleWithWebIdentity",
+    "iam:*",
+    "s3:*",
+    "sts:GetCallerIdentity",
+    "sts:TagSession",
+    "sts:?",
+    "",
+  ])("does not treat Action %j as granting sts:AssumeRole", (action) => {
+    expect(noCondition({ Action: action })).toEqual([]);
+  });
+
+  it("does not treat Deny statements as grants", () => {
+    expect(
+      evalPolicy(
+        policy({
+          Effect: "Deny",
+          Principal: { AWS: HOP_ROLE },
+          Action: "sts:*",
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("treats NotAction that does not name sts:AssumeRole as a grant", () => {
+    expect(noCondition({ NotAction: "s3:*" })).toEqual([
+      "no-externalid-condition",
+    ]);
+    expect(
+      noCondition({ NotAction: ["iam:*", "sts:AssumeRoleWithSAML"] }),
+    ).toEqual(["no-externalid-condition"]);
+  });
+
+  it.each([
+    ["exact", ["sts:AssumeRole"]],
+    ["wildcard", ["sts:Assume*"]],
+    ["match-all", ["*"]],
+    ["mixed case", ["STS:assumerole"]],
+  ])(
+    "does not treat NotAction (%s) naming sts:AssumeRole as a grant",
+    (_n, na) => {
+      expect(noCondition({ NotAction: na })).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["a long star run", "*".repeat(2000) + "x"],
+    ["alternating star and question mark", "*?".repeat(500) + "*x"],
+    ["star-prefixed repeats", "*s".repeat(500) + "*z"],
+  ])(
+    "evaluates a hostile non-matching pattern (%s) quickly with no grant",
+    (_n, action) => {
+      const start = Date.now();
+      const result = noCondition({ Action: action });
+      expect(Date.now() - start).toBeLessThan(100);
+      expect(result).toEqual([]);
+    },
+  );
+
+  it("still passes a wildcard action that carries the ExternalId condition", () => {
+    expect(
+      evalPolicy(
+        policy({
+          Effect: "Allow",
+          Principal: { AWS: HOP_ROLE },
+          Action: "sts:AssumeRole*",
+          Condition: { StringEquals: { "sts:ExternalId": EXT } },
+        }),
+      ),
+    ).toEqual([]);
+  });
+});
+
 describe("normalizeAccountIds", () => {
   it("keeps 12-digit ids, dedupes and sorts", () => {
     expect(

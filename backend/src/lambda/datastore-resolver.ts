@@ -49,6 +49,7 @@ import {
 } from "../utils/external-id";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
 import { parseProvisioningTags } from "../utils/tag-policy";
+import { provisionerRoleTags } from "../utils/provisioner-role";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { assertWriteAllowed, type WriteAction } from "../utils/write-gate";
 
@@ -1088,7 +1089,13 @@ async function createDataStore(
             undefined,
             [],
             undefined,
-            { orgId: callerOrgId, agentId: dataStoreId, tags },
+            {
+              orgId: callerOrgId,
+              agentId: dataStoreId,
+              // citadel:transient lets the orphan sweeper tell this role
+              // from any other citadel-ds-prov-* name (CIT-602).
+              tags: provisionerRoleTags(tags),
+            },
           );
           provisionScopedCredentials = await policyManager.assumeScopedRole(
             provisionerId,

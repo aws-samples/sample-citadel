@@ -14,7 +14,8 @@
  *    returning the sanitized record (finding ca76d041, CRE item 3).
  *  - rowGate (assertRowOrg fetch-then-verify in the delegate):
  *    updateIntegration / deleteIntegration / testIntegration /
- *    connectIntegration / disconnectIntegration — the delegate
+ *    connectIntegration / disconnectIntegration / reconcileIntegration —
+ *    the delegate
  *    reconciles the fetched row's org BEFORE any direct side-effect call
  *    (finding ca76d041). Bite: source-position ordering vs the first
  *    dynamodb.send / secretsManager.send / eventBridge.send / ssm.send.
@@ -63,6 +64,7 @@ const ROW_GATED_OPS: Record<string, { fn: string }> = {
   testIntegration: { fn: "testIntegration" },
   connectIntegration: { fn: "connectIntegration" },
   disconnectIntegration: { fn: "disconnectIntegration" },
+  reconcileIntegration: { fn: "reconcileIntegration" },
 };
 
 const REJECT_NOT_COERCE_OPS: Record<string, { fn: string }> = {
