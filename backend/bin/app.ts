@@ -40,6 +40,7 @@ import {
   shouldWarnOnPlaceholder,
 } from "../lib/frontend-origin";
 import { resolveAlarmDeliveryConfig } from "../lib/alarm-delivery";
+import { resolveHostUrl } from "../lib/host-url";
 import {
   applyGitProvenanceTags,
   resolveGitProvenance,
@@ -68,6 +69,10 @@ if (process.env.CITADEL_SKIP_BUNDLING && environment !== "test") {
       "Unset CITADEL_SKIP_BUNDLING or set ENVIRONMENT=test.",
   );
 }
+
+// HOST_URL: undefined when unset (the frontend stack then derives the
+// CloudFront domain); a placeholder value fails the synth here (CIT-618).
+const hostUrl = resolveHostUrl();
 
 const env = {
   account: process.env.CDK_DEFAULT_ACCOUNT,
@@ -277,7 +282,7 @@ const governanceStack = new GovernanceStack(
     // message body. HOST_URL doubles as the governance UI base URL; absent
     // ⇒ the notifier degrades to a plain-text "not configured" note rather
     // than a broken link (never a hard failure).
-    governanceUiBaseUrl: process.env.HOST_URL,
+    governanceUiBaseUrl: hostUrl,
   },
 );
 
@@ -542,6 +547,8 @@ const frontendStack = new FrontendStack(
     // instantiated above, so this is a straightforward same-app
     // export/import — no circular dependency.
     costApiUrl: telemetryStack.costApiUrl,
+    // CIT-618: validated HOST_URL; undefined keeps the CloudFront fallback.
+    hostUrl,
   },
 );
 frontendStack.addStackDependency(telemetryStack);
