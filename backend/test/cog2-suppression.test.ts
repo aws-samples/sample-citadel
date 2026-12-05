@@ -103,7 +103,7 @@ function applyBackendStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Bootstrap/admin secret. Automatic rotation requires a dedicated rotation Lambda. Tracked: AAF-NAG-SMG4-rotation.",
+          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. The operator overwrites the spent value with a tombstone after first sign-in (docs/DEPLOYMENT.md, After the first sign-in, tombstone the spent value). Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -114,7 +114,7 @@ function applyBackendStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-COG8",
         reason:
-          "FeaturePlan.PLUS has material per-MAU cost. Platform is internal; ESSENTIALS sufficient. Revisit if exposed externally. Tracked: AAF-NAG-COG8-plus.",
+          "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -134,7 +134,7 @@ function applyServicesStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Bootstrap/admin secret. Automatic rotation requires a dedicated rotation Lambda. Tracked: AAF-NAG-SMG4-rotation.",
+          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. The Confluence path that reads it is Disabled (CfnOutput ConfluenceIntegrationStatus), and Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -145,7 +145,7 @@ function applyServicesStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-COG8",
         reason:
-          "FeaturePlan.PLUS has material per-MAU cost. Platform is internal; ESSENTIALS sufficient. Revisit if exposed externally. Tracked: AAF-NAG-COG8-plus.",
+          "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
       },
     ],
   );

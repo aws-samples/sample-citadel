@@ -734,7 +734,7 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. The operator overwrites the spent value with a tombstone after first sign-in (docs/DEPLOYMENT.md, After the first sign-in, tombstone the spent value). Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -745,7 +745,7 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. Rotation means rotating the app client secret and updating its consumers together, and no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. The Confluence path that reads it is Disabled (CfnOutput ConfluenceIntegrationStatus), and Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
