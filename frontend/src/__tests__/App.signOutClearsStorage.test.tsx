@@ -18,6 +18,7 @@ import { MemoryRouter } from 'react-router-dom';
 import {
   runInputStorageKey,
   workflowAutosaveStorageKey,
+  workflowOfflineStorageKey,
 } from '../utils/userScopedStorage';
 
 jest.mock('@/components/AuthScreen', () => ({
@@ -52,9 +53,10 @@ jest.mock('@/contexts/GovernanceModeContext', () => ({
 }));
 
 const mockSignOut = jest.fn().mockResolvedValue(undefined);
+const mockGetCurrentUser = jest.fn();
 jest.mock('@/services', () => ({
   serverService: {
-    getCurrentUser: jest.fn().mockResolvedValue({ userId: 'user-a', username: 'user-a' }),
+    getCurrentUser: (...args: unknown[]) => mockGetCurrentUser(...args),
     signOut: mockSignOut,
   },
 }));
@@ -126,6 +128,7 @@ describe('App — sign-out clears user-scoped localStorage', () => {
     localStorage.clear();
     jest.clearAllMocks();
     mockSignOut.mockResolvedValue(undefined);
+    mockGetCurrentUser.mockResolvedValue({ userId: 'user-a', username: 'user-a' });
   });
 
   it('clicking sign-out removes every citadel:run-input:* and workflow-autosave:* key', async () => {
@@ -149,5 +152,38 @@ describe('App — sign-out clears user-scoped localStorage', () => {
     expect(localStorage.getItem(runInputStorageKey('user-a', 'wf-2'))).toBeNull();
     expect(localStorage.getItem(workflowAutosaveStorageKey('user-a'))).toBeNull();
     expect(localStorage.getItem('unrelated-key')).toBe('keep-me');
+  });
+
+  it('clicking sign-out removes the user-scoped offline workflow draft (CIT-602)', async () => {
+    const key = workflowOfflineStorageKey({ userId: 'user-a', organization: 'org-1' }, 'wf-1');
+    localStorage.setItem(key, '{"workflowId":"wf-1"}');
+
+    renderApp();
+    fireEvent.click(await screen.findByTestId('sign-out-button'));
+
+    await waitFor(() => expect(localStorage.getItem(key)).toBeNull());
+  });
+
+  it('removes offline drafts at startup when the session has expired (CIT-602)', async () => {
+    const key = workflowOfflineStorageKey({ userId: 'user-a', organization: 'org-1' }, 'wf-1');
+    localStorage.setItem(key, '{"workflowId":"wf-1"}');
+    localStorage.setItem('unrelated-key', 'keep-me');
+    mockGetCurrentUser.mockResolvedValue(null);
+
+    renderApp();
+
+    await screen.findByTestId('auth-screen');
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(localStorage.getItem('unrelated-key')).toBe('keep-me');
+  });
+
+  it('keeps offline drafts at startup while the session is still valid (CIT-602)', async () => {
+    const key = workflowOfflineStorageKey({ userId: 'user-a', organization: 'org-1' }, 'wf-1');
+    localStorage.setItem(key, '{"workflowId":"wf-1"}');
+
+    renderApp();
+
+    await screen.findByTestId('sign-out-button');
+    expect(localStorage.getItem(key)).not.toBeNull();
   });
 });
