@@ -1,4 +1,4 @@
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { DOCKER_PLATFORM, EXPECTED_ARCH_TAG } from "../lib/runtime-constants";
@@ -31,7 +31,7 @@ const TEMPLATE = path.join(CDK_OUT, "citadel-arbiter-test.template.json");
 
 /** The imports every arbiter function must be able to resolve from the layer. */
 const IMPORT_CHECK =
-  'import pydantic_core, strands, mcp, boto3; from strands import Agent; print(\\"layer-ok\\")';
+  'import pydantic_core, strands, mcp, boto3; from strands import Agent; print("layer-ok")';
 
 /**
  * Recursively find all .so filenames under a directory.
@@ -57,7 +57,7 @@ function requireDocker(): void {
   try {
     // `docker info` takes 5-7 s normally and was observed at 11 s on a CI
     // runner, so allow a generous 60 s before declaring the daemon unusable.
-    execSync("docker info", { stdio: "ignore", timeout: 60_000 });
+    execFileSync("docker", ["info"], { stdio: "ignore", timeout: 60_000 });
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { status?: number | null };
     const reason =
@@ -83,7 +83,7 @@ function ensureSynthesised(): void {
   console.log(
     "cdk.out/citadel-arbiter-test.template.json not found — running cdk synth…",
   );
-  execSync("npx cdk synth citadel-arbiter-test --quiet", {
+  execFileSync("npx", ["cdk", "synth", "citadel-arbiter-test", "--quiet"], {
     cwd: BACKEND,
     stdio: "inherit",
     timeout: 2_700_000,
@@ -116,21 +116,29 @@ describe(`ArbiterCatalogLayer — runtime import smoke (${DOCKER_PLATFORM})`, ()
   test(
     `layer asset satisfies all runtime imports on ${DOCKER_PLATFORM} (pydantic_core, strands, mcp, boto3)`,
     () => {
-      const cmd = [
-        "docker run --rm",
-        `--platform ${DOCKER_PLATFORM}`,
-        "--entrypoint python",
-        `-v ${layerAsset}/python:/opt/python`,
-        "-e PYTHONPATH=/opt/python",
-        "public.ecr.aws/lambda/python:3.15",
-        `-c "${IMPORT_CHECK}"`,
-      ].join(" ");
-
-      const output = execSync(cmd, {
-        encoding: "utf-8",
-        timeout: 300_000,
-        stdio: ["pipe", "pipe", "pipe"],
-      }).trim();
+      const output = execFileSync(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--platform",
+          DOCKER_PLATFORM,
+          "--entrypoint",
+          "python",
+          "-v",
+          `${layerAsset}/python:/opt/python`,
+          "-e",
+          "PYTHONPATH=/opt/python",
+          "public.ecr.aws/lambda/python:3.15",
+          "-c",
+          IMPORT_CHECK,
+        ],
+        {
+          encoding: "utf-8",
+          timeout: 300_000,
+          stdio: ["pipe", "pipe", "pipe"],
+        },
+      ).trim();
 
       expect(output).toContain("layer-ok");
     },
