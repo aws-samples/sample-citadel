@@ -51,10 +51,23 @@ def _cond_failed():
     )
 
 
+class _FakeFinding:
+    """Stands in for governance.models.GovernanceFinding (keyword-only data)."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+class _FakeDecision:
+    DENY = "deny"
+
+
 class Harness:
     """Patches every collaborator; tables and bus are MagicMocks."""
 
     def __init__(self, tracking=None, orchestrations=None, parked=None):
+        self.findings = []
+        self.finding_error = None
         self.tracking_table = MagicMock(name="tracking")
         self.orch_table = MagicMock(name="orch")
         self.events = MagicMock(name="events")
@@ -68,7 +81,7 @@ class Harness:
         self.orch_table.scan.side_effect = orch_scan
         self.orch_table.get_item.side_effect = self._get_item
 
-    def _get_item(self, Key):
+    def _get_item(self, Key, **kwargs):
         item = self._orchestrations.get(Key["orchestrationId"])
         return {"Item": item} if item is not None else {}
 
@@ -90,6 +103,11 @@ class Harness:
             patch.object(wd, "_events_client", self.events),
             patch.object(wd, "_cloudwatch_client", self.cw),
             patch.object(wd, "_now", return_value=NOW),
+            patch.object(
+                wd,
+                "_governance",
+                return_value=(self._write_finding, _FakeFinding, _FakeDecision),
+            ),
         ]
         for p in self._patches:
             p.start()
@@ -98,6 +116,11 @@ class Harness:
     def __exit__(self, *exc):
         for p in reversed(self._patches):
             p.stop()
+
+    def _write_finding(self, finding):
+        if self.finding_error is not None:
+            raise self.finding_error
+        self.findings.append(finding)
 
     def published(self):
         out = []
@@ -433,3 +456,241 @@ class TestMetricAndConfig:
         assert "attribute_exists(orchestrationId)" in kwargs["FilterExpression"]
         assert "createdAt" in kwargs["FilterExpression"]
         assert kwargs["ExpressionAttributeValues"][":cutoff"] == NOW_EPOCH - STALL
+
+
+# ---------------------------------------------------------------------------
+# CIT-032: the watchdog owns expiry of a supervisor escalation wait
+# ---------------------------------------------------------------------------
+
+K1 = "a" * 64
+
+
+def _call(tool_use_id="tu-1", agent="agent-a", finding_id="f-1"):
+    return {
+        "toolUseId": tool_use_id,
+        "agent": agent,
+        "inputHash": K1,
+        "findingId": finding_id,
+        "reason": "scripted",
+    }
+
+
+def _waiting(calls=None, **req):
+    """A parked orchestration with a CIT-032 wait record, past its expiry."""
+    request = {
+        "requestType": "escalation",
+        "scope": "orchestration",
+        "requestedAt": (NOW - timedelta(hours=3)).isoformat(),
+        "expiresAt": (NOW - timedelta(minutes=1)).isoformat(),
+        "decision": None,
+        "decidedBy": None,
+        "metadata": {"calls": calls if calls is not None else [_call()]},
+    }
+    request.update(req)
+    return _orchestration(
+        status="awaiting_approval", approvalRequest=request, request_id="req-9"
+    )
+
+
+class TestParkedRowKeepsItsTrackingRow:
+    """Sweep 1 must not delete the tracking row of a parked orchestration: the
+    resume writes the approved call's completion into it."""
+
+    def _old_tracking(self):
+        return _stale_row(request_id="req-9", orch_id="orch-1")
+
+    def test_stale_tracking_row_of_a_parked_orchestration_is_left_alone(self):
+        orch = _waiting(expiresAt=(NOW + timedelta(hours=1)).isoformat())
+        with Harness(
+            tracking=[self._old_tracking()], orchestrations={"orch-1": orch}
+        ) as h:
+            result = wd.handler({}, None)
+
+        assert result["stalled"] == 0
+        h.orch_table.update_item.assert_not_called()
+        h.tracking_table.delete_item.assert_not_called()
+        assert h.published() == []
+
+    def test_a_park_that_lands_between_the_read_and_the_update_is_still_kept(self):
+        # The first read shows an unparked row; by the conditional update the
+        # row is parked, so the update fails and the re-read shows why.
+        unparked = _orchestration(request_id="req-9")
+        parked = _waiting(expiresAt=(NOW + timedelta(hours=1)).isoformat())
+        with Harness(
+            tracking=[self._old_tracking()], orchestrations={"orch-1": unparked}
+        ) as h:
+            h.orch_table.update_item.side_effect = _cond_failed()
+            reads = iter([{"Item": unparked}, {"Item": parked}])
+            h.orch_table.get_item.side_effect = lambda **kw: next(reads)
+            wd.handler({}, None)
+
+        h.tracking_table.delete_item.assert_not_called()
+
+    def test_a_tracking_row_whose_orchestration_is_not_parked_is_still_dropped(self):
+        orch = _orchestration(request_id="req-OTHER")
+        with Harness(
+            tracking=[self._old_tracking()], orchestrations={"orch-1": orch}
+        ) as h:
+            h.orch_table.update_item.side_effect = _cond_failed()
+            wd.handler({}, None)
+
+        h.tracking_table.delete_item.assert_called_once_with(Key={"requestId": "req-9"})
+
+
+class TestEscalationExpiry:
+    def test_expiry_stamps_the_decision_in_the_same_conditional_update(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        update = h.orch_table.update_item.call_args.kwargs
+        assert "#status = :awaiting" in update["ConditionExpression"]
+        values = update["ExpressionAttributeValues"]
+        assert values[":denied"] == "denied"
+        assert values[":by"] == "system:approval_timeout"
+        assert values[":decidedAt"] == NOW.isoformat()
+        assert values[":error"]["type"] == "ApprovalTimeout"
+        expression = update["UpdateExpression"]
+        assert "#ar.#dec = :denied" in expression
+        assert "#ar.#by = :by" in expression
+        assert "#ar.#at = :decidedAt" in expression
+
+    def test_one_deny_finding_per_held_call_with_a_deterministic_id(self):
+        calls = [_call("tu-1", "agent-a", "f-1"), _call("tu-2", "agent-b", "f-2")]
+        with Harness(parked=[_waiting(calls=calls)]) as h:
+            wd.handler({}, None)
+
+        assert [f.target_agent for f in h.findings] == ["agent-a", "agent-b"]
+        first = h.findings[0]
+        assert first.decision == "deny"
+        assert first.reason == "escalation_expired:f-1"
+        assert first.scope_evaluated == "supervisor-escalation-decision"
+        assert first.workflow_id == "orch-1"
+        assert first.org_id == ORG
+        assert first.run_id == "run-1"
+        from common.approval_requests import escalation_decision_finding_id
+
+        assert first.finding_id == escalation_decision_finding_id(
+            "orch-1", "tu-1", "expired"
+        )
+        assert len({f.finding_id for f in h.findings}) == 2
+
+    def test_a_request_parked_before_this_change_still_gets_one_finding(self):
+        legacy = _waiting(
+            expiresAt=None,
+            requestedAt=(NOW - timedelta(hours=25)).isoformat(),
+            metadata={"finding_id": "f-old", "target_agent": "agent-x"},
+        )
+        with Harness(parked=[legacy]) as h:
+            wd.handler({}, None)
+
+        (finding,) = h.findings
+        assert finding.target_agent == "agent-x"
+        assert finding.reason == "escalation_expired:f-old"
+
+    def test_a_finding_already_in_the_ledger_counts_as_recorded(self):
+        conditional = RuntimeError("DDB put_item failed")
+        conditional.__cause__ = _cond_failed()
+        with Harness(parked=[_waiting()]) as h:
+            h.finding_error = conditional
+            result = wd.handler({}, None)
+
+        assert result["parkedExpired"] == 1
+        assert len(h.published()) == 1
+
+    def test_a_ledger_failure_still_tells_the_caller_and_is_raised_at_the_end(self):
+        with Harness(parked=[_waiting()]) as h:
+            h.finding_error = RuntimeError("ledger down")
+            with pytest.raises(RuntimeError, match="1 row"):
+                wd.handler({}, None)
+
+        # The orchestration is failed and the caller notified before the raise.
+        ((_, detail),) = h.published()
+        assert detail["error"]["type"] == "ApprovalTimeout"
+        assert h.metric_value() == 1
+
+    def test_a_decision_that_landed_first_wins_and_nothing_is_written(self):
+        with Harness(parked=[_waiting()]) as h:
+            h.orch_table.update_item.side_effect = _cond_failed()
+            result = wd.handler({}, None)
+
+        assert result["parkedExpired"] == 0
+        assert h.findings == []
+        assert h.published() == []
+
+    def test_decided_request_writes_no_finding(self):
+        with Harness(parked=[_waiting(decision="approved")]) as h:
+            wd.handler({}, None)
+
+        assert h.findings == []
+
+    def _metrics(self, h, name):
+        out = []
+        for call in h.cw.put_metric_data.call_args_list:
+            for datum in call.kwargs["MetricData"]:
+                if datum["MetricName"] == name:
+                    dims = {d["Name"]: d["Value"] for d in datum.get("Dimensions", [])}
+                    out.append(
+                        (datum["Value"], datum["Unit"], dims, call.kwargs["Namespace"])
+                    )
+        return out
+
+    def test_expiry_emits_decided_and_wait_metrics(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        assert self._metrics(h, "SupervisorApprovalDecided") == [
+            (1.0, "Count", {"Decision": "expired"}, "Citadel/Arbiter")
+        ]
+        ((wait, unit, dims, ns),) = self._metrics(h, "SupervisorApprovalWaitSeconds")
+        assert (unit, dims, ns) == (
+            "Seconds",
+            {"Decision": "expired"},
+            "Citadel/Arbiter",
+        )
+        assert wait == pytest.approx(3 * 3600)
+
+    def test_the_stalled_metric_stays_the_last_emission(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        datum = h.cw.put_metric_data.call_args.kwargs["MetricData"][0]
+        assert datum["MetricName"] == "StalledOrchestrations"
+        assert datum["Value"] == 1
+
+
+class TestParkedGauges:
+    def _gauge(self, h, name):
+        for call in h.cw.put_metric_data.call_args_list:
+            for datum in call.kwargs["MetricData"]:
+                if datum["MetricName"] == name:
+                    return datum["Value"], datum["Unit"]
+        return None
+
+    def test_quiet_sweep_emits_zero_gauges(self):
+        with Harness() as h:
+            wd.handler({}, None)
+
+        assert self._gauge(h, "SupervisorParkedOrchestrations") == (0, "Count")
+        assert self._gauge(h, "SupervisorParkedOldestAgeSeconds") == (0, "Seconds")
+
+    def test_gauges_count_requests_still_waiting_and_report_the_oldest(self):
+        young = _waiting(
+            requestedAt=(NOW - timedelta(minutes=10)).isoformat(),
+            expiresAt=(NOW + timedelta(hours=1)).isoformat(),
+        )
+        older = _waiting(
+            requestedAt=(NOW - timedelta(hours=2)).isoformat(),
+            expiresAt=(NOW + timedelta(hours=1)).isoformat(),
+        )
+        older["orchestrationId"] = "orch-2"
+        with Harness(parked=[young, older]) as h:
+            wd.handler({}, None)
+
+        assert self._gauge(h, "SupervisorParkedOrchestrations") == (2, "Count")
+        assert self._gauge(h, "SupervisorParkedOldestAgeSeconds") == (7200, "Seconds")
+
+    def test_an_expired_request_is_no_longer_counted_as_waiting(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        assert self._gauge(h, "SupervisorParkedOrchestrations") == (0, "Count")

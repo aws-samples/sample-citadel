@@ -33,6 +33,21 @@ import {
   METRIC_NODE_COLD_START,
   UNIT_COUNT,
 } from "../utils/metrics-constants";
+import {
+  ORCHESTRATION_PROJECTION,
+  ORCHESTRATION_PROJECTION_NAMES,
+  ORCHESTRATION_RESUME_EVENT,
+  ORCHESTRATION_SENTINEL,
+  buildOrchestrationResumeDetail,
+  decodeAwaitingToken,
+  encodeAwaitingToken,
+  isOpenOrchestrationRequest,
+  isOrchestrationRequestExpired,
+  orchestrationRequest,
+  toOrchestrationApiExecution,
+  type AwaitingCursors,
+  type OrchestrationRow,
+} from "./utils/orchestration-approval";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -42,6 +57,12 @@ const cloudWatchClient = new CloudWatchClient({});
 const EXECUTIONS_TABLE = process.env.EXECUTIONS_TABLE!;
 const WORKFLOWS_TABLE = process.env.WORKFLOWS_TABLE!;
 const EVENT_BUS_NAME = process.env.EVENT_BUS_NAME!;
+/**
+ * CIT-032: the arbiter's orchestration table (read only). Unset means the
+ * supervisor escalation wait is not wired to this resolver: parked
+ * orchestrations are not listed and cannot be decided here.
+ */
+const ORCHESTRATION_TABLE = process.env.ORCHESTRATION_TABLE;
 
 /** Execution statuses that are final: never rewritten by cancel. */
 const TERMINAL_STATUSES = ["completed", "failed", "cancelled"];
@@ -834,6 +855,11 @@ async function approveExecution(
 ): Promise<Record<string, unknown>> {
   assertAdminOrArchitect(event);
 
+  // CIT-032: a supervisor orchestration parked on an ESCALATE decision.
+  if (nodeId === ORCHESTRATION_SENTINEL) {
+    return decideOrchestration("approved", executionId, userId, event);
+  }
+
   const existing = await getExecution(executionId, userId, event);
   if (!existing) {
     throw new Error("Execution not found");
@@ -943,6 +969,11 @@ async function denyExecution(
 ): Promise<Record<string, unknown>> {
   assertAdminOrArchitect(event);
 
+  // CIT-032: a supervisor orchestration parked on an ESCALATE decision.
+  if (nodeId === ORCHESTRATION_SENTINEL) {
+    return decideOrchestration("denied", executionId, userId, event, reason);
+  }
+
   const existing = await getExecution(executionId, userId, event);
   if (!existing) {
     throw new Error("Execution not found");
@@ -1036,6 +1067,141 @@ async function denyExecution(
   return toApiExecution(existing);
 }
 
+/**
+ * CIT-032: approve or deny a supervisor orchestration parked on an ESCALATE
+ * decision. The caller already passed `assertAdminOrArchitect`.
+ *
+ * The resolver only validates, audits and emits (the same split as the step
+ * runner's decisions): the supervisor re-verifies the token, org and held
+ * inputs against the row, records the decision under a fence and runs or
+ * answers the held calls. Nothing here writes the orchestration table.
+ */
+async function decideOrchestration(
+  decision: "approved" | "denied",
+  orchestrationId: string,
+  userId: string,
+  event: ExecutionResolverEvent,
+  reason?: string,
+): Promise<Record<string, unknown>> {
+  const verb = decision === "approved" ? "approve" : "deny";
+  if (!ORCHESTRATION_TABLE) {
+    throw new Error(
+      "Supervisor approvals are not available in this deployment",
+    );
+  }
+
+  const result = await docClient.send(
+    new GetCommand({
+      TableName: ORCHESTRATION_TABLE,
+      Key: { orchestrationId },
+      ConsistentRead: true,
+      ProjectionExpression: ORCHESTRATION_PROJECTION,
+      ExpressionAttributeNames: ORCHESTRATION_PROJECTION_NAMES,
+    }),
+  );
+  if (!result.Item) {
+    throw new Error("Execution not found");
+  }
+  const row = result.Item as OrchestrationRow;
+
+  // Same fail-closed tenancy rule as getExecution: admins may decide across
+  // organisations, everyone else only inside their own.
+  await assertRowOrg(row, event);
+
+  const request = orchestrationRequest(row);
+  if (!request) {
+    throw new Error(
+      `No approval request found for node '${ORCHESTRATION_SENTINEL}'`,
+    );
+  }
+  if (!isOpenOrchestrationRequest(row)) {
+    if (request.decision) {
+      throw new Error(
+        `Approval request for node '${ORCHESTRATION_SENTINEL}' already ${request.decision}`,
+      );
+    }
+    throw new Error(
+      `Cannot ${verb} execution: status is '${row.status ?? "unknown"}', expected 'awaiting_approval'`,
+    );
+  }
+  if (isOrchestrationRequestExpired(request)) {
+    throw new Error(
+      `Approval request for node '${ORCHESTRATION_SENTINEL}' expired at ${request.expiresAt}`,
+    );
+  }
+  if (!request.resumeToken) {
+    throw new Error(
+      `No resume token found for node '${ORCHESTRATION_SENTINEL}'`,
+    );
+  }
+
+  const callerOrgId = await extractOrgFromEvent(event);
+  auditApprovalDecision({
+    executionId: orchestrationId,
+    nodeId: ORCHESTRATION_SENTINEL,
+    decision,
+    decidedBy: userId,
+    orgId: callerOrgId || row.orgId || "",
+  });
+
+  await emitEvent(
+    ORCHESTRATION_RESUME_EVENT,
+    buildOrchestrationResumeDetail(row, decision, userId, reason),
+  );
+
+  // The request is still undecided here; the supervisor records the decision.
+  return toOrchestrationApiExecution(row);
+}
+
+/**
+ * Scan the orchestration table for requests awaiting a decision. Read-only,
+ * and never the conversation (a row can be large).
+ *
+ * Returns the display-shaped items (at most `limit`) and the cursor for the
+ * next page (absent when this source is exhausted). When a page holds more
+ * matches than `limit`, the cursor is the last returned row, so no match is
+ * dropped.
+ */
+async function scanAwaitingOrchestrations(
+  limit: number,
+  startKey: Record<string, unknown> | undefined,
+  orgId: string | undefined,
+): Promise<{
+  items: Record<string, unknown>[];
+  cursor?: Record<string, unknown>;
+}> {
+  const names: Record<string, string> = {
+    ...ORCHESTRATION_PROJECTION_NAMES,
+  };
+  const values: Record<string, unknown> = { ":awaiting": "awaiting_approval" };
+  const filter = ["#status = :awaiting"];
+  if (orgId) {
+    filter.push("#orgId = :orgId");
+    names["#orgId"] = "orgId";
+    values[":orgId"] = orgId;
+  }
+  const result = await docClient.send(
+    new ScanCommand({
+      TableName: ORCHESTRATION_TABLE,
+      FilterExpression: filter.join(" AND "),
+      ProjectionExpression: ORCHESTRATION_PROJECTION,
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+      Limit: limit * 5, // overscan to compensate for the filter
+      ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+    }),
+  );
+  const open = ((result.Items ?? []) as OrchestrationRow[]).filter(
+    isOpenOrchestrationRequest,
+  );
+  const page = open.slice(0, limit);
+  const cursor =
+    open.length > limit
+      ? { orchestrationId: page[page.length - 1].orchestrationId }
+      : result.LastEvaluatedKey;
+  return { items: page.map(toOrchestrationApiExecution), cursor };
+}
+
 async function listAwaitingApprovals(
   limit: number | undefined,
   nextToken: string | undefined,
@@ -1066,34 +1232,62 @@ async function listAwaitingApprovals(
   // — requireCallerOrg throws OrgUnresolvedError when the claim is absent,
   // instead of silently skipping the org filter and exposing every org's
   // awaiting-approval executions.
+  let callerOrgId: string | undefined;
   if (!isAdmin) {
-    const callerOrgId = await requireCallerOrg(event, "ExecutionResolver");
+    callerOrgId = await requireCallerOrg(event, "ExecutionResolver");
     filterParts.push("#orgId = :orgId");
     exprNames["#orgId"] = "orgId";
     exprValues[":orgId"] = callerOrgId;
   }
 
-  const result = await docClient.send(
-    new ScanCommand({
-      TableName: EXECUTIONS_TABLE,
-      FilterExpression: filterParts.join(" AND "),
-      ExpressionAttributeNames: exprNames,
-      ExpressionAttributeValues: exprValues,
-      Limit: scanLimit * 5, // overscan to compensate for filter
-      ...(nextToken ? { ExclusiveStartKey: JSON.parse(nextToken) } : {}),
-    }),
-  );
+  // CIT-032: two sources, each with its own cursor, so the first page shows
+  // both (a long executions scan must not hide a parked supervisor
+  // orchestration). `limit` caps each source.
+  const paging = decodeAwaitingToken(nextToken);
+  const cursors: AwaitingCursors = {};
+  const items: Record<string, unknown>[] = [];
 
-  const items = (result.Items || [])
-    .slice(0, scanLimit)
-    .map((item) => toApiExecution(item as ExecutionRecord));
+  if (paging.scanExecutions) {
+    const result = await docClient.send(
+      new ScanCommand({
+        TableName: EXECUTIONS_TABLE,
+        FilterExpression: filterParts.join(" AND "),
+        ExpressionAttributeNames: exprNames,
+        ExpressionAttributeValues: exprValues,
+        Limit: scanLimit * 5, // overscan to compensate for filter
+        ...(paging.executionKey
+          ? { ExclusiveStartKey: paging.executionKey }
+          : {}),
+      }),
+    );
+    items.push(
+      ...(result.Items || [])
+        .slice(0, scanLimit)
+        .map((item) => toApiExecution(item as ExecutionRecord)),
+    );
+    cursors.e = result.LastEvaluatedKey;
+  }
 
-  return {
-    items,
-    nextToken: result.LastEvaluatedKey
-      ? JSON.stringify(result.LastEvaluatedKey)
-      : undefined,
-  };
+  if (paging.scanOrchestrations && ORCHESTRATION_TABLE) {
+    try {
+      const orchestrations = await scanAwaitingOrchestrations(
+        scanLimit,
+        paging.orchestrationKey,
+        callerOrgId,
+      );
+      items.push(...orchestrations.items);
+      cursors.o = orchestrations.cursor;
+    } catch (error) {
+      // The execution approvals must keep working when the supervisor's table
+      // cannot be read; the parked orchestration then simply expires closed.
+      console.error(
+        "execution-resolver: listing parked supervisor orchestrations failed",
+        error,
+      );
+    }
+  }
+
+  return { items, nextToken: encodeAwaitingToken(cursors) };
 }
 
 async function emitEvent(eventType: string, detail: unknown): Promise<void> {

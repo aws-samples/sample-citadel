@@ -155,3 +155,54 @@ METRIC_APPROVAL_PARK_FAILED = 'ApprovalParkFailed'
 # disagrees with the event detail's orgId (decision 512b2f58). Fail-closed
 # — the dispatch is refused. Dimensions: Component (always 'Supervisor').
 METRIC_SUPERVISOR_ORG_SOURCE_MISMATCH = 'SupervisorOrgSourceMismatch'
+
+# --- Supervisor escalation wait (CIT-032) --------------------------------------
+#
+# A supervisor orchestration parked on an ESCALATE decision waits for a human
+# decision. The supervisor (park, decision, resume) and the supervisor watchdog
+# (expiry) both emit this family, so it lives in ONE namespace, the one both
+# roles' PutMetricData grants already allow (Citadel/Arbiter, where
+# SupervisorOrgSourceMismatch also lives), rather than METRIC_NAMESPACE.
+# Dimensions are low-cardinality (a decision or a failure reason), never an
+# orchestration id.
+ARBITER_METRIC_NAMESPACE = 'Citadel/Arbiter'
+
+UNIT_SECONDS = 'Seconds'
+DIMENSION_DECISION = 'Decision'
+DIMENSION_REASON = 'Reason'
+
+# Count, no dimension: an orchestration was parked awaiting a decision.
+METRIC_SUPERVISOR_APPROVAL_PARKED = 'SupervisorApprovalParked'
+# Count, Decision=approved|denied|expired: the wait ended with that outcome.
+METRIC_SUPERVISOR_APPROVAL_DECIDED = 'SupervisorApprovalDecided'
+# Seconds, Decision=...: requestedAt -> decision (the E16 SLO input, CIT-033).
+METRIC_SUPERVISOR_APPROVAL_WAIT_SECONDS = 'SupervisorApprovalWaitSeconds'
+# Count, Reason=...: a resume that could not run and was refused or raised.
+METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED = 'SupervisorApprovalResumeFailed'
+# Count: a decision reached an orchestration the watchdog had already failed.
+METRIC_SUPERVISOR_APPROVAL_LATE_DECISION = 'SupervisorApprovalLateDecision'
+# Count: a second, different decision lost to the first one.
+METRIC_SUPERVISOR_APPROVAL_CONFLICT = 'SupervisorApprovalConflict'
+# Gauges the watchdog emits every sweep, 0 included.
+METRIC_SUPERVISOR_PARKED_ORCHESTRATIONS = 'SupervisorParkedOrchestrations'
+METRIC_SUPERVISOR_PARKED_OLDEST_AGE_SECONDS = 'SupervisorParkedOldestAgeSeconds'
+
+SUPERVISOR_APPROVAL_DECISIONS = ('approved', 'denied', 'expired')
+# missing_row      - the orchestration row is gone.
+# token_mismatch   - the resume token differs from the one on the row.
+# org_mismatch     - the event org differs from the row org (or the row has none).
+# input_hash       - a held call's input no longer matches its recorded hash.
+# ledger           - the decision finding could not be written.
+# send             - the approved call could not be dispatched.
+# tracking         - the workflow tracking row could not be updated.
+# invalid_request  - the row holds no usable orchestration approval request.
+SUPERVISOR_APPROVAL_FAILURE_REASONS = (
+    'missing_row',
+    'token_mismatch',
+    'org_mismatch',
+    'input_hash',
+    'ledger',
+    'send',
+    'tracking',
+    'invalid_request',
+)

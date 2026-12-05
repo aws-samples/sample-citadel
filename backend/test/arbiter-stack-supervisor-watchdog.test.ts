@@ -204,13 +204,28 @@ describe("ArbiterStack — supervisor watchdog (CIT-563)", () => {
       );
     });
 
-    test("no dynamodb grant includes PutItem, BatchWriteItem, Query or a wildcard action", () => {
-      const actions = statementsFor(roleOf())
-        .flatMap(actionsOf)
-        .filter((a) => a.startsWith("dynamodb:"));
-      expect(actions.length).toBeGreaterThan(0);
-      for (const a of actions) {
-        expect(a).not.toMatch(/\*|PutItem|BatchWriteItem|Query/);
+    test("no dynamodb grant includes PutItem, BatchWriteItem, Query or a wildcard action, except the ledger's PutItem", () => {
+      // CIT-032: the one exception is the write-once deny finding of an
+      // expired supervisor escalation request, on the governance ledger table
+      // only. The watchdog still cannot write the tracking or orchestration
+      // tables (no PutItem there), and nothing else on the ledger.
+      const [, fn] = watchdogFunction();
+      const ledger = fn.Properties?.Environment?.Variables
+        ?.GOVERNANCE_LEDGER_TABLE as { Ref: string };
+      expect(ledger?.Ref).toBeDefined();
+      const dynamo = statementsFor(roleOf()).filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("dynamodb:")),
+      );
+      expect(dynamo.length).toBeGreaterThan(0);
+      const onLedger = dynamo.filter((s) =>
+        JSON.stringify(s.Resource).includes(ledger.Ref),
+      );
+      expect(onLedger).toHaveLength(1);
+      expect(actionsOf(onLedger[0])).toEqual(["dynamodb:PutItem"]);
+      for (const s of dynamo.filter((x) => !onLedger.includes(x))) {
+        for (const a of actionsOf(s)) {
+          expect(a).not.toMatch(/\*|PutItem|BatchWriteItem|Query/);
+        }
       }
     });
 

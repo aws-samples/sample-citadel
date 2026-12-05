@@ -155,7 +155,7 @@ class TestGateOnEscalateAwaitsApproval:
         assert "approvalRequest" in saved
         ar = saved["approvalRequest"]
         assert ar["requestType"] == "escalation"
-        assert ar["reason"] == "escalation-test"
+        assert ar["reason"] == "escalation:escalation-test agent=agent-a"
         assert ar["requestedBy"] == "supervisor"
         assert "resumeToken" in ar
 

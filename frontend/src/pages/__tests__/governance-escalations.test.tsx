@@ -741,6 +741,100 @@ describe('GovernanceEscalations', () => {
       );
     });
 
+    describe('parked supervisor orchestration (CIT-032)', () => {
+      const orchestrationItem = {
+        executionId: 'orch-1',
+        workflowId: 'supervisor',
+        orgId: 'org-1',
+        status: 'awaiting_approval',
+        startedAt: '2026-12-05T00:00:00Z',
+        triggeredBy: 'supervisor',
+        approvalRequests: [
+          {
+            nodeId: '__orchestration__',
+            requestType: 'escalation',
+            reason: 'escalation:needs a human agent=agent-esc +1 more',
+            requestedBy: 'supervisor',
+            requestedAt: '2026-12-05T01:00:00Z',
+            expiresAt: '2026-12-06T01:00:00Z',
+            decision: null,
+            scope: 'orchestration',
+          },
+        ],
+      };
+
+      beforeEach(() => {
+        setOrg(true);
+        (governanceService.listGovernanceFindings as jest.Mock).mockResolvedValue(
+          makeFindingsConn([]),
+        );
+        (governanceService.getEscalationMetricSeries as jest.Mock).mockResolvedValue(
+          makeMetricSeries({ datapoints: [], total: 0 }),
+        );
+        (executionApiService.listAwaitingApprovals as jest.Mock).mockResolvedValue({
+          items: [orchestrationItem],
+          nextToken: null,
+        });
+        (executionApiService.approveExecution as jest.Mock).mockResolvedValue({});
+        (executionApiService.denyExecution as jest.Mock).mockResolvedValue({});
+      });
+
+      it('labels the row as a supervisor escalation and keeps the agent and count in the reason', async () => {
+        await act(async () => {
+          render(React.createElement(GovernanceEscalations));
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('awaiting-row-orch-1')).toBeInTheDocument();
+        });
+        const label = screen.getByTestId('orchestration-escalation-label');
+        expect(label).toHaveTextContent(
+          'Supervisor escalation: needs a human agent=agent-esc +1 more',
+        );
+        expect(screen.queryByTestId('exec-scoped-label')).not.toBeInTheDocument();
+      });
+
+      it('approve sends the orchestration sentinel as the node id', async () => {
+        await act(async () => {
+          render(React.createElement(GovernanceEscalations));
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('approve-exec-orch-1')).toBeInTheDocument();
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('approve-exec-orch-1'));
+        });
+        expect(executionApiService.approveExecution).toHaveBeenCalledWith(
+          'orch-1',
+          '__orchestration__',
+        );
+      });
+
+      it('deny sends the orchestration sentinel and the reason', async () => {
+        await act(async () => {
+          render(React.createElement(GovernanceEscalations));
+        });
+        await waitFor(() => {
+          expect(screen.getByTestId('deny-exec-orch-1')).toBeInTheDocument();
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('deny-exec-orch-1'));
+        });
+        // Not an execution-scoped dialog: no node count copy.
+        expect(screen.getByTestId('execution-decision-dialog')).toHaveAttribute(
+          'data-scope',
+          '',
+        );
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('dialog-confirm'));
+        });
+        expect(executionApiService.denyExecution).toHaveBeenCalledWith(
+          'orch-1',
+          '__orchestration__',
+          'test reason',
+        );
+      });
+    });
+
     it('execution-scoped deny dialog copy mentions node count', async () => {
       setOrg(true);
       (governanceService.listGovernanceFindings as jest.Mock).mockResolvedValue(

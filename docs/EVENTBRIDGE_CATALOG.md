@@ -672,6 +672,91 @@ Published by the Supervisor for real-time visibility into agent coordination.
 | `chatter` | Agent call dispatched (includes agent_name, input, target queue) |
 | `supervisor.feedback` | Supervisor direct text response (no agents invoked) |
 | `task.response` | Final response to the original requester |
+| `execution.paused` | An orchestration was parked on an ESCALATE decision, waiting for a human ([details](#supervisor-escalation-wait-events-cit-032)) |
+| `execution.resumed` | A human decision was applied to a parked orchestration |
+
+Both execution events are published with `Source: citadel.supervisor` (the `supervisor` source named in this section's title is the older, informal label; the code pins `citadel.supervisor`).
+
+### Supervisor escalation wait events (CIT-032)
+
+With `APPROVAL_GATE_ENABLED=true`, an engine ESCALATE parks the supervisor orchestration instead of failing it. The wait record is the orchestration row's `approvalRequest` (scope `orchestration`, `expiresAt` = request time + `APPROVAL_TIMEOUT_SECONDS`, clamped to 6 days). One request holds every escalated call of the turn, and one decision covers them all. A human decides it through the existing `approveExecution` / `denyExecution` mutations with `executionId` = the orchestration id and `nodeId` = `__orchestration__`.
+
+#### execution.paused
+
+Published when the orchestration is parked (the first escalated call of a turn; later calls of the same turn join the same request and publish nothing).
+
+```json
+{
+  "source": "citadel.supervisor",
+  "detail-type": "execution.paused",
+  "detail": {
+    "orchestrationId": "string",
+    "requestType": "escalation",
+    "findingId": "string (the escalation finding of the first held call)",
+    "reason": "string",
+    "expiresAt": "ISO-8601 string",
+    "orgId": "string (omitted only for an orchestration with no organisation)",
+    "runId": "string (optional)"
+  }
+}
+```
+
+#### orchestration.resume.requested
+
+Published by the execution resolver after it validated the caller (admin or architect, same organisation as the orchestration) and the request. It is not a command: the supervisor re-verifies everything against the orchestration row before it acts. The resume token is in the detail, exactly as in `execution.resume.requested`; the token never leaves the resolver in an API response.
+
+```json
+{
+  "source": "citadel.workflows",
+  "detail-type": "orchestration.resume.requested",
+  "detail": {
+    "orchestrationId": "string",
+    "orgId": "string",
+    "runId": "string (optional)",
+    "approval_decision": {
+      "decision": "approved | denied",
+      "node_id": "__orchestration__",
+      "resume_token": "string",
+      "decided_by": "string (verified identity, never an API argument)",
+      "org_id": "string",
+      "reason": "string (optional, denials)"
+    }
+  }
+}
+```
+
+Consumed by the Supervisor Lambda through `SupervisorResumeRule`. The supervisor checks, in order: the row exists; the row's `orgId` equals every org in the event (the row is the authority); the token matches the one on the row (constant-time compare); no decision was already applied; the held calls' input hashes still match the persisted conversation. It then writes one write-once ledger finding per held call (a deterministic id, so a redelivery rewrites the same row), decides the request with one conditional `UpdateItem`, and only then acts:
+
+- **approved.** Each held call is sent once, at most once (claim, then send; a crash between the two ends in the stall sweep, never a second send). The record-approval gate runs again for every call first, because the wait can be hours.
+- **denied.** The held calls are removed from the workflow tracking row and answered to the model as an error `toolResult`. Whichever of this removal and the last sibling's completion sees no open node continues the conversation; if nothing was dispatched at all, the task ends `denied` with a `task.response`.
+- A decision that arrives after the request's `expiresAt`, whether or not the watchdog has swept it yet, is ignored (`SupervisorApprovalLateDecision`); the watchdog then fails the orchestration. A second, different decision is ignored (`SupervisorApprovalConflict`). The same decision again is a no-op.
+- A decision that arrives before the dispatch round's final save (no `request_id` on the row yet) makes the Lambda raise and release the event's dedupe claim, so EventBridge redelivers the same event.
+
+#### execution.resumed
+
+Published by the supervisor once a decision is recorded, before the held calls are sent or answered. Consumers refresh a view; it carries no token.
+
+```json
+{
+  "source": "citadel.supervisor",
+  "detail-type": "execution.resumed",
+  "detail": {
+    "orchestrationId": "string",
+    "decision": "approved | denied",
+    "decidedBy": "string",
+    "orgId": "string",
+    "runId": "string (optional)"
+  }
+}
+```
+
+#### Expiry
+
+The supervisor watchdog owns expiry (`arbiter/supervisorWatchdog/index.py`). A request past `expiresAt` with no decision fails the orchestration with `ApprovalTimeout` in one conditional write that also stamps the request `denied` by `system:approval_timeout`, writes a deny finding per held call, and publishes a `task.response` with `status: failed`. No other event is published for it.
+
+#### Metrics
+
+Namespace `Citadel/Arbiter`, no per-orchestration dimension: `SupervisorApprovalParked`, `SupervisorApprovalDecided` (`Decision` = `approved`, `denied`, `expired`), `SupervisorApprovalWaitSeconds` (`Decision`), `SupervisorApprovalResumeFailed` (`Reason`), `SupervisorApprovalLateDecision`, `SupervisorApprovalConflict`, and the watchdog gauges `SupervisorParkedOrchestrations` and `SupervisorParkedOldestAgeSeconds` (0 included). `StalledOrchestrations` keeps its meaning: any orchestration the watchdog failed, an expired approval included.
 
 ## App Lifecycle Events (source: `citadel.apps`)
 
@@ -771,6 +856,7 @@ The consumer's write semantics make the family safe under duplicates, retries, a
 |------|--------------|--------|
 | `TaskRequestRule` | source: `task.request` | Supervisor Lambda |
 | `TaskCompletionRule` | source: `task.completion` | Supervisor Lambda |
+| `SupervisorResumeRule` | source: `citadel.workflows`; detailType: `orchestration.resume.requested` | Supervisor Lambda (CIT-032; retry 2 attempts / 2 h like the other supervisor rules) |
 | `StepRunnerStartRule` | detailType: `execution.start.requested` | Step Runner Lambda |
 | `StepRunnerNodeCompletedRule` | detailType: `workflow.node.completed` | Step Runner Lambda |
 | `StepRunnerNodeFailedRule` | detailType: `workflow.node.failed` | Step Runner Lambda |

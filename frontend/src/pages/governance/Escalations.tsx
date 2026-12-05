@@ -873,6 +873,10 @@ export function GovernanceEscalations() {
                   {awaitingApprovals.map((exec) => {
                     const pending = exec.approvalRequests?.find((r: ApprovalRequest) => !r.decision);
                     const isExecScoped = pending?.scope === 'execution';
+                    // CIT-032: a parked supervisor orchestration. Its request
+                    // carries its own node id (the orchestration sentinel), so
+                    // approve and deny need no special case.
+                    const isOrchestration = pending?.scope === 'orchestration';
                     const nodeCount = isExecScoped ? (pending?.nodeIds?.length ?? 0) : 0;
                     const nodeWord = nodeCount === 1 ? 'node' : 'nodes';
                     const approveNodeId = isExecScoped ? '__execution__' : (pending?.nodeId || exec.currentNode || '');
@@ -889,6 +893,13 @@ export function GovernanceEscalations() {
                             <span data-testid="exec-scoped-label">
                               Execution paused — {nodeCount} {nodeWord}
                               {pending?.reason ? `: ${pending.reason}` : ''}
+                            </span>
+                          ) : isOrchestration ? (
+                            <span data-testid="orchestration-escalation-label">
+                              Supervisor escalation
+                              {pending?.reason
+                                ? `: ${pending.reason.replace(/^escalation:/, '')}`
+                                : ''}
                             </span>
                           ) : (
                             <>{pending?.reason ?? '—'}</>
