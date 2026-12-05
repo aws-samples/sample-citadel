@@ -42,16 +42,35 @@ describe("governance seed mode", () => {
   });
 
   describe("isGovernedByDefaultEnvironment", () => {
-    test.each(["staging", "prod", "production", "prod-eu", "prd", "preprod"])(
-      "%s is governed by default",
-      (env) => {
-        expect(isGovernedByDefaultEnvironment(env)).toBe(true);
-      },
-    );
+    test.each([
+      "staging",
+      "stage",
+      "preprod",
+      "pre-prod",
+      "prod",
+      "production",
+      "prod-eu",
+      "prd",
+    ])("%s is governed by default", (env) => {
+      expect(isGovernedByDefaultEnvironment(env)).toBe(true);
+    });
     test.each(["dev", "test", "local", "sandbox", "ci", "alice", "devprod"])(
       "%s is not",
       (env) => {
         expect(isGovernedByDefaultEnvironment(env)).toBe(false);
+      },
+    );
+    // CIT-614: a name that only starts like a production name refuses to
+    // guess (the shared classifier, environment-class.ts).
+    test.each(["product-demo", "prodeu", "preproduction", "stager"])(
+      "%s is ambiguous and throws",
+      (env) => {
+        expect(() => isGovernedByDefaultEnvironment(env)).toThrow(
+          /ENVIRONMENT_CLASS=production/,
+        );
+        expect(() => defaultApprovalGateEnabled(env)).toThrow(
+          /ENVIRONMENT_CLASS=production/,
+        );
       },
     );
   });

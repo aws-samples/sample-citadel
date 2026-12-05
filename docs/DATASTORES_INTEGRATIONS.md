@@ -521,7 +521,7 @@ SQS → Worker_Wrapper
 | Scoped IAM role (agent) | `citadel-agent-{agentId}` | `citadel-agent-agent-001` |
 | Health Monitor Lambda | `citadel-health-monitor-{env}` | `citadel-health-monitor-dev` |
 | Tool Run Resolver Lambda | `citadel-tool-run-resolver-{env}` | `citadel-tool-run-resolver-dev` |
-| Smoke Echo Lambda (non-prod fixture) | `citadel-smoke-echo-{env}` | `citadel-smoke-echo-dev` |
+| Smoke Echo Lambda (smoke fixture, every environment) | `citadel-smoke-echo-{env}` | `citadel-smoke-echo-dev` |
 | EventBridge rule | `citadel-health-check-{env}` | `citadel-health-check-dev` |
 | GraphQL enums | PascalCase | `DataStoreUsage`, `BindingDirection` |
 | GraphQL enum values | UPPER_SNAKE_CASE | `KNOWLEDGE`, `OPERATIONAL`, `BOTH`, `INPUT`, `OUTPUT`, `BIDIRECTIONAL` |

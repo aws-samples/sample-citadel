@@ -1,12 +1,17 @@
 /**
  * Seed Smoke Echo Tool — CloudFormation Custom Resource Lambda.
  *
- * When SMOKE_FIXTURES_ENABLED is set and ENVIRONMENT !== 'prod': creates a
- * registry record for the smoke echo tool with a `lambda` integration
+ * When SMOKE_FIXTURES_ENABLED is set (every environment, prod included):
+ * creates a registry record for the smoke echo tool with a `lambda` integration
  * binding pointed at `SmokeEchoLambdaFunction` (see
  * `smoke-echo-lambda.ts`), and submits it for approval. With autoApproval
  * configured, the record lands APPROVED immediately. Without autoApproval,
- * it lands on PENDING_APPROVAL (documented below).
+ * it lands on PENDING_APPROVAL and the seeder logs one line saying an admin
+ * must approve it once per environment (it never self-approves).
+ *
+ * Ownership: the record carries the marker `citadelFixture=smoke-echo-tool`.
+ * The seeder adopts or updates only a record that has it; a same-named record
+ * without the marker is logged and left untouched.
  *
  * Replaces the retired vm-sandbox fixture (board task 10c3bf48 Slice 2):
  * `deployed-smoke.mjs`'s `test-tool` check runs `testTool` against this
@@ -33,6 +38,15 @@ import { RegistryService } from "../../services/registry-service";
 const TOOL_ID = "smoke-echo-tool";
 const ORG_ID = "Default";
 
+// Ownership marker stamped into the record's custom metadata. The seeder
+// adopts or updates a record named TOOL_ID only when it carries this marker,
+// so it can never overwrite a same-named record someone else created.
+const FIXTURE_MARKER_KEY = "citadelFixture";
+const FIXTURE_MARKER_VALUE = "smoke-echo-tool";
+const SKIPPED_FOREIGN = "SKIPPED_FOREIGN";
+const SEED_DESCRIPTION =
+  "Smoke echo tool — returns inputs with a timestamp for post-deploy smoke testing.";
+
 const INPUT_SCHEMA = JSON.stringify({
   type: "object",
   properties: {
@@ -40,6 +54,37 @@ const INPUT_SCHEMA = JSON.stringify({
   },
   required: ["message"],
 });
+
+function buildMetadata(functionArn: string, contentHash: string): string {
+  // Create the record with a `lambda` integration binding pointed at the
+  // echo function — this is what the worker's `invoke_binding("lambda")`
+  // dispatches on (`resolve_binding_type` reads `integrationType`,
+  // `_invoke_lambda_binding` reads `functionArn`).
+  return JSON.stringify({
+    citadelKind: "tool" as const,
+    [FIXTURE_MARKER_KEY]: FIXTURE_MARKER_VALUE,
+    toolId: TOOL_ID,
+    orgId: ORG_ID,
+    inputSchema: INPUT_SCHEMA,
+    contentHash,
+    createdBy: "SYSTEM_SEED",
+    // No-cloud-credential sentinel (resolve_tool_credential_mode in
+    // tool_run_handler.py): without this, an undeclared mode fails closed
+    // to 'scoped' and the worker tries to vend STS credentials for a
+    // nonexistent integration record, which always fails. This fixture's
+    // lambda binding is invoked directly under the worker's own execution
+    // role (see the SmokeEchoLambdaFunction grantInvoke in
+    // arbiter-stack.ts) — it never needs vended credentials of its own.
+    credentialMode: "none",
+    integrationBindings: [
+      {
+        integrationId: "smoke-echo-lambda",
+        integrationType: "lambda",
+        functionArn,
+      },
+    ],
+  });
+}
 
 function contentHashFor(functionArn: string): string {
   return createHash("sha256").update(`${TOOL_ID}:${functionArn}`).digest("hex");
@@ -93,17 +138,8 @@ export const handler: CloudFormationCustomResourceHandler = async (
       return;
     }
 
-    const environment = process.env.ENVIRONMENT ?? "";
     const smokeEnabled = process.env.SMOKE_FIXTURES_ENABLED === "true";
     const echoFunctionArn = process.env.SMOKE_ECHO_FUNCTION_ARN;
-
-    if (environment === "prod") {
-      console.log("Production environment — skipping smoke tool seed.");
-      await sendCfnResponse(event, context, "SUCCESS", {
-        message: "Skipped: production environment",
-      });
-      return;
-    }
 
     if (!smokeEnabled) {
       console.log("SMOKE_FIXTURES_ENABLED is not true — skipping.");
@@ -158,7 +194,7 @@ async function upsertRegistryRecord(
   // Idempotent: find existing record by name so re-runs don't create
   // duplicates. listResourceSummaries returns all CUSTOM records with
   // recordId/name/status — sufficient for the name filter.
-  let existing: { recordId: string; status: string } | undefined;
+  let existing: ExistingRecord | undefined;
   try {
     const summaries = await svc.listResourceSummaries();
     const match = summaries.find((s: { name?: string }) => s.name === TOOL_ID);
@@ -177,7 +213,12 @@ async function upsertRegistryRecord(
     try {
       const record = await svc.getResource("tool", TOOL_ID);
       if (record) {
-        existing = { recordId: record.recordId, status: record.status };
+        existing = {
+          recordId: record.recordId,
+          status: record.status,
+          customDescriptorContent: record.customDescriptorContent,
+          loaded: true,
+        };
       }
     } catch (err) {
       console.warn(
@@ -188,65 +229,13 @@ async function upsertRegistryRecord(
   }
 
   if (existing) {
-    console.log(
-      `Registry record for ${TOOL_ID} already exists (recordId=${existing.recordId}, status=${existing.status}).`,
-    );
-    if (existing.status === "APPROVED") {
-      return { recordId: existing.recordId, status: existing.status };
-    }
-    if (existing.status === "DRAFT") {
-      console.log("Submitting existing DRAFT record for approval...");
-      try {
-        const approved = await svc.submitForApproval(existing.recordId);
-        return {
-          recordId: approved.recordId,
-          status: approved.status ?? "PENDING_APPROVAL",
-        };
-      } catch (err) {
-        console.warn("submitForApproval on existing DRAFT failed:", err);
-        return { recordId: existing.recordId, status: existing.status };
-      }
-    }
-    // PENDING_APPROVAL, CREATING, or other — leave as-is.
-    return {
-      recordId: existing.recordId,
-      status: existing.status ?? "unknown",
-    };
+    return adoptExistingRecord(svc, existing, functionArn, contentHash);
   }
-
-  // Create the record with a `lambda` integration binding pointed at the
-  // echo function — this is what the worker's `invoke_binding("lambda")`
-  // dispatches on (`resolve_binding_type` reads `integrationType`,
-  // `_invoke_lambda_binding` reads `functionArn`).
-  const metadata = JSON.stringify({
-    citadelKind: "tool" as const,
-    toolId: TOOL_ID,
-    orgId: ORG_ID,
-    inputSchema: INPUT_SCHEMA,
-    contentHash,
-    createdBy: "SYSTEM_SEED",
-    // No-cloud-credential sentinel (resolve_tool_credential_mode in
-    // tool_run_handler.py): without this, an undeclared mode fails closed
-    // to 'scoped' and the worker tries to vend STS credentials for a
-    // nonexistent integration record, which always fails. This fixture's
-    // lambda binding is invoked directly under the worker's own execution
-    // role (see the SmokeEchoLambdaFunction grantInvoke in
-    // arbiter-stack.ts) — it never needs vended credentials of its own.
-    credentialMode: "none",
-    integrationBindings: [
-      {
-        integrationId: "smoke-echo-lambda",
-        integrationType: "lambda",
-        functionArn,
-      },
-    ],
-  });
 
   const created = await svc.createResource("tool", TOOL_ID, {
     name: TOOL_ID,
-    description:
-      "Smoke echo tool — returns inputs with a timestamp for non-prod testing.",
-    customMetadata: metadata,
+    description: SEED_DESCRIPTION,
+    customMetadata: buildMetadata(functionArn, contentHash),
   });
 
   console.log(
@@ -272,10 +261,9 @@ async function upsertRegistryRecord(
     console.log(
       `Registry record submitted for approval: status=${approved.status}`,
     );
-    return {
-      recordId: approved.recordId,
-      status: approved.status ?? "PENDING_APPROVAL",
-    };
+    const status = approved.status ?? "PENDING_APPROVAL";
+    logApprovalNeeded(status);
+    return { recordId: approved.recordId, status };
   } catch (err) {
     console.warn("submitForApproval failed (non-fatal):", err);
     return {
@@ -283,6 +271,124 @@ async function upsertRegistryRecord(
       status: stableStatus ?? created.status ?? "DRAFT",
     };
   }
+}
+
+interface ExistingRecord {
+  recordId: string;
+  status: string;
+  /** Present when the full record (not just a list summary) was loaded. */
+  customDescriptorContent?: string;
+  loaded?: boolean;
+}
+
+/**
+ * One line telling the operator what to do when the record is waiting for
+ * approval. The seeder never approves its own record (an environment
+ * without registry autoApproval needs an admin decision, once).
+ */
+function logApprovalNeeded(status: string): void {
+  if (status === "PENDING_APPROVAL") {
+    console.log(
+      `ACTION REQUIRED: registry record ${TOOL_ID} is PENDING_APPROVAL. An admin must approve ${TOOL_ID} once per environment (this seeder does not self-approve); the deployed smoke test-tool check fails until then.`,
+    );
+  }
+}
+
+/** True only when the record carries this seeder's fixture marker. */
+function isOwnedFixture(customDescriptorContent: string | undefined): boolean {
+  if (!customDescriptorContent) return false;
+  try {
+    const meta = JSON.parse(customDescriptorContent) as Record<string, unknown>;
+    return meta[FIXTURE_MARKER_KEY] === FIXTURE_MARKER_VALUE;
+  } catch {
+    // Unparseable metadata cannot carry the marker: not ours.
+    return false;
+  }
+}
+
+function storedContentHash(
+  customDescriptorContent: string | undefined,
+): string | undefined {
+  if (!customDescriptorContent) return undefined;
+  try {
+    const meta = JSON.parse(customDescriptorContent) as Record<string, unknown>;
+    return typeof meta.contentHash === "string" ? meta.contentHash : undefined;
+  } catch {
+    // Unparseable metadata has no stored hash.
+    return undefined;
+  }
+}
+
+/**
+ * Adopt or update an existing record named TOOL_ID — but only one this
+ * seeder created. A record with the same name that lacks the fixture marker
+ * belongs to someone else; log and skip rather than touch it.
+ */
+async function adoptExistingRecord(
+  svc: RegistryService,
+  existing: ExistingRecord,
+  functionArn: string,
+  contentHash: string,
+): Promise<RegistryResult> {
+  console.log(
+    `Registry record for ${TOOL_ID} already exists (recordId=${existing.recordId}, status=${existing.status}).`,
+  );
+
+  // List summaries carry no descriptor content: load the record to read
+  // the marker. A record that cannot be loaded cannot be proven ours.
+  let content = existing.customDescriptorContent;
+  let status = existing.status;
+  if (!existing.loaded) {
+    try {
+      const record = await svc.getResource("tool", existing.recordId);
+      content = record?.customDescriptorContent;
+      status = record?.status ?? status;
+    } catch (err) {
+      console.warn(
+        `Cannot load existing record ${existing.recordId} to verify the fixture marker; skipping:`,
+        err,
+      );
+      return { recordId: existing.recordId, status: SKIPPED_FOREIGN };
+    }
+  }
+
+  if (!isOwnedFixture(content)) {
+    console.warn(
+      `Registry record ${existing.recordId} is named ${TOOL_ID} but lacks the ${FIXTURE_MARKER_KEY}=${FIXTURE_MARKER_VALUE} marker; it was not created by this seeder. Leaving it untouched. Rename or delete it to let the seeder manage ${TOOL_ID}.`,
+    );
+    return { recordId: existing.recordId, status: SKIPPED_FOREIGN };
+  }
+
+  // Own record whose binding changed (e.g. the echo function ARN moved):
+  // rewrite the metadata. An edit demotes an APPROVED record to DRAFT, so
+  // fall through to the resubmit below.
+  if (storedContentHash(content) !== contentHash) {
+    console.log("Own record is out of date; updating its metadata...");
+    const updated = await svc.updateResource("tool", existing.recordId, {
+      description: SEED_DESCRIPTION,
+      customMetadata: buildMetadata(functionArn, contentHash),
+    });
+    status = updated.status ?? status;
+  }
+
+  if (status === "APPROVED") {
+    return { recordId: existing.recordId, status };
+  }
+  if (status === "DRAFT") {
+    console.log("Submitting existing DRAFT record for approval...");
+    try {
+      const approved = await svc.submitForApproval(existing.recordId);
+      const next = approved.status ?? "PENDING_APPROVAL";
+      logApprovalNeeded(next);
+      return { recordId: approved.recordId, status: next };
+    } catch (err) {
+      console.warn("submitForApproval on existing DRAFT failed:", err);
+      return { recordId: existing.recordId, status };
+    }
+  }
+  // PENDING_APPROVAL, CREATING, or other — leave as-is.
+  logApprovalNeeded(status);
+  return { recordId: existing.recordId, status: status || "unknown" };
 }
 
 /**
@@ -358,4 +464,13 @@ export function _resetSeedSmokeEchoTool(): void {
   registryService = null;
 }
 
-export { TOOL_ID, ORG_ID, INPUT_SCHEMA, SAFETY_MARGIN_MS, MAX_POLL_BUDGET_MS };
+export {
+  TOOL_ID,
+  ORG_ID,
+  FIXTURE_MARKER_KEY,
+  FIXTURE_MARKER_VALUE,
+  SKIPPED_FOREIGN,
+  INPUT_SCHEMA,
+  SAFETY_MARGIN_MS,
+  MAX_POLL_BUDGET_MS,
+};

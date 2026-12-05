@@ -6,12 +6,15 @@
  * a `lambda` integration binding pointed at SmokeEchoLambdaFunction.
  *
  * Verifies:
- *   - SmokeEchoLambdaFunction (the runnable fixture) exists in non-prod
- *   - Resource exists in non-prod (environment='test')
+ *   - SmokeEchoLambdaFunction (the runnable fixture) exists in every
+ *     environment, prod included
+ *   - Resource exists in non-prod (environment='test') and prod
  *   - ENVIRONMENT, SMOKE_FIXTURES_ENABLED, SMOKE_ECHO_FUNCTION_ARN env vars
  *     are set
  *   - Registry grants are present (no S3 grants — no bucket exists)
- *   - Resources are absent in prod
+ *   - The smokeFixturesEnabled prop (default true) is the only switch
+ *   - The seeder may update only a record it marked itself (registry
+ *     UpdateRegistryRecord is granted)
  */
 import * as cdk from "aws-cdk-lib";
 import { Match } from "aws-cdk-lib/assertions";
@@ -28,7 +31,10 @@ scaffoldServiceDockerfiles();
 
 import { ServicesStack } from "../lib/services-stack";
 
-function createStack(environment: string): cdk.assertions.Template {
+function createStack(
+  environment: string,
+  extra: { smokeFixturesEnabled?: boolean } = {},
+): cdk.assertions.Template {
   const app = new cdk.App();
   const prereqStack = new cdk.Stack(app, `PrereqStack-${environment}`, {
     env: { account: "123456789012", region: "us-east-1" },
@@ -40,6 +46,7 @@ function createStack(environment: string): cdk.assertions.Template {
 
   const stack = new ServicesStack(app, `TestServicesStack-${environment}`, {
     environment,
+    ...extra,
     agentEventBus,
     documentBucket,
     userOrgMembershipTable: dynamodb.Table.fromTableName(
@@ -107,6 +114,19 @@ describe("SeedSmokeEchoTool", () => {
       });
     });
 
+    it("grants UpdateRegistryRecord so the seeder can refresh its own marked record", () => {
+      template.hasResourceProperties("AWS::IAM::Policy", {
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Action: Match.arrayWith(["agent-registry:UpdateRegistryRecord"]),
+              Effect: "Allow",
+            }),
+          ]),
+        },
+      });
+    });
+
     it("grants registry write access (Create + Get + List + SubmitForApproval)", () => {
       template.hasResourceProperties("AWS::IAM::Policy", {
         PolicyDocument: {
@@ -130,27 +150,44 @@ describe("SeedSmokeEchoTool", () => {
     });
   });
 
-  describe("prod", () => {
+  describe("prod seeds too", () => {
     let template: cdk.assertions.Template;
 
     beforeAll(() => {
       template = createStack("prod");
     });
 
-    it("does NOT create the SeedSmokeEchoToolFunction in prod", () => {
-      const lambdas = template.findResources("AWS::Lambda::Function", {
-        Properties: {
-          Handler: "seed-smoke-echo-tool/index.handler",
+    it("creates the SeedSmokeEchoToolFunction in prod", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        Handler: "seed-smoke-echo-tool/index.handler",
+        Environment: {
+          Variables: Match.objectLike({
+            ENVIRONMENT: "prod",
+            SMOKE_FIXTURES_ENABLED: "true",
+          }),
         },
       });
-      expect(Object.keys(lambdas)).toHaveLength(0);
     });
 
-    it("does NOT create the SmokeEchoLambdaFunction in prod", () => {
+    it("creates the SmokeEchoLambdaFunction in prod", () => {
+      template.hasResourceProperties("AWS::Lambda::Function", {
+        FunctionName: "citadel-smoke-echo-prod",
+        Handler: "smoke-echo-lambda.handler",
+      });
+    });
+
+    it("creates the SeedSmokeEchoToolResource custom resource in prod", () => {
+      template.hasResourceProperties("AWS::CloudFormation::CustomResource", {
+        Version: "v2.0.0",
+      });
+    });
+  });
+
+  describe("smokeFixturesEnabled=false", () => {
+    it("omits the fixture when explicitly disabled", () => {
+      const template = createStack("test", { smokeFixturesEnabled: false });
       const lambdas = template.findResources("AWS::Lambda::Function", {
-        Properties: {
-          Handler: "smoke-echo-lambda.handler",
-        },
+        Properties: { Handler: "smoke-echo-lambda.handler" },
       });
       expect(Object.keys(lambdas)).toHaveLength(0);
     });

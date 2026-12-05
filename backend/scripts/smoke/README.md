@@ -6,8 +6,12 @@ Headless post-deploy smoke that validates the critical AppSync paths against a l
 
 - Node.js 26+
 - A deployed Citadel environment with a Cognito user pool client that has `ALLOW_ADMIN_USER_PASSWORD_AUTH` enabled
-- A Cognito user with access to the target project
-- The Echo Demo workflow and a smoke echo tool seeded in the deployment
+- A Cognito user with access to the target project. Use a dedicated smoke
+  user that can reach only the smoke project (no customer data): the smoke
+  signs in with its password on every deploy.
+- The Echo Demo workflow and the smoke echo tool seeded in the deployment.
+  The tool is seeded in every environment, `prod` included, under the
+  constant id `smoke-echo-tool` (set `SMOKE_TOOL_ID=smoke-echo-tool`)
 
 ## Environment variables
 
@@ -54,8 +58,25 @@ fixtures from its own environment:
 A failing check fails the deploy run (exit 1), and the report is kept in
 `deployment-smoke-report.json` at the repo root. In `dev` and `test` the smoke is
 skipped with a warning when a fixture variable is unset; elsewhere the run
-fails. The smoke echo tool is seeded outside `prod` only. Details:
+fails. The smoke echo tool is seeded in every environment. Details:
 `docs/DEPLOYMENT.md`, section "Post-deploy smoke".
+
+### Smoke fixture approval (once per environment)
+
+The seeder submits the `smoke-echo-tool` registry record for approval. When
+the registry has auto-approval (`-c registryAutoApproval=true`) it lands
+`APPROVED` and nothing more is needed. Otherwise it stays `PENDING_APPROVAL`
+(the seeder logs `ACTION REQUIRED: ... An admin must approve smoke-echo-tool
+once per environment`) and the `test-tool` check fails until an admin
+approves it on the `/approvals` page. The seeder never approves its own
+record.
+
+The seeder adopts or updates only a record that carries its marker
+(`citadelFixture=smoke-echo-tool` in the record metadata). A same-named
+record without the marker is logged and left untouched; rename or delete it
+to let the seeder manage `smoke-echo-tool`. A record created by an earlier
+non-prod seeder (before the marker existed) is treated the same way and is
+left as it is, which keeps it working.
 
 ## What each step proves
 

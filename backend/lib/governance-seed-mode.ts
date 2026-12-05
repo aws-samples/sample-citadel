@@ -1,4 +1,5 @@
 import type { Construct } from "constructs";
+import { isProductionLikeEnvironment } from "./environment-class";
 
 /**
  * Per-environment governance defaults (CIT-562).
@@ -49,15 +50,15 @@ const SEED_MODES: readonly GovernanceSeedMode[] = [
 ];
 
 /**
- * Environments that block by default. Wider than `isProdLikeEnvironment` in
- * alarm-delivery.ts (staging and prod only) on purpose: an environment named
- * `production` or `prod-eu` must not read as dev because of its spelling. The
- * `prod` prefix matches `setGovernanceMode`'s own rule for production.
+ * Environments that block by default: the shared production-like set
+ * (`environment-class.ts`), the same one alarm delivery and the alarm
+ * thresholds use. `staging`, `stage`, `preprod`, `prod`, `production`,
+ * `prd` and `prod-eu` are governed; `dev`, `test` and `devprod` are not. A
+ * name that only starts like a production name (`product-demo`) throws
+ * rather than guessing; set `ENVIRONMENT_CLASS=production|development`.
  */
-const GOVERNED_BY_DEFAULT = /^(stag(e|ing)|pre-?prod|prod|prd)/;
-
 export function isGovernedByDefaultEnvironment(environment: string): boolean {
-  return GOVERNED_BY_DEFAULT.test(environment);
+  return isProductionLikeEnvironment(environment);
 }
 
 /** Default for `APPROVAL_GATE_ENABLED` (a string, as the stack consumes it). */

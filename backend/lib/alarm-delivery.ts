@@ -4,6 +4,7 @@ import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import * as kms from "aws-cdk-lib/aws-kms";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as chatbot from "aws-cdk-lib/aws-chatbot";
+import { isProductionLikeEnvironment } from "./environment-class";
 
 /**
  * Configurable alarm-delivery destination for Citadel's SNS alarm topics.
@@ -112,14 +113,14 @@ export const ALARM_DELIVERY_ENV = {
  * Environments where an unconfigured/placeholder destination is fatal and
  * `ALARM_DELIVERY=none` needs a dated acknowledgement.
  *
- * Matches `staging` and any name that starts with `prod` or `prd`
- * (`prod`, `production`, `prod-eu`, `prd`, ...), case-insensitively. The
- * deployment docs use `prod`; the prefix match keeps a differently spelled
- * production name from slipping past as if it were dev. It errs towards
- * "prod-like": a name such as `product-demo` is treated as prod-like too.
+ * Delegates to the shared classifier (`environment-class.ts`): `staging`,
+ * `stage`, `preprod`, `pre-prod`, `prod`, `production` and `prd`, alone or
+ * followed by `-`, `_`, `.` or a digit, case-insensitively. A name that only
+ * starts like one of them (`product-demo`) is ambiguous and throws; set
+ * `ENVIRONMENT_CLASS=production|development` to resolve it.
  */
 export function isProdLikeEnvironment(environment: string): boolean {
-  return /^(staging|prod|prd)/.test(environment.trim().toLowerCase());
+  return isProductionLikeEnvironment(environment);
 }
 
 /**
