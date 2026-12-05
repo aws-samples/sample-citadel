@@ -1,114 +1,88 @@
 /**
- * TRIPWIRE — pins the "single GLOBAL admin tier" assumption.
+ * TRIPWIRE — pins the TWO-TIER admin model (CIT-567 slice 2, RR-08 in
+ * docs/RISK_REGISTER.md, ADR docs/adr/0003-org-admin-tier.md).
  *
- * WHY THIS EXISTS (finding 59e5a79c): an accepted risk is safe ONLY while
- * `admin` means platform-wide admin, i.e. while there is exactly one,
- * org-blind admin tier:
+ * HISTORY. Until slice 2 there was exactly one, org-blind admin tier: the
+ * Cognito group `admin`. `assignUserRole` / `removeUserRole` and the other
+ * user-management mutations performed no org confinement, and every org gate
+ * (`assertRowOrg` ...) lets an admin through, so a tenant could not get
+ * self-service administration without cross-tenant power. This file used to
+ * pin "exactly one global tier" so that an org-scoped tier could not appear by
+ * accident. Slice 2 introduces the org-scoped tier on purpose, and this file
+ * now pins its shape so it cannot be widened by accident:
  *
- *   1. `assignUserRole` / `removeUserRole` in
- *      backend/src/lambda/user-management-resolver.ts perform NO org
- *      confinement — an admin caller may mutate group membership (and
- *      `custom:organization`) of ANY user in ANY org, and may grant the
- *      `admin` group itself. (`assignUserRole` now rejects a `role` that is
- *      not one of the four platform roles before it writes anything; that
- *      is input validation, not org confinement.)
+ *   - `admin`     PLATFORM admin. `isAdminFromEvent` keeps meaning exactly
+ *                 this (exact match on the group "admin"), so every one of the
+ *                 ~85 existing bypass sites is unchanged.
+ *   - `org-admin` ORGANISATION admin. `isOrgAdminFromEvent` (exact match).
+ *                 It is NOT an admin to `isAdminFromEvent`, `assertRowOrg`,
+ *                 `canCallerSeeRow`, `resolveScopedOrgFromEvent` or
+ *                 `hasPermission`'s bypass; it holds a small, documented
+ *                 permission set. Its organisation is the membership-derived
+ *                 `custom:organization` claim, and the user-management and
+ *                 organisation resolvers confine it to that organisation via
+ *                 `assertCallerMayAdministerOrg` (the target's organisation is
+ *                 read from the TARGET's UserOrgMembership row, never from
+ *                 client input), refuse it any grant or removal of `admin` or
+ *                 `org-admin`, any self role change and any cross-organisation
+ *                 move, all before the first Cognito or DynamoDB write.
  *
- * CLOSED SINCE THE TRIPWIRE WAS WRITTEN (decision c5c8429a): the second
- * accepted risk, `setPromotionPolicy(orgId, ...)` writing a policy row for a
- * CLIENT-SUPPLIED orgId behind a bare `requireAdmin`, no longer exists.
- * `handler` in backend/src/lambda/promotion-policy-resolver.ts calls
- * `requireCallerOrgMatches` before BOTH `setPromotionPolicy` and
- * `getPromotionPolicy`, and an admin is not exempt: it compares the supplied
- * orgId with the caller's server-derived org and refuses a mismatch or an
- * unresolvable caller org. That control does not rely on the single global
- * tier, and P6 below pins it, so an org-scoped tier cannot reopen it by
- * accident.
- *
- * The remaining risk is harmless today precisely because any admin is a
- * platform admin. The moment an ORG-SCOPED admin tier exists (a tenant-level
- * admin who is an admin only within their own org), it becomes a
- * cross-tenant escalation path: an org admin of tenant A could grant
- * themselves roles in tenant B. The same applies to every org gate that
- * grants admins a bypass (e.g. `assertRowOrg` in
- * backend/src/utils/auth-event.ts returns early for admins), and to the other
- * user-management mutations (`adminCreateUser`, `adminResetUserPassword`,
- * `adminResendInvitation`, `listUsers`, `listOrganizations`).
- *
- * REVIEW 2026-12-04 (CIT-567, RR-08 in docs/RISK_REGISTER.md): the org-admin
- * tier is deferred until a second tenant exists; see docs/TENANCY.md. The
- * tier model below is unchanged.
- *
- * Nothing in the codebase enforces the single-global-tier assumption, so
- * an org-scoped tier would silently inherit these bypasses. This test
- * makes the assumption explicit and FAILS LOUDLY when it breaks.
+ * `setPromotionPolicy(orgId, ...)` is confined for EVERY caller by
+ * `requireCallerOrgMatches` (decision c5c8429a, P6 below); that control does
+ * not rely on the tier model and an org-admin cannot reopen it.
  *
  * WHAT TO DO WHEN THIS TEST FAILS
- * Do NOT simply update the pinned expectations. First close the accepted
- * risk that the failing pin has just invalidated:
- *   (a) add target-org vs caller-org reconciliation to `assignUserRole`
- *       and `removeUserRole` (user-management-resolver.ts) — a non-global
- *       admin must not mutate users outside their own org, and must never
- *       grant a tier broader than their own — and decide the same for the
- *       other user-management mutations and for `listUsers` and
- *       `listOrganizations`, which return every organisation to an admin;
- *   (b) keep the caller-org check on `setPromotionPolicy`
- *       (promotion-policy-resolver.ts, pinned by P6): it already confines
- *       every caller, admin included, to their own org;
- *   (c) audit every admin bypass keyed on `isAdminFromEvent` /
- *       `roles.includes("admin")` (e.g. `assertRowOrg`) and decide per
- *       site whether the new org-scoped tier may use it.
- * Only then update the expectations here to describe the new tier model.
+ * Do NOT simply update the pinned expectations. A failure means the tier model
+ * changed. Before changing a pin:
+ *   (a) re-read docs/adr/0003-org-admin-tier.md and update its call-site table
+ *       (a: confined, b: platform-only, c: cross-org bypasses left for
+ *       CIT-567 slice 3);
+ *   (b) keep the confinement of every user-management mutation and of
+ *       updateTagPolicy: own organisation only, nothing at or above org-admin;
+ *   (c) keep P6 (promotion-policy confinement).
  *
  * WHAT IS PINNED, AND WHY THESE ARTEFACTS
  *   P1. The set of Cognito groups declared in the CDK (synthesized
  *       CloudFormation template, read from `cdk.out/citadel-backend-<env>
  *       .template.json` rather than instantiating BackendStack in-process
  *       — see the import block below for why — NOT source text, so it is
- *       resilient to renames of construct ids, formatting, refactors).
- *       Post finding 7aa877f8,
- *       admin authority IS membership in the Cognito group "admin", and
- *       `AdminAddUserToGroupCommand` can only add users to groups that
- *       exist — so the declared group set is the entire role-tier
- *       universe. An org-scoped admin group appearing here is the
- *       clearest possible signal. Exact set equality is asserted, so
- *       ADDING a group fires and RENAMING a group fires (intentional:
- *       renames must force re-evaluation, not silently satisfy the pin).
+ *       resilient to renames of construct ids, formatting, refactors). The
+ *       declared group set is the entire role-tier universe, because
+ *       `AdminAddUserToGroupCommand` can only add users to groups that exist.
+ *       Exact set equality: ADDING or RENAMING a group fires. The admin-like
+ *       names are exactly {admin, org-admin}.
  *   P2. No runtime group provisioning: no production source references
  *       the Cognito `CreateGroupCommand` SDK symbol. Dynamically minting
  *       per-org groups (e.g. `admin-{orgId}`) is the one way to introduce
- *       org-scoped tiers WITHOUT touching the CDK group set; this scan is
- *       matching a precise SDK class name (the only programmatic
- *       group-creation path), not prose.
- *   P3. The admin derivation (backend/src/utils/auth-event.ts —
- *       the ONE shared derivation all resolvers delegate to post-PR-146)
- *       is org-blind and exact-match: exactly the flat group literal
- *       "admin" grants admin; org-qualified variants do not; the
- *       caller's `custom:organization` plays no part in the derivation.
- *       Asserted behaviourally, so it cannot be satisfied by renaming —
- *       loosening the match (prefix/suffix/case/qualified parsing) fires.
- *   P4. The role vocabulary of `hasPermission`
- *       (backend/src/utils/auth.ts) — extracted via TypeScript AST, not
- *       regex, so it survives formatting/comments: keys are exactly
- *       {project_manager, architect, developer}, all org-unqualified, and
- *       the flat "admin" role is a bypass for ALL permissions (the
- *       positive shape of "single global tier"). A new org-admin role key
- *       or a spread that hides one fires.
+ *       further tiers WITHOUT touching the CDK group set.
+ *   P3. The two derivations (backend/src/utils/auth-event.ts and
+ *       backend/src/utils/auth.ts) are exact-match: only the flat literal
+ *       "admin" is a platform admin, only the flat literal "org-admin" is an
+ *       org admin; qualified, case-folded or padded variants are neither;
+ *       `custom:organization` plays no part in either derivation; an org-admin
+ *       gets no row-gate bypass. Asserted behaviourally.
+ *   P4. The role vocabulary of `hasPermission` (backend/src/utils/auth.ts),
+ *       extracted via TypeScript AST, not regex: keys are exactly
+ *       {architect, developer, org-admin, project_manager}; `org-admin` holds
+ *       exactly the documented own-organisation subset and no wildcard; the
+ *       flat "admin" role remains a bypass for ALL permissions.
  *   P5. The user pool's custom attribute schema is exactly
- *       {role, organization} (synthesized template). An org-scoped tier
- *       modeled as a NEW attribute (e.g. `custom:org_role`,
- *       `custom:admin_orgs`) fires here.
+ *       {role, organization}. A tier modeled as a NEW attribute fires here.
+ *   P6. Promotion-policy reads and writes are confined to the caller's org.
+ *   P7. The user-management mutations resolve the caller's scope and refuse
+ *       an org-admin before their first write (static order check).
  *
  * WHAT THIS TRIPWIRE DOES **NOT** CATCH (known, accepted residual risk)
  *   - Delegating the EXISTING global `admin` group to tenant staff (an
- *     operator adding a customer's employee to `admin`): identical
- *     cross-tenant risk, zero code change — invisible to any code-level
- *     tripwire. That is an operational/process control, not a test.
- *   - Out-of-band group creation (AWS console, CLI
- *     `cognito-idp create-group`) — no artefact in this repo changes.
+ *     operator adding a customer's employee to `admin`): a cross-tenant power
+ *     with zero code change, invisible to any code-level tripwire. That is an
+ *     operational control. Use `org-admin` for tenant staff.
+ *   - The platform admin's cross-organisation bypasses (the ADR's group (c)),
+ *     which stay until CIT-567 slice 3.
+ *   - Out-of-band group creation (AWS console, CLI `cognito-idp
+ *     create-group`) — no artefact in this repo changes.
  *   - An org-scoped authorization scheme built in a brand-new module that
- *     never touches the pinned artefacts (e.g. a separate DynamoDB-backed
- *     entitlement table consulted by new resolvers). P1–P5 cover the
- *     existing admin plumbing, not every conceivable future one.
+ *     never touches the pinned artefacts.
  */
 
 import * as path from "path";
@@ -118,8 +92,19 @@ import { loadTemplate } from "../scripts/split-gates/template-utils";
 import type { CfnResource } from "../scripts/split-gates/types";
 import { guardCdkOutInCi } from "./helpers/cdk-out-guard";
 
-import { isAdminFromEvent, deriveRoles } from "../src/utils/auth-event";
-import { hasPermission, createAuthContext } from "../src/utils/auth";
+import {
+  isAdminFromEvent,
+  deriveRoles,
+  assertRowOrg,
+  canCallerSeeRow,
+  CrossOrgAccessError,
+} from "../src/utils/auth-event";
+import {
+  hasPermission,
+  createAuthContext,
+  isOrgAdminFromEvent,
+  assertCallerMayAdministerOrg,
+} from "../src/utils/auth";
 
 // P1/P5 read the SYNTHESIZED backend template from cdk.out instead of
 // instantiating BackendStack in-process (finding: CannotFindAsset in CI —
@@ -157,32 +142,45 @@ const backendTemplateExists = fs.existsSync(BACKEND_TEMPLATE_PATH);
 function tripwire(condition: boolean, detail: string): void {
   if (!condition) {
     throw new Error(
-      `TRIPWIRE FIRED — single-global-admin assumption broken (finding 59e5a79c / RR-08).\n` +
+      `TRIPWIRE FIRED — two-tier admin model changed (CIT-567 / RR-08).\n` +
         `${detail}\n` +
-        `An org-scoped or per-tenant admin tier appears to be introduced. The accepted risk this ` +
-        `assumption protected (RR-08) is now a live cross-tenant escalation path. Before updating this test, ` +
-        `you MUST: (1) add target-org vs caller-org reconciliation to assignUserRole/removeUserRole in ` +
-        `backend/src/lambda/user-management-resolver.ts, and decide the same for the other user-management ` +
-        `mutations and for listUsers/listOrganizations; (2) keep the caller-org check on setPromotionPolicy ` +
-        `in backend/src/lambda/promotion-policy-resolver.ts (P6 pins it); (3) audit every ` +
-        `isAdminFromEvent / roles.includes("admin") bypass of org gates (e.g. assertRowOrg in ` +
-        `backend/src/utils/auth-event.ts). See the header comment of ` +
+        `The admin tier model is {admin: platform, org-admin: one organisation}. A change to it is a ` +
+        `change to who can act across tenants. Before updating this test, you MUST: (1) keep every ` +
+        `user-management mutation and updateTagPolicy confined to the caller's own organisation for ` +
+        `an org-admin, with nothing granted or removed at or above org-admin (user-management-resolver.ts, ` +
+        `organization-resolver.ts); (2) keep the caller-org check on setPromotionPolicy (P6); (3) update ` +
+        `docs/adr/0003-org-admin-tier.md's call-site table for any isAdminFromEvent / ` +
+        `roles.includes("admin") bypass you add or change. See the header comment of ` +
         `backend/test/single-global-admin-tier-tripwire.test.ts. Do NOT simply update the expected values.`,
     );
   }
 }
 
-/** The complete, pinned role-tier universe. Exactly one entry grants admin. */
+/** The complete, pinned role-tier universe: exactly two entries are admin tiers. */
 const PINNED_GROUP_NAMES = [
   "admin",
   "architect",
   "developer",
+  "org-admin",
   "project_manager",
+];
+
+/** The own-organisation permission subset an org-admin holds, and no more. */
+const ORG_ADMIN_PERMISSIONS = [
+  "org:approval-settings:write",
+  "org:governance:read",
+  "org:promotion-policy:write",
+  "org:settings:write",
+  "org:users:manage",
+  "org:users:read",
 ];
 
 /** Plausible spellings of an org-scoped/per-tenant admin variant. Used as a
  * behavioural battery against the derivation functions — none may be treated
- * as admin, and none may grant any mapped permission. */
+ * as a PLATFORM admin (`isAdminFromEvent`), and none may grant any mapped
+ * permission through `custom:role`. Exactly one of them, "org-admin", is the
+ * real org-admin tier: it is accepted by `isOrgAdminFromEvent` (below) and by
+ * nothing else in this list. */
 const ORG_SCOPED_ADMIN_VARIANTS = [
   "org_admin",
   "org-admin",
@@ -249,7 +247,7 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       return out;
     }
 
-    test("P1: declared Cognito groups are EXACTLY {admin, architect, developer, project_manager}", () => {
+    test("P1: declared Cognito groups are EXACTLY {admin, architect, developer, org-admin, project_manager}", () => {
       const groups = resourcesOfType("AWS::Cognito::UserPoolGroup");
       const names = Object.values(groups)
         .map((g) => g.Properties?.GroupName as string)
@@ -261,9 +259,10 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       tripwire(
         added.length === 0,
         `New Cognito group(s) declared in the CDK: ${JSON.stringify(added)}. ` +
-          `The declared group set is the entire role-tier universe (admin is derived solely from ` +
-          `membership in the group "admin", and AdminAddUserToGroup can only target existing groups). ` +
-          `A new group — especially an org-qualified admin variant — means the tier model is changing.`,
+          `The declared group set is the entire role-tier universe (admin tiers are derived solely from ` +
+          `membership in the groups "admin" and "org-admin", and AdminAddUserToGroup can only target ` +
+          `existing groups). A new group — especially an org-qualified admin variant — means the tier ` +
+          `model is changing again.`,
       );
       tripwire(
         removed.length === 0,
@@ -274,18 +273,35 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       expect(names).toEqual(PINNED_GROUP_NAMES);
     });
 
-    test("P1: exactly ONE group grants admin, and its name is the flat, org-unqualified literal 'admin'", () => {
+    test("P1: exactly TWO admin-like groups, the flat literals 'admin' (platform) and 'org-admin' (organisation)", () => {
       const groups = resourcesOfType("AWS::Cognito::UserPoolGroup");
       const names = Object.values(groups).map(
         (g) => g.Properties?.GroupName as string,
       );
 
-      const adminLike = names.filter((n) => /admin/i.test(n));
+      const adminLike = names.filter((n) => /admin/i.test(n)).sort();
       tripwire(
-        adminLike.length === 1 && adminLike[0] === "admin",
+        JSON.stringify(adminLike) === JSON.stringify(["admin", "org-admin"]),
         `Admin-like Cognito group names found: ${JSON.stringify(adminLike)} — expected exactly ` +
-          `["admin"]. An org-qualified admin group (e.g. "org_admin", "admin:{orgId}") is the ` +
-          `clearest signal that an org-scoped admin tier is being introduced.`,
+          `["admin","org-admin"]. A per-tenant admin group (e.g. "admin:{orgId}") or a third tier ` +
+          `means the tier model is changing again.`,
+      );
+    });
+
+    test("P1: org-admin has a lower precedence (higher number) than admin, so admin outranks it", () => {
+      const groups = Object.values(
+        resourcesOfType("AWS::Cognito::UserPoolGroup"),
+      );
+      const precedence = (name: string): number | undefined =>
+        groups.find((g) => g.Properties?.GroupName === name)?.Properties
+          ?.Precedence as number | undefined;
+      const admin = precedence("admin");
+      const orgAdmin = precedence("org-admin");
+      tripwire(
+        typeof admin === "number" &&
+          typeof orgAdmin === "number" &&
+          admin < orgAdmin,
+        `Group precedence must rank admin (${admin}) ahead of org-admin (${orgAdmin}): lower number wins.`,
       );
     });
 
@@ -388,10 +404,10 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
   });
 
   // ————————————————————————————————————————————————————————————————————
-  // P3 — the shared admin derivation is org-blind and exact-match
+  // P3 — both derivations are exact-match; the org-admin gets no row bypass
   // ————————————————————————————————————————————————————————————————————
-  describe("P3 — admin derivation (auth-event.ts) is exact-match on the flat 'admin' group and org-blind", () => {
-    test("exact group 'admin' IS admin, in both array and comma-separated claim shapes", () => {
+  describe("P3 — admin derivations are exact-match on the flat 'admin' and 'org-admin' groups", () => {
+    test("exact group 'admin' IS a platform admin, in both array and comma-separated claim shapes", () => {
       expect(isAdminFromEvent(eventWithGroups(["admin"]))).toBe(true);
       expect(isAdminFromEvent(eventWithGroups("developer, admin"))).toBe(true);
       expect(
@@ -401,34 +417,60 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       ).toBe(true);
     });
 
-    test("the caller's custom:organization plays NO part in the admin derivation (admin is global, not org-relative)", () => {
-      // Admin with an org attribute is still admin — no org confinement
-      // exists in the derivation. This is the CURRENT (accepted-risk) shape.
+    test("exact group 'org-admin' IS an org admin, in both array and comma-separated claim shapes", () => {
+      expect(isOrgAdminFromEvent(eventWithGroups(["org-admin"]))).toBe(true);
+      expect(isOrgAdminFromEvent(eventWithGroups("developer, org-admin"))).toBe(
+        true,
+      );
+      expect(
+        isOrgAdminFromEvent({
+          identity: { claims: { "cognito:groups": ["org-admin"] } },
+        }),
+      ).toBe(true);
+    });
+
+    test("an org-admin is NOT a platform admin, and a platform admin is not (by group) an org-admin", () => {
+      tripwire(
+        isAdminFromEvent(eventWithGroups(["org-admin"])) === false,
+        "isAdminFromEvent now treats the group 'org-admin' as a platform admin: every cross-org bypass site opens to tenant staff.",
+      );
+      expect(isOrgAdminFromEvent(eventWithGroups(["admin"]))).toBe(false);
+      expect(deriveRoles(eventWithGroups(["org-admin"]))).toEqual([
+        "org-admin",
+      ]);
+    });
+
+    test("the caller's custom:organization plays NO part in either derivation (the organisation is applied by the confinement helper, not the derivation)", () => {
       expect(
         isAdminFromEvent(
           eventWithGroups(["admin"], { "custom:organization": "org-1" }),
         ),
       ).toBe(true);
-      // An org attribute alone (or with a forged custom:role) grants nothing.
       expect(
-        isAdminFromEvent(
-          eventWithClaimRole("admin", { "custom:organization": "org-1" }),
+        isOrgAdminFromEvent(
+          eventWithGroups(["org-admin"], { "custom:organization": "org-1" }),
         ),
-      ).toBe(false);
+      ).toBe(true);
+      // An org attribute alone (or with a forged custom:role) grants nothing.
+      for (const role of ["admin", "org-admin"]) {
+        const e = eventWithClaimRole(role, { "custom:organization": "org-1" });
+        expect(isAdminFromEvent(e)).toBe(false);
+        expect(isOrgAdminFromEvent(e)).toBe(false);
+      }
     });
 
     test.each(ORG_SCOPED_ADMIN_VARIANTS)(
-      "org-scoped admin variant %j in cognito:groups is NOT admin and derives no admin role",
+      "variant %j in cognito:groups is NOT a platform admin and derives no 'admin' role",
       (variant) => {
         tripwire(
           isAdminFromEvent(eventWithGroups([variant])) === false,
-          `isAdminFromEvent now treats the group ${JSON.stringify(variant)} as admin. The derivation ` +
-            `was exact-match on the single flat literal "admin"; recognising an org-qualified or ` +
-            `loosened variant means an org-scoped admin tier now exists.`,
+          `isAdminFromEvent now treats the group ${JSON.stringify(variant)} as platform admin. The derivation ` +
+            `is exact-match on the single flat literal "admin"; recognising an org-qualified or ` +
+            `loosened variant opens every cross-org bypass to it.`,
         );
         tripwire(
           isAdminFromEvent(eventWithGroups(`developer, ${variant}`)) === false,
-          `isAdminFromEvent (comma-separated shape) now treats ${JSON.stringify(variant)} as admin.`,
+          `isAdminFromEvent (comma-separated shape) now treats ${JSON.stringify(variant)} as platform admin.`,
         );
         tripwire(
           !deriveRoles(eventWithGroups([variant])).includes("admin"),
@@ -437,31 +479,130 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       },
     );
 
+    test.each(ORG_SCOPED_ADMIN_VARIANTS.filter((v) => v !== "org-admin"))(
+      "variant %j in cognito:groups is NOT an org-admin either (exact match, accepted only as the literal 'org-admin')",
+      (variant) => {
+        tripwire(
+          isOrgAdminFromEvent(eventWithGroups([variant])) === false,
+          `isOrgAdminFromEvent now treats the group ${JSON.stringify(variant)} as org-admin.`,
+        );
+        tripwire(
+          isOrgAdminFromEvent(eventWithGroups(`developer, ${variant}`)) ===
+            false,
+          `isOrgAdminFromEvent (comma-separated shape) now treats ${JSON.stringify(variant)} as org-admin.`,
+        );
+      },
+    );
+
+    test.each([
+      "Org-Admin",
+      "ORG-ADMIN",
+      " org-admin",
+      "org-admin ",
+      "org-admin:org-123",
+      "org-admin-org-123",
+    ])("near-miss %j of the org-admin literal is neither tier", (variant) => {
+      // Padding inside a comma-separated claim is trimmed by readGroups by
+      // design, so only the array shape is asserted for padded variants.
+      expect(isOrgAdminFromEvent(eventWithGroups([variant]))).toBe(false);
+      expect(isAdminFromEvent(eventWithGroups([variant]))).toBe(false);
+    });
+
     test.each(ORG_SCOPED_ADMIN_VARIANTS)(
-      "org-qualified custom:role claim %j derives no admin and grants ZERO mapped permissions",
+      "custom:role claim %j derives no role and grants ZERO mapped permissions (custom:role is never authorization)",
       (variant) => {
         const roles = deriveRoles(eventWithClaimRole(variant));
         tripwire(
-          !roles.includes("admin"),
-          `deriveRoles now maps custom:role=${JSON.stringify(variant)} to 'admin'.`,
+          !roles.includes("admin") && !roles.includes("org-admin"),
+          `deriveRoles now maps custom:role=${JSON.stringify(variant)} to an admin tier.`,
         );
         const ctx = createAuthContext(eventWithClaimRole(variant));
-        for (const permission of SAMPLE_PERMISSIONS) {
+        for (const permission of [
+          ...SAMPLE_PERMISSIONS,
+          ...ORG_ADMIN_PERMISSIONS,
+        ]) {
           tripwire(
             hasPermission(ctx, permission) === false,
-            `hasPermission grants ${JSON.stringify(permission)} to role ${JSON.stringify(variant)}. ` +
-              `An org-qualified role string entering the permission map means the role vocabulary ` +
-              `has grown an org dimension.`,
+            `hasPermission grants ${JSON.stringify(permission)} to custom:role ${JSON.stringify(variant)}.`,
           );
         }
       },
     );
 
-    test("the flat 'admin' role bypasses ALL permissions — the positive shape of the single global tier", () => {
+    test("the flat 'admin' role bypasses ALL permissions — the platform tier", () => {
       const ctx = { userId: "u-1", groups: ["admin"], roles: ["admin"] };
       for (const permission of SAMPLE_PERMISSIONS) {
         expect(hasPermission(ctx, permission)).toBe(true);
       }
+    });
+
+    test("an org-admin gets NO admin bypass: not the sample admin-only permissions, only the documented own-organisation set", () => {
+      const ctx = {
+        userId: "u-2",
+        groups: ["org-admin"],
+        roles: ["org-admin"],
+      };
+      for (const permission of SAMPLE_PERMISSIONS) {
+        tripwire(
+          hasPermission(ctx, permission) === false,
+          `hasPermission grants ${JSON.stringify(permission)} to an org-admin: the platform bypass leaked.`,
+        );
+      }
+      for (const permission of ORG_ADMIN_PERMISSIONS) {
+        expect(hasPermission(ctx, permission)).toBe(true);
+      }
+    });
+
+    describe("the org gates give an org-admin NO bypass (assertRowOrg is for platform admin only)", () => {
+      const orgAdminOf = (org: string) =>
+        eventWithGroups(["org-admin"], { "custom:organization": org });
+
+      test("assertRowOrg refuses an org-admin on another organisation's row and on a row with no org", async () => {
+        await expect(
+          assertRowOrg({ orgId: "org-B" }, orgAdminOf("org-A")),
+        ).rejects.toBeInstanceOf(CrossOrgAccessError);
+        await expect(
+          assertRowOrg({}, orgAdminOf("org-A")),
+        ).rejects.toBeInstanceOf(CrossOrgAccessError);
+        await expect(
+          assertRowOrg({ orgId: "org-A" }, orgAdminOf("org-A")),
+        ).resolves.toBeUndefined();
+      });
+
+      test("canCallerSeeRow refuses an org-admin on another organisation's row", async () => {
+        await expect(
+          canCallerSeeRow({ orgId: "org-B" }, orgAdminOf("org-A")),
+        ).resolves.toBe(false);
+        await expect(
+          canCallerSeeRow({ orgId: "org-A" }, orgAdminOf("org-A")),
+        ).resolves.toBe(true);
+      });
+
+      test("assertCallerMayAdministerOrg: platform admin passes; org-admin only for its own organisation; everyone else is refused", async () => {
+        await expect(
+          assertCallerMayAdministerOrg(eventWithGroups(["admin"]), "org-B"),
+        ).resolves.toBeUndefined();
+        await expect(
+          assertCallerMayAdministerOrg(orgAdminOf("org-A"), "org-A"),
+        ).resolves.toBeUndefined();
+        for (const target of ["org-B", "", null, undefined]) {
+          await expect(
+            assertCallerMayAdministerOrg(orgAdminOf("org-A"), target),
+          ).rejects.toBeInstanceOf(CrossOrgAccessError);
+        }
+        // an org-admin with no organisation claim
+        await expect(
+          assertCallerMayAdministerOrg(eventWithGroups(["org-admin"]), "org-A"),
+        ).rejects.toBeInstanceOf(CrossOrgAccessError);
+        for (const role of ["architect", "developer", "project_manager"]) {
+          await expect(
+            assertCallerMayAdministerOrg(
+              eventWithGroups([role], { "custom:organization": "org-A" }),
+              "org-A",
+            ),
+          ).rejects.toBeInstanceOf(CrossOrgAccessError);
+        }
+      });
     });
   });
 
@@ -469,7 +610,7 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
   // P4 — the hasPermission role vocabulary (TypeScript AST, not regex)
   // ————————————————————————————————————————————————————————————————————
   describe("P4 — hasPermission role vocabulary (auth.ts, extracted via AST)", () => {
-    test("rolePermissions keys are EXACTLY {architect, developer, project_manager}, statically enumerable, org-unqualified", () => {
+    test("rolePermissions keys are EXACTLY {architect, developer, org-admin, project_manager}, statically enumerable; org-admin holds exactly the documented subset", () => {
       const authPath = path.resolve(__dirname, "../src/utils/auth.ts");
       const source = fs.readFileSync(authPath, "utf8");
       const sf = ts.createSourceFile(
@@ -482,6 +623,7 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
       let found = false;
       let keys: string[] = [];
       let allStatic = true;
+      let orgAdminPerms: string[] | undefined;
 
       const visit = (node: ts.Node): void => {
         if (
@@ -497,6 +639,14 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
               const n = prop.name;
               if (ts.isIdentifier(n) || ts.isStringLiteral(n)) {
                 keys.push(n.text);
+                if (
+                  n.text === "org-admin" &&
+                  ts.isArrayLiteralExpression(prop.initializer)
+                ) {
+                  orgAdminPerms = prop.initializer.elements.map((e) =>
+                    ts.isStringLiteral(e) ? e.text : "<non-literal>",
+                  );
+                }
               } else {
                 allStatic = false; // computed property name — not enumerable
               }
@@ -513,32 +663,44 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
         found,
         `The 'rolePermissions' object literal was not found in backend/src/utils/auth.ts. The role ` +
           `vocabulary has moved or been restructured — re-locate it, re-verify it carries no org ` +
-          `dimension, and re-point this pin.`,
+          `dimension beyond org-admin, and re-point this pin.`,
       );
       tripwire(
         allStatic,
         `rolePermissions in auth.ts now contains a spread, computed key, or non-literal member — ` +
-          `the role vocabulary is no longer statically enumerable, so an org-scoped role could hide ` +
+          `the role vocabulary is no longer statically enumerable, so another admin-like role could hide ` +
           `inside it.`,
       );
 
       keys = keys.sort();
-      const expected = ["architect", "developer", "project_manager"];
+      const expected = [
+        "architect",
+        "developer",
+        "org-admin",
+        "project_manager",
+      ];
       const added = keys.filter((k) => !expected.includes(k));
       tripwire(
         added.length === 0,
         `New role key(s) in hasPermission's rolePermissions map: ${JSON.stringify(added)}. A new ` +
-          `role — especially an admin-like or org-qualified one — changes the tier model that the ` +
-          `two accepted risks depend on.`,
+          `role — especially an admin-like or org-qualified one — changes the tier model.`,
       );
       expect(keys).toEqual(expected);
 
       for (const k of keys) {
         tripwire(
-          !/admin/i.test(k) && !/[:/\\]/.test(k),
-          `Role key ${JSON.stringify(k)} looks admin-like or org-qualified.`,
+          k === "org-admin" || (!/admin/i.test(k) && !/[:/\\]/.test(k)),
+          `Role key ${JSON.stringify(k)} looks admin-like or org-qualified; only the literal "org-admin" is allowed.`,
         );
       }
+
+      tripwire(
+        JSON.stringify([...(orgAdminPerms ?? [])].sort()) ===
+          JSON.stringify(ORG_ADMIN_PERMISSIONS),
+        `The org-admin permission subset changed: ${JSON.stringify(orgAdminPerms)}. It must stay the ` +
+          `documented own-organisation set ${JSON.stringify(ORG_ADMIN_PERMISSIONS)}, with no "*" and no ` +
+          `platform permission.`,
+      );
     });
   });
 
@@ -627,6 +789,84 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
         `requireCallerOrgMatches in promotion-policy-resolver.ts now consults the caller's admin role. ` +
           `It must confine every caller, admin included, to their own organisation.`,
       );
+    });
+  });
+
+  // ————————————————————————————————————————————————————————————————————
+  // P7 — user-management mutations resolve the scope before their first write
+  // ————————————————————————————————————————————————————————————————————
+  describe("P7 — user-management mutations are scope-resolved and confined before any write (CIT-567 slice 2)", () => {
+    const UM_PATH = path.resolve(
+      __dirname,
+      "../src/lambda/user-management-resolver.ts",
+    );
+    const src = fs.readFileSync(UM_PATH, "utf8");
+
+    function fnBody(name: string): string {
+      const at = src.indexOf(`async function ${name}(`);
+      expect(at).toBeGreaterThan(-1);
+      const next = src.indexOf("\nasync function ", at + 10);
+      return src.slice(at, next === -1 ? undefined : next);
+    }
+
+    test.each([
+      "adminCreateUser",
+      "assignUserRole",
+      "removeUserRole",
+      "adminResetUserPassword",
+      "adminResendInvitation",
+    ])(
+      "%s resolves requireUserAdminScope and no longer gates on isAdminFromEvent alone",
+      (name) => {
+        const body = fnBody(name);
+        tripwire(
+          body.includes("requireUserAdminScope("),
+          `${name} no longer resolves the caller's scope through requireUserAdminScope.`,
+        );
+        tripwire(
+          !/isAdminFromEvent\(event\)/.test(body),
+          `${name} gates on isAdminFromEvent directly again: an org-admin would be locked out or, worse, ` +
+            `a later edit could grant it platform scope without confinement.`,
+        );
+      },
+    );
+
+    test.each([
+      "assignUserRole",
+      "removeUserRole",
+      "adminResetUserPassword",
+      "adminResendInvitation",
+    ])(
+      "%s runs authoriseOrgAdminTarget (target organisation from its membership row) before any write",
+      (name) => {
+        const body = fnBody(name);
+        const check = body.indexOf("authoriseOrgAdminTarget(");
+        tripwire(check > -1, `${name} does not call authoriseOrgAdminTarget.`);
+        const firstWrite = Math.min(
+          ...[
+            "new AdminAddUserToGroupCommand",
+            "new AdminRemoveUserFromGroupCommand",
+            "new AdminUpdateUserAttributesCommand",
+            "new AdminSetUserPasswordCommand",
+            "new PutCommand",
+            "writeAuditRow(",
+            "revokeTargetSessions(",
+          ]
+            .map((t) => body.indexOf(t))
+            .filter((i) => i >= 0),
+        );
+        tripwire(
+          check < firstWrite,
+          `${name} reaches a Cognito or DynamoDB write before the org-admin confinement check.`,
+        );
+      },
+    );
+
+    test("authoriseOrgAdminTarget reads the target's organisation from its membership row, not from client input or the display attribute", () => {
+      const body = fnBody("authoriseOrgAdminTarget");
+      expect(body).toContain("readTargetMembershipOrg(");
+      expect(body).toContain("assertCallerMayAdministerOrg(");
+      expect(body).not.toMatch(/\.organization\b/);
     });
   });
 });

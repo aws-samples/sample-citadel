@@ -25,8 +25,8 @@ import { deriveRoles, extractOrgFromEvent } from "../utils/auth-event";
  * `arguments.orgId` is reconciled against the caller's server-derived org
  * (`extractOrgFromEvent`) in the handler, BEFORE either op reads or
  * writes anything. A mismatch, or an unresolvable caller org, is rejected
- * with a structured access-denied error. Admin remains required
- * (unchanged, `requireAdmin` below) — this DELIBERATELY removes the prior
+ * with a structured access-denied error. Admin or org-admin remains
+ * required (`requireAdminOrOrgAdmin` below) — this DELIBERATELY removes the prior
  * global-admin cross-org policy write (an admin could previously pass any
  * `orgId` and mutate/read another org's promotion policy floor); admins
  * are now scoped to their own organisation like every other caller.
@@ -48,8 +48,21 @@ const docClient = DynamoDBDocumentClient.from(dynamoClient);
 const PROMOTION_POLICY_CONFIG_TABLE =
   process.env.PROMOTION_POLICY_CONFIG_TABLE!;
 
-function requireAdmin(authContext: AuthContext, action: string): void {
-  if (!authContext.roles?.includes("admin")) {
+/**
+ * Platform admin OR organisation administrator (CIT-567 slice 2). Both are
+ * confined to their own organisation by `requireCallerOrgMatches`, which the
+ * handler runs BEFORE either op (P6 in single-global-admin-tier-tripwire's
+ * successor pins the order), so accepting `org-admin` here cannot reach
+ * another organisation's policy. Any other role is refused.
+ */
+function requireAdminOrOrgAdmin(
+  authContext: AuthContext,
+  action: string,
+): void {
+  if (
+    !authContext.roles?.includes("admin") &&
+    !authContext.roles?.includes("org-admin")
+  ) {
     throw new Error(`UnauthorizedError: admin role required to ${action}`);
   }
 }
@@ -149,7 +162,7 @@ export async function setPromotionPolicy(
   input: PromotionPolicyConfigInput,
   authContext: AuthContext,
 ): Promise<PromotionPolicyConfig> {
-  requireAdmin(authContext, "modify promotion policy configuration");
+  requireAdminOrOrgAdmin(authContext, "modify promotion policy configuration");
 
   const config: PromotionPolicyConfig = {
     orgId,
@@ -174,7 +187,7 @@ export async function getPromotionPolicy(
   orgId: string,
   authContext: AuthContext,
 ): Promise<PromotionPolicyConfig | undefined> {
-  requireAdmin(authContext, "read promotion policy configuration");
+  requireAdminOrOrgAdmin(authContext, "read promotion policy configuration");
 
   const res = await docClient.send(
     new GetCommand({

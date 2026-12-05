@@ -655,7 +655,7 @@ To silence it, pin the bundling image so the preinstalled packages stop changing
 
 ### Backend Stack
 - **DynamoDB Tables**: Projects, Organizations, Integrations, Agent Status, Agent Config
-- **Cognito**: User Pool with groups (admin, project_manager, architect, developer)
+- **Cognito**: User Pool with groups (admin, org-admin, project_manager, architect, developer)
 - **AppSync API**: GraphQL API with real-time subscriptions
 - **Lambda Functions**: 27+ resolvers for API operations
 - **EventBridge**: Event bus for agent coordination
@@ -721,6 +721,7 @@ During first deployment, the following are automatically created:
 
 ### Cognito Groups
 - admin
+- org-admin
 - project_manager
 - architect
 - developer

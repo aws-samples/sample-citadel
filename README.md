@@ -57,7 +57,7 @@ State is event-driven and eventually consistent: EventBridge carries `citadel.*`
 - IAM trust-path and drift analysis, decision tracing, mismatch heatmaps, escalation ledgers, and rollout-readiness checks — surfaced in dedicated governance UI views.
 - Progressive enforcement modes — `permissive` (telemetry only) → `shadow` (block-in-logs) → `strict` (hard block) — with grandfathering so existing projects aren't broken by newly introduced gates.
 
-**Access Control.** App-level RBAC (owner/editor/viewer) integrated with Cognito groups, plus platform roles (admin, project manager, architect, developer).
+**Access Control.** App-level RBAC (owner/editor/viewer) integrated with Cognito groups, plus platform roles (admin, organisation admin, project manager, architect, developer). The organisation admin (`org-admin`) manages the users and settings of one organisation; the platform `admin` acts across organisations.
 
 **Security by construction.** Least-privilege IAM via a central PolicyManager, KMS encryption at rest (including SSE-KMS-enforced transcript buckets that deny non-KMS writes), TLS in transit, field-scoped AppSync grants, input validation and credential redaction at the resolver boundary, and cdk-nag checks in the build.
 

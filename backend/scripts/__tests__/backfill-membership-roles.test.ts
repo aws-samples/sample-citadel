@@ -44,6 +44,8 @@ describe("selectRole", () => {
     ["developer"],
     ["architect", "admin"],
     ["architect", "developer"],
+    ["developer", "org-admin"],
+    ["org-admin", "admin"],
     ["", "developer"],
   ];
 

@@ -16,10 +16,17 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import * as crypto from "crypto";
 import {
   DynamoDBDocumentClient,
+  GetCommand,
   PutCommand,
   ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import {
+  assertCallerMayAdministerOrg,
+  isAdminTierRole,
+  isOrgAdminFromEvent,
+  mayAdministerOrg,
+} from "../utils/auth";
 import { assertOrgNameExists } from "../utils/org-name";
 import { assertLiveAuthority } from "../utils/live-authz";
 import {
@@ -118,6 +125,121 @@ async function requireTarget(
 }
 
 /**
+ * Who is administering (CIT-567 slice 2). A platform admin acts on any
+ * organisation, as before. An organisation administrator (`org-admin`) acts
+ * only inside the organisation named by their membership-derived claim.
+ */
+type AdminScope = { platform: true } | { platform: false; org: string };
+
+/**
+ * Resolves the caller's administration scope, or throws `denial` when the
+ * caller is neither a platform admin nor an org-admin. Runs before any read
+ * or write of the operation it guards. An org-admin whose token carries no
+ * organisation claim is refused (fail closed).
+ */
+async function requireUserAdminScope(
+  event: UserManagementResolverEvent,
+  denial: string,
+): Promise<AdminScope> {
+  if (isAdminFromEvent(event)) return { platform: true };
+  if (isOrgAdminFromEvent(event)) {
+    const org = await extractOrgFromEvent(event);
+    if (!org) throw new Error("Unable to determine caller's organization");
+    return { platform: false, org };
+  }
+  throw new Error(denial);
+}
+
+/**
+ * The target's organisation, from ITS UserOrgMembership row (strongly
+ * consistent read by `sub`). Never from client input and never from the
+ * `custom:organization` display attribute, which can disagree with the row.
+ * Undefined when the target has no row (it is then in no organisation, so an
+ * org-admin may not touch it). Read-only.
+ */
+async function readTargetMembershipOrg(
+  targetSub: string,
+): Promise<string | undefined> {
+  if (!USER_ORG_MEMBERSHIP_TABLE) {
+    throw new Error(
+      "Cannot administer users: USER_ORG_MEMBERSHIP_TABLE is not configured",
+    );
+  }
+  const res = await dynamoClient.send(
+    new GetCommand({
+      TableName: USER_ORG_MEMBERSHIP_TABLE,
+      Key: { sub: targetSub },
+      ConsistentRead: true,
+    }),
+  );
+  const orgName = (res?.Item as { orgName?: unknown } | undefined)?.orgName;
+  return typeof orgName === "string" && orgName.length > 0
+    ? orgName
+    : undefined;
+}
+
+/**
+ * Org-admin confinement for ONE target user (CIT-567 slice 2). Every check
+ * here is a read; the caller invokes it before its first Cognito or DynamoDB
+ * write, so a refusal leaves nothing changed. Refuses, in order:
+ *  - a role operation on oneself (no self-grant, no self-demotion);
+ *  - a target whose organisation (from its membership row) is not the
+ *    caller's, or which has no membership row;
+ *  - a target that currently holds `admin` or `org-admin`;
+ *  - a granted or removed role at or above the org-admin tier.
+ * The refusal for a foreign organisation is the generic CrossOrgAccessError.
+ */
+async function authoriseOrgAdminTarget(
+  event: UserManagementResolverEvent,
+  scope: { platform: false; org: string },
+  callerUsername: string,
+  userId: string,
+  opts: { requestedRole?: string; roleOperation: boolean },
+): Promise<void> {
+  if (opts.roleOperation && userId === callerUsername) {
+    throw new Error("Organisation administrators cannot change their own role");
+  }
+  const target = await requireTarget(userId);
+  const callerSub = event.identity?.sub || event.identity?.claims?.sub;
+  if (opts.roleOperation && callerSub && target.sub === callerSub) {
+    throw new Error("Organisation administrators cannot change their own role");
+  }
+  const targetOrg = await readTargetMembershipOrg(target.sub);
+  await assertCallerMayAdministerOrg(event, targetOrg);
+
+  const groupsResponse = await cognitoClient.send(
+    new AdminListGroupsForUserCommand({
+      UserPoolId: USER_POOL_ID,
+      Username: userId,
+    }),
+  );
+  const currentGroups = (groupsResponse?.Groups ?? [])
+    .map((g) => g.GroupName)
+    .filter((name): name is string => !!name);
+  if (currentGroups.some((g) => isAdminTierRole(g))) {
+    throw new Error(
+      "Organisation administrators cannot modify an admin or org-admin " +
+        "(an organisation keeps its last org-admin)",
+    );
+  }
+  if (opts.requestedRole !== undefined) {
+    if (
+      !mayAdministerOrg({
+        callerRole: "org-admin",
+        callerOrg: scope.org,
+        targetOrg,
+        targetRole: opts.requestedRole,
+      })
+    ) {
+      throw new Error(
+        "Organisation administrators cannot grant or remove the admin or " +
+          "org-admin role",
+      );
+    }
+  }
+}
+
+/**
  * Revokes the target's sessions (CIT-463): raise the `revokedBefore`
  * watermark on the membership row FIRST, then AdminUserGlobalSignOut.
  * AdminUserGlobalSignOut alone only stops refresh; an unexpired ID/access
@@ -173,7 +295,11 @@ const LIVE_AUTHORITY_FIELDS: ReadonlySet<string> = new Set([
 /** AppSync event slice this resolver reads: Cognito identity + arguments. */
 interface UserManagementResolverEvent {
   info: { fieldName: string };
-  identity?: { username?: string; claims?: { username?: string } };
+  identity?: {
+    username?: string;
+    sub?: string;
+    claims?: { username?: string; sub?: string };
+  };
   arguments: {
     userId: string;
     role: string;
@@ -481,12 +607,12 @@ async function assignUserRole(
     throw new Error("Unable to determine caller identity");
   }
 
-  // Check if caller is admin (JWT claim — finding a)
-  const callerIsAdmin = isAdminFromEvent(event);
-
-  if (!callerIsAdmin) {
-    throw new Error("Only administrators can assign user roles");
-  }
+  // Platform admin, or an org-admin confined to their own organisation
+  // (CIT-567 slice 2). Resolved from the JWT claims (finding a).
+  const scope = await requireUserAdminScope(
+    event,
+    "Only administrators can assign user roles",
+  );
 
   // CIT-567: `role` names a Cognito group. Validate it BEFORE any read or
   // write: an unknown name used to fail at AdminAddUserToGroup, after the user
@@ -495,6 +621,23 @@ async function assignUserRole(
   // The rejected value is not echoed (it is caller-controlled).
   if (!isPlatformRole(role)) {
     throw new Error(`role must be one of: ${PLATFORM_ROLE_NAMES.join(", ")}`);
+  }
+
+  // CIT-567 slice 2: an org-admin may assign only roles below admin and
+  // org-admin, only to a user of their own organisation (resolved from the
+  // target's membership row), and may not move a user to another
+  // organisation. Every refusal is a read-only check made before the first
+  // write below.
+  if (!scope.platform) {
+    if (organization !== undefined && organization !== scope.org) {
+      throw new Error(
+        "Organisation administrators cannot move a user to another organisation",
+      );
+    }
+    await authoriseOrgAdminTarget(event, scope, callerUsername, userId, {
+      requestedRole: role,
+      roleOperation: true,
+    });
   }
 
   redactingLogger.info(
@@ -543,7 +686,9 @@ async function assignUserRole(
   const revokedBefore = nextRevocationWatermark();
 
   // The audit row is filed under the tenant the user will belong to.
-  const auditOrg = organization || previousOrg;
+  // An org-admin's audit row is filed under the caller's own (verified)
+  // organisation, not the display attribute, which can disagree with the row.
+  const auditOrg = scope.platform ? organization || previousOrg : scope.org;
   if (!auditOrg) {
     throw new Error(
       `User ${userId} has no organization on record; pass an organization ` +
@@ -777,11 +922,22 @@ async function removeUserRole(
     throw new Error("Unable to determine caller identity");
   }
 
-  // Check if caller is admin (JWT claim — finding a)
-  const callerIsAdmin = isAdminFromEvent(event);
-
-  if (!callerIsAdmin) {
-    throw new Error("Only administrators can remove user roles");
+  // Platform admin, or an org-admin confined to their own organisation
+  // (CIT-567 slice 2). Resolved from the JWT claims (finding a).
+  const scope = await requireUserAdminScope(
+    event,
+    "Only administrators can remove user roles",
+  );
+  if (!scope.platform) {
+    // An org-admin may remove only a platform role below admin and org-admin
+    // from a user of their own organisation; a refusal is read-only.
+    if (!isPlatformRole(role)) {
+      throw new Error(`role must be one of: ${PLATFORM_ROLE_NAMES.join(", ")}`);
+    }
+    await authoriseOrgAdminTarget(event, scope, callerUsername, userId, {
+      requestedRole: role,
+      roleOperation: true,
+    });
   }
 
   // Resolve the target BEFORE the change (CIT-463): its sub keys the
@@ -998,11 +1154,18 @@ async function adminResetUserPassword(
     throw new Error("Unable to determine caller identity");
   }
 
-  // Check if caller is admin (JWT claim — finding a)
-  const callerIsAdmin = isAdminFromEvent(event);
-
-  if (!callerIsAdmin) {
-    throw new Error("Only administrators can reset user passwords");
+  // Platform admin, or an org-admin confined to their own organisation
+  // (CIT-567 slice 2). Resolved from the JWT claims (finding a). The
+  // org-admin target check sits OUTSIDE the try below: its refusal must throw,
+  // not turn into a `success: false` body.
+  const scope = await requireUserAdminScope(
+    event,
+    "Only administrators can reset user passwords",
+  );
+  if (!scope.platform) {
+    await authoriseOrgAdminTarget(event, scope, callerUsername, userId, {
+      roleOperation: false,
+    });
   }
 
   try {
@@ -1057,14 +1220,20 @@ async function adminCreateUser(
     throw new Error("Unable to determine caller identity");
   }
 
-  // Check if caller is admin (JWT claim — finding a)
-  const callerIsAdmin = isAdminFromEvent(event);
-
-  if (!callerIsAdmin) {
-    throw new Error("Only administrators can create users");
-  }
+  // Platform admin, or an org-admin who may create users only in their own
+  // organisation (CIT-567 slice 2). Resolved from the JWT claims (finding a).
+  const scope = await requireUserAdminScope(
+    event,
+    "Only administrators can create users",
+  );
 
   const { email, givenName, familyName, organization } = input;
+
+  if (!scope.platform && organization && organization !== scope.org) {
+    throw new Error(
+      "Organisation administrators can only create users in their own organisation",
+    );
+  }
 
   // RATIFIED decision 228b3cc8 piece 5 (finding cbbc3be1): organization is
   // REQUIRED at creation time, with NO invented default. Previously the
@@ -1241,11 +1410,17 @@ async function adminResendInvitation(
     throw new Error("Unable to determine caller identity");
   }
 
-  // Check if caller is admin (JWT claim — finding a)
-  const callerIsAdmin = isAdminFromEvent(event);
-
-  if (!callerIsAdmin) {
-    throw new Error("Only administrators can resend invitations");
+  // Platform admin, or an org-admin confined to their own organisation
+  // (CIT-567 slice 2). Resolved from the JWT claims (finding a). The
+  // org-admin target check sits OUTSIDE the try below so a refusal throws.
+  const scope = await requireUserAdminScope(
+    event,
+    "Only administrators can resend invitations",
+  );
+  if (!scope.platform) {
+    await authoriseOrgAdminTarget(event, scope, callerUsername, userId, {
+      roleOperation: false,
+    });
   }
 
   try {

@@ -5,8 +5,8 @@
  * that changes a member's groups (assignUserRole, removeUserRole) removes all
  * groups before it adds one, so a member holds one group in practice. A
  * member that somehow holds several resolves the way the admin user listing
- * does (user-management-resolver.ts getUser): `admin` wins, otherwise the
- * first group. The backfill script (scripts/backfill-membership-roles.ts)
+ * does (user-management-resolver.ts getUser): `admin` wins, then `org-admin`
+ * (CIT-567), otherwise the first group. The backfill script (scripts/backfill-membership-roles.ts)
  * keeps its own copy of this rule, because it imports no local module; a test
  * pins the two together.
  */
@@ -16,7 +16,11 @@ export function selectMembershipRole(
   const names = groups.filter(
     (g): g is string => typeof g === "string" && g.length > 0,
   );
-  return names.find((n) => n === "admin") ?? names[0];
+  return (
+    names.find((n) => n === "admin") ??
+    names.find((n) => n === "org-admin") ??
+    names[0]
+  );
 }
 
 /**
@@ -29,6 +33,7 @@ export function selectMembershipRole(
  */
 export const PLATFORM_ROLE_NAMES = [
   "admin",
+  "org-admin",
   "project_manager",
   "architect",
   "developer",
