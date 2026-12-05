@@ -189,11 +189,41 @@ def test_strict_missing_status_created_at_none_refused_even_with_no_cutoff():
     assert result.reason == "approval_absent_missing_status"
 
 
-def test_strict_missing_status_no_cutoff_set_with_created_at_is_grandfathered():
-    # effective_at is None (pre-shadow-flip): is_grandfathered_pure(created_at, None) -> True.
+@pytest.mark.parametrize("effective_at", [None, "", "__EMPTY__", "not-a-date"])
+def test_strict_missing_status_no_usable_cutoff_is_refused_with_cutoff_missing(effective_at):
+    # G27: strict with no usable cutoff grandfathers nobody, so the
+    # MISSING_STATUS excuse is withheld and the decision says why.
     resolution = ApprovalResolution(status=ApprovalStatus.MISSING_STATUS, created_at=BEFORE)
-    result = decide(resolution, "strict", None)
+    result = decide(resolution, "strict", effective_at)
+    assert result.refused is True
+    assert result.reason == "approval_absent_missing_status"
+    assert result.failure_class == "APPROVAL_ABSENT"
+    assert result.grandfather_reason == "cutoff_missing"
+
+
+def test_strict_missing_status_valid_cutoff_carries_no_grandfather_reason():
+    resolution = ApprovalResolution(status=ApprovalStatus.MISSING_STATUS, created_at=BEFORE)
+    result = decide(resolution, "strict", CUTOFF)
     assert result.refused is False
+    assert result.grandfather_reason is None
+
+
+@pytest.mark.parametrize("effective_at", [None, "", "__EMPTY__", "not-a-date"])
+def test_shadow_missing_status_no_usable_cutoff_records_would_block_with_reason(effective_at):
+    resolution = ApprovalResolution(status=ApprovalStatus.MISSING_STATUS, created_at=BEFORE)
+    result = decide(resolution, "shadow", effective_at)
+    assert result.refused is False
+    assert result.would_block is True
+    assert result.grandfather_reason == "cutoff_missing"
+
+
+@pytest.mark.parametrize("effective_at", [None, "", "__EMPTY__", "not-a-date"])
+def test_permissive_missing_status_no_usable_cutoff_is_unchanged(effective_at):
+    resolution = ApprovalResolution(status=ApprovalStatus.MISSING_STATUS, created_at=BEFORE)
+    result = decide(resolution, "permissive", effective_at)
+    assert result.refused is False
+    assert result.would_block is True
+    assert result.grandfather_reason is None
 
 
 def test_strict_unknown_record_refused_regardless_of_created_at():

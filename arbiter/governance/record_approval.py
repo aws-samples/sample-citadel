@@ -34,7 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-from .grandfathering import is_grandfathered_pure
+from .grandfathering import CUTOFF_MISSING, decide_grandfathered, is_cutoff_missing
 
 # Field names on the citadel-agents cache item, matching the shared
 # constant module ``backend/src/lambda/approval-cache-fields.ts``. Sourced
@@ -105,6 +105,11 @@ class ApprovalDecision:
     reason: str | None
     failure_class: str | None
     would_block: bool
+    # ``cutoff_missing`` when the MISSING_STATUS grandfathering excuse was
+    # withheld because shadow/strict has no usable ``effective_at`` (G27);
+    # otherwise ``None``. Informational: ``refused`` / ``would_block`` already
+    # carry the verdict.
+    grandfather_reason: str | None = None
 
 
 class RecordNotApprovedError(Exception):
@@ -157,6 +162,13 @@ def decide(
             reason=None,
             failure_class=None,
             would_block=would_block,
+            grandfather_reason=(
+                CUTOFF_MISSING
+                if enforcement_mode == "shadow"
+                and resolution.status == ApprovalStatus.MISSING_STATUS
+                and is_cutoff_missing(effective_at)
+                else None
+            ),
         )
 
     if resolution.status == ApprovalStatus.APPROVED:
@@ -177,9 +189,10 @@ def decide(
         # branch would return True; explicitly refuse absent created_at in
         # strict instead, per design Change 3 (do not rely on backfill
         # alone to close the fail-open hole).
-        if resolution.created_at is not None and is_grandfathered_pure(
-            resolution.created_at, effective_at
-        ):
+        grandfather = decide_grandfathered(
+            resolution.created_at, effective_at, enforcement_mode
+        )
+        if resolution.created_at is not None and grandfather.grandfathered:
             return ApprovalDecision(
                 refused=False, reason=None, failure_class=None, would_block=True,
             )
@@ -188,6 +201,7 @@ def decide(
             reason="approval_absent_missing_status",
             failure_class="APPROVAL_ABSENT",
             would_block=True,
+            grandfather_reason=grandfather.reason,
         )
 
     if resolution.status == ApprovalStatus.UNKNOWN_RECORD:

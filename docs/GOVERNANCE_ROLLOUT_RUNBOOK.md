@@ -110,8 +110,18 @@ parameter works, and it skips every check above: no admin check, no
 acknowledgement, no transition matrix (it will write `permissive` → `strict` in
 production or `strict` → `shadow` without complaint), no `effective_at` stamp, no
 audit event and no refresher. A `shadow` or `strict` written this way over an
-`__EMPTY__` cutoff leaves every project grandfathered, so the newer gates apply
-to none of them. Use the CLI only to restore a recorded value after a deploy
+`__EMPTY__` cutoff grandfathers nobody until `effective_at` is stamped: both
+runtimes carry the decision reason `cutoff_missing`, `strict` blocks and
+`shadow` records would-block, and `GovernanceModeUnresolved` fires with
+`Reason=cutoff_missing`. **Out-of-band flips: always stamp `effective_at`.**
+`setGovernanceMode` does it for you; after a CLI flip run
+
+```bash
+aws ssm put-parameter --name /citadel/governance/effective_at/<env> --type String --overwrite \
+  --value "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+```
+
+unless the parameter already holds a timestamp you want to keep. Use the CLI only to restore a recorded value after a deploy
 (see [RUNBOOKS.md, Mode parameters after a deploy](RUNBOOKS.md#mode-parameters-after-deploy))
 or as a break-glass action during an incident, and record why in the incident
 ticket.
@@ -405,7 +415,7 @@ A production-like environment is one the shared classifier (`backend/lib/environ
    aws ssm get-parameter --name /citadel/governance/effective_at/<env> --query Parameter.Value --output text # an ISO timestamp, not __EMPTY__
    ```
 
-   `__EMPTY__` means every project is grandfathered and no new gate applies to it. Find out why the trigger did not run before going further.
+   `__EMPTY__` means nothing is grandfathered in `shadow` or `strict` (`GovernanceModeUnresolved` fires with `Reason=cutoff_missing`, see [RUNBOOKS.md](RUNBOOKS.md#governance-cutoff-missing)): `strict` would block every project and every agent without a release, and `shadow` records them all as would-block, which buries the soak signal. Find out why the trigger did not run, and stamp the cutoff, before going further.
 3. **Confirm the gate is evaluating.** `ApprovalDispatchEvaluated` and, when the release gate is wired, `ReleaseDispatchEvaluated` must be non-zero within the first day of real traffic. Zero means the gate is not being reached.
 4. **Confirm nothing is unresolved.** `GovernanceModeUnresolved` and `GovernancePolicyInvalid` stay at zero. A non-zero `GovernancePolicyInvalid` means a policy row is unusable and `strict` would refuse or drop it; fix it first ([citadel-governance-policy-invalid](RUNBOOKS.md#citadel-governance-policy-invalid)).
 5. **Soak.** Run at least 7 days in `shadow` (longer needs no sign-off, shorter needs a tech-lead sign-off in the change ticket). Read the would-block counters every day: `ApprovalDispatchWouldBlock`, `ReleaseDispatchWouldBlock` (when wired), `ApprovalPolicyWouldBlock` and `TagPolicyWouldBlock`. Each non-zero day is a request `strict` would have refused. Find the caller, then fix the data or the policy, or accept the refusal. The soak restarts after any fix that changes what would be blocked.
@@ -447,17 +457,20 @@ the Python resolver also reads (see `effective_at` below).
   30 seconds. Each unresolved read logs a WARNING and emits the
   `GovernanceModeUnresolved` metric (namespace `Citadel/Workflows`,
   dimension `Reason` = `environment_unset` | `ssm_error` |
-  `invalid_value`). The TypeScript reader (`governance-flag.ts`) follows
-  the same rule and emits the same metric (`ssm_error` | `invalid_value`).
+  `invalid_value` | `org_read_error` | `cutoff_missing`). The TypeScript
+  reader (`governance-flag.ts`) follows the same rule and emits the same
+  metric (`ssm_error` | `invalid_value` | `cutoff_missing`).
   The ArbiterStack `GovernanceModeUnresolvedAlarm`
   (`citadel-governance-mode-unresolved-<env>`) pages on Sum > 0 over 5
-  minutes across all three `Reason` values.
+  minutes across all five `Reason` values.
 - **No-SSM-call condition:** if `ENVIRONMENT` is unset, the SSM lookup is
   skipped entirely (there is no well-formed parameter path to query) and
   `strict` is returned immediately (metric emitted once per cold start).
 - **`effective_at`:** a missing parameter (`ParameterNotFound`) or the
-  seeded `__EMPTY__` value means no cutoff (everyone grandfathered). A
-  transport error or invalid timestamp returns the last-known-good
+  seeded `__EMPTY__` value means no cutoff. Under `permissive` everyone is
+  grandfathered. Under `shadow` or `strict` nobody is (decision reason and
+  metric `Reason` `cutoff_missing`; stamp `effective_at`, see the CLI
+  caveat above). A transport error or invalid timestamp returns the last-known-good
   cutoff, or, with none, an "unresolved" sentinel that is treated as not
   grandfathered.
 - **Cache TTL:** 300 seconds, cached in-process per environment name.

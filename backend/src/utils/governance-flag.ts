@@ -15,7 +15,7 @@
  * ('shadow' or 'permissive') would turn an SSM outage into an unnoticed
  * bypass of the gate verdict. Every unresolved read emits the
  * `GovernanceModeUnresolved` metric (namespace `Citadel/Workflows`,
- * dimension `Reason` = ssm_error | invalid_value) and logs a warning; the
+ * dimension `Reason` = ssm_error | invalid_value | cutoff_missing) and logs a warning; the
  * ArbiterStack `GovernanceModeUnresolvedAlarm` pages on it. The failure is
  * cached for only FAILURE_RETRY_TTL_SECONDS (30 s), not the success TTL.
  *
@@ -26,8 +26,11 @@
  * the same literals.
  *
  * effective_at (grandfathering cutoff):
- *   - ParameterNotFound, '' or '__EMPTY__' -> null (no cutoff yet; everyone
- *     is grandfathered, legitimate pre-flip state).
+ *   - ParameterNotFound, '' or '__EMPTY__' -> null (no cutoff yet; under
+ *     permissive everyone is grandfathered, the legitimate pre-flip state.
+ *     Under shadow/strict `decideGrandfathered` grandfathers nobody and
+ *     `noteCutoffMissing` emits `GovernanceModeUnresolved{Reason=
+ *     cutoff_missing}`; see is-grandfathered.ts).
  *   - transport error / invalid timestamp -> last-known-good value if any,
  *     otherwise EFFECTIVE_AT_UNRESOLVED, which `isGrandfatheredPure` treats
  *     as NOT grandfathered, so an unreadable cutoff never grandfathers
@@ -60,7 +63,7 @@ import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { emitMetrics } from "./emf";
-import { EFFECTIVE_AT_UNRESOLVED } from "./is-grandfathered";
+import { CUTOFF_MISSING, EFFECTIVE_AT_UNRESOLVED } from "./is-grandfathered";
 
 export { EFFECTIVE_AT_UNRESOLVED };
 
@@ -150,7 +153,7 @@ function isValidEffectiveAt(v: string): boolean {
  */
 function emitGovernanceModeUnresolved(
   env: string,
-  reason: "ssm_error" | "invalid_value",
+  reason: "ssm_error" | "invalid_value" | typeof CUTOFF_MISSING,
   param: "enforce" | "effective_at",
 ): void {
   emitMetrics({
@@ -161,6 +164,30 @@ function emitGovernanceModeUnresolved(
     dimensions: { Reason: reason },
     properties: { environment: env, parameter: param },
   });
+}
+
+const cutoffMissingEmittedAt: Map<string, number> = new Map();
+
+/**
+ * Emit `GovernanceModeUnresolved{Reason=cutoff_missing}` for a caller whose
+ * grandfathering decision was forced by a missing cutoff (shadow/strict with
+ * an absent, "__EMPTY__" or unparseable `effective_at`; G27). Throttled to
+ * once per `FAILURE_RETRY_TTL_SECONDS` per env, like the Python emitter in
+ * arbiter/governance/hierarchy.py (`_note_cutoff_missing`), so a deployment
+ * that stays in this state pages without one datapoint per request. Never
+ * throws.
+ */
+export function noteCutoffMissing(env: string): void {
+  const now = Date.now();
+  const last = cutoffMissingEmittedAt.get(env);
+  if (last !== undefined && now - last < FAILURE_RETRY_TTL_SECONDS * 1000) {
+    return;
+  }
+  cutoffMissingEmittedAt.set(env, now);
+  console.warn(
+    `governance-flag: cutoff missing for env="${env}": effective_at is absent, "__EMPTY__" or unparseable, so no project is grandfathered until it is stamped (run setGovernanceMode or put effective_at).`,
+  );
+  emitGovernanceModeUnresolved(env, CUTOFF_MISSING, "effective_at");
 }
 
 async function refresh(env: string): Promise<CacheEntry> {
@@ -472,6 +499,7 @@ export async function resolveEffectiveAtForOrg(
 /** Test-only: reset the internal cache. Do not call from production code. */
 export function __resetGovernanceFlagCacheForTest(): void {
   cache.clear();
+  cutoffMissingEmittedAt.clear();
   orgCache.clear();
   _client = null;
   _doc = null;

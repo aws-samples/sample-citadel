@@ -7,7 +7,9 @@
  * mode, else 'strict', and emit one `Citadel/Workflows`
  * `GovernanceModeUnresolved` (Count, Dimensions: [{Name: Reason}]) metric
  * per unresolved read. `org_read_error` (CIT-217 slice 2) is emitted when a
- * per-organisation override row cannot be read. This alarm pages on Sum > 0 over 5 minutes, with
+ * per-organisation override row cannot be read. `cutoff_missing` (G27) is
+ * emitted when the mode is shadow or strict and `effective_at` is absent,
+ * "__EMPTY__" or unparseable. This alarm pages on Sum > 0 over 5 minutes, with
  * missing data NOT_BREACHING, and routes through the same
  * `operationalAlarms` action wiring as FabricatorStalePendingClaimAlarm.
  */
@@ -80,7 +82,7 @@ describe("ArbiterStack — GovernanceModeUnresolved alarm", () => {
     template = Template.fromStack(buildStack());
   });
 
-  test("alarm sums the four Reason series of Citadel/Workflows GovernanceModeUnresolved, > 0 over 5m, missing data not breaching", () => {
+  test("alarm sums the five Reason series of Citadel/Workflows GovernanceModeUnresolved, > 0 over 5m, missing data not breaching", () => {
     template.hasResourceProperties("AWS::CloudWatch::Alarm", {
       AlarmName: ALARM_NAME,
       Threshold: 0,
@@ -91,7 +93,7 @@ describe("ArbiterStack — GovernanceModeUnresolved alarm", () => {
       Metrics: Match.arrayWith([
         Match.objectLike({
           Expression:
-            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(org_err, 0)",
+            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(org_err, 0) + FILL(cutoff, 0)",
           ReturnData: true,
         }),
       ]),
@@ -103,6 +105,7 @@ describe("ArbiterStack — GovernanceModeUnresolved alarm", () => {
     "ssm_error",
     "invalid_value",
     "org_read_error",
+    "cutoff_missing",
   ])(
     "alarm covers Reason=%s with Sum statistic on a 5 minute period",
     (reason) => {
@@ -159,6 +162,7 @@ describe("ArbiterStack — GovernanceModeUnresolved alarm", () => {
       .map((d) => d.Value)
       .sort();
     expect(reasons).toEqual([
+      "cutoff_missing",
       "environment_unset",
       "invalid_value",
       "org_read_error",

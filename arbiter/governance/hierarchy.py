@@ -38,7 +38,12 @@ import boto3
 
 from common.dynamo_pagination import collect_items
 
-from .grandfathering import EFFECTIVE_AT_UNRESOLVED
+from .grandfathering import (
+    CUTOFF_MISSING,
+    CUTOFF_REQUIRED_MODES,
+    EFFECTIVE_AT_UNRESOLVED,
+    is_cutoff_missing,
+)
 from .models import (
     ArbitrationDecision,
     AuthorityScope,
@@ -92,7 +97,9 @@ _mode_retry_after: dict[str, float] = {}
 # last-known-good value". Dimension ``Reason``: environment_unset |
 # ssm_error | invalid_value | org_read_error (the per-organisation override
 # row could not be read; the resolver used the deployment mode, never a stale
-# override).
+# override) | cutoff_missing (the effective mode is shadow or strict but no
+# usable grandfathering cutoff exists, so nothing is grandfathered; see
+# ``_note_cutoff_missing``).
 _METRIC_NAMESPACE = "Citadel/Workflows"
 _METRIC_UNRESOLVED = "GovernanceModeUnresolved"
 # Emitted once per (Kind, Reason) per state load when a policy row fails
@@ -143,6 +150,11 @@ _effective_at_cache: dict[str, tuple[str | None, float]] = {}
 
 # Maps env name to the time before which a failed read is not retried.
 _effective_at_retry_after: dict[str, float] = {}
+
+# Maps env name to the time of the last ``cutoff_missing`` emission, so a
+# deployment that stays in that state emits once per
+# ``_MODE_FAILURE_RETRY_TTL_SECONDS`` instead of once per dispatch.
+_cutoff_missing_emitted_at: dict[str, float] = {}
 
 # Per-cache-key TTL override for the four-table state cache: a state built
 # from a degraded (failed) mode/effective_at read must be re-resolved after
@@ -740,6 +752,39 @@ def _emit_unresolved_metric(reason: str) -> None:
     _emit_metric(_METRIC_UNRESOLVED, {"Reason": reason})
 
 
+def _note_cutoff_missing(state: GovernanceState) -> None:
+    """Emit ``GovernanceModeUnresolved`` (Reason=``cutoff_missing``) once per
+    retry window while ``state`` is shadow/strict and has no usable cutoff.
+
+    Judged on the state the caller will use (the org cutoff, when one applies,
+    is already merged in), with ``is_cutoff_missing`` and the mode set from
+    ``grandfathering.py``, so the metric fires exactly when
+    ``decide_grandfathered`` refuses to grandfather. Permissive never emits.
+    An unset ``ENVIRONMENT`` never emits either: it already counts as
+    ``environment_unset`` once per cold start. Best-effort: ``_emit_metric``
+    never raises.
+    """
+    if state.enforcement_mode not in CUTOFF_REQUIRED_MODES:
+        return
+    if not is_cutoff_missing(state.effective_at):
+        return
+    env_name = os.environ.get("ENVIRONMENT") or ""
+    if not env_name:
+        return
+    now = time.time()
+    last = _cutoff_missing_emitted_at.get(env_name)
+    if last is not None and now - last < _MODE_FAILURE_RETRY_TTL_SECONDS:
+        return
+    _cutoff_missing_emitted_at[env_name] = now
+    logger.warning(
+        "governance cutoff missing for env=%s under %s: effective_at is "
+        "absent, '__EMPTY__' or unparseable, so no subject is grandfathered "
+        "until it is stamped (run setGovernanceMode or put effective_at).",
+        env_name, state.enforcement_mode,
+    )
+    _emit_unresolved_metric(CUTOFF_MISSING)
+
+
 def _is_parameter_not_found(exc: BaseException) -> bool:
     """True when ``exc`` is SSM's ParameterNotFound (a missing parameter)."""
     if type(exc).__name__ == "ParameterNotFound":
@@ -1258,11 +1303,19 @@ def __reset_effective_at_cache_for_test() -> None:
     """Clear the process-local effective_at cache. Test-only helper."""
     _effective_at_cache.clear()
     _effective_at_retry_after.clear()
+    _cutoff_missing_emitted_at.clear()
 
 
 # ---------------------------------------------------------------------------
 # Public entry points
 # ---------------------------------------------------------------------------
+
+
+def _finish_load(state: GovernanceState, override: _OrgOverride) -> GovernanceState:
+    """Apply the org cutoff to a copy of ``state`` and flag a missing cutoff."""
+    result = _with_org_cutoff(state, override)
+    _note_cutoff_missing(result)
+    return result
 
 
 def load_governance_state(
@@ -1309,7 +1362,7 @@ def load_governance_state(
         if cached is not None:
             state, loaded_at = cached
             if now - loaded_at < _cache_ttl_override.get(cache_key, CACHE_TTL_SECONDS):
-                return _with_org_cutoff(state, org_override)
+                return _finish_load(state, org_override)
 
     # Cache miss (or forced): drop the single entry and re-scan.
     _cache.pop(cache_key, None)
@@ -1355,7 +1408,7 @@ def load_governance_state(
         len(case_law),
         len(constitutional_layers),
     )
-    return _with_org_cutoff(state, org_override)
+    return _finish_load(state, org_override)
 
 
 def __reset_hierarchy_cache_for_test() -> None:
@@ -1372,5 +1425,6 @@ def __reset_hierarchy_cache_for_test() -> None:
     _mode_retry_after.clear()
     _effective_at_cache.clear()
     _effective_at_retry_after.clear()
+    _cutoff_missing_emitted_at.clear()
     _org_override_cache.clear()
     _org_override_retry_after.clear()

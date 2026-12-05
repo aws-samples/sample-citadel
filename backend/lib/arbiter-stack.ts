@@ -3158,14 +3158,17 @@ export class ArbiterStack extends cdk.Stack {
     // Citadel/Workflows GovernanceModeUnresolved (Count, Dimensions:
     // [{Name: Reason}]) metric per failed read:
     //   - arbiter/governance/hierarchy.py: Reason = environment_unset |
-    //     ssm_error | invalid_value | org_read_error (PutMetricData, granted
-    //     to the supervisor/worker/step-runner roles). org_read_error
-    //     (CIT-217 slice 2): a per-organisation enforcement override row
-    //     could not be read; the gate used the deployment mode.
+    //     ssm_error | invalid_value | org_read_error | cutoff_missing
+    //     (PutMetricData, granted to the supervisor/worker/step-runner
+    //     roles). org_read_error (CIT-217 slice 2): a per-organisation
+    //     enforcement override row could not be read; the gate used the
+    //     deployment mode. cutoff_missing (G27): the effective mode is
+    //     shadow or strict but effective_at is absent, "__EMPTY__" or
+    //     unparseable, so nothing is grandfathered.
     //   - backend/src/utils/governance-flag.ts: Reason = ssm_error |
-    //     invalid_value (EMF log line, no grant needed).
+    //     invalid_value | cutoff_missing (EMF log line, no grant needed).
     // CloudWatch alarms cannot SEARCH(), and a metric only matches on its
-    // exact dimension set, so the four Reason values are summed with
+    // exact dimension set, so the five Reason values are summed with
     // FILL(.., 0) in one metric-math alarm. Same threshold shape as
     // FabricatorStalePendingClaimAlarm: Sum > 0 over 5 minutes, missing data
     // NOT_BREACHING, same shared `operationalAlarms` action wiring.
@@ -3182,12 +3185,13 @@ export class ArbiterStack extends cdk.Stack {
         alarmName: `citadel-governance-mode-unresolved-${props.environment}`,
         metric: new cloudwatch.MathExpression({
           expression:
-            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(org_err, 0)",
+            "FILL(env_unset, 0) + FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(org_err, 0) + FILL(cutoff, 0)",
           usingMetrics: {
             env_unset: governanceModeUnresolvedMetric("environment_unset"),
             ssm_err: governanceModeUnresolvedMetric("ssm_error"),
             invalid: governanceModeUnresolvedMetric("invalid_value"),
             org_err: governanceModeUnresolvedMetric("org_read_error"),
+            cutoff: governanceModeUnresolvedMetric("cutoff_missing"),
           },
           period: cdk.Duration.minutes(5),
         }),
@@ -3201,9 +3205,11 @@ export class ArbiterStack extends cdk.Stack {
           "A governance enforcement mode (SSM enforce parameter) could " +
             "not be resolved and the gate fell back to last-known-good or " +
             "'strict', or an organisation's enforcement override could not " +
-            "be read and the gate used the deployment mode. Check " +
-            "/citadel/governance/enforce/<env>, the reader's IAM grant, " +
-            "ENVIRONMENT and ORGANIZATIONS_TABLE; see " +
+            "be read and the gate used the deployment mode, or the mode is " +
+            "shadow/strict but effective_at is missing so nothing is " +
+            "grandfathered (cutoff_missing). Check " +
+            "/citadel/governance/enforce/<env> and effective_at/<env>, the " +
+            "reader's IAM grant, ENVIRONMENT and ORGANIZATIONS_TABLE; see " +
             "docs/GOVERNANCE_ROLLOUT_RUNBOOK.md.",
           "citadel-governance-mode-unresolved",
         ),

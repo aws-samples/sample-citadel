@@ -401,14 +401,15 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 <a id="citadel-governance-mode-unresolved"></a>
 ## citadel-governance-mode-unresolved
 
-**Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error`, `invalid_value` and `org_read_error` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`, or (`org_read_error`) it could not read an organisation's enforcement override and used the last known good override or the deployment mode. Agents may be blocked unexpectedly, or an organisation may be enforced at the deployment mode instead of its own stricter mode.
+**Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error`, `invalid_value`, `org_read_error` and `cutoff_missing` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`, or (`org_read_error`) it could not read an organisation's enforcement override and used the last known good override or the deployment mode, or (`cutoff_missing`) the effective mode is `shadow` or `strict` but `effective_at` is absent, `__EMPTY__` or not a timestamp. Agents may be blocked unexpectedly, or an organisation may be enforced at the deployment mode instead of its own stricter mode.
 
 **First checks.**
 
-1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, the parameter holds an invalid value, or the organisation row could not be read.
+1. Look at which `Reason` dimension carried the count in the CloudWatch metrics console; it tells you whether the `ENVIRONMENT` variable is missing, the SSM read failed, the parameter holds an invalid value, the organisation row could not be read, or the grandfathering cutoff is missing.
 2. Open the `/citadel/governance/enforce/...` SSM parameter for this deployment and confirm it holds one of `permissive`, `shadow`, `strict`.
 3. In the gate reader's Lambda log group (Supervisor or the governance gate functions), search for `GovernanceModeUnresolved` to see the raw error, typically `AccessDeniedException` or `ParameterNotFound`.
 4. For `org_read_error`, confirm `ORGANIZATIONS_TABLE` is set on the worker, step runner, supervisor and workflow timeout watchdog, and that their roles still hold the attribute-restricted `dynamodb:GetItem` grant on the organisation table (the request must carry a `ProjectionExpression`; a bare GetItem is denied by design so `EXTERNAL_ID#` rows stay unreadable). For `ssm_error`, check the same four functions for `ENVIRONMENT` and the `ssm:GetParameter` grant on `/citadel/governance/enforce/<env>` and `/citadel/governance/effective_at/<env>`.
+5. For `cutoff_missing`, read `/citadel/governance/effective_at/<env>` (see the `cutoff_missing` paragraph below).
 
 **Likely causes.**
 
@@ -417,6 +418,20 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 - A deploy shipped without the `ENVIRONMENT` variable on the reader.
 - SSM throttling under a burst of gate evaluations.
 - The organisation-table grant or `ORGANIZATIONS_TABLE` env was removed, or the Python code deployed before the grant did (`org_read_error`).
+
+<a id="governance-cutoff-missing"></a>
+**`cutoff_missing`.** The mode is `shadow` or `strict` (the stricter of the deployment and organisation mode) and `/citadel/governance/effective_at/<env>` holds no usable cutoff: the parameter is absent, holds the seeded `__EMPTY__`, an empty value, or something that is not an ISO-8601 timestamp, and no organisation cutoff fills the gap. Both runtimes then grandfather nothing and carry the decision reason `cutoff_missing`: under `strict` the dispatch gates refuse (the release gate refuses an agent with no release pointer, the record-approval gate refuses a record with no approval status) and the project phase gates (C3, C7, C10) block every project; under `shadow` the same decisions are recorded as would-block. `permissive` is unchanged and still treats a missing cutoff as "grandfather everyone", so it never emits this reason. A missing `ENVIRONMENT` counts as `environment_unset`, not as this reason. One datapoint is emitted per container about every 30 seconds while the state lasts.
+
+- *Cause.* The mode was flipped outside `setGovernanceMode`, for example `aws ssm put-parameter --overwrite` on `enforce`, which does not stamp `effective_at`. The `GovernanceEffectiveAtTrigger` custom resource only stamps it on a deploy that changes the seed.
+- *Effect.* Nothing is grandfathered until `effective_at` is stamped. Projects and agents that predate the gates are held to them.
+- *Fix.* Stamp the cutoff, then let the readers refresh. Either run `setGovernanceMode` for a mode change (it stamps a cutoff that is still `__EMPTY__` when the target is `shadow` or `strict`), or write the timestamp yourself:
+
+  ```bash
+  aws ssm put-parameter --name /citadel/governance/effective_at/<env> --type String --overwrite \
+    --value "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --region <region>
+  ```
+
+  Choose the instant on purpose: a project or agent created before it is grandfathered, one created after it is not. Then wait for the caches (60 seconds for TypeScript, 300 seconds for the Python arbiter) or let the `governance.mode.transition` refresher bump `MODE_GENERATION`, and confirm the `cutoff_missing` series returns to 0.
 
 An organisation's own override reaches a warm Python Lambda up to 5 minutes after it is set (the reader caches it for 300 seconds, longer than the 60 seconds of the TypeScript resolvers). During an organisation-table outage the last override the container read keeps applying.
 
@@ -1064,7 +1079,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 | Parameter | Reads as when missing |
 | --- | --- |
 | `/citadel/governance/enforce/<env>` | `strict` (fail closed): the governance gates can refuse dispatches. `GovernanceModeUnresolved` fires. |
-| `/citadel/governance/effective_at/<env>` | no cutoff: every project counts as grandfathered, so the newer gates apply to none. |
+| `/citadel/governance/effective_at/<env>` | no cutoff. Under `permissive` every project counts as grandfathered, so the newer gates apply to none. Under `shadow` or `strict` nothing is grandfathered and `GovernanceModeUnresolved` fires with `Reason=cutoff_missing` ([citadel-governance-mode-unresolved](#governance-cutoff-missing)). |
 | `/citadel/authz/live-membership/<env>` | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires. |
 
 **Steps.**
@@ -1079,7 +1094,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 
 2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing, using the recorded value when the snapshot holds one. It never writes one. The deploy pipeline needs `allow_deletions` for this migration, because the diff shows the old parameters as deletions.
 3. For each missing parameter, write back the recorded value, for example `aws ssm put-parameter --name /citadel/governance/enforce/<ENVIRONMENT> --type String --value <recorded> --region <region>`. `enforce` accepts only `permissive`, `shadow` or `strict`. `effective_at` takes the recorded ISO-8601 timestamp, or `__EMPTY__` if it was empty. Warm containers re-read within 5 minutes (governance flag: 60 seconds).
-4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it every project is grandfathered.
+4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it nothing is grandfathered under `shadow` or `strict` (`cutoff_missing`), and every project is under `permissive`.
 
 **Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
 

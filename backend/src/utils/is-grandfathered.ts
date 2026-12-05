@@ -68,27 +68,111 @@ export function isGrandfatheredPure(
 }
 
 /**
- * I/O-bound convenience wrapper. Reads the current `effective_at` from SSM
- * via `getGovernanceEffectiveAt(env)` and applies the pure rule.
+ * Decision reason / `GovernanceModeUnresolved` Reason for "the mode is shadow
+ * or strict but there is no usable grandfathering cutoff" (G27). Same literal
+ * as `CUTOFF_MISSING` in arbiter/governance/grandfathering.py.
+ */
+export const CUTOFF_MISSING = "cutoff_missing";
+
+/** The seeded `/citadel/governance/effective_at/<env>` placeholder. */
+export const EMPTY_CUTOFF_PLACEHOLDER = "__EMPTY__";
+
+/** Outcome of `decideGrandfathered`; `reason` is set only for `cutoff_missing`. */
+export interface GrandfatherDecision {
+  grandfathered: boolean;
+  reason: typeof CUTOFF_MISSING | null;
+}
+
+/**
+ * True when `effectiveAt` is not a usable cutoff: null/undefined, a
+ * non-string, "", the "__EMPTY__" seed placeholder, the
+ * `EFFECTIVE_AT_UNRESOLVED` sentinel, or a string `Date.parse` rejects (the
+ * same test the SSM reader in governance-flag.ts applies before it accepts a
+ * value). Pure; no I/O. Python twin: `is_cutoff_missing`.
+ */
+export function isCutoffMissing(effectiveAt: unknown): boolean {
+  if (typeof effectiveAt !== "string") return true;
+  if (
+    effectiveAt === "" ||
+    effectiveAt === EMPTY_CUTOFF_PLACEHOLDER ||
+    effectiveAt === EFFECTIVE_AT_UNRESOLVED
+  ) {
+    return true;
+  }
+  return Number.isNaN(Date.parse(effectiveAt));
+}
+
+/**
+ * Mode-aware grandfathering decision (G27).
+ *
+ *   - `mode` is "shadow" or "strict" and the cutoff is missing
+ *     (`isCutoffMissing`) ⇒ NOT grandfathered, reason `cutoff_missing`.
+ *   - anything else ⇒ exactly `isGrandfatheredPure(createdAt, effectiveAt)`
+ *     with no reason, so "permissive" (and any unknown mode) is unchanged.
+ *
+ * Lives OUTSIDE the parity-guarded region of `isGrandfatheredPure`, like the
+ * `EFFECTIVE_AT_UNRESOLVED` short-circuit: it layers policy on the shared
+ * rule and never edits it, so the region hashes in
+ * grandfathering-parity-cases.json do not change. Python twin:
+ * `decide_grandfathered`; both are pinned to
+ * grandfathering-decision-parity-cases.json. Pure; no I/O.
+ */
+export function decideGrandfathered(
+  createdAt: string | null | undefined,
+  effectiveAt: string | null,
+  mode: string | null | undefined,
+): GrandfatherDecision {
+  if (
+    (mode === "shadow" || mode === "strict") &&
+    isCutoffMissing(effectiveAt)
+  ) {
+    return { grandfathered: false, reason: CUTOFF_MISSING };
+  }
+  return {
+    grandfathered: isGrandfatheredPure(createdAt, effectiveAt),
+    reason: null,
+  };
+}
+
+/**
+ * I/O-bound convenience wrapper. Reads the current `effective_at` and the
+ * enforcement mode from SSM (`getGovernanceEffectiveAt(env)` /
+ * `getGovernanceEnforce(env)`) and applies `decideGrandfathered`. When the
+ * decision carries `cutoff_missing` it emits
+ * `GovernanceModeUnresolved{Reason=cutoff_missing}` (throttled per env).
  *
  * Env resolution: callers either pass `env` explicitly (tests) or rely
  * on the default `process.env.ENVIRONMENT`. If neither is present, throws
  * so the caller is forced to make the choice explicit (matches
  * strict-allowlist discipline).
  */
-export async function isGrandfathered(
+export async function isGrandfatheredDecision(
   project: Pick<Project, "createdAt">,
   env?: string,
-): Promise<boolean> {
+): Promise<GrandfatherDecision> {
   const resolvedEnv = env ?? process.env.ENVIRONMENT;
   if (!resolvedEnv) {
     throw new Error(
       "isGrandfathered: env argument or process.env.ENVIRONMENT must be set",
     );
   }
-  const { getGovernanceEffectiveAt } = await import("./governance-flag");
-  const effectiveAt = await getGovernanceEffectiveAt(resolvedEnv);
-  return isGrandfatheredPure(project.createdAt, effectiveAt);
+  const { getGovernanceEffectiveAt, getGovernanceEnforce, noteCutoffMissing } =
+    await import("./governance-flag");
+  const [effectiveAt, mode] = await Promise.all([
+    getGovernanceEffectiveAt(resolvedEnv),
+    getGovernanceEnforce(resolvedEnv),
+  ]);
+  const decision = decideGrandfathered(project.createdAt, effectiveAt, mode);
+  if (decision.reason === CUTOFF_MISSING) noteCutoffMissing(resolvedEnv);
+  return decision;
+}
+
+/** Boolean form of `isGrandfatheredDecision`. */
+export async function isGrandfathered(
+  project: Pick<Project, "createdAt">,
+  env?: string,
+): Promise<boolean> {
+  return (await isGrandfatheredDecision(project, env)).grandfathered;
 }
 
 /**

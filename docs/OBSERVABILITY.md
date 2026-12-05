@@ -294,8 +294,10 @@ unalarmed. Triage and redrive for both alarms:
 mode cannot be read from SSM, both the Python and TypeScript readers fail
 closed to the last-known-good mode, else `strict`, and emit
 `Citadel/Workflows` `GovernanceModeUnresolved` (dimension `Reason` =
-`environment_unset` | `ssm_error` | `invalid_value`).
-`citadel-governance-mode-unresolved-${env}` sums the three series and alarms
+`environment_unset` | `ssm_error` | `invalid_value` | `org_read_error` |
+`cutoff_missing`; the last is a `shadow` or `strict` mode with no usable
+`effective_at`, see [RUNBOOKS.md](RUNBOOKS.md#governance-cutoff-missing)).
+`citadel-governance-mode-unresolved-${env}` sums the five series and alarms
 on Sum > 0 over 5 minutes (`notBreaching` on missing data), routed through
 the same alarm topic as the other ArbiterStack alarms.
 
