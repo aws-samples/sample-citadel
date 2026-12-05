@@ -106,7 +106,11 @@ export interface Finding {
 /** Copy of src/utils/membership-role.ts selectMembershipRole (see header). */
 export function selectRole(groups: readonly string[]): string | undefined {
   const names = groups.filter((g) => typeof g === "string" && g.length > 0);
-  return names.find((n) => n === "admin") ?? names[0];
+  return (
+    names.find((n) => n === "admin") ??
+    names.find((n) => n === "org-admin") ??
+    names[0]
+  );
 }
 
 function storedRole(row: MembershipRow): string | undefined {

@@ -78,6 +78,7 @@ export type WriteAction =
 /** Every platform role (the Cognito groups the permission matrix knows). */
 export const PLATFORM_ROLES: readonly string[] = [
   "admin",
+  "org-admin",
   "project_manager",
   "architect",
   "developer",

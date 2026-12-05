@@ -3,7 +3,13 @@ import {
   GetUserCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { AuthContext } from "../types";
-import { deriveRoles, readGroups } from "./auth-event";
+import {
+  CrossOrgAccessError,
+  deriveRoles,
+  extractOrgFromEvent,
+  isAdminFromEvent,
+  readGroups,
+} from "./auth-event";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 
@@ -46,6 +52,98 @@ export async function validateCognitoToken(
   }
 }
 
+/**
+ * True when the caller is an ORGANISATION administrator (CIT-567 slice 2):
+ * `cognito:groups` includes the exact group `org-admin`. Same rule as
+ * {@link isAdminFromEvent}: group membership only, exact match, never a
+ * substring or case-folded variant, and never the client-writable
+ * `custom:role`. It says nothing about which organisation; the organisation
+ * is the membership-derived `custom:organization` claim, and every use of
+ * this tier goes through {@link assertCallerMayAdministerOrg}.
+ *
+ * `isAdminFromEvent` keeps meaning PLATFORM admin and is not widened: an
+ * `org-admin` is not an admin to any of the roughly 85 sites that gate on it.
+ */
+export function isOrgAdminFromEvent(event: unknown): boolean {
+  return readGroups(event).includes("org-admin");
+}
+
+/** Roles an organisation administrator may never grant, remove or modify. */
+const ORG_ADMIN_FORBIDDEN_TARGET_ROLES: readonly string[] = [
+  "admin",
+  "org-admin",
+];
+
+/** True when `role` is a tier at or above the organisation administrator. */
+export function isAdminTierRole(role: unknown): boolean {
+  return (
+    typeof role === "string" && ORG_ADMIN_FORBIDDEN_TARGET_ROLES.includes(role)
+  );
+}
+
+function nonEmpty(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0;
+}
+
+/**
+ * The pure decision behind org-confined administration (CIT-567 slice 2).
+ * No I/O, deterministic.
+ *
+ *  - `admin` (platform): always allowed.
+ *  - `org-admin`: allowed only when BOTH organisations are non-empty strings
+ *    and equal, AND `targetRole` is below the organisation-administrator tier
+ *    (not `admin`, not `org-admin`). A null, undefined or empty organisation
+ *    on either side refuses: a caller with no organisation, or a target with
+ *    no membership row, is never "in" an organisation.
+ *  - any other role (or none): never allowed.
+ *
+ * `targetRole` is the role being granted or removed, or the target's current
+ * role when the operation grants none (password reset, invitation).
+ */
+export function mayAdministerOrg(input: {
+  callerRole: string | null | undefined;
+  callerOrg: string | null | undefined;
+  targetOrg: string | null | undefined;
+  targetRole: string | null | undefined;
+}): boolean {
+  if (input.callerRole === "admin") return true;
+  if (input.callerRole !== "org-admin") return false;
+  if (!nonEmpty(input.callerOrg) || !nonEmpty(input.targetOrg)) return false;
+  if (input.callerOrg !== input.targetOrg) return false;
+  return !isAdminTierRole(input.targetRole);
+}
+
+/**
+ * Throws {@link CrossOrgAccessError} unless the caller may administer the
+ * organisation `targetOrgId` (an organisation NAME, the canonical tenancy key):
+ *  - a platform admin passes;
+ *  - an org-admin passes only when the caller's membership-derived
+ *    `custom:organization` claim equals `targetOrgId`;
+ *  - everyone else is refused.
+ *
+ * `targetOrgId` must come from a server-side lookup of the TARGET (its
+ * UserOrgMembership row), never from client input. A null, undefined or empty
+ * value is refused for an org-admin. The error is the generic "Access denied"
+ * so a refusal does not reveal which organisation a target belongs to.
+ */
+export async function assertCallerMayAdministerOrg(
+  event: unknown,
+  targetOrgId: string | null | undefined,
+): Promise<void> {
+  if (isAdminFromEvent(event)) return;
+  if (isOrgAdminFromEvent(event)) {
+    const callerOrg = await extractOrgFromEvent(event);
+    if (
+      nonEmpty(callerOrg) &&
+      nonEmpty(targetOrgId) &&
+      callerOrg === targetOrgId
+    ) {
+      return;
+    }
+  }
+  throw new CrossOrgAccessError();
+}
+
 export function hasPermission(
   authContext: AuthContext,
   permission: string,
@@ -57,6 +155,21 @@ export function hasPermission(
 
   // Define role-based permissions
   const rolePermissions: Record<string, string[]> = {
+    // CIT-567 slice 2: organisation administrator. Own-organisation user and
+    // membership management, own-organisation promotion-policy and approval
+    // settings, and read-only governance views. These strings are scoped to
+    // the caller's own organisation by assertCallerMayAdministerOrg; there is
+    // no platform operation here (model catalog, global settings,
+    // enforcement mode, trust-path overrides, approval-policy table edits,
+    // cross-organisation reads, organisation create/delete).
+    "org-admin": [
+      "org:users:read",
+      "org:users:manage",
+      "org:settings:write",
+      "org:promotion-policy:write",
+      "org:approval-settings:write",
+      "org:governance:read",
+    ],
     project_manager: [
       "project:create",
       "project:read",

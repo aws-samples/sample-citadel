@@ -363,6 +363,12 @@ describe("pre-token-generation", () => {
       expect(deriveDisplayRole(["developer", "architect"])).toBe("architect");
       expect(deriveDisplayRole(["analyst"])).toBeUndefined();
     });
+
+    test("org-admin shows as its own display role, below admin and above the rest (CIT-567)", () => {
+      expect(deriveDisplayRole(["org-admin"])).toBe("org-admin");
+      expect(deriveDisplayRole(["developer", "org-admin"])).toBe("org-admin");
+      expect(deriveDisplayRole(["org-admin", "admin"])).toBe("admin");
+    });
   });
 
   // -------------------------------------------------------------------

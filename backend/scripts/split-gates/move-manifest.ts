@@ -2550,6 +2550,17 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "IntegrationLambdaDataSource (integration-resolver.ts), which already " +
       "lives in BackendStack alongside its updateIntegration sibling.",
   },
+  {
+    logicalId: "OrgAdminGroup",
+    justification:
+      "CIT-567 slice 2: the `org-admin` Cognito user pool group (organisation " +
+      "administrator; one organisation's users and settings, confined by " +
+      "assertCallerMayAdministerOrg). A group is a user-pool role-tier entry " +
+      "with no IAM policy, no data and no cross-stack reference, declared " +
+      "next to AdminGroup in BackendStack. It is pinned by P1 of " +
+      "backend/test/single-global-admin-tier-tripwire.test.ts and decided in " +
+      "docs/adr/0003-org-admin-tier.md.",
+  },
 ];
 
 /**

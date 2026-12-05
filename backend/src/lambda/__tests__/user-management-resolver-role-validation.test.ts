@@ -86,18 +86,21 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 describe("assignUserRole — role validation", () => {
-  test.each(["admin", "project_manager", "architect", "developer"])(
-    "accepts the platform role %s",
-    async (role) => {
-      const result = (await handler(assignEvent(role))) as {
-        success: boolean;
-      };
-      expect(result.success).toBe(true);
-      expect(cognitoMock.commandCalls(AdminAddUserToGroupCommand)).toHaveLength(
-        1,
-      );
-    },
-  );
+  test.each([
+    "admin",
+    "org-admin",
+    "project_manager",
+    "architect",
+    "developer",
+  ])("accepts the platform role %s", async (role) => {
+    const result = (await handler(assignEvent(role))) as {
+      success: boolean;
+    };
+    expect(result.success).toBe(true);
+    expect(cognitoMock.commandCalls(AdminAddUserToGroupCommand)).toHaveLength(
+      1,
+    );
+  });
 
   test.each([
     ["an unknown group", "viewer"],
@@ -113,7 +116,7 @@ describe("assignUserRole — role validation", () => {
     "rejects %s before any group, membership or session change",
     async (_l, role) => {
       await expect(handler(assignEvent(role))).rejects.toThrow(
-        /role must be one of: admin, project_manager, architect, developer/,
+        /role must be one of: admin, org-admin, project_manager, architect, developer/,
       );
       expect(writes()).toBe(0);
       // Nothing was read about the target either: the check is the first step

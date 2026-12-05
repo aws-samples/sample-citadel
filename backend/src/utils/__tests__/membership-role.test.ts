@@ -14,6 +14,14 @@ describe("selectMembershipRole", () => {
     expect(selectMembershipRole(["admin", "architect"])).toBe("admin");
   });
 
+  test("ranks org-admin below admin and above every other group (CIT-567)", () => {
+    expect(selectMembershipRole(["developer", "org-admin"])).toBe("org-admin");
+    expect(selectMembershipRole(["org-admin", "admin"])).toBe("admin");
+    expect(selectMembershipRole(["architect", "org-admin", "admin"])).toBe(
+      "admin",
+    );
+  });
+
   test("takes the first group when admin is absent", () => {
     expect(selectMembershipRole(["architect", "developer"])).toBe("architect");
   });

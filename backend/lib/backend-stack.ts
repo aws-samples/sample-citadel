@@ -1064,6 +1064,23 @@ export class BackendStack extends cdk.Stack {
       userPoolId: this.userPool.userPoolId,
       groupName: "admin",
       description: "Full system access",
+      // CIT-567: lower number = higher priority, so the platform admin
+      // outranks the organisation administrator below. Cognito treats an
+      // unset precedence as the lowest priority, so both are set.
+      precedence: 0,
+    });
+
+    // CIT-567 slice 2: organisation administrator. Manages the users and
+    // settings of ONE organisation (the one named by the membership-derived
+    // `custom:organization` claim). It is not a platform admin:
+    // isAdminFromEvent stays exact-match on "admin", and the confinement
+    // lives in utils/auth.ts (assertCallerMayAdministerOrg).
+    const _orgAdminGroup = new cognito.CfnUserPoolGroup(this, "OrgAdminGroup", {
+      userPoolId: this.userPool.userPoolId,
+      groupName: "org-admin",
+      description:
+        "Organisation administrator: manages users and settings of one organisation",
+      precedence: 1,
     });
 
     const _projectManagerGroup = new cognito.CfnUserPoolGroup(

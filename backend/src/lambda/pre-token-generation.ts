@@ -64,6 +64,7 @@ import type { PreTokenGenerationTriggerEvent } from "aws-lambda";
  * CDK-declared Cognito group set.
  */
 const NON_ADMIN_ROLE_PRECEDENCE = [
+  "org-admin",
   "project_manager",
   "architect",
   "developer",
