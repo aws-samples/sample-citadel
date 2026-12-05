@@ -294,6 +294,28 @@ model fail-closed with a `CredentialRefusal` (`MODEL_NOT_ENABLED`, or
 credential vend or subprocess spawn. Both checks are skipped when
 `MODEL_CATALOG_TABLE` is not configured.
 
+**Vend-time check for declared models.** An agent's `requiredPermissions.models`
+is checked against the catalog again each time the credential vender mints its
+role (`backend/src/lambda/agent-credential-vender.ts`), because a model can be
+disabled after the agent was approved. Each declared id must match a strict
+pattern (letters, digits, `.`, `_`, `:` and `-`; no `*`, `?`, `/` or ARN), and
+its catalog row (keyed by `modelKey`) must exist, carry the same `baseModelId`,
+and have status `enabled`. The Bedrock resource ARNs (foundation-model and the
+row's inference profiles) are built from that row only. A caller-supplied
+`modelResources` list is discarded. The vend fails closed with
+`{credentials: null, error}`:
+
+| Condition | Result |
+| --- | --- |
+| Invalid or wildcard model id | Refused, not retryable |
+| Missing, non-`enabled` or mismatched catalog row | Refused with `MODEL_NOT_ENABLED`, not retryable |
+| `MODEL_CATALOG_TABLE` unset on the vender | Refused, not retryable |
+| Catalog read error | Refused with `retryable: true` |
+
+Unlike the workflow `modelOverride` check above, an unset `MODEL_CATALOG_TABLE`
+does not skip the check for the vender. The worker turns any vender error into
+a `CredentialRefusal`, so the agent subprocess is never spawned.
+
 > Note: the config table's `agentOverrides` map and `orgDefaults` map are part
 > of the resolver's precedence chain and data model, but the current per-slot
 > loaders resolve without passing an agent id and the operator UI's update path
