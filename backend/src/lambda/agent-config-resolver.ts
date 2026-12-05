@@ -315,6 +315,20 @@ interface AgentConfig {
 }
 
 /** Merged create/update mutation input (config required only on create). */
+/**
+ * Registry metadata keys the platform owns (CIT-607). `updateAgentConfig`
+ * refuses them as client input and carries the stored values forward verbatim.
+ */
+const SERVER_OWNED_METADATA_KEYS = [
+  "invocation",
+  "origin",
+  "governanceAttestation",
+  "platformTargetApproval",
+  "gatewayPublication",
+  "citadelKind",
+  "createdBy",
+] as const;
+
 interface AgentConfigMutationInput {
   agentId: string;
   config?: string | Record<string, unknown>;
@@ -1185,6 +1199,17 @@ export async function updateAgentConfigRegistry(
 ): Promise<AgentConfig> {
   const registryService = getRegistryService();
 
+  // CIT-607: the registry metadata blocks below are written by the platform
+  // only. A client that sends one is refused, never silently merged.
+  const suppliedServerOwned = SERVER_OWNED_METADATA_KEYS.filter(
+    (k) => (input as unknown as Record<string, unknown>)[k] !== undefined,
+  );
+  if (suppliedServerOwned.length > 0) {
+    throw new Error(
+      `ValidationError: ${suppliedServerOwned.join(", ")} is set by the platform and cannot be supplied`,
+    );
+  }
+
   // Fetch existing record to merge with
   const existing = await registryService.getResource("agent", input.agentId);
   if (!existing) {
@@ -1226,6 +1251,14 @@ export async function updateAgentConfigRegistry(
     orgId: undefined,
     tags: undefined,
   });
+
+  // The whole stored metadata object. The typed view above only names the
+  // fields this mutation edits; every other key (invocation, origin,
+  // governanceAttestation, gatewayPublication, citadelKind, createdBy, ...) is
+  // carried forward unchanged by the merge below (CIT-607, CIT-583).
+  const storedMeta = registryService.deserializeCustomMetadata<
+    Record<string, unknown>
+  >(existing.customDescriptorContent ?? null, {});
 
   // Tenancy reconciliation BEFORE any mutation (finding 1fcfd11e): compare the
   // caller's org against the EXISTING record's orgId via assertRowOrg (admin
@@ -1500,11 +1533,10 @@ export async function updateAgentConfigRegistry(
     }
   }
 
-  // Merge custom metadata. The 6-field base is byte-identical to the pre-US-IMP
-  // path; the imported governance blocks (invocation / origin /
-  // governanceAttestation) are folded back in ONLY when the trust-path
-  // attestation actually ran, so every non-imported / roleless / non-activation
-  // update persists exactly the same metadata as before.
+  // Merge custom metadata: start from the stored record and overlay only the
+  // fields this mutation edits, so keys the update does not own survive
+  // (CIT-607). The refreshed governanceAttestation is folded in only when the
+  // trust-path attestation actually ran.
   const baseMeta = {
     categories:
       input.categories !== undefined
@@ -1518,16 +1550,13 @@ export async function updateAgentConfigRegistry(
     tags:
       input.tags !== undefined ? normaliseTags(input.tags) : existingMeta.tags,
   };
-  const updatedMeta = registryService.serializeCustomMetadata(
-    (importAttestationToPersist
-      ? {
-          ...baseMeta,
-          invocation: importView.invocation,
-          origin: importView.origin,
-          governanceAttestation: importAttestationToPersist,
-        }
-      : baseMeta) as AgentCustomMetadata,
-  );
+  const updatedMeta = registryService.serializeCustomMetadata({
+    ...storedMeta,
+    ...baseMeta,
+    ...(importAttestationToPersist
+      ? { governanceAttestation: importAttestationToPersist }
+      : {}),
+  } as unknown as AgentCustomMetadata);
   if (importAttestationToPersist) {
     // The gate reads attestation status from this content; hand it the freshly
     // attested view so a same-request auto-attest lets activation proceed.
