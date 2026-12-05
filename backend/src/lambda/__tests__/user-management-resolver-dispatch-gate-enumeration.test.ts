@@ -135,11 +135,11 @@ const GATED_OPS: Record<string, { reason: string }> = {
   adminCreateUser: { reason: "pre-existing admin-gated mutation" },
   assignUserRole: {
     reason:
-      "pre-existing admin-gated mutation; org-confinement gap accepted separately (finding 59e5a79c), NOT touched here",
+      "admin-gated mutation; an org-admin is confined to its own organisation (CIT-567 slice 2)",
   },
   removeUserRole: {
     reason:
-      "pre-existing admin-gated mutation; org-confinement gap accepted separately (finding 59e5a79c), NOT touched here",
+      "admin-gated mutation; an org-admin is confined to its own organisation (CIT-567 slice 2)",
   },
   adminResetUserPassword: { reason: "pre-existing admin-gated mutation" },
   adminResendInvitation: { reason: "pre-existing admin-gated mutation" },
@@ -215,4 +215,65 @@ describe("user-management-resolver — dispatch enumeration completeness", () =>
       });
     },
   );
+
+  // CIT-567 slice 2: every mutation resolves the caller's scope through
+  // requireUserAdminScope (platform admin, or an org-admin confined to its own
+  // organisation) and, for an org-admin, refuses with read-only checks BEFORE
+  // the first Cognito or DynamoDB write.
+  describe("org-admin confinement ordering (CIT-567 slice 2)", () => {
+    const CONFINED: Record<string, { fn: string; targetCheck: boolean }> = {
+      adminCreateUser: { fn: "adminCreateUser", targetCheck: false },
+      assignUserRole: { fn: "assignUserRole", targetCheck: true },
+      removeUserRole: { fn: "removeUserRole", targetCheck: true },
+      adminResetUserPassword: {
+        fn: "adminResetUserPassword",
+        targetCheck: true,
+      },
+      adminResendInvitation: { fn: "adminResendInvitation", targetCheck: true },
+    };
+    const WRITE_TOKENS = [
+      "new AdminAddUserToGroupCommand",
+      "new AdminRemoveUserFromGroupCommand",
+      "new AdminUpdateUserAttributesCommand",
+      "new AdminSetUserPasswordCommand",
+      "new AdminCreateUserCommand",
+      "new PutCommand",
+      "writeAuditRow(",
+      "revokeTargetSessions(",
+      "writeMembershipRole(",
+    ];
+
+    test.each(Object.entries(CONFINED))(
+      "%s resolves requireUserAdminScope (and the org-admin target check) before its first write",
+      (_op, meta) => {
+        const body = extractFunctionBody(source, meta.fn);
+        const scopeAt = body.indexOf("requireUserAdminScope(");
+        expect(scopeAt).toBeGreaterThan(-1);
+        // The platform-admin-only predicate is gone from the mutation.
+        expect(body).not.toMatch(/if \(!callerIsAdmin\)/);
+        const writes = WRITE_TOKENS.map((t) => body.indexOf(t)).filter(
+          (i) => i >= 0,
+        );
+        const firstWrite = Math.min(...writes);
+        expect(scopeAt).toBeLessThan(firstWrite);
+        if (meta.targetCheck) {
+          const checkAt = body.indexOf("authoriseOrgAdminTarget(");
+          expect(checkAt).toBeGreaterThan(scopeAt);
+          expect(checkAt).toBeLessThan(firstWrite);
+        } else {
+          const refuseAt = body.indexOf("organization !== scope.org");
+          expect(refuseAt).toBeGreaterThan(scopeAt);
+          expect(refuseAt).toBeLessThan(firstWrite);
+        }
+      },
+    );
+
+    test("authoriseOrgAdminTarget makes no write (reads and refusals only)", () => {
+      const body = extractFunctionBody(source, "authoriseOrgAdminTarget");
+      for (const token of WRITE_TOKENS) {
+        expect(body).not.toContain(token);
+      }
+      expect(body).toContain("assertCallerMayAdministerOrg(");
+    });
+  });
 });
