@@ -1,7 +1,7 @@
 """Contract tests: governance hooks via public ``hooks`` kwarg on real strands SDK.
 
 These tests run against the REAL strands-agents SDK (1.59+) to verify that
-the agent_runner's _GovernedAgent subclass correctly injects governance,
+the agent_runner's idempotent ``Agent.__init__`` patch (CIT-605) correctly injects governance,
 idempotency, and breaker hooks through the SDK's public ``hooks`` parameter,
 and that BeforeToolCallEvent is dispatched to those hooks when a tool call
 occurs.
@@ -113,158 +113,97 @@ class _RecordingHook:
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _fresh_runner(monkeypatch, envelope_exec=False):
+    """Import a fresh ``agent_runner`` with a mocked governance evaluator and an
+    active governance envelope. Returns ``(agent_runner, gov_mock)``."""
+    import types
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("CITADEL_AGENT_ID", "test-agent")
+    monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
+    monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
+
+    gov_mock = MagicMock()
+    gov_mock.evaluate = MagicMock(return_value=False)  # permit all
+    fake_gov_module = types.ModuleType("governance_tool_hook")
+    fake_gov_module.GovernanceEvaluator = MagicMock(return_value=gov_mock)
+    monkeypatch.setitem(sys.modules, "governance_tool_hook", fake_gov_module)
+
+    sys.modules.pop("agent_runner", None)
+    import agent_runner
+
+    return agent_runner, gov_mock
+
+
+def _make_agent(cls=None, **kwargs):
+    cls = cls or strands.Agent
+    return cls(model=_FakeModel(), tools=[greet], callback_handler=None, **kwargs)
+
+
+def _composed_of(agent_runner, agent):
+    """The ComposedToolHook the patch attached to ``agent``."""
+    holder = agent_runner._active_holder()
+    assert holder is not None
+    return holder.composed
+
+
+# ---------------------------------------------------------------------------
 # Contract tests
 # ---------------------------------------------------------------------------
 
 
 class TestPublicHooksContract:
-    """Verify that _GovernedAgent injects hooks through the public SDK API."""
+    """Governance hooks are injected through the public SDK ``hooks`` kwarg."""
 
     def test_hooks_receive_before_tool_call_event(self):
-        """Construct a real strands.Agent with the ComposedToolHook injected
-        via the public ``hooks`` kwarg and verify the composed hook's
-        governance evaluator is invoked on BeforeToolCallEvent for a tool
-        call — proving the public API path works end to end."""
+        """A real Agent with a ComposedToolHook passed via hooks= dispatches
+        BeforeToolCallEvent to the governance evaluator."""
         from tool_idempotency_hook import ComposedToolHook
-        from unittest.mock import MagicMock
-
-        # A mock governance evaluator that permits all tools
-        gov_mock = MagicMock()
-        gov_mock.evaluate = MagicMock(return_value=False)  # False = permit
-
-        composed = ComposedToolHook(
-            governance=gov_mock,
-            idempotency=None,
-            breaker=None,
-        )
-
-        # Construct an Agent with the composed hook injected via hooks= kwarg
-        agent = strands.Agent(
-            model=_FakeModel(),
-            tools=[greet],
-            hooks=[composed],
-            callback_handler=None,
-        )
-
-        result = agent("call greet with name world")
-
-        # The governance evaluator should have been called with a
-        # BeforeToolCallEvent when the tool call was dispatched.
-        assert gov_mock.evaluate.called, (
-            "Governance evaluator should have been called on tool use"
-        )
-        event = gov_mock.evaluate.call_args[0][0]
-        assert type(event).__name__ == "BeforeToolCallEvent"
-
-    def test_governed_agent_subclass_injects_hooks(self, monkeypatch):
-        """_install_tool_call_hooks creates a _GovernedAgent subclass of
-        strands.Agent that passes hooks to super().__init__(). Verify with
-        the real SDK that the injected hook receives BeforeToolCallEvent."""
-
-        # Activate the governance envelope
-        monkeypatch.setenv("CITADEL_AGENT_ID", "test-agent")
-        monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
-        monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
-
-        # We need to re-import agent_runner fresh so _install_tool_call_hooks
-        # sees the real strands module. But _install_tool_call_hooks also
-        # imports governance_tool_hook, which needs governance infra. We'll
-        # mock just the governance module to avoid needing DynamoDB etc.
-        import types
-        from unittest.mock import MagicMock
-
-        # Create a minimal GovernanceEvaluator mock
-        gov_mock = MagicMock()
-        gov_mock.evaluate = MagicMock(return_value=False)  # permit all
-
-        fake_gov_module = types.ModuleType("governance_tool_hook")
-        fake_gov_module.GovernanceEvaluator = MagicMock(return_value=gov_mock)
-        monkeypatch.setitem(sys.modules, "governance_tool_hook", fake_gov_module)
-
-        # ComposedToolHook needs to be importable from tool_idempotency_hook
-        # (it already is via sys.path setup above)
-
-        # Capture the original Agent class before install
-        OriginalAgent = strands.Agent
-
-        sys.modules.pop("agent_runner", None)
-        import agent_runner
-
-        try:
-            installed = agent_runner._install_tool_call_hooks()
-            assert installed is True
-
-            # strands.Agent should now be the _GovernedAgent subclass
-            assert strands.Agent is not OriginalAgent
-            assert issubclass(strands.Agent, OriginalAgent)
-
-            # Construct an agent through the governed subclass
-            agent = strands.Agent(
-                model=_FakeModel(),
-                tools=[greet],
-                callback_handler=None,
-            )
-
-            # Verify the hooks registry has callbacks (the composed hook
-            # was injected)
-            assert agent.hooks.has_callbacks()
-
-            # Run the agent — this triggers BeforeToolCallEvent
-            result = agent("call greet")
-
-            # The governance evaluator mock should have been called
-            assert gov_mock.evaluate.called or gov_mock.evaluate_denylist.called, (
-                "Governance evaluator should have been called on tool use"
-            )
-        finally:
-            # Restore original Agent class
-            strands.Agent = OriginalAgent
-
-    def test_caller_hooks_preserved_with_real_sdk(self, monkeypatch):
-        """When customer code passes hooks=, the _GovernedAgent subclass
-        APPENDS our hook and preserves the caller's."""
-
-        monkeypatch.setenv("CITADEL_AGENT_ID", "test-agent")
-        monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
-        monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
-
-        import types
         from unittest.mock import MagicMock
 
         gov_mock = MagicMock()
         gov_mock.evaluate = MagicMock(return_value=False)
+        composed = ComposedToolHook(governance=gov_mock, idempotency=None, breaker=None)
 
-        fake_gov_module = types.ModuleType("governance_tool_hook")
-        fake_gov_module.GovernanceEvaluator = MagicMock(return_value=gov_mock)
-        monkeypatch.setitem(sys.modules, "governance_tool_hook", fake_gov_module)
+        agent = _make_agent(hooks=[composed])
+        agent("call greet with name world")
 
+        assert gov_mock.evaluate.called
+        assert type(gov_mock.evaluate.call_args[0][0]).__name__ == "BeforeToolCallEvent"
+        assert composed.invocations >= 1
+
+    def test_patch_runs_governance_on_tool_call(self, monkeypatch):
+        agent_runner, gov_mock = _fresh_runner(monkeypatch)
+        assert agent_runner._install_tool_call_hooks() is True
+
+        agent = _make_agent()
+        assert agent.hooks.has_callbacks()
+        agent("call greet")
+
+        assert gov_mock.evaluate.called
+
+    def test_original_class_is_patched_not_rebound(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
         OriginalAgent = strands.Agent
+        agent_runner._install_tool_call_hooks()
 
-        sys.modules.pop("agent_runner", None)
-        import agent_runner
+        assert strands.Agent is OriginalAgent
+        assert OriginalAgent.__dict__["_citadel_governance_patched"] is True
 
-        try:
-            agent_runner._install_tool_call_hooks()
+    def test_caller_hooks_preserved_with_real_sdk(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
 
-            # A caller-provided hook
-            caller_hook = _RecordingHook()
+        caller_hook = _RecordingHook()
+        agent = _make_agent(hooks=[caller_hook])
+        agent("call greet")
 
-            agent = strands.Agent(
-                model=_FakeModel(),
-                tools=[greet],
-                hooks=[caller_hook],
-                callback_handler=None,
-            )
-
-            result = agent("call greet")
-
-            # The caller's hook should have received the BeforeToolCallEvent
-            assert len(caller_hook.events) >= 1, (
-                f"Caller hook should receive BeforeToolCallEvent, got {len(caller_hook.events)} events"
-            )
-            assert type(caller_hook.events[0]).__name__ == "BeforeToolCallEvent"
-        finally:
-            strands.Agent = OriginalAgent
+        assert len(caller_hook.events) >= 1
+        assert type(caller_hook.events[0]).__name__ == "BeforeToolCallEvent"
 
     def test_model_override_with_real_sdk(self, monkeypatch):
         """MODEL_OVERRIDE env var forces BedrockModel.model_id through the
@@ -272,59 +211,196 @@ class TestPublicHooksContract:
         from strands.models import BedrockModel
 
         monkeypatch.setenv("MODEL_OVERRIDE", "us.test.override-model")
-
         original_init = BedrockModel.__init__
 
         sys.modules.pop("agent_runner", None)
         import agent_runner
 
         try:
-            installed = agent_runner._install_model_override()
-            assert installed is True
-
-            # BedrockModel.__init__ should now force model_id. We can't
-            # actually construct a BedrockModel without AWS credentials, but
-            # we can verify the patch is installed by checking __init__ was
-            # replaced.
+            assert agent_runner._install_model_override() is True
             assert BedrockModel.__init__ is not original_init
         finally:
             BedrockModel.__init__ = original_init
 
-    def test_isinstance_preserved_with_governed_subclass(self, monkeypatch):
-        """Instances created through _GovernedAgent are still isinstance of
-        the original strands.Agent — important for code that type-checks."""
-
-        monkeypatch.setenv("CITADEL_AGENT_ID", "test-agent")
-        monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
-        monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
-
-        import types
-        from unittest.mock import MagicMock
-
-        gov_mock = MagicMock()
-        gov_mock.evaluate = MagicMock(return_value=False)
-
-        fake_gov_module = types.ModuleType("governance_tool_hook")
-        fake_gov_module.GovernanceEvaluator = MagicMock(return_value=gov_mock)
-        monkeypatch.setitem(sys.modules, "governance_tool_hook", fake_gov_module)
-
+    def test_isinstance_preserved(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
         OriginalAgent = strands.Agent
+        agent_runner._install_tool_call_hooks()
 
-        sys.modules.pop("agent_runner", None)
-        import agent_runner
+        assert isinstance(_make_agent(), OriginalAgent)
 
-        try:
+
+class TestEveryConstructionPathIsGoverned:
+    """CIT-605 (Continuum 2026-12-04): no import path or subclass bypasses the hook."""
+
+    def test_alias_import_paths_receive_the_hook(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        from strands.agent import Agent as PackageAgent
+        from strands.agent.agent import Agent as ModuleAgent
+
+        agent_runner._install_tool_call_hooks()
+
+        for cls in (strands.Agent, PackageAgent, ModuleAgent):
+            agent = _make_agent(cls)
+            composed = _composed_of(agent_runner, agent)
+            agent_runner._assert_hook_attached(agent, composed)
+
+    def test_subclass_defined_before_the_patch_is_governed(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+
+        class EarlySub(strands.Agent):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+
+        agent_runner._install_tool_call_hooks()
+
+        agent = _make_agent(EarlySub)
+        agent_runner._assert_hook_attached(agent, _composed_of(agent_runner, agent))
+
+    def test_subclass_defined_after_the_patch_is_governed(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+
+        class LateSub(strands.agent.agent.Agent):
+            pass
+
+        agent = _make_agent(LateSub)
+        agent_runner._assert_hook_attached(agent, _composed_of(agent_runner, agent))
+
+
+class TestHooksArgumentCoercion:
+    def test_hooks_none_yields_only_the_governance_hook(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+
+        agent = _make_agent(hooks=None)
+        agent_runner._assert_hook_attached(agent, _composed_of(agent_runner, agent))
+
+    def test_single_hook_object_keeps_the_caller_hook(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+
+        caller = _RecordingHook()
+        agent = _make_agent(hooks=caller)
+        agent("call greet")
+
+        agent_runner._assert_hook_attached(agent, _composed_of(agent_runner, agent))
+        assert len(caller.events) >= 1
+
+    def test_tuple_of_hooks_keeps_caller_hooks(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+
+        first, second = _RecordingHook(), _RecordingHook()
+        agent = _make_agent(hooks=(first, second))
+        agent("call greet")
+
+        agent_runner._assert_hook_attached(agent, _composed_of(agent_runner, agent))
+        assert len(first.events) >= 1 and len(second.events) >= 1
+
+    def test_unsupported_hooks_value_fails_closed_and_is_recorded(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
+            _make_agent(hooks="not-a-hook")
+
+        # Agent code can swallow the error; the post-run backstop still fails.
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
+            agent_runner._verify_governance_backstop()
+
+
+class TestPatchIdempotency:
+    def test_installing_twice_wraps_init_once(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        original_init = strands.Agent.__init__
+
+        agent_runner._install_tool_call_hooks()
+        patched_init = strands.Agent.__init__
+        agent_runner._install_tool_call_hooks()
+
+        assert patched_init is not original_init
+        assert strands.Agent.__init__ is patched_init
+        assert strands.Agent.__dict__["_citadel_original_init"] is original_init
+
+    def test_installing_twice_attaches_the_hook_once(self, monkeypatch):
+        agent_runner, gov_mock = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+        agent_runner._install_tool_call_hooks()
+
+        agent = _make_agent()
+        agent("call greet")
+
+        assert gov_mock.evaluate.call_count == 1
+
+
+class TestPostRunBackstop:
+    def test_passes_when_the_hook_is_attached(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+        agent = _make_agent()
+        agent("call greet")
+
+        agent_runner._verify_governance_backstop()  # must not raise
+
+    def test_fails_closed_when_the_hook_was_removed_from_the_registry(self, monkeypatch):
+        from strands.hooks import HookRegistry
+
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+        agent = _make_agent()
+        agent.hooks = HookRegistry()  # agent code drops every registered hook
+
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
+            agent_runner._verify_governance_backstop()
+
+    def test_fails_closed_when_tools_ran_but_the_hook_never_fired(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+        agent_runner._install_tool_call_hooks()
+        agent = _make_agent()
+        agent("call greet")
+        _composed_of(agent_runner, agent).invocations = 0
+
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
+            agent_runner._verify_governance_backstop()
+
+    def test_is_a_noop_without_an_install(self, monkeypatch):
+        agent_runner, _ = _fresh_runner(monkeypatch)
+
+        agent_runner._verify_governance_backstop()  # must not raise
+
+
+class TestInstallFailsClosed:
+    def test_agent_init_without_hooks_parameter_raises(self, monkeypatch):
+        import types
+
+        agent_runner, _ = _fresh_runner(monkeypatch)
+
+        class _NoHooksAgent:
+            def __init__(self, model=None):
+                self.model = model
+
+        fake = types.ModuleType("strands")
+        fake.Agent = _NoHooksAgent
+        monkeypatch.setitem(sys.modules, "strands", fake)
+
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
             agent_runner._install_tool_call_hooks()
+        assert "_citadel_governance_patched" not in _NoHooksAgent.__dict__
 
-            agent = strands.Agent(
-                model=_FakeModel(),
-                tools=[greet],
-                callback_handler=None,
-            )
+    def test_agent_without_hooks_attribute_after_init_raises(self, monkeypatch):
+        import types
 
-            # The governed agent is an instance of the original Agent
-            assert isinstance(agent, OriginalAgent), (
-                "_GovernedAgent instances must pass isinstance(obj, Agent)"
-            )
-        finally:
-            strands.Agent = OriginalAgent
+        agent_runner, _ = _fresh_runner(monkeypatch)
+
+        class _ForgetfulAgent:
+            def __init__(self, model=None, hooks=None):
+                self.model = model  # never stores hooks
+
+        fake = types.ModuleType("strands")
+        fake.Agent = _ForgetfulAgent
+        monkeypatch.setitem(sys.modules, "strands", fake)
+        agent_runner._install_tool_call_hooks()
+
+        with pytest.raises(agent_runner.GovernanceHookInstallError):
+            _ForgetfulAgent()
