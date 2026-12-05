@@ -23,16 +23,22 @@
  * in a different letter case (manifest `default`, #META `Default`). An orgId
  * difference that is only letter case counts as equal, and the value stamped
  * is the canonical name from the organisations table (`--organizations-table`
- * or ORGANIZATIONS_TABLE; organisation rows only, no name reservations or
- * external-id rows). The reconciler compares the top-level orgId with
- * `manifest.orgId` by exact string, so a case-only app also gets
+ * or ORGANIZATIONS_TABLE). The table is read and matched by the shared,
+ * tombstone-aware matcher in src/utils/org-identity.ts (CIT-603), the one
+ * the resolvers use: organisations are compared by canonical id, and a name
+ * whose `NAME#` row is a tombstone belonged to a deleted organisation, so it
+ * resolves to nothing and is never mapped onto a live organisation that
+ * differs from it only by case. The reconciler compares the top-level orgId
+ * with `manifest.orgId` by exact string, so a case-only app also gets
  * `manifest.orgId` rewritten to the canonical name in the same write; every
  * other manifest field is kept. With the table supplied, an organisation
- * that is not in it is refused (`organisation-not-found`), and so is a name
- * that matches two rows ignoring case (`organisation-ambiguous`). Without the
- * table only exactly equal values are accepted; a case-only difference is
- * refused (`organisations-table-required`). createdBy is always compared
- * exactly.
+ * that is not in it, or whose name is a deleted organisation's, is refused
+ * (`organisation-not-found`), and so is a name that matches two live
+ * organisations ignoring case (`organisation-ambiguous`). A #META name that
+ * differs from the manifest's by case must denote the same live organisation
+ * (`meta-differs-from-manifest` otherwise). Without the table only exactly
+ * equal values are accepted; a case-only difference is refused
+ * (`organisations-table-required`). createdBy is always compared exactly.
  *
  * Partial identity. When exactly one top-level field is present, only the
  * missing one is written; the present one is never rewritten. It must equal
@@ -53,7 +59,9 @@
  *   - meta-row-missing                  no AppsTable #META row
  *   - meta-differs-from-manifest        #META createdBy differs, or #META
  *                                       orgId differs by more than letter case
- *   - organisation-not-found            the organisation is not in the table
+ *                                       or is not the same live organisation
+ *   - organisation-not-found            the organisation is not in the table,
+ *                                       or its name is a deleted one's
  *   - organisation-ambiguous            two organisation names match
  *   - organisations-table-required      case-only difference, no table given
  *   - changed-since-plan                the record or #META row changed
@@ -116,16 +124,19 @@ import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import {
-  DynamoDBDocumentClient,
-  GetCommand,
-  ScanCommand,
-} from "@aws-sdk/lib-dynamodb";
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
   RegistryService,
   type RegistryRecord,
 } from "../src/services/registry-service";
 import { extractCitadelKind } from "../src/utils/citadel-kind";
+import {
+  canonicalOrgId,
+  listOrganisationDirectory,
+  normaliseOrgName,
+  sameOrganisation,
+  type OrgDirectory,
+} from "../src/utils/org-identity";
 import { readRegistrySequentially } from "./lib/registry-sequential-reader";
 import { resolveRegionOrExit } from "./lib/resolve-region";
 
@@ -288,10 +299,11 @@ export type AppRecordPlan =
 
 export interface PlanOptions {
   /**
-   * Canonical organisation names (organisation rows of the organisations
-   * table). Absent: only exactly equal organisation values are accepted.
+   * The organisations table as the shared matcher reads it (live
+   * organisations and tombstoned names). Absent: only exactly equal
+   * organisation values are accepted.
    */
-  orgNames?: readonly string[];
+  orgDirectory?: OrgDirectory;
   /** Allow an APPROVED app to be written and then re-approved. */
   restoreApproval?: boolean;
 }
@@ -457,15 +469,18 @@ type OrgResolution =
 
 /**
  * Settles the organisation value to stamp from the manifest's and #META's
- * values, which are equal up to letter case.
+ * values, which are equal up to letter case. With the organisations table,
+ * the shared tombstone-aware matcher decides which live organisation a name
+ * denotes (src/utils/org-identity.ts); the value stamped is that
+ * organisation's name.
  */
 function resolveOrg(
   manifestOrgId: string,
   metaOrgId: string,
-  orgNames: readonly string[] | undefined,
+  directory: OrgDirectory | undefined,
 ): OrgResolution {
   const exact = manifestOrgId === metaOrgId;
-  if (!orgNames) {
+  if (!directory) {
     if (exact) return { ok: true, orgId: manifestOrgId };
     return {
       ok: false,
@@ -475,31 +490,56 @@ function resolveOrg(
       ),
     };
   }
-  const matches = orgNames.filter(
-    (n) => n.toLowerCase() === manifestOrgId.toLowerCase(),
-  );
-  if (matches.length === 0) {
+
+  const id = canonicalOrgId(manifestOrgId, directory);
+  if (id === undefined) {
+    if (directory.deletedNames.includes(manifestOrgId)) {
+      return {
+        ok: false,
+        plan: refusal(
+          "organisation-not-found",
+          "the organisation name belongs to a deleted organisation",
+        ),
+      };
+    }
+    const key = normaliseOrgName(manifestOrgId);
+    const caseMatches = directory.live.filter(
+      (org) => normaliseOrgName(org.name) === key,
+    );
+    return {
+      ok: false,
+      plan:
+        caseMatches.length === 0
+          ? refusal(
+              "organisation-not-found",
+              "the organisation is not in the organisations table",
+            )
+          : refusal(
+              "organisation-ambiguous",
+              "more than one organisation name matches ignoring letter case",
+            ),
+    };
+  }
+
+  // A #META name that is only a case variant must denote the same live
+  // organisation; a stale (deleted) or different one is not accepted.
+  if (!exact && !sameOrganisation(manifestOrgId, metaOrgId, directory)) {
     return {
       ok: false,
       plan: refusal(
-        "organisation-not-found",
-        "the organisation is not in the organisations table",
+        "meta-differs-from-manifest",
+        "the #META organisation does not denote the same live organisation as the manifest's",
       ),
     };
   }
-  if (exact && matches.includes(manifestOrgId)) {
-    return { ok: true, orgId: manifestOrgId };
-  }
-  if (matches.length > 1) {
-    return {
-      ok: false,
-      plan: refusal(
-        "organisation-ambiguous",
-        "more than one organisation name matches ignoring letter case",
-      ),
-    };
-  }
-  return { ok: true, orgId: matches[0] };
+
+  // The canonical name: the exact live name, else the live name that differs
+  // only by case (the matcher found exactly one organisation).
+  const key = normaliseOrgName(manifestOrgId);
+  const live =
+    directory.live.find((org) => org.name === manifestOrgId) ??
+    directory.live.find((org) => normaliseOrgName(org.name) === key);
+  return { ok: true, orgId: (live as { name: string }).name };
 }
 
 function checkMeta(
@@ -523,7 +563,7 @@ function checkMeta(
   const org = resolveOrg(
     ev.manifestOrgId,
     metaRow.orgId as string,
-    options.orgNames,
+    options.orgDirectory,
   );
   if (!org.ok) return org.plan;
   if (ev.topOrgId !== undefined && ev.topOrgId !== org.orgId) {
@@ -617,38 +657,23 @@ export function exitCodeForSummary(
 // ---------------------------------------------------------------------------
 
 /**
- * Reads the canonical organisation names: the rows of the organisations table
- * that carry a `name` and no `itemType`. Name reservations, tombstones and
- * external-id rows are siblings in the same table and carry an `itemType`.
+ * Reads the organisations table through the shared scan (organisation rows
+ * and tombstoned names; reservations and external-id rows are ignored).
+ * Strongly consistent: this script writes on the strength of the answer.
  */
-async function loadOrgNames(
+async function loadOrgDirectory(
   docClient: DynamoDBDocumentClient,
   table: string,
-): Promise<string[]> {
-  const names: string[] = [];
+): Promise<OrgDirectory> {
   try {
-    let startKey: Record<string, unknown> | undefined;
-    do {
-      const page = await docClient.send(
-        new ScanCommand({
-          TableName: table,
-          ExclusiveStartKey: startKey,
-          ConsistentRead: true,
-        }),
-      );
-      for (const item of page.Items ?? []) {
-        if (item.itemType === undefined && isNonEmptyString(item.name)) {
-          names.push(item.name);
-        }
-      }
-      startKey = page.LastEvaluatedKey;
-    } while (startKey);
+    return await listOrganisationDirectory(docClient, table, {
+      consistentRead: true,
+    });
   } catch (err) {
     throw new Error(
       `Could not read the organisations table ${table}: ${String(err)}`,
     );
   }
-  return names;
 }
 
 // ---------------------------------------------------------------------------
@@ -771,8 +796,8 @@ export interface RunOptions {
   region?: string;
   /** Organisations table; read once for the canonical organisation names. */
   organizationsTable?: string;
-  /** Canonical organisation names (tests); skips the table read. */
-  orgNames?: readonly string[];
+  /** The organisations directory (tests); skips the table read. */
+  orgDirectory?: OrgDirectory;
   /** Write APPROVED apps, then restore their approval. */
   restoreApproval?: boolean;
   /** Evidence sidecar path (APPLY with restoreApproval). */
@@ -867,14 +892,14 @@ export async function runBackfillAppRecordIdentity(
   const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({ region }));
   const summary = emptySummary();
 
-  // Read the canonical organisation names before anything else: a table that
-  // cannot be read stops the run before any scan or write.
-  const orgNames =
-    options.orgNames ??
+  // Read the organisations before anything else: a table that cannot be read
+  // stops the run before any scan or write.
+  const orgDirectory =
+    options.orgDirectory ??
     (options.organizationsTable
-      ? await loadOrgNames(docClient, options.organizationsTable)
+      ? await loadOrgDirectory(docClient, options.organizationsTable)
       : undefined);
-  const planOptions: PlanOptions = { orgNames, restoreApproval };
+  const planOptions: PlanOptions = { orgDirectory, restoreApproval };
 
   // --- Phase 1: scan (read only) -------------------------------------------
   const read = await readRegistrySequentially(registry, {

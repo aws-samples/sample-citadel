@@ -211,6 +211,38 @@ describe("listOrganisationDirectory", () => {
   });
 });
 
+describe("listOrganisationDirectory consistentRead option", () => {
+  const ddbMock = mockClient(DynamoDBDocumentClient);
+  const doc = DynamoDBDocumentClient.from(
+    new DynamoDBClient({ region: "us-east-1" }),
+  );
+
+  beforeEach(() => {
+    ddbMock.reset();
+    ddbMock.on(ScanCommand).resolves({ Items: [] });
+  });
+
+  test("scans eventually consistent by default", async () => {
+    await listOrganisationDirectory(doc, "orgs");
+    expect(
+      ddbMock.commandCalls(ScanCommand)[0].args[0].input.ConsistentRead,
+    ).toBeUndefined();
+  });
+
+  test("scans strongly consistent when asked, on every page", async () => {
+    ddbMock
+      .on(ScanCommand)
+      .resolvesOnce({ Items: [], LastEvaluatedKey: { orgId: "x" } })
+      .resolvesOnce({ Items: [] });
+    await listOrganisationDirectory(doc, "orgs", { consistentRead: true });
+    const calls = ddbMock.commandCalls(ScanCommand);
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.args[0].input.ConsistentRead).toBe(true);
+    }
+  });
+});
+
 describe("createOrgMatcher", () => {
   test("does not load the list when the names are not case variants", async () => {
     const load = jest.fn().mockResolvedValue(dir(["Default"]));

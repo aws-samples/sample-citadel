@@ -28,6 +28,7 @@ import {
   ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
+import type { OrgDirectory } from "../../src/utils/org-identity";
 
 const mockGetResource = jest.fn();
 const mockUpdateResource = jest.fn();
@@ -1159,6 +1160,19 @@ describe("runBackfillAppRecordIdentity", () => {
 
 const ORG_NAMES = ["Default", "Engineering"];
 
+/** The organisations table as the shared matcher reads it (utils/org-identity). */
+function directoryOf(
+  names: string[],
+  deletedNames: string[] = [],
+): OrgDirectory {
+  return {
+    live: names.map((name, i) => ({ orgId: `org-${i}-${name}`, name })),
+    deletedNames,
+  };
+}
+
+const ORG_DIRECTORY = directoryOf(ORG_NAMES);
+
 /** A pre-stamping app whose manifest says `default` but #META says `Default`. */
 function caseOnlyDescriptor(over: Json = {}): Json {
   return appDescriptor(over, { orgId: "default" });
@@ -1174,7 +1188,7 @@ describe("planAppRecord: organisation canonicalisation", () => {
   it("treats a case-only difference between manifest and #META as equal and stamps the canonical name", () => {
     expect(
       plan(caseOnlyDescriptor(), metaRow("app-1", { orgId: "Default" }), {
-        orgNames: ORG_NAMES,
+        orgDirectory: ORG_DIRECTORY,
       }),
     ).toEqual({
       action: "stamp",
@@ -1189,7 +1203,7 @@ describe("planAppRecord: organisation canonicalisation", () => {
       plan(
         appDescriptor({}, { orgId: "Default" }),
         metaRow("app-1", { orgId: "Default" }),
-        { orgNames: ORG_NAMES },
+        { orgDirectory: ORG_DIRECTORY },
       ),
     ).toEqual({ action: "stamp", orgId: "Default", createdBy: USER });
   });
@@ -1199,14 +1213,14 @@ describe("planAppRecord: organisation canonicalisation", () => {
       plan(
         appDescriptor({}, { orgId: "Default" }),
         metaRow("app-1", { orgId: "DEFAULT" }),
-        { orgNames: ORG_NAMES },
+        { orgDirectory: ORG_DIRECTORY },
       ),
     ).toEqual({ action: "stamp", orgId: "Default", createdBy: USER });
   });
 
   it("refuses an organisation that is not in the organisations table", () => {
     expect(
-      plan(appDescriptor(), metaRow("app-1"), { orgNames: ORG_NAMES }),
+      plan(appDescriptor(), metaRow("app-1"), { orgDirectory: ORG_DIRECTORY }),
     ).toEqual({
       action: "refuse",
       reason: "organisation-not-found",
@@ -1229,7 +1243,7 @@ describe("planAppRecord: organisation canonicalisation", () => {
       plan(
         appDescriptor({}, { orgId: "DEFAULT" }),
         metaRow("app-1", { orgId: "DEFAULT" }),
-        { orgNames: ["Default", "default"] },
+        { orgDirectory: directoryOf(["Default", "default"]) },
       ),
     ).toMatchObject({ action: "refuse", reason: "organisation-ambiguous" });
   });
@@ -1239,7 +1253,7 @@ describe("planAppRecord: organisation canonicalisation", () => {
       plan(
         appDescriptor({}, { orgId: "default" }),
         metaRow("app-1", { orgId: "default" }),
-        { orgNames: ["Default", "default"] },
+        { orgDirectory: directoryOf(["Default", "default"]) },
       ),
     ).toEqual({ action: "stamp", orgId: "default", createdBy: USER });
   });
@@ -1248,7 +1262,7 @@ describe("planAppRecord: organisation canonicalisation", () => {
     const result = plan(
       appDescriptor({}, { orgId: "default-org" }),
       metaRow("app-1", { orgId: "Default" }),
-      { orgNames: ORG_NAMES },
+      { orgDirectory: ORG_DIRECTORY },
     );
     expect(result).toMatchObject({
       action: "refuse",
@@ -1265,12 +1279,82 @@ describe("planAppRecord: organisation canonicalisation", () => {
       plan(
         appDescriptor({}, { createdBy: "User-Sub" }),
         metaRow("app-1", { createdBy: "user-sub" }),
-        { orgNames: [ORG] },
+        { orgDirectory: directoryOf([ORG]) },
       ),
     ).toMatchObject({
       action: "refuse",
       reason: "meta-differs-from-manifest",
     });
+  });
+});
+
+describe("planAppRecord: tombstone-aware organisation matching (CIT-603)", () => {
+  const plan = (
+    d: Json,
+    meta: Json | null,
+    opts?: Parameters<typeof planAppRecord>[2],
+  ) => planAppRecord(rec("app-1", d), meta, opts);
+
+  it("refuses a manifest organisation whose name belongs to a deleted organisation, even when a live one differs only by case", () => {
+    const result = plan(
+      appDescriptor({}, { orgId: "Acme" }),
+      metaRow("app-1", { orgId: "Acme" }),
+      { orgDirectory: directoryOf(["acme"], ["Acme"]) },
+    );
+    expect(result).toMatchObject({
+      action: "refuse",
+      reason: "organisation-not-found",
+      detail: expect.stringMatching(/deleted organisation/),
+    });
+    expect((result as { detail: string }).detail).not.toContain("Acme");
+  });
+
+  it("refuses when #META carries the deleted organisation's name and the manifest the live one's", () => {
+    const result = plan(
+      appDescriptor({}, { orgId: "acme" }),
+      metaRow("app-1", { orgId: "Acme" }),
+      { orgDirectory: directoryOf(["acme"], ["Acme"]) },
+    );
+    expect(result).toMatchObject({
+      action: "refuse",
+      reason: "meta-differs-from-manifest",
+      detail: expect.stringMatching(/same live organisation/),
+    });
+  });
+
+  it("still resolves a mis-cased name of a live organisation when other names are deleted", () => {
+    expect(
+      plan(
+        appDescriptor({}, { orgId: "default" }),
+        metaRow("app-1", { orgId: "Default" }),
+        { orgDirectory: directoryOf(ORG_NAMES, ["Gone"]) },
+      ),
+    ).toEqual({
+      action: "stamp",
+      orgId: "Default",
+      createdBy: USER,
+      normaliseManifestOrgId: "default",
+    });
+  });
+
+  it("an exact live name wins over a tombstone for the same string", () => {
+    expect(
+      plan(
+        appDescriptor({}, { orgId: "Default" }),
+        metaRow("app-1", { orgId: "Default" }),
+        { orgDirectory: directoryOf(ORG_NAMES, ["Default"]) },
+      ),
+    ).toEqual({ action: "stamp", orgId: "Default", createdBy: USER });
+  });
+
+  it("refuses two organisations that share a name ignoring case, whatever their ids", () => {
+    expect(
+      plan(
+        appDescriptor({}, { orgId: "DEFAULT" }),
+        metaRow("app-1", { orgId: "DEFAULT" }),
+        { orgDirectory: directoryOf(["Default", "default"]) },
+      ),
+    ).toMatchObject({ action: "refuse", reason: "organisation-ambiguous" });
   });
 });
 
@@ -1318,7 +1402,7 @@ describe("planAppRecord: partial top-level identity", () => {
       plan(
         appDescriptor({ orgId: "default" }, { orgId: "default" }),
         metaRow("app-1", { orgId: "Default" }),
-        { orgNames: ORG_NAMES },
+        { orgDirectory: ORG_DIRECTORY },
       ),
     ).toMatchObject({
       action: "refuse",
@@ -1331,7 +1415,7 @@ describe("planAppRecord: partial top-level identity", () => {
       plan(
         appDescriptor({ orgId: "Default" }, { orgId: "default" }),
         metaRow("app-1", { orgId: "Default" }),
-        { orgNames: ORG_NAMES },
+        { orgDirectory: ORG_DIRECTORY },
       ),
     ).toEqual({
       action: "stamp",
@@ -1515,7 +1599,7 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     const s = await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     const d = parsed("app-1");
@@ -1532,7 +1616,7 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     const after = parsed("app-1");
@@ -1593,6 +1677,56 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     expect(mockUpdateResource).not.toHaveBeenCalled();
   });
 
+  it("reads the table strongly consistent, with the shared tombstone-aware scan", async () => {
+    seedCaseOnly();
+    dynamoMock.on(ScanCommand).resolves({
+      Items: [{ orgId: "org-000", name: "Default" }],
+    });
+
+    await runBackfillAppRecordIdentity({
+      ...OPTS,
+      dryRun: true,
+      organizationsTable: "orgs-table",
+    });
+
+    const input = dynamoMock.commandCalls(ScanCommand)[0].args[0].input;
+    expect(input.ConsistentRead).toBe(true);
+    expect(input.FilterExpression).toContain("itemType = :tombstone");
+  });
+
+  it("refuses an app whose organisation name is a tombstoned name, and writes nothing", async () => {
+    seedCaseOnly();
+    dynamoMock.on(ScanCommand).resolves({
+      Items: [
+        { orgId: "org-000", name: "Default" },
+        { orgId: "NAME#default", itemType: "name_tombstone", name: "default" },
+      ],
+    });
+
+    const s = await runBackfillAppRecordIdentity({
+      ...OPTS,
+      dryRun: false,
+      organizationsTable: "orgs-table",
+    });
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(s.refusedByReason["organisation-not-found"]).toBe(1);
+    expect(s.stamped).toBe(0);
+  });
+
+  it("uses the shared organisation matcher, not its own", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "..", "backfill-app-record-identity.ts"),
+      "utf8",
+    );
+    expect(source).toMatch(/from "\.\.\/src\/utils\/org-identity"/);
+    expect(source).toContain("listOrganisationDirectory");
+    expect(source).toContain("canonicalOrgId");
+    expect(source).toContain("sameOrganisation");
+    expect(source).not.toContain("loadOrgNames");
+    expect(source).not.toContain("orgNames");
+  });
+
   it("without an organisations table refuses the app, writes nothing and names the missing flag", async () => {
     seedCaseOnly();
 
@@ -1610,7 +1744,7 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: true,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     expect(mockUpdateResource).not.toHaveBeenCalled();
@@ -1625,7 +1759,7 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     // Every DynamoDB call is a read (GetCommand on #META).
@@ -1639,14 +1773,14 @@ describe("runBackfillAppRecordIdentity: case-only organisation mismatch", () => 
     await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
     mockUpdateResource.mockClear();
 
     const s = await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     expect(mockUpdateResource).not.toHaveBeenCalled();
@@ -1687,7 +1821,7 @@ describe("runBackfillAppRecordIdentity: partial identity and real conflicts", ()
     const s = await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     expect(mockUpdateResource).not.toHaveBeenCalled();
@@ -1711,7 +1845,7 @@ describe("runBackfillAppRecordIdentity: partial identity and real conflicts", ()
     await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: true,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     expect(allOutput()).toMatch(
@@ -1742,7 +1876,7 @@ describe("runBackfillAppRecordIdentity: partial identity and real conflicts", ()
     const s = await runBackfillAppRecordIdentity({
       ...OPTS,
       dryRun: false,
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
     });
 
     expect(s).toMatchObject({ planned: 2, stamped: 2, refused: 1, errors: 0 });
@@ -1768,7 +1902,7 @@ describe("runBackfillAppRecordIdentity: restoreApproval", () => {
       dryRun: false,
       restoreApproval: true,
       evidenceOut: evidencePath(),
-      orgNames: ORG_NAMES,
+      orgDirectory: ORG_DIRECTORY,
       ...over,
     });
   const seedApproved = () => {
