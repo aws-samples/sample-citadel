@@ -40,15 +40,37 @@ import { OrgEnforcementModeControl } from '../components/governance/OrgEnforceme
 import { OrgExternalIdControl } from '../components/governance/OrgExternalIdControl';
 import { OrgTrustedAccountsControl } from '../components/governance/OrgTrustedAccountsControl';
 import { useGovernanceMode } from '../hooks/useGovernanceMode';
+import { Tooltip, TooltipContent, TooltipTrigger } from '../components/ui/tooltip';
+import {
+  ACCESS_DENIED_MESSAGE,
+  ADMIN_TIER_TARGET_MESSAGE,
+  OWN_ROLE_LOCKED_MESSAGE,
+  assignableRolesForOrgAdmin,
+  formatRoleLabel,
+  isAccessDeniedMessage,
+  isAdminTierRole,
+} from '../utils/adminTier';
+
+/** The message of a thrown GraphQL or Error value. */
+function errorMessageOf(err: unknown, fallback: string): string {
+  const e = err as { errors?: Array<{ message?: string }>; message?: string } | null;
+  return e?.errors?.[0]?.message || e?.message || fallback;
+}
 
 export function Team() {
-  const { selectedOrganization: currentOrg, currentUser, isAdmin } = useOrganization();
+  const { selectedOrganization: currentOrg, currentUser, isAdmin, isOrgAdmin } = useOrganization();
+  // An org-admin (CIT-567) administers only its own organisation. Platform
+  // controls (organisations, roles at the admin tier, moving users) stay with
+  // `isAdmin`.
+  const isOrgAdminCaller = !!isOrgAdmin && !isAdmin;
+  const canAdminister = isAdmin || isOrgAdminCaller;
+  const callerOrg = currentUser?.organization ?? '';
   const { mode: governanceMode } = useGovernanceMode();
   const [users, setUsers] = useState<User[]>([]);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [selectedRole, setSelectedRole] = useState('');
   const [selectedOrganization, setSelectedOrganization] = useState('');
-  const [availableRoles, setAvailableRoles] = useState<string[]>([]);
+  const [allRoles, setAllRoles] = useState<string[]>([]);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -84,9 +106,28 @@ export function Team() {
   const [removeRoleTarget, setRemoveRoleTarget] = useState<User | null>(null);
   const [selfRemoveRoleConfirmOpen, setSelfRemoveRoleConfirmOpen] = useState(false);
 
+  // The role picker offers only roles below the admin tier to an org-admin.
+  const availableRoles = isOrgAdminCaller ? assignableRolesForOrgAdmin(allRoles) : allRoles;
+  // An org-admin sees its own organisation only (the backend already scopes the list).
+  const visibleOrganizations = isOrgAdminCaller
+    ? organizations.filter((o) => o.name === callerOrg)
+    : organizations;
+
   useEffect(() => {
     loadData();
   }, []);
+
+  // A refusal for a user outside the caller's organisation (CrossOrgAccessError,
+  // "Access denied") is a toast with fixed text: the backend never names the
+  // target's organisation and neither does the UI.
+  const reportActionError = (err: unknown, fallback: string) => {
+    const message = errorMessageOf(err, fallback);
+    if (isAccessDeniedMessage(message)) {
+      toast.error(ACCESS_DENIED_MESSAGE);
+      return;
+    }
+    setError(message);
+  };
 
   const loadData = async () => {
     try {
@@ -107,7 +148,7 @@ export function Team() {
       console.log('Loaded organizations from DynamoDB:', orgs);
       
       setUsers(allUsers);
-      setAvailableRoles(roles);
+      setAllRoles(roles);
       setOrganizations(orgs);
     } catch (err: any) {
       console.error('Failed to load data:', err);
@@ -138,7 +179,7 @@ export function Team() {
       await userManagementService.assignUserRole({
         userId: selectedUser.userId,
         role: selectedRole,
-        organization: selectedOrganization || undefined,
+        organization: isOrgAdminCaller ? callerOrg || undefined : selectedOrganization || undefined,
       });
 
       // Reload data to get updated users
@@ -148,7 +189,7 @@ export function Team() {
       closeRoleChangeModal();
     } catch (err: any) {
       console.error('Failed to assign role:', err);
-      setError(err.message || 'Failed to assign role');
+      reportActionError(err, 'Failed to assign role');
     } finally {
       setAssigning(false);
     }
@@ -242,14 +283,16 @@ export function Team() {
       }
     } catch (err: any) {
       console.error('Failed to reset password:', err);
-      setError(err.message || 'Failed to reset password');
+      reportActionError(err, 'Failed to reset password');
     } finally {
       setPasswordChanging(false);
     }
   };
 
   const handleAddUser = async () => {
-    if (!newUserEmail || !newUserFirstName || !newUserLastName || !newUserOrganization) {
+    // The organisation of an org-admin's new user is always its own.
+    const targetOrganization = isOrgAdminCaller ? callerOrg : newUserOrganization;
+    if (!newUserEmail || !newUserFirstName || !newUserLastName || !targetOrganization) {
       setError('Please fill in all required fields, including organization');
       return;
     }
@@ -269,7 +312,7 @@ export function Team() {
         email: newUserEmail,
         givenName: newUserFirstName,
         familyName: newUserLastName,
-        organization: newUserOrganization,
+        organization: targetOrganization,
       });
 
       console.log('Create user response:', response);
@@ -277,7 +320,7 @@ export function Team() {
       if (response && response.success) {
         const savedEmail = newUserEmail;
         const savedRole = newUserRole;
-        const savedOrg = newUserOrganization;
+        const savedOrg = targetOrganization;
         setNewUserEmail('');
         setNewUserFirstName('');
         setNewUserLastName('');
@@ -306,15 +349,7 @@ export function Team() {
       console.error('Failed to create user:', err);
       console.error('Error details:', err.errors);
       
-      // Extract error message from GraphQL errors if available
-      let errorMessage = 'Failed to create user';
-      if (err.errors && err.errors.length > 0) {
-        errorMessage = err.errors[0].message;
-      } else if (err.message) {
-        errorMessage = err.message;
-      }
-      
-      setError(errorMessage);
+      reportActionError(err, 'Failed to create user');
     } finally {
       setCreatingUser(false);
     }
@@ -335,7 +370,7 @@ export function Team() {
       }
     } catch (err: any) {
       console.error('Failed to resend invitation:', err);
-      setError(err.message || 'Failed to resend invitation');
+      reportActionError(err, 'Failed to resend invitation');
     }
   };
 
@@ -428,7 +463,7 @@ export function Team() {
       setNewOrganizationValue('');
       setExpandedUserId(null);
     } catch (err: any) {
-      setError(err.message || 'Failed to change organization');
+      reportActionError(err, 'Failed to change organization');
     } finally {
       setChangingOrg(false);
     }
@@ -476,7 +511,7 @@ export function Team() {
       }
     } catch (err: any) {
       console.error('Failed to remove role:', err);
-      setError(err.message || 'Failed to remove role');
+      reportActionError(err, 'Failed to remove role');
     } finally {
       setRemovingRole(false);
       setRemoveRoleTarget(null);
@@ -490,17 +525,28 @@ export function Team() {
     // Show if user is the current user (for password change)
     if (user.userId === currentUser.userId) return true;
     
-    // Show if current user is admin and it's not their own account
-    if (isAdmin && user.userId !== currentUser.userId) return true;
+    // Show if current user can administer users and it's not their own account
+    if (canAdminister && user.userId !== currentUser.userId) return true;
     
     return false;
   };
+
+  // An org-admin may not act on another user that holds admin or org-admin: the
+  // backend refuses it, so the controls are disabled with the reason. Its own
+  // row stays open for the password change; the role controls there are locked
+  // separately.
+  const isLockedForCaller = (user: User) =>
+    isOrgAdminCaller && user.userId !== currentUser?.userId && isAdminTierRole(user.role);
 
   // Filter users based on role and organization
   const filteredUsers = (() => {
     if (isAdmin) {
       // Admins see all users
       return users;
+    } else if (isOrgAdminCaller) {
+      // The backend already scopes listUsers to the caller's organisation; the
+      // filter keeps the page honest if a row ever arrives from another one.
+      return users.filter(u => u.organization === callerOrg);
     } else {
       // Non-admins only see users in their organization (and users with no org)
       const userOrg = currentUser?.organization;
@@ -511,8 +557,8 @@ export function Team() {
     }
   })();
 
-  // Users without roles are in the lobby (only visible to admins)
-  const lobbyUsers = isAdmin ? filteredUsers.filter(u => !u.role) : [];
+  // Users without roles are in the lobby (visible to admins and org-admins)
+  const lobbyUsers = canAdminister ? filteredUsers.filter(u => !u.role) : [];
   const activeUsers = filteredUsers.filter(u => u.role);
 
   // Further filter by selected organization if one is chosen (and not "All Organizations")
@@ -546,6 +592,7 @@ export function Team() {
   const getRoleBadgeColor = (role?: string) => {
     switch (role) {
       case 'admin':
+      case 'org-admin':
         return 'bg-destructive/20 text-destructive border-destructive/50';
       case 'developer':
         return 'bg-primary/20 text-primary border-primary/50';
@@ -608,7 +655,7 @@ export function Team() {
           </CardContent>
         </Card>
 
-        {isAdmin && (
+        {canAdminister && (
           <Card className="flex-1 bg-accent border-border">
             <CardContent className="pt-6">
               <div className="flex items-center justify-between">
@@ -655,8 +702,8 @@ export function Team() {
 
       {/* Two Column Layout - Lobby and Active Users */}
       <div className="flex gap-6">
-        {/* Lobby Section - Only visible to admins */}
-        {isAdmin && displayedLobbyUsers.length > 0 && (
+        {/* Lobby Section - Only visible to admins and org-admins */}
+        {canAdminister && displayedLobbyUsers.length > 0 && (
           <div className="flex-1">
             <Card className="bg-accent border-border">
               <CardHeader>
@@ -750,18 +797,21 @@ export function Team() {
                   </CardDescription>
                 </div>
                 <div className="flex items-center gap-3">
-                    {isAdmin && (
+                    {canAdminister && (
                       <Button
                         variant="outline" className="gap-1 text-xs py-1 px-2 h-7"
                         onClick={() => setShowManageOrgsModal(true)}
                       >
                         <Building2 className="size-4 mr-2" />
-                        Manage Organizations
+                        {isAdmin ? 'Manage Organizations' : 'Organization Settings'}
                       </Button>
                     )}
                     <Button
                       variant="outline" className="gap-1 text-xs py-1 px-2 h-7"
-                      onClick={() => setShowAddUserModal(true)}
+                      onClick={() => {
+                        if (isOrgAdminCaller) setNewUserOrganization(callerOrg);
+                        setShowAddUserModal(true);
+                      }}
                     >
                       <UserPlus className="size-4 mr-2" />
                       Add User
@@ -809,14 +859,32 @@ export function Team() {
                         </div>
                       </div>
                       {shouldShowUserActions(user) && (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="ml-4"
-                          onClick={() => setExpandedUserId(expandedUserId === user.userId ? null : user.userId)}
-                        >
-                          <MoreVertical className="size-5" />
-                        </Button>
+                        isLockedForCaller(user) ? (
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="ml-4" tabIndex={0} data-testid={`locked-actions-${user.userId}`}>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  disabled
+                                  aria-label={`Actions unavailable: ${ADMIN_TIER_TARGET_MESSAGE}`}
+                                >
+                                  <MoreVertical className="size-5" />
+                                </Button>
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent>{ADMIN_TIER_TARGET_MESSAGE}</TooltipContent>
+                          </Tooltip>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="ml-4"
+                            onClick={() => setExpandedUserId(expandedUserId === user.userId ? null : user.userId)}
+                          >
+                            <MoreVertical className="size-5" />
+                          </Button>
+                        )
                       )}
                     </div>
                     
@@ -944,7 +1012,7 @@ export function Team() {
                                 </AccordionContent>
                               </AccordionItem>
                             )}
-                            {isAdmin && (
+                            {canAdminister && (
                               <AccordionItem value="manage-role" className="border-border">
                                 <AccordionTrigger className="text-foreground hover:text-primary">
                                   Manage Role
@@ -960,11 +1028,18 @@ export function Team() {
                                         changing or removing this role.
                                       </p>
                                     )}
+                                    {isOrgAdminCaller && (
+                                      <p className="text-muted-foreground text-xs" data-testid="own-role-locked">
+                                        {OWN_ROLE_LOCKED_MESSAGE}.
+                                      </p>
+                                    )}
                                     <div className="flex gap-2">
                                       <Button
                                         variant="outline"
                                         className="flex-1 gap-1"
                                         onClick={() => openRoleChangeModal(user)}
+                                        disabled={isOrgAdminCaller}
+                                        title={isOrgAdminCaller ? OWN_ROLE_LOCKED_MESSAGE : undefined}
                                       >
                                         <Shield className="size-4 mr-2" />
                                         Change Role
@@ -973,7 +1048,8 @@ export function Team() {
                                         variant="outline"
                                         className="flex-1 gap-1 border-destructive/50 text-destructive hover:bg-destructive/10"
                                         onClick={() => requestRemoveRole(user)}
-                                        disabled={isLastRemainingAdmin(user)}
+                                        disabled={isLastRemainingAdmin(user) || isOrgAdminCaller}
+                                        title={isOrgAdminCaller ? OWN_ROLE_LOCKED_MESSAGE : undefined}
                                       >
                                         <ShieldOff className="size-4 mr-2" />
                                         Remove Role
@@ -984,7 +1060,7 @@ export function Team() {
                               </AccordionItem>
                             )}
                             </>
-                          ) : isAdmin && user.userId !== currentUser?.userId ? (
+                          ) : canAdminister && user.userId !== currentUser?.userId ? (
                             <>
                             <AccordionItem value="reset-password" className="border-border">
                               <AccordionTrigger className="text-foreground hover:text-primary">
@@ -1010,6 +1086,7 @@ export function Team() {
                                 </div>
                               </AccordionContent>
                             </AccordionItem>
+                            {isAdmin && (
                             <AccordionItem value="change-organization" className="border-border">
                               <AccordionTrigger className="text-foreground hover:text-primary">
                                 Change Organization
@@ -1042,6 +1119,7 @@ export function Team() {
                                 </div>
                               </AccordionContent>
                             </AccordionItem>
+                            )}
                             <AccordionItem value="manage-role" className="border-border">
                               <AccordionTrigger className="text-foreground hover:text-primary">
                                 Manage Role
@@ -1169,7 +1247,7 @@ export function Team() {
                   <SelectContent>
                     {availableRoles.map((role) => (
                       <SelectItem key={role} value={role}>
-                        {role.split('_').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')}
+                        {formatRoleLabel(role)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1179,6 +1257,15 @@ export function Team() {
                 <Label className="text-foreground text-sm font-medium mb-2 block">
                   Organization
                 </Label>
+                {isOrgAdminCaller ? (
+                  <Input
+                    readOnly
+                    value={callerOrg}
+                    data-testid="locked-organization"
+                    aria-label="Organization (locked to your own)"
+                    className="bg-card border-border text-foreground"
+                  />
+                ) : (
                 <Select
                   value={newUserOrganization}
                   onValueChange={setNewUserOrganization}
@@ -1195,12 +1282,13 @@ export function Team() {
                     ))}
                   </SelectContent>
                 </Select>
+                )}
               </div>
               <div className="flex gap-2 pt-4">
                 <Button
                   className="flex-1 bg-primary text-primary-foreground hover:bg-primary/90"
                   onClick={handleAddUser}
-                  disabled={creatingUser || !newUserOrganization}
+                  disabled={creatingUser || !(isOrgAdminCaller ? callerOrg : newUserOrganization)}
                 >
                   {creatingUser ? 'Creating...' : 'Create User'}
                 </Button>
@@ -1256,7 +1344,7 @@ export function Team() {
                   <SelectContent>
                     {availableRoles.map((role) => (
                       <SelectItem key={role} value={role}>
-                        {role.split('_').map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')}
+                        {formatRoleLabel(role)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -1264,6 +1352,15 @@ export function Team() {
               </div>
               <div>
                 <label className="text-foreground text-sm font-medium mb-2 block">Organization</label>
+                {isOrgAdminCaller ? (
+                  <Input
+                    readOnly
+                    value={callerOrg}
+                    data-testid="locked-organization"
+                    aria-label="Organization (locked to your own)"
+                    className="bg-card border-border text-foreground"
+                  />
+                ) : (
                 <Select
                   value={selectedOrganization}
                   onValueChange={setSelectedOrganization}
@@ -1279,6 +1376,7 @@ export function Team() {
                     ))}
                   </SelectContent>
                 </Select>
+                )}
               </div>
               <div className="flex gap-2 pt-4">
                 <Button
@@ -1306,25 +1404,27 @@ export function Team() {
           <DialogHeader className="p-6 pb-4">
             <div className="flex items-center justify-between">
               <div className="flex flex-col gap-2 text-left">
-                <DialogTitle>Manage Organizations</DialogTitle>
+                <DialogTitle>{isAdmin ? 'Manage Organizations' : 'Organization Settings'}</DialogTitle>
                 <DialogDescription>
-                  Add or remove organizations
+                  {isAdmin ? 'Add or remove organizations' : 'Settings for your organization'}
                 </DialogDescription>
               </div>
-              <Button
-                size="sm"
-                className="bg-primary text-primary-foreground hover:bg-primary/90 mr-8"
-                onClick={() => setShowAddOrgModal(true)}
-              >
-                <Plus className="size-4 mr-2" />
-                Add Organization
-              </Button>
+              {isAdmin && (
+                <Button
+                  size="sm"
+                  className="bg-primary text-primary-foreground hover:bg-primary/90 mr-8"
+                  onClick={() => setShowAddOrgModal(true)}
+                >
+                  <Plus className="size-4 mr-2" />
+                  Add Organization
+                </Button>
+              )}
             </div>
           </DialogHeader>
           <div className="overflow-y-auto flex-1 px-6">
               <div className="flex flex-col gap-3">
-                {organizations.length > 0 ? (
-                  organizations.map((org) => (
+                {visibleOrganizations.length > 0 ? (
+                  visibleOrganizations.map((org) => (
                     <Card
                       key={org.orgId}
                       className="flex flex-col gap-0 p-4"
@@ -1346,16 +1446,18 @@ export function Team() {
                             )}
                           </div>
                         </div>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="border-destructive/50 text-destructive hover:bg-destructive/10"
-                          onClick={() => handleDeleteOrganization(org.orgId, org.name)}
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
+                        {isAdmin && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="border-destructive/50 text-destructive hover:bg-destructive/10"
+                            onClick={() => handleDeleteOrganization(org.orgId, org.name)}
+                          >
+                            <Trash2 className="size-4" />
+                          </Button>
+                        )}
                       </div>
-                      <TagPolicyEditor orgId={org.orgId} isAdmin={isAdmin} />
+                      <TagPolicyEditor orgId={org.orgId} isAdmin={canAdminister} />
                       <OrgEnforcementModeControl
                         org={org}
                         isAdmin={isAdmin}

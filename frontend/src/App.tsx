@@ -34,7 +34,7 @@ import { GovernanceApprovalPolicies } from './pages/governance/ApprovalPolicies'
 import { Observability } from './pages/Observability';
 import { NotFound } from './components/NotFound';
 import { ProtectedRoute } from './components/ProtectedRoute';
-import { RequireAdmin } from './components/RequireAdmin';
+import { RequireAdmin, RequirePlatformAdmin } from './components/RequireAdmin';
 
 const LazyApprovalsPage = lazy(() =>
   import('./pages/ApprovalsPage').then((m) => ({ default: m.ApprovalsPage }))
@@ -251,23 +251,23 @@ function App() {
               <Route path="/agent-apps/:appId/api-dashboard" element={<AppApiDashboardRoute />} />
               <Route path="/agent-catalog" element={<AgentCatalog />} />
               <Route path="/tools" element={<Tools />} />
-              <Route path="/model-config" element={<ModelConfiguration />} />
+              <Route path="/model-config" element={<RequirePlatformAdmin><ModelConfiguration /></RequirePlatformAdmin>} />
               <Route path="/integrations" element={<Integrations />} />
               <Route path="/data-stores" element={<DataStores />} />
               <Route path="/governance" element={<GovernanceOverview />} />
               <Route path="/governance/ledger" element={<GovernanceLedger />} />
-              <Route path="/governance/reconciler" element={<GovernanceReconcilerDrift />} />
-              <Route path="/governance/rollout" element={<GovernanceRollout />} />
-              <Route path="/governance/mismatches" element={<GovernanceMismatches />} />
-              <Route path="/governance/escalations" element={<GovernanceEscalations />} />
-              <Route path="/governance/tracer" element={<GovernanceTracer />} />
-              <Route path="/governance/graph" element={<GovernanceGraph />} />
-              <Route path="/governance/constitution" element={<GovernanceConstitution />} />
-              <Route path="/governance/case-law" element={<GovernanceCaseLaw />} />
-              <Route path="/governance/d4" element={<GovernanceD4Retrospective />} />
-              <Route path="/governance/iam" element={<GovernanceIamTrustPath />} />
+              <Route path="/governance/reconciler" element={<RequirePlatformAdmin><GovernanceReconcilerDrift /></RequirePlatformAdmin>} />
+              <Route path="/governance/rollout" element={<RequirePlatformAdmin><GovernanceRollout /></RequirePlatformAdmin>} />
+              <Route path="/governance/mismatches" element={<RequirePlatformAdmin><GovernanceMismatches /></RequirePlatformAdmin>} />
+              <Route path="/governance/escalations" element={<RequirePlatformAdmin><GovernanceEscalations /></RequirePlatformAdmin>} />
+              <Route path="/governance/tracer" element={<RequirePlatformAdmin><GovernanceTracer /></RequirePlatformAdmin>} />
+              <Route path="/governance/graph" element={<RequirePlatformAdmin><GovernanceGraph /></RequirePlatformAdmin>} />
+              <Route path="/governance/constitution" element={<RequirePlatformAdmin><GovernanceConstitution /></RequirePlatformAdmin>} />
+              <Route path="/governance/case-law" element={<RequirePlatformAdmin><GovernanceCaseLaw /></RequirePlatformAdmin>} />
+              <Route path="/governance/d4" element={<RequirePlatformAdmin><GovernanceD4Retrospective /></RequirePlatformAdmin>} />
+              <Route path="/governance/iam" element={<RequirePlatformAdmin><GovernanceIamTrustPath /></RequirePlatformAdmin>} />
               <Route path="/governance/eval-comparison" element={<GovernanceEvalComparison />} />
-              <Route path="/governance/approval-policies" element={<GovernanceApprovalPolicies />} />
+              <Route path="/governance/approval-policies" element={<RequirePlatformAdmin><GovernanceApprovalPolicies /></RequirePlatformAdmin>} />
               <Route path="/team" element={<Team />} />
               <Route
                 path="/approvals"
