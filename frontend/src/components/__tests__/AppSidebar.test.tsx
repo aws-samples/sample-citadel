@@ -27,6 +27,7 @@ jest.mock('../../services/approvalsService', () => ({
 
 // ---------- org context ----------
 let mockIsAdmin = true;
+let mockIsOrgAdmin = false;
 let mockLoading = false;
 jest.mock('../../contexts/OrganizationContext', () => ({
   useOrganization: () => ({
@@ -37,6 +38,7 @@ jest.mock('../../contexts/OrganizationContext', () => ({
       ? null
       : { userId: 'u1', role: mockIsAdmin ? 'admin' : 'dev', organization: 'TestOrg' },
     isAdmin: mockIsAdmin,
+    isOrgAdmin: mockIsOrgAdmin,
     loading: mockLoading,
   }),
 }));
@@ -108,5 +110,43 @@ describe('AppSidebar — Approvals entry', () => {
     expect(screen.getByText('Approvals')).toBeInTheDocument();
     // Pending-count fetch should not fire while still loading
     expect(mockListPendingApprovals).not.toHaveBeenCalled();
+  });
+});
+
+describe('AppSidebar — org-admin navigation (CIT-567)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockLoading = false;
+    mockListPendingApprovals.mockResolvedValue({ items: [], nextToken: null });
+  });
+  afterEach(() => {
+    mockIsOrgAdmin = false;
+  });
+
+  it('shows Team and Governance but hides Model Config, Approvals and the raw trace entry', () => {
+    mockIsAdmin = false;
+    mockIsOrgAdmin = true;
+    renderSidebar();
+
+    expect(screen.getByText('Team')).toBeInTheDocument();
+    expect(screen.getByText('Governance')).toBeInTheDocument();
+    expect(screen.queryByText('Model Config')).not.toBeInTheDocument();
+    expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
+    expect(screen.queryByText('Raw trace ID (admin)')).not.toBeInTheDocument();
+    expect(mockListPendingApprovals).not.toHaveBeenCalled();
+  });
+
+  it('keeps Model Config for a platform admin', () => {
+    mockIsAdmin = true;
+    mockIsOrgAdmin = false;
+    renderSidebar();
+    expect(screen.getByText('Model Config')).toBeInTheDocument();
+  });
+
+  it('keeps Model Config visible for a developer, whose page shows its own admin-only state', () => {
+    mockIsAdmin = false;
+    mockIsOrgAdmin = false;
+    renderSidebar();
+    expect(screen.getByText('Model Config')).toBeInTheDocument();
   });
 });
