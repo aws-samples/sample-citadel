@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -152,6 +153,10 @@ class ApprovalPolicyGate:
         # Call keys (``tool_call_key``) and tool-scope keys (``tool_scope_key``)
         # a human approved earlier in this execution, read by the parent.
         self._approved_keys = frozenset(approved_call_keys or ())
+        # CIT-606: a node-scope approval resumes ONE call per turn; the tool
+        # scope key (``cache: execution``) stays reusable by design.
+        self._consumed_call_keys: set = set()
+        self._consume_lock = threading.Lock()
 
     # -- helpers ----------------------------------------------------------
 
@@ -264,7 +269,14 @@ class ApprovalPolicyGate:
                     exc_info=True,
                 )
                 return self._refuse_unavailable('approval_call_key_unavailable')
-            resumed = call_key in self._approved_keys or (
+            with self._consume_lock:
+                call_approved = (
+                    call_key in self._approved_keys
+                    and call_key not in self._consumed_call_keys
+                )
+                if call_approved:
+                    self._consumed_call_keys.add(call_key)
+            resumed = call_approved or (
                 decision.cache == 'execution'
                 and tool_scope_key(tool_name) in self._approved_keys
             )

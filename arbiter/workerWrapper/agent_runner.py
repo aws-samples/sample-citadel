@@ -16,7 +16,9 @@ import os
 import time
 import inspect
 import traceback
+import importlib
 import importlib.util
+import functools
 
 logger = logging.getLogger(__name__)
 
@@ -797,6 +799,230 @@ def _read_approved_call_keys() -> set:
     }
 
 
+class GovernanceHookInstallError(RuntimeError):
+    """The governance hook could not be attached to a strands ``Agent`` (CIT-605,
+    Continuum 2026-12-04): an unexpected ``Agent.__init__`` signature, an
+    unsupported ``hooks`` value, or a hook registry that does not carry the hook
+    after construction. The run fails closed: an agent without the governance
+    hook must never run."""
+
+
+_HOLDER_ATTR = '_citadel_governance_holder'
+_PATCHED_ATTR = '_citadel_governance_patched'
+_ORIGINAL_INIT_ATTR = '_citadel_original_init'
+
+
+class _GovernanceHolder:
+    """Mutable state shared by the patched ``Agent.__init__``: the active
+    composed hook, every agent constructed under it, and construction-time
+    install failures (kept so the post-run backstop still fails the run when
+    agent code swallowed the construction error)."""
+
+    def __init__(self, composed, execution_id, node_id):
+        self.composed = composed
+        self.execution_id = execution_id
+        self.node_id = node_id
+        self.agents: list = []
+        self.failures: list = []
+
+
+def _coerce_hooks(value):
+    """Normalise a caller ``hooks`` argument to a fresh list.
+
+    ``None`` -> ``[]``; a single hook (a HookProvider with ``register_hooks``,
+    or a bare callback) -> ``[hook]``; a tuple/list/set/generator -> ``list``.
+    Anything else is refused (``GovernanceHookInstallError``) rather than passed
+    through, because an un-coerced value would let the agent run ungoverned.
+    """
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, dict)):
+        raise GovernanceHookInstallError(
+            f'unsupported hooks argument of type {type(value).__name__}'
+        )
+    if hasattr(value, 'register_hooks') or (
+        callable(value) and not isinstance(value, type)
+    ):
+        return [value]
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise GovernanceHookInstallError(
+            f'unsupported hooks argument of type {type(value).__name__}: {exc}'
+        ) from exc
+
+
+def _assert_hook_attached(agent, composed) -> None:
+    """Raise ``GovernanceHookInstallError`` unless ``composed`` is registered
+    for ``BeforeToolCallEvent`` on ``agent``'s hook registry (public
+    ``HookRegistry.get_callbacks_for`` API)."""
+    registry = getattr(agent, 'hooks', None)
+    if registry is None:
+        raise GovernanceHookInstallError(
+            'agent has no hook registry after construction; governance hook not attached'
+        )
+    if isinstance(registry, (list, tuple)):
+        # A plain hook list (stand-in Agent classes / older SDK shapes).
+        if not any(h is composed for h in registry):
+            raise GovernanceHookInstallError(
+                'governance hook is missing from the agent hooks list'
+            )
+        return
+    try:
+        from strands.hooks import BeforeToolCallEvent
+        probe = BeforeToolCallEvent(
+            agent=agent, selected_tool=None,
+            tool_use={'toolUseId': 'governance-probe', 'name': 'governance-probe', 'input': {}},
+            invocation_state={},
+        )
+        callbacks = list(registry.get_callbacks_for(probe))
+    except Exception as exc:  # noqa: BLE001 — unverifiable means not attached
+        raise GovernanceHookInstallError(
+            f'cannot verify governance hook on the agent hook registry: {exc}'
+        ) from exc
+    if not any(cb == composed._on_before_tool_call for cb in callbacks):
+        raise GovernanceHookInstallError(
+            'governance hook is not registered for BeforeToolCallEvent on the agent'
+        )
+
+
+def _patch_agent_class(cls) -> None:
+    """Idempotently patch ``cls.__init__`` so every construction (the class,
+    every alias and every subclass, defined before or after the patch) gets the
+    governance hook. A second call only reuses the holder."""
+    if cls.__dict__.get(_PATCHED_ATTR):
+        return
+    original_init = cls.__init__
+    try:
+        params = inspect.signature(original_init).parameters
+    except (TypeError, ValueError) as exc:
+        raise GovernanceHookInstallError(
+            f'cannot inspect {cls.__name__}.__init__: {exc}'
+        ) from exc
+    var_keyword = next(
+        (n for n, p in params.items() if p.kind is inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+    if 'hooks' not in params and var_keyword is None:
+        raise GovernanceHookInstallError(
+            f"{cls.__name__}.__init__ has no 'hooks' parameter; cannot attach the governance hook"
+        )
+    signature = inspect.signature(original_init)
+
+    def _hooks_slot(bound):
+        """The dict that holds the ``hooks`` argument: the named parameter, or
+        the ``**kwargs`` dict when ``hooks`` is not a declared parameter."""
+        if 'hooks' in params:
+            return bound.arguments
+        return bound.arguments.setdefault(var_keyword, {})
+
+    @functools.wraps(original_init)
+    def _governed_init(self, *args, **kwargs):
+        holder = getattr(cls, _HOLDER_ATTR)
+        composed = holder.composed
+        try:
+            bound = signature.bind(self, *args, **kwargs)
+            slot = _hooks_slot(bound)
+            caller_hooks = _coerce_hooks(slot.get('hooks'))
+            if any(h is composed for h in caller_hooks):
+                slot['hooks'] = caller_hooks
+            else:
+                slot['hooks'] = [*caller_hooks, composed]
+            caller_hook_count = len(slot['hooks']) - 1
+        except GovernanceHookInstallError as exc:
+            holder.failures.append(exc)
+            raise
+        original_init(*bound.args, **bound.kwargs)
+        try:
+            _assert_hook_attached(self, composed)
+        except GovernanceHookInstallError as exc:
+            holder.failures.append(exc)
+            raise
+        holder.agents.append(self)
+
+        # Structured INFO log, once per Agent construction, so operators can
+        # confirm which governance hooks are active on each dispatch.
+        hook_names = [
+            type(p).__name__
+            for p in (composed._governance, composed._idempotency, composed._breaker)
+            if p is not None
+        ]
+        log_entry: dict = {
+            'level': 'INFO',
+            'component': 'WorkerWrapper',
+            'action': 'governance_hooks_attached',
+            'hookNames': hook_names,
+            'callerHooksMerged': max(caller_hook_count, 0),
+        }
+        if holder.execution_id:
+            log_entry['executionId'] = holder.execution_id
+        if holder.node_id:
+            log_entry['nodeId'] = holder.node_id
+        logger.info(json.dumps(log_entry))
+
+    setattr(cls, _ORIGINAL_INIT_ATTR, original_init)
+    cls.__init__ = _governed_init
+    setattr(cls, _PATCHED_ATTR, True)
+
+
+def _agent_classes(strands_module) -> list:
+    """The distinct ``Agent`` classes reachable through every public path."""
+    candidates = [getattr(strands_module, 'Agent', None)]
+    for module_name in ('strands.agent', 'strands.agent.agent'):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError as exc:
+            logger.warning('cannot import %s while locating Agent classes: %s', module_name, exc)
+            continue
+        candidates.append(getattr(module, 'Agent', None))
+    found: list = []
+    for cls in candidates:
+        if isinstance(cls, type) and cls not in found:
+            found.append(cls)
+    return found
+
+
+def _uninstall_tool_call_hooks() -> None:
+    """Restore every patched ``Agent.__init__`` (test hygiene; production runs
+    one install per subprocess)."""
+    for cls in _agent_classes(sys.modules.get('strands')) if 'strands' in sys.modules else []:
+        if cls.__dict__.get(_PATCHED_ATTR):
+            cls.__init__ = cls.__dict__[_ORIGINAL_INIT_ATTR]
+            for attr in (_PATCHED_ATTR, _ORIGINAL_INIT_ATTR, _HOLDER_ATTR):
+                if attr in cls.__dict__:
+                    delattr(cls, attr)
+
+
+def _verify_governance_backstop() -> None:
+    """Post-execution backstop (CIT-605): raise ``GovernanceHookInstallError``
+    when a construction-time install failure was recorded (even if agent code
+    swallowed it), when a constructed agent's registry no longer carries the
+    governance hook, or when tools ran but the hook never fired. A no-op when no
+    hooks were installed (no active envelope)."""
+    holder = _active_holder()
+    if holder is None:
+        return
+    if holder.failures:
+        raise GovernanceHookInstallError(
+            f'governance hook install failed during the run: {holder.failures[0]}'
+        )
+    for agent in holder.agents:
+        _assert_hook_attached(agent, holder.composed)
+        metrics = getattr(getattr(agent, 'event_loop_metrics', None), 'tool_metrics', None)
+        if metrics and getattr(holder.composed, 'invocations', 1) == 0:
+            raise GovernanceHookInstallError(
+                'tools ran but the governance hook recorded no invocation'
+            )
+
+
+def _active_holder():
+    for cls in _agent_classes(sys.modules.get('strands')) if 'strands' in sys.modules else []:
+        holder = cls.__dict__.get(_HOLDER_ATTR)
+        if holder is not None:
+            return holder
+    return None
+
+
 def _install_tool_call_hooks():
     """Install the SINGLE composed ``BeforeToolCallEvent`` seam that applies
     layer-2 tool governance THEN tool-call idempotency (finding 027c4a89).
@@ -949,73 +1175,37 @@ def _install_tool_call_hooks():
         breaker=_build_tool_breaker(execution_id, node_id),
     )
 
-    # ── Public-API hook injection via subclass (replaces __init__ monkeypatch) ──
+    # ── Public-API hook injection via an idempotent __init__ patch (CIT-605) ──
     #
-    # Customer/fabricated agent code calls ``strands.Agent(...)`` directly,
-    # without our governance hooks. We cannot modify that code, so we need an
-    # interception point. The SDK (1.59+) accepts ``hooks=`` as a public
-    # keyword argument — a list of HookProvider instances registered on the
-    # agent's HookRegistry at construction.
-    #
-    # Rather than patching ``Agent.__init__`` (which couples to the
-    # constructor's parameter list and is fragile across SDK versions), we
-    # define a thin subclass that APPENDS our ComposedToolHook to whatever
-    # ``hooks`` the caller passes, then delegates to ``super().__init__()``.
-    # The subclass is swapped into ``strands.Agent`` before the agent module
-    # is exec'd, so every ``Agent(...)`` call in the loaded module
-    # transparently picks up the governance/idempotency/breaker hooks.
-    #
-    # Contract:
-    #   - ``hooks=None`` (most common) → our hook is the sole hook.
-    #   - ``hooks=[caller_hook, ...]`` → caller hooks preserved, ours appended.
-    #   - Non-list hooks value → left untouched (strands validates it).
-    #   - ``super().__init__()`` is the only call into the SDK → no signature
-    #     coupling beyond the documented ``hooks`` kwarg.
-    #
-    # The subclass is module-scoped (not leaked outside this subprocess) and
-    # is a proper ``isinstance(obj, strands.Agent)`` match because Python's
-    # MRO makes the original Agent a base class.
-
-    _OriginalAgent = strands.Agent
-
-    class _GovernedAgent(_OriginalAgent):
-        """Thin Agent subclass that injects governance hooks via the public
-        ``hooks`` kwarg. See ``_install_tool_call_hooks`` docstring for the
-        full design rationale."""
-
-        def __init__(self, *args, **kwargs):
-            existing = kwargs.get('hooks')
-            caller_hook_count = len(existing) if isinstance(existing, list) else 0
-            if existing is None:
-                kwargs['hooks'] = [composed]
-            elif isinstance(existing, list):
-                kwargs['hooks'] = [*existing, composed]
-            # A non-list caller hooks value is left untouched — strands
-            # validates it; we never overwrite caller intent.
-            super().__init__(*args, **kwargs)
-
-            # Structured INFO log — same shape as other WorkerWrapper action
-            # lines — emitted ONCE per Agent construction so operators can
-            # confirm which governance hooks are active on each dispatch.
-            hook_names = [
-                type(p).__name__
-                for p in (composed._governance, composed._idempotency, composed._breaker)
-                if p is not None
-            ]
-            log_entry: dict = {
-                'level': 'INFO',
-                'component': 'WorkerWrapper',
-                'action': 'governance_hooks_attached',
-                'hookNames': hook_names,
-                'callerHooksMerged': caller_hook_count,
-            }
-            if execution_id:
-                log_entry['executionId'] = execution_id
-            if node_id:
-                log_entry['nodeId'] = node_id
-            logger.info(json.dumps(log_entry))
-
-    strands.Agent = _GovernedAgent
+    # Customer/fabricated agent code builds agents through whichever import path
+    # it likes (``strands.Agent``, ``strands.agent.Agent``,
+    # ``strands.agent.agent.Agent``, a subclass, an alias). Rebinding one name
+    # left the others ungoverned, so the ORIGINAL ``Agent.__init__`` is patched
+    # in place: every path and every subclass (defined before or after the
+    # patch) runs it. The patch goes through the public ``hooks`` parameter:
+    #   - ``hooks=None`` -> our hook is the sole hook.
+    #   - a list / tuple / iterable -> coerced to a list, ours appended.
+    #   - a single hook object -> ``[hook, ours]``.
+    #   - an unsupported value, an ``__init__`` without ``hooks``, or a registry
+    #     that lacks our hook after construction -> GovernanceHookInstallError
+    #     (fail closed; the agent never runs).
+    # The patch is guarded by a class attribute, so installing twice never
+    # double-wraps; a second install only swaps the active composed hook.
+    # ``_verify_governance_backstop`` re-checks after the run.
+    classes = _agent_classes(strands)
+    if not classes:
+        raise GovernanceHookInstallError('strands.Agent is not available to patch')
+    holder = _GovernanceHolder(composed, execution_id, node_id)
+    for cls in classes:
+        existing = cls.__dict__.get(_HOLDER_ATTR)
+        if existing is not None:
+            existing.composed = composed
+            existing.execution_id = execution_id
+            existing.node_id = node_id
+            holder = existing
+        else:
+            setattr(cls, _HOLDER_ATTR, holder)
+        _patch_agent_class(cls)
     return True
 
 
@@ -1243,6 +1433,16 @@ def main():
         # non-zero. The marker is the structural signal the parent keys on to
         # raise regardless of raise_on_error, so no caller can turn a marked
         # payload into a completed result.
+        sys.stdout.write(json.dumps(build_failure_envelope(exc, _CAPTURED_USAGE)))
+        sys.stdout.flush()
+        sys.exit(1)
+
+    # CIT-605 backstop: fail the run closed when the governance hook is not
+    # attached to every agent that ran (or an install failure was swallowed).
+    try:
+        _verify_governance_backstop()
+    except GovernanceHookInstallError as exc:
+        logger.error('governance hook backstop failed: %s', exc)
         sys.stdout.write(json.dumps(build_failure_envelope(exc, _CAPTURED_USAGE)))
         sys.stdout.flush()
         sys.exit(1)

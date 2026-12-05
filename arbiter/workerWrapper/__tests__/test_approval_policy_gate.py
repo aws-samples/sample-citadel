@@ -486,3 +486,29 @@ class TestBuildFromEnv:
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', '0' * 64)
         gate = gate_mod.build_approval_policy_gate_from_env('agent-1')
         assert gate.evaluate('write_db', 'tu-1', {}).outcome == 'refuse'
+
+
+# ---------------------------------------------------------------------------
+# CIT-606 (Continuum 2026-12-04): a node-scope approval resumes ONE call per turn
+# ---------------------------------------------------------------------------
+class TestApprovalIsSingleUse:
+    ARGS = {'table': 'prod_users'}
+
+    def test_second_identical_call_parks_after_the_first_resumed(self):
+        from governance_tool_hook import tool_call_key
+
+        call_key = tool_call_key('write_db', self.ARGS)
+        gate, _ = make_gate([prow()], approved_call_keys={call_key})
+
+        assert gate.evaluate('write_db', 'tu-1', self.ARGS).outcome == 'proceed'
+        assert gate.evaluate('write_db', 'tu-2', self.ARGS).outcome == 'park'
+
+    def test_an_execution_scope_tool_key_stays_reusable(self):
+        from common.approval_requests import tool_scope_key
+
+        gate, _ = make_gate(
+            [prow(cache='execution')], approved_call_keys={tool_scope_key('write_db')}
+        )
+
+        for tool_use_id in ('tu-1', 'tu-2', 'tu-3'):
+            assert gate.evaluate('write_db', tool_use_id, self.ARGS).outcome == 'proceed'

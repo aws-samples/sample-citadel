@@ -22,7 +22,12 @@ from hypothesis import given, settings, assume, HealthCheck
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, rule, invariant
 
-from circuit_breaker import CircuitBreaker, CircuitBreakerOpen, CircuitState
+from circuit_breaker import (
+    CircuitBreaker,
+    CircuitBreakerOpen,
+    CircuitState,
+    counts_toward_circuit,
+)
 from common.failure_taxonomy import FailureClass, classify, is_auto_retryable
 
 
@@ -246,19 +251,152 @@ class TestCircuitBreakerCall:
             cb.call(lambda: "should not run")
 
     @given(threshold=st.integers(min_value=1, max_value=5))
-    def test_non_retryable_errors_count_as_failures(self, threshold):
-        """Non-retryable errors increment failure count."""
+    def test_non_retryable_errors_do_not_count_as_failures(self, threshold):
+        """CIT-604: caller-caused (non-service-side) errors never open the circuit."""
         cb = CircuitBreaker(failure_threshold=threshold, max_retries=0)
 
-        for i in range(threshold):
+        for i in range(threshold + 2):
             with pytest.raises(ValueError):
                 cb.call(self._raise_value_error)
 
-        assert cb.state == CircuitState.OPEN
+        assert cb.state == CircuitState.CLOSED
+        assert cb._failure_count == 0
 
     @staticmethod
     def _raise_value_error():
         raise ValueError("not retryable")
+
+
+# ---------------------------------------------------------------------------
+# CIT-604 (Continuum 2026-12-04): only service-side failures count
+# ---------------------------------------------------------------------------
+
+def _client_error(code):
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": code, "Message": "x"}}, "Converse")
+
+
+COUNTED_CLIENT_CODES = [
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "ServiceUnavailableException",
+    "InternalServerException",
+    "ModelTimeoutException",
+    "ServiceQuotaExceededException",
+    # ModelErrorException is classified service-side (the taxonomy cannot
+    # tell an input-caused model error apart).
+    "ModelErrorException",
+]
+# Counted toward the circuit but NOT auto-retried (the fabricator deliberately
+# does not retry ModelNotReadyException, so the taxonomy leaves it UNKNOWN and
+# the breaker counts it through an explicit code list).
+COUNTED_NOT_RETRIED_CLIENT_CODES = ["ModelNotReadyException"]
+EXCLUDED_CLIENT_CODES = [
+    "ValidationException",
+    "AccessDeniedException",
+    "ResourceNotFoundException",
+]
+
+
+def _transport_errors():
+    from botocore.exceptions import (
+        ConnectionClosedError,
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        ReadTimeoutError,
+    )
+    return [
+        EndpointConnectionError(endpoint_url="https://bedrock.example"),
+        ConnectTimeoutError(endpoint_url="https://bedrock.example"),
+        ReadTimeoutError(endpoint_url="https://bedrock.example"),
+        ConnectionClosedError(endpoint_url="https://bedrock.example"),
+    ]
+
+
+class TestCountsTowardCircuit:
+    @pytest.mark.parametrize("code", COUNTED_CLIENT_CODES + COUNTED_NOT_RETRIED_CLIENT_CODES)
+    def test_service_side_client_error_counts(self, code):
+        assert counts_toward_circuit(_client_error(code)) is True
+
+    @pytest.mark.parametrize("code", EXCLUDED_CLIENT_CODES)
+    def test_caller_caused_client_error_does_not_count(self, code):
+        assert counts_toward_circuit(_client_error(code)) is False
+
+    @pytest.mark.parametrize("exc", _transport_errors(), ids=lambda e: type(e).__name__)
+    def test_botocore_transport_error_counts(self, exc):
+        assert counts_toward_circuit(exc) is True
+
+    @pytest.mark.parametrize(
+        "exc", [ValueError("x"), KeyError("k"), CircuitBreakerOpen("open")]
+    )
+    def test_non_boto_and_open_errors_do_not_count(self, exc):
+        assert counts_toward_circuit(exc) is False
+
+
+class TestBreakerCountsOnlyServiceSide:
+    @pytest.mark.parametrize("code", EXCLUDED_CLIENT_CODES)
+    def test_excluded_code_never_opens_and_is_reraised_unchanged(self, code):
+        cb = CircuitBreaker(failure_threshold=2, max_retries=0)
+        err = _client_error(code)
+
+        def boom():
+            raise err
+
+        for _ in range(5):
+            with pytest.raises(type(err)) as info:
+                cb.call(boom)
+            assert info.value is err
+        assert cb.state == CircuitState.CLOSED
+
+    @pytest.mark.parametrize("code", COUNTED_CLIENT_CODES)
+    def test_counted_code_opens_circuit_at_threshold(self, code, monkeypatch):
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        cb = CircuitBreaker(failure_threshold=2, max_retries=5)
+
+        def boom():
+            raise _client_error(code)
+
+        with pytest.raises(CircuitBreakerOpen):
+            cb.call(boom)
+        assert cb.state == CircuitState.OPEN
+
+    @pytest.mark.parametrize("code", COUNTED_NOT_RETRIED_CLIENT_CODES)
+    def test_counted_but_not_retried_code_opens_circuit_across_calls(self, code):
+        cb = CircuitBreaker(failure_threshold=2, max_retries=5)
+        attempts = []
+
+        def boom():
+            attempts.append(1)
+            raise _client_error(code)
+
+        # No in-call retry: each call runs once and re-raises the original
+        # error, yet each failure counts, so the second call opens the circuit.
+        with pytest.raises(type(_client_error(code))):
+            cb.call(boom)
+        assert cb.state == CircuitState.CLOSED
+        with pytest.raises(type(_client_error(code))):
+            cb.call(boom)
+        assert len(attempts) == 2
+        assert cb.state == CircuitState.OPEN
+
+    @pytest.mark.parametrize("exc", _transport_errors(), ids=lambda e: type(e).__name__)
+    def test_transport_error_opens_circuit(self, exc, monkeypatch):
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        cb = CircuitBreaker(failure_threshold=2, max_retries=5)
+
+        def boom():
+            raise exc
+
+        with pytest.raises(CircuitBreakerOpen):
+            cb.call(boom)
+        assert cb.state == CircuitState.OPEN
+
+    def test_validation_errors_do_not_reset_service_failure_count(self):
+        cb = CircuitBreaker(failure_threshold=3, max_retries=0)
+        cb._record_failure()
+        with pytest.raises(type(_client_error("ValidationException"))):
+            cb.call(lambda: (_ for _ in ()).throw(_client_error("ValidationException")))
+        assert cb._failure_count == 1
 
 
 # ---------------------------------------------------------------------------

@@ -2108,12 +2108,36 @@ def approve_execution(
         _existing = ((_pre.get('nodeResults') or {}).get(node_id) or {}).get(TOOL_APPROVALS_ATTR)
         _tool_approvals_value = dict(_existing) if isinstance(_existing, dict) else {}
         for _call in _pending_calls:
-            _tool_approvals_value.setdefault(_call['callKey'], {
+            _fresh_entry = {
                 'decidedBy': decided_by,
                 'decidedAt': now,
                 'toolName': _call['toolName'],
                 'argsHash': _call['argsHash'],
-            })
+            }
+            _prior_entry = _tool_approvals_value.get(_call['callKey'])
+            if isinstance(_prior_entry, dict) and _prior_entry.get('consumedAt'):
+                # CIT-606: an approved call is single-use. This call parked
+                # again after its grant was consumed, and this decision
+                # re-approves it, so replace the entry (dropping consumedAt):
+                # it may run exactly once more.
+                _tool_approvals_value[_call['callKey']] = _fresh_entry
+            else:
+                _tool_approvals_value.setdefault(_call['callKey'], _fresh_entry)
+        # CIT-606: the node's unfinished turn is replayed from its start, so a
+        # sibling grant consumed earlier in this turn must be armed again, or
+        # a node with two gated calls parks on them in turn forever. The
+        # dispatch-time conditional consume spends them again, and the tool
+        # idempotency ledger keeps an already-run call from running twice.
+        _pending_keys = {_c['callKey'] for _c in _pending_calls}
+        for _key, _sibling in list(_tool_approvals_value.items()):
+            if _key in _pending_keys or not isinstance(_sibling, dict) or not _sibling.get('consumedAt'):
+                continue
+            _tool_approvals_value[_key] = {
+                'decidedBy': decided_by,
+                'decidedAt': now,
+                'toolName': _sibling.get('toolName', ''),
+                'argsHash': _sibling.get('argsHash', ''),
+            }
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
 

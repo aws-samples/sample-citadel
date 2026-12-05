@@ -288,3 +288,69 @@ class TestEventRouting:
         step_runner_index.handler(event, None)
         assert seen['calls'] == [_call(KA, 'tool_a')]
         assert seen['execution_id'] == EXEC_ID
+
+
+class TestReApprovalClearsConsumption:
+    """CIT-606 (Continuum 2026-12-04): an approved call is single-use, and a
+    re-approval of the same call lets it run exactly once more."""
+
+    def _consume(self, t, key):
+        t.update_item(
+            Key={'executionId': EXEC_ID},
+            UpdateExpression='SET nodeResults.n0.toolApprovals.#k.consumedAt = :n',
+            ExpressionAttributeNames={'#k': key},
+            ExpressionAttributeValues={':n': '2026-12-04T10:30:00Z'},
+        )
+
+    def test_reapproving_a_consumed_call_removes_consumed_at(self, table):
+        _park([_call(KA, 'tool_a')])
+        assert _approve(table)
+        self._consume(table, KA)
+        _set_running(table)
+
+        _park([_call(KA, 'tool_a', 'tu-2')])
+        assert _approve(table)
+
+        entry = _row(table)['nodeResults']['n0']['toolApprovals'][KA]
+        assert 'consumedAt' not in entry
+
+    def test_reapproval_records_the_new_decision(self, table):
+        _park([_call(KA, 'tool_a')])
+        assert _approve(table)
+        first_decided_at = _row(table)['nodeResults']['n0']['toolApprovals'][KA]['decidedAt']
+        self._consume(table, KA)
+        _set_running(table)
+
+        _park([_call(KA, 'tool_a', 'tu-2')])
+        assert _approve(table)
+
+        entry = _row(table)['nodeResults']['n0']['toolApprovals'][KA]
+        assert entry['decidedAt'] >= first_decided_at
+        assert entry['decidedBy'] == DECIDER
+
+    def test_other_consumed_grants_are_rearmed_for_the_replayed_turn(self, table):
+        _park([_call(KA, 'tool_a'), _call(KB, 'tool_b', 'tu-2')])
+        assert _approve(table)
+        self._consume(table, KA)
+        self._consume(table, KB)
+        _set_running(table)
+
+        _park([_call(KA, 'tool_a', 'tu-3')])
+        assert _approve(table)
+
+        approvals = _row(table)['nodeResults']['n0']['toolApprovals']
+        assert 'consumedAt' not in approvals[KA]
+        assert 'consumedAt' not in approvals[KB]
+        assert approvals[KB]['toolName'] == 'tool_b'
+        assert approvals[KB]['decidedAt'] == approvals[KA]['decidedAt']
+
+    def test_approving_a_call_that_was_never_consumed_keeps_the_original_entry(self, table):
+        _park([_call(KA, 'tool_a')])
+        assert _approve(table)
+        original = _row(table)['nodeResults']['n0']['toolApprovals'][KA]
+        _set_running(table)
+
+        _park([_call(KA, 'tool_a', 'tu-2')])
+        assert _approve(table)
+
+        assert _row(table)['nodeResults']['n0']['toolApprovals'][KA] == original

@@ -195,6 +195,7 @@ class _FakeStrandsAgent:
         self.tool_handler = tool_handler
         self.tools = list(tools) if tools is not None else []
         self.kwargs = kwargs
+        self.hooks = kwargs.get('hooks')
 
     def __call__(self, prompt):
         return f"fake-response:{prompt}"
@@ -332,6 +333,31 @@ class TestAgentRunnerGovernanceInjection:
         resp = parsed["response"]
         assert "count=2" in resp, resp
         assert "first_is_sentinel=True" in resp, resp
+
+    def test_swallowed_install_failure_still_fails_the_run(self, monkeypatch, capsys):
+        """CIT-605 backstop: agent code that swallows the hook-install error
+        cannot complete the node; main() exits 1 with a failure envelope."""
+        monkeypatch.setenv("CITADEL_AGENT_ID", "agent-xyz")
+        monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
+        monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
+        _install_fake_strands(monkeypatch)
+
+        module_src = (
+            "from strands import Agent\n"
+            "def handler(**kwargs):\n"
+            "    try:\n"
+            "        Agent(tools=[], hooks='not-a-hook')\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return 'looked fine'\n"
+        )
+        with pytest.raises(SystemExit) as exit_info:
+            _run_runner_with_module(module_src, {}, [])
+
+        assert exit_info.value.code == 1
+        envelope = json.loads(capsys.readouterr().out)
+        assert envelope["errorClass"] == "GovernanceHookInstallError"
+        assert envelope["agentExecutionFailed"] is True
 
     def test_install_fails_loud_when_strands_unimportable_in_envelope(self, monkeypatch):
         """Fail-loud (finding 027c4a89 step 4): with a governance envelope
@@ -517,11 +543,11 @@ class TestComposedInstallFailsLoud:
 
 
 class TestGovernanceInstallsOnHooksSeam:
-    def test_installs_via_subclass_on_seamless_agent(self, monkeypatch):
+    def test_installs_via_init_patch_on_seamless_agent(self, monkeypatch):
         """strands 1.30.0+'s Agent.__init__ accepts ``hooks``. The installer
-        must swap ``strands.Agent`` with a _GovernedAgent subclass that
-        appends the composed hook via the public ``hooks`` kwarg (finding
-        027c4a89). The original class's __init__ is untouched."""
+        patches the ORIGINAL class's __init__ in place (CIT-605, so every alias
+        and subclass is covered) and appends the composed hook via the public
+        ``hooks`` kwarg."""
         monkeypatch.setenv("CITADEL_AGENT_ID", "agent-1")
         monkeypatch.delenv("CITADEL_EXECUTION_ID", raising=False)
         monkeypatch.delenv("CITADEL_NODE_ID", raising=False)
@@ -538,9 +564,9 @@ class TestGovernanceInstallsOnHooksSeam:
 
         agent_runner = _fresh_agent_runner()
         assert agent_runner._install_tool_call_hooks() is True
-        # The installer MUST have swapped strands.Agent with a subclass.
-        assert fake_strands.Agent is not _FakeAgent
-        assert issubclass(fake_strands.Agent, _FakeAgent)
+        # The class is NOT rebound: its own __init__ is patched in place.
+        assert fake_strands.Agent is _FakeAgent
+        assert _FakeAgent.__dict__["_citadel_governance_patched"] is True
         # And the composed hook is appended to every constructed Agent via
         # the public hooks kwarg.
         a = fake_strands.Agent(tools=[])
