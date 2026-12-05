@@ -43,6 +43,10 @@ jest.mock("@aws-sdk/client-secrets-manager", () => ({
   UpdateSecretCommand: jest
     .fn()
     .mockImplementation((input) => ({ _type: "UpdateSecret", input })),
+  UpdateSecretVersionStageCommand: jest.fn().mockImplementation((input) => ({
+    _type: "UpdateSecretVersionStage",
+    input,
+  })),
   GetSecretValueCommand: jest
     .fn()
     .mockImplementation((input) => ({ _type: "GetSecretValue", input })),
@@ -237,7 +241,10 @@ beforeEach(() => {
   mockSecretsSend.mockImplementation((cmd: { _type?: string }) => {
     callOrder.push(`secret:${cmd._type}`);
     if (cmd._type === "GetSecretValue") {
-      return Promise.resolve({ SecretString: OLD_SECRET });
+      return Promise.resolve({
+        SecretString: OLD_SECRET,
+        VersionId: "ver-old",
+      });
     }
     return Promise.resolve({});
   });
@@ -307,9 +314,10 @@ describe("an MCP endpoint change updates the live gateway target (CIT-475)", () 
   test("the gateway id is read from the SSM parameter named by GATEWAY_ID_PARAM", async () => {
     await handler(rebindToNewUrl({ authMethod: "API_KEY", apiKey: "NEW-KEY" }));
 
-    const reads = ssmCommands("GetParameter");
+    const reads = ssmCommands("GetParameter").filter(
+      (c) => c.input.Name === "/citadel/gateway-id-test",
+    );
     expect(reads).toHaveLength(1);
-    expect(reads[0].input.Name).toBe("/citadel/gateway-id-test");
   });
 
   test("an OAUTH2 change carries the new scopes, grant type and provider", async () => {
@@ -386,7 +394,11 @@ describe("an MCP endpoint change updates the live gateway target (CIT-475)", () 
     await handler(rebindToNewUrl({ authMethod: "API_KEY", apiKey: "NEW-KEY" }));
 
     expect(updateGatewayTarget).not.toHaveBeenCalled();
-    expect(ssmCommands("GetParameter")).toHaveLength(0);
+    expect(
+      ssmCommands("GetParameter").filter(
+        (c) => c.input.Name === "/citadel/gateway-id-test",
+      ),
+    ).toHaveLength(0);
   });
 
   test("a DISCONNECTED integration with a stale target id does not touch the gateway", async () => {
@@ -408,7 +420,7 @@ describe("an MCP endpoint change updates the live gateway target (CIT-475)", () 
     expect(updateGatewayTarget).not.toHaveBeenCalled();
   });
 
-  test("a CONFLUENCE endpoint change is not an MCP target update", async () => {
+  test("a CONFLUENCE endpoint change updates the Confluence target, not an MCP one (CIT-600)", async () => {
     currentRow = { ...CONFLUENCE_ROW, config: { ...CONFLUENCE_ROW.config } };
 
     await handler(
@@ -419,7 +431,13 @@ describe("an MCP endpoint change updates the live gateway target (CIT-475)", () 
       }),
     );
 
-    expect(updateGatewayTarget).not.toHaveBeenCalled();
+    expect(updateGatewayTarget).toHaveBeenCalledTimes(1);
+    const [targetId, payload] = (updateGatewayTarget as jest.Mock).mock
+      .calls[0];
+    expect(targetId).toBe("target-9");
+    expect(payload.name).toBe("confluence-int-1");
+    expect(payload.targetConfiguration.mcp.openApiSchema).toBeDefined();
+    expect(payload.targetConfiguration.mcp.mcpServer).toBeUndefined();
   });
 });
 
@@ -437,14 +455,19 @@ describe("a failed gateway target update rolls the change back", () => {
     expectNoRowOrSsmWrites();
   });
 
-  test("restores the previous secret and the previous provider credentials", async () => {
+  test("moves the secret back to its previous version and restores the previous provider credentials", async () => {
     await expect(
       handler(rebindToNewUrl({ authMethod: "API_KEY", apiKey: "NEW-KEY" })),
     ).rejects.toThrow();
 
-    const updates = secretCommands("UpdateSecret");
-    expect(updates).toHaveLength(2);
-    expect(updates[1].input.SecretString).toBe(OLD_SECRET);
+    // The secret is not rewritten: AWSCURRENT is moved back (CIT-600).
+    expect(secretCommands("UpdateSecret")).toHaveLength(1);
+    const moves = secretCommands("UpdateSecretVersionStage");
+    expect(moves).toHaveLength(1);
+    expect(moves[0].input).toMatchObject({
+      VersionStage: "AWSCURRENT",
+      MoveToVersionId: "ver-old",
+    });
     expect(provisionCredentialProvider).toHaveBeenLastCalledWith(
       "int-2",
       "API_KEY",
@@ -478,7 +501,10 @@ describe("a failed secret write after a provider rebind rolls the rebind back (C
     mockSecretsSend.mockImplementation((cmd: { _type?: string }) => {
       callOrder.push(`secret:${cmd._type}`);
       if (cmd._type === "GetSecretValue") {
-        return Promise.resolve({ SecretString: OLD_SECRET });
+        return Promise.resolve({
+          SecretString: OLD_SECRET,
+          VersionId: "ver-old",
+        });
       }
       if (cmd._type === "UpdateSecret" && !failed) {
         failed = true;

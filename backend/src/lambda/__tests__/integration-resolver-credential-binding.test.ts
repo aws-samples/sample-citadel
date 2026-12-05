@@ -207,6 +207,7 @@ beforeEach(() => {
     callOrder.push(`secret:${cmd._type}`);
     if (cmd._type === "GetSecretValue") {
       return Promise.resolve({
+        VersionId: "ver-old",
         SecretString: JSON.stringify({
           authMethod: "API_KEY",
           apiKey: OLD_KEY,

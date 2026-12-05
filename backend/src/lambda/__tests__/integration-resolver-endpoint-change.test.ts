@@ -191,6 +191,7 @@ beforeEach(() => {
   mockSecretsSend.mockImplementation((cmd: { _type?: string }) => {
     if (cmd._type === "GetSecretValue") {
       return Promise.resolve({
+        VersionId: "ver-old",
         SecretString: JSON.stringify({
           email: "a@acme.com",
           apiToken: OLD_TOKEN,
@@ -251,11 +252,12 @@ describe("updateIntegration endpoint change requires fresh credentials", () => {
     expect(written.apiToken).toBe("NEW-TOKEN");
     expect(written.baseUrl).toBe("https://other.atlassian.net");
     expect(JSON.stringify(written)).not.toContain(OLD_TOKEN);
-    expect(
-      mockSecretsSend.mock.calls.some(
-        ([cmd]) => cmd._type === "GetSecretValue",
-      ),
-    ).toBe(false);
+    // The old value is read only to capture its version for rollback; it is
+    // never merged into what is written.
+    const order = mockSecretsSend.mock.calls.map(([cmd]) => cmd._type);
+    expect(order.indexOf("GetSecretValue")).toBeLessThan(
+      order.indexOf("UpdateSecret"),
+    );
 
     const stored = putCalls()[0].input.Item;
     expect((stored.config as Record<string, unknown>).baseUrl).toBe(
@@ -301,11 +303,12 @@ describe("updateIntegration endpoint change requires fresh credentials", () => {
     expect(written.apiKey).toBe("NEW-KEY");
     expect(written.serverUrl).toBe("https://mcp2.example.com/rpc");
     expect(JSON.stringify(written)).not.toContain(OLD_TOKEN);
-    expect(
-      mockSecretsSend.mock.calls.some(
-        ([cmd]) => cmd._type === "GetSecretValue",
-      ),
-    ).toBe(false);
+    // The old value is read only to capture its version for rollback; it is
+    // never merged into what is written.
+    const order = mockSecretsSend.mock.calls.map(([cmd]) => cmd._type);
+    expect(order.indexOf("GetSecretValue")).toBeLessThan(
+      order.indexOf("UpdateSecret"),
+    );
   });
 
   test("Zendesk subdomain change without credentials is rejected", async () => {
