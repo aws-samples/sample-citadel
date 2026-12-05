@@ -280,3 +280,33 @@ class TestApprovalDeniedClass:
     def test_approval_required_stays_human_grantable(self):
         # The absent-approval class must not be affected by the new token.
         assert ft.classify("ApprovalRequiredError") is FC.APPROVAL_ABSENT
+
+
+# ---------------------------------------------------------------------------
+# CIT-604 (Continuum 2026-12-04): which classes count toward a circuit breaker
+# ---------------------------------------------------------------------------
+
+
+class TestCountsTowardCircuitClass:
+    def test_only_service_side_classes_count(self):
+        for fc in FC:
+            expected = fc in (FC.TRANSIENT, FC.THROTTLE, FC.TIMEOUT)
+            assert ft.counts_toward_circuit_class(fc) is expected, fc
+
+    def test_new_service_side_codes_classify(self):
+        expected = {
+            "TooManyRequestsException": FC.THROTTLE,
+            "ServiceQuotaExceededException": FC.THROTTLE,
+            "ModelNotReadyException": FC.TRANSIENT,
+            "ModelErrorException": FC.TRANSIENT,
+            "EndpointConnectionError": FC.TRANSIENT,
+            "ConnectionClosedError": FC.TRANSIENT,
+            "ConnectTimeoutError": FC.TIMEOUT,
+            "ReadTimeoutError": FC.TIMEOUT,
+        }
+        for code, fc in expected.items():
+            assert ft.classify(code) is fc, code
+
+    def test_caller_caused_codes_stay_uncounted(self):
+        for code in ("ValidationException", "AccessDeniedException", "ResourceNotFoundException"):
+            assert ft.counts_toward_circuit_class(ft.classify(code)) is False, code

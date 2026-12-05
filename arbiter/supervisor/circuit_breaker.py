@@ -17,7 +17,11 @@ import threading
 from enum import Enum
 from typing import Any, Callable
 
-from common.failure_taxonomy import classify, is_auto_retryable
+from common.failure_taxonomy import (
+    classify,
+    counts_toward_circuit_class,
+    is_auto_retryable,
+)
 
 
 class CircuitState(Enum):
@@ -29,6 +33,18 @@ class CircuitState(Enum):
 class CircuitBreakerOpen(Exception):
     """Raised when the circuit breaker is open and rejecting calls."""
     pass
+
+
+def counts_toward_circuit(exc: BaseException) -> bool:
+    """True iff ``exc`` is a service-side failure that may open the circuit.
+
+    Only TRANSIENT, THROTTLE and TIMEOUT classes (per the failure taxonomy)
+    count. Caller-caused errors (ValidationException, AccessDeniedException,
+    ResourceNotFoundException, ...) and unclassified errors never count, so one
+    tenant's bad request cannot open the breaker shared by every tenant
+    (CIT-604, Continuum 2026-12-04).
+    """
+    return counts_toward_circuit_class(classify(exc))
 
 
 class CircuitBreaker:
@@ -110,11 +126,15 @@ class CircuitBreaker:
                 return result
             except Exception as e:
                 last_error = e
-                if not self._is_retryable(e):
-                    self._record_failure()
+                # Caller-caused / unclassified errors are re-raised unchanged
+                # and never count toward the circuit (CIT-604).
+                if not counts_toward_circuit(e):
                     raise
 
                 self._record_failure()
+
+                if not self._is_retryable(e):
+                    raise
 
                 if self.state == CircuitState.OPEN:
                     raise CircuitBreakerOpen(
