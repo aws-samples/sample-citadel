@@ -2,13 +2,21 @@ import { createContext, useContext, useState, useEffect, ReactNode } from 'react
 import { Hub } from 'aws-amplify/utils';
 import { userManagementService, User } from '../services/userManagementService';
 import { claimStorageForUser, clearSignedOutUserStorage } from '../utils/userScopedStorage';
+import { ORG_ADMIN_ROLE, PLATFORM_ADMIN_ROLE } from '../utils/adminTier';
 
 interface OrganizationContextType {
   selectedOrganization: string | null;
   setSelectedOrganization: (org: string | null) => void;
   organizations: string[];
   currentUser: User | null;
+  /** Platform administrator: the `admin` group. Unchanged by the org-admin tier. */
   isAdmin: boolean;
+  /**
+   * Organisation administrator: the `org-admin` group (CIT-567 slice 2). Acts
+   * only inside `currentUser.organization`. Never true together with `isAdmin`,
+   * because a user holds one role.
+   */
+  isOrgAdmin: boolean;
   canApproveExecutions: boolean;
   /**
    * The caller's own organisation's STS external id. Admin only: the server
@@ -88,7 +96,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
       claimStorageForUser(userProfile.userId);
       setCurrentUser(userProfile);
 
-      const isUserAdmin = userProfile.role === 'admin';
+      const isUserAdmin = userProfile.role === PLATFORM_ADMIN_ROLE;
       console.log('OrganizationContext: Is admin?', isUserAdmin);
 
       if (isUserAdmin && userProfile.organization) {
@@ -114,7 +122,8 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         setSelectedOrganization('All Organizations'); // tripwire-exempt: filter-scope-literal
         console.log('OrganizationContext: Set organizations:', orgsWithAll);
       } else {
-        // Non-admin: Only show their organization
+        // Non-admin (an org-admin included): only their own organization, so no
+        // organisation selector is offered.
         if (userProfile.organization) {
           setOrganizations([userProfile.organization]);
           setSelectedOrganization(userProfile.organization);
@@ -135,7 +144,8 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const isAdmin = currentUser?.role === 'admin';
+  const isAdmin = currentUser?.role === PLATFORM_ADMIN_ROLE;
+  const isOrgAdmin = currentUser?.role === ORG_ADMIN_ROLE;
   const canApproveExecutions = isAdmin || currentUser?.role === 'architect';
 
   return (
@@ -146,6 +156,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         organizations,
         currentUser,
         isAdmin,
+        isOrgAdmin,
         canApproveExecutions: !!canApproveExecutions,
         organizationExternalId,
         loading,

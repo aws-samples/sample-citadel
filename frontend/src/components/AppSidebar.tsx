@@ -53,6 +53,8 @@ export interface NavigationItem {
   label: string;
   icon: React.ComponentType<any>;
   adminOnly?: boolean;
+  /** Hidden from an org-admin (CIT-567): platform configuration, not organisation settings. */
+  platformOnly?: boolean;
 }
 
 export const navigationItems: NavigationItem[] = [
@@ -62,7 +64,7 @@ export const navigationItems: NavigationItem[] = [
   { id: 'agent-apps', label: 'Agent Apps', icon: AppWindow },
   { id: 'agent-catalog', label: 'Agent Catalog', icon: Bot },
   { id: 'tools', label: 'Agent Tools', icon: Wrench },
-  { id: 'model-config', label: 'Model Config', icon: SlidersHorizontal },
+  { id: 'model-config', label: 'Model Config', icon: SlidersHorizontal, platformOnly: true },
   { id: 'observability', label: 'Observability', icon: Waypoints },
   { id: 'governance', label: 'Governance', icon: Shield },
   { id: 'integrations', label: 'Integrations', icon: Plug },
@@ -72,7 +74,7 @@ export const navigationItems: NavigationItem[] = [
 ];
 
 export function AppSidebar({ activeItem = 'dashboard', onNavigate }: AppSidebarProps) {
-  const { selectedOrganization, setSelectedOrganization, organizations, loading, isAdmin } = useOrganization();
+  const { selectedOrganization, setSelectedOrganization, organizations, loading, isAdmin, isOrgAdmin } = useOrganization();
   const location = useLocation();
   const [pendingCount, setPendingCount] = useState(0);
 
@@ -133,7 +135,7 @@ export function AppSidebar({ activeItem = 'dashboard', onNavigate }: AppSidebarP
           <SidebarGroupContent>
             <SidebarMenu>
               {navigationItems
-                .filter((item) => !item.adminOnly || loading || isAdmin)
+                .filter((item) => (!item.adminOnly || loading || isAdmin) && !(item.platformOnly && isOrgAdmin))
                 .map((item) => {
                 const Icon = item.icon;
                 return (
