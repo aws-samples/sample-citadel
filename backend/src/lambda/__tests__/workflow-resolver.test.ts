@@ -1507,6 +1507,80 @@ describe("workflow-resolver", () => {
     });
   });
 
+  // ─── publishWorkflow version condition (Continuum 4cb8) ────────
+
+  describe("publishWorkflow version condition (CIT-633)", () => {
+    const validDef = JSON.stringify({
+      nodes: [
+        { id: "n1", agentId: "a1", type: "agent" },
+        { id: "n2", agentId: "a2", type: "agent" },
+      ],
+      edges: [{ id: "e1", source: "n1", target: "n2" }],
+    });
+
+    function seed() {
+      ddbMock.on(GetCommand).resolves({
+        Item: {
+          workflowId: "wf-1",
+          orgId: "org-1",
+          status: "DRAFT",
+          definition: validDef,
+          version: 7,
+        },
+      });
+      ddbMock.on(BatchGetCommand).resolves({
+        Responses: {
+          "citadel-agents-test": [
+            { agentId: "a1", orgId: "org-1" },
+            { agentId: "a2", orgId: "org-1" },
+          ],
+        },
+      });
+    }
+
+    test("the PUBLISHED write is conditional on the version that was validated", async () => {
+      seed();
+      ddbMock.on(UpdateCommand).resolves({
+        Attributes: { workflowId: "wf-1", orgId: "org-1", version: 8 },
+      });
+
+      await invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" }));
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ConditionExpression).toBe("#version = :validatedVersion");
+      expect(input.ExpressionAttributeValues).toMatchObject({
+        ":validatedVersion": 7,
+        ":nextVersion": 8,
+      });
+    });
+
+    test("a concurrent edit becomes a Conflict error with no event and no ledger row", async () => {
+      seed();
+      ddbMock.on(UpdateCommand).rejects(
+        Object.assign(new Error("cond"), {
+          name: "ConditionalCheckFailedException",
+        }),
+      );
+
+      await expect(
+        invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow(/Conflict: workflow was modified concurrently/);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+
+    test("an unrelated write error is rethrown unchanged", async () => {
+      seed();
+      ddbMock.on(UpdateCommand).rejects(new Error("ddb unavailable"));
+
+      await expect(
+        invoke(makeEvent("publishWorkflow", { workflowId: "wf-1" })),
+      ).rejects.toThrow("ddb unavailable");
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
+  });
+
   // ─── updateWorkflowConfiguration ──────────────────────────────
 
   describe("updateWorkflowConfiguration", () => {
@@ -2894,6 +2968,20 @@ describe("workflow-resolver", () => {
       expect(input.ConditionExpression).toContain("#status = :published");
       expect(input.ExpressionAttributeValues).toMatchObject({
         ":published": "PUBLISHED",
+      });
+    });
+
+    test("the status write is also conditional on the version that was read", async () => {
+      seedWorkflow();
+
+      await invoke(makeEvent("unpublishWorkflow", { workflowId: "wf-1" }));
+
+      const input = ddbMock.commandCalls(UpdateCommand)[0].args[0].input;
+      expect(input.ConditionExpression).toContain(
+        "#version = :validatedVersion",
+      );
+      expect(input.ExpressionAttributeValues).toMatchObject({
+        ":validatedVersion": 4,
       });
     });
 
