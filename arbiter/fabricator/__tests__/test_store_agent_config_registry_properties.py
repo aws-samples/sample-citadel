@@ -45,6 +45,7 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-west-2")
 
 from index import store_agent_config_registry  # noqa: E402
 import index  # noqa: E402  — used for _reset_registry_client_for_test
+from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +57,11 @@ safe_text = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N")),
 )
 
-agent_ids = safe_text
+# Reserved workflow-tracking keys (for example "orchestrationId") are refused
+# by store_agent_config_registry, which has its own tests. Hypothesis draws
+# string constants from the codebase, so an unfiltered strategy can generate
+# one of them and fail every property that expects a normal agent id.
+agent_ids = safe_text.filter(lambda s: s not in RESERVED_WORKFLOW_TRACKING_KEYS)
 app_ids = safe_text
 requester_ids = safe_text
 # Blank descriptions are rejected by the agent config contract, so the
