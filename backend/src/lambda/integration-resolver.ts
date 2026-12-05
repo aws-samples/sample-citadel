@@ -597,6 +597,15 @@ async function createIntegration(
     );
   }
 
+  // Collapse the camelCase and kebab-case spellings of each endpoint field to
+  // one value BEFORE the secret, the SSM parameters or the row are written.
+  // storeConfiguration writes the kebab spelling to SSM ahead of the camelCase
+  // one while the row, the UI and the gateway use the camelCase one, so two
+  // different spellings would let testIntegration send the stored key to a
+  // host the row never showed. Conflicting spellings throw here, before any
+  // write (same rule as updateIntegration).
+  input.config = canonicalizeEndpointConfig(input.config);
+
   const isAgentCore = isAgentCoreType(input.integrationType);
   const needsProvider = Boolean(
     getCredentialProviderType(input.integrationType, input.credentials),
@@ -1741,6 +1750,7 @@ async function testIntegration(integrationId: string, event: unknown) {
 
   const config = integration.config || {};
   const isAgentCore = isAgentCoreType(integration.integrationType);
+  let endpointMismatch: string | undefined;
 
   if (isAgentCore && integration.ssmParameterPrefix) {
     const spec = getConnectorSpec(integration.integrationType);
@@ -1756,6 +1766,18 @@ async function testIntegration(integrationId: string, event: unknown) {
           const configKey = paramName.replace(/-([a-z])/g, (g) =>
             g[1].toUpperCase(),
           );
+          // An endpoint the row already names wins. If SSM names a different
+          // one, the stored credentials must not be sent to either: refuse and
+          // log (field and ids only, never the URLs).
+          if (
+            (ENDPOINT_CONFIG_FIELDS as readonly string[]).includes(configKey) &&
+            normalizeEndpointValue(config[configKey]) !== "" &&
+            normalizeEndpointValue(config[configKey]) !==
+              normalizeEndpointValue(param.Parameter?.Value)
+          ) {
+            endpointMismatch = configKey;
+            break;
+          }
           config[configKey] = param.Parameter?.Value;
         } catch (error: unknown) {
           console.warn(
@@ -1765,6 +1787,17 @@ async function testIntegration(integrationId: string, event: unknown) {
         }
       }
     }
+  }
+
+  if (endpointMismatch) {
+    console.error("testIntegration: endpoint mismatch between row and SSM", {
+      integrationId,
+      integrationType: integration.integrationType,
+      field: endpointMismatch,
+    });
+    throw new Error(
+      `Integration ${integrationId}: the ${endpointMismatch} endpoint in its stored configuration does not match the integration record; refusing to send credentials. Update the integration to re-save its endpoint.`,
+    );
   }
 
   try {

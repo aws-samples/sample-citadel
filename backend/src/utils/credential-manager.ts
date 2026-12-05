@@ -87,6 +87,11 @@ export async function storeCredentials(
   };
   for (const field of urlFields) {
     validateUrl(field, config[field]);
+    // storeConfiguration writes the kebab-case spelling (`server-url`) to SSM
+    // ahead of the camelCase one and testIntegration reads it back, so the
+    // alias is an endpoint too and gets the same check.
+    const alias = field.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+    validateUrl(alias, config[alias]);
     if (spec.authentication.fields.includes(field)) {
       validateUrl(field, credentials[field]);
     }
