@@ -39,9 +39,12 @@ Timeout semantics (CIT-582 / CIT-594):
   * The workflow's own ``timeout`` field (seconds, on the workflows table item)
     overrides the deployment default ``WORKFLOW_TIMEOUT_SECONDS``. It is clamped
     to ``MAX_WORKFLOW_TIMEOUT_SECONDS`` (24 h); a missing or unusable value
-    falls back to the default. The timeout is read from the live workflow row,
-    so editing it applies to runs already in flight. Enforcement granularity is
-    the sweep interval (5 minutes).
+    falls back to the default. The step runner pins the resolved value on the
+    execution row at start (``workflowTimeoutSnapshot``, CIT-601), so editing
+    the workflow later does not move the deadline of a run in flight. Only an
+    execution without the attribute (started before pinning) reads the live
+    workflow row; that logs one line and emits ``TimeoutSourceFallback``.
+    Enforcement granularity is the sweep interval (5 minutes).
   * ``retryPolicy.maxRetries`` is capped at ``retry.MAX_RETRIES_PLATFORM_CAP``
     when a stalled node is re-dispatched.
 
@@ -51,10 +54,8 @@ All timestamps are ISO 8601 UTC, matching the executor's ``startedAt`` writes.
 import boto3
 import json
 import logging
-import math
 import os
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, InvalidOperation
 
 from botocore.exceptions import ClientError
 
@@ -93,10 +94,15 @@ TIMEOUT_METRIC_NAME = 'WorkflowTimedOut'
 # almost certainly stuck (a lost node-completed event, a crashed worker, etc.).
 DEFAULT_TIMEOUT_SECONDS = 3600
 
-# Upper bound for a workflow's own ``timeout`` field (24 hours, equal to the
-# approval-pause default). The field is author-controlled; without a ceiling an
-# author could set it so high that the watchdog never fails a looping run.
-MAX_WORKFLOW_TIMEOUT_SECONDS = 86400
+# The workflow ``timeout`` contract (clamp, pinned attribute) lives in
+# common.workflow_timeout so the executor, which pins the value at start, and
+# this watchdog share one definition. Re-exported: tests and callers use these
+# names on this module. MAX_WORKFLOW_TIMEOUT_SECONDS is 86400 (24 hours).
+from common import workflow_timeout
+
+MAX_WORKFLOW_TIMEOUT_SECONDS = workflow_timeout.MAX_WORKFLOW_TIMEOUT_SECONDS
+PINNED_TIMEOUT_ATTR = workflow_timeout.PINNED_TIMEOUT_ATTR
+resolve_workflow_timeout = workflow_timeout.resolve_workflow_timeout
 
 # Per-node stall detection (decisions O6). A node still 'running' with no
 # persisted completion after NODE_STALL_TIMEOUT_SECONDS * NODE_STALL_FACTOR is
@@ -146,29 +152,6 @@ def _timeout_seconds() -> int:
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT_SECONDS
     return value if value > 0 else DEFAULT_TIMEOUT_SECONDS
-
-
-def resolve_workflow_timeout(raw, default: int) -> int:
-    """Resolve a workflow's ``timeout`` field (seconds) to the execution timeout.
-
-    A positive number is used (fractions round down, at least 1 s) and clamped
-    to ``MAX_WORKFLOW_TIMEOUT_SECONDS``. Anything else (absent, zero, negative,
-    NaN, a bool, a string) returns ``default``, so a malformed field can
-    neither disable the timeout nor fail runs at once.
-    """
-    if isinstance(raw, bool):
-        return default
-    try:
-        number = float(raw) if isinstance(raw, (int, float, Decimal)) else None
-    except OverflowError:
-        number = math.inf if raw > 0 else -math.inf
-    except (InvalidOperation, ValueError):
-        number = None
-    if number is None or math.isnan(number) or number < 1:
-        return default
-    if number >= MAX_WORKFLOW_TIMEOUT_SECONDS:
-        return MAX_WORKFLOW_TIMEOUT_SECONDS
-    return int(number)
 
 
 def _parse_iso(ts: str):
@@ -510,15 +493,57 @@ def _effective_age_seconds(execution: dict, started: datetime, now: datetime) ->
     return max(effective, 0.0)
 
 
+TIMEOUT_SOURCE_FALLBACK_METRIC = 'TimeoutSourceFallback'
+
+
+def _emit_timeout_source_fallback_metric() -> None:
+    """Count one execution whose timeout had to be read from the live workflow
+    row. Same namespace as ``WorkflowPinFallback``; telemetry never raises."""
+    try:
+        _get_cw_client().put_metric_data(
+            Namespace='Citadel/StepRunner',
+            MetricData=[{
+                'MetricName': TIMEOUT_SOURCE_FALLBACK_METRIC,
+                'Value': 1,
+                'Unit': 'Count',
+                'Timestamp': _now(),
+            }],
+        )
+    except Exception:  # noqa: BLE001 — telemetry must not raise
+        _logger.warning('watchdog: %s metric emit failed', TIMEOUT_SOURCE_FALLBACK_METRIC)
+
+
 def _execution_timeout_seconds(execution: dict, default: int, cache: dict | None = None) -> int:
-    """The timeout that applies to this execution: the workflow's own
-    ``timeout`` field when it is usable, else ``default`` (the deployment-wide
-    ``WORKFLOW_TIMEOUT_SECONDS``). Reads the live workflow row once per
-    workflow per sweep when ``cache`` is passed. A failed read falls back to
-    ``default`` and is logged; it never stops the sweep."""
+    """The timeout that applies to this execution (CIT-601).
+
+    The step runner pins the resolved workflow timeout on the execution row at
+    start (``workflowTimeoutSnapshot``), so a blueprint edited mid-run does not
+    move the deadline. A pinned ``0`` means the workflow had no usable timeout:
+    ``default`` (the deployment-wide ``WORKFLOW_TIMEOUT_SECONDS``) applies.
+
+    Only an execution that lacks the attribute (started before this deploy)
+    reads the LIVE workflow row, once per workflow per sweep when ``cache`` is
+    passed. That path logs one line and emits ``TimeoutSourceFallback``. A
+    failed read falls back to ``default`` and is logged; it never stops the
+    sweep.
+
+    SUNSET: remove the live-row fallback (and the metric) once the longest
+    allowed execution timeout (``MAX_WORKFLOW_TIMEOUT_SECONDS``, 24 h) has
+    passed since the deploy that started pinning; every run still in flight
+    then carries the attribute.
+    """
+    pinned = execution.get(PINNED_TIMEOUT_ATTR)
+    if pinned is not None:
+        return resolve_workflow_timeout(pinned, default)
     workflow_id = execution.get('workflowId', '')
     if not workflow_id:
         return default
+    _logger.warning(
+        'watchdog: execution %s has no pinned timeout; reading the live workflow '
+        'row for workflowId=%s (pre-pinning execution)',
+        execution.get('executionId', ''), workflow_id,
+    )
+    _emit_timeout_source_fallback_metric()
     if cache is not None and workflow_id in cache:
         raw = cache[workflow_id]
     else:
