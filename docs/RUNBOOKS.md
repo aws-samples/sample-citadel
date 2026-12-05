@@ -1020,7 +1020,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 
 **Steps.**
 
-1. Before the deploy, record the three values:
+1. Before the deploy, `deploy.sh` records the four mode parameters for you: it writes them to `deployment-mode-parameters.json` and prints a `put-parameter` command with the real value for each (see [Mode parameter snapshot](DEPLOYMENT.md#7-mode-parameter-snapshot)). If a parameter cannot be read and the diff deletes it, the deploy refuses. Without `deploy.sh`, or as a manual fallback, record the three values yourself:
 
    ```bash
    for p in governance/enforce governance/effective_at authz/live-membership; do
@@ -1028,7 +1028,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
    done
    ```
 
-2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing. It never writes one.
+2. Deploy. After an `all` or `backend` deploy, `deploy.sh` reads each parameter (read-only) and prints a warning with the `put-parameter` command for any that is missing, using the recorded value when the snapshot holds one. It never writes one. The deploy pipeline needs `allow_deletions` for this migration, because the diff shows the old parameters as deletions.
 3. For each missing parameter, write back the recorded value, for example `aws ssm put-parameter --name /citadel/governance/enforce/<ENVIRONMENT> --type String --value <recorded> --region <region>`. `enforce` accepts only `permissive`, `shadow` or `strict`. `effective_at` takes the recorded ISO-8601 timestamp, or `__EMPTY__` if it was empty. Warm containers re-read within 5 minutes (governance flag: 60 seconds).
 4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it every project is grandfathered.
 

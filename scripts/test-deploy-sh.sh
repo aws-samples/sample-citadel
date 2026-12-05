@@ -2074,6 +2074,7 @@ section "edge stack: deploy_all_stacks deploys the edge stack before the fronten
 edge_order_log="$TMP_DIR/edge-order-log"
 rm -f "$edge_order_log"
 (
+  preflight_minted_role_boundaries() { return 0; }
   deploy_stack() { echo "$1" >> "$edge_order_log"; return 0; }
   ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
 )
@@ -2089,6 +2090,7 @@ section "edge stack: a failed edge deploy skips the frontend and fails the run"
 rm -f "$edge_order_log"
 edge_fail_rc=0
 (
+  preflight_minted_role_boundaries() { return 0; }
   deploy_stack() { echo "$1" >> "$edge_order_log"; [ "$1" = "citadel-edge-test" ] && return 1; return 0; }
   ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
 ) || edge_fail_rc=$?
@@ -2101,6 +2103,7 @@ fi
 section "edge stack: a failed backend skips the edge stack too (it only serves the frontend)"
 rm -f "$edge_order_log"
 (
+  preflight_minted_role_boundaries() { return 0; }
   deploy_stack() { echo "$1" >> "$edge_order_log"; [ "$1" = "citadel-backend-test" ] && return 1; return 0; }
   ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
 ) || true
@@ -2187,6 +2190,840 @@ if [ -s "$TMP_DIR/region-aws-log" ] \
   pass "non-edge stacks keep using CDK_DEFAULT_REGION"
 else
   fail "backend stack must keep --region ap-southeast-2: $(cat "$TMP_DIR/region-aws-log" 2>/dev/null)"
+fi
+
+########################################
+# CIT-610: mode parameter snapshot before the deploy, fail-closed deletion rule
+########################################
+# Fake aws: reads answer a fixed value per parameter. FAKE_SNAP_ABSENT and
+# FAKE_SNAP_DENIED hold space-separated parameter names whose get-parameter
+# fails with ParameterNotFound / AccessDenied. put-parameter must never run.
+make_snapshot_fake_aws() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "ssm" ] && [ "$2" = "get-parameter" ]; then
+  name="$4"
+  for n in ${FAKE_SNAP_ABSENT:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: Parameter $name not found." >&2
+      exit 254
+    fi
+  done
+  for n in ${FAKE_SNAP_DENIED:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User is not authorized to perform: ssm:GetParameter" >&2
+      exit 254
+    fi
+  done
+  case "$name" in
+    /citadel/governance/enforce/*)       echo "strict" ;;
+    /citadel/governance/effective_at/*)  echo "2026-11-01T00:00:00Z" ;;
+    /citadel/authz/live-membership/*)    echo "shadow" ;;
+    /citadel/authz/role-gate/*)          echo "strict" ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "ssm" ] && [ "$2" = "put-parameter" ]; then
+  touch "${FAKE_PUT_CALLED:-/dev/null}"
+  exit 0
+fi
+exit 1
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log"
+  export FAKE_PUT_CALLED="$TMP_DIR/put-called"
+  unset FAKE_SNAP_ABSENT FAKE_SNAP_DENIED
+  SNAP_DIR="$TMP_DIR/snapshot-run"
+  rm -r -f "$SNAP_DIR"
+  mkdir -p "$SNAP_DIR"
+}
+
+SN_ENFORCE="/citadel/governance/enforce/test"
+SN_EFFECTIVE_AT="/citadel/governance/effective_at/test"
+SN_LIVE="/citadel/authz/live-membership/test"
+SN_ROLE_GATE="/citadel/authz/role-gate/test"
+
+# Runs snapshot_mode_parameters in $SNAP_DIR. Sets sn_rc, sn_out and sn_plain.
+# The snapshot arrays are globals of the harness shell, so the function runs
+# once with its output captured to a file (no subshell) and the arrays stay set.
+run_snapshot() {
+  local here="$PWD"
+  set +e
+  cd "$SNAP_DIR" || return 1
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" snapshot_mode_parameters > "$TMP_DIR/snapshot-out" 2>&1
+  sn_rc=$?
+  cd "$here" || return 1
+  set -e 2>/dev/null || true
+  sn_out=$(cat "$TMP_DIR/snapshot-out")
+  sn_plain=$(echo "$sn_out" | strip_ansi)
+}
+
+json_field() {
+  # json_field <file> <python expression over d>
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print($2)" "$1"
+}
+
+section "snapshot: all present -> four read-only reads, JSON file written, restore command per parameter"
+make_snapshot_fake_aws
+run_snapshot
+if [ $sn_rc -eq 0 ]; then pass "snapshot returns 0"; else fail "snapshot rc=$sn_rc: $sn_plain"; fi
+sn_missing_read=""
+for sn_name in "$SN_ENFORCE" "$SN_EFFECTIVE_AT" "$SN_LIVE" "$SN_ROLE_GATE"; do
+  grep -q "ssm get-parameter --name $sn_name --region us-east-1 .*--query Parameter.Value --output text" "$TMP_DIR/aws-call-log" || sn_missing_read="$sn_missing_read $sn_name"
+done
+if [ -z "$sn_missing_read" ]; then
+  pass "get-parameter --query Parameter.Value --output text called for the four mode parameters"
+else
+  fail "no read for:$sn_missing_read; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+if [ ! -f "$TMP_DIR/put-called" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 4 ]; then
+  pass "exactly four aws calls and put-parameter never called"
+else
+  fail "snapshot made unexpected aws calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+if echo "$sn_plain" | grep -qF -- "aws ssm put-parameter --name $SN_ENFORCE --type String --value 'strict' --overwrite --region us-east-1" \
+  && echo "$sn_plain" | grep -qF -- "aws ssm put-parameter --name $SN_EFFECTIVE_AT --type String --value '2026-11-01T00:00:00Z' --overwrite --region us-east-1" \
+  && echo "$sn_plain" | grep -qF -- "aws ssm put-parameter --name $SN_LIVE --type String --value 'shadow' --overwrite --region us-east-1" \
+  && echo "$sn_plain" | grep -qF -- "aws ssm put-parameter --name $SN_ROLE_GATE --type String --value 'strict' --overwrite --region us-east-1"; then
+  pass "the exact restore command is printed for each present parameter, value quoted"
+else
+  fail "restore commands missing or wrong: $sn_plain"
+fi
+sn_file="$SNAP_DIR/deployment-mode-parameters.json"
+if [ -f "$sn_file" ] \
+  && [ "$(json_field "$sn_file" "d['environment']")" = "test" ] \
+  && [ "$(json_field "$sn_file" "d['region']")" = "us-east-1" ] \
+  && [ -n "$(json_field "$sn_file" "d['timestamp']")" ] \
+  && [ "$(json_field "$sn_file" "len(d['parameters'])")" = "4" ] \
+  && [ "$(json_field "$sn_file" "[p['value'] for p in d['parameters'] if p['name']=='$SN_EFFECTIVE_AT'][0]")" = "2026-11-01T00:00:00Z" ] \
+  && [ "$(json_field "$sn_file" "set(p['status'] for p in d['parameters'])")" = "{'present'}" ]; then
+  pass "deployment-mode-parameters.json holds environment, region, timestamp and each parameter's status and value"
+else
+  fail "snapshot file missing or wrong: $(cat "$sn_file" 2>/dev/null)"
+fi
+if [ "$MODE_SNAPSHOT_WRITTEN" = "true" ]; then
+  pass "MODE_SNAPSHOT_WRITTEN is set once the file exists"
+else
+  fail "MODE_SNAPSHOT_WRITTEN not set"
+fi
+
+section "snapshot: an absent parameter is recorded as absent and gets no restore command"
+make_snapshot_fake_aws
+export FAKE_SNAP_ABSENT="$SN_ENFORCE"
+run_snapshot
+sn_file="$SNAP_DIR/deployment-mode-parameters.json"
+if [ $sn_rc -eq 0 ] \
+  && [ "$(json_field "$sn_file" "[p['status'] for p in d['parameters'] if p['name']=='$SN_ENFORCE'][0]")" = "absent" ] \
+  && [ "$(json_field "$sn_file" "'value' in [p for p in d['parameters'] if p['name']=='$SN_ENFORCE'][0]")" = "False" ]; then
+  pass "ParameterNotFound is recorded as absent with no value"
+else
+  fail "absent parameter not recorded as absent: $(cat "$sn_file" 2>/dev/null)"
+fi
+if ! echo "$sn_plain" | grep -qF -- "put-parameter --name $SN_ENFORCE " && echo "$sn_plain" | grep -qF -- "put-parameter --name $SN_LIVE "; then
+  pass "no restore command for the absent parameter, one for the present ones"
+else
+  fail "restore commands wrong for an absent parameter: $sn_plain"
+fi
+
+section "snapshot: AccessDenied is a warning, recorded as error with the message, rc=0"
+make_snapshot_fake_aws
+export FAKE_SNAP_DENIED="$SN_ENFORCE"
+run_snapshot
+sn_file="$SNAP_DIR/deployment-mode-parameters.json"
+if [ $sn_rc -eq 0 ] && echo "$sn_plain" | grep -qi "could not record mode parameter $SN_ENFORCE" \
+  && [ "$(json_field "$sn_file" "[p['status'] for p in d['parameters'] if p['name']=='$SN_ENFORCE'][0]")" = "error" ] \
+  && json_field "$sn_file" "[p['error'] for p in d['parameters'] if p['name']=='$SN_ENFORCE'][0]" | grep -q "AccessDenied"; then
+  pass "an unreadable parameter warns and is recorded as error; the run goes on (rc=0)"
+else
+  fail "expected a warning and status error; rc=$sn_rc out=$sn_plain file=$(cat "$sn_file" 2>/dev/null)"
+fi
+if ! echo "$sn_plain" | grep -qF -- "put-parameter --name $SN_ENFORCE "; then
+  pass "no restore command for the unreadable parameter"
+else
+  fail "restore command printed for an unreadable parameter"
+fi
+
+section "snapshot: --profile is carried into every read and into the printed commands"
+make_snapshot_fake_aws
+AWS_PROFILE="citadel-test"
+run_snapshot
+unset AWS_PROFILE
+if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 4 ] \
+  && echo "$sn_plain" | grep -qF -- "--overwrite --region us-east-1 --profile citadel-test"; then
+  pass "profile on the four reads and in the restore commands"
+else
+  fail "profile not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null) out: $sn_plain"
+fi
+
+section "snapshot: shell_single_quote survives a value that holds a single quote"
+sq_value="it's a value"
+sq_quoted=$(shell_single_quote "$sq_value")
+sq_round=$(bash -c "printf '%s' $sq_quoted")
+if [ "$sq_round" = "$sq_value" ]; then
+  pass "the quoted form round-trips through a shell"
+else
+  fail "quote round-trip failed: quoted=$sq_quoted round=$sq_round"
+fi
+
+section "snapshot: mode_snapshot_in_scope covers all, backend, and single backend/governance"
+sc_result=""
+for sc in "all:" "backend:" "frontend:" "single:citadel-backend-test" "single:citadel-governance-test" "single:citadel-arbiter-test" "single:citadel-frontend-test"; do
+  sc_mode="${sc%%:*}"; sc_stack="${sc#*:}"
+  if DEPLOY_MODE="$sc_mode" STACK_NAME="$sc_stack" mode_snapshot_in_scope; then sc_result="$sc_result $sc=yes"; else sc_result="$sc_result $sc=no"; fi
+done
+if [ "$sc_result" = " all:=yes backend:=yes frontend:=no single:citadel-backend-test=yes single:citadel-governance-test=yes single:citadel-arbiter-test=no single:citadel-frontend-test=no" ]; then
+  pass "snapshot scope: all, backend, single backend/governance only"
+else
+  fail "unexpected scope:$sc_result"
+fi
+
+# Builds a cdk diff with one deleted AWS::SSM::Parameter block.
+sn_diff() {
+  printf 'Stack citadel-governance-test\nResources\n[-] AWS::SSM::Parameter %s %s destroy\n[~] AWS::Lambda::Function Other OtherABC\n └─ [~] Timeout\n' "$1" "${1}1A2B3C4D"
+}
+
+section "mode parameter gate: a deleted parameter whose snapshot errored is refused, --allow-deletions does not lift it"
+make_snapshot_fake_aws
+export FAKE_SNAP_DENIED="$SN_ENFORCE"
+run_snapshot
+set +e
+mg_out=$(check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "false" 2>&1)
+mg_rc=$?
+set -e 2>/dev/null || true
+mg_plain=$(echo "$mg_out" | strip_ansi)
+if [ $mg_rc -ne 0 ] && echo "$mg_plain" | grep -q "$SN_ENFORCE" && echo "$mg_plain" | grep -q "AccessDenied" \
+  && echo "$mg_plain" | grep -q -- "--allow-unsnapshotted-mode-parameters"; then
+  pass "refused: names the parameter, the reason and the override flag"
+else
+  fail "expected a refusal; rc=$mg_rc out=$mg_plain"
+fi
+# deletion_gate with --allow-deletions passes this diff, the mode gate still refuses.
+set +e
+deletion_gate "$(sn_diff GovernanceEnforceParam)" "true" "true" >/dev/null 2>&1
+mg_del_rc=$?
+check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "false" >/dev/null 2>&1
+mg_mode_rc=$?
+set -e 2>/dev/null || true
+if [ $mg_del_rc -eq 0 ] && [ $mg_mode_rc -ne 0 ]; then
+  pass "--allow-deletions lets deletion_gate through but the mode gate still refuses"
+else
+  fail "deletion_gate rc=$mg_del_rc, mode gate rc=$mg_mode_rc"
+fi
+set +e
+check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "true" >/dev/null 2>&1
+mg_allow_rc=$?
+set -e 2>/dev/null || true
+if [ $mg_allow_rc -eq 0 ]; then
+  pass "--allow-unsnapshotted-mode-parameters lets it through"
+else
+  fail "override did not lift the gate; rc=$mg_allow_rc"
+fi
+
+section "mode parameter gate: matches by parameter name too, and through ANSI colour"
+set +e
+mg_name_diff=$(printf '[-] AWS::SSM::Parameter SomeRenamedParam SomeRenamedParamAB destroy\n   └─ Name: %s\n' "$SN_ENFORCE")
+check_mode_parameter_deletions "$mg_name_diff" "false" >/dev/null 2>&1
+mg_name_rc=$?
+mg_ansi_diff=$(printf '\033[31m[-] AWS::SSM::Parameter GovernanceEnforceParam GovernanceEnforceParamAB destroy\033[39m\n')
+check_mode_parameter_deletions "$mg_ansi_diff" "false" >/dev/null 2>&1
+mg_ansi_rc=$?
+set -e 2>/dev/null || true
+if [ $mg_name_rc -ne 0 ] && [ $mg_ansi_rc -ne 0 ]; then
+  pass "a name match and an ANSI-coloured line are both refused"
+else
+  fail "name match rc=$mg_name_rc, ANSI rc=$mg_ansi_rc"
+fi
+
+section "mode parameter gate: near misses proceed (other parameter, property change, unrelated, present or absent snapshot)"
+set +e
+check_mode_parameter_deletions "$(sn_diff GovernanceEffectiveAtParam)" "false" >/dev/null 2>&1
+mg_other_rc=$?
+check_mode_parameter_deletions "$(printf '[~] AWS::SSM::Parameter GovernanceEnforceParam GovernanceEnforceParamAB\n └─ [~] Value\n')" "false" >/dev/null 2>&1
+mg_mod_rc=$?
+check_mode_parameter_deletions "$(sn_diff UnrelatedParam)" "false" >/dev/null 2>&1
+mg_unrel_rc=$?
+make_snapshot_fake_aws
+run_snapshot
+check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "false" >/dev/null 2>&1
+mg_present_rc=$?
+make_snapshot_fake_aws
+export FAKE_SNAP_ABSENT="$SN_ENFORCE"
+run_snapshot
+check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "false" >/dev/null 2>&1
+mg_absent_rc=$?
+set -e 2>/dev/null || true
+if [ $mg_other_rc -eq 0 ] && [ $mg_mod_rc -eq 0 ] && [ $mg_unrel_rc -eq 0 ] && [ $mg_present_rc -eq 0 ] && [ $mg_absent_rc -eq 0 ]; then
+  pass "only a deleted parameter whose snapshot errored is refused"
+else
+  fail "other=$mg_other_rc modified=$mg_mod_rc unrelated=$mg_unrel_rc present=$mg_present_rc absent=$mg_absent_rc"
+fi
+MODE_PARAM_NAMES=(); MODE_PARAM_IDS=(); MODE_PARAM_STATUS=(); MODE_PARAM_VALUES=(); MODE_PARAM_MESSAGES=()
+set +e
+check_mode_parameter_deletions "$(sn_diff GovernanceEnforceParam)" "false" >/dev/null 2>&1
+mg_nosnap_rc=$?
+set -e 2>/dev/null || true
+if [ $mg_nosnap_rc -eq 0 ]; then
+  pass "without a snapshot (frontend-only run) the gate has nothing to judge and passes"
+else
+  fail "gate refused without a snapshot; rc=$mg_nosnap_rc"
+fi
+
+section "snapshot: the post-deploy warnings print the snapshotted value in the restore command"
+make_snapshot_fake_aws
+run_snapshot
+# After the deploy the parameters are gone.
+export FAKE_SNAP_ABSENT="$SN_ENFORCE $SN_ROLE_GATE"
+set +e
+pw_gm_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1)
+pw_rg_out=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_role_gate_parameter_missing 2>&1)
+set -e 2>/dev/null || true
+pw_gm=$(echo "$pw_gm_out" | strip_ansi)
+pw_rg=$(echo "$pw_rg_out" | strip_ansi)
+if echo "$pw_gm" | grep -qF -- "aws ssm put-parameter --name $SN_ENFORCE --type String --value 'strict' --overwrite --region us-east-1" \
+  && ! echo "$pw_gm" | grep -q "<value recorded before the deploy>.*$SN_ENFORCE"; then
+  pass "governance warning restores the snapshotted value, not the placeholder"
+else
+  fail "governance warning did not use the snapshot: $pw_gm"
+fi
+if echo "$pw_rg" | grep -qF -- "aws ssm put-parameter --name $SN_ROLE_GATE --type String --value 'strict' --overwrite --region us-east-1" \
+  && ! echo "$pw_rg" | grep -q -- "--value shadow"; then
+  pass "role gate warning restores the snapshotted value, not 'shadow'"
+else
+  fail "role gate warning did not use the snapshot: $pw_rg"
+fi
+MODE_PARAM_NAMES=(); MODE_PARAM_IDS=(); MODE_PARAM_STATUS=(); MODE_PARAM_VALUES=(); MODE_PARAM_MESSAGES=()
+set +e
+pw_none=$(PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_governance_mode_parameters_missing 2>&1 | strip_ansi)
+set -e 2>/dev/null || true
+if echo "$pw_none" | grep -qF -- "--value <value recorded before the deploy> --region us-east-1"; then
+  pass "with no snapshot the warning keeps the placeholder text"
+else
+  fail "no-snapshot text changed: $pw_none"
+fi
+unset FAKE_SNAP_ABSENT
+
+section "snapshot: write_manifest points at the snapshot file only when one was written"
+reset_fakes
+cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+exit 0
+FAKE_AWS_EOF
+chmod +x "$FAKE_BIN/aws"
+for sm_written in true false; do
+  sm_dir="$TMP_DIR/manifest-snap-$sm_written"
+  rm -r -f "$sm_dir"; mkdir -p "$sm_dir"
+  (
+    cd "$sm_dir" || exit 1
+    export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+    export GIT_SHA="abc1234" GIT_BRANCH="b" GIT_DIRTY="clean" DEPLOY_MODE="all" STACK_NAME="" EXPECT_REF="b"
+    MODE_SNAPSHOT_WRITTEN="$sm_written"
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" write_manifest >/dev/null 2>&1
+  )
+done
+if [ "$(json_field "$TMP_DIR/manifest-snap-true/deployment-manifest.json" "d['mode_parameters_snapshot']")" = "deployment-mode-parameters.json" ]; then
+  pass "manifest carries mode_parameters_snapshot when the file was written (and stays valid JSON)"
+else
+  fail "manifest lacks mode_parameters_snapshot: $(cat "$TMP_DIR/manifest-snap-true/deployment-manifest.json" 2>/dev/null)"
+fi
+if [ "$(json_field "$TMP_DIR/manifest-snap-false/deployment-manifest.json" "'mode_parameters_snapshot' in d")" = "False" ]; then
+  pass "manifest has no mode_parameters_snapshot when no file was written"
+else
+  fail "manifest names a snapshot that was not written"
+fi
+MODE_SNAPSHOT_WRITTEN=false
+
+section "snapshot: main flow runs the snapshot after the pepper and before synth, the gate after the diff and before the deletion gate"
+sn_pepper_line=$(grep -n '^ensure_api_key_pepper$' "$DEPLOY_SH" | cut -d: -f1)
+sn_call_line=$(grep -n '^  snapshot_mode_parameters$' "$DEPLOY_SH" | cut -d: -f1)
+sn_synth_line=$(grep -n '^cdk_synth_once$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$sn_pepper_line" ] && [ -n "$sn_call_line" ] && [ -n "$sn_synth_line" ] \
+  && [ "$sn_call_line" -gt "$sn_pepper_line" ] && [ "$sn_call_line" -lt "$sn_synth_line" ]; then
+  pass "snapshot call (line $sn_call_line) sits between ensure_api_key_pepper ($sn_pepper_line) and cdk_synth_once ($sn_synth_line)"
+else
+  fail "snapshot placement wrong: pepper=$sn_pepper_line call=$sn_call_line synth=$sn_synth_line"
+fi
+sn_scope_line=$(grep -n '^if mode_snapshot_in_scope; then$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$sn_scope_line" ] && [ "$sn_scope_line" -lt "$sn_call_line" ]; then
+  pass "the snapshot call is guarded by mode_snapshot_in_scope"
+else
+  fail "snapshot call is not guarded by mode_snapshot_in_scope"
+fi
+sn_diff_line=$(grep -n '^cdk_diff$' "$DEPLOY_SH" | cut -d: -f1)
+sn_gate_line=$(grep -n 'if ! check_mode_parameter_deletions ' "$DEPLOY_SH" | cut -d: -f1)
+sn_del_line=$(grep -n 'if ! deletion_gate ' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$sn_gate_line" ] && [ "$sn_gate_line" -gt "$sn_diff_line" ] && [ "$sn_gate_line" -lt "$sn_del_line" ]; then
+  pass "mode parameter gate (line $sn_gate_line) runs after cdk_diff ($sn_diff_line) and before deletion_gate ($sn_del_line)"
+else
+  fail "mode parameter gate placement wrong: diff=$sn_diff_line gate=$sn_gate_line deletion=$sn_del_line"
+fi
+if grep -q 'check_mode_parameter_deletions "\${CDK_DIFF_OUTPUT:-}" "\$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"' "$DEPLOY_SH" \
+  && ! grep -q 'check_mode_parameter_deletions.*ALLOW_DELETIONS' "$DEPLOY_SH"; then
+  pass "the gate takes --allow-unsnapshotted-mode-parameters, never --allow-deletions"
+else
+  fail "the gate is wired to the wrong override"
+fi
+pp_lines=$(grep -nE '^\s*aws ssm put-parameter' "$DEPLOY_SH" | cut -d: -f1)
+pp_start=$(grep -n '^ensure_api_key_pepper() {$' "$DEPLOY_SH" | cut -d: -f1)
+pp_end=$(grep -n '^MODE_SNAPSHOT_FILE=' "$DEPLOY_SH" | cut -d: -f1)
+if [ "$(echo "$pp_lines" | grep -c .)" -eq 1 ] && [ "$pp_lines" -gt "$pp_start" ] && [ "$pp_lines" -lt "$pp_end" ]; then
+  pass "the only aws ssm put-parameter call is the pepper's (line $pp_lines); the snapshot only prints restore commands"
+else
+  fail "deploy.sh runs put-parameter somewhere else: lines $pp_lines"
+fi
+
+section "flags: --allow-unsnapshotted-mode-parameters and --allow-unbounded-roles are parsed and in print_usage"
+for fl in allow-unsnapshotted-mode-parameters allow-unbounded-roles; do
+  if grep -q -- "--$fl) *[A-Z_]*=true" "$DEPLOY_SH" && print_usage | grep -q -- "--$fl"; then
+    pass "--$fl parsed and listed in print_usage"
+  else
+    fail "--$fl missing from the parser or print_usage"
+  fi
+done
+
+########################################
+# CIT-611: SMOKE_TOOL_ID defaults to the seeder's constant
+########################################
+section "smoke: SMOKE_TOOL_ID is optional and defaults to smoke-echo-tool"
+make_smoke_fakes
+export FAKE_NPM_RC=0
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="staging" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="proj-1" SMOKE_ECHO_WORKFLOW_ID="wf-1"
+  unset SMOKE_TOOL_ID
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+  rc=$?
+  echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+  exit $rc
+)
+smoke_rc=$?
+set -e 2>/dev/null || true
+smoke_status=$(echo "$smoke_out" | sed -n 's/^SMOKE_STATUS_RESULT=//p')
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ] && grep -q "^SMOKE_TOOL_ID=smoke-echo-tool$" "$FAKE_NPM_ENV"; then
+  pass "unset SMOKE_TOOL_ID runs the smoke with smoke-echo-tool"
+else
+  fail "expected the smoke to run with smoke-echo-tool; rc=$smoke_rc status=$smoke_status env=$(cat "$FAKE_NPM_ENV" 2>/dev/null) out=$smoke_out"
+fi
+make_smoke_fakes
+set +e
+(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="staging" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="proj-1" SMOKE_ECHO_WORKFLOW_ID="wf-1" SMOKE_TOOL_ID="custom-tool"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke >/dev/null 2>&1
+)
+set -e 2>/dev/null || true
+if grep -q "^SMOKE_TOOL_ID=custom-tool$" "$FAKE_NPM_ENV"; then
+  pass "an operator-supplied SMOKE_TOOL_ID still wins"
+else
+  fail "SMOKE_TOOL_ID override lost: $(cat "$FAKE_NPM_ENV" 2>/dev/null)"
+fi
+make_smoke_fakes
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="prod" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="" SMOKE_ECHO_WORKFLOW_ID="wf-1"
+  unset SMOKE_TOOL_ID
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+  echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+)
+set -e 2>/dev/null || true
+smoke_plain=$(echo "$smoke_out" | strip_ansi)
+if echo "$smoke_plain" | grep -q "SMOKE_STATUS_RESULT=not_configured" && echo "$smoke_plain" | grep -q "SMOKE_PROJECT_ID" && ! echo "$smoke_plain" | grep -q "SMOKE_TOOL_ID"; then
+  pass "a missing operator fixture still refuses outside dev/test and never lists SMOKE_TOOL_ID"
+else
+  fail "refusal wrong: $smoke_plain"
+fi
+
+########################################
+# CIT-612: permissions boundary preflight before the grant-bearing stacks
+########################################
+# Fake npm: records its args and AWS_PROFILE, appends PREFLIGHT to the order
+# log, prints a BOUNDARY_CHECK line and exits with FAKE_BOUNDARY_RC.
+make_boundary_fake_npm() {
+  reset_fakes
+  cat > "$FAKE_BIN/npm" <<'FAKE_NPM_EOF'
+#!/bin/bash
+echo "npm $*" >> "${FAKE_NPM_LOG:-/dev/null}"
+echo "AWS_PROFILE=${AWS_PROFILE:-}" >> "${FAKE_NPM_LOG:-/dev/null}"
+echo "PREFLIGHT" >> "${FAKE_ORDER_LOG:-/dev/null}"
+case "${FAKE_BOUNDARY_RC:-0}" in
+  0) echo "BOUNDARY_CHECK attached=3 missing=0 conflicts=0 errors=0" ;;
+  1) echo "  would-attach     citadel-ds-d1"; echo "BOUNDARY_CHECK attached=1 missing=1 conflicts=0 errors=0" ;;
+  3) echo "The agent boundary policy does not exist. Deploy the citadel-backend-test stack first"; echo "BOUNDARY_CHECK policies=missing" ;;
+esac
+exit "${FAKE_BOUNDARY_RC:-0}"
+FAKE_NPM_EOF
+  chmod +x "$FAKE_BIN/npm"
+  export FAKE_NPM_LOG="$TMP_DIR/npm-call-log" FAKE_ORDER_LOG="$TMP_DIR/boundary-order-log"
+  rm -f "$FAKE_NPM_LOG" "$FAKE_ORDER_LOG"
+  unset FAKE_BOUNDARY_RC
+}
+
+# Runs deploy_all_stacks with deploy_stack recording into the order log.
+# Sets ba_rc, ba_plain.
+run_all_with_boundary() {
+  set +e
+  ba_out=$(
+    deploy_stack() { echo "$1" >> "$FAKE_ORDER_LOG"; return 0; }
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ENVIRONMENT="test" deploy_all_stacks 2>&1
+  )
+  ba_rc=$?
+  set -e 2>/dev/null || true
+  ba_plain=$(echo "$ba_out" | strip_ansi)
+}
+
+BA_FULL_ORDER="citadel-backend-test citadel-projects-test citadel-registry-test citadel-services-test citadel-gateway-test citadel-governance-test citadel-arbiter-test citadel-telemetry-test citadel-edge-test citadel-frontend-test"
+
+section "boundary preflight: every role bounded -> deploy_stack order unchanged, check runs right after the backend stack"
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=0
+run_all_with_boundary
+ba_stacks=$(grep -v '^PREFLIGHT$' "$FAKE_ORDER_LOG" | tr '\n' ' ' | sed 's/ $//')
+if [ $ba_rc -eq 0 ] && [ "$ba_stacks" = "$BA_FULL_ORDER" ]; then
+  pass "all ten stacks deploy in the CIT-570 order"
+else
+  fail "order changed or run failed; rc=$ba_rc order: $ba_stacks"
+fi
+if [ "$(sed -n '1,2p' "$FAKE_ORDER_LOG" | tr '\n' ' ')" = "citadel-backend-test PREFLIGHT " ] && [ "$(grep -c '^PREFLIGHT$' "$FAKE_ORDER_LOG")" -eq 1 ]; then
+  pass "the preflight runs once, directly after citadel-backend-test and before the rest"
+else
+  fail "preflight position wrong: $(tr '\n' ' ' < "$FAKE_ORDER_LOG")"
+fi
+if grep -qF "npm run --silent boundaries:check --prefix backend -- --environment test --region us-east-1" "$FAKE_NPM_LOG"; then
+  pass "runs npm run --silent boundaries:check --prefix backend -- --environment <env> --region <region>"
+else
+  fail "wrong npm invocation: $(cat "$FAKE_NPM_LOG" 2>/dev/null)"
+fi
+
+section "boundary preflight: a role without its boundary -> gateway and arbiter not attempted, rc!=0, attach command printed"
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=1
+run_all_with_boundary
+if [ $ba_rc -ne 0 ] && ! grep -q 'citadel-gateway-test\|citadel-arbiter-test' "$FAKE_ORDER_LOG"; then
+  pass "gateway and arbiter are not attempted and the run fails (rc=$ba_rc)"
+else
+  fail "gateway/arbiter attempted or rc=0; rc=$ba_rc order: $(tr '\n' ' ' < "$FAKE_ORDER_LOG")"
+fi
+if grep -q 'citadel-projects-test' "$FAKE_ORDER_LOG" && grep -q 'citadel-registry-test' "$FAKE_ORDER_LOG" \
+  && grep -q 'citadel-services-test' "$FAKE_ORDER_LOG" && grep -q 'citadel-governance-test' "$FAKE_ORDER_LOG"; then
+  pass "stacks that mint no roles still deploy"
+else
+  fail "non-grant stacks skipped: $(tr '\n' ' ' < "$FAKE_ORDER_LOG")"
+fi
+if ! grep -q 'citadel-telemetry-test\|citadel-edge-test\|citadel-frontend-test' "$FAKE_ORDER_LOG"; then
+  pass "telemetry, edge and frontend are skipped with the arbiter"
+else
+  fail "dependents of the arbiter deployed: $(tr '\n' ' ' < "$FAKE_ORDER_LOG")"
+fi
+if echo "$ba_plain" | grep -q "attach-permissions-boundaries.ts --environment test --region us-east-1 --dry-run" \
+  && echo "$ba_plain" | grep -q "attach-permissions-boundaries.ts --environment test --region us-east-1 --apply" \
+  && echo "$ba_plain" | grep -q -- "--allow-unbounded-roles"; then
+  pass "the message prints the attach command (dry run, then apply) and the override flag"
+else
+  fail "attach command missing: $ba_plain"
+fi
+
+section "boundary preflight: exit 3 (first rollout) -> refused with the rollout hint"
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=3
+run_all_with_boundary
+if [ $ba_rc -ne 0 ] && ! grep -q 'citadel-gateway-test\|citadel-arbiter-test' "$FAKE_ORDER_LOG" \
+  && echo "$ba_plain" | grep -q "./deploy.sh citadel-backend-test" && echo "$ba_plain" | grep -qi "do not exist yet"; then
+  pass "exit 3 refuses gateway and arbiter and says to deploy the backend stack first"
+else
+  fail "exit 3 handling wrong; rc=$ba_rc out=$ba_plain"
+fi
+
+section "boundary preflight: --allow-unbounded-roles warns and proceeds"
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=1
+ALLOW_UNBOUNDED_ROLES=true
+run_all_with_boundary
+ALLOW_UNBOUNDED_ROLES=false
+ba_stacks=$(grep -v '^PREFLIGHT$' "$FAKE_ORDER_LOG" | tr '\n' ' ' | sed 's/ $//')
+if [ $ba_rc -eq 0 ] && [ "$ba_stacks" = "$BA_FULL_ORDER" ] && echo "$ba_plain" | grep -q "allow-unbounded-roles supplied"; then
+  pass "the override deploys every stack in order and warns"
+else
+  fail "override did not proceed; rc=$ba_rc order: $ba_stacks out=$ba_plain"
+fi
+
+section "boundary preflight: npm absent or failing fails closed"
+make_boundary_fake_npm
+NONPM_BIN="$TMP_DIR/nonpm-bin"
+rm -r -f "$NONPM_BIN"; mkdir -p "$NONPM_BIN"
+ln -s "$(command -v tee)" "$NONPM_BIN/tee"
+set +e
+np_out=$(
+  deploy_stack() { echo "$1" >> "$FAKE_ORDER_LOG"; return 0; }
+  PATH="$NONPM_BIN" DEPLOY_LOG="$TMP_DIR/deploy.log" ENVIRONMENT="test" deploy_all_stacks 2>&1
+)
+np_rc=$?
+set -e 2>/dev/null || true
+if [ $np_rc -ne 0 ] && ! grep -q 'citadel-gateway-test\|citadel-arbiter-test' "$FAKE_ORDER_LOG" \
+  && echo "$np_out" | strip_ansi | grep -q "npm is not available"; then
+  pass "no npm: gateway and arbiter refused, the reason is named"
+else
+  fail "npm absent did not fail closed; rc=$np_rc out=$np_out order: $(tr '\n' ' ' < "$FAKE_ORDER_LOG")"
+fi
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=2
+run_all_with_boundary
+if [ $ba_rc -ne 0 ] && ! grep -q 'citadel-gateway-test\|citadel-arbiter-test' "$FAKE_ORDER_LOG" && echo "$ba_plain" | grep -q "exit 2"; then
+  pass "an unexpected exit from boundaries:check refuses too (fail closed)"
+else
+  fail "unexpected exit did not fail closed; rc=$ba_rc out=$ba_plain"
+fi
+
+section "boundary preflight: a failed backend stack skips the preflight; the profile is passed to the script"
+make_boundary_fake_npm
+export FAKE_BOUNDARY_RC=0
+set +e
+(
+  deploy_stack() { echo "$1" >> "$FAKE_ORDER_LOG"; [ "$1" = "citadel-backend-test" ] && return 1; return 0; }
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ENVIRONMENT="test" deploy_all_stacks >/dev/null 2>&1
+)
+set -e 2>/dev/null || true
+if ! grep -q '^PREFLIGHT$' "$FAKE_ORDER_LOG"; then
+  pass "no preflight after a failed backend deploy"
+else
+  fail "preflight ran after a backend failure"
+fi
+make_boundary_fake_npm
+set +e
+(
+  AWS_PROFILE="citadel-test"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ENVIRONMENT="test" preflight_minted_role_boundaries >/dev/null 2>&1
+)
+set -e 2>/dev/null || true
+if grep -q "^AWS_PROFILE=citadel-test$" "$FAKE_NPM_LOG"; then
+  pass "AWS_PROFILE reaches the boundaries:check process"
+else
+  fail "profile not passed: $(cat "$FAKE_NPM_LOG" 2>/dev/null)"
+fi
+
+section "boundary preflight: single-stack deploys of arbiter and gateway are gated, other stacks are not"
+sg_result=""
+for sg_stack in citadel-arbiter-test citadel-gateway-test citadel-backend-test citadel-services-test; do
+  make_boundary_fake_npm
+  export FAKE_BOUNDARY_RC=1
+  set +e
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ENVIRONMENT="test" gate_single_stack_boundaries "$sg_stack" >/dev/null 2>&1
+  sg_rc=$?
+  set -e 2>/dev/null || true
+  sg_runs=0
+  [ -f "$FAKE_ORDER_LOG" ] && sg_runs=$(grep -c '^PREFLIGHT$' "$FAKE_ORDER_LOG")
+  sg_result="$sg_result $sg_stack=$sg_rc/$sg_runs"
+done
+if [ "$sg_result" = " citadel-arbiter-test=1/1 citadel-gateway-test=1/1 citadel-backend-test=0/0 citadel-services-test=0/0" ]; then
+  pass "arbiter and gateway refuse (rc=1) after running the check; backend and services skip it"
+else
+  fail "single-stack gating wrong:$sg_result"
+fi
+
+section "boundary preflight: --backend-only and single-stack main flow call the check before the grant-bearing stacks"
+bo_backend_line=$(grep -n '^    deploy_stack "citadel-backend-\$ENVIRONMENT"$' "$DEPLOY_SH" | head -1 | cut -d: -f1)
+bo_pre_line=$(grep -n '^    preflight_minted_role_boundaries || BOUNDARIES_OK=false$' "$DEPLOY_SH" | cut -d: -f1)
+bo_gateway_line=$(grep -n '^      deploy_stack "citadel-gateway-\$ENVIRONMENT"$' "$DEPLOY_SH" | cut -d: -f1)
+bo_arbiter_line=$(grep -n '^      deploy_stack "citadel-arbiter-\$ENVIRONMENT"$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$bo_backend_line" ] && [ -n "$bo_pre_line" ] && [ -n "$bo_gateway_line" ] && [ -n "$bo_arbiter_line" ] \
+  && [ "$bo_backend_line" -lt "$bo_pre_line" ] && [ "$bo_pre_line" -lt "$bo_gateway_line" ] && [ "$bo_gateway_line" -lt "$bo_arbiter_line" ]; then
+  pass "backend mode: backend ($bo_backend_line) < preflight ($bo_pre_line) < gateway ($bo_gateway_line) < arbiter ($bo_arbiter_line)"
+else
+  fail "backend branch order wrong: backend=$bo_backend_line preflight=$bo_pre_line gateway=$bo_gateway_line arbiter=$bo_arbiter_line"
+fi
+bo_gate_line=$(grep -n 'gate_single_stack_boundaries "\$STACK_NAME"' "$DEPLOY_SH" | cut -d: -f1)
+bo_single_line=$(grep -n '^    deploy_stack "\$STACK_NAME" "true"$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$bo_gate_line" ] && [ -n "$bo_single_line" ] && [ "$bo_gate_line" -lt "$bo_single_line" ]; then
+  pass "single mode: the gate (line $bo_gate_line) runs before the deploy (line $bo_single_line)"
+else
+  fail "single branch order wrong: gate=$bo_gate_line deploy=$bo_single_line"
+fi
+
+########################################
+# CIT-616: CDK bootstrap preflight in the home and edge regions
+########################################
+# Fake aws: ssm get-parameter keyed on --region. FAKE_BS_MISSING / FAKE_BS_DENIED
+# / FAKE_BS_EXPIRED hold space-separated regions that answer ParameterNotFound /
+# AccessDenied / ExpiredToken; every other region answers version 28.
+make_bootstrap_fake_aws() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "ssm" ] && [ "$2" = "get-parameter" ]; then
+  name=""; region=""
+  while [ $# -gt 0 ]; do
+    case "$1" in --name) name="$2"; shift ;; --region) region="$2"; shift ;; esac
+    shift
+  done
+  for r in ${FAKE_BS_MISSING:-}; do
+    [ "$r" = "$region" ] && { echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: Parameter $name not found." >&2; exit 254; }
+  done
+  for r in ${FAKE_BS_DENIED:-}; do
+    [ "$r" = "$region" ] && { echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User is not authorized to perform: ssm:GetParameter" >&2; exit 254; }
+  done
+  for r in ${FAKE_BS_EXPIRED:-}; do
+    [ "$r" = "$region" ] && { echo "An error occurred (ExpiredTokenException) when calling the GetParameter operation: The security token included in the request is expired" >&2; exit 255; }
+  done
+  echo "28"
+  exit 0
+fi
+exit 1
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log"
+  rm -f "$FAKE_AWS_LOG"
+  unset FAKE_BS_MISSING FAKE_BS_DENIED FAKE_BS_EXPIRED
+}
+
+# Runs check_cdk_bootstrap_regions in a subshell (it exits on failure).
+# $1 mode, $2 stack name, $3 home region. Sets bs_rc and bs_plain.
+run_bootstrap_check() {
+  set +e
+  bs_out=$(
+    export CDK_DEFAULT_REGION="$3" DEPLOY_MODE="$1" STACK_NAME="$2" ENVIRONMENT="test" CDK_DEFAULT_ACCOUNT="123456789012"
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" check_cdk_bootstrap_regions 2>&1
+  )
+  bs_rc=$?
+  set -e 2>/dev/null || true
+  bs_plain=$(echo "$bs_out" | strip_ansi)
+}
+
+section "bootstrap preflight: both regions bootstrapped -> rc 0, version logged, both regions probed"
+make_bootstrap_fake_aws
+run_bootstrap_check all "" eu-west-1
+if [ $bs_rc -eq 0 ] \
+  && grep -q -- "ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --region eu-west-1" "$FAKE_AWS_LOG" \
+  && grep -q -- "ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --region us-east-1" "$FAKE_AWS_LOG" \
+  && echo "$bs_plain" | grep -q "version 28"; then
+  pass "home region and us-east-1 probed via /cdk-bootstrap/hnb659fds/version, version logged"
+else
+  fail "expected rc=0 and two probes; rc=$bs_rc calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null) out: $bs_plain"
+fi
+
+section "bootstrap preflight: edge region not bootstrapped -> rc!=0 with the exact cdk bootstrap command"
+make_bootstrap_fake_aws
+export FAKE_BS_MISSING="us-east-1"
+run_bootstrap_check all "" eu-west-1
+if [ $bs_rc -ne 0 ] && echo "$bs_plain" | grep -qF "npx cdk bootstrap aws://123456789012/us-east-1" && echo "$bs_plain" | grep -q "not bootstrapped in us-east-1"; then
+  pass "us-east-1 missing: refused, prints npx cdk bootstrap aws://123456789012/us-east-1"
+else
+  fail "expected a refusal naming the bootstrap command; rc=$bs_rc out=$bs_plain"
+fi
+
+section "bootstrap preflight: home region not bootstrapped -> refused before the edge region is probed"
+make_bootstrap_fake_aws
+export FAKE_BS_MISSING="eu-west-1"
+run_bootstrap_check all "" eu-west-1
+if [ $bs_rc -ne 0 ] && echo "$bs_plain" | grep -qF "npx cdk bootstrap aws://123456789012/eu-west-1" && ! grep -q -- "--region us-east-1" "$FAKE_AWS_LOG"; then
+  pass "home region missing: refused with its own command; the edge region is not probed"
+else
+  fail "home region handling wrong; rc=$bs_rc calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null) out: $bs_plain"
+fi
+
+section "bootstrap preflight: AccessDenied and expired credentials fail closed and name the cause"
+make_bootstrap_fake_aws
+export FAKE_BS_DENIED="us-east-1"
+run_bootstrap_check all "" eu-west-1
+if [ $bs_rc -ne 0 ] && echo "$bs_plain" | grep -q "AccessDenied" && ! echo "$bs_plain" | grep -q "npx cdk bootstrap"; then
+  pass "AccessDenied: aborts naming the missing ssm:GetParameter, no bootstrap command suggested"
+else
+  fail "AccessDenied did not fail closed; rc=$bs_rc out=$bs_plain"
+fi
+make_bootstrap_fake_aws
+export FAKE_BS_EXPIRED="eu-west-1"
+run_bootstrap_check all "" eu-west-1
+if [ $bs_rc -ne 0 ] && echo "$bs_plain" | grep -qi "credentials" && ! echo "$bs_plain" | grep -q "npx cdk bootstrap"; then
+  pass "expired credentials: aborts naming credentials"
+else
+  fail "expired credentials did not fail closed; rc=$bs_rc out=$bs_plain"
+fi
+
+section "bootstrap preflight: --profile is carried into both probes and the printed command"
+make_bootstrap_fake_aws
+export FAKE_BS_MISSING="us-east-1"
+AWS_PROFILE="citadel-test"
+run_bootstrap_check all "" eu-west-1
+unset AWS_PROFILE
+if [ "$(grep -c -- "--profile citadel-test" "$FAKE_AWS_LOG")" -eq 2 ] && echo "$bs_plain" | grep -qF "npx cdk bootstrap aws://123456789012/us-east-1 --profile citadel-test"; then
+  pass "profile on both reads and in the cdk bootstrap command"
+else
+  fail "profile not carried; calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null) out: $bs_plain"
+fi
+
+section "bootstrap preflight: a custom qualifier in backend/cdk.json is honoured; an invalid one is refused"
+make_bootstrap_fake_aws
+BS_CDK_JSON="$TMP_DIR/bs-cdk.json"
+echo '{"context": {"@aws-cdk/core:bootstrapQualifier": "abc123xyz"}}' > "$BS_CDK_JSON"
+CDK_JSON_PATH="$BS_CDK_JSON" run_bootstrap_check backend "" eu-west-1
+if [ $bs_rc -eq 0 ] && grep -q -- "--name /cdk-bootstrap/abc123xyz/version" "$FAKE_AWS_LOG" && ! grep -q "hnb659fds" "$FAKE_AWS_LOG"; then
+  pass "qualifier read from cdk.json"
+else
+  fail "qualifier not honoured; rc=$bs_rc calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null)"
+fi
+make_bootstrap_fake_aws
+echo '{"context": {"@aws-cdk/core:bootstrapQualifier": "bad/qualifier"}}' > "$BS_CDK_JSON"
+CDK_JSON_PATH="$BS_CDK_JSON" run_bootstrap_check backend "" eu-west-1
+if [ $bs_rc -ne 0 ] && echo "$bs_plain" | grep -q "invalid @aws-cdk/core:bootstrapQualifier" && [ ! -s "$FAKE_AWS_LOG" ]; then
+  pass "an invalid qualifier is refused before any aws call"
+else
+  fail "invalid qualifier accepted; rc=$bs_rc out=$bs_plain"
+fi
+make_bootstrap_fake_aws
+CDK_JSON_PATH="$TMP_DIR/does-not-exist.json" run_bootstrap_check backend "" eu-west-1
+if [ $bs_rc -eq 0 ] && grep -q -- "--name /cdk-bootstrap/hnb659fds/version" "$FAKE_AWS_LOG"; then
+  pass "no cdk.json (or no qualifier) falls back to hnb659fds"
+else
+  fail "default qualifier not used; rc=$bs_rc calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null)"
+fi
+REAL_QUALIFIER=$(cdk_bootstrap_qualifier)
+if [ "$REAL_QUALIFIER" = "hnb659fds" ]; then
+  pass "the repo's backend/cdk.json sets no qualifier today, so the default applies"
+else
+  fail "backend/cdk.json now sets qualifier '$REAL_QUALIFIER'; docs/DEPLOYMENT.md must say so"
+fi
+
+section "bootstrap preflight: the edge region is probed only when the edge stack is in scope"
+bs_calls=""
+for bs_case in "all:" "backend:" "frontend:" "single:citadel-backend-test" "single:citadel-edge-test" "single:citadel-frontend-test" "single:citadel-arbiter-test"; do
+  make_bootstrap_fake_aws
+  run_bootstrap_check "${bs_case%%:*}" "${bs_case#*:}" eu-west-1
+  bs_calls="$bs_calls $bs_case=$(grep -c . "$FAKE_AWS_LOG")"
+done
+if [ "$bs_calls" = " all:=2 backend:=1 frontend:=2 single:citadel-backend-test=1 single:citadel-edge-test=2 single:citadel-frontend-test=2 single:citadel-arbiter-test=1" ]; then
+  pass "all/frontend/single edge or frontend probe both regions; backend and other single stacks probe only the home region"
+else
+  fail "unexpected probe counts:$bs_calls"
+fi
+make_bootstrap_fake_aws
+run_bootstrap_check all "" us-east-1
+if [ $bs_rc -eq 0 ] && [ "$(grep -c . "$FAKE_AWS_LOG")" -eq 1 ]; then
+  pass "a home region of us-east-1 is probed once"
+else
+  fail "duplicate probe for us-east-1; calls: $(cat "$FAKE_AWS_LOG" 2>/dev/null)"
+fi
+
+section "bootstrap preflight: main flow calls it after the container runtime check, before the builds, and under --dry-run"
+bs_docker_line=$(grep -n 'ok "Container runtime: \$DOCKER_CMD"' "$DEPLOY_SH" | cut -d: -f1)
+bs_call_line=$(grep -n '^check_cdk_bootstrap_regions$' "$DEPLOY_SH" | cut -d: -f1)
+bs_fe_line=$(grep -n '^  build_frontend$' "$DEPLOY_SH" | cut -d: -f1)
+bs_be_line=$(grep -n '^  build_backend$' "$DEPLOY_SH" | cut -d: -f1)
+bs_dry_line=$(grep -n '^if \[ "\$DRY_RUN" = true \]; then$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$bs_docker_line" ] && [ -n "$bs_call_line" ] && [ -n "$bs_fe_line" ] && [ -n "$bs_be_line" ] \
+  && [ "$bs_call_line" -gt "$bs_docker_line" ] && [ "$bs_call_line" -lt "$bs_fe_line" ] && [ "$bs_call_line" -lt "$bs_be_line" ]; then
+  pass "check (line $bs_call_line) is after the docker block ($bs_docker_line) and before build_frontend ($bs_fe_line) and build_backend ($bs_be_line)"
+else
+  fail "bootstrap check placement wrong: docker=$bs_docker_line call=$bs_call_line fe=$bs_fe_line be=$bs_be_line"
+fi
+if [ -n "$bs_dry_line" ] && [ "$bs_call_line" -lt "$bs_dry_line" ]; then
+  pass "the check precedes the --dry-run exit, so a dry run runs it too"
+else
+  fail "bootstrap check is not before the dry-run exit: call=$bs_call_line dry=$bs_dry_line"
 fi
 
 # Summary
