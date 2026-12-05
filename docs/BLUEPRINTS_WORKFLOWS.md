@@ -413,7 +413,7 @@ The cap applies both when a node fails and when the watchdog re-dispatches a sta
 
 **The delay is applied.** `handle_node_failure` (`arbiter/stepRunner/executor.py`) increments `retryCount`, resets the node to `pending`, records `nodeResults.<node>.retryNotBefore` (now plus the delay), publishes `workflow.node.retrying` with the computed `backoff`, and re-dispatches the node at once through `schedule_frontier`, with the input of its first dispatch (the execution input for a root node, otherwise the output of the predecessor that completed last), rebuilt from the execution row. The watchdog's lost-event re-drive does not do this and dispatches with an empty input. The worker-queue message carries the delay as its SQS `DelaySeconds` (rounded up to whole seconds), so the agent starts after the delay and nothing sleeps in a Lambda. The message's `dispatchedAt` is the end of the delay, so the queue-wait metric does not count the deliberate wait. While `retryNotBefore` is in the future, `schedule_frontier` and the watchdog leave the node alone, so another node completing or a sweep cannot start the retry early. If the re-dispatch itself fails, the failure is logged, the node stays `pending`, and the watchdog (`arbiter/stepRunner/timeout_watchdog.py`, every 5 minutes) re-drives it once `retryNotBefore` has passed. A retry that is blocked by the failure taxonomy (a settled policy denial never retries, `arbiter/common/failure_taxonomy.py`) fails the node at once.
 
-The re-dispatch carries an empty input, the same as a watchdog re-drive.
+The retry re-dispatch carries the input of the first dispatch. Only the watchdog re-drive dispatches with an empty input.
 
 ### Execution Idempotency
 
