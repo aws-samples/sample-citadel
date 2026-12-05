@@ -727,6 +727,12 @@ export class ArbiterStack extends cdk.Stack {
         // process.env.APPROVAL_GATE_ENABLED → CDK context
         // `approvalGateEnabled` → 'false'. Validated at synth time above.
         APPROVAL_GATE_ENABLED: resolvedApprovalGateEnabled,
+        // CIT-032: a parked ESCALATE request expires this many seconds after
+        // it was requested (clamped to 6 days in the supervisor so it ends
+        // before the 7-day tracking row does). Same value, same precedence
+        // as the supervisor watchdog's fallback below, so the request's
+        // expiresAt and the watchdog's window agree.
+        APPROVAL_TIMEOUT_SECONDS: resolvedApprovalTimeoutSeconds,
       },
       initialPolicy: [
         new PolicyStatement({
@@ -848,6 +854,29 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
     completionRule.addTarget(
+      new targets.LambdaFunction(supervisorLambda, {
+        retryAttempts: 2,
+        maxEventAge: cdk.Duration.hours(2),
+      }),
+    );
+
+    // CIT-032: a human decision for a supervisor orchestration parked on an
+    // ESCALATE decision. The execution resolver validates the caller and emits
+    // `orchestration.resume.requested`; the supervisor re-verifies it against
+    // the orchestration row and applies it. Its own rule rather than the step
+    // runner's StepRunnerResumeRule: that rule matches on detail-type alone and
+    // targets the step runner, so reusing or widening it would hand the
+    // decision to the wrong engine. Source is pinned too (the resolver's
+    // emitEvent uses `citadel.workflows`), so a lookalike detail-type from
+    // another source never reaches the supervisor.
+    const supervisorResumeRule = new events.Rule(this, "SupervisorResumeRule", {
+      eventBus: props.agentEventBus,
+      eventPattern: {
+        source: ["citadel.workflows"],
+        detailType: ["orchestration.resume.requested"],
+      },
+    });
+    supervisorResumeRule.addTarget(
       new targets.LambdaFunction(supervisorLambda, {
         retryAttempts: 2,
         maxEventAge: cdk.Duration.hours(2),
@@ -3846,6 +3875,23 @@ export class ArbiterStack extends cdk.Stack {
       governanceLedgerTable.tableName,
     );
     supervisorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [governanceLedgerTable.tableArn],
+      }),
+    );
+    // CIT-032: the supervisor watchdog writes the deny finding of an expired
+    // supervisor escalation request (one write-once row per held call). Same
+    // shape as the supervisor's grant above: the env var and PutItem on the
+    // single ledger table ARN, nothing else. Added here, where the ledger
+    // table exists, rather than with the watchdog function, which is defined
+    // earlier in the constructor.
+    supervisorWatchdogFunction.addEnvironment(
+      "GOVERNANCE_LEDGER_TABLE",
+      governanceLedgerTable.tableName,
+    );
+    supervisorWatchdogFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:PutItem"],

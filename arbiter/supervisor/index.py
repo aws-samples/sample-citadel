@@ -2,9 +2,11 @@ if __name__ == "__main__":
     from dotenv import load_dotenv
     load_dotenv()
 
+import hmac
 import json
 import logging
 import sys
+from datetime import datetime, timezone
 from typing import Any
 import boto3
 from botocore.exceptions import ClientError
@@ -94,7 +96,18 @@ from common.usage import build_usage_record, extract_converse_usage, extract_req
 # arbiter/stepRunner/ — stepRunner is excluded from the supervisor Lambda
 # asset (backend/lib/arbiter-stack.ts assetExcludes), so no sys.path hack
 # is needed; it resolves the same way as common.region/common.usage above.
-from common.approval_requests import build_approval_request
+from common.approval_requests import (
+    ORCHESTRATION_SCOPE,
+    ORCHESTRATION_SENTINEL,
+    SYSTEM_TIMEOUT_DECIDER,
+    append_escalation_call,
+    build_escalation_call,
+    build_orchestration_escalation_request,
+    canonical_input_hash,
+    clamp_wait_seconds,
+    escalation_decision_finding_id,
+    sanitize_escalation_calls,
+)
 from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS
 from common.metrics_constants import (
     METRIC_NAMESPACE,
@@ -110,6 +123,16 @@ from common.metrics_constants import (
     METRIC_APPROVAL_DISPATCH_EVALUATED,
     METRIC_APPROVAL_DISPATCH_WOULD_BLOCK,
     METRIC_APPROVAL_DISPATCH_REFUSED,
+    ARBITER_METRIC_NAMESPACE,
+    UNIT_SECONDS,
+    DIMENSION_DECISION,
+    DIMENSION_REASON,
+    METRIC_SUPERVISOR_APPROVAL_PARKED,
+    METRIC_SUPERVISOR_APPROVAL_DECIDED,
+    METRIC_SUPERVISOR_APPROVAL_WAIT_SECONDS,
+    METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
+    METRIC_SUPERVISOR_APPROVAL_LATE_DECISION,
+    METRIC_SUPERVISOR_APPROVAL_CONFLICT,
 )
 
 # Tracing foundation (architect task 5459301e-1e7b-4bfd-bccb-b106aba2748c):
@@ -1370,60 +1393,94 @@ def governed_process_agent_call(
         # ESCALATE or HALT — SNS notification (kept in all paths).
         _route_escalation(finding)
 
-        # CIT-030 insertion point 2: when APPROVAL_GATE_ENABLED is on and
-        # the decision is ESCALATE, park the orchestration as
-        # awaiting_approval instead of terminating. Resume of a parked
-        # supervisor orchestration is OUT OF SCOPE here — that is CIT-032
-        # (routing/resume for conversational dispatch). The existing SNS
-        # notification above stays in place regardless of the gate.
+        # CIT-030 insertion point 2 / CIT-032: when APPROVAL_GATE_ENABLED is on
+        # and the decision is ESCALATE, park the orchestration as
+        # awaiting_approval instead of terminating. The wait record lives on
+        # the orchestration row (scope 'orchestration'); a human decision comes
+        # back as an orchestration.resume.requested event and is applied by
+        # resume_escalated_orchestration(); the supervisor watchdog expires an
+        # undecided request. The SNS notification above stays in place
+        # regardless of the gate.
         approval_gate_on = (
             os.environ.get('APPROVAL_GATE_ENABLED', '') == 'true'
             and decision == ArbitrationDecision.ESCALATE
         )
         if approval_gate_on:
-            # Mark the orchestration row awaiting_approval (additive attrs).
-            orchestration['status'] = 'awaiting_approval'
-            orchestration['approvalRequest'] = build_approval_request(
-                request_type='escalation',
+            escalated_call = build_escalation_call(
+                tool_use_id=agent_use_id,
+                agent=agent_name,
+                tool_input=agent_input,
+                finding_id=finding.finding_id,
                 reason=finding.reason,
-                requested_by=requesting_agent_id,
-                metadata={
-                    'finding_id': finding.finding_id,
-                    'target_agent': agent_name,
-                    'workflow_id': workflow_id,
-                },
             )
+            open_request = orchestration.get('approvalRequest')
+            first_park = not (
+                orchestration.get('status') == 'awaiting_approval'
+                and isinstance(open_request, dict)
+                and open_request.get('scope') == ORCHESTRATION_SCOPE
+                and open_request.get('decision') is None
+            )
+            if first_park:
+                # One request per turn holds every escalated call; one decision
+                # covers them all (CIT-031's rule for held tool calls).
+                orchestration['status'] = 'awaiting_approval'
+                orchestration['approvalRequest'] = build_orchestration_escalation_request(
+                    calls=[escalated_call],
+                    requested_by=requesting_agent_id,
+                    wait_seconds=clamp_wait_seconds(
+                        os.environ.get('APPROVAL_TIMEOUT_SECONDS')
+                    ),
+                    org_id=dispatch_org_id,
+                    app_id=app_id,
+                )
+            elif not append_escalation_call(open_request, escalated_call):
+                # The request is full. Fail closed: this call is refused, not
+                # dispatched and not left without an answer.
+                return {
+                    'denied': True,
+                    'finding_id': finding.finding_id,
+                    'reason': 'escalation_capacity_exceeded',
+                }
             save_orchestration(orchestration)
 
-            # Emit execution.paused event (mirrors stepRunner/executor.py's
-            # pattern: detail carries executionId/workflowId + requestType).
-            if EVENT_BUS_NAME:
-                try:
-                    events_client.put_events(
-                        Entries=[{
-                            'Source': SUPERVISOR_RESPONSE_SOURCE,
-                            'DetailType': 'execution.paused',
-                            'Detail': json.dumps({
-                                'orchestrationId': workflow_id,
-                                'requestType': 'escalation',
-                                'findingId': finding.finding_id,
-                                'reason': finding.reason,
-                            }, default=str),
-                            'EventBusName': EVENT_BUS_NAME,
-                        }],
-                    )
-                except Exception as exc:
-                    logger.error(
-                        'execution.paused event emit failed for %s: %s',
-                        workflow_id, exc,
-                    )
+            if first_park:
+                _emit_supervisor_approval_metric(METRIC_SUPERVISOR_APPROVAL_PARKED)
+                # Emit execution.paused event (mirrors stepRunner/executor.py's
+                # pattern: detail carries the id + requestType). orgId is
+                # additive: every supervisor emission carries the tenant.
+                if EVENT_BUS_NAME:
+                    paused_detail = {
+                        'orchestrationId': workflow_id,
+                        'requestType': 'escalation',
+                        'findingId': finding.finding_id,
+                        'reason': finding.reason,
+                        'expiresAt': orchestration['approvalRequest'].get('expiresAt'),
+                    }
+                    if dispatch_org_id:
+                        paused_detail['orgId'] = dispatch_org_id
+                    if orchestration.get('runId'):
+                        paused_detail['runId'] = orchestration['runId']
+                    try:
+                        events_client.put_events(
+                            Entries=[{
+                                'Source': SUPERVISOR_RESPONSE_SOURCE,
+                                'DetailType': 'execution.paused',
+                                'Detail': json.dumps(paused_detail, default=str),
+                                'EventBusName': EVENT_BUS_NAME,
+                            }],
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            'execution.paused event emit failed for %s: %s',
+                            workflow_id, exc,
+                        )
 
-            # Write the governance finding (already written at step 5
-            # above — this is the same finding, no duplicate write needed).
-
+            # The escalation finding was already written at step 5 above.
             return {
                 'escalated': True,
+                'awaiting': True,
                 'finding_id': finding.finding_id,
+                'tool_use_id': agent_use_id,
                 'reason': 'awaiting_approval:escalation',
             }
 
@@ -1586,18 +1643,29 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
 
 
 def _denial_from_result(result, agent_name, tool_use_id):
-    """Normalise a governed_process_agent_call denial into a record.
+    """Normalise a governed_process_agent_call refusal into a record.
 
-    Returns None when ``result`` is not a denial. ``findingId`` is omitted
-    (not None) when the refusal carried no ledger finding (governance
-    package unavailable, release / approval refusals).
+    Returns None when ``result`` is not a refusal. A refusal is a denial
+    (``denied``) or a terminal escalation (``escalated`` without ``awaiting``:
+    a halt decision, or an ESCALATE with the approval gate off), which nobody
+    can decide and which must not be counted as dispatched. An ``awaiting``
+    escalation is not a refusal: the call is parked and waits for a human
+    (CIT-032). ``findingId`` is omitted (not None) when the refusal carried no
+    ledger finding (governance package unavailable, release / approval
+    refusals).
     """
-    if not isinstance(result, dict) or not result.get('denied'):
+    if not isinstance(result, dict):
+        return None
+    if result.get('denied'):
+        reason = result.get('reason') or 'denied'
+    elif result.get('escalated') and not result.get('awaiting'):
+        reason = result.get('reason') or 'escalated'
+    else:
         return None
     denial = {
         'toolUseId': tool_use_id,
         'agent': agent_name,
-        'reason': result.get('reason') or 'denied',
+        'reason': reason,
     }
     if result.get('finding_id'):
         denial['findingId'] = result['finding_id']
@@ -1736,6 +1804,8 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
                 denials.append(denial)
                 _emit_denial_feedback(orchestration, denial)
             else:
+                # A parked (awaiting) call is tracked, so the round cannot close
+                # until a human decides, but nothing was sent for it.
                 agent_ids.append(agent_name)
         elif 'text' in content:
             text_response = content['text']
@@ -2155,6 +2225,579 @@ def send_response(message, callback=None, org_id=None, *, status=None, error=Non
         print(f"Unknown callback type: {callback_type}")
 
 
+# ---------------------------------------------------------------------------
+# Escalation wait: decision and resume (CIT-032)
+#
+# An orchestration parked on an ESCALATE decision carries one approval request
+# (scope 'orchestration') on its row. The resolver validates a human decision
+# and emits orchestration.resume.requested; this module applies it:
+#
+#   verify  -> the row is the authority (org, token, held inputs), then
+#   record  -> one write-once ledger finding per held call, then
+#   fence   -> one conditional UpdateItem decides the request, then
+#   act     -> approve: send each held call once; deny: answer the model.
+#
+# Fail closed at every step: a decision that cannot be verified, recorded or
+# dispatched runs nothing. Approval is claim-then-send, at most once: a held
+# call is one a human had to authorise, so a duplicate side effect is worse
+# than a lost dispatch (the stall sweep ends a claimed-but-unsent round).
+# The supervisor watchdog owns expiry; it never resumes anything.
+# ---------------------------------------------------------------------------
+
+ORCHESTRATION_RESUME_DETAIL_TYPE = 'orchestration.resume.requested'
+ORCHESTRATION_RESUME_SOURCE = 'citadel.workflows'
+_RESUME_DECISIONS = ('approved', 'denied')
+_MAX_DECIDED_BY_CHARS = 256
+_MAX_DECISION_REASON_CHARS = 200
+_MAX_FINDING_REASON_CHARS = 500
+
+
+class ResumeRetryable(Exception):
+    """A decision that could not be applied yet and has had no effect.
+
+    ``handler()`` releases the event's dedupe claim and re-raises, so the same
+    event id is delivered again instead of being skipped as a duplicate.
+    """
+
+
+def _emit_supervisor_approval_metric(
+    metric_name, value=1.0, unit=UNIT_COUNT, dimensions=None,
+):
+    """Best-effort CloudWatch metric of the escalation wait family.
+
+    Namespace Citadel/Arbiter, which both the supervisor and the supervisor
+    watchdog may write. Dimensions are low-cardinality (a decision or a
+    failure reason), never an orchestration id. Never raises.
+    """
+    try:
+        datum = {'MetricName': metric_name, 'Value': value, 'Unit': unit}
+        if dimensions:
+            datum['Dimensions'] = [
+                {'Name': k, 'Value': v} for k, v in dimensions.items()
+            ]
+        _get_cloudwatch().put_metric_data(
+            Namespace=ARBITER_METRIC_NAMESPACE, MetricData=[datum],
+        )
+    except Exception as exc:  # noqa: BLE001 — telemetry must never raise
+        logger.warning('supervisor approval metric %s emit failed: %s', metric_name, exc)
+
+
+def _load_orchestration_consistent(orchestration_id):
+    """Strongly consistent read of an orchestration row, or None when absent."""
+    table = dynamodb.Table(ORCHESTRATION_TABLE)
+    return table.get_item(
+        Key={'orchestrationId': orchestration_id}, ConsistentRead=True,
+    ).get('Item')
+
+
+def _release_event_claim(event_id):
+    """Give back the dedupe claim of an event that had no effect, so its
+    redelivery is processed. Best effort: a failure is logged, never raised."""
+    try:
+        _idempotency_table().delete_item(Key={'eventId': event_id})
+    except Exception:  # noqa: BLE001
+        logger.exception("could not release the dedupe claim of event %s", event_id)
+
+
+def _bounded_text(value, limit):
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def _refuse_resume(orchestration_id, reason, detail=''):
+    """Log and count a decision that was refused. Never logs the resume token."""
+    logger.error(
+        "escalation decision refused: reason=%s orchestrationId=%r %s",
+        reason, orchestration_id, detail,
+    )
+    _emit_supervisor_approval_metric(
+        METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
+        dimensions={DIMENSION_REASON: reason},
+    )
+
+
+def _classify_parked_state(row, decision):
+    """Where a decision for ``row`` stands.
+
+    'parked'     the request is open and the round is saved: apply the decision.
+    'not_ready'  parked, but the dispatch round's final save has not landed
+                 (no request_id yet): retry the event later.
+    'late'       the watchdog already failed the request, or the row failed.
+    'duplicate'  the same decision was already applied.
+    'conflict'   the other decision was already applied.
+    'invalid'    the row holds no usable orchestration request in a state that
+                 can take a decision.
+    """
+    request = row.get('approvalRequest')
+    if not isinstance(request, dict) or request.get('scope') != ORCHESTRATION_SCOPE:
+        return 'invalid'
+    prior = request.get('decision')
+    if row.get('status') == 'awaiting_approval':
+        if prior is not None:
+            return 'invalid'
+        return 'parked' if row.get('request_id') else 'not_ready'
+    if request.get('decidedBy') == SYSTEM_TIMEOUT_DECIDER:
+        return 'late'
+    if prior is None:
+        return 'late' if row.get('status') == 'failed' else 'invalid'
+    return 'duplicate' if prior == decision else 'conflict'
+
+
+def _request_expired(request):
+    """True when the request's ``expiresAt`` has passed (never when unparseable:
+    the watchdog's own fallback window judges that case)."""
+    expires_at = request.get('expiresAt')
+    if not isinstance(expires_at, str) or not expires_at:
+        return False
+    try:
+        return datetime.now(timezone.utc) >= datetime.fromisoformat(expires_at)
+    except ValueError:
+        return False
+
+
+def _report_unactionable_decision(orchestration_id, state, decision):
+    if state == 'late':
+        logger.warning(
+            "escalation_decision_late: orchestrationId=%r decision=%s; the request "
+            "already ended, nothing is run",
+            orchestration_id, decision,
+        )
+        _emit_supervisor_approval_metric(METRIC_SUPERVISOR_APPROVAL_LATE_DECISION)
+    elif state == 'duplicate':
+        logger.info(
+            "escalation decision already applied: orchestrationId=%r decision=%s",
+            orchestration_id, decision,
+        )
+    elif state == 'conflict':
+        logger.warning(
+            "escalation_decision_conflict: orchestrationId=%r decision=%s lost to "
+            "the earlier, different decision",
+            orchestration_id, decision,
+        )
+        _emit_supervisor_approval_metric(METRIC_SUPERVISOR_APPROVAL_CONFLICT)
+    else:
+        _refuse_resume(
+            orchestration_id, 'invalid_request',
+            'the row is not parked awaiting a decision',
+        )
+
+
+def _tool_uses_by_id(row):
+    """toolUse blocks of the last assistant message of ``row``, by toolUseId."""
+    conversation = row.get('conversation') or []
+    last = conversation[-1] if conversation else None
+    out = {}
+    if not isinstance(last, dict):
+        return out
+    for item in last.get('content') or []:
+        tool_use = item.get('toolUse') if isinstance(item, dict) else None
+        if isinstance(tool_use, dict) and isinstance(tool_use.get('toolUseId'), str):
+            out[tool_use['toolUseId']] = tool_use
+    return out
+
+
+def _first_input_mismatch(row, calls):
+    """toolUseId of the first held call whose input no longer matches the hash
+    a human was asked about (or is gone from the conversation), else None."""
+    tool_uses = _tool_uses_by_id(row)
+    for call in calls:
+        tool_use = tool_uses.get(call['toolUseId'])
+        if tool_use is None:
+            return call['toolUseId']
+        if canonical_input_hash(tool_use.get('input')) != call['inputHash']:
+            return call['toolUseId']
+    return None
+
+
+def _write_decision_finding(row, call, decision, decided_by, human_reason):
+    """Write-once ledger finding of one call's decision, before anything runs.
+
+    The id is deterministic, so a redelivered decision hits the same row; a
+    ConditionalCheckFailed from the ledger therefore means "already recorded".
+    Any other failure refuses the decision (``ResumeRetryable``): nothing
+    happened yet and the event is delivered again.
+    """
+    orchestration_id = row['orchestrationId']
+    reason = f"escalation_{decision}:{call['findingId']}:by:{decided_by}"
+    if decision == 'denied' and human_reason:
+        reason += f":{human_reason}"
+    run_id = row.get('runId')
+    finding = GovernanceFinding(
+        workflow_id=orchestration_id,
+        decision=(
+            ArbitrationDecision.PERMIT if decision == 'approved'
+            else ArbitrationDecision.DENY
+        ),
+        requesting_agent='supervisor',
+        target_agent=call['agent'],
+        reason=reason[:_MAX_FINDING_REASON_CHARS],
+        scope_evaluated='supervisor-escalation-decision',
+        finding_id=escalation_decision_finding_id(
+            orchestration_id, call['toolUseId'], decision,
+        ),
+        org_id=row['orgId'],
+        run_id=run_id if isinstance(run_id, str) and run_id else None,
+    )
+    try:
+        write_finding(finding)
+    except Exception as exc:  # noqa: BLE001 — classified below
+        cause = exc.__cause__
+        code = (
+            getattr(cause, 'response', {}).get('Error', {}).get('Code')
+            if cause is not None else None
+        )
+        if code == 'ConditionalCheckFailedException':
+            return
+        _refuse_resume(orchestration_id, 'ledger', str(exc))
+        raise ResumeRetryable(
+            f"decision finding for {call['toolUseId']!r} was not recorded"
+        ) from exc
+
+
+def _restart_tracking_clock(orchestration_id, request_id):
+    """Restart the stall clock of the workflow tracking row at approval.
+
+    The row was created when the round was parked, which may be hours ago; the
+    watchdog's stall sweep ages a row from ``createdAt``, so without this it
+    would fail an approved call the moment it is sent. Returns False when the
+    row is gone (the decision is then refused); raises ``ResumeRetryable`` on
+    a transient error.
+    """
+    now = int(time.time())
+    try:
+        dynamodb.Table(WORKER_STATE_TABLE).update_item(
+            Key={'requestId': request_id},
+            UpdateExpression='SET createdAt = :now, #ttl = :ttl',
+            ConditionExpression='attribute_exists(requestId)',
+            ExpressionAttributeNames={'#ttl': 'ttl'},
+            ExpressionAttributeValues={
+                ':now': now, ':ttl': now + TRACKING_ROW_TTL_SECONDS,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+            _refuse_resume(orchestration_id, 'tracking', f'tracking row {request_id} is gone')
+            return False
+        raise ResumeRetryable('tracking row could not be refreshed') from exc
+    return True
+
+
+def _fenced_decision_write(row, decision, decided_by, calls):
+    """Decide the request with ONE conditional UpdateItem.
+
+    The write wins only while the row is still parked, carries this token and
+    org, and its dispatch round is saved (``request_id``). It stamps the
+    decision and removes ``status``, so the decision and the un-parking are one
+    atomic step: of an approve, a deny and the watchdog's expiry, exactly one
+    wins. A deny also records the refusals on the row in the same write, so a
+    sibling's completion that reloads the row after the round closes always
+    sees them. Returns ``(attributes, decided_at_iso)`` or None when the fence
+    refused it.
+    """
+    request = row['approvalRequest']
+    decided_at = datetime.now(timezone.utc).isoformat()
+    names = {
+        '#s': 'status', '#ar': 'approvalRequest', '#dec': 'decision',
+        '#by': 'decidedBy', '#at': 'decidedAt',
+    }
+    values = {
+        ':awaiting': 'awaiting_approval', ':token': request['resumeToken'],
+        ':org': row['orgId'], ':d': decision, ':by': decided_by, ':at': decided_at,
+    }
+    sets = ['#ar.#dec = :d', '#ar.#by = :by', '#ar.#at = :at']
+    if decision == 'approved':
+        names['#claim'] = 'dispatchClaimedAt'
+        sets.append('#ar.#claim = :at')
+    else:
+        names['#den'] = 'denials'
+        names['#pend'] = 'pendingDenials'
+        values[':empty'] = []
+        values[':new'] = [
+            {
+                'toolUseId': c['toolUseId'],
+                'agent': c['agent'],
+                'reason': 'escalation_denied',
+                **({'findingId': c['findingId']} if c.get('findingId') else {}),
+            }
+            for c in calls
+        ]
+        sets.append('#den = list_append(if_not_exists(#den, :empty), :new)')
+        sets.append('#pend = list_append(if_not_exists(#pend, :empty), :new)')
+    try:
+        response = dynamodb.Table(ORCHESTRATION_TABLE).update_item(
+            Key={'orchestrationId': row['orchestrationId']},
+            UpdateExpression='SET ' + ', '.join(sets) + ' REMOVE #s',
+            ConditionExpression=(
+                '#s = :awaiting AND #ar.resumeToken = :token AND orgId = :org '
+                'AND attribute_exists(request_id)'
+            ),
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+            ReturnValues='ALL_NEW',
+        )
+    except ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+            return None
+        raise ResumeRetryable('the decision could not be written') from exc
+    return response['Attributes'], decided_at
+
+
+def _emit_execution_resumed(row, decision, decided_by):
+    """Publish execution.resumed (best effort; the tenant is required)."""
+    org_id = row.get('orgId')
+    if not EVENT_BUS_NAME or not isinstance(org_id, str) or not org_id:
+        return
+    detail = {
+        'orchestrationId': row.get('orchestrationId'),
+        'decision': decision,
+        'decidedBy': decided_by,
+        'orgId': org_id,
+    }
+    if row.get('runId'):
+        detail['runId'] = row['runId']
+    try:
+        events_client.put_events(
+            Entries=[{
+                'Source': SUPERVISOR_RESPONSE_SOURCE,
+                'DetailType': 'execution.resumed',
+                'Detail': json.dumps(detail, default=str),
+                'EventBusName': EVENT_BUS_NAME,
+            }],
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "execution.resumed emit failed for %s", row.get('orchestrationId'),
+        )
+
+
+def _dispatch_approved_calls(updated_row, calls):
+    """Send each approved call once, from the persisted conversation.
+
+    Does NOT go through ``governed_process_agent_call``: that would evaluate the
+    engine again, get the same ESCALATE and park in a loop. The ledger PERMIT
+    finding written before the fence is the evidence that this exact call was
+    released. The wait can be hours, so the record-approval gate (step 5c) is
+    evaluated again here, for every held call, before any call is sent: an
+    agent that is no longer approved is not dispatched on a stale decision.
+    Any failure fails the orchestration and is re-raised.
+    """
+    orchestration = parse_decimals(updated_row)
+    try:
+        app_id = (orchestration['approvalRequest'].get('metadata') or {}).get('appId')
+        agents_config = (
+            load_app_scoped_agents(app_id) if app_id
+            else load_config_from_dynamodb(org_id=orchestration.get('orgId'))
+        )
+        state = load_governance_state(registry_id=app_id, org_id=orchestration['orgId'])
+        enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
+        for call in calls:
+            agent_cfg = next(
+                (a for a in agents_config.get('agents', []) if a.get('name') == call['agent']),
+                None,
+            )
+            verdict = approval_decide(
+                resolve_record_approval(agent_cfg), enforcement_mode, state.effective_at,
+            )
+            if verdict.refused:
+                raise RuntimeError(
+                    f"approved call to agent {call['agent']!r} refused by the "
+                    f"approval gate: {verdict.reason}"
+                )
+        tool_uses = _tool_uses_by_id(orchestration)
+        for call in calls:
+            sent = process_agent_call(
+                agents_config, orchestration, call['agent'],
+                tool_uses[call['toolUseId']].get('input'), call['toolUseId'],
+            )
+            if sent is None:
+                raise RuntimeError(
+                    f"approved call to agent {call['agent']!r} was not dispatched"
+                )
+    except Exception as exc:
+        _emit_supervisor_approval_metric(
+            METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
+            dimensions={DIMENSION_REASON: 'send'},
+        )
+        _report_orchestration_failure(orchestration, exc)
+        raise
+
+
+def _apply_denial(updated_row, calls):
+    """Answer a denied request: drop the held nodes, then end or continue.
+
+    Of {the last sibling's completion, this removal} exactly one sees "no open
+    node" (DynamoDB serialises the two updates of the tracking row), and that
+    one closes the round: it continues the conversation, with the denial as an
+    error toolResult, or, when nothing at all was dispatched this turn, ends
+    the task as denied.
+    """
+    orchestration = parse_decimals(updated_row)
+    nodes = sorted({c['agent'] for c in calls})
+    names = {'#d': 'data'}
+    remove = []
+    for i, node in enumerate(nodes):
+        names[f'#n{i}'] = node
+        remove.extend([f'#n{i}', f'#d.#n{i}'])
+    try:
+        response = dynamodb.Table(WORKER_STATE_TABLE).update_item(
+            Key={'requestId': orchestration['request_id']},
+            UpdateExpression='REMOVE ' + ', '.join(remove),
+            ConditionExpression='attribute_exists(requestId)',
+            ExpressionAttributeNames=names,
+            ReturnValues='ALL_NEW',
+        )
+    except Exception as exc:
+        _emit_supervisor_approval_metric(
+            METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
+            dimensions={DIMENSION_REASON: 'tracking'},
+        )
+        _report_orchestration_failure(orchestration, exc)
+        raise
+
+    attributes = response['Attributes']
+    still_open = [
+        key for key, value in attributes.items()
+        if key not in ('requestId', 'data') and value is False
+    ]
+    if still_open:
+        return  # a sibling is still running; its completion closes the round
+    if not attributes.get('data'):
+        orchestration.pop('pendingDenials', None)
+        _report_governance_denials(orchestration, orchestration.get('denials') or [])
+        return
+    update_orchestration_with_results(
+        results={'Attributes': attributes}, orchestration=orchestration,
+    )
+    orchestrate(orchestration=parse_decimals(orchestration))
+
+
+def resume_escalated_orchestration(detail):
+    """Apply one human decision to a parked orchestration.
+
+    ``detail`` is the ``orchestration.resume.requested`` event detail. Returns
+    when the decision was applied, refused, or found already applied; raises
+    ``ResumeRetryable`` when nothing happened and the event should be delivered
+    again, and any other exception when something failed after the decision
+    was recorded (the orchestration is then already reported as failed).
+    """
+    approval = detail.get('approval_decision') if isinstance(detail, dict) else None
+    orchestration_id = detail.get('orchestrationId') if isinstance(detail, dict) else None
+    if not isinstance(orchestration_id, str) or not orchestration_id or not isinstance(approval, dict):
+        _refuse_resume(None, 'invalid_request', 'malformed event detail')
+        return
+    decision = approval.get('decision')
+    if decision not in _RESUME_DECISIONS or approval.get('node_id') != ORCHESTRATION_SENTINEL:
+        _refuse_resume(orchestration_id, 'invalid_request', 'unknown decision or node id')
+        return
+    decided_by = _bounded_text(approval.get('decided_by'), _MAX_DECIDED_BY_CHARS) or 'unknown'
+    human_reason = _bounded_text(approval.get('reason'), _MAX_DECISION_REASON_CHARS)
+
+    try:
+        row = _load_orchestration_consistent(orchestration_id)
+    except Exception as exc:
+        raise ResumeRetryable('orchestration row could not be read') from exc
+    if row is None:
+        _refuse_resume(orchestration_id, 'missing_row')
+        return
+
+    # The row is the authority for the tenant; the event may only agree.
+    row_org = row.get('orgId')
+    event_orgs = [
+        org for org in (detail.get('orgId'), approval.get('org_id')) if org not in (None, '')
+    ]
+    if (
+        not isinstance(row_org, str) or not row_org
+        or not event_orgs or any(org != row_org for org in event_orgs)
+    ):
+        _refuse_resume(orchestration_id, 'org_mismatch')
+        _emit_org_source_mismatch_metric()
+        return
+
+    request = row.get('approvalRequest')
+    expected_token = request.get('resumeToken') if isinstance(request, dict) else None
+    if (
+        not isinstance(request, dict)
+        or request.get('scope') != ORCHESTRATION_SCOPE
+        or not isinstance(expected_token, str) or not expected_token
+    ):
+        _refuse_resume(orchestration_id, 'invalid_request', 'no orchestration approval request')
+        return
+    token = approval.get('resume_token')
+    if not isinstance(token, str) or not hmac.compare_digest(
+        token.encode('utf-8'), expected_token.encode('utf-8'),
+    ):
+        _refuse_resume(orchestration_id, 'token_mismatch')
+        return
+
+    state = _classify_parked_state(row, decision)
+    if state == 'not_ready':
+        # The round's final save (which writes request_id) has not landed yet.
+        raise ResumeRetryable('the dispatch round is not saved yet')
+    if state != 'parked':
+        _report_unactionable_decision(orchestration_id, state, decision)
+        return
+    if _request_expired(request):
+        # Past expiresAt but not yet swept: the request has ended. Leave the row
+        # to the watchdog, which fails it and denies the request; do not run a
+        # call a human approved after the wait ran out.
+        _report_unactionable_decision(orchestration_id, 'late', decision)
+        return
+
+    raw_calls = (request.get('metadata') or {}).get('calls')
+    calls = sanitize_escalation_calls(raw_calls)
+    if not calls or not isinstance(raw_calls, list) or len(calls) != len(raw_calls):
+        _refuse_resume(orchestration_id, 'invalid_request', 'held calls are missing or malformed')
+        return
+    mismatched = _first_input_mismatch(row, calls)
+    if mismatched is not None:
+        _refuse_resume(orchestration_id, 'input_hash', f'toolUseId={mismatched!r}')
+        return
+    if not _GOVERNANCE_AVAILABLE:
+        _refuse_resume(orchestration_id, 'ledger', 'governance package unavailable')
+        return
+
+    # Audit before action: every call's decision is in the ledger before the
+    # request is decided, and before anything is sent.
+    for call in calls:
+        _write_decision_finding(row, call, decision, decided_by, human_reason)
+
+    if decision == 'approved' and not _restart_tracking_clock(
+        orchestration_id, row['request_id'],
+    ):
+        return
+
+    written = _fenced_decision_write(row, decision, decided_by, calls)
+    if written is None:
+        fresh = _load_orchestration_consistent(orchestration_id)
+        state = _classify_parked_state(fresh, decision) if fresh else 'invalid'
+        if state == 'not_ready':
+            raise ResumeRetryable('the dispatch round is not saved yet')
+        _report_unactionable_decision(orchestration_id, state, decision)
+        return
+    updated_row, decided_at = written
+
+    # From here the decision is recorded: a failure is reported, not retried.
+    _emit_supervisor_approval_metric(
+        METRIC_SUPERVISOR_APPROVAL_DECIDED,
+        dimensions={DIMENSION_DECISION: decision},
+    )
+    try:
+        waited = (
+            datetime.fromisoformat(decided_at) - datetime.fromisoformat(request['requestedAt'])
+        ).total_seconds()
+        _emit_supervisor_approval_metric(
+            METRIC_SUPERVISOR_APPROVAL_WAIT_SECONDS, max(0.0, waited), UNIT_SECONDS,
+            dimensions={DIMENSION_DECISION: decision},
+        )
+    except (KeyError, TypeError, ValueError):
+        logger.warning("could not compute the approval wait of %r", orchestration_id)
+    _emit_execution_resumed(updated_row, decision, decided_by)
+
+    if decision == 'approved':
+        _dispatch_approved_calls(updated_row, calls)
+    else:
+        _apply_denial(updated_row, calls)
+
+
 def _idempotency_table():
     """Return the shared idempotency table resource (CIT-125 slice B).
 
@@ -2209,6 +2852,25 @@ def handler(event, lambda_context):
         print(f"Duplicate event id={event_id}; already claimed, skipping")
         return
 
+    # CIT-032: a human decision for a parked orchestration. The resolver
+    # validated the caller and emitted it; the row is verified again here.
+    if event.get('detail-type') == ORCHESTRATION_RESUME_DETAIL_TYPE:
+        if event.get('source') != ORCHESTRATION_RESUME_SOURCE:
+            logger.error(
+                "orchestration.resume.requested refused: unexpected source %r",
+                event.get('source'),
+            )
+            return
+        try:
+            resume_escalated_orchestration(event.get('detail') or {})
+        except ResumeRetryable:
+            # Nothing happened yet: give the dedupe claim back so the same
+            # event id is processed when it is delivered again.
+            if event_id:
+                _release_event_claim(event_id)
+            raise
+        return
+
     # Check if this is a task completion event from a worker agent
     if 'source' in event and event['source'] == 'task.completion':
         orchestration_id = event['detail']['orchestration_id']
@@ -2257,6 +2919,11 @@ def handler(event, lambda_context):
             node, request_id, event['detail'])
 
         if (all_completed):
+            # CIT-032: a denied escalation records its refusals on the row in
+            # the write that decides it, before it removes its node from the
+            # tracking row. Reload so this round sees them: the copy read at
+            # the top of this branch may predate that write.
+            orchestration = _load_orchestration_consistent(orchestration_id) or orchestration
             update_orchestration_with_results(
                 results=results, orchestration=orchestration)
             

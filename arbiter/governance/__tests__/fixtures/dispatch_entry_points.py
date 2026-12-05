@@ -54,6 +54,17 @@ DISPATCH_ENTRY_POINTS: tuple[DispatchEntryPoint, ...] = (
         ),
     ),
     DispatchEntryPoint(
+        module="supervisor/index.py",
+        function="_dispatch_approved_calls",
+        required_gates=("resolve_record_approval", "approval_decide"),
+        anchor="process_agent_call",
+        note=(
+            "CIT-032 resume of a parked escalation: every held call passes the "
+            "record-approval gate again (the wait can be hours) before the first "
+            "process_agent_call send"
+        ),
+    ),
+    DispatchEntryPoint(
         module="stepRunner/executor.py",
         function="invoke_node",
         required_gates=("_check_approval_gate",),

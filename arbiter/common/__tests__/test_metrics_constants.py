@@ -44,3 +44,39 @@ def test_tool_spec_gate_reasons_are_pinned():
         'load_error',
         'spec_table_unset',
     )
+
+
+def test_supervisor_approval_metric_family_is_pinned():
+    """CIT-032: the supervisor escalation wait. Emitted by the supervisor and
+    the supervisor watchdog into one namespace (both roles may already write
+    Citadel/Arbiter), so a dashboard reads the whole family from one place."""
+    assert mc.ARBITER_METRIC_NAMESPACE == 'Citadel/Arbiter'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_PARKED == 'SupervisorApprovalParked'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_DECIDED == 'SupervisorApprovalDecided'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_WAIT_SECONDS == 'SupervisorApprovalWaitSeconds'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED == 'SupervisorApprovalResumeFailed'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_LATE_DECISION == 'SupervisorApprovalLateDecision'
+    assert mc.METRIC_SUPERVISOR_APPROVAL_CONFLICT == 'SupervisorApprovalConflict'
+    assert mc.METRIC_SUPERVISOR_PARKED_ORCHESTRATIONS == 'SupervisorParkedOrchestrations'
+    assert mc.METRIC_SUPERVISOR_PARKED_OLDEST_AGE_SECONDS == 'SupervisorParkedOldestAgeSeconds'
+
+
+def test_supervisor_approval_units_and_dimensions_are_pinned():
+    assert mc.UNIT_SECONDS == 'Seconds'
+    assert mc.DIMENSION_DECISION == 'Decision'
+    assert mc.DIMENSION_REASON == 'Reason'
+
+
+def test_supervisor_approval_dimension_values_are_pinned():
+    """Low-cardinality dimension values; never an orchestration id."""
+    assert mc.SUPERVISOR_APPROVAL_DECISIONS == ('approved', 'denied', 'expired')
+    assert mc.SUPERVISOR_APPROVAL_FAILURE_REASONS == (
+        'missing_row',
+        'token_mismatch',
+        'org_mismatch',
+        'input_hash',
+        'ledger',
+        'send',
+        'tracking',
+        'invalid_request',
+    )

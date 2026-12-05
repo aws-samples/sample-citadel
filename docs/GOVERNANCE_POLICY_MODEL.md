@@ -103,7 +103,7 @@ The engine constructs only three:
 - DENY at `arbiter/governance/engine.py:148-155`, in each unconfirmed-state branch, and in `_constitutional_review` (`arbiter/governance/engine.py:755-766`).
 - ESCALATE only at `arbiter/governance/engine.py:413-422`, in Deferred Authority.
 
-`ArbitrationDecision.HALT` and `ArbitrationDecision.REQUIRE_APPROVAL` are not constructed anywhere in `arbiter/governance/engine.py`. They reach an engine finding only through a case-law `resolution`, which the loader accepts for any enum value (`arbiter/governance/hierarchy.py:337-345`). `REQUIRE_APPROVAL` also reaches a worker finding through an approval policy (section 9). Consumers handle them: the supervisor treats ESCALATE and `ArbitrationDecision.HALT` alike (`arbiter/supervisor/index.py:1322-1324`), and the worker tool hook handles `REQUIRE_APPROVAL` (`arbiter/workerWrapper/governance_tool_hook.py:328-457`).
+`ArbitrationDecision.HALT` and `ArbitrationDecision.REQUIRE_APPROVAL` are not constructed anywhere in `arbiter/governance/engine.py`. They reach an engine finding only through a case-law `resolution`, which the loader accepts for any enum value (`arbiter/governance/hierarchy.py:337-345`). `REQUIRE_APPROVAL` also reaches a worker finding through an approval policy (section 9). Consumers handle them: the supervisor treats ESCALATE and `ArbitrationDecision.HALT` alike, except that only ESCALATE can be parked for a human (`arbiter/supervisor/index.py`, the last branch of `governed_process_agent_call`; see section 9.3), and the worker tool hook handles `REQUIRE_APPROVAL` (`arbiter/workerWrapper/governance_tool_hook.py:328-457`).
 
 ## 5. Enforcement modes and grandfathering
 
@@ -116,7 +116,7 @@ Resolution fails closed (`arbiter/governance/hierarchy.py:501-599`):
 - `ENVIRONMENT` unset returns `strict` (`arbiter/governance/hierarchy.py:528-538`).
 - An SSM error or an invalid value returns the last known good value, or `strict` when there is none. The read is retried after 30 seconds (`arbiter/governance/hierarchy.py:572-573`, `arbiter/governance/hierarchy.py:67`).
 
-Both enforcement points treat `permissive` and `shadow` the same. They evaluate, write the finding, and proceed. Under `strict`, a non-PERMIT decision blocks (`arbiter/supervisor/index.py:1304-1324`, `arbiter/workerWrapper/constitution_gate.py:572-593`). The `ARBITER_GOVERNANCE_BYPASS` variable forces the shadow behaviour in both places (`arbiter/supervisor/index.py:882-888`, `arbiter/workerWrapper/constitution_gate.py:573`).
+Both enforcement points treat `permissive` and `shadow` the same. They evaluate, write the finding, and proceed. Under `strict`, a non-PERMIT decision blocks (`arbiter/supervisor/index.py`, the mode branch of `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:572-593`). The `ARBITER_GOVERNANCE_BYPASS` variable forces the shadow behaviour in both places (`arbiter/supervisor/index.py`, `bypass_override` in `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:573`).
 
 ### 5.2 Grandfathering
 
@@ -240,7 +240,7 @@ Items 1 to 5, 8 and 9 below describe the behaviour the validator leaves in `shad
 
 ### Fail-closed by accident
 
-A non-comparable operand in `gt` or `lt` raises `TypeError` (`arbiter/governance/engine.py:732-739`), and `evaluate` does not catch it (`arbiter/governance/engine.py:121-124`). The worker gate catches the exception and refuses the dispatch (`arbiter/workerWrapper/constitution_gate.py:522-527`). The supervisor calls `evaluate` with no guard (`arbiter/supervisor/index.py:993`), so the exception propagates and the dispatch fails. Both paths deny, but neither is a designed policy decision. The non-numeric limit case in item 4 behaves the same way.
+A non-comparable operand in `gt` or `lt` raises `TypeError` (`arbiter/governance/engine.py:732-739`), and `evaluate` does not catch it (`arbiter/governance/engine.py:121-124`). The worker gate catches the exception and refuses the dispatch (`arbiter/workerWrapper/constitution_gate.py:522-527`). The supervisor calls `evaluate` with no guard (`arbiter/supervisor/index.py`, `governed_process_agent_call`), so the exception propagates and the dispatch fails. Both paths deny, but neither is a designed policy decision. The non-numeric limit case in item 4 behaves the same way.
 
 ## 8. Why not Cedar
 
@@ -252,7 +252,7 @@ Cedar fits two parts of the model: `covers()` (`arbiter/governance/models.py:64-
 - **Five decision values.** The engine's vocabulary has five values (`arbiter/governance/models.py:34-39`) and uses three of them (section 4). Cedar returns allow or deny.
 - **Composition.** The arbitration patterns depend on the contract's `conflict_resolution`, the sovereign party, state confirmation, and an escalation target (`arbiter/governance/engine.py:294-617`).
 - **Case law.** Entries are ordered by precedence and the first match short-circuits the pipeline (`arbiter/governance/engine.py:105-109`, `arbiter/governance/engine.py:126-141`).
-- **Enforcement modes.** The mode changes what the caller does with the same decision (`arbiter/supervisor/index.py:1304-1324`), and it is resolved from SSM with a fail-closed fallback (`arbiter/governance/hierarchy.py:501-599`).
+- **Enforcement modes.** The mode changes what the caller does with the same decision (`arbiter/supervisor/index.py`, `governed_process_agent_call`), and it is resolved from SSM with a fail-closed fallback (`arbiter/governance/hierarchy.py:501-599`).
 - **Reason strings.** The ledger records reason strings such as `scope_match:<unit_id>` and `constitutional_review:<layer>:invariant_violated:<field>` (`arbiter/governance/engine.py:179`, `arbiter/governance/engine.py:760-763`). Cedar diagnostics report policy ids, not these strings.
 - **Credential-scrubbed subprocess.** The gate runs in a subprocess without AWS credentials and reads a snapshot file the parent wrote (`arbiter/workerWrapper/constitution_gate.py:22-29`). A Cedar evaluator would need the same snapshot plumbing and a second runtime in the worker bundle.
 
@@ -304,6 +304,15 @@ The policy phase sits inside the REQUIRE_APPROVAL phase of the composed tool hoo
 A parked or refused call never reaches the breaker, the reserve or the tool, so it leaves no ledger row and is not counted as a tool outcome. `auto_approve` only means the policy layer has no objection: the deny-list, the breaker, the legacy pre-grant gate and the constitution still apply.
 
 The gate covers workflow-node dispatches. The supervisor task path has no node to park, no execution record and no snapshot, so it is not covered (`arbiter/workerWrapper/agent_runner.py:752-773`).
+
+The supervisor task path has its own wait, which is not an approval policy: an engine `ESCALATE` with `APPROVAL_GATE_ENABLED=true` parks the orchestration (CIT-032). The request lives on the orchestration row (scope `orchestration`, `metadata.calls` = the escalated calls of the turn, `expiresAt`), one decision covers every held call, and a human decides it through `approveExecution` / `denyExecution` with `nodeId` `__orchestration__`. The supervisor then:
+
+1. verifies the row (org, resume token in constant time, each held call's input hash against the persisted conversation);
+2. writes one write-once ledger finding per held call (`scope_evaluated` `supervisor-escalation-decision`, `PERMIT` for an approval, `DENY` for a denial or an expiry, a deterministic id);
+3. decides the request with one conditional write (it must still be `awaiting_approval`, carry the token and org, and have its dispatch round saved);
+4. on approval, runs the record-approval gate again and sends each held call at most once; on denial, answers the model with an error `toolResult` for each held call.
+
+It fails closed everywhere: a decision that cannot be verified, recorded or dispatched runs nothing, and an undecided request is failed by the supervisor watchdog at `expiresAt` with `ApprovalTimeout`. The engine is not consulted again on resume: the ledger finding of the human decision is the authority for the held call. Granting a case-law entry from an approval (a permanent `PERMIT` that skips authority-unit discovery) is deliberately not part of this and needs its own decision. Events and metrics: [EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md#supervisor-escalation-wait-events-cit-032).
 
 ### 9.4 Modes and outcomes
 
