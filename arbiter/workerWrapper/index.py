@@ -961,25 +961,66 @@ _adopt_orphans()
 atexit.register(_end_invocation_dir)  # nothing private outlives the process
 
 
-def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None):
+def _agent_code_scoped_key(record_id, basename):
+    return f"agents/{record_id}/{basename}"
+
+
+def _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id):
+    """Warn and count one read of the shared flat agent-code key (CIT-625)."""
+    print(json.dumps({
+        'level': 'WARNING',
+        'component': 'WorkerWrapper',
+        'action': 'legacy_code_key',
+        'scoped_key': scoped_key,
+        'legacy_key': legacy_key,
+        'record_id': record_id,
+        'metric': emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK,
+    }))
+    emf_metrics.emit_count(
+        emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK, 1,
+        dimensions={'Site': 'load_file_from_s3_into_tmp'},
+    )
+
+
+def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None, code_key=None):
     """Download agent code, validating key derivation and optional digest.
 
-    Key derivation: when *record_id* is supplied, tries the scoped key
-    ``agents/{record_id}/{basename}`` first; on a 404/NoSuchKey it falls
-    back to the legacy flat key ``agents/{basename}`` (with a structured
-    INFO log).  When *record_id* is empty/None the legacy key is used
-    directly.  Basename enforcement strips traversal components.
+    Basename enforcement strips traversal components.
 
-    When *expected_sha256* is supplied, the downloaded file's SHA-256
-    is verified.  A mismatch raises ``ValueError`` and REMOVES the file.
+    A record that carries ``expected_sha256`` or ``code_key`` was bound to its
+    own code by the fabricator (CIT-625). It is read from
+    ``agents/{record_id}/{basename}`` ONLY: there is no flat fallback, a
+    missing object raises, a ``code_key`` that names any other key is refused,
+    and the downloaded file's SHA-256 must match ``expected_sha256``. A
+    mismatch raises ``ValueError`` and REMOVES the file.
+
+    A record with neither (seeded or pre-binding) keeps the legacy behaviour:
+    with *record_id* the scoped key is tried first and a 404/NoSuchKey falls
+    back to the flat key ``agents/{basename}``; with no *record_id* the flat key
+    is used directly. Each flat read logs a WARNING and emits the
+    ``LegacyAgentKeyFallback`` metric.
     """
     import hashlib
     s3 = boto3.client('s3')
     basename = os.path.basename(file_name)  # strip traversal
     module_path = loaded_module_path()
+    bound = bool(expected_sha256 or code_key)
 
-    if record_id:
-        scoped_key = f"agents/{record_id}/{basename}"
+    if bound:
+        if not record_id:
+            raise ValueError(
+                "agent code is bound to its record but no record id was supplied"
+            )
+        scoped_key = _agent_code_scoped_key(record_id, basename)
+        if code_key and code_key != scoped_key:
+            raise ValueError(
+                f"agent codeKey {code_key!r} does not match the record's own key "
+                f"{scoped_key!r}"
+            )
+        s3.download_file(bucket_name, scoped_key, module_path)
+        s3_key = scoped_key
+    elif record_id:
+        scoped_key = _agent_code_scoped_key(record_id, basename)
         legacy_key = f"agents/{basename}"
         try:
             s3.download_file(bucket_name, scoped_key, module_path)
@@ -987,19 +1028,14 @@ def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_
         except ClientError as exc:
             error_code = exc.response.get('Error', {}).get('Code', '')
             if error_code in ('404', 'NoSuchKey'):
-                print(json.dumps({
-                    'level': 'INFO',
-                    'component': 'WorkerWrapper',
-                    'action': 'legacy_code_key',
-                    'scoped_key': scoped_key,
-                    'legacy_key': legacy_key,
-                }))
+                _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id)
                 s3.download_file(bucket_name, legacy_key, module_path)
                 s3_key = legacy_key
             else:
                 raise
     else:
         s3_key = f"agents/{basename}"  # legacy fallback
+        _note_legacy_agent_key_fallback(None, s3_key, record_id)
         s3.download_file(bucket_name, s3_key, module_path)
 
     if expected_sha256:
@@ -1047,6 +1083,11 @@ def load_config_from_dynamodb(agent_name: str):
             item['config'] = canonical_item['config']
             # Use the canonical agentId (= recordId) for S3 scoped key
             item['agentId'] = canonical_item['agentId']
+            # The code binding (CIT-625) lives on the canonical row; without
+            # it a bound record would be read as a legacy one.
+            for binding_field in ('codeSha256', 'codeKey'):
+                if canonical_item.get(binding_field):
+                    item[binding_field] = canonical_item[binding_field]
             print(json.dumps({
                 'level': 'INFO',
                 'component': 'WorkerWrapper',
@@ -3050,6 +3091,7 @@ def _process_workflow_node(event, message_attributes=None):
                 fileName,
                 record_id=agent.get('agentId'),
                 expected_sha256=agent.get('codeSha256'),
+                code_key=agent.get('codeKey'),
             )
 
             # Layer-2 governance parity with the supervisor task path: build the
@@ -3457,6 +3499,7 @@ def process_event(event, context, message_attributes=None):
         fileName,
         record_id=agent.get('agentId'),
         expected_sha256=agent.get('codeSha256'),
+        code_key=agent.get('codeKey'),
     )
 
     # Build extra env vars for governance and config overrides
