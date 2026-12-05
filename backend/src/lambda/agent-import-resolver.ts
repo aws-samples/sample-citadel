@@ -69,7 +69,9 @@ import {
 } from "../services/agent-discovery";
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import {
+  allowRolelessHttpSigvDuringGrace,
   evaluateImportInvokeIdentity,
+  isHttpSigv4Invocation,
   isImportInvokeProtocol,
   stampPlatformTargetApproval,
 } from "../utils/import-invoke-identity";
@@ -1889,6 +1891,17 @@ export async function attestAgentImport(
     return registryService.mapToAgentConfig(record);
   }
 
+  // CIT-608: a SIGV4 HTTP record signs as its own invoke role. A roleless one
+  //    cannot be attested once the legacy cutoff has passed; before it, the
+  //    attestation proceeds with a warning log and a metric.
+  if (
+    meta.invocation &&
+    isHttpSigv4Invocation(meta.invocation) &&
+    !meta.invocation.roleArn?.trim()
+  ) {
+    allowRolelessHttpSigvDuringGrace("attestation");
+  }
+
   // 7. Advance 'pending' → 'attested', preserving every existing attestation
   //    field (enforcementMode / authorityRequested / requestedAt / adrId) and
   //    stamping the attesting identity + ISO timestamp.
@@ -2521,6 +2534,8 @@ function buildTestInvocationDescriptor(
  *     usable credentials, THROW — we must NEVER silently fall back to this
  *     Lambda's own identity (which would invoke with the wrong account's
  *     credentials). The assumed credentials are NEVER logged.
+ *     An HTTP_ENDPOINT SIGV4 target with a same-account role is assumed too
+ *     (CIT-608): it never signs with this Lambda's identity.
  *   - SAME-ACCOUNT (or no `roleArn`): build the registry with NO
  *     `credentialProvider` — byte-identical to today (this Lambda's identity),
  *     the `resolveSecret` closure threaded through unchanged.
@@ -2539,7 +2554,12 @@ async function buildInvokeRegistryFor(
   callerOrg: string | null | undefined,
 ): Promise<ReturnType<typeof buildDefaultAgentSourceRegistry>> {
   const roleArn = invocation.roleArn;
-  if (!roleArn || !isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID)) {
+  // CIT-608: a SIGV4 HTTP target signs as its own role, same-account included.
+  const assumeRole =
+    !!roleArn &&
+    (isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID) ||
+      isHttpSigv4Invocation(invocation));
+  if (!assumeRole) {
     // Same-account (or no role) — current behaviour, no assumed credentials.
     return buildDefaultAgentSourceRegistry({ resolveSecret });
   }

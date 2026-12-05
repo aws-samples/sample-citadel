@@ -199,6 +199,7 @@ describe("HttpEndpointAdapter.invoke — secret-backed auth headers", () => {
       transport,
       signerFactory,
       resolveSecret,
+      credentialProvider: { accessKeyId: "ASIA-X", secretAccessKey: "s" },
     });
 
     await adapter.invoke(
@@ -209,6 +210,7 @@ describe("HttpEndpointAdapter.invoke — secret-backed auth headers", () => {
         auth: { mode: "SIGV4" },
         mode: "sync",
         region: "us-east-1",
+        roleArn: "arn:aws:iam::222222222222:role/citadel-access",
       }),
     );
 

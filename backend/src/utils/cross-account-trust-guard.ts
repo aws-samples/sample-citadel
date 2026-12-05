@@ -134,17 +134,62 @@ function asList(value: unknown): string[] {
   return [];
 }
 
-function allowsAssumeRole(action: unknown): boolean {
-  return asList(action).some((a) => {
-    const lower = a.toLowerCase();
-    return (
-      lower === "*" ||
-      lower === "sts:*" ||
-      lower === "sts:assumerole" ||
-      lower === "sts:assume*" ||
-      lower === "sts:a*"
+const ASSUME_ROLE_ACTION = "sts:assumerole";
+
+/**
+ * IAM action pattern match: case-insensitive, `*` matches any run of
+ * characters and `?` any single character, anchored at both ends.
+ *
+ * The pattern comes from a customer's trust policy, so it is untrusted. A
+ * regex built from it backtracks exponentially on a run of stars, so this is a
+ * two-pointer glob matcher: O(pattern x action) worst case, no backtracking
+ * blow-up.
+ */
+function actionPatternMatches(pattern: string, action: string): boolean {
+  const p = pattern.toLowerCase();
+  const a = action.toLowerCase();
+  let pi = 0;
+  let ai = 0;
+  let starPi = -1;
+  let starAi = 0;
+  while (ai < a.length) {
+    if (pi < p.length && p[pi] === "*") {
+      starPi = pi++;
+      starAi = ai;
+    } else if (pi < p.length && (p[pi] === "?" || p[pi] === a[ai])) {
+      pi++;
+      ai++;
+    } else if (starPi >= 0) {
+      pi = starPi + 1;
+      ai = ++starAi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
+}
+
+/**
+ * Whether a statement's `Action` / `NotAction` grants `sts:AssumeRole`, the way
+ * IAM reads them. `Action` grants when any pattern matches; `NotAction` grants
+ * when no pattern matches (every action except the listed ones).
+ */
+function allowsAssumeRole(stmt: {
+  Action?: unknown;
+  NotAction?: unknown;
+}): boolean {
+  if (stmt.Action !== undefined) {
+    return asList(stmt.Action).some((a) =>
+      actionPatternMatches(a, ASSUME_ROLE_ACTION),
     );
-  });
+  }
+  if (stmt.NotAction !== undefined) {
+    return !asList(stmt.NotAction).some((a) =>
+      actionPatternMatches(a, ASSUME_ROLE_ACTION),
+    );
+  }
+  return false;
 }
 
 type PrincipalKind = "root" | "role" | "other";
@@ -224,10 +269,11 @@ export function evaluateTrustPolicy(
     const stmt = raw as {
       Effect?: unknown;
       Action?: unknown;
+      NotAction?: unknown;
       Principal?: unknown;
       Condition?: unknown;
     } | null;
-    if (!stmt || stmt.Effect !== "Allow" || !allowsAssumeRole(stmt.Action)) {
+    if (!stmt || stmt.Effect !== "Allow" || !allowsAssumeRole(stmt)) {
       continue;
     }
     const principalField = stmt.Principal;
