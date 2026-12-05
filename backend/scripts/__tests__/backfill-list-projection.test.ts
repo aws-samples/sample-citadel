@@ -8,7 +8,7 @@
  *   - Projection row shape and dry-run vs apply logic
  */
 import * as path from "path";
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
 
 // ---------------------------------------------------------------------------
 // We mock readRegistrySequentially so the test never touches AWS.
@@ -84,27 +84,56 @@ describe("backfill-list-projection", () => {
 
     test("exits with error when --registry-id is missing", () => {
       expect(() => {
-        execSync(
-          `npx ts-node ${scriptPath} --table-agents test --table-tools test 2>&1`,
-          { encoding: "utf-8", timeout: 15000 },
+        execFileSync(
+          "npx",
+          [
+            "ts-node",
+            scriptPath,
+            "--table-agents",
+            "test",
+            "--table-tools",
+            "test",
+          ],
+          { encoding: "utf8", stdio: "pipe", timeout: 15000 },
         );
       }).toThrow();
     });
 
     test("exits with error when --table-agents is missing", () => {
       expect(() => {
-        execSync(
-          `npx ts-node ${scriptPath} --registry-id test --table-tools test 2>&1`,
-          { encoding: "utf-8", timeout: 15000 },
+        execFileSync(
+          "npx",
+          [
+            "ts-node",
+            scriptPath,
+            "--registry-id",
+            "test",
+            "--table-tools",
+            "test",
+          ],
+          { encoding: "utf8", stdio: "pipe", timeout: 15000 },
         );
       }).toThrow();
     });
 
     test("script file exists and is valid TypeScript", () => {
-      const result = execSync(
-        `cd ${path.resolve(__dirname, "../..")} && npx tsc --noEmit --strict ${scriptPath} 2>&1 || true`,
-        { encoding: "utf-8", timeout: 30000 },
-      );
+      let result: string;
+      try {
+        result = execFileSync(
+          "npx",
+          ["tsc", "--noEmit", "--strict", scriptPath],
+          {
+            cwd: path.resolve(__dirname, "../.."),
+            encoding: "utf8",
+            stdio: "pipe",
+            timeout: 30000,
+          },
+        );
+      } catch (err) {
+        // tsc exits non-zero on type errors; the test only needs the combined output.
+        const e = err as { stdout?: string | Buffer; stderr?: string | Buffer };
+        result = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+      }
       expect(typeof result).toBe("string");
     });
   });
