@@ -87,4 +87,43 @@ describe("computeAgentPolicies model actions (PR-5)", () => {
       `arn:aws:bedrock:${region}::foundation-model/anthropic.claude-sonnet-4-20250514-v1:0`,
     ]);
   });
+  describe("wildcard model ids (CIT-626 defence in depth)", () => {
+    test.each(["*", "anthropic.*", "anthropic.claude-?"])(
+      "models containing %s is refused",
+      (id) => {
+        expect(() =>
+          computeAgentPolicies("agent-1", { models: [id] }, accountId, region),
+        ).toThrow(/wildcard/i);
+      },
+    );
+
+    test("a wildcard anywhere in modelResources is refused", () => {
+      expect(() =>
+        computeAgentPolicies(
+          "agent-1",
+          {
+            models: ["anthropic.claude-sonnet-4-20250514-v1:0"],
+            modelResources: ["arn:aws:bedrock:*::foundation-model/*"],
+          },
+          accountId,
+          region,
+        ),
+      ).toThrow(/wildcard/i);
+    });
+
+    test("a concrete model id and concrete modelResources are still accepted", () => {
+      const policies = computeAgentPolicies(
+        "agent-1",
+        {
+          models: ["anthropic.claude-sonnet-4-20250514-v1:0"],
+          modelResources: [
+            `arn:aws:bedrock:${region}::foundation-model/anthropic.claude-sonnet-4-20250514-v1:0`,
+          ],
+        },
+        accountId,
+        region,
+      );
+      expect(policies).toHaveLength(1);
+    });
+  });
 });

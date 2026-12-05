@@ -2,7 +2,10 @@
  * Tests for agent-credential-vender model-catalog integration.
  *
  * Verifies the vender reads MODEL_CATALOG_TABLE to compute inference-profile
- * ARNs and passes them as modelResources to computeAgentPolicies.
+ * ARNs and passes them as modelResources to computeAgentPolicies, and that
+ * every declared model must be an enabled catalog entry (CIT-626: fail
+ * closed on a missing, disabled, wildcard, unset-table or unreadable catalog;
+ * caller-supplied modelResources are never honoured).
  */
 
 const mockGetAccountContext = jest.fn();
@@ -87,7 +90,28 @@ describe("agent-credential-vender model-catalog integration", () => {
     });
   });
 
-  function setupDynamoMock(catalogEntry?: Record<string, unknown>): void {
+  const SONNET = "anthropic.claude-sonnet-4-20250514-v1:0";
+  const SONNET_KEY = "anthropic-claude-sonnet-4-20250514-v1-0";
+
+  function catalogEntry(
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      modelKey: SONNET_KEY,
+      baseModelId: SONNET,
+      status: "enabled",
+      regionProfiles: {
+        us: `us.${SONNET}`,
+        eu: `eu.${SONNET}`,
+      },
+      ...overrides,
+    };
+  }
+
+  /** Catalog lookups resolve by modelKey; `catalog` maps key -> item or Error. */
+  function setupDynamoMock(
+    catalog: Record<string, Record<string, unknown> | Error | undefined>,
+  ): void {
     mockDynamoSend.mockImplementation((command: unknown) => {
       const input =
         (command as { input?: Record<string, unknown> }).input || {};
@@ -102,100 +126,276 @@ describe("agent-credential-vender model-catalog integration", () => {
         });
       }
       if (tableName === "model-catalog-table") {
-        // The vender looks up by modelKey (derived from modelId)
-        return Promise.resolve({ Item: catalogEntry });
+        const key = (input.Key as { modelKey: string }).modelKey;
+        const entry = catalog[key];
+        if (entry instanceof Error) return Promise.reject(entry);
+        return Promise.resolve({ Item: entry });
       }
       return Promise.resolve({});
     });
   }
 
+  function modelPolicyOf(): { actions: string[]; resources: string[] } {
+    const policies = mockEnsureRole.mock.calls[0][1];
+    return policies.find((p: { actions: string[] }) =>
+      p.actions.includes("bedrock:InvokeModel"),
+    );
+  }
+
   test("uses inference-profile ARNs from model catalog when available", async () => {
-    setupDynamoMock({
-      modelKey: "anthropic_claude-sonnet-4-20250514-v1_0",
-      baseModelId: "anthropic.claude-sonnet-4-20250514-v1:0",
-      regionProfiles: {
-        us: "us.anthropic.claude-sonnet-4-20250514-v1:0",
-        eu: "eu.anthropic.claude-sonnet-4-20250514-v1:0",
-      },
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry() });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [SONNET] },
     });
+
+    expect(result.error).toBeUndefined();
+    expect(mockEnsureRole).toHaveBeenCalledTimes(1);
+    const modelPolicy = modelPolicyOf();
+    expect(modelPolicy).toBeDefined();
+    expect(modelPolicy.resources).toContainEqual(
+      `arn:aws:bedrock:${REGION}::foundation-model/${SONNET}`,
+    );
+    expect(modelPolicy.resources).toContainEqual(
+      `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/us.${SONNET}`,
+    );
+    expect(modelPolicy.resources).toContainEqual(
+      `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/eu.${SONNET}`,
+    );
+  });
+
+  test("an enabled model with no region profiles yields only its catalog foundation-model ARN", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry({ regionProfiles: {} }) });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [SONNET] },
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(modelPolicyOf().resources).toEqual([
+      `arn:aws:bedrock:${REGION}::foundation-model/${SONNET}`,
+    ]);
+  });
+
+  test("an enabled model yields only catalog ARNs", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry() });
 
     await handler({
       agentId: "agent-1",
       org: ORG,
-      requiredPermissions: {
-        models: ["anthropic.claude-sonnet-4-20250514-v1:0"],
-      },
+      requiredPermissions: { models: [SONNET] },
     });
 
-    expect(mockEnsureRole).toHaveBeenCalledTimes(1);
-    const policies = mockEnsureRole.mock.calls[0][1];
-    const modelPolicy = policies.find((p: { actions: string[] }) =>
-      p.actions.includes("bedrock:InvokeModel"),
-    );
-    expect(modelPolicy).toBeDefined();
-    // Should have foundation-model ARN + inference-profile ARNs
-    expect(modelPolicy.resources).toContainEqual(
-      `arn:aws:bedrock:${REGION}::foundation-model/anthropic.claude-sonnet-4-20250514-v1:0`,
-    );
-    expect(modelPolicy.resources).toContainEqual(
-      `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/us.anthropic.claude-sonnet-4-20250514-v1:0`,
-    );
-    expect(modelPolicy.resources).toContainEqual(
-      `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/eu.anthropic.claude-sonnet-4-20250514-v1:0`,
+    expect(modelPolicyOf().resources.sort()).toEqual(
+      [
+        `arn:aws:bedrock:${REGION}::foundation-model/${SONNET}`,
+        `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/us.${SONNET}`,
+        `arn:aws:bedrock:${REGION}:${ACCOUNT_ID}:inference-profile/eu.${SONNET}`,
+      ].sort(),
     );
   });
 
-  test("falls back to foundation-model ARN when catalog entry missing", async () => {
-    setupDynamoMock(undefined); // no catalog entry
+  test("caller-supplied modelResources are ignored", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry() });
 
-    await handler({
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: {
+        models: [SONNET],
+        modelResources: ["arn:aws:bedrock:*::foundation-model/*"],
+      },
+    });
+
+    expect(result.error).toBeUndefined();
+    const resources = modelPolicyOf().resources;
+    expect(resources).not.toContain("arn:aws:bedrock:*::foundation-model/*");
+    expect(resources.every((r: string) => !r.includes("*"))).toBe(true);
+  });
+
+  test("caller-supplied modelResources never widen a vend whose model is not enabled", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry({ status: "discovered" }) });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: {
+        models: [SONNET],
+        modelResources: ["arn:aws:bedrock:*::foundation-model/*"],
+      },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["a bare wildcard", "*"],
+    ["a trailing wildcard", "anthropic.*"],
+    ["a single-char wildcard", "anthropic.claude-?"],
+    ["an ARN", "arn:aws:bedrock:us-west-2::foundation-model/anything"],
+    ["a path-like id", "anthropic/claude"],
+    ["an empty id", ""],
+    ["a non-string id", 42 as unknown as string],
+  ])("refuses %s as a model id without a catalog read", async (_label, id) => {
+    setupDynamoMock({});
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [id] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toMatch(/invalid model id/i);
+    expect(result.retryable).toBeUndefined();
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+    const catalogReads = mockDynamoSend.mock.calls.filter(
+      ([cmd]) =>
+        (cmd as { input?: { TableName?: string } }).input?.TableName ===
+        "model-catalog-table",
+    );
+    expect(catalogReads).toHaveLength(0);
+  });
+
+  test("a disabled catalog model is refused with MODEL_NOT_ENABLED", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry({ status: "disabled" }) });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [SONNET] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("MODEL_NOT_ENABLED");
+    expect(result.retryable).toBeUndefined();
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+    expect(mockAssumeScopedRole).not.toHaveBeenCalled();
+  });
+
+  test("a catalog entry with no status is refused with MODEL_NOT_ENABLED", async () => {
+    setupDynamoMock({ [SONNET_KEY]: catalogEntry({ status: undefined }) });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [SONNET] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("MODEL_NOT_ENABLED");
+  });
+
+  test("one disabled model among several refuses the whole vend", async () => {
+    const other = "amazon.nova-pro-v1:0";
+    setupDynamoMock({
+      [SONNET_KEY]: catalogEntry(),
+      "amazon-nova-pro-v1-0": catalogEntry({
+        modelKey: "amazon-nova-pro-v1-0",
+        baseModelId: other,
+        status: "disabled",
+      }),
+    });
+
+    const result = await handler({
+      agentId: "agent-1",
+      org: ORG,
+      requiredPermissions: { models: [SONNET, other] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("MODEL_NOT_ENABLED");
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+  });
+
+  test("refuses when the catalog entry is missing (no foundation-model fallback)", async () => {
+    setupDynamoMock({});
+
+    const result = await handler({
       agentId: "agent-2",
       org: ORG,
-      requiredPermissions: {
-        models: ["anthropic.claude-sonnet-4-20250514-v1:0"],
-      },
+      requiredPermissions: { models: [SONNET] },
     });
 
-    expect(mockEnsureRole).toHaveBeenCalledTimes(1);
-    const policies = mockEnsureRole.mock.calls[0][1];
-    const modelPolicy = policies.find((p: { actions: string[] }) =>
-      p.actions.includes("bedrock:InvokeModel"),
-    );
-    expect(modelPolicy).toBeDefined();
-    // Only foundation-model ARN (graceful degradation)
-    expect(modelPolicy.resources).toEqual([
-      `arn:aws:bedrock:${REGION}::foundation-model/anthropic.claude-sonnet-4-20250514-v1:0`,
-    ]);
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("MODEL_NOT_ENABLED");
+    expect(mockEnsureRole).not.toHaveBeenCalled();
   });
 
-  test("falls back when MODEL_CATALOG_TABLE is unset", async () => {
+  test("refuses when a catalog entry's baseModelId differs from the declared id (key collision)", async () => {
+    setupDynamoMock({
+      [SONNET_KEY]: catalogEntry({ baseModelId: "other.model-v1:0" }),
+    });
+
+    const result = await handler({
+      agentId: "agent-2",
+      org: ORG,
+      requiredPermissions: { models: [SONNET] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("MODEL_NOT_ENABLED");
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+  });
+
+  test("refuses with a non-retryable error when MODEL_CATALOG_TABLE is unset", async () => {
     const savedTable = process.env.MODEL_CATALOG_TABLE;
     delete process.env.MODEL_CATALOG_TABLE;
+    try {
+      setupDynamoMock({ [SONNET_KEY]: catalogEntry() });
 
+      const result = await handler({
+        agentId: "agent-3",
+        org: ORG,
+        requiredPermissions: { models: [SONNET] },
+      });
+
+      expect(result.credentials).toBeNull();
+      expect(result.error).toMatch(/MODEL_CATALOG_TABLE/);
+      expect(result.retryable).toBeUndefined();
+      expect(mockEnsureRole).not.toHaveBeenCalled();
+    } finally {
+      process.env.MODEL_CATALOG_TABLE = savedTable;
+    }
+  });
+
+  test("a catalog read error returns a retryable refusal", async () => {
     setupDynamoMock({
-      modelKey: "anthropic_claude-sonnet-4-20250514-v1_0",
-      baseModelId: "anthropic.claude-sonnet-4-20250514-v1:0",
-      regionProfiles: { us: "us.anthropic.claude-sonnet-4-20250514-v1:0" },
+      [SONNET_KEY]: new Error("ProvisionedThroughputExceeded"),
     });
 
-    await handler({
-      agentId: "agent-3",
+    const result = await handler({
+      agentId: "agent-4",
       org: ORG,
-      requiredPermissions: {
-        models: ["anthropic.claude-sonnet-4-20250514-v1:0"],
-      },
+      requiredPermissions: { models: [SONNET] },
     });
 
-    expect(mockEnsureRole).toHaveBeenCalledTimes(1);
-    const policies = mockEnsureRole.mock.calls[0][1];
-    const modelPolicy = policies.find((p: { actions: string[] }) =>
-      p.actions.includes("bedrock:InvokeModel"),
-    );
-    // Foundation-model ARN only (catalog not consulted)
-    expect(modelPolicy.resources).toEqual([
-      `arn:aws:bedrock:${REGION}::foundation-model/anthropic.claude-sonnet-4-20250514-v1:0`,
-    ]);
+    expect(result.credentials).toBeNull();
+    expect(result.retryable).toBe(true);
+    expect(result.error).toMatch(/model catalog/i);
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+    expect(mockAssumeScopedRole).not.toHaveBeenCalled();
+  });
 
-    process.env.MODEL_CATALOG_TABLE = savedTable;
+  test("a vend with no declared models does not touch the catalog table", async () => {
+    const savedTable = process.env.MODEL_CATALOG_TABLE;
+    delete process.env.MODEL_CATALOG_TABLE;
+    try {
+      setupDynamoMock({});
+      const result = await handler({
+        agentId: "agent-5",
+        org: ORG,
+        requiredPermissions: { dataStores: [], models: [] },
+      });
+      expect(result.credentials).toBeNull();
+      expect(result.error).toBeUndefined();
+    } finally {
+      process.env.MODEL_CATALOG_TABLE = savedTable;
+    }
   });
 });

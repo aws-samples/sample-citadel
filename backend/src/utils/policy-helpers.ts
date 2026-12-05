@@ -104,6 +104,18 @@ export function computeAgentPolicies(
 
   // 1. Bedrock model invocation scoped to declared models
   if (permissions.models && permissions.models.length > 0) {
+    // Defence in depth (CIT-626): the credential vender resolves ARNs from the
+    // model catalog, but this helper must never emit a wildcard grant itself.
+    for (const value of [
+      ...permissions.models,
+      ...(permissions.modelResources ?? []),
+    ]) {
+      if (typeof value !== "string" || /[*?]/.test(value)) {
+        throw new Error(
+          `Refusing wildcard or non-string Bedrock model entry: ${JSON.stringify(value)}`,
+        );
+      }
+    }
     const resources =
       permissions.modelResources && permissions.modelResources.length > 0
         ? permissions.modelResources
