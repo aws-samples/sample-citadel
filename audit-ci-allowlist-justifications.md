@@ -308,3 +308,25 @@ features used in the project). No 0.5.x release of `@tailwindcss/typography` shi
 1. Check for a picomatch release beyond 4.0.7 that patches the advisory.
 2. When available, bump (or add `overrides`) and remove this allowlist entry from `.audit-ci.json` and `frontend/.audit-ci.json`.
 3. Dependabot will propose the upgrade when a patched version is published.
+
+## GHSA-3924-r96c-gp9w — minimatch (LOW cache-key weighting bypass via `__proto__` key in the shared matcher cache)
+
+**Added: 2026-12-05** | **revisitBy: 2027-03-05**
+
+**Allowlist entry:** `GHSA-3924-r96c-gp9w|aws-cdk-lib>minimatch` (path-scoped, so the same advisory on any other path still fails the audit). Present in `.audit-ci.json` only; the frontend lockfile resolves `minimatch@11.0.10` and needs no entry.
+
+**Affected instances:**
+- Root lockfile: `node_modules/aws-cdk-lib/node_modules/minimatch@11.0.9` (bundled inside `aws-cdk-lib@2.278.0`; advisory range `>=11.0.6 <=11.0.9`, fixed in `11.0.10`, CVSS 3.7).
+
+**Resolved elsewhere:** the hoisted `node_modules/minimatch` is fixed. `overrides.minimatch` was raised from `>=11.0.1 <12` to `>=11.0.10 <12` and the lockfile re-resolved to `minimatch@11.0.10`.
+
+**Why remediation is blocked:** `aws-cdk-lib` lists `minimatch` in `bundleDependencies`, so npm `overrides` do not replace the bundled copy. `aws-cdk-lib@2.278.0` is the latest release (`npm view aws-cdk-lib dist-tags.latest`, 2026-12-05) and still bundles `minimatch@11.0.9`.
+
+**Exposure & Risk Acceptance:**
+- `aws-cdk-lib` runs at CDK synth time only and is not part of any deployed Lambda or runtime bundle.
+- The advisory affects the shared matcher cache keyed on caller-supplied patterns; CDK passes developer-authored globs, never user input.
+- Acceptance: risk is minimal; the entry is removed as soon as an `aws-cdk-lib` release bundles `minimatch >=11.0.10`.
+
+**Recommended follow-ups:**
+1. Check each `aws-cdk-lib` release for a bundled `minimatch >=11.0.10`.
+2. When available, bump `aws-cdk-lib` and remove this allowlist entry from `.audit-ci.json`.

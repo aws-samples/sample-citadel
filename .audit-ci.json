@@ -4,8 +4,10 @@
   "moderate": true,
   "high": true,
   "critical": true,
-  "allowlist": [],
+  "allowlist": [
+    "GHSA-3924-r96c-gp9w|aws-cdk-lib>minimatch"
+  ],
   "report": true,
   "skip-dev": false,
-  "_comment": "No active allowlist entries. Removed 2026-12-01: GHSA-3g3m-2fjr-6pw4 (glob; cleared by the overrides.glob floor >=14.0.6 <15 in package.json, resolves glob 14.0.7), GHSA-g3hv-75wg-m249 (minimatch; resolves 11.0.9 via the overrides.minimatch floor, no longer reported), GHSA-fc5q-39xc-vjpf (picomatch; advisory withdrawn upstream 2026-11-18). Earlier removal: GHSA-gcqx-w48m-w2h4 (deepmerge, resolved). See audit-ci-allowlist-justifications.md for details."
+  "_comment": "Carries GHSA-3924-r96c-gp9w|aws-cdk-lib>minimatch (minimatch >=11.0.6 <=11.0.9, LOW; copy bundled inside aws-cdk-lib@2.278.0, which is the latest release, so overrides cannot reach it; build-time only). Earlier history: Removed 2026-12-01: GHSA-3g3m-2fjr-6pw4 (glob; cleared by the overrides.glob floor >=14.0.6 <15 in package.json, resolves glob 14.0.7), GHSA-g3hv-75wg-m249 (minimatch; resolves 11.0.9 via the overrides.minimatch floor, no longer reported), GHSA-fc5q-39xc-vjpf (picomatch; advisory withdrawn upstream 2026-11-18). Earlier removal: GHSA-gcqx-w48m-w2h4 (deepmerge, resolved). See audit-ci-allowlist-justifications.md for details."
 }
