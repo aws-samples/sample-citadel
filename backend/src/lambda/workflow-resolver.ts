@@ -626,7 +626,7 @@ async function updateWorkflow(
       if (publishedAppId) {
         throw new Error(
           `Cannot change the definition of workflow ${input.workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
-            `Unpublish the app first, or unbind the workflow from the app.`,
+            `Unpublish the app first.`,
         );
       }
       resetToDraft = true;
@@ -1293,7 +1293,7 @@ async function unpublishWorkflow(
   if (publishedAppId) {
     throw new Error(
       `Cannot unpublish workflow ${workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
-        `Unpublish the app first, or unbind the workflow from the app.`,
+        `Unpublish the app first.`,
     );
   }
 

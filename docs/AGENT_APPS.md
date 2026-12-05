@@ -81,7 +81,9 @@ A `--reconcile-bindings` mode in `reconcile-legacy-rows` detects and optionally 
 The app detail view (Agent Apps → select an app) includes a **Workflows**
 tab for managing the workflows bound to the app:
 
-- Bind and unbind workflows to the app.
+- Bind and unbind workflows to the app. While the app is `PUBLISHED` this
+  is refused for everyone, the owner included; see
+  [The workflow set is frozen while an app is PUBLISHED](#the-workflow-set-is-frozen-while-an-app-is-published).
 - Each workflow card carries per-card actions:
   - **Run** — gated on the workflow being `PUBLISHED`.
   - **Publish** — shown for `DRAFT` workflows; server-side validation
@@ -100,6 +102,33 @@ Related app-level behaviour:
   has at least one workflow, deep-linking to
   `/agent-apps/:id?tab=workflows`, and an **API dashboard** quick-action
   once the app is `PUBLISHED`. The status filter tabs include `PUBLISHED`.
+
+### The workflow set is frozen while an app is PUBLISHED
+
+The public endpoint serves `#META.workflowIds`, and the publish gate (owner
+only, registry status `APPROVED`) runs once, when the app moves to
+`PUBLISHED`. A change to the workflow set after that point would reach live
+traffic without passing the gate, so the binding service
+(`backend/src/services/app-workflow-binding.ts`) refuses `bind` and `unbind`
+when the app's `#META.status` is `PUBLISHED`, for every caller:
+
+> App `<appId>` is PUBLISHED: unpublish the app before changing its workflows
+
+This covers `bindWorkflowToApp`, `unbindWorkflowFromApp` and
+`importBlueprint` (which refuses before it writes the new workflow row, so no
+orphan row is left). `deleteWorkflow` of a workflow bound to a `PUBLISHED` app
+is refused with the same message instead of leaving its id in the live set.
+`DRAFT`, `PENDING_APPROVAL`, `APPROVED` and other statuses are unchanged.
+The change path is: unpublish the app, change the set, get the app approved
+again, publish.
+
+Publishing a workflow that is bound to a `PUBLISHED` app makes it callable on
+the endpoint, so `publishWorkflow` additionally requires the caller to be that
+app's owner (or an admin), on top of the workflow publish gate. A workflow
+with no app, or bound to an app in any other status, keeps the workflow
+publish gate only. The status is read before the binding write and is not part
+of the transaction, so an app published in the same instant as a bind is not
+caught.
 
 ## Manifest write conflicts
 
