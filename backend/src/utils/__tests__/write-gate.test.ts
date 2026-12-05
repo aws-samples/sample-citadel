@@ -35,6 +35,7 @@ jest.mock("../../services/registry-service", () => ({
 }));
 
 import {
+  assertAppOwner,
   assertWriteAllowed,
   __resetWriteGateForTest,
   type WriteAction,
@@ -709,5 +710,107 @@ describe("assertWriteAllowed", () => {
         assertWriteAllowed("project", ev(["developer"]), { action: "create" }),
       ).rejects.toThrow("UnauthorizedError");
     });
+  });
+});
+
+// CIT-630: the hard (unstaged) owner check publishWorkflow adds for a workflow
+// bound to a PUBLISHED app. Same manifest rule as assertManifestAccess(...,
+// "owner"): admin bypass, same org, explicit owner entry or implicit creator.
+describe("assertAppOwner", () => {
+  beforeEach(() => {
+    emitMetricsMock.mockReset();
+    extractOrgMock.mockReset().mockResolvedValue("org-1");
+    getResourceMock.mockReset();
+    __resetWriteGateForTest();
+    process.env.REGISTRY_ID = "reg-1";
+    // The role-gate mode must not matter: this check is never staged.
+    delete process.env.ROLE_GATE_PARAMETER;
+  });
+
+  afterEach(() => {
+    delete process.env.REGISTRY_ID;
+    jest.restoreAllMocks();
+  });
+
+  test("allows an explicit owner of the app", async () => {
+    getResourceMock.mockResolvedValue(
+      manifestRecord({
+        orgId: "org-1",
+        access: { "user-1": { role: "owner" } },
+      }),
+    );
+    await expect(
+      assertAppOwner("app-1", ev(["architect"])),
+    ).resolves.toBeUndefined();
+    expect(getResourceMock).toHaveBeenCalledWith("agent", "app-1");
+  });
+
+  test("allows the implicit creator-owner of a legacy app with no access entries", async () => {
+    getResourceMock.mockResolvedValue(
+      manifestRecord({ orgId: "org-1", createdBy: "user-1", access: {} }),
+    );
+    await expect(
+      assertAppOwner("app-1", ev(["architect"])),
+    ).resolves.toBeUndefined();
+  });
+
+  test("refuses an editor", async () => {
+    getResourceMock.mockResolvedValue(
+      manifestRecord({
+        orgId: "org-1",
+        access: { "user-1": { role: "editor" } },
+      }),
+    );
+    await expect(assertAppOwner("app-1", ev(["architect"]))).rejects.toThrow(
+      "Access denied: requires owner role for app app-1",
+    );
+  });
+
+  test("refuses an owner of another organisation", async () => {
+    extractOrgMock.mockResolvedValue("org-2");
+    getResourceMock.mockResolvedValue(
+      manifestRecord({
+        orgId: "org-1",
+        access: { "user-1": { role: "owner" } },
+      }),
+    );
+    await expect(assertAppOwner("app-1", ev(["architect"]))).rejects.toThrow(
+      "requires owner role for app app-1",
+    );
+  });
+
+  test("refuses when the app record is missing", async () => {
+    getResourceMock.mockResolvedValue(null);
+    await expect(assertAppOwner("app-1", ev(["architect"]))).rejects.toThrow(
+      "requires owner role for app app-1",
+    );
+  });
+
+  test("refuses when the registry lookup fails (fail closed)", async () => {
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    getResourceMock.mockRejectedValue(new Error("registry down"));
+    await expect(assertAppOwner("app-1", ev(["architect"]))).rejects.toThrow(
+      "requires owner role for app app-1",
+    );
+  });
+
+  test("refuses an unresolvable organisation", async () => {
+    extractOrgMock.mockResolvedValue(null);
+    getResourceMock.mockResolvedValue(
+      manifestRecord({
+        orgId: "org-1",
+        access: { "user-1": { role: "owner" } },
+      }),
+    );
+    await expect(assertAppOwner("app-1", ev(["architect"]))).rejects.toThrow(
+      "requires owner role for app app-1",
+    );
+  });
+
+  test("lets an admin through without a registry read", async () => {
+    await expect(
+      assertAppOwner("app-1", ev(["admin"])),
+    ).resolves.toBeUndefined();
+    expect(getResourceMock).not.toHaveBeenCalled();
   });
 });

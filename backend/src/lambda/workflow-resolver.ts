@@ -26,7 +26,7 @@ import {
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
-import { assertWriteAllowed } from "../utils/write-gate";
+import { assertAppOwner, assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
@@ -281,12 +281,26 @@ async function gateWorkflowWrite(
       });
     // unpublishWorkflow shares publishWorkflow's gate category: whoever may
     // publish a workflow may retire it.
-    case "publishWorkflow":
     case "unpublishWorkflow":
       return assertWriteAllowed("workflow", event, {
         action: "publish",
         appId: await storedWorkflowAppId(args.workflowId),
       });
+    case "publishWorkflow": {
+      const boundAppId = await storedWorkflowAppId(args.workflowId);
+      await assertWriteAllowed("workflow", event, {
+        action: "publish",
+        appId: boundAppId,
+      });
+      // CIT-630: publishing a workflow bound to a PUBLISHED app makes it
+      // callable on the live endpoint, which only the app's owner may do.
+      // The editor-level publish gate above is staged and weaker, so the owner
+      // is required in addition to it, never instead.
+      if (boundAppId && (await publishedBoundAppId({ appId: boundAppId }))) {
+        await assertAppOwner(boundAppId, event);
+      }
+      return;
+    }
     default:
       return;
   }

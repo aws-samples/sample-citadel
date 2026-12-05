@@ -195,6 +195,40 @@ async function evaluateWorkflow(
   }
 }
 
+/**
+ * Hard owner check on an app, for the callers that must be the app's owner
+ * (CIT-630: publishWorkflow on a workflow bound to a PUBLISHED app). The same
+ * manifest rule as the registry resolver's `assertManifestAccess(..., "owner")`:
+ * an admin, or a caller in the manifest's organisation with an owner entry (or
+ * the implicit creator-owner of a legacy app). Unlike `assertWriteAllowed` it
+ * is not staged by the role-gate mode. Fails closed: a missing record, an
+ * unresolved organisation or a failed registry read is a denial.
+ */
+export async function assertAppOwner(
+  appId: string,
+  event: unknown,
+): Promise<void> {
+  if (isAdminFromEvent(event)) return;
+  const denied = new Error(
+    `Access denied: requires owner role for app ${appId}`,
+  );
+  let allowed = false;
+  try {
+    const record = await getRegistryService().getResource("agent", appId);
+    if (record) {
+      allowed = callerMeetsAppRole(
+        readAppManifest(record),
+        createAuthContext(event).userId,
+        await extractOrgFromEvent(event),
+        "owner",
+      );
+    }
+  } catch (err) {
+    console.error("write-gate: app owner lookup failed", { appId, err });
+  }
+  if (!allowed) throw denied;
+}
+
 function evaluateTool(event: unknown, row: WriteGateRow): Denial | null {
   const permission =
     row.action === "create" ? "registry:create" : "registry:update";
