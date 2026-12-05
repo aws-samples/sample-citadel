@@ -529,6 +529,76 @@ class TestParkedSweepUsesTheStatusIndex:
         h.orch_table.get_item.assert_not_called()
 
 
+class TestParkedSweepWhileTheIndexIsNotReady:
+    """The status-index is missing or backfilling right after the deploy that adds it."""
+
+    @staticmethod
+    def _client_error(code, message):
+        return ClientError({"Error": {"Code": code, "Message": message}}, "Query")
+
+    @pytest.mark.parametrize(
+        "code,message",
+        [
+            ("ResourceNotFoundException", "Requested resource not found"),
+            (
+                "ValidationException",
+                "Cannot read from backfilling global secondary index: status-index",
+            ),
+            ("ValidationException", "The table does not have the specified index: status-index"),
+        ],
+    )
+    def test_the_parked_sweep_is_skipped_with_a_warning_and_no_error(
+        self, code, message, caplog
+    ):
+        stalled = _stale_row()
+        with Harness(tracking=[stalled], orchestrations={"orch-1": _orchestration()}) as h:
+            h.orch_table.query.side_effect = self._client_error(code, message)
+            with caplog.at_level("WARNING", logger=wd._logger.name):
+                result = wd.handler({}, None)  # must not raise
+
+        assert result["errors"] == 0
+        assert result["parkedSweepSkipped"] is True
+        assert result["scannedParked"] == 0
+        assert any(
+            "skipping the parked sweep" in r.getMessage() and r.levelname == "WARNING"
+            for r in caplog.records
+        )
+
+    def test_the_tracking_sweep_still_runs_and_only_the_stalled_metric_is_emitted(self):
+        with Harness(
+            tracking=[_stale_row()], orchestrations={"orch-1": _orchestration()}
+        ) as h:
+            h.orch_table.query.side_effect = self._client_error(
+                "ResourceNotFoundException", "Invalid index: status-index"
+            )
+            result = wd.handler({}, None)
+
+        assert result["stalled"] == 1
+        h.orch_table.update_item.assert_called_once()
+        names = [
+            m["MetricName"]
+            for call in h.cw.put_metric_data.call_args_list
+            for m in call.kwargs["MetricData"]
+        ]
+        assert names == [wd.STALLED_METRIC_NAME]  # no gauges: nothing was observed
+
+    def test_an_unrelated_validation_error_still_raises(self):
+        with Harness() as h:
+            h.orch_table.query.side_effect = self._client_error(
+                "ValidationException", "Invalid KeyConditionExpression: Syntax error"
+            )
+            with pytest.raises(ClientError):
+                wd.handler({}, None)
+
+    def test_a_throttling_error_still_raises(self):
+        with Harness() as h:
+            h.orch_table.query.side_effect = self._client_error(
+                "ProvisionedThroughputExceededException", "slow down"
+            )
+            with pytest.raises(ClientError):
+                wd.handler({}, None)
+
+
 # ---------------------------------------------------------------------------
 # CIT-032: the watchdog owns expiry of a supervisor escalation wait
 # ---------------------------------------------------------------------------

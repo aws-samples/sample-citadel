@@ -142,7 +142,7 @@ async function main(argv) {
   };
 
   // --incremental: a fresh watermark means the Lambda would start nothing.
-  let before = { watermark: null, pending: null };
+  let before;
   if (args.incremental) {
     const read = await step("state-before", async () => {
       const parsed = await readState();
