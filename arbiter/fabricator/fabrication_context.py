@@ -43,3 +43,33 @@ def lookup_tool_key(tool_name: str) -> str | None:
     if keys is None:
         return None
     return keys.get(tool_name)
+
+
+# Per-job map {basename -> (s3_key, sha256)} recorded by upload_agent_to_s3
+# (CIT-625). store_agent_config_registry consults it: a model-chosen
+# ``file_name`` is accepted only when this job uploaded a file with that
+# basename, and the digest it stamps on the record is the one computed at
+# upload time, never a value the model supplied. process_event installs a
+# real dict before any tool runs so every tool call (each of which may run in
+# a copied context) mutates the same object; ``record_agent_upload`` creates
+# one lazily only for callers outside process_event.
+fabrication_agent_uploads: ContextVar[dict[str, tuple[str, str]]] = ContextVar(
+    "fabrication_agent_uploads", default=None,  # type: ignore[arg-type]
+)
+
+
+def record_agent_upload(basename: str, s3_key: str, sha256: str) -> None:
+    """Record an agent file uploaded by this job: ``basename -> (s3_key, sha256)``."""
+    uploads = fabrication_agent_uploads.get(None)
+    if uploads is None:
+        uploads = {}
+        fabrication_agent_uploads.set(uploads)
+    uploads[basename] = (s3_key, sha256)
+
+
+def lookup_agent_upload(basename: str) -> tuple[str, str] | None:
+    """Return ``(s3_key, sha256)`` for an agent file this job uploaded, else None."""
+    uploads = fabrication_agent_uploads.get(None)
+    if uploads is None:
+        return None
+    return uploads.get(basename)

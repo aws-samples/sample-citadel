@@ -37,10 +37,13 @@ from deadline import (
     timed_out_failure_message,
 )
 from fabrication_context import (
+    fabrication_agent_uploads,
     fabrication_job_id,
     fabrication_org_id,
     fabrication_tool_keys,
+    lookup_agent_upload,
     lookup_tool_key,
+    record_agent_upload,
     record_tool_key,
 )
 from permission_deriver import derive_required_permissions
@@ -1241,6 +1244,10 @@ def upload_to_s3(file_path, folder, record_id=None):
 def upload_agent_to_s3(file_path, record_id=None):
     """Upload a agent file to S3"""
     _sha, _key = upload_to_s3(file_path, "agents", record_id=record_id)
+    # CIT-625: remember what this job uploaded, keyed by the basename the key
+    # ends in, so store_agent_config_registry binds only an uploaded file and
+    # stamps the digest computed here.
+    record_agent_upload(_key.rsplit("/", 1)[-1], _key, _sha)
     return _sha
 
 @tool
@@ -1608,6 +1615,76 @@ def store_tool_config_dynamo(
         print(f"[store_tool_config_dynamo] TRACEBACK: {traceback.format_exc()}")
         raise
 
+def _bind_agent_code_to_record(
+    *,
+    registry_id: str,
+    record_id: str,
+    source_key: str,
+    basename: str,
+    code_sha256: str,
+    custom_metadata: dict,
+) -> str:
+    """Bind a fabricated agent's code to its own registry record (CIT-625).
+
+    Server-side copies the job object to ``agents/{record_id}/{basename}``, the
+    key every reader derives from the record id, then stamps ``codeKey`` (that
+    scoped key) and ``codeSha256`` into the record's custom metadata. Readers
+    that find either field use the scoped key only and verify the digest.
+    Raises on any failure; the caller must then remove the record.
+
+    Returns the scoped key.
+    """
+    bucket_name = os.environ.get("AGENT_BUCKET_NAME")
+    if not bucket_name:
+        raise ValueError("AGENT_BUCKET_NAME environment variable is not set")
+    scoped_key = f"agents/{record_id}/{basename}"
+    boto3.client("s3").copy_object(
+        Bucket=bucket_name,
+        Key=scoped_key,
+        CopySource={"Bucket": bucket_name, "Key": source_key},
+    )
+    stamped = dict(custom_metadata)
+    stamped["codeKey"] = scoped_key
+    stamped["codeSha256"] = code_sha256
+    # GA PATCH shape, the same wrappers RegistryService.updateResource sends.
+    _get_registry_client().update_registry_record(
+        registryId=registry_id,
+        recordId=record_id,
+        descriptors={
+            "optionalValue": {
+                "custom": {
+                    "optionalValue": {
+                        "data": {
+                            "optionalValue": json.dumps(stamped, default=str),
+                        },
+                    },
+                },
+            },
+        },
+    )
+    return scoped_key
+
+
+def _discard_unbound_agent_record(registry_id: str, record_id: str) -> bool:
+    """Delete a just-created agent record whose code could not be bound.
+
+    Returns True when the record is gone. A record that carries ``codeSha256``
+    but has no scoped object fails closed in every reader (no flat fallback),
+    so a failed delete still cannot run foreign code; the caller reports it.
+    """
+    try:
+        _get_registry_client().delete_registry_record(
+            registryId=registry_id, recordId=record_id,
+        )
+        return True
+    except Exception as delete_err:  # noqa: BLE001
+        logger.error(
+            "[store_agent_config_registry] could not delete unbound record %s: %s",
+            record_id, type(delete_err).__name__,
+        )
+        return False
+
+
 @tool
 def store_agent_config_registry(
     file_name: str,
@@ -1635,6 +1712,14 @@ def store_agent_config_registry(
     to re-assert DRAFT — CreateRegistryRecord already leaves the record in
     DRAFT, and the registry rejects a DRAFT->DRAFT transition with
     ValidationException.
+
+    Code binding (CIT-625): a new record is created only for a ``file_name``
+    whose basename this job uploaded with ``upload_agent_to_s3``. The record
+    carries ``codeSha256`` from creation. Once the record id is known the job
+    object is copied server-side to ``agents/{recordId}/{basename}`` and
+    ``codeKey`` is stamped; if the copy or the stamp fails the record is
+    deleted and the registration raises, so no record exists whose code is
+    unbound.
 
     Requirements:
     - REGISTRY_ID environment variable must be set with the Registry ID.
@@ -1889,6 +1974,22 @@ def store_agent_config_registry(
                 )
             return True
 
+        # CIT-625: bind only code this job uploaded. ``file_name`` is chosen by
+        # the model; without this check a record could name any basename and
+        # resolve to a file another tenant left at the shared flat key. The
+        # digest stamped below is the one computed at upload time. Checked
+        # after the reuse path above, which writes no content.
+        code_basename = file_name.split("/")[-1]
+        uploaded = lookup_agent_upload(code_basename)
+        if uploaded is None:
+            raise FabricationError(
+                f"agent '{agent_id}' cannot be registered: file '{code_basename}' "
+                "was not uploaded by this fabrication job (call upload_agent_to_s3 "
+                "with the file first)"
+            )
+        job_key, code_sha256 = uploaded
+        custom_metadata["codeSha256"] = code_sha256
+
         # CreateRegistryRecord does NOT accept a recordId — the service generates
         # one. We use the agentId as the record name so records can be located
         # by name in subsequent operations.
@@ -1908,6 +2009,31 @@ def store_agent_config_registry(
         # Extract recordId from the ARN returned by CreateRegistryRecord.
         record_arn = response.get("recordArn", "")
         record_id = record_arn.rsplit("/", 1)[-1] if "/" in record_arn else agent_id
+
+        # CIT-625: copy the job object to the record's own key and stamp
+        # codeKey/codeSha256. A record whose code is not bound must never
+        # reach approval: remove it and fail this registration.
+        try:
+            bound_key = _bind_agent_code_to_record(
+                registry_id=registry_id,
+                record_id=record_id,
+                source_key=job_key,
+                basename=code_basename,
+                code_sha256=code_sha256,
+                custom_metadata=custom_metadata,
+            )
+        except Exception as bind_err:  # noqa: BLE001
+            removed = _discard_unbound_agent_record(registry_id, record_id)
+            raise FabricationError(
+                f"agent '{agent_id}': could not bind its code to registry record "
+                f"{record_id} ({type(bind_err).__name__}); the record was "
+                + ("removed" if removed else
+                   "NOT removed and must be deleted by an operator before retrying")
+            ) from bind_err
+        print(
+            f"[store_agent_config_registry] Code bound to record {record_id} "
+            f"at {bound_key}"
+        )
 
         # No AppsTable #META row is written here. A fabricated agent is a
         # Registry record of kind agent, not an Agent App: a #META row put it
@@ -2254,6 +2380,16 @@ def store_tool_config_registry(
                     f"Tool name '{tool_id}' is already used by another "
                     f"organisation (recordId={cross_org_record}). Choose a "
                     f"different tool name."
+                )
+
+            # CIT-625: a new tool record must point at code this job uploaded.
+            # Without the per-job key the record would carry no codeKey and
+            # get_worker_tool would resolve it through the shared flat key.
+            if not scoped_key:
+                raise FabricationError(
+                    f"tool '{tool_id}' cannot be registered: file "
+                    f"'{file_name.split('/')[-1]}' was not uploaded by this "
+                    "fabrication job (call upload_tool_to_s3 with the file first)"
                 )
 
             # CreateRegistryRecord does NOT accept a recordId — the service generates
@@ -2862,6 +2998,11 @@ def process_event(event, context, request_type=None):
     # LLM-supplied arguments.
     fabrication_org_id.set(org_id)
     fabrication_job_id.set(orchestration_id)
+    # CIT-625: install the per-job upload maps as real dict objects now, so
+    # every tool call (each may run in a copied context) shares one dict. A
+    # map created lazily inside one tool call would be invisible to the next.
+    fabrication_tool_keys.set({})
+    fabrication_agent_uploads.set({})
 
     TASK = request.get("taskDetails", None)
     
@@ -3314,6 +3455,7 @@ def process_event(event, context, request_type=None):
         fabrication_org_id.set("")
         fabrication_job_id.set("")
         fabrication_tool_keys.set(None)
+        fabrication_agent_uploads.set(None)
         # The job's generated code lives in a private directory: remove it so
         # the next job (possibly another tenant's) cannot see it.
         _end_job_dir()
