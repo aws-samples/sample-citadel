@@ -9,6 +9,7 @@ The Policy Manager is the IAM credential-vending subsystem that enforces least-p
 - [Component Map](#component-map)
 - [How It Works](#how-it-works)
 - [Scoped Role Naming Convention](#scoped-role-naming-convention)
+- [Transient Provisioner Role](#transient-provisioner-role)
 - [Policy Computation](#policy-computation)
 - [Cross-Account Access](#cross-account-access)
 - [Retry and Resilience](#retry-and-resilience)
@@ -194,6 +195,8 @@ Performs a two-step cleanup:
 
 Both steps tolerate `NoSuchEntityException` so the operation is idempotent — safe to call even if the role was already cleaned up.
 
+`createDataStore` also calls `deleteRole()` in a `finally` for the transient provisioner role it mints for `CREATE_NEW` provisioning. If that call never runs or fails, the hourly orphan sweeper deletes the role later; see [Transient Provisioner Role](#transient-provisioner-role).
+
 ### 4. Backward Compatibility
 
 The `scope` parameter was added after the initial datastore-only implementation. To avoid breaking existing callers, `ensureRole()` and `assumeScopedRole()` accept the scope as an optional parameter that defaults to `'datastore'`. They also detect if the fourth argument looks like an ARN (rather than a scope string) and treat it as `crossAccountRoleArn` for backward compatibility.
@@ -208,11 +211,46 @@ The `scope` parameter was added after the initial datastore-only implementation.
 | `integration` | `citadel-int-` | `citadel-int-e5f6g7h8-...` | `arn:aws:iam::<account>:role/citadel-int-*` |
 | `agent` | `citadel-agent-` | `citadel-agent-i9j0k1l2-...` | `arn:aws:iam::<account>:role/citadel-agent-*` |
 
+The datastore family also holds one transient role that is not tenant-assumable, `citadel-ds-prov-<dataStoreId>` (see [Transient Provisioner Role](#transient-provisioner-role)). It matches the `citadel-ds-*` grants and carries the datastore permissions boundary.
+
 The naming convention is critical because:
 
 - CDK stacks grant IAM permissions using wildcard patterns on these prefixes. If the prefix changes, the Lambda functions lose the ability to create/delete roles.
 - The `policy-scope-roles.test.ts` test suite explicitly validates that `getRoleName()` produces the expected prefixes and that all three scopes produce distinct prefixes.
 - Tags on each role (`ManagedBy: citadel`, `ResourceId`, `Scope`) enable auditing and automated cleanup.
+
+---
+
+## Transient Provisioner Role
+
+**Purpose.** Some adapters create the resource they then connect to (`provisionMode: CREATE_NEW`, for example `s3:CreateBucket`). Create-time permissions must never reach the tenant-assumable `citadel-ds-<dataStoreId>` role, which is minted for connecting. For an adapter that sets `provisionRequiresScopedCredentials` (today the S3 adapter), `createDataStore` therefore mints a second, short-lived role that holds only the adapter's `provision` policies.
+
+| Property | Value |
+|----------|-------|
+| Name | `citadel-ds-prov-<dataStoreId>` (PolicyManager resource id `prov-<dataStoreId>`, scope `datastore`) |
+| Trust | the datastore resolver's execution role only. No `crossAccountRoleArn`, no additional principal, no external id; it is assumed without the tenant's cross-account hop |
+| Permissions | the adapter's `provision` policies, as the inline policy `DataStoreAccess` |
+| Boundary | the datastore permissions boundary, like every `citadel-ds-*` role |
+| Tags | the usual `ManagedBy`, `ResourceId`, `Scope`, `citadel:org` and `citadel:datastore`, the tenant's provisioning tags, and `citadel:transient=true`. The transient tag is set last, so a tenant tag of the same name cannot change it |
+| Lifetime | one provisioning call: created before `adapter.provision()`, deleted in a `finally` whether provisioning succeeded or failed |
+
+The delete in the `finally` is best-effort. A failed delete is logged (`failed to delete provisioner role`) and does not change the provisioning outcome. A Lambda timeout or crash between creating the role and the `finally` skips the delete altogether. Either way the role is orphaned, with `s3:CreateBucket` and similar permissions still attached, trusted only by the platform role.
+
+**Orphan sweeper.** `ProvisionerRoleSweeperFunction` (`backend/src/lambda/provisioner-role-sweeper-handler.ts`, defined in `backend/lib/telemetry-stack.ts` with the other scheduled reconcilers, because the backend stack is being split and must not gain resources) runs hourly and deletes a role only when all three hold:
+
+1. the name starts with `citadel-ds-prov-`;
+2. the role carries the tag `citadel:transient=true`;
+3. `CreateDate` is more than 2 hours ago. The resolver times out at 10 minutes, so a role in use is never old enough.
+
+Roles created before the transient tag existed have no tag and are never swept; delete them by hand. The sweeper removes the inline policies, detaches managed policies, then deletes the role, oldest first, at most 25 roles per run (`PROVISIONER_SWEEP_MAX_ROLES`). With `PROVISIONER_SWEEP_DRY_RUN=true` it logs `would sweep <role>` and deletes nothing. It logs one line per swept role and publishes `ProvisionerRolesSwept` and `ProvisionerRoleSweepErrors` (Count, dimension `Environment`) to `Citadel/Reconciler`. The alarm `citadel-provisioner-role-sweeper` fires on one or more errors in an hour; triage is in [RUNBOOKS.md](RUNBOOKS.md#citadel-provisioner-role-sweeper). Its IAM is narrow:
+
+| Action | Resource |
+|--------|----------|
+| `iam:ListRoles` | `*` (the API has no resource-level scoping; the code keeps only the prefix above) |
+| `iam:GetRole`, `iam:ListRolePolicies`, `iam:DeleteRolePolicy`, `iam:ListAttachedRolePolicies`, `iam:DetachRolePolicy`, `iam:DeleteRole` | `arn:aws:iam::<account>:role/citadel-ds-prov-*` |
+| `cloudwatch:PutMetricData` | `*`, with `cloudwatch:namespace` = `Citadel/Reconciler` |
+
+It grants no role-minting action (`iam:CreateRole`, `iam:AttachRolePolicy`, `iam:PutRolePolicy`) and no boundary change, so it falls outside the minting guards in [Guards](#guards). The prefix, the tag key and the tag value live in `backend/src/utils/provisioner-role.ts`, shared by the resolver and the sweeper.
 
 ---
 
@@ -404,6 +442,8 @@ Roles minted before this change have no boundary, and the conditioned grants ref
 
    `--role-name <name>` limits a run to one role (canary). A role that holds a different boundary is reported as a conflict and never changed. The script is idempotent and exits 1 on any error or conflict.
 3. Deploy the remaining stacks (arbiter, gateway). They carry the agent grants and the environment variables.
+
+`deploy.sh` enforces this order. After the backend stack it runs the read-only `npm run boundaries:check --prefix backend -- --environment <env> --region <region>` (the script with `--check`) and refuses the gateway and arbiter stacks, and whatever depends on the arbiter, while a minted role lacks its boundary. A single-stack deploy of the arbiter or gateway stack runs the check first. It prints the attach commands above and fails the run; the stacks that mint no roles still deploy. `--allow-unbounded-roles` turns the refusal into a warning. `--check` exits 0 when every minted role carries its family boundary, 1 when a role lacks it or on any error or conflict, and 3 when the boundary policies do not exist yet (deploy `citadel-backend-<env>` first). It cannot be combined with `--apply` and ends with a machine-readable line, `BOUNDARY_CHECK attached=<n> missing=<n> conflicts=<n> errors=<n>`. See [Permissions boundary preflight](DEPLOYMENT.md#8-permissions-boundary-preflight).
 
 Between steps 1 and 2 an existing `citadel-ds-*` role cannot have its policy rewritten, so a datastore connect that has to re-issue the role's policy fails with a `PermissionError` that names the missing boundary and this script. The window is the time it takes to run step 2. A new environment has no existing roles, so a plain `deploy.sh` is enough.
 

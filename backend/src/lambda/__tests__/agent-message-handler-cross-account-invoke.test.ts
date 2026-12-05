@@ -516,6 +516,49 @@ describe("same-account imported invoke (unchanged)", () => {
   });
 });
 
+describe("same-account HTTP_ENDPOINT SIGV4 invoke assumes its role (CIT-608)", () => {
+  const httpInvocation = (
+    auth: Record<string, unknown>,
+    extra: Record<string, unknown> = {},
+  ) => ({
+    protocol: "HTTP_ENDPOINT",
+    target: "https://agent.example.com/invoke",
+    auth,
+    mode: "sync",
+    region: "us-east-1",
+    roleArn: `arn:aws:iam::${DEPLOY_ACCOUNT}:role/SameAccount`,
+    account: DEPLOY_ACCOUNT,
+    ...extra,
+  });
+
+  it("vends the record's same-account role for SIGV4", async () => {
+    mockVend.mockResolvedValue({
+      accessKeyId: "ASIA-SAME",
+      secretAccessKey: "secret-NEVER-LOG",
+      sessionToken: "token",
+    });
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(httpInvocation({ mode: "SIGV4" })),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockVend).toHaveBeenCalledTimes(1);
+    expect(mockVend.mock.calls[0][1]).toMatchObject({ hop: "import-invoke" });
+  });
+
+  it("does not vend for an HTTP target that does not use SIGV4", async () => {
+    mockVend.mockResolvedValue({});
+    mockGetResource.mockResolvedValue(
+      recordWithInvocation(httpInvocation({ mode: "NONE" })),
+    );
+
+    await handler(makeEvent());
+
+    expect(mockVend).not.toHaveBeenCalled();
+  });
+});
+
 describe("legacy AgentCore path (regression guard intact)", () => {
   it("takes the unchanged legacy path and does NOT vend when the agent has no invocation block", async () => {
     mockVend.mockResolvedValue({});

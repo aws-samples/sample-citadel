@@ -10,12 +10,14 @@ import {
   SecretsManagerClient,
   GetSecretValueCommand,
   UpdateSecretCommand,
+  UpdateSecretVersionStageCommand,
   DeleteSecretCommand,
 } from "@aws-sdk/client-secrets-manager";
 import {
   SSMClient,
   PutParameterCommand,
   GetParameterCommand,
+  DeleteParameterCommand,
 } from "@aws-sdk/client-ssm";
 import {
   EventBridgeClient,
@@ -52,6 +54,8 @@ import {
   provisionCredentialProvider,
   deprovisionCredentialProvider,
   buildMCPServerTargetPayload,
+  buildConfluenceTargetPayload,
+  confluenceSchemaUri,
   updateGatewayTarget,
 } from "../utils/gateway-target-manager";
 import { PermissionError } from "./adapters/errors";
@@ -474,6 +478,8 @@ export async function handler(event: AppSyncEvent) {
           event.arguments.integrationId,
           event,
         );
+      case "reconcileIntegration":
+        return await reconcileIntegration(event.arguments.integrationId, event);
       case "listIntegrations": {
         // Org scoping (finding f0ce2b00, high): fail closed, mirroring
         // requireCallerOrg in user-management-resolver.ts /
@@ -940,14 +946,20 @@ async function rebindCredentialProvider(
 
 type IntegrationRow = Awaited<ReturnType<typeof getIntegration>>;
 
+/** Connector types whose gateway target holds the endpoint or the provider. */
+const GATEWAY_TARGET_SYNC_TYPES = new Set(["MCP_SERVER", "CONFLUENCE"]);
+
 /**
- * The id of the gateway target an MCP_SERVER integration is serving through,
- * or undefined when it has none. A DISCONNECTED row keeps the id of the
- * target that disconnect deleted, so it does not count; any other stale id
- * surfaces as ResourceNotFoundException and is tolerated by the caller.
+ * The id of the gateway target an MCP_SERVER or CONFLUENCE integration is
+ * serving through, or undefined when it has none. A DISCONNECTED row keeps
+ * the id of the target that disconnect deleted, so it does not count; any
+ * other stale id surfaces as ResourceNotFoundException and is tolerated by
+ * the caller.
  */
 function liveGatewayTargetId(integration: IntegrationRow): string | undefined {
-  if (integration.integrationType !== "MCP_SERVER") return undefined;
+  if (!GATEWAY_TARGET_SYNC_TYPES.has(integration.integrationType)) {
+    return undefined;
+  }
   if (integration.status === "DISCONNECTED") return undefined;
   return typeof integration.gatewayTargetId === "string" &&
     integration.gatewayTargetId !== ""
@@ -976,25 +988,14 @@ async function bridgeGatewayId(): Promise<void> {
   process.env.AGENTCORE_GATEWAY_ID = gatewayId;
 }
 
-/**
- * Moves a live MCP gateway target onto the endpoint and credential provider
- * an update just set (CIT-475). The gateway replaces the whole target
- * configuration, so the payload is rebuilt from the merged config, the
- * rebound provider and, for OAUTH2, the new scopes and grant type. A target
- * that is already gone is not an error: the next connect creates it from the
- * stored row.
- */
-async function syncGatewayTarget(
+function buildMcpTargetForIntegration(
   integration: IntegrationRow,
-  targetId: string,
   credentials: IntegrationCredentialsInput,
   config: Record<string, unknown>,
-): Promise<void> {
-  await bridgeGatewayId();
-
+) {
   const providerType = integration.credentialProviderType as
     "API_KEY" | "OAUTH2" | undefined;
-  const payload = buildMCPServerTargetPayload({
+  return buildMCPServerTargetPayload({
     integrationId: integration.integrationId,
     config,
     ...(providerType && integration.credentialProviderArn
@@ -1018,6 +1019,52 @@ async function syncGatewayTarget(
         }
       : {}),
   });
+}
+
+/**
+ * The same OpenAPI target a connect creates (gateway-registration-handler),
+ * pointed at the integration's current credential provider. The Confluence
+ * schema is static; the provider holds the Basic credential for the host.
+ */
+function buildConfluenceTargetForIntegration(integration: IntegrationRow) {
+  if (!integration.credentialProviderArn) {
+    throw new Error(
+      "CONFLUENCE gateway target needs a credential provider, but the integration has none",
+    );
+  }
+  return buildConfluenceTargetPayload({
+    integrationId: integration.integrationId,
+    orgId: integration.orgId,
+    credentialProviderArn: integration.credentialProviderArn,
+    schemaUri: confluenceSchemaUri({
+      environment: ENVIRONMENT,
+      accountId: ACCOUNT_ID,
+      region: REGION,
+    }),
+    bucketOwnerAccountId: ACCOUNT_ID,
+  });
+}
+
+/**
+ * Moves a live MCP or Confluence gateway target onto the endpoint and
+ * credential provider an update just set (CIT-475, CIT-600). The gateway replaces the whole target
+ * configuration, so the payload is rebuilt from the merged config, the
+ * rebound provider and, for OAUTH2, the new scopes and grant type. A target
+ * that is already gone is not an error: the next connect creates it from the
+ * stored row.
+ */
+async function syncGatewayTarget(
+  integration: IntegrationRow,
+  targetId: string,
+  credentials: IntegrationCredentialsInput,
+  config: Record<string, unknown>,
+): Promise<void> {
+  await bridgeGatewayId();
+
+  const payload =
+    integration.integrationType === "CONFLUENCE"
+      ? buildConfluenceTargetForIntegration(integration)
+      : buildMcpTargetForIntegration(integration, credentials, config);
 
   try {
     const result = await updateGatewayTarget(targetId, payload);
@@ -1038,121 +1085,320 @@ async function syncGatewayTarget(
 }
 
 /**
+ * One undo action of a multi-service update. Steps are registered as the
+ * forward action runs and undone in reverse order by {@link compensate}.
+ */
+interface CompensationStep {
+  /** What the step restores; named in logs and in a partial-failure error. */
+  step: string;
+  undo: () => Promise<void>;
+}
+
+/**
+ * Thrown when an update failed and at least one compensation step failed as
+ * well, so part of the integration is out of sync. `inconsistent` names what
+ * is left; the message points the operator to reconcileIntegration.
+ */
+export class IntegrationPartialFailureError extends Error {
+  readonly inconsistent: string[];
+  constructor(message: string, inconsistent: string[]) {
+    super(message);
+    this.name = "IntegrationPartialFailureError";
+    this.inconsistent = inconsistent;
+  }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Undo the registered steps in reverse order, logging each one with the
+ * integration id. A step that fails does not stop the others. Returns the
+ * error to throw: the original when everything was put back, or an
+ * {@link IntegrationPartialFailureError} that names what is left.
+ */
+async function compensate(
+  integrationId: string,
+  cause: unknown,
+  steps: CompensationStep[],
+): Promise<Error> {
+  const failures: Array<{ step: string; message: string }> = [];
+  for (const { step, undo } of [...steps].reverse()) {
+    console.log("Compensating integration update:", { integrationId, step });
+    try {
+      await undo();
+    } catch (undoErr: unknown) {
+      console.error("Integration update compensation step failed:", {
+        integrationId,
+        step,
+        error: errorText(undoErr),
+      });
+      failures.push({ step, message: errorText(undoErr) });
+    }
+  }
+  if (failures.length === 0) {
+    return cause instanceof Error ? cause : new Error(String(cause));
+  }
+  const left = failures.map((f) => f.step);
+  return new IntegrationPartialFailureError(
+    `${errorText(cause)}. Rolling back also failed (${failures
+      .map((f) => `restoring the ${f.step}: ${f.message}`)
+      .join(
+        "; ",
+      )}); the ${left.join(", ")} of integration ${integrationId} may be out of sync. ` +
+      `Run reconcileIntegration for integration ${integrationId} to re-derive the credential provider and gateway target from the stored row and secret`,
+    left,
+  );
+}
+
+/** Put the secret's AWSCURRENT label back on the version captured earlier. */
+function secretVersionStep(
+  secretArn: string,
+  priorVersionId: string,
+  newVersionId: string | undefined,
+): CompensationStep {
+  return {
+    step: "secret version",
+    undo: async () => {
+      await secretsManager.send(
+        new UpdateSecretVersionStageCommand({
+          SecretId: secretArn,
+          VersionStage: "AWSCURRENT",
+          MoveToVersionId: priorVersionId,
+          ...(newVersionId ? { RemoveFromVersionId: newVersionId } : {}),
+        }),
+      );
+    },
+  };
+}
+
+/**
+ * Read the current secret value and its VersionId before anything writes a
+ * new value. Fails closed: without both, a failed update could not be rolled
+ * back, so the update is refused before it changes anything.
+ */
+async function readSecretForRollback(
+  secretArn: string,
+): Promise<{ secretString: string; versionId: string }> {
+  const existing = await secretsManager.send(
+    new GetSecretValueCommand({ SecretId: secretArn }),
+  );
+  if (!existing?.SecretString || !existing.VersionId) {
+    throw new Error(
+      "Cannot update the credentials: the stored secret and its version could not be read, so a failed update could not be rolled back",
+    );
+  }
+  return { secretString: existing.SecretString, versionId: existing.VersionId };
+}
+
+/**
  * Applies an endpoint change to the three places that hold the credentials
  * and the endpoint outside the row: the AgentCore credential provider, the
- * secret and, for an MCP integration with a live target, the gateway target.
- * They are separate services, so the change is not one transaction. Order is
- * provider, secret, target, and a failure of the secret write or the target
- * update puts back what was already changed (target last because a half-done
- * rollback then leaves the new credentials behind the old host, not the old
- * credentials behind the new one). The row is written by the caller only
- * after this returns, so a failed update, rolled back or not, can be retried
- * as the same endpoint change.
+ * secret and, for an MCP or Confluence integration with a live target, the
+ * gateway target. They are separate services, so the change is not one
+ * transaction. Order is provider, secret, target. Each step that ran is
+ * registered in `compensations` so the caller can undo it, in reverse order,
+ * when this or a later step (SSM, row) fails. The row is written by the
+ * caller only after this returns.
  *
- * The previous secret is read before anything changes when there is
- * something to restore. A read failure refuses the update.
+ * The previous secret and its VersionId are read before anything changes. A
+ * read failure refuses the update.
+ *
+ * The gateway target is restored before the provider because it is undone in
+ * reverse order. When the update also switched the provider type, the old
+ * provider is not back yet at that point and the target restore can fail;
+ * that is reported as a partial failure, and reconcileIntegration rebuilds the
+ * target from the restored row and secret.
  */
 async function applyEndpointChange(
   integration: IntegrationRow,
   credentials: IntegrationCredentialsInput,
   secretValue: Record<string, unknown>,
   mergedConfig: Record<string, unknown>,
+  compensations: CompensationStep[],
 ): Promise<void> {
   const targetId = liveGatewayTargetId(integration);
   const priorProviderType = inferCredentialProviderType(integration);
+  const newProviderType = getCredentialProviderType(
+    integration.integrationType,
+    credentials,
+  );
+  // What the integration looked like before: the target restore sends these.
+  const priorView: IntegrationRow = {
+    ...integration,
+    config: { ...integration.config },
+  };
+  const priorConfig: Record<string, unknown> = { ...integration.config };
 
-  let priorSecret: string | undefined;
+  const { secretString: priorSecret, versionId: priorVersionId } =
+    await readSecretForRollback(integration.secretArn);
   let priorCredentials: IntegrationCredentialsInput | undefined;
-  if (priorProviderType || targetId) {
-    const existing = await secretsManager.send(
-      new GetSecretValueCommand({ SecretId: integration.secretArn }),
-    );
-    priorSecret = existing?.SecretString;
-    if (!priorSecret) {
+  if (priorProviderType) {
+    try {
+      priorCredentials = JSON.parse(priorSecret);
+    } catch {
       throw new Error(
-        "Cannot change the endpoint: the stored credentials could not be read, so a failed update could not be rolled back",
+        "Cannot change the endpoint: the stored credentials are not readable, so a failed update could not be rolled back",
       );
-    }
-    if (priorProviderType) {
-      try {
-        priorCredentials = JSON.parse(priorSecret);
-      } catch {
-        throw new Error(
-          "Cannot change the endpoint: the stored credentials are not readable, so a failed update could not be rolled back",
-        );
-      }
     }
   }
 
-  await rebindCredentialProvider(integration, credentials);
-
-  let secretWritten = false;
-  try {
-    // Replace the secret outright: nothing stored for the old endpoint may
-    // ride along to the new one.
-    await secretsManager.send(
-      new UpdateSecretCommand({
-        SecretId: integration.secretArn,
-        SecretString: JSON.stringify(secretValue),
-      }),
-    );
-    secretWritten = true;
-
-    if (targetId) {
-      await syncGatewayTarget(integration, targetId, credentials, mergedConfig);
-    }
-  } catch (err: unknown) {
-    const failures: string[] = [];
-    if (secretWritten && priorSecret !== undefined) {
-      try {
-        await secretsManager.send(
-          new UpdateSecretCommand({
-            SecretId: integration.secretArn,
-            SecretString: priorSecret,
-          }),
-        );
-      } catch (restoreErr: unknown) {
-        failures.push(
-          `restoring the previous secret: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
-        );
-      }
-    }
-    try {
-      await restoreCredentialProvider(integration, priorCredentials);
-    } catch (restoreErr: unknown) {
-      failures.push(
-        `restoring the credential provider: ${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
-      );
-    }
-    if (failures.length === 0) throw err;
-    console.error("Endpoint change rollback failed:", {
-      integrationId: integration.integrationId,
-      failures,
+  if (newProviderType || priorProviderType) {
+    // Registered before the rebind: it upserts the provider first, so a
+    // failure after that point has already changed it.
+    compensations.push({
+      step: "credential provider",
+      undo: () =>
+        restoreCredentialProvider(
+          integration,
+          priorProviderType,
+          priorCredentials,
+          newProviderType,
+        ),
     });
-    throw new Error(
-      `${err instanceof Error ? err.message : String(err)}. Rolling back also failed (${failures.join("; ")}); ` +
-        `the credential provider or secret of integration ${integration.integrationId} may be out of sync, so retry the update with the intended credentials`,
-    );
+    await rebindCredentialProvider(integration, credentials);
+  }
+
+  // Replace the secret outright: nothing stored for the old endpoint may
+  // ride along to the new one.
+  const written = await secretsManager.send(
+    new UpdateSecretCommand({
+      SecretId: integration.secretArn,
+      SecretString: JSON.stringify(secretValue),
+    }),
+  );
+  compensations.push(
+    secretVersionStep(
+      integration.secretArn,
+      priorVersionId,
+      written?.VersionId,
+    ),
+  );
+
+  if (targetId) {
+    await syncGatewayTarget(integration, targetId, credentials, mergedConfig);
+    compensations.push({
+      step: "gateway target",
+      undo: () =>
+        syncGatewayTarget(
+          priorView,
+          targetId,
+          priorCredentials ?? {},
+          priorConfig,
+        ),
+    });
   }
 }
 
 /**
  * Undoes rebindCredentialProvider: the provider of the previous credentials
- * is created again (and the one the rebind made removed when the type
- * differs), or, when the integration had no provider, the one the rebind
- * created is removed.
+ * is created again, then the one the rebind made is removed when its type
+ * differs. When the integration had no provider, the one the rebind created
+ * is removed.
  */
 async function restoreCredentialProvider(
   integration: IntegrationRow,
+  priorType: "API_KEY" | "OAUTH2" | undefined,
   priorCredentials: IntegrationCredentialsInput | undefined,
+  newType: "API_KEY" | "OAUTH2" | undefined,
 ): Promise<void> {
-  if (priorCredentials) {
-    await rebindCredentialProvider(integration, priorCredentials);
-    return;
+  if (priorType && priorCredentials) {
+    const restored = await provisionProviderForIntegration(
+      integration.integrationId,
+      integration.integrationType,
+      priorCredentials,
+    );
+    if (restored.credentialProviderArn && restored.credentialProviderType) {
+      integration.credentialProviderArn = restored.credentialProviderArn;
+      integration.credentialProviderType = restored.credentialProviderType;
+      if (restored.agentCoreCallbackUrl) {
+        integration.agentCoreCallbackUrl = restored.agentCoreCallbackUrl;
+      } else {
+        delete integration.agentCoreCallbackUrl;
+      }
+    }
   }
-  const currentType = inferCredentialProviderType(integration);
-  if (currentType) {
-    await deprovisionCredentialProvider(integration.integrationId, currentType);
+  if (newType && newType !== priorType) {
+    await deprovisionCredentialProvider(integration.integrationId, newType);
+  }
+}
+
+/**
+ * Write one SSM parameter and register the step that puts it back: the
+ * previous value, or a delete when the parameter did not exist. The previous
+ * value is read first; any read error other than ParameterNotFound refuses
+ * the write.
+ */
+async function putParameterWithCompensation(
+  name: string,
+  value: string,
+  compensations: CompensationStep[],
+): Promise<void> {
+  let previous: string | undefined;
+  try {
+    const existing = await ssm.send(new GetParameterCommand({ Name: name }));
+    previous = existing?.Parameter?.Value;
+  } catch (err: unknown) {
+    if (!(err instanceof Error && err.name === "ParameterNotFound")) throw err;
+  }
+  await ssm.send(
+    new PutParameterCommand({
+      Name: name,
+      Value: value,
+      Type: "String",
+      Overwrite: true,
+    }),
+  );
+  compensations.push({
+    step: `SSM parameter ${name}`,
+    undo: async () => {
+      if (previous === undefined) {
+        await ssm.send(new DeleteParameterCommand({ Name: name }));
+      } else {
+        await ssm.send(
+          new PutParameterCommand({
+            Name: name,
+            Value: previous,
+            Type: "String",
+            Overwrite: true,
+          }),
+        );
+      }
+    },
+  });
+}
+
+/**
+ * Put the row back to its previous attributes. The restore is conditional on
+ * the version the update wrote, so it only replaces the row when the update's
+ * own write landed; a row that was never written, or was changed by someone
+ * else since, is left alone.
+ */
+async function restoreRow(
+  previousRow: IntegrationRow,
+  newVersion: number,
+): Promise<void> {
+  try {
+    await dynamodb.send(
+      new PutCommand({
+        TableName: INTEGRATIONS_TABLE,
+        Item: previousRow,
+        ConditionExpression: "version = :newVersion",
+        ExpressionAttributeValues: { ":newVersion": newVersion },
+      }),
+    );
+  } catch (err: unknown) {
+    if (
+      err instanceof Error &&
+      err.name === "ConditionalCheckFailedException"
+    ) {
+      console.log("Integration row was not written; nothing to restore:", {
+        integrationId: previousRow.integrationId,
+      });
+      return;
+    }
+    throw err;
   }
 }
 
@@ -1238,120 +1484,236 @@ async function updateIntegration(
     return secretValue;
   };
 
-  if (endpointChanged && input.credentials) {
-    // The AgentCore credential provider holds its own copy of the API key /
-    // OAuth client and the gateway sends it to the integration's host, so it
-    // has to move to the fresh credentials together with the endpoint, and
-    // a live MCP gateway target has to move to the new serverUrl (CIT-475).
-    // applyEndpointChange runs before the SSM and row writes so a failure
-    // leaves them untouched, and puts back the provider (and secret) it had
-    // already changed.
-    await applyEndpointChange(
-      integration,
-      input.credentials,
-      buildSecretValue(input.credentials),
-      { ...integration.config, ...config },
-    );
-  } else if (input.credentials) {
-    const secretValue = buildSecretValue(input.credentials);
-    const existing = await secretsManager.send(
-      new GetSecretValueCommand({ SecretId: integration.secretArn }),
-    );
-
-    const existingData = existing.SecretString
-      ? JSON.parse(existing.SecretString)
-      : {};
-    const mergedData = { ...existingData, ...secretValue };
-
-    // Update the integration's own secret in place: it is the one
-    // testIntegration reads and deletion removes.
-    await secretsManager.send(
-      new UpdateSecretCommand({
-        SecretId: integration.secretArn,
-        SecretString: JSON.stringify(mergedData),
-      }),
-    );
-  }
-
-  if (config) {
-    integration.config = { ...integration.config, ...config };
-
-    if (input.credentials?.email) {
-      integration.config.email = input.credentials.email;
-    }
-
-    for (const paramName of spec.configuration.ssmParameters) {
-      const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
-        g[1].toUpperCase(),
-      );
-      const value = config[paramName] || config[camelCaseKey];
-
-      if (value !== undefined) {
-        await ssm.send(
-          new PutParameterCommand({
-            Name: `${integration.ssmParameterPrefix}/${paramName}`,
-            Value: typeof value === "string" ? value : JSON.stringify(value),
-            Type: "String",
-            Overwrite: true,
-          }),
-        );
-      }
-    }
-  } else if (input.credentials?.email) {
-    integration.config = {
-      ...integration.config,
-      email: input.credentials.email,
-    };
-  }
-
-  if (input.name) integration.name = input.name;
-
-  if (input.status) {
-    validateTransition(
-      integration.status as IntegrationStatus,
-      input.status as IntegrationStatus,
-    );
-    integration.status = input.status;
-  }
-
-  if (input.credentials && !input.status) {
-    validateTransition(integration.status as IntegrationStatus, "CONFIGURED");
-    integration.status = "CONFIGURED";
-  }
-
-  const currentVersion = integration.version || 0;
-  integration.version = currentVersion + 1;
-  integration.updatedAt = new Date().toISOString();
+  // Everything below changes state in several services. Each step that runs
+  // registers its undo; any failure, up to and including the row write, puts
+  // the registered steps back in reverse order (CIT-600).
+  const previousRow: IntegrationRow = structuredClone(integration);
+  const compensations: CompensationStep[] = [];
 
   try {
-    await dynamodb.send(
-      new PutCommand({
-        TableName: INTEGRATIONS_TABLE,
-        Item: integration,
-        ConditionExpression:
-          currentVersion === 0
-            ? "attribute_not_exists(version) OR version = :currentVersion"
-            : "version = :currentVersion",
-        ExpressionAttributeValues: {
-          ":currentVersion": currentVersion,
-        },
-      }),
-    );
-  } catch (error: unknown) {
-    if (
-      error instanceof Error &&
-      error.name === "ConditionalCheckFailedException"
-    ) {
-      throw new Error(
-        `Conflict: integration ${input.integrationId} was modified concurrently. Please retry.`,
+    if (endpointChanged && input.credentials) {
+      // The AgentCore credential provider holds its own copy of the API key /
+      // OAuth client and the gateway sends it to the integration's host, so
+      // it has to move to the fresh credentials together with the endpoint,
+      // and a live MCP or Confluence gateway target has to follow (CIT-475,
+      // CIT-600).
+      await applyEndpointChange(
+        integration,
+        input.credentials,
+        buildSecretValue(input.credentials),
+        { ...integration.config, ...config },
+        compensations,
+      );
+    } else if (input.credentials) {
+      const secretValue = buildSecretValue(input.credentials);
+      const { secretString, versionId } = await readSecretForRollback(
+        integration.secretArn,
+      );
+
+      const mergedData = { ...JSON.parse(secretString), ...secretValue };
+
+      // Update the integration's own secret in place: it is the one
+      // testIntegration reads and deletion removes.
+      const written = await secretsManager.send(
+        new UpdateSecretCommand({
+          SecretId: integration.secretArn,
+          SecretString: JSON.stringify(mergedData),
+        }),
+      );
+      compensations.push(
+        secretVersionStep(integration.secretArn, versionId, written?.VersionId),
       );
     }
-    throw error;
+
+    if (config) {
+      integration.config = { ...integration.config, ...config };
+
+      if (input.credentials?.email) {
+        integration.config.email = input.credentials.email;
+      }
+
+      for (const paramName of spec.configuration.ssmParameters) {
+        const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
+          g[1].toUpperCase(),
+        );
+        const value = config[paramName] || config[camelCaseKey];
+
+        if (value !== undefined) {
+          await putParameterWithCompensation(
+            `${integration.ssmParameterPrefix}/${paramName}`,
+            typeof value === "string" ? value : JSON.stringify(value),
+            compensations,
+          );
+        }
+      }
+    } else if (input.credentials?.email) {
+      integration.config = {
+        ...integration.config,
+        email: input.credentials.email,
+      };
+    }
+
+    if (input.name) integration.name = input.name;
+
+    if (input.status) {
+      validateTransition(
+        integration.status as IntegrationStatus,
+        input.status as IntegrationStatus,
+      );
+      integration.status = input.status;
+    }
+
+    if (input.credentials && !input.status) {
+      validateTransition(integration.status as IntegrationStatus, "CONFIGURED");
+      integration.status = "CONFIGURED";
+    }
+
+    const currentVersion = integration.version || 0;
+    integration.version = currentVersion + 1;
+    integration.updatedAt = new Date().toISOString();
+
+    try {
+      await dynamodb.send(
+        new PutCommand({
+          TableName: INTEGRATIONS_TABLE,
+          Item: integration,
+          ConditionExpression:
+            currentVersion === 0
+              ? "attribute_not_exists(version) OR version = :currentVersion"
+              : "version = :currentVersion",
+          ExpressionAttributeValues: {
+            ":currentVersion": currentVersion,
+          },
+        }),
+      );
+    } catch (error: unknown) {
+      if (
+        error instanceof Error &&
+        error.name === "ConditionalCheckFailedException"
+      ) {
+        // The conditional write refused: the row is untouched, nothing to
+        // restore for it.
+        throw new Error(
+          `Conflict: integration ${input.integrationId} was modified concurrently. Please retry.`,
+        );
+      }
+      // Any other error leaves it open whether the write landed.
+      const newVersion = integration.version;
+      compensations.push({
+        step: "integration row",
+        undo: () => restoreRow(previousRow, newVersion),
+      });
+      throw error;
+    }
+  } catch (err: unknown) {
+    throw await compensate(input.integrationId, err, compensations);
   }
 
   console.log("Integration updated:", {
     integrationId: input.integrationId,
     status: integration.status,
+  });
+  return sanitizeIntegrationForResponse(integration);
+}
+
+/**
+ * Re-derive an integration's provider binding and gateway target from its
+ * stored row and secret (CIT-600). It is the repair for an update that
+ * reported a partial failure, and is safe to run again: the credential
+ * provider is upserted, the target configuration is replaced as a whole, and
+ * the row is written only when what was derived differs from what it holds.
+ *
+ * Same gate as the sibling write mutations: registry:update, and the row's
+ * org must be the caller's (admins may reconcile any org).
+ */
+async function reconcileIntegration(integrationId: string, event: unknown) {
+  requireRegistryWritePermission(
+    event,
+    "registry:update",
+    "reconcile integration",
+  );
+
+  const integration = await getIntegration(integrationId);
+
+  // Org scoping (finding ca76d041): reconcile BEFORE reading the secret or
+  // touching the provider, the gateway or the row.
+  await assertRowOrg(integration, event);
+
+  if (!getConnectorSpec(integration.integrationType)) {
+    throw new Error(`Unknown connector type: ${integration.integrationType}`);
+  }
+
+  const stored = await secretsManager.send(
+    new GetSecretValueCommand({ SecretId: integration.secretArn }),
+  );
+  if (!stored?.SecretString) {
+    throw new Error(
+      `Cannot reconcile integration ${integrationId}: the stored credentials could not be read`,
+    );
+  }
+  let credentials: IntegrationCredentialsInput;
+  try {
+    credentials = JSON.parse(stored.SecretString);
+  } catch {
+    throw new Error(
+      `Cannot reconcile integration ${integrationId}: the stored credentials are not readable`,
+    );
+  }
+
+  const derivedFields = [
+    "credentialProviderArn",
+    "credentialProviderType",
+    "agentCoreCallbackUrl",
+    "targetStatus",
+    "authorizationUrl",
+  ] as const;
+  const before = JSON.stringify(derivedFields.map((f) => integration[f]));
+
+  await rebindCredentialProvider(integration, credentials);
+
+  const targetId = liveGatewayTargetId(integration);
+  if (targetId) {
+    await syncGatewayTarget(integration, targetId, credentials, {
+      ...integration.config,
+    });
+  }
+
+  const changed =
+    before !== JSON.stringify(derivedFields.map((f) => integration[f]));
+  if (changed) {
+    const currentVersion = integration.version || 0;
+    integration.version = currentVersion + 1;
+    integration.updatedAt = new Date().toISOString();
+    try {
+      await dynamodb.send(
+        new PutCommand({
+          TableName: INTEGRATIONS_TABLE,
+          Item: integration,
+          ConditionExpression:
+            currentVersion === 0
+              ? "attribute_not_exists(version) OR version = :currentVersion"
+              : "version = :currentVersion",
+          ExpressionAttributeValues: { ":currentVersion": currentVersion },
+        }),
+      );
+    } catch (error: unknown) {
+      if (
+        error instanceof Error &&
+        error.name === "ConditionalCheckFailedException"
+      ) {
+        throw new Error(
+          `Conflict: integration ${integrationId} was modified concurrently. Please retry.`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  console.log("Integration reconciled:", {
+    integrationId,
+    providerType: integration.credentialProviderType,
+    targetSynced: Boolean(targetId),
+    rowUpdated: changed,
   });
   return sanitizeIntegrationForResponse(integration);
 }

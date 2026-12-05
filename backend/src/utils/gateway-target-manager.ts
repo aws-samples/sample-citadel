@@ -449,6 +449,67 @@ export function buildMCPServerTargetPayload(
   };
 }
 
+/**
+ * The S3 URI of the static Confluence OpenAPI schema the gateway target is
+ * built from. The schema is published at deploy time by the services stack.
+ */
+export function confluenceSchemaUri(input: {
+  environment: string;
+  accountId: string;
+  region: string;
+}): string {
+  return `s3://citadel-schemas-${input.environment}-${input.accountId}-${input.region}/confluence-openapi.json`;
+}
+
+export interface BuildConfluenceTargetPayloadInput {
+  integrationId: string;
+  orgId: string;
+  /** AgentCore Identity API-key provider ARN (not the Secrets Manager ARN). */
+  credentialProviderArn: string;
+  schemaUri: string;
+  bucketOwnerAccountId: string;
+}
+
+/**
+ * Build the gateway target payload for a CONFLUENCE integration (an OpenAPI
+ * target with Basic auth from the API-key credential provider). Shared by the
+ * create path (gateway-registration-handler) and the update path
+ * (integration-resolver), so a re-sync sends exactly what a create would.
+ * Reads the shared gateway id the way the sibling builders do.
+ */
+export function buildConfluenceTargetPayload(
+  input: BuildConfluenceTargetPayloadInput,
+): CreateGatewayTargetCommandInput {
+  return {
+    gatewayIdentifier: getRequiredGatewayId(),
+    name: `confluence-${input.integrationId}`,
+    description: `Confluence integration for ${input.orgId}`,
+    targetConfiguration: {
+      mcp: {
+        openApiSchema: {
+          s3: {
+            uri: input.schemaUri,
+            bucketOwnerAccountId: input.bucketOwnerAccountId,
+          },
+        },
+      },
+    } as CreateGatewayTargetCommandInput["targetConfiguration"],
+    credentialProviderConfigurations: [
+      {
+        credentialProviderType: "API_KEY",
+        credentialProvider: {
+          apiKeyCredentialProvider: {
+            providerArn: input.credentialProviderArn,
+            credentialLocation: "HEADER",
+            credentialParameterName: "Authorization",
+            credentialPrefix: "Basic",
+          },
+        },
+      },
+    ] as CreateGatewayTargetCommandInput["credentialProviderConfigurations"],
+  };
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // High-level orchestration: deleteTargetAndProvider
 // ────────────────────────────────────────────────────────────────────────

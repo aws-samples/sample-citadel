@@ -99,7 +99,7 @@ export function AgentBlueprints({ workflowId: initialWorkflowId }: AgentBlueprin
   // version bump from hydration or a prior save response is always
   // honoured instead of racing the server with a stale version.
   const getVersion = useCallback(() => versionRef.current, []);
-  const { save, isSaving, lastSaved, conflict, workflow } = useWorkflowPersistence(workflowId, getVersion);
+  const { save, isSaving, lastSaved, conflict, workflow } = useWorkflowPersistence(workflowId, getVersion, currentUser);
 
   // Merge per-node execution status into node data so AgentNode can render
   // badges. Runs whenever nodeResults changes. Clears when executionId resets.

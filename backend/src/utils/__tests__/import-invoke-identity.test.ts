@@ -25,10 +25,14 @@ import {
   AGENTCORE_LEGACY_CUTOFF_ENV,
   IMPORT_INVOKE_LEGACY_CUTOFF_ENV,
   IMPORT_LEGACY_PLATFORM_INVOKE_METRIC,
+  HTTP_SIGV4_LEGACY_PLATFORM_INVOKE_METRIC,
   ImportInvokeIdentityError,
+  allowRolelessHttpSigvDuringGrace,
+  authorizeHttpSigv4Invoke,
   authorizeImportInvoke,
   evaluateImportInvokeIdentity,
   hasValidPlatformTargetApproval,
+  isHttpSigv4Invocation,
   isImportInvokeProtocol,
   parseBedrockAgentHandle,
   parseLambdaFunctionArn,
@@ -629,5 +633,87 @@ describe("legacy cutoff: one cutoff for every import protocol", () => {
     process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2027-03-01T00:00:00Z";
     expect(authorizeLambda(at - 1)).toBe("legacy");
     expect(() => authorizeLambda(at)).toThrow(ImportInvokeIdentityError);
+  });
+});
+
+describe("HTTP_ENDPOINT SIGV4 identity (CIT-608)", () => {
+  const ROLE = `arn:aws:iam::${PLATFORM}:role/citadel-http`;
+
+  it("identifies SIGV4 HTTP invocations only", () => {
+    expect(
+      isHttpSigv4Invocation({
+        protocol: "HTTP_ENDPOINT",
+        auth: { mode: "SIGV4" },
+      }),
+    ).toBe(true);
+    for (const mode of ["NONE", "API_KEY", "BEARER"]) {
+      expect(
+        isHttpSigv4Invocation({ protocol: "HTTP_ENDPOINT", auth: { mode } }),
+      ).toBe(false);
+    }
+    expect(
+      isHttpSigv4Invocation({ protocol: "MCP", auth: { mode: "SIGV4" } }),
+    ).toBe(false);
+  });
+
+  it("uses vended credentials when the record names a role", () => {
+    expect(
+      authorizeHttpSigv4Invoke({
+        invocation: { roleArn: ROLE },
+        hasVendedCredentials: true,
+      }),
+    ).toBe("vended");
+  });
+
+  it("refuses a role with no vended credentials, inside the grace period too", () => {
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
+    expect(() =>
+      authorizeHttpSigv4Invoke({
+        invocation: { roleArn: ROLE },
+        hasVendedCredentials: false,
+      }),
+    ).toThrow(/not signing with the platform identity/);
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
+  });
+
+  it("refuses a roleless record by default and after the cutoff", () => {
+    const call = (now?: number) =>
+      authorizeHttpSigv4Invoke({
+        invocation: {},
+        hasVendedCredentials: false,
+        now,
+      });
+    expect(() => call()).toThrow(ImportInvokeIdentityError);
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2027-03-01T00:00:00Z";
+    const at = Date.parse("2027-03-01T00:00:00Z");
+    expect(call(at - 1)).toBe("legacy");
+    expect(() => call(at)).toThrow(ImportInvokeIdentityError);
+  });
+
+  it("warns and counts a roleless record inside the grace period", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    process.env[IMPORT_INVOKE_LEGACY_CUTOFF_ENV] = "2099-01-01T00:00:00Z";
+    expect(
+      authorizeHttpSigv4Invoke({ invocation: {}, hasVendedCredentials: false }),
+    ).toBe("legacy");
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(mockEmitMetrics).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metrics: [
+          expect.objectContaining({
+            name: HTTP_SIGV4_LEGACY_PLATFORM_INVOKE_METRIC,
+            value: 1,
+          }),
+        ],
+        dimensions: { Protocol: "HTTP_ENDPOINT" },
+      }),
+    );
+    warn.mockRestore();
+  });
+
+  it("names the action in the refusal for the attestation path", () => {
+    expect(() => allowRolelessHttpSigvDuringGrace("attestation")).toThrow(
+      /SIGV4 attestation refused/,
+    );
   });
 });

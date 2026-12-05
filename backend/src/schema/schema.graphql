@@ -377,6 +377,11 @@ type Mutation {
   testIntegration(integrationId: ID!): IntegrationTestResult
   connectIntegration(integrationId: ID!): Integration
   disconnectIntegration(integrationId: ID!): Integration
+  # CIT-600: re-derives the credential provider binding and the gateway
+  # target from the stored row and secret. Repairs an update that reported a
+  # partial failure; safe to run again. Needs registry:update, and the
+  # integration must belong to the caller's organisation (admins: any).
+  reconcileIntegration(integrationId: ID!): Integration
   publishFabricationEvent(input: FabricationEventInput!): FabricationEvent @aws_iam
   # CIT-463: closes every open subscription for one user (invalidation, not
   # fan-out data) when their membership or role changes. AppSync allows 5

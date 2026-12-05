@@ -440,6 +440,16 @@ Connect to external MCP-compatible servers for specialized tools and third-party
 - Ensure the trust policy allows the correct service to assume the role
 - Check CloudWatch Logs for detailed error messages
 
+### Reconcile an integration
+
+An endpoint or credential update changes several services in turn: the AgentCore credential provider, the secret, the gateway target (MCP Server and Confluence), the SSM parameters and the integration row. If a step fails, the update puts back the steps that already ran, in reverse order, and returns the original error. If putting a step back also fails, the error starts with the original failure, says `Rolling back also failed`, names what may be out of sync (for example the credential provider or the secret version) and points to `reconcileIntegration`.
+
+Run the `reconcileIntegration(integrationId)` mutation to repair it. It re-derives the credential provider binding and, when the integration has a live gateway target, the target from the stored row and secret. It does not change the secret or the SSM parameters, and it is safe to run again: a second run makes the same calls and writes the row only when something differs.
+
+- Who can run it: the same callers as `updateIntegration` (the `registry:update` permission, held by architects and admins). The integration must belong to the caller's organisation; admins can reconcile any organisation.
+- There is no button in the console for it; call it through the GraphQL API.
+- If the secret itself is the part that is out of sync, update the integration again with the intended credentials first. Reconcile reads the secret as it is stored.
+
 ### Getting Help
 
 If you continue to experience issues:

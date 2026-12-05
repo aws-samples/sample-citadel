@@ -40,6 +40,7 @@ import {
   shouldWarnOnPlaceholder,
 } from "../lib/frontend-origin";
 import { resolveAlarmDeliveryConfig } from "../lib/alarm-delivery";
+import { resolveHostUrl } from "../lib/host-url";
 import {
   applyGitProvenanceTags,
   resolveGitProvenance,
@@ -68,6 +69,10 @@ if (process.env.CITADEL_SKIP_BUNDLING && environment !== "test") {
       "Unset CITADEL_SKIP_BUNDLING or set ENVIRONMENT=test.",
   );
 }
+
+// HOST_URL: undefined when unset (the frontend stack then derives the
+// CloudFront domain); a placeholder value fails the synth here (CIT-618).
+const hostUrl = resolveHostUrl();
 
 const env = {
   account: process.env.CDK_DEFAULT_ACCOUNT,
@@ -277,7 +282,7 @@ const governanceStack = new GovernanceStack(
     // message body. HOST_URL doubles as the governance UI base URL; absent
     // ⇒ the notifier degrades to a plain-text "not configured" note rather
     // than a broken link (never a hard failure).
-    governanceUiBaseUrl: process.env.HOST_URL,
+    governanceUiBaseUrl: hostUrl,
   },
 );
 
@@ -542,6 +547,8 @@ const frontendStack = new FrontendStack(
     // instantiated above, so this is a straightforward same-app
     // export/import — no circular dependency.
     costApiUrl: telemetryStack.costApiUrl,
+    // CIT-618: validated HOST_URL; undefined keeps the CloudFront fallback.
+    hostUrl,
   },
 );
 frontendStack.addStackDependency(telemetryStack);
@@ -734,7 +741,7 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+          "Holds only the temporary password for the seeded admin; Cognito forces a change at first sign-in, so the stored value is spent after that and rotating the secret would change no Cognito password. The operator overwrites the spent value with a tombstone after first sign-in (docs/DEPLOYMENT.md, After the first sign-in, tombstone the spent value). Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -745,7 +752,7 @@ if (app.node.tryGetContext("nag") !== "false") {
       {
         id: "AwsSolutions-SMG4",
         reason:
-          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. Rotation means rotating the app client secret and updating its consumers together, and no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
+          "Mirrors the Cognito app client secret that CognitoSecretSync copies in at create time. The Confluence path that reads it is Disabled (CfnOutput ConfluenceIntegrationStatus), and Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. Tracked: AAF-NAG-SMG4-rotation. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -1006,6 +1013,33 @@ if (app.node.tryGetContext("nag") !== "false") {
           'ARN-scopable); Resource "*" is the only valid grant. Narrowed at ' +
           "call time by AlarmNamePrefix; resolver is admin-gated.",
         appliesTo: [{ regex: "/^Resource::\\*$/g" }],
+      },
+    ],
+  );
+
+  // IAM5 — ProvisionerRoleSweeperFunction (CIT-602, TelemetryStack: the backend
+  // stack is being split and must not gain resources). iam:ListRoles has no
+  // resource-level scoping, so it needs Resource::* (the sweeper filters the
+  // listing by name prefix in code); every other IAM action is scoped to the
+  // transient provisioner role family citadel-ds-prov-*. cloudwatch:PutMetricData
+  // has no resource-level scoping either and is narrowed by a cloudwatch:namespace
+  // StringEquals condition to Citadel/Reconciler. Named here so no other function
+  // is covered.
+  NagSuppressions.addResourceSuppressionsByPath(
+    telemetryStack,
+    `/${telemetryStack.stackName}/ProvisionerRoleSweeperFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "iam:ListRoles supports no resource-level scoping, so Resource must be *; the sweeper keeps only roles named citadel-ds-prov-*. The delete, detach and read actions are scoped to arn:aws:iam::<account>:role/citadel-ds-prov-*, the transient provisioner role family; no role-minting action is granted. cloudwatch:PutMetricData has no resource-level scoping and is narrowed by a cloudwatch:namespace StringEquals condition to Citadel/Reconciler.",
+        appliesTo: [
+          "Resource::*",
+          {
+            regex:
+              "/^Resource::arn:aws:iam::(<AWS::AccountId>|[0-9]{12}):role\\/citadel-ds-prov-\\*$/g",
+          },
+        ],
       },
     ],
   );

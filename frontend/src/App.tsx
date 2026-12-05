@@ -184,6 +184,10 @@ function App() {
       const user = await serverService.getCurrentUser();
       if (user) {
         setCurrentUser(user);
+      } else {
+        // No usable session at startup (expired or never signed in): drafts
+        // left by the previous session must not be replayed by the next user.
+        clearSignedOutUserStorage();
       }
     } catch {
       console.log('User not authenticated');

@@ -38,7 +38,7 @@ import {
   vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider, AuthHeader } from "./invoke-support";
-import { isCrossAccountRoleArn } from "../../utils/trust-path";
+import { authorizeHttpSigv4Invoke } from "../../utils/import-invoke-identity";
 import {
   parsePublicHttpsUrl,
   emitUrlRefused,
@@ -57,13 +57,12 @@ export interface HttpSigner {
   sign(request: HttpRequest): Promise<{ headers: Record<string, string> }>;
 }
 /**
- * Builds the SigV4 signer. `credentials` are the credentials assumed from the
- * operator-supplied cross-account invoke role; when absent the signer uses the
- * default provider chain (this Lambda's own identity, same-account only).
+ * Builds the SigV4 signer from the credentials assumed from the record's
+ * invoke role. The signer never reaches for the default provider chain itself.
  */
 export type HttpSignerFactory = (
   region: string,
-  credentials?: AdapterCredentialProvider,
+  credentials: AdapterCredentialProvider,
 ) => HttpSigner;
 
 export interface HttpEndpointAdapterDeps {
@@ -82,24 +81,30 @@ export interface HttpEndpointAdapterDeps {
   /** Injectable DNS lookup for SSRF-safe address resolution (test seam). */
   dnsLookup?: DnsLookupFn;
   /**
-   * Cross-account invoke-role credentials (agent-import). When set, SIGV4
-   * requests are signed with THESE credentials instead of the default provider
-   * chain (the platform identity). Absent ⇒ the default chain, which is only
-   * permitted for a same-account / role-less invocation: a cross-account
-   * `invocation.roleArn` with no credentials is refused rather than signed as
-   * the platform.
+   * Credentials assumed from the record's invoke role (agent-import). SIGV4
+   * requests are signed with THESE credentials. Absent, a record that names a
+   * role is refused; only a roleless legacy record inside the
+   * IMPORT_INVOKE_LEGACY_CUTOFF grace period signs with the platform identity.
    */
   credentialProvider?: AdapterCredentialProvider;
 }
 
+/**
+ * The platform's own credentials. Reached only for a roleless legacy record
+ * inside the grace period, after {@link authorizeHttpSigv4Invoke} counted it.
+ */
+function legacyPlatformCredentials(): AdapterCredentialProvider {
+  return defaultProvider();
+}
+
 const defaultSignerFactory: HttpSignerFactory = (
   region: string,
-  credentials?: AdapterCredentialProvider,
+  credentials: AdapterCredentialProvider,
 ): HttpSigner => {
   const signer = new SignatureV4({
     service: "execute-api",
     region,
-    credentials: credentials ?? defaultProvider(),
+    credentials,
     sha256: Sha256,
   });
   return { sign: (request: HttpRequest) => signer.sign(request) };
@@ -148,19 +153,21 @@ export class HttpEndpointAdapter implements AgentSourceAdapter {
     let requestHeaders: Record<string, string> = headers;
 
     if (auth.mode === "SIGV4") {
-      // A cross-account invoke role means the request must be signed as that
-      // role. If no credentials were vended for it, fail closed: never fall
-      // back to the default chain (the platform identity).
-      const credentials = this.deps.credentialProvider;
-      if (
-        !credentials &&
-        isCrossAccountRoleArn(
-          descriptor.invocation.roleArn,
-          process.env.ACCOUNT_ID,
-        )
-      ) {
+      // SIGV4 is signed as the record's own invoke role (same-account or
+      // cross-account), assumed by the dispatcher. Without assumed credentials
+      // a record that names a role is refused; a roleless legacy record signs
+      // as the platform only inside the grace period (CIT-608).
+      const identity = authorizeHttpSigv4Invoke({
+        invocation: descriptor.invocation,
+        hasVendedCredentials: this.deps.credentialProvider !== undefined,
+      });
+      const credentials =
+        identity === "legacy"
+          ? legacyPlatformCredentials()
+          : this.deps.credentialProvider;
+      if (!credentials) {
         throw new Error(
-          "HTTP_ENDPOINT SIGV4 refused: a cross-account invoke role was supplied but no assumed credentials are available; not signing with the platform identity",
+          "HTTP_ENDPOINT SIGV4 refused: no credentials assumed from the invoke role",
         );
       }
       const request = new HttpRequest({

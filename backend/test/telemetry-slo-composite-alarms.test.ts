@@ -33,7 +33,11 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-dlq-not-empty",
     "citadel-dlq-not-empty-shared",
   ],
-  api: ["citadel-appsync-5xx", "citadel-apps-meta-reconciler"],
+  api: [
+    "citadel-appsync-5xx",
+    "citadel-apps-meta-reconciler",
+    "citadel-provisioner-role-sweeper",
+  ],
   cost: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
   governance: ["citadel-eval-drift", "citadel-role-gate-mode-unresolved"],
 };

@@ -5,20 +5,32 @@
  * Three features remember state in localStorage:
  *   - RunWorkflowDialog's "remember last run input" (citadel:run-input:<userId>:<workflowId>)
  *   - AgentBlueprints' canvas autosave draft (workflow-autosave:<userId>)
- *   - useWorkflowPersistence's offline save fallback (workflow-<workflowId>)
+ *   - useWorkflowPersistence's offline save fallback
+ *     (workflow-offline:<userId>:<organization>:<workflowId>)
  *
- * The first two namespace their key with the signed-in user's id (Cognito sub,
- * surfaced as OrganizationContext's currentUser.userId). The offline fallback
- * is keyed by workflowId alone and is replayed on the next `online` event, so
- * it is not user-scoped; it is cleared on sign-out instead (CIT-590).
- * clearSignedOutUserStorage() is called from the sign-out handler to remove
- * every key under these prefixes so a subsequent user on the same browser never
- * sees, or replays, a prior user's remembered input or draft.
+ * Every key namespaces itself with the signed-in user's id (Cognito sub,
+ * surfaced as OrganizationContext's currentUser.userId); the offline draft is
+ * also scoped by the user's organisation (CIT-602). Scoping alone is not
+ * enough, because a draft is replayed to the API on the next `online` event,
+ * so the keys are also cleared whenever the session ends: on explicit
+ * sign-out, on session expiry, and when a different user signs in
+ * (claimStorageForUser). Before CIT-602 the offline key was `workflow-<id>`
+ * with no user; clearSignedOutUserStorage() still removes that legacy shape.
  */
 
 export const RUN_INPUT_PREFIX = 'citadel:run-input:';
 export const WORKFLOW_AUTOSAVE_PREFIX = 'workflow-autosave:';
-export const WORKFLOW_OFFLINE_PREFIX = 'workflow-';
+export const WORKFLOW_OFFLINE_PREFIX = 'workflow-offline:';
+/** Pre-CIT-602 offline key prefix (`workflow-<workflowId>`); cleared, never written. */
+export const LEGACY_WORKFLOW_OFFLINE_PREFIX = 'workflow-';
+/** Records which user the user-bound keys above belong to. Not itself user data. */
+export const STORAGE_OWNER_KEY = 'citadel:storage-owner';
+
+/** Who a parked draft belongs to. */
+export interface DraftScope {
+  userId: string;
+  organization?: string | null;
+}
 
 /** Build the per-user, per-workflow key for RunWorkflowDialog's remembered input. */
 export function runInputStorageKey(userId: string, workflowId: string): string {
@@ -30,14 +42,23 @@ export function workflowAutosaveStorageKey(userId: string): string {
   return `${WORKFLOW_AUTOSAVE_PREFIX}${userId}`;
 }
 
-/** Build the key under which useWorkflowPersistence parks an unsaved (offline) update. */
-export function workflowOfflineStorageKey(workflowId: string): string {
-  return `${WORKFLOW_OFFLINE_PREFIX}${workflowId}`;
+/**
+ * Build the key under which useWorkflowPersistence parks an unsaved (offline)
+ * update. Scoped by the user's sub and organisation so another user on the
+ * same browser can neither read nor replay it. Segments are URI-encoded so a
+ * ':' inside an organisation name cannot shift the segment boundaries.
+ */
+export function workflowOfflineStorageKey(scope: DraftScope, workflowId: string): string {
+  const org = scope.organization ? scope.organization : '_none';
+  return (
+    `${WORKFLOW_OFFLINE_PREFIX}${encodeURIComponent(scope.userId)}:` +
+    `${encodeURIComponent(org)}:${encodeURIComponent(workflowId)}`
+  );
 }
 
 /**
  * Remove every localStorage entry under a user-bound prefix. Call on
- * sign-out so a different user signing in on the same browser never
+ * sign-out, session expiry, and user change so a different user signing in on the same browser never
  * restores the previous user's remembered run input or canvas draft, and
  * never replays their parked offline workflow update.
  */
@@ -50,7 +71,8 @@ export function clearSignedOutUserStorage(): void {
         key &&
         (key.startsWith(RUN_INPUT_PREFIX) ||
           key.startsWith(WORKFLOW_AUTOSAVE_PREFIX) ||
-          key.startsWith(WORKFLOW_OFFLINE_PREFIX))
+          key.startsWith(WORKFLOW_OFFLINE_PREFIX) ||
+          key.startsWith(LEGACY_WORKFLOW_OFFLINE_PREFIX))
       ) {
         keysToRemove.push(key);
       }
@@ -58,7 +80,31 @@ export function clearSignedOutUserStorage(): void {
     for (const key of keysToRemove) {
       localStorage.removeItem(key);
     }
+    localStorage.removeItem(STORAGE_OWNER_KEY);
   } catch {
     // localStorage unavailable — nothing to clear.
+  }
+}
+
+/**
+ * Record `userId` as the owner of the user-bound keys. If a different user
+ * owned them, clear everything first. Returns true when a clear happened.
+ * Call each time a signed-in profile loads, so a user change that happens
+ * while the app is closed (or without an explicit sign-out) still drops the
+ * previous user's drafts.
+ */
+export function claimStorageForUser(userId: string): boolean {
+  try {
+    const owner = localStorage.getItem(STORAGE_OWNER_KEY);
+    let cleared = false;
+    if (owner !== null && owner !== userId) {
+      clearSignedOutUserStorage();
+      cleared = true;
+    }
+    localStorage.setItem(STORAGE_OWNER_KEY, userId);
+    return cleared;
+  } catch {
+    // localStorage unavailable — nothing to claim.
+    return false;
   }
 }

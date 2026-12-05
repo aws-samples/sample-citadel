@@ -32,7 +32,8 @@
     "backfill:user-org-membership": "ts-node scripts/backfill-user-org-membership.ts",
     "audit:cognito-custom-attributes": "ts-node scripts/audit-cognito-custom-attributes.ts",
     "smoke": "node scripts/smoke/deployed-smoke.mjs",
-    "verify:ledger-export": "node scripts/verify-ledger-export.mjs"
+    "verify:ledger-export": "node scripts/verify-ledger-export.mjs",
+    "boundaries:check": "ts-node --project tsconfig.scripts.json scripts/attach-permissions-boundaries.ts --check"
   },
   "dependencies": {
     "@aws-cdk/aws-lambda-python-alpha": "^2.273.0-alpha.0",

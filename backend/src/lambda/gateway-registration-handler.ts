@@ -53,6 +53,8 @@ import {
   buildLambdaTargetPayload,
   buildSmithyTargetPayload,
   buildMCPServerTargetPayload,
+  buildConfluenceTargetPayload,
+  confluenceSchemaUri,
   deprovisionCredentialProvider,
   validateMcpServerUrl,
 } from "../utils/gateway-target-manager";
@@ -262,38 +264,25 @@ async function registerConfluence(detail: IntegrationEvent): Promise<void> {
   }
 
   // Persisted at deploy time by the schema-publishing pipeline.
-  const schemaUri = `s3://citadel-schemas-${ENVIRONMENT}-${ACCOUNT_ID}-${REGION}/confluence-openapi.json`;
+  const schemaUri = confluenceSchemaUri({
+    environment: ENVIRONMENT,
+    accountId: ACCOUNT_ID,
+    region: REGION,
+  });
 
   try {
+    // Bridges the gateway id into process.env for the payload builder.
+    await getGatewayId();
     const response = await bedrockAgentCore.send(
-      new CreateGatewayTargetCommand({
-        gatewayIdentifier: await getGatewayId(),
-        name: `confluence-${detail.integrationId}`,
-        description: `Confluence integration for ${detail.orgId}`,
-        targetConfiguration: {
-          mcp: {
-            openApiSchema: {
-              s3: {
-                uri: schemaUri,
-                bucketOwnerAccountId: ACCOUNT_ID,
-              },
-            },
-          },
-        } as CreateGatewayTargetCommandInput["targetConfiguration"],
-        credentialProviderConfigurations: [
-          {
-            credentialProviderType: "API_KEY",
-            credentialProvider: {
-              apiKeyCredentialProvider: {
-                providerArn: credentialProviderArn,
-                credentialLocation: "HEADER",
-                credentialParameterName: "Authorization",
-                credentialPrefix: "Basic",
-              },
-            },
-          },
-        ] as CreateGatewayTargetCommandInput["credentialProviderConfigurations"],
-      }),
+      new CreateGatewayTargetCommand(
+        buildConfluenceTargetPayload({
+          integrationId: detail.integrationId,
+          orgId: detail.orgId,
+          credentialProviderArn,
+          schemaUri,
+          bucketOwnerAccountId: ACCOUNT_ID,
+        }),
+      ),
     );
 
     console.log("CONFLUENCE gateway target created:", {

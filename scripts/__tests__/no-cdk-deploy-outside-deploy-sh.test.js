@@ -19,7 +19,11 @@
  *   - the GitHub environment must come from the dispatch input, never from a
  *     silent `|| 'dev'` fallback that deploys dev-named stacks with
  *     staging or prod credentials;
- *   - deploy.yml must keep CI as a gate and must not offer a skip switch.
+ *   - deploy.yml must keep CI as a gate and must not offer a skip switch;
+ *   - `--no-verify` (skips the post-deploy smoke) may appear in a workflow only
+ *     as `if [ "$NO_VERIFY" = "true" ]; then overrides+=(--no-verify); fi`, fed
+ *     by a boolean `no_verify` dispatch input that defaults to false, never as a
+ *     bare flag on a ./deploy.sh line; buildspec-deploy.yml may not carry it.
  *
  * Intentionally plain Node `fs`/`path` + regex, no transform or new
  * dependency, like the other guard tests in this directory.
@@ -86,6 +90,50 @@ function findDeployShWithoutExpectRef(text) {
   return violations;
 }
 
+/** Every comment-free line that carries `--no-verify`. */
+function findNoVerifyLines(text) {
+  return stripComments(text)
+    .split("\n")
+    .filter((line) => /--no-verify\b/.test(line));
+}
+
+/**
+ * The one shape a workflow may use to pass --no-verify: appended to the
+ * `overrides` array under an `if` on the NO_VERIFY variable.
+ */
+const GATED_NO_VERIFY =
+  /^\s*if \[ "\$NO_VERIFY" = "true" \]; then overrides\+=\(--no-verify\); fi\s*$/;
+
+/** `--no-verify` lines that are not the gated overrides form. */
+function findUngatedNoVerify(text) {
+  return findNoVerifyLines(text).filter((line) => !GATED_NO_VERIFY.test(line));
+}
+
+/** `./deploy.sh` commands (continuations joined) that carry `--no-verify`. */
+function findBareDeployShNoVerify(text) {
+  const lines = stripComments(text).split("\n");
+  const violations = [];
+  lines.forEach((line, i) => {
+    if (!/(^|[\s"'`(])\.\/deploy\.sh(\s|$)/.test(line)) return;
+    let command = line;
+    let j = i;
+    while (/\\\s*$/.test(lines[j]) && j + 1 < lines.length) {
+      j += 1;
+      command += ` ${lines[j]}`;
+    }
+    if (/--no-verify\b/.test(command)) violations.push(line);
+  });
+  return violations;
+}
+
+/** The block of one workflow_dispatch input, or null. */
+function inputBlock(text, input) {
+  const block = stripComments(text).match(
+    new RegExp(`${input}:\\n(?:\\s+.*\\n)+?(?=\\s{6}\\w|\\n\\S)`),
+  );
+  return block ? block[0] : null;
+}
+
 describe("no cdk deploy outside deploy.sh", () => {
   test("the pipeline scan finds the workflows and buildspecs", () => {
     const files = pipelineFiles();
@@ -149,6 +197,43 @@ describe("no cdk deploy outside deploy.sh", () => {
       expect(
         findDeployShWithoutExpectRef("run: ./deploy.sh --all"),
       ).toHaveLength(1);
+    });
+
+    test("catches a bare --no-verify on a ./deploy.sh line", () => {
+      const bare = 'run: ./deploy.sh --expect-ref "$SHA" --all --no-verify';
+      expect(findUngatedNoVerify(bare)).toHaveLength(1);
+      expect(findBareDeployShNoVerify(bare)).toHaveLength(1);
+    });
+
+    test("catches --no-verify on a continuation line of ./deploy.sh", () => {
+      const continued =
+        'run: |\n  ./deploy.sh --expect-ref "$SHA" \\\n    --all --no-verify';
+      expect(findBareDeployShNoVerify(continued)).toHaveLength(1);
+    });
+
+    test("catches --no-verify appended to overrides without the NO_VERIFY test", () => {
+      expect(
+        findUngatedNoVerify("run: |\n  overrides+=(--no-verify)"),
+      ).toHaveLength(1);
+      expect(
+        findUngatedNoVerify(
+          '  if [ "$OTHER" = "true" ]; then overrides+=(--no-verify); fi',
+        ),
+      ).toHaveLength(1);
+    });
+
+    test("accepts the gated overrides form and ignores comments", () => {
+      expect(
+        findUngatedNoVerify(
+          '  if [ "$NO_VERIFY" = "true" ]; then overrides+=(--no-verify); fi',
+        ),
+      ).toEqual([]);
+      expect(findUngatedNoVerify("# pass --no-verify to skip")).toEqual([]);
+      expect(
+        findBareDeployShNoVerify(
+          './deploy.sh --expect-ref "$SHA" --all "${overrides[@]}"',
+        ),
+      ).toEqual([]);
     });
 
     test("accepts ./deploy.sh with --expect-ref on a continuation line", () => {
@@ -228,16 +313,52 @@ describe("GitHub deploy pipelines", () => {
     expect(body).not.toMatch(/--expect-ref\s+"?\$\{\{\s*github\.sha/);
   });
 
-  test("rollback.yml deletion and replacement overrides default to false", () => {
-    const body = stripComments(rollback);
-    for (const input of ["allow_deletions", "allow_replacements"]) {
-      const block = body.match(
-        new RegExp(`${input}:\\n(?:\\s+.*\\n)+?(?=\\s{6}\\w|\\n\\S)`),
-      );
-      expect(block).not.toBeNull();
-      expect(block[0]).toMatch(/default:\s*false/);
-      expect(block[0]).toMatch(/type:\s*boolean/);
-    }
+  test.each([
+    [
+      "deploy.yml",
+      deploy,
+      ["allow_deletions", "allow_replacements", "no_verify"],
+    ],
+    ["rollback.yml", rollback, ["allow_deletions", "allow_replacements"]],
+  ])(
+    "%s overrides default to false and are booleans",
+    (_name, text, inputs) => {
+      for (const input of inputs) {
+        const block = inputBlock(text, input);
+        expect(block).not.toBeNull();
+        expect(block).toMatch(/default:\s*false/);
+        expect(block).toMatch(/type:\s*boolean/);
+      }
+    },
+  );
+
+  test("deploy.yml builds its overrides array like rollback.yml and keeps --expect-ref", () => {
+    const body = stripComments(deploy);
+    expect(body).toMatch(/overrides=\(\)/);
+    expect(body).toMatch(
+      /\.\/deploy\.sh --expect-ref "\$GITHUB_SHA" --all "\$\{overrides\[@\]\}"/,
+    );
+    expect(body).toMatch(
+      /if \[ "\$ALLOW_DELETIONS" = "true" \]; then overrides\+=\(--allow-deletions\); fi/,
+    );
+    expect(body).toMatch(
+      /if \[ "\$ALLOW_REPLACEMENTS" = "true" \]; then overrides\+=\(--allow-replacements\); fi/,
+    );
+  });
+
+  test("deploy.yml feeds every override from its own dispatch input", () => {
+    const body = stripComments(deploy);
+    expect(body).toMatch(
+      /ALLOW_DELETIONS:\s*\$\{\{\s*inputs\.allow_deletions\s*\}\}/,
+    );
+    expect(body).toMatch(
+      /ALLOW_REPLACEMENTS:\s*\$\{\{\s*inputs\.allow_replacements\s*\}\}/,
+    );
+    expect(body).toMatch(/NO_VERIFY:\s*\$\{\{\s*inputs\.no_verify\s*\}\}/);
+  });
+
+  test("deploy.yml uploads the mode parameter snapshot with the manifest", () => {
+    expect(stripComments(deploy)).toMatch(/deployment-mode-parameters\.json/);
   });
 
   // CIT-561: deploy.sh runs the deployed smoke after the deploy; the
@@ -258,11 +379,33 @@ describe("GitHub deploy pipelines", () => {
     }
   });
 
+  // --no-verify skips the smoke. A workflow may pass it only through the gated
+  // overrides line, fed by a boolean input that defaults to false; a bare flag
+  // on a ./deploy.sh line would skip the smoke on every run.
   test.each([
     ["deploy.yml", deploy],
     ["rollback.yml", rollback],
-  ])("%s never passes --no-verify (it would skip the smoke)", (_name, text) => {
-    expect(stripComments(text)).not.toMatch(/--no-verify/);
+  ])(
+    "%s passes --no-verify only through the gated overrides line",
+    (_name, text) => {
+      expect(findUngatedNoVerify(text)).toEqual([]);
+      expect(findBareDeployShNoVerify(text)).toEqual([]);
+    },
+  );
+
+  test("deploy.yml's gated --no-verify line is tied to a boolean no_verify input that defaults to false", () => {
+    expect(findNoVerifyLines(deploy)).toHaveLength(1);
+    const block = inputBlock(deploy, "no_verify");
+    expect(block).not.toBeNull();
+    expect(block).toMatch(/type:\s*boolean/);
+    expect(block).toMatch(/default:\s*false/);
+    expect(stripComments(deploy)).toMatch(
+      /NO_VERIFY:\s*\$\{\{\s*inputs\.no_verify\s*\}\}/,
+    );
+  });
+
+  test("rollback.yml does not pass --no-verify at all", () => {
+    expect(findNoVerifyLines(rollback)).toEqual([]);
   });
 
   test.each([

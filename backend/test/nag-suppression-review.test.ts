@@ -5,8 +5,8 @@
  * being told).
  *
  * Convention: a suppression reason, or the comment above it, says
- * `reviewBy: YYYY-MM-DD`. This test scans bin/app.ts and lib/*.ts and fails
- * when any such date
+ * `reviewBy: YYYY-MM-DD`. This test scans bin/app.ts, lib/*.ts and the mirror
+ * in test/cog2-suppression.test.ts, and fails when any such date
  *   - is not a real calendar date,
  *   - has passed, or
  *   - lies more than a year ahead (a date cannot be "renewed" into the
@@ -72,6 +72,51 @@ function repoSources(): Source[] {
   }));
 }
 
+function mirrorSource(): Source {
+  const f = path.join(backendDir, "test", "cog2-suppression.test.ts");
+  return {
+    name: path.relative(backendDir, f),
+    text: fs.readFileSync(f, "utf-8"),
+  };
+}
+
+const DEPLOYMENT_DOC = path.resolve(backendDir, "..", "docs", "DEPLOYMENT.md");
+const EDGE_HEADING = "### Edge hardening decisions";
+
+/** The "Edge hardening decisions" section of docs/DEPLOYMENT.md, or undefined. */
+function edgeHardeningSection(): string | undefined {
+  const doc = fs.readFileSync(DEPLOYMENT_DOC, "utf-8");
+  const start = doc.indexOf(EDGE_HEADING);
+  if (start === -1) return undefined;
+  const rest = doc.slice(start + EDGE_HEADING.length);
+  const next = rest.search(/\n#{1,3} /);
+  return next === -1 ? rest : rest.slice(0, next);
+}
+
+/**
+ * Map of `<rule id>|<construct path after the stack name>` to the reason, for
+ * every `NagSuppressions.addResourceSuppressionsByPath(scope, `/${...}/<path>`,
+ * <inline array | const name>)` call in the source.
+ */
+function suppressionReasonsByPath(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const call =
+    /addResourceSuppressionsByPath\(\s*\w+,\s*`\/\$\{[^}]+\}\/([^`]+)`,\s*(\[[^\]]*\]|\w+)\s*,?\s*\)/g;
+  const entry = /id:\s*"(AwsSolutions-[A-Z0-9]+)",\s*reason:\s*"([^"]*)"/g;
+  for (const m of text.matchAll(call)) {
+    let body = m[2];
+    if (!body.startsWith("[")) {
+      const decl = new RegExp(`const ${body} = (\\[[^\\]]*\\])`).exec(text);
+      if (!decl) continue;
+      body = decl[1];
+    }
+    for (const e of body.matchAll(entry)) {
+      out.set(`${e[1]}|${m[1]}`, e[2]);
+    }
+  }
+  return out;
+}
+
 describe("findReviewProblems (bite proof)", () => {
   const today = new Date("2026-12-04T10:00:00Z");
 
@@ -113,7 +158,7 @@ describe("findReviewProblems (bite proof)", () => {
 });
 
 describe("cdk-nag suppression review dates (CIT-570)", () => {
-  const sources = repoSources();
+  const sources = [...repoSources(), mirrorSource()];
 
   test("the scan finds the review dates it is meant to police", () => {
     const dates = sources.flatMap((s) => [...s.text.matchAll(REVIEW_BY)]);
@@ -128,5 +173,49 @@ describe("cdk-nag suppression review dates (CIT-570)", () => {
     const app = sources.find((s) => s.name === path.join("bin", "app.ts"))!;
     expect(app.text).not.toMatch(/AwsSolutions-CFR2/);
     expect(app.text).not.toMatch(/AwsSolutions-CFR7/);
+  });
+
+  test("cog2-suppression.test.ts carries the same SMG4 and COG8 reasons as bin/app.ts", () => {
+    const app = sources.find((x) => x.name === path.join("bin", "app.ts"))!;
+    const appReasons = suppressionReasonsByPath(app.text);
+    const mirrorReasons = suppressionReasonsByPath(mirrorSource().text);
+    // AdminPasswordSecret, GatewayOAuthSecret, UserPool, GatewayUserPool.
+    expect(mirrorReasons.size).toBeGreaterThanOrEqual(4);
+    for (const [key, reason] of mirrorReasons) {
+      expect({ key, reason: appReasons.get(key) }).toEqual({ key, reason });
+    }
+  });
+
+  test("docs/DEPLOYMENT.md records the Edge hardening decisions with a valid review date", () => {
+    const section = edgeHardeningSection();
+    expect(section).toBeDefined();
+    expect(section).toMatch(/COG8/);
+    const dates = [...section!.matchAll(/review ?by:? (\d{4}-\d{2}-\d{2})/gi)];
+    expect(dates.length).toBeGreaterThan(0);
+    const normalized = dates.map((d) => `reviewBy: ${d[1]}`).join("\n");
+    expect(
+      findReviewProblems(
+        [{ name: "docs/DEPLOYMENT.md", text: normalized }],
+        new Date(),
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("suppressionReasonsByPath (bite proof)", () => {
+  test("reads inline arrays and shared consts, keyed by rule id and path", () => {
+    const text = [
+      'const shared = [{ id: "AwsSolutions-COG8", reason: "R1" }];',
+      "NagSuppressions.addResourceSuppressionsByPath(a, `/${a.stackName}/UserPool/Resource`, shared);",
+      "NagSuppressions.addResourceSuppressionsByPath(",
+      "  b,",
+      "  `/${b.stackName}/Sec/Resource`,",
+      '  [{ id: "AwsSolutions-SMG4", reason: "R2" }],',
+      ");",
+    ].join("\n");
+    expect([...suppressionReasonsByPath(text)]).toEqual([
+      ["AwsSolutions-COG8|UserPool/Resource", "R1"],
+      ["AwsSolutions-SMG4|Sec/Resource", "R2"],
+    ]);
   });
 });

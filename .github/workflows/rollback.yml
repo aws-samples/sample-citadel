@@ -36,6 +36,8 @@
 #   - OIDC identity provider configured in AWS for GitHub Actions
 #   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
 #     API-key pepper parameter (deploy.sh creates it when absent)
+#   - The read access deploy.sh's preflights need (mode parameters, CDK
+#     bootstrap parameters, iam:ListRoles/GetRole/GetPolicy), listed in deploy.yml
 #   - A Docker runtime on the runner (ubuntu-24.04-arm has one)
 #   - GitHub environment secrets: AWS_ROLE_ARN, CDK_DEFAULT_ACCOUNT
 #   - GitHub environment variables: ENVIRONMENT, CDK_DEFAULT_REGION
@@ -237,5 +239,6 @@ jobs:
           path: |
             deploy-*.log
             deployment-manifest.json
+            deployment-mode-parameters.json
             deployment-smoke-report.json
           if-no-files-found: warn

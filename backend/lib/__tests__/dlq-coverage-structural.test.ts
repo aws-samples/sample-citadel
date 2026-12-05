@@ -326,6 +326,7 @@ const PINNED_COVERED_CONSUMERS: Record<string, readonly string[]> = {
     "DeadLetterConfig:EvalRunAggregatorFunction0C2BA6F9->citadel-telemetry-async-dlq",
     "DeadLetterConfig:EvalSampleScorerFunctionFCFB43C5->citadel-telemetry-async-dlq",
     "DeadLetterConfig:EvalSamplingSelectorFunction221FE615->citadel-telemetry-async-dlq",
+    "DeadLetterConfig:ProvisionerRoleSweeperFunction59ECA127->citadel-telemetry-async-dlq",
   ],
   governance: [
     "DeadLetterConfig:AgentReleaseRollbackEvaluatorFunction1ABEF5A3->citadel-governance-async-dlq",

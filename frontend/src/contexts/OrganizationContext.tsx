@@ -1,5 +1,7 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { Hub } from 'aws-amplify/utils';
 import { userManagementService, User } from '../services/userManagementService';
+import { claimStorageForUser, clearSignedOutUserStorage } from '../utils/userScopedStorage';
 
 interface OrganizationContextType {
   selectedOrganization: string | null;
@@ -44,6 +46,25 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
     loadUserAndOrganizations();
   }, []);
 
+  // Session lifecycle (CIT-602). Offline drafts must not outlive the session
+  // that wrote them, so clear on expiry (Cognito refresh failure) and on any
+  // sign-out, not only the explicit logout button. A new sign-in reloads the
+  // profile, which also drops a previous user's drafts (claimStorageForUser).
+  useEffect(() => {
+    const stop = Hub.listen('auth', ({ payload }) => {
+      if (payload.event === 'tokenRefresh_failure' || payload.event === 'signedOut') {
+        clearSignedOutUserStorage();
+        setCurrentUser(null);
+        setOrganizations([]);
+        setSelectedOrganization(null);
+        setOrganizationExternalId(null);
+      } else if (payload.event === 'signedIn') {
+        void loadUserAndOrganizations();
+      }
+    });
+    return stop;
+  }, []);
+
   const loadUserAndOrganizations = async () => {
     try {
       setLoading(true);
@@ -63,6 +84,8 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      // A different user than the one the stored drafts belong to: drop them.
+      claimStorageForUser(userProfile.userId);
       setCurrentUser(userProfile);
 
       const isUserAdmin = userProfile.role === 'admin';

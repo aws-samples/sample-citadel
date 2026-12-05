@@ -12,7 +12,12 @@ import * as path from "path";
 import {
   parseArgs,
   runAttach,
+  runCli,
   formatReport,
+  formatCheckLine,
+  exitCodeFor,
+  BoundaryPoliciesMissingError,
+  EXIT_BOUNDARY_POLICIES_MISSING,
   type AttachDeps,
 } from "../attach-permissions-boundaries";
 import { boundaryPolicyArn } from "../../src/utils/permissions-boundary";
@@ -150,6 +155,7 @@ describe("parseArgs", () => {
     expect(parseArgs(["--environment", "dev"])).toEqual({
       environment: "dev",
       apply: false,
+      check: false,
       roleName: undefined,
     });
     expect(parseArgs(["--environment", "dev", "--apply"]).apply).toBe(true);
@@ -167,8 +173,46 @@ describe("parseArgs", () => {
     ).toEqual({
       environment: "prod",
       apply: false,
+      check: false,
       roleName: "citadel-ds-x",
     });
+  });
+
+  test("--check selects the read-only preflight and leaves apply off", () => {
+    expect(parseArgs(["--environment", "dev", "--check"])).toEqual({
+      environment: "dev",
+      apply: false,
+      check: true,
+      roleName: undefined,
+    });
+  });
+
+  test("--check together with --apply is refused", () => {
+    const exit = jest.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("exit");
+    }) as never);
+    const err = jest.spyOn(console, "error").mockImplementation(() => {});
+    expect(() =>
+      parseArgs(["--environment", "dev", "--check", "--apply"]),
+    ).toThrow("exit");
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(err.mock.calls.join("\n")).toMatch(
+      /cannot be combined with --apply/,
+    );
+    exit.mockRestore();
+    err.mockRestore();
+  });
+
+  test("--apply followed by --check is refused too (order does not matter)", () => {
+    const exit = jest.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("exit");
+    }) as never);
+    const err = jest.spyOn(console, "error").mockImplementation(() => {});
+    expect(() =>
+      parseArgs(["--environment", "dev", "--apply", "--check"]),
+    ).toThrow("exit");
+    exit.mockRestore();
+    err.mockRestore();
   });
 
   test("an unknown flag exits", () => {
@@ -393,6 +437,155 @@ describe("formatReport", () => {
       deps(fake),
     );
     expect(formatReport(applied, true)).not.toMatch(/DRY RUN/);
+  });
+});
+
+describe("--check exit codes (CIT-612)", () => {
+  const checkArgs = { environment: ENV, apply: false, check: true } as const;
+
+  function capture() {
+    const lines: string[] = [];
+    return { lines, log: (line: string) => lines.push(line) };
+  }
+
+  test("exit 0 when every minted role carries its family boundary", async () => {
+    const fake = createFakeIam({
+      "citadel-agent-a1": { boundary: AGENT_BOUNDARY },
+      "citadel-ds-d1": { boundary: DS_BOUNDARY },
+      "citadel-int-i1": { boundary: INT_BOUNDARY },
+    });
+    const out = capture();
+    const code = await runCli(
+      { ...checkArgs, roleName: undefined },
+      { ...deps(fake), log: out.log },
+    );
+    expect(code).toBe(0);
+    expect(out.lines.at(-1)).toBe(
+      "BOUNDARY_CHECK attached=3 missing=0 conflicts=0 errors=0",
+    );
+    expect(fake.writes).toEqual([]);
+  });
+
+  test("exit 1 when a role lacks its boundary, and nothing is written", async () => {
+    const fake = createFakeIam({
+      "citadel-agent-a1": { boundary: AGENT_BOUNDARY },
+      "citadel-ds-d1": {},
+    });
+    const out = capture();
+    const code = await runCli(
+      { ...checkArgs, roleName: undefined },
+      { ...deps(fake), log: out.log },
+    );
+    expect(code).toBe(1);
+    expect(out.lines.at(-1)).toBe(
+      "BOUNDARY_CHECK attached=1 missing=1 conflicts=0 errors=0",
+    );
+    expect(out.lines.join("\n")).toMatch(/citadel-ds-d1/);
+    expect(fake.writes).toEqual([]);
+    expect(fake.state.get("citadel-ds-d1")!.boundary).toBeUndefined();
+  });
+
+  test("exit 1 on a conflict (a role holds another boundary)", async () => {
+    const fake = createFakeIam({
+      "citadel-agent-a1": {
+        boundary: "arn:aws:iam::123456789012:policy/other",
+      },
+    });
+    const out = capture();
+    const code = await runCli(
+      { ...checkArgs, roleName: undefined },
+      { ...deps(fake), log: out.log },
+    );
+    expect(code).toBe(1);
+    expect(out.lines.at(-1)).toBe(
+      "BOUNDARY_CHECK attached=0 missing=0 conflicts=1 errors=0",
+    );
+  });
+
+  test("exit 1 on a per-role error", async () => {
+    const fake = createFakeIam({ "citadel-agent-a1": {} });
+    const original = fake.send;
+    const failing = {
+      ...fake,
+      send: async (command: {
+        constructor: { name: string };
+        input: Record<string, unknown>;
+      }) => {
+        if (command.constructor.name === "GetRoleCommand") {
+          throw new Error("throttled");
+        }
+        return original(command);
+      },
+    };
+    const out = capture();
+    const code = await runCli(
+      { ...checkArgs, roleName: undefined },
+      { ...deps(failing as unknown as typeof fake), log: out.log },
+    );
+    expect(code).toBe(1);
+    expect(out.lines.at(-1)).toBe(
+      "BOUNDARY_CHECK attached=0 missing=0 conflicts=0 errors=1",
+    );
+  });
+
+  test("exit 3 with the rollout hint when the boundary policies do not exist yet", async () => {
+    const fake = createFakeIam({ "citadel-agent-a1": {} }, { policies: [] });
+    const out = capture();
+    const code = await runCli(
+      { ...checkArgs, roleName: undefined },
+      { ...deps(fake), log: out.log },
+    );
+    expect(code).toBe(EXIT_BOUNDARY_POLICIES_MISSING);
+    expect(code).toBe(3);
+    expect(out.lines.join("\n")).toMatch(
+      /Deploy the citadel-backend-dev stack first/,
+    );
+  });
+
+  test("without --check the missing-policy error still throws (unchanged)", async () => {
+    const fake = createFakeIam({}, { policies: [] });
+    await expect(
+      runCli(
+        { environment: ENV, apply: false, check: false, roleName: undefined },
+        deps(fake),
+      ),
+    ).rejects.toBeInstanceOf(BoundaryPoliciesMissingError);
+  });
+
+  test("a dry run without --check still exits 0 when roles lack a boundary", async () => {
+    const fake = createFakeIam({ "citadel-agent-a1": {} });
+    const code = await runCli(
+      { environment: ENV, apply: false, check: false, roleName: undefined },
+      deps(fake),
+    );
+    expect(code).toBe(0);
+  });
+
+  test("the BOUNDARY_CHECK line is printed only under --check", async () => {
+    const fake = createFakeIam({ "citadel-agent-a1": {} });
+    const out = capture();
+    await runCli(
+      { environment: ENV, apply: false, check: false, roleName: undefined },
+      { ...deps(fake), log: out.log },
+    );
+    expect(out.lines.join("\n")).not.toMatch(/BOUNDARY_CHECK/);
+  });
+
+  test("exitCodeFor and formatCheckLine agree on a hand-built summary", () => {
+    const summary = {
+      roles: [],
+      attached: 0,
+      wouldAttach: 2,
+      alreadyAttached: 5,
+      conflicts: 0,
+      errors: 0,
+      evalRolesLeftAlone: [],
+    };
+    expect(exitCodeFor(summary, true)).toBe(1);
+    expect(exitCodeFor(summary, false)).toBe(0);
+    expect(formatCheckLine(summary)).toBe(
+      "BOUNDARY_CHECK attached=5 missing=2 conflicts=0 errors=0",
+    );
   });
 });
 
