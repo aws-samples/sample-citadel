@@ -11,6 +11,9 @@ import {
   resolveAgentCodeKey,
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
+  emitLegacyAgentKeyFallback,
+  readAgentCodeBinding,
+  sha256Hex,
 } from "../agent-code-key";
 
 describe("resolveAgentCodeKey", () => {
@@ -325,5 +328,117 @@ describe("resolveRecordScopedAgentCodeKey", () => {
     const result = resolveRecordScopedAgentCodeKey(RECORD_ID, "file.py");
     expect(result.legacyKey).toBe("agents/file.py");
     expect(result.legacyKey).not.toContain(RECORD_ID);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CIT-625: code binding (bound vs legacy records)
+// ---------------------------------------------------------------------------
+
+describe("readAgentCodeBinding", () => {
+  const SHA = "a".repeat(64);
+  const read = (meta: unknown) =>
+    readAgentCodeBinding(
+      typeof meta === "string" ? meta : JSON.stringify(meta),
+    );
+
+  test("a record with codeSha256 and codeKey is bound", () => {
+    expect(read({ codeSha256: SHA, codeKey: "agents/r/a.py" })).toEqual({
+      bound: true,
+      codeSha256: SHA,
+      codeKey: "agents/r/a.py",
+    });
+  });
+
+  test("codeSha256 alone binds the record", () => {
+    expect(read({ codeSha256: SHA })).toEqual({
+      bound: true,
+      codeSha256: SHA,
+      codeKey: undefined,
+    });
+  });
+
+  test("codeKey alone binds the record", () => {
+    expect(read({ codeKey: "agents/r/a.py" })).toEqual({
+      bound: true,
+      codeSha256: undefined,
+      codeKey: "agents/r/a.py",
+    });
+  });
+
+  test("the digest is lower-cased for comparison", () => {
+    expect(read({ codeSha256: SHA.toUpperCase() }).codeSha256).toBe(SHA);
+  });
+
+  test("a record with neither field is legacy", () => {
+    expect(read({ orgId: "org-a", config: {} })).toEqual({ bound: false });
+  });
+
+  test.each([undefined, null, "", "not json", "[]", "7", '"x"'])(
+    "unusable metadata %j is legacy, not bound",
+    (raw) => {
+      expect(readAgentCodeBinding(raw as string | undefined | null)).toEqual({
+        bound: false,
+      });
+    },
+  );
+
+  test("a non-string digest still marks the record bound (fails closed later)", () => {
+    expect(read({ codeSha256: 12345 })).toMatchObject({
+      bound: true,
+      codeSha256: "12345",
+    });
+  });
+
+  test("an empty-string digest marks the record bound with an empty digest", () => {
+    expect(read({ codeSha256: "" })).toMatchObject({
+      bound: true,
+      codeSha256: "",
+    });
+  });
+
+  test("null fields are treated as absent", () => {
+    expect(read({ codeSha256: null, codeKey: null })).toEqual({ bound: false });
+  });
+});
+
+describe("sha256Hex", () => {
+  test("matches the known digest of the empty string", () => {
+    expect(sha256Hex("")).toBe(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    );
+  });
+
+  test("hashes a string and its UTF-8 bytes identically", () => {
+    const text = "café ☕";
+    expect(sha256Hex(text)).toBe(sha256Hex(Buffer.from(text, "utf-8")));
+  });
+});
+
+describe("emitLegacyAgentKeyFallback", () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  test("emits one EMF Count metric named LegacyAgentKeyFallback with the site", () => {
+    const log = jest.spyOn(console, "log").mockImplementation(() => {});
+
+    emitLegacyAgentKeyFallback("getAgentCode");
+
+    expect(log).toHaveBeenCalledTimes(1);
+    const emitted = JSON.parse(String(log.mock.calls[0][0]));
+    expect(emitted._aws.CloudWatchMetrics[0]).toEqual({
+      Namespace: "Citadel/AgentCodeKey",
+      Dimensions: [["Site"]],
+      Metrics: [{ Name: "LegacyAgentKeyFallback", Unit: "Count" }],
+    });
+    expect(emitted.Site).toBe("getAgentCode");
+    expect(emitted.LegacyAgentKeyFallback).toBe(1);
+  });
+
+  test("never throws when logging fails", () => {
+    jest.spyOn(console, "log").mockImplementation(() => {
+      throw new Error("stdout closed");
+    });
+
+    expect(() => emitLegacyAgentKeyFallback("getAgentCode")).not.toThrow();
   });
 });

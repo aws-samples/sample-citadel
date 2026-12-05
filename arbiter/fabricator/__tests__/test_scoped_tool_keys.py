@@ -11,6 +11,7 @@ Covers:
 - get_worker_tool falls back to legacy flat key only with org-owned record (source 3)
 - get_worker_tool raises when no key source is available
 - store_tool_config_registry persists codeKey in custom_metadata
+- store_tool_config_registry refuses a registration without an upload (CIT-625)
 - _validate_basename rejects traversal / control chars
 - ContextVars (including tool_keys) set and cleared by process_event
 """
@@ -431,35 +432,29 @@ class TestStoreToolConfigRegistryCodeKey:
         )
         assert descriptor_data["codeKey"] == "tools/org-t/job-t/my_tool.py"
 
-    def test_no_codekey_when_per_job_map_empty(self, monkeypatch):
-        """When per-job map has no entry, codeKey is not set."""
+    def test_registration_without_upload_is_refused(self, monkeypatch):
+        """CIT-625: no per-job key for the file -> refused, nothing is created."""
+        from common.spec_binding import FabricationError
+
         monkeypatch.setenv("REGISTRY_ID", "reg-1")
         monkeypatch.setenv("AGENT_BUCKET_NAME", "bucket")
 
         mock_client = MagicMock()
         mock_client.list_registry_records.return_value = {"registryRecords": []}
-        mock_client.create_registry_record.return_value = {
-            "recordArn": "arn:aws:agentcore:us-west-2:123:registry/reg-1/record/rec-2",
-        }
-        mock_client.get_registry_record.return_value = {"status": "DRAFT"}
-        mock_client.submit_registry_record_for_approval.return_value = {"status": "APPROVED"}
 
         from index import store_tool_config_registry as stcr
         with patch("index._get_registry_client", return_value=mock_client), \
              patch("index.registration_checkpoint"):
-            stcr.__wrapped__(
-                file_name="/tmp/other_tool.py",
-                tool_id="other_tool",
-                tool_schema={"type": "object"},
-                tool_description="No key",
-                org_id="org-t",
-            )
+            with pytest.raises(FabricationError, match="not uploaded"):
+                stcr.__wrapped__(
+                    file_name="/tmp/other_tool.py",
+                    tool_id="other_tool",
+                    tool_schema={"type": "object"},
+                    tool_description="No key",
+                    org_id="org-t",
+                )
 
-        create_call = mock_client.create_registry_record.call_args
-        descriptor_data = json.loads(
-            create_call[1]["descriptors"]["custom"]["data"]
-        )
-        assert "codeKey" not in descriptor_data
+        mock_client.create_registry_record.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

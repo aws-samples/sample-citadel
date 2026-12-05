@@ -269,6 +269,10 @@ class TestStrayProcessSweep:
         assert emf_metrics.METRIC_GOVERNANCE_OUTBOX_REJECTED == (
             mc.METRIC_GOVERNANCE_OUTBOX_REJECTED
         )
+        assert mc.METRIC_LEGACY_AGENT_KEY_FALLBACK == 'LegacyAgentKeyFallback'
+        assert emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK == (
+            mc.METRIC_LEGACY_AGENT_KEY_FALLBACK
+        )
 
 
 class TestPerInvocationDirectory:
