@@ -458,9 +458,13 @@ Two settings, read at synth time (an invalid value fails the synth); see
 The switch changes only the bucket's default retention, so it applies to objects written after the deploy; objects already locked keep the mode and date they were written with. Set the variable in `backend/.env`, in the shell, or, for the GitHub deploy and rollback workflows, as an environment variable named `LEDGER_EXPORT_LOCK_MODE` (and `LEDGER_EXPORT_RETENTION_DAYS`) on the target GitHub environment. Set the same values on every route that deploys the environment: a deploy or rollback with a different value changes the default retention.
 
 Prerequisites and first run: point-in-time recovery is on for the ledger table
-(it is). The Lambda's first run starts a full export; confirm in a non-production
-environment that it completes and that objects appear under
-`ledger/<env>/full/AWSDynamoDB/` before relying on it in production. The export
+(it is). The Lambda's first run starts a full export. Before relying on it in
+production, run the go-live verification in a non-production environment and
+again after the first deploy to production:
+`cd backend && npm run verify:ledger-export -- --environment <env>`. It starts
+the export, waits for it, and checks the objects, the SSE-KMS key, decryption
+and Object Lock retention; see [Go-live verification in the runbooks](RUNBOOKS.md#ledger-export-go-live-verification)
+for what it proves and the permissions it needs. The export
 lag alarm (`citadel-ledger-export-lag`) treats missing data as a breach, so it
 also fires when the Lambda stops running.
 

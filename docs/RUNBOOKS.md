@@ -249,6 +249,30 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 - **Restore a row.** Import with `aws dynamodb import-table` into a NEW table (never into the live ledger, which is write-once), then read from there. Restored rows carry their original `ttl`; clear or extend it before enabling TTL on the restored table.
 - **Retention.** Objects are Object Lock protected for the bucket's default retention (`LEDGER_EXPORT_RETENTION_DAYS`, default 2555), in the mode `LEDGER_EXPORT_LOCK_MODE` selects (default `governance`). Under governance mode only a principal with `s3:BypassGovernanceRetention` can remove one; under compliance mode nobody can, the account root included. The recommendation is `governance` first and `compliance` for regulated production once the retention length is settled; the full guidance is in [DEPLOYMENT.md](DEPLOYMENT.md#ledger-export-cit-569). A mode change applies to new objects only.
 
+<a id="ledger-export-go-live-verification"></a>
+**Go-live verification.** The export function's role cannot list or read the archive bucket, so nothing in the deployment proves that an export lands, is encrypted with the right key and is locked. The operator-run check does:
+
+```bash
+cd backend
+npm run verify:ledger-export -- --environment <env> [--region <region>] [--profile <profile>]
+```
+
+Options: `--timeout-minutes <n>` (default 25), `--no-invoke` (verify the export recorded in the state parameter instead of starting one) and `--incremental` (expect an `INCREMENTAL_EXPORT`; with a watermark under 15 minutes old it verifies nothing, says so and exits 3, because the function starts no export that soon). Region and credentials come from the AWS SDK defaults unless `--region` or `--profile` is given. It resolves the bucket, key, state parameter, function and table from the outputs of `citadel-arbiter-<env>`, so the environment must have been deployed with the stack version that adds them (`LedgerExportBucketName`, `LedgerExportKeyArn`, `LedgerExportStateParameterName`, `LedgerExportFunctionName`, `LedgerTableName`).
+
+What it proves, in order, each as a named check in the JSON report on stdout:
+
+1. The export function runs and a `pending` export is recorded in the state parameter (`invoke`, `state`).
+2. DynamoDB reports the export `COMPLETED` (`export-completed`; it polls every 15 seconds, and a `FAILED` export reports its failure code).
+3. `manifest-summary.json`, `manifest-files.json` and at least one data object exist under `<prefix>/full/` (or `incremental/`) `AWSDynamoDB/<exportId>/` (`objects`), and the summary's `itemCount` is reported next to the table's `ItemCount` (`manifest-summary`). A full export that holds no items while the table reports some fails; the table's count is only refreshed about every 6 hours, so a difference is informational.
+4. One data object is encrypted with `aws:kms` and the export key (`sse-kms`), and one line can be read and gunzipped, which proves `kms:Decrypt` works for the operator (`kms-decrypt`).
+5. The bucket has an Object Lock default retention (mode and days are reported, `object-lock-configuration`) and the data object carries a retention mode and a `RetainUntilDate` of at least its write time plus the retention days minus one day (`object-retention`).
+
+The report is `{environment, exportArn, kind, checks: [{name, status, detail}], passed}`. Exit code 0 means every check passed, 1 that a check failed, 2 bad arguments, 3 skipped. The command only reads, apart from invoking the export function: it never deletes, puts or modifies an object, parameter or table.
+
+Permissions the operator needs: `lambda:InvokeFunction` on the export function (not with `--no-invoke`), `ssm:GetParameter` on the state parameter, `dynamodb:DescribeExport` and `dynamodb:DescribeTable`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectRetention` and `s3:GetBucketObjectLockConfiguration` on the export bucket, `kms:Decrypt` on the export key, and `cloudformation:DescribeStacks`.
+
+Expected runtime: a few minutes for a small ledger, up to the timeout (25 minutes by default) for a large one, almost all of it spent waiting for DynamoDB. Run it once in a non-production environment before the first production deploy, once after that deploy, and with `--incremental` (at least 15 minutes after the first export completed) to see an incremental export land. If an export is already `IN_PROGRESS`, the run verifies that export instead of starting another.
+
 **Escalation.** Record the lag, the watermark, the failing export's status and the time it was first noticed. The platform on-call engineer triages; the governance lead decides whether any rows that expired un-archived need to be reconstructed from other sources.
 
 <a id="citadel-ledger-export-errors"></a>
