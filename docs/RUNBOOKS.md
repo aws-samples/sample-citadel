@@ -54,6 +54,7 @@ Telemetry
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
+- [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
@@ -989,6 +990,29 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the reason, how long the gate read `strict`, and which writes were refused in the window (`role_gate_denied` log lines with `"mode":"strict"`). The platform on-call engineer restores the parameter; the owner of the affected projects decides whether refused writes need to be re-run.
 
+<a id="citadel-live-membership-mode-unresolved"></a>
+## citadel-live-membership-mode-unresolved
+
+**Symptom.** The sum of `Citadel/Authz LiveMembershipModeUnresolved` across the reasons `ssm_error`, `invalid_value` and `not_configured` was 1 or more in a 5 minute period. A reader could not read the live-membership mode parameter `/citadel/authz/live-membership/<ENVIRONMENT>` and fell back to the last known good value, or to `shadow` when there is none. Unlike the role gate, the fallback is the weaker mode: the live-role check and the role gate's live role are logged and counted but not enforced, so a `strict` flip has silently stopped applying. Nothing is refused because of this alarm, which is why it pages. Missing data does not breach, because a healthy reader emits nothing.
+
+**First checks.**
+
+1. Check that the parameter exists and what it holds: `aws ssm get-parameter --name /citadel/authz/live-membership/<ENVIRONMENT> --query Parameter.Value --output text`. `ParameterNotFound` is the usual cause after a deploy.
+2. Read the `Reason` dimension in the `Citadel/Authz` namespace. `ssm_error` covers `ParameterNotFound` and `AccessDeniedException`, `invalid_value` means the value is not `permissive`, `shadow` or `strict`, and `not_configured` means a Lambda has no `LIVE_MEMBERSHIP_PARAMETER` environment variable.
+3. Search the resolver log groups for `live-membership-mode: mode unresolved`. The line carries the reason and the mode in use; an `ssm_error` is preceded by the raw SDK error.
+4. If the parameter was `strict` before, treat the window as one in which live-membership enforcement was off. The `live_role_divergence` and `LiveAuthzDenied` series show what it would have decided.
+
+**Likely causes.**
+
+- The parameter is absent. The first deploy of the seed-if-absent change removed it (see [Mode parameters after a deploy](#mode-parameters-after-deploy)), or it was deleted by hand.
+- The parameter holds a value outside the allowlist.
+- The Lambda role lost its `ssm:GetParameter` grant on the parameter.
+- A function shipped without `LIVE_MEMBERSHIP_PARAMETER`.
+
+**Remediation.** Write the intended mode back: `aws ssm put-parameter --name /citadel/authz/live-membership/<ENVIRONMENT> --type String --value <recorded value, or shadow> --overwrite --region <region>`. Use the value recorded before the deploy when there is one (`deployment-mode-parameters.json`). If the parameter is present and valid, restore the role's `ssm:GetParameter` grant or the `LIVE_MEMBERSHIP_PARAMETER` variable. Warm containers re-read within 30 seconds of a failure and 300 seconds of a good read; the alarm returns to OK after the next 5 minute period with no datapoint. The flip procedure is in [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip) (section Live role), and the go-live table is in [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters).
+
+**Escalation.** Record the reason, how long the reader fell back, and the mode the parameter held before. The platform on-call engineer restores the parameter; the security owner decides whether writes accepted while a `strict` flip was not applying need review.
+
 <a id="citadel-apps-meta-reconciler"></a>
 ## citadel-apps-meta-reconciler
 
@@ -1023,7 +1047,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 
@@ -1080,7 +1104,7 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 | --- | --- |
 | `/citadel/governance/enforce/<env>` | `strict` (fail closed): the governance gates can refuse dispatches. `GovernanceModeUnresolved` fires. |
 | `/citadel/governance/effective_at/<env>` | no cutoff. Under `permissive` every project counts as grandfathered, so the newer gates apply to none. Under `shadow` or `strict` nothing is grandfathered and `GovernanceModeUnresolved` fires with `Reason=cutoff_missing` ([citadel-governance-mode-unresolved](#governance-cutoff-missing)). |
-| `/citadel/authz/live-membership/<env>` | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires. |
+| `/citadel/authz/live-membership/<env>` | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires and pages [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved). |
 
 **Steps.**
 

@@ -2608,6 +2608,61 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // live-membership-mode-unresolved (N7, no letter, like the sweeper): the live-membership reader
+    // (src/utils/live-membership-mode.ts) cannot read
+    // /citadel/authz/live-membership/<env>, falls back to the last known good
+    // value or 'shadow' (never 'strict'), and emits one Citadel/Authz
+    // LiveMembershipModeUnresolved (Count, Dimensions: [{Name: Reason}]) EMF
+    // metric per unresolved read. Unlike the role gate, the fallback is the
+    // WEAKER mode, so a 'strict' flip silently stops applying and nothing
+    // else says so: this alarm is the only signal. Same shape as A8: the three
+    // Reason values the reader emits (ssm_error | invalid_value |
+    // not_configured) are summed with FILL(.., 0) in one metric-math alarm,
+    // Sum >= 1 over 5 minutes, missing data NOT breaching (a healthy reader
+    // emits nothing), same alarm topic.
+    const liveMembershipModeUnresolvedMetric = (reason: string) =>
+      new cloudwatch.Metric({
+        namespace: "Citadel/Authz",
+        metricName: "LiveMembershipModeUnresolved",
+        dimensionsMap: { Reason: reason },
+        statistic: "Sum",
+        period: cdk.Duration.minutes(5),
+      });
+    const liveMembershipModeUnresolvedAlarm = new cloudwatch.Alarm(
+      this,
+      "LiveMembershipModeUnresolvedAlarm",
+      {
+        alarmName: `citadel-live-membership-mode-unresolved-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(not_cfg, 0)",
+          usingMetrics: {
+            ssm_err: liveMembershipModeUnresolvedMetric("ssm_error"),
+            invalid: liveMembershipModeUnresolvedMetric("invalid_value"),
+            not_cfg: liveMembershipModeUnresolvedMetric("not_configured"),
+          },
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The live-membership mode parameter " +
+            "/citadel/authz/live-membership/<env> could not be read, so " +
+            "the live-role check is acting as 'shadow' (logged, not " +
+            "enforced) and a 'strict' flip has stopped applying. Check that " +
+            "the parameter exists, then re-put it per the role gate section " +
+            "of the runbook.",
+          "citadel-live-membership-mode-unresolved",
+        ),
+      },
+    );
+    liveMembershipModeUnresolvedAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // A9 — apps-meta-reconciler: the scheduled reconciler (BackendStack,
     // every 6 hours) returns success even when it refused records or counted
     // errors, so those counts are published as Citadel/Reconciler Refused and
@@ -2713,6 +2768,8 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-cost-drift-high": costDriftHighAlarm,
       "citadel-eval-drift": evalDriftAlarm,
       "citadel-role-gate-mode-unresolved": roleGateModeUnresolvedAlarm,
+      "citadel-live-membership-mode-unresolved":
+        liveMembershipModeUnresolvedAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {
       const members = subsystem.alarms.map((name) => {
