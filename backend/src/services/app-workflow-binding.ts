@@ -296,6 +296,26 @@ async function mirrorToRegistry(
 // Service
 // ---------------------------------------------------------------------------
 
+/**
+ * CIT-630: refused change to the workflow set of a PUBLISHED app. The public
+ * endpoint serves `#META.workflowIds`, so a bind or unbind on a PUBLISHED app
+ * would reach live traffic without passing the owner-only, APPROVED-only
+ * publish gate. It applies to every caller, the owner included: unpublish the
+ * app, change the set, then approve and publish again.
+ */
+export class PublishedAppBindingError extends Error {
+  constructor(appId: string) {
+    super(
+      `App ${appId} is PUBLISHED: unpublish the app before changing its workflows`,
+    );
+    this.name = "PublishedAppBindingError";
+  }
+}
+
+function isPublishedApp(appMeta: Record<string, unknown>): boolean {
+  return appMeta.status === "PUBLISHED";
+}
+
 export interface BindOptions {
   /** Skip the workflow pre-check GetCommand. Use when the workflow was just
    *  created (e.g. importBlueprint) and may not be visible to a read-after-write. */
@@ -387,6 +407,16 @@ export async function bind(
   if (workflowRead) {
     if (!workflow) throw refusal("workflow-not-found");
     if (workflow.orgId !== appOrgId) throw refusal("workflow-org-mismatch");
+  }
+
+  // CIT-630: the workflow set of a PUBLISHED app is frozen. Checked after the
+  // tenancy gate so the app's status is never revealed across organisations,
+  // and before the 1:1 check and the idempotent early return, so the refusal
+  // does not depend on the current list. The status is read before the
+  // TransactWrite and not conditioned in it, so an app published in between
+  // is not caught; the window is the publish call itself.
+  if (isPublishedApp(appMeta)) {
+    throw new PublishedAppBindingError(appId);
   }
 
   // 1:1 pre-check. Runs AFTER the tenancy gate so the "already bound"
@@ -520,6 +550,11 @@ export async function unbind(
   if (!appMeta) {
     // App already gone — nothing to unbind from.
     return;
+  }
+
+  // CIT-630: the workflow set of a PUBLISHED app is frozen (see bind()).
+  if (isPublishedApp(appMeta)) {
+    throw new PublishedAppBindingError(appId);
   }
 
   const existingIds: string[] = appMeta.workflowIds || [];

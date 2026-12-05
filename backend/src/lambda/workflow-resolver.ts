@@ -36,6 +36,7 @@ import {
 import {
   bind as bindingServiceBind,
   unbind as bindingServiceUnbind,
+  PublishedAppBindingError,
   type BindingServiceDeps,
 } from "../services/app-workflow-binding";
 
@@ -720,6 +721,9 @@ async function deleteWorkflow(
         userId,
       });
     } catch (err) {
+      // CIT-630: deleting the row while the PUBLISHED app still lists it
+      // would leave a dangling id in the live workflow set; refuse instead.
+      if (err instanceof PublishedAppBindingError) throw err;
       console.error("deleteWorkflow: unbind failed (non-fatal)", {
         workflowId,
         appId: workflow.appId,
@@ -1454,6 +1458,13 @@ export async function importBlueprint(
   // against their server-derived org and denied (fail-closed) when that
   // org is unresolvable.
   await assertRowOrg(app as { orgId?: unknown }, event);
+
+  // CIT-630: the workflow set of a PUBLISHED app is frozen. The binding
+  // service refuses too, but only after the workflow row below is written, so
+  // refuse here first and leave no orphan row behind.
+  if (app.status === "PUBLISHED") {
+    throw new PublishedAppBindingError(appId);
+  }
 
   const now = new Date().toISOString();
   const workflowId = uuidv4();
