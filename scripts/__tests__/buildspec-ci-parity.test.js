@@ -13,6 +13,8 @@
  *   - the arbiter Python dependency install uses the same requirements
  *     file ci.yml uses: `arbiter/requirements-ci.txt`.
  *   - runtime-versions.python matches ci.yml's PYTHON_VERSION exactly.
+ *   - runtime-versions.nodejs and any NODE_VERSION variable match ci.yml's
+ *     NODE_VERSION exactly (CIT-619), and so does the .nvmrc major.
  *   - the frontend dependency audit runs from inside frontend/ against
  *     frontend's OWN .audit-ci.json (not the root config via a relative
  *     `../` path).
@@ -41,8 +43,16 @@ function ciPythonVersion() {
   return match[1];
 }
 
+function ciNodeVersion() {
+  const ci = read('.github/workflows/ci.yml');
+  const match = ci.match(/NODE_VERSION:\s*"([^"]+)"/);
+  if (!match) throw new Error('could not find NODE_VERSION in ci.yml');
+  return match[1];
+}
+
 describe('buildspec parity with ci.yml', () => {
   const EXPECTED_PY = ciPythonVersion();
+  const EXPECTED_NODE = ciNodeVersion();
 
   test.each(BUILDSPECS)('%s never installs backend deps via `cd backend && npm ci`', (file) => {
     const spec = read(file);
@@ -56,6 +66,21 @@ describe('buildspec parity with ci.yml', () => {
     for (const m of matches) {
       expect(m[1]).toBe(EXPECTED_PY);
     }
+  });
+
+  test.each(BUILDSPECS)('%s nodejs pins and NODE_VERSION variables match ci.yml NODE_VERSION', (file) => {
+    const spec = read(file);
+    const pins = [...spec.matchAll(/^\s*nodejs:\s*["']?(\d+(?:\.\d+)*)["']?\s*$/gm)];
+    const variables = [...spec.matchAll(/^\s*NODE_VERSION:\s*["']?(\d+(?:\.\d+)*)["']?\s*$/gm)];
+    // Not vacuous: every buildspec pins a Node runtime.
+    expect(pins.length).toBeGreaterThan(0);
+    for (const m of [...pins, ...variables]) {
+      expect(m[1]).toBe(EXPECTED_NODE);
+    }
+  });
+
+  test('.nvmrc major matches ci.yml NODE_VERSION', () => {
+    expect(read('.nvmrc').trim().replace(/^v/, '').split('.')[0]).toBe(EXPECTED_NODE);
   });
 
   test.each(BUILDSPECS)('%s installs arbiter deps from the same requirements file as ci.yml (if it installs them at all)', (file) => {

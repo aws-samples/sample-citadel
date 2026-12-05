@@ -34,6 +34,11 @@ interface FrontendStackProps extends cdk.StackProps {
    * SSM-backed cross-region export.
    */
   webAclArn: string;
+  /**
+   * Public https origin for the Cognito email templates, resolved and
+   * validated by `resolveHostUrl` (CIT-618). Absent: the CloudFront domain.
+   */
+  hostUrl?: string;
 }
 
 export class FrontendStack extends cdk.Stack {
@@ -310,7 +315,7 @@ export class FrontendStack extends cdk.Stack {
 
     // Configure Cognito email templates with CloudFront URL using Custom Resource
     const hostUrl =
-      process.env.HOST_URL || `https://${cfnDistribution.attrDomainName}`;
+      props.hostUrl ?? `https://${cfnDistribution.attrDomainName}`;
 
     const verificationEmailTemplate = fs
       .readFileSync(

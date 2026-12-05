@@ -759,6 +759,19 @@ aws cloudformation describe-stacks \
   --output text
 ```
 
+#### After the first sign-in, tombstone the spent value
+
+The stored password is only a temporary one. Once the admin has signed in and set a new password, it is spent, but it stays readable in Secrets Manager. Overwrite it with a tombstone:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id citadel/admin-password-<env> \
+  --secret-string '{"email":"<admin email>","password":"SPENT-<ISO date>"}' \
+  --region <region>
+```
+
+Overwrite the value instead of deleting the secret. CloudFormation manages the secret, so deleting it drifts the stack from its template, and the seed custom resource reads the secret when it creates the admin user. The tombstone keeps the secret in place and removes the usable credential. The step is manual and the cdk-nag SMG4 suppression for `AdminPasswordSecret` in `backend/bin/app.ts` cites it.
+
 ### 3. Access Application
 
 Navigate to the CloudFront URL and login with:
@@ -1047,8 +1060,8 @@ What the cdk-nag suppressions for the edge hide, what was done, and what remains
 | CFR7: legacy OAI | **Closed** | The origin uses Origin Access Control; the bucket policy grants `s3:GetObject` to `cloudfront.amazonaws.com` for this distribution's ARN only. |
 | CFR1: no geo restriction | Open, review by 2027-03-31 | The allowed countries differ per deployment, so no list can be set in code. Set `geoRestriction` on the distribution if your deployment has one. |
 | CFR4: default certificate pins TLSv1 | Open, review by 2027-03-31 | Needs an ACM certificate and a custom domain (CIT-327). `minimumProtocolVersion` is already `TLSv1.2_2021`, so a custom certificate takes effect when attached. |
-| SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. |
-| SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. Rotation means rotating the client secret and its consumers together; no rotation Lambda for that exists. |
+| SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. The operator tombstones the spent value after first sign-in (see [Retrieve Admin Password](#2-retrieve-admin-password)). |
+| SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. The Confluence path that reads it is Disabled (stack output `ConfluenceIntegrationStatus`). Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. |
 | COG8: Cognito threat protection | Open, review by 2027-03-31 | Needs `FeaturePlan.PLUS` (per-MAU cost); the pools stay on `ESSENTIALS`. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. Revisit before enabling external sign-up. |
 | IAM5 `Resource::*` (account-scoped actions) | Open, review by 2027-03-31 | Actions such as `sts:GetCallerIdentity` have no resource-level support. Each path was reviewed individually. |
 | IAM5 KMS wildcards on the escalation topic | Open, review by 2027-03-31 | `Topic.grantPublish()` on a KMS-encrypted topic attaches `kms:GenerateDataKey*` and `kms:ReEncrypt*`; the resource is the topic key only. |
