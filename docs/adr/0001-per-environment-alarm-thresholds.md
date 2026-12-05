@@ -1,5 +1,7 @@
 # ADR 0001: Per-environment alarm thresholds, and how to recalibrate them
 
+> **Superseded by [0002](0002-shared-environment-classifier.md) (decision 1).** Which environment names get the `prod` set is now decided by the shared classifier. The other decisions below stand.
+
 - **Status:** Accepted. Records the thresholds merged in PR #822 (CIT-565) and the recalibration rule. Supersede it with a new ADR when a threshold changes.
 - **Date:** 2026-12-04
 - **Scope:** the five platform-health alarms whose thresholds are per-environment settings in `backend/lib/alarm-thresholds.ts`: `citadel-workflow-node-failure`, `citadel-workflow-queue-wait`, `citadel-appsync-5xx`, `citadel-dlq-not-empty` and `citadel-dlq-not-empty-shared`.

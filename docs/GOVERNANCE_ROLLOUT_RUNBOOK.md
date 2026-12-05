@@ -379,7 +379,7 @@ re-evaluated.
 
 ## Go-live checklist for a production-like environment
 
-A production-like environment is `staging`, `stage`, `preprod`, or any name that starts with `prod` or `prd`. A fresh deployment of one is governed from the first deploy (CIT-562):
+A production-like environment is one the shared classifier (`backend/lib/environment-class.ts`, [ADR 0002](adr/0002-shared-environment-classifier.md)) calls production: `staging`, `stage`, `preprod`, `pre-prod`, `prod`, `production`, `prd`, alone or followed by `-`, `_`, `.` or a digit. A name that only starts like one (`product-demo`) fails the synth until `ENVIRONMENT_CLASS=production|development` is set. A fresh deployment of one is governed from the first deploy (CIT-562):
 
 | Control | dev, test and other names | staging, prod |
 | --- | --- | --- |
