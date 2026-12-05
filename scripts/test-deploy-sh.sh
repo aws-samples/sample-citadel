@@ -1785,6 +1785,271 @@ else
 fi
 
 ########################################
+# N7: go-live mode reminder, read-only, production-like environments only
+########################################
+# warn_if_modes_still_shadow reads the three go-live mode parameters and warns
+# once per parameter that is still shadow or permissive. Fake aws keyed on the
+# parameter NAME: FAKE_MS_VALUES holds "name=value" pairs separated by spaces
+# (a name with no pair answers "strict"); FAKE_MS_DENIED / FAKE_MS_ABSENT hold
+# space-separated names that fail with AccessDenied / ParameterNotFound.
+make_modes_fake_aws() {
+  reset_fakes
+  cat > "$FAKE_BIN/aws" <<'FAKE_AWS_EOF'
+#!/bin/bash
+echo "aws $*" >> "${FAKE_AWS_LOG:-/dev/null}"
+if [ "$1" = "ssm" ] && [ "$2" = "get-parameter" ]; then
+  name="$4"
+  for n in ${FAKE_MS_DENIED:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (AccessDeniedException) when calling the GetParameter operation: User is not authorized to perform: ssm:GetParameter" >&2
+      exit 254
+    fi
+  done
+  for n in ${FAKE_MS_ABSENT:-}; do
+    if [ "$n" = "$name" ]; then
+      echo "An error occurred (ParameterNotFound) when calling the GetParameter operation: Parameter $name not found." >&2
+      exit 254
+    fi
+  done
+  for pair in ${FAKE_MS_VALUES:-}; do
+    if [ "${pair%%=*}" = "$name" ]; then
+      echo "${pair#*=}"
+      exit 0
+    fi
+  done
+  echo "strict"
+  exit 0
+fi
+if [ "$1" = "ssm" ] && [ "$2" = "put-parameter" ]; then
+  touch "${FAKE_PUT_CALLED:-/dev/null}"
+  exit 0
+fi
+exit 1
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  export FAKE_AWS_LOG="$TMP_DIR/aws-call-log"
+  export FAKE_PUT_CALLED="$TMP_DIR/put-called"
+}
+
+# Run the check as <environment>; prints stdout+stderr with ANSI stripped.
+run_modes_check() {
+  local env_name="$1"; shift
+  ( export ENVIRONMENT="$env_name"; unset ENVIRONMENT_CLASS
+    for kv in "$@"; do export "$kv"; done
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_modes_still_shadow 2>&1 ) | strip_ansi
+  return "${PIPESTATUS[0]}"
+}
+
+MS_ENFORCE="/citadel/governance/enforce/prod"
+MS_ROLE_GATE="/citadel/authz/role-gate/prod"
+MS_LIVE="/citadel/authz/live-membership/prod"
+MS_ANCHOR="docs/GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters"
+
+section "go-live modes: all three strict in prod -> no warning, three read-only reads, no write"
+make_modes_fake_aws
+unset FAKE_MS_VALUES FAKE_MS_DENIED FAKE_MS_ABSENT
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && ! echo "$ms_out" | grep -qi "still\|could not verify\|unexpected"; then
+  pass "all strict: rc=0 and no warning printed"
+else
+  fail "expected rc=0 and no warning; rc=$ms_rc output=$ms_out"
+fi
+ms_missing_read=""
+for ms_name in "$MS_ENFORCE" "$MS_ROLE_GATE" "$MS_LIVE"; do
+  grep -q "ssm get-parameter --name $ms_name " "$TMP_DIR/aws-call-log" || ms_missing_read="$ms_missing_read $ms_name"
+done
+if [ -z "$ms_missing_read" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+  pass "exactly three get-parameter reads: enforce, role gate, live membership"
+else
+  fail "wrong reads (missing:$ms_missing_read); calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "go-live modes: one shadow in prod -> a warning that names that parameter, the mode and the checklist anchor"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$MS_ROLE_GATE=shadow"
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ]; then
+  pass "a shadow parameter does not fail the deploy (rc=0)"
+else
+  fail "expected rc=0; rc=$ms_rc"
+fi
+if echo "$ms_out" | grep -q "$MS_ROLE_GATE" && echo "$ms_out" | grep -q "still 'shadow'" && echo "$ms_out" | grep -qF -- "$MS_ANCHOR"; then
+  pass "warning names the role gate parameter, says it is still 'shadow' and points at the checklist"
+else
+  fail "warning incomplete: $ms_out"
+fi
+if [ "$(echo "$ms_out" | grep -c "still '")" -eq 1 ] && ! echo "$ms_out" | grep "still '" | grep -q "$MS_ENFORCE\|$MS_LIVE"; then
+  pass "only the shadow parameter is warned about"
+else
+  fail "other parameters were warned about: $ms_out"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "go-live modes: permissive is warned about like shadow; all three can warn"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$MS_ENFORCE=permissive $MS_ROLE_GATE=shadow $MS_LIVE=shadow"
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && [ "$(echo "$ms_out" | grep -c "still '")" -eq 3 ] && echo "$ms_out" | grep -q "$MS_ENFORCE.*still 'permissive'"; then
+  pass "three warnings, and the permissive value is reported as permissive"
+else
+  fail "expected three warnings; rc=$ms_rc output=$ms_out"
+fi
+
+section "go-live modes: the environment-class rule decides whether it runs (mirror of environment-class.ts)"
+for ms_prod_env in prod PROD " prod " prd staging stage preprod pre-prod production prod-eu prod2 prd_us staging.eu; do
+  make_modes_fake_aws
+  export FAKE_MS_VALUES="/citadel/governance/enforce/$(echo "$ms_prod_env" | sed -e 's/^ *//' -e 's/ *$//' | tr 'A-Z' 'a-z')=shadow"
+  : > "$TMP_DIR/aws-call-log"
+  set +e
+  ms_out=$(run_modes_check "$ms_prod_env"); ms_rc=$?
+  set -e 2>/dev/null || true
+  if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+    pass "'$ms_prod_env' is production-like: three reads"
+  else
+    fail "'$ms_prod_env' should be production-like; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+  fi
+done
+for ms_dev_env in dev test devprod dev-prod nonprod-sandbox reprod product-demo prodeu stager preproduction ""; do
+  make_modes_fake_aws
+  : > "$TMP_DIR/aws-call-log"
+  set +e
+  ms_out=$(run_modes_check "$ms_dev_env"); ms_rc=$?
+  set -e 2>/dev/null || true
+  if [ $ms_rc -eq 0 ] && [ ! -s "$TMP_DIR/aws-call-log" ] && [ -z "$ms_out" ]; then
+    pass "'$ms_dev_env' is not production-like: no aws call and no output"
+  else
+    fail "'$ms_dev_env' should be skipped; rc=$ms_rc output=$ms_out calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+  fi
+done
+
+section "go-live modes: dev -> no aws calls even when the parameters read shadow"
+make_modes_fake_aws
+export FAKE_MS_VALUES="/citadel/governance/enforce/dev=shadow /citadel/authz/role-gate/dev=shadow /citadel/authz/live-membership/dev=shadow"
+: > "$TMP_DIR/aws-call-log"
+set +e
+ms_out=$(run_modes_check dev); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && [ ! -s "$TMP_DIR/aws-call-log" ] && [ -z "$ms_out" ]; then
+  pass "dev: rc=0, no aws call, no output"
+else
+  fail "dev should be skipped; rc=$ms_rc output=$ms_out calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+
+section "go-live modes: ENVIRONMENT_CLASS overrides the name rule in both directions"
+make_modes_fake_aws
+unset FAKE_MS_VALUES
+: > "$TMP_DIR/aws-call-log"
+set +e
+ms_out=$(run_modes_check customer-a ENVIRONMENT_CLASS=production); ms_rc=$?
+set -e 2>/dev/null || true
+# run_modes_check unsets ENVIRONMENT_CLASS before applying the extra vars, so
+# the override reaches the function.
+if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+  pass "ENVIRONMENT_CLASS=production makes a neutral name production-like"
+else
+  fail "override to production ignored; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+: > "$TMP_DIR/aws-call-log"
+set +e
+ms_out=$(run_modes_check prod ENVIRONMENT_CLASS=development); ms_rc=$?
+set -e 2>/dev/null || true
+if [ ! -s "$TMP_DIR/aws-call-log" ]; then
+  pass "ENVIRONMENT_CLASS=development makes 'prod' skip"
+else
+  fail "override to development ignored; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+
+section "go-live modes: unreadable (AccessDenied) -> cannot-verify warning, no put, rc=0"
+make_modes_fake_aws
+export FAKE_MS_DENIED="$MS_ENFORCE"
+unset FAKE_MS_VALUES FAKE_MS_ABSENT
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && echo "$ms_out" | grep -qi "could not verify" && echo "$ms_out" | grep -q "$MS_ENFORCE" && ! echo "$ms_out" | grep -q "put-parameter"; then
+  pass "AccessDenied: warns that it could not verify, names the parameter, prints no put command, rc=0"
+else
+  fail "expected a cannot-verify warning; rc=$ms_rc output=$ms_out"
+fi
+if ! echo "$ms_out" | grep "$MS_ENFORCE" | grep -q "still '"; then
+  pass "an unreadable parameter is not reported as shadow"
+else
+  fail "unreadable parameter reported as shadow: $ms_out"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called on AccessDenied"
+else
+  fail "put-parameter was called on AccessDenied"
+fi
+unset FAKE_MS_DENIED
+
+section "go-live modes: ParameterNotFound -> cannot-verify warning, no put, rc=0"
+make_modes_fake_aws
+export FAKE_MS_ABSENT="$MS_LIVE"
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && echo "$ms_out" | grep -qi "could not verify" && echo "$ms_out" | grep -q "$MS_LIVE" && [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "missing parameter: could-not-verify warning naming it, no write, rc=0"
+else
+  fail "expected a cannot-verify warning; rc=$ms_rc output=$ms_out"
+fi
+unset FAKE_MS_ABSENT
+
+section "go-live modes: --profile is carried into every read"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$MS_ENFORCE=shadow"
+set +e
+ms_out=$(run_modes_check prod AWS_PROFILE=citadel-test); ms_rc=$?
+set -e 2>/dev/null || true
+if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 3 ] && [ "$(grep -c -- "--region us-east-1" "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+  pass "profile and region used for all three reads"
+else
+  fail "profile/region not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
+fi
+unset FAKE_MS_VALUES
+
+section "go-live modes: structural pin, the function never writes and is placed after the missing-parameter checks in the all|backend block"
+ms_body=$(awk '/^warn_if_modes_still_shadow\(\) \{/{f=1} f{print} f && /^}/{exit}' "$DEPLOY_SH")
+if [ -n "$ms_body" ] && ! echo "$ms_body" | grep -q "put-parameter\|put_parameter\|delete-parameter"; then
+  pass "function body contains no put-parameter or delete-parameter"
+else
+  fail "function body missing or writes a parameter"
+fi
+if echo "$ms_body" | grep -q "get-parameter" && echo "$ms_body" | grep -q "^  return 0$"; then
+  pass "function reads with get-parameter and ends with return 0"
+else
+  fail "function does not read with get-parameter or does not return 0"
+fi
+ms_call_line=$(grep -n '^  warn_if_modes_still_shadow$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$ms_call_line" ] && [ -n "$gm_call_line" ] && [ "$ms_call_line" -gt "$gm_call_line" ] && [ "$((ms_call_line - gm_call_line))" -le 2 ] \
+  && sed -n "$((ms_call_line + 1))p" "$DEPLOY_SH" | grep -q '^fi$'; then
+  pass "call (line $ms_call_line) follows warn_if_governance_mode_parameters_missing (line $gm_call_line) inside the same all|backend guard"
+else
+  fail "check not placed after the governance mode check inside its guard; governance=$gm_call_line call=$ms_call_line"
+fi
+if grep -q "backend/lib/environment-class.ts" "$DEPLOY_SH" && echo "$ms_body" | grep -q "is_production_like_environment"; then
+  pass "parity comment points at backend/lib/environment-class.ts"
+else
+  fail "parity comment to environment-class.ts missing"
+fi
+
+########################################
 # CIT-561: post-deploy smoke
 ########################################
 # Fakes: `aws cloudformation describe-stacks` answers the three backend stack
