@@ -207,13 +207,14 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Likely causes.**
 
 - IAM drift removed the watchdog's grants on the worker-state or orchestration table, or on the event bus.
-- DynamoDB throttling or a scan that outgrew the Lambda timeout.
+- DynamoDB throttling, or a tracking-table scan that outgrew the Lambda timeout.
+- The orchestration table's `status-index` is missing or still `CREATING`, or the function lost `dynamodb:Query` on `<orchestration table ARN>/index/status-index`; the parked-orchestration sweep is skipped with a warning while the index is missing or `CREATING`, and fails on every run when the grant is missing.
 - `WATCHDOG_TRACKING_TABLE`, `WATCHDOG_ORCHESTRATION_TABLE` or `EVENT_BUS_NAME` missing from the function environment after a deploy.
 
 **Remediation.**
 
 1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
-2. If the scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded.
+2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded. Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is missing or still backfilling after the deploy, DynamoDB refuses the Query and the parked sweep is skipped with a warning (`skipping the parked sweep for this run`), without raising, so this alarm does not fire for it; the tracking-table sweep runs first and still fails stalled workflows, and the parked sweep resumes once the index is `ACTIVE`.
 3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
 
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
@@ -248,6 +249,30 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 - **Query in place.** Create an Athena table over a prefix with the JSON SerDe, `findingId`, `orgId`, `scope_evaluated`, `decision` and `timestamp` as columns (each value nested under its DynamoDB type, for example `findingId.s`), and select the rows for an organisation and period. Use the workgroup's own KMS-encrypted result location. The Athena role needs `kms:Decrypt` on the `alias/citadel-ledger-export-<env>` key.
 - **Restore a row.** Import with `aws dynamodb import-table` into a NEW table (never into the live ledger, which is write-once), then read from there. Restored rows carry their original `ttl`; clear or extend it before enabling TTL on the restored table.
 - **Retention.** Objects are Object Lock protected for the bucket's default retention (`LEDGER_EXPORT_RETENTION_DAYS`, default 2555), in the mode `LEDGER_EXPORT_LOCK_MODE` selects (default `governance`). Under governance mode only a principal with `s3:BypassGovernanceRetention` can remove one; under compliance mode nobody can, the account root included. The recommendation is `governance` first and `compliance` for regulated production once the retention length is settled; the full guidance is in [DEPLOYMENT.md](DEPLOYMENT.md#ledger-export-cit-569). A mode change applies to new objects only.
+
+<a id="ledger-export-go-live-verification"></a>
+**Go-live verification.** The export function's role cannot list or read the archive bucket, so nothing in the deployment proves that an export lands, is encrypted with the right key and is locked. The operator-run check does:
+
+```bash
+cd backend
+npm run verify:ledger-export -- --environment <env> [--region <region>] [--profile <profile>]
+```
+
+Options: `--timeout-minutes <n>` (default 25), `--no-invoke` (verify the export recorded in the state parameter instead of starting one) and `--incremental` (expect an `INCREMENTAL_EXPORT`; with a watermark under 15 minutes old it verifies nothing, says so and exits 3, because the function starts no export that soon). Region and credentials come from the AWS SDK defaults unless `--region` or `--profile` is given. It resolves the bucket, key, state parameter, function and table from the outputs of `citadel-arbiter-<env>`, so the environment must have been deployed with the stack version that adds them (`LedgerExportBucketName`, `LedgerExportKeyArn`, `LedgerExportStateParameterName`, `LedgerExportFunctionName`, `LedgerTableName`).
+
+What it proves, in order, each as a named check in the JSON report on stdout:
+
+1. The export function runs and a `pending` export is recorded in the state parameter (`invoke`, `state`).
+2. DynamoDB reports the export `COMPLETED` (`export-completed`; it polls every 15 seconds, and a `FAILED` export reports its failure code).
+3. `manifest-summary.json`, `manifest-files.json` and at least one data object exist under `<prefix>/full/` (or `incremental/`) `AWSDynamoDB/<exportId>/` (`objects`), and the summary's `itemCount` is reported next to the table's `ItemCount` (`manifest-summary`). A full export that holds no items while the table reports some fails; the table's count is only refreshed about every 6 hours, so a difference is informational.
+4. One data object is encrypted with `aws:kms` and the export key (`sse-kms`), and one line can be read and gunzipped, which proves `kms:Decrypt` works for the operator (`kms-decrypt`).
+5. The bucket has an Object Lock default retention (mode and days are reported, `object-lock-configuration`) and the data object carries a retention mode and a `RetainUntilDate` of at least its write time plus the retention days minus one day (`object-retention`).
+
+The report is `{environment, exportArn, kind, checks: [{name, status, detail}], passed}`. Exit code 0 means every check passed, 1 that a check failed, 2 bad arguments, 3 skipped. The command only reads, apart from invoking the export function: it never deletes, puts or modifies an object, parameter or table.
+
+Permissions the operator needs: `lambda:InvokeFunction` on the export function (not with `--no-invoke`), `ssm:GetParameter` on the state parameter, `dynamodb:DescribeExport` and `dynamodb:DescribeTable`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectRetention` and `s3:GetBucketObjectLockConfiguration` on the export bucket, `kms:Decrypt` on the export key, and `cloudformation:DescribeStacks`.
+
+Expected runtime: a few minutes for a small ledger, up to the timeout (25 minutes by default) for a large one, almost all of it spent waiting for DynamoDB. Run it once in a non-production environment before the first production deploy, once after that deploy, and with `--incremental` (at least 15 minutes after the first export completed) to see an incremental export land. If an export is already `IN_PROGRESS`, the run verifies that export instead of starting another.
 
 **Escalation.** Record the lag, the watermark, the failing export's status and the time it was first noticed. The platform on-call engineer triages; the governance lead decides whether any rows that expired un-archived need to be reconstructed from other sources.
 

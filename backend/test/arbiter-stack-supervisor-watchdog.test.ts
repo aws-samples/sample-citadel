@@ -129,6 +129,37 @@ describe("ArbiterStack — supervisor watchdog (CIT-563)", () => {
     });
   });
 
+  describe("orchestration status index (CIT-617)", () => {
+    test("OrchestrationTable has a sparse, keys-only status-index on (status, instance)", () => {
+      template.hasResourceProperties("AWS::DynamoDB::Table", {
+        TableName: Match.stringLikeRegexp("orchestration"),
+        GlobalSecondaryIndexes: [
+          {
+            IndexName: "status-index",
+            KeySchema: [
+              { AttributeName: "status", KeyType: "HASH" },
+              { AttributeName: "instance", KeyType: "RANGE" },
+            ],
+            Projection: { ProjectionType: "KEYS_ONLY" },
+          },
+        ],
+        AttributeDefinitions: Match.arrayWith([
+          { AttributeName: "status", AttributeType: "S" },
+          { AttributeName: "instance", AttributeType: "N" },
+        ]),
+      });
+    });
+
+    test("the worker-state table gains no index", () => {
+      const tracking = Object.values(resources).find(
+        (r) =>
+          r.Type === "AWS::DynamoDB::Table" &&
+          JSON.stringify(r.Properties).includes("citadel-worker-state-test"),
+      ) as { Properties?: { GlobalSecondaryIndexes?: unknown } };
+      expect(tracking.Properties?.GlobalSecondaryIndexes).toBeUndefined();
+    });
+  });
+
   describe("function", () => {
     test("runs index.handler from its own asset, on the shared layer, with a DLQ", () => {
       const [, fn] = watchdogFunction();
@@ -194,21 +225,39 @@ describe("ArbiterStack — supervisor watchdog (CIT-563)", () => {
       );
     });
 
-    test("orchestration table: Scan, GetItem and UpdateItem only", () => {
-      const onOrch = statementsFor(roleOf()).filter((s) =>
-        JSON.stringify(s.Resource).includes("OrchestrationTable"),
+    test("orchestration table: GetItem and UpdateItem only (no Scan, no Query on the table)", () => {
+      const onOrch = statementsFor(roleOf()).filter(
+        (s) =>
+          JSON.stringify(s.Resource).includes("OrchestrationTable") &&
+          !JSON.stringify(s.Resource).includes("/index/"),
       );
       expect(onOrch).toHaveLength(1);
       expect(actionsOf(onOrch[0]).sort()).toEqual(
-        ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"].sort(),
+        ["dynamodb:GetItem", "dynamodb:UpdateItem"].sort(),
       );
+      expect(JSON.stringify(onOrch[0].Resource)).not.toContain("/index/");
     });
 
-    test("no dynamodb grant includes PutItem, BatchWriteItem, Query or a wildcard action, except the ledger's PutItem", () => {
+    test("Query is granted on the status index of the orchestration table only (CIT-617)", () => {
+      const queriers = statementsFor(roleOf()).filter((s) =>
+        actionsOf(s).includes("dynamodb:Query"),
+      );
+      expect(queriers).toHaveLength(1);
+      expect(actionsOf(queriers[0])).toEqual(["dynamodb:Query"]);
+      const resource = JSON.stringify(queriers[0].Resource);
+      expect(resource).toContain("OrchestrationTable");
+      expect(resource).toMatch(/\/index\/status-index"/);
+      expect(resource).not.toContain("WorkerStateTable");
+      expect(resource).not.toContain("/index/*");
+    });
+
+    test("no dynamodb grant includes PutItem, BatchWriteItem, Query or a wildcard action, except the ledger's PutItem and the status-index Query", () => {
       // CIT-032: the one exception is the write-once deny finding of an
       // expired supervisor escalation request, on the governance ledger table
       // only. The watchdog still cannot write the tracking or orchestration
       // tables (no PutItem there), and nothing else on the ledger.
+      // CIT-617: the other exception is Query on the orchestration table's
+      // status index (asserted in its own test above).
       const [, fn] = watchdogFunction();
       const ledger = fn.Properties?.Environment?.Variables
         ?.GOVERNANCE_LEDGER_TABLE as { Ref: string };
@@ -222,7 +271,15 @@ describe("ArbiterStack — supervisor watchdog (CIT-563)", () => {
       );
       expect(onLedger).toHaveLength(1);
       expect(actionsOf(onLedger[0])).toEqual(["dynamodb:PutItem"]);
-      for (const s of dynamo.filter((x) => !onLedger.includes(x))) {
+      const indexQuery = dynamo.filter(
+        (s) =>
+          JSON.stringify(s.Resource).includes("OrchestrationTable") &&
+          JSON.stringify(s.Resource).includes("/index/status-index"),
+      );
+      expect(indexQuery).toHaveLength(1);
+      for (const s of dynamo.filter(
+        (x) => !onLedger.includes(x) && !indexQuery.includes(x),
+      )) {
         for (const a of actionsOf(s)) {
           expect(a).not.toMatch(/\*|PutItem|BatchWriteItem|Query/);
         }

@@ -289,6 +289,48 @@ describe("ArbiterStack — governance ledger export (CIT-569)", () => {
     });
   });
 
+  describe("outputs for the go-live check (CIT-615)", () => {
+    const outputs = () =>
+      template.toJSON().Outputs as Record<
+        string,
+        { Value: unknown; Description?: string }
+      >;
+
+    test.each([
+      ["LedgerExportBucketName", "LedgerExportBucket"],
+      ["LedgerExportKeyArn", "LedgerExportKey"],
+      ["LedgerExportFunctionName", "LedgerExportFunction"],
+    ])("%s refers to the %s resource", (name, resource) => {
+      const out = outputs()[name];
+      expect(out).toBeDefined();
+      expect(JSON.stringify(out.Value)).toContain(resource);
+    });
+
+    test("LedgerExportStateParameterName is the state parameter the function is given", () => {
+      expect(outputs().LedgerExportStateParameterName.Value).toBe(
+        "/citadel/test/ledger-export/state",
+      );
+    });
+
+    test("LedgerTableName is the governance ledger table", () => {
+      const out = outputs().LedgerTableName;
+      expect(out).toBeDefined();
+      expect(JSON.stringify(out.Value)).toContain("GovernanceLedgerTable");
+    });
+
+    test("every output has a description", () => {
+      for (const name of [
+        "LedgerExportBucketName",
+        "LedgerExportKeyArn",
+        "LedgerExportStateParameterName",
+        "LedgerExportFunctionName",
+        "LedgerTableName",
+      ]) {
+        expect(outputs()[name].Description).toBeTruthy();
+      }
+    });
+  });
+
   describe("alarms", () => {
     const find = (name: string) =>
       Object.values(resources).find(
