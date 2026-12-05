@@ -10,7 +10,8 @@ A self-contained Lambda handler run on an EventBridge schedule. Two sweeps:
    ``orchestrationId``. A row that still has an open node after
    ``SUPERVISOR_STALL_TIMEOUT_SECONDS`` (default 3600) fails its orchestration.
 
-2. **Parked orchestrations.** With ``APPROVAL_GATE_ENABLED=true`` an ESCALATE
+2. **Parked orchestrations.** Found with a Query on the orchestration table's
+   sparse ``status-index`` (CIT-617), not a scan. With ``APPROVAL_GATE_ENABLED=true`` an ESCALATE
    decision parks the orchestration as ``awaiting_approval`` with an approval
    request (scope ``orchestration``, CIT-032) that expires at ``expiresAt``.
    A human decision resumes it through the supervisor
@@ -102,6 +103,10 @@ SUPERVISOR_RESPONSE_SOURCE = "citadel.supervisor"
 # match on the reserved source, not on this string.
 TASK_RESPONSE_DETAIL_TYPE = "task.response"
 
+# Sparse, keys-only GSI on the orchestration table (status, instance); see
+# backend/lib/arbiter-stack.ts ORCHESTRATION_STATUS_INDEX.
+ORCHESTRATION_STATUS_INDEX = "status-index"
+
 STALLED_ERROR_TYPE = "OrchestrationStalled"
 APPROVAL_TIMEOUT_ERROR_TYPE = "ApprovalTimeout"
 FAILURE_MESSAGE_MAX_CHARS = 500
@@ -159,6 +164,30 @@ def _is_conditional_failure(exc: ClientError) -> bool:
     return (
         exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
     )
+
+
+def _is_index_unavailable(exc: ClientError) -> bool:
+    """True when a Query on ``status-index`` failed because the index is not usable yet.
+
+    ``ResourceNotFoundException`` is what DynamoDB (and moto) answer for an index
+    that does not exist; ``ValidationException`` is what a still-backfilling GSI
+    answers (``Cannot read from backfilling global secondary index``), and a
+    missing index can also surface that way. A ``ValidationException`` counts
+    only when its message names the index or the backfill, so a malformed query
+    still raises.
+    """
+    error = exc.response.get("Error", {})
+    code = error.get("Code")
+    if code == "ResourceNotFoundException":
+        return True
+    if code == "ValidationException":
+        message = str(error.get("Message", "")).lower()
+        return (
+            "backfilling" in message
+            or "index" in message
+            or ORCHESTRATION_STATUS_INDEX in message
+        )
+    return False
 
 
 def _open_nodes(row: dict) -> list[str]:
@@ -390,14 +419,49 @@ def _process_tracking_row(
 # ---------------------------------------------------------------------------
 
 
-def _scan_parked_orchestrations() -> list[dict]:
+def _query_parked_orchestrations() -> list[dict] | None:
+    """Parked orchestrations, found through the sparse ``status-index`` (CIT-617).
+
+    The index is keys-only and holds only rows that carry a ``status``, so the
+    query reads the parked rows and nothing else; a running orchestration has
+    no ``status``. Each key is then read with ``get_item`` for the fields the
+    sweep needs. A row that is gone or no longer parked by the time it is read
+    (decided, failed or deleted since the query) is skipped, as the old scan's
+    filter would have dropped it.
+
+    Returns None when the index does not exist yet or is still backfilling (the
+    window right after the deploy that adds it): the caller skips the parked
+    sweep for this run. Any other error is raised.
+    """
     table = _dynamodb.Table(os.environ["WATCHDOG_ORCHESTRATION_TABLE"])
-    return collect_items(
-        table.scan,
-        FilterExpression="#status = :awaiting",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":awaiting": "awaiting_approval"},
-    )
+    try:
+        keys = collect_items(
+            table.query,
+            IndexName=ORCHESTRATION_STATUS_INDEX,
+            KeyConditionExpression="#status = :awaiting",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":awaiting": "awaiting_approval"},
+        )
+    except ClientError as exc:
+        if not _is_index_unavailable(exc):
+            raise
+        _logger.warning(
+            "supervisor watchdog: %s is not queryable yet (missing or backfilling); "
+            "skipping the parked sweep for this run: %s",
+            ORCHESTRATION_STATUS_INDEX,
+            exc,
+        )
+        return None
+    rows: list[dict] = []
+    for key in keys:
+        orchestration_id = key.get("orchestrationId")
+        if not orchestration_id:
+            continue
+        row = table.get_item(Key={"orchestrationId": orchestration_id}).get("Item")
+        if row is None or row.get("status") != "awaiting_approval":
+            continue
+        rows.append(row)
+    return rows
 
 
 def _parked_request_expired(request: dict, now: datetime, timeout_seconds: int) -> bool:
@@ -651,29 +715,39 @@ def handler(event, context):
                 "supervisor watchdog: tracking row %s failed", row.get("requestId")
             )
 
-    parked = _scan_parked_orchestrations()
-    counts["scannedParked"] = len(parked)
-    waiting_since: list[datetime] = []
-    for orchestration in parked:
-        try:
-            requested_at = _process_parked(
-                orchestration, now, now_epoch, approval_seconds, counts
-            )
-            if requested_at is not None:
-                waiting_since.append(requested_at)
-        except Exception:  # noqa: BLE001
-            counts["errors"] += 1
-            _logger.exception(
-                "supervisor watchdog: parked orchestration %s failed",
-                orchestration.get("orchestrationId"),
-            )
+    parked = _query_parked_orchestrations()
+    if parked is None:
+        # The status-index is not usable yet. Not an error: no metric, no
+        # raise. The tracking sweep above has already run; the next run tries
+        # the parked sweep again. The gauges are not emitted, since a 0 would
+        # read as "nothing is parked" when the sweep did not look.
+        counts["parkedSweepSkipped"] = True
+        _emit_metric(counts["stalled"])
+    else:
+        counts["scannedParked"] = len(parked)
+        waiting_since: list[datetime] = []
+        for orchestration in parked:
+            try:
+                requested_at = _process_parked(
+                    orchestration, now, now_epoch, approval_seconds, counts
+                )
+                if requested_at is not None:
+                    waiting_since.append(requested_at)
+            except Exception:  # noqa: BLE001
+                counts["errors"] += 1
+                _logger.exception(
+                    "supervisor watchdog: parked orchestration %s failed",
+                    orchestration.get("orchestrationId"),
+                )
 
-    counts["parkedWaiting"] = len(waiting_since)
-    counts["parkedOldestAgeSeconds"] = (
-        max(0, int((now - min(waiting_since)).total_seconds())) if waiting_since else 0
-    )
-    _emit_parked_gauges(counts["parkedWaiting"], counts["parkedOldestAgeSeconds"])
-    _emit_metric(counts["stalled"] + counts["parkedExpired"])
+        counts["parkedWaiting"] = len(waiting_since)
+        counts["parkedOldestAgeSeconds"] = (
+            max(0, int((now - min(waiting_since)).total_seconds()))
+            if waiting_since
+            else 0
+        )
+        _emit_parked_gauges(counts["parkedWaiting"], counts["parkedOldestAgeSeconds"])
+        _emit_metric(counts["stalled"] + counts["parkedExpired"])
 
     if counts["errors"]:
         # Surface through the Lambda Errors alarm. Safe to retry: every write

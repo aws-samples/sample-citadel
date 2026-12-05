@@ -143,15 +143,35 @@ def world(monkeypatch):
     with mock_aws():
         ddb = boto3.Session(region_name=REGION).resource("dynamodb")
 
-        def make(name, key):
+        def make(name, key, status_index=False):
+            definitions = [{"AttributeName": key, "AttributeType": "S"}]
+            extra = {}
+            if status_index:
+                # Mirrors ORCHESTRATION_STATUS_INDEX in backend/lib/arbiter-stack.ts,
+                # which the supervisor watchdog queries for parked orchestrations.
+                definitions += [
+                    {"AttributeName": "status", "AttributeType": "S"},
+                    {"AttributeName": "instance", "AttributeType": "N"},
+                ]
+                extra["GlobalSecondaryIndexes"] = [
+                    {
+                        "IndexName": "status-index",
+                        "KeySchema": [
+                            {"AttributeName": "status", "KeyType": "HASH"},
+                            {"AttributeName": "instance", "KeyType": "RANGE"},
+                        ],
+                        "Projection": {"ProjectionType": "KEYS_ONLY"},
+                    }
+                ]
             ddb.create_table(
                 TableName=name,
                 KeySchema=[{"AttributeName": key, "KeyType": "HASH"}],
-                AttributeDefinitions=[{"AttributeName": key, "AttributeType": "S"}],
+                AttributeDefinitions=definitions,
                 BillingMode="PAY_PER_REQUEST",
+                **extra,
             )
 
-        make(ORCH_TABLE, "orchestrationId")
+        make(ORCH_TABLE, "orchestrationId", status_index=True)
         make(TRACK_TABLE, "requestId")
         make(IDEM_TABLE, "eventId")
         make(LEDGER_TABLE, "findingId")
