@@ -1257,17 +1257,14 @@ if (app.node.tryGetContext("nag") !== "false") {
       registryStack,
       "AgentCodeResolverFunction/ServiceRole/DefaultPolicy/Resource",
     ],
-    // SeedSmokeEchoToolFunction (services-stack.ts, non-prod only):
-    // Create + Get + List + SubmitForApproval to seed the smoke echo
-    // tool in the AgentCore registry. Only present when ENVIRONMENT != prod.
-    ...(environment !== "prod"
-      ? [
-          [
-            servicesStack,
-            "SeedSmokeEchoToolFunction/ServiceRole/DefaultPolicy/Resource",
-          ] as [cdk.Stack, string],
-        ]
-      : []),
+    // SeedSmokeEchoToolFunction (services-stack.ts, every environment):
+    // Create + Get + List + Update + SubmitForApproval to seed the smoke
+    // echo tool in the AgentCore registry. Update is used only on a record
+    // that carries the seeder's own fixture marker.
+    [
+      servicesStack,
+      "SeedSmokeEchoToolFunction/ServiceRole/DefaultPolicy/Resource",
+    ],
     // Board task 10c3bf48: ToolRunResolverFunction's registry grant was
     // narrowed to GetRegistryRecord only (ListRegistryRecords removed —
     // resolveToolConfig's registry path never calls it, see

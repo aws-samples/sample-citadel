@@ -2,7 +2,10 @@
  * Seed Smoke Echo Tool — unit tests.
  *
  * Covers (lambda-binding version, board task 10c3bf48 Slice 2):
- *   - Production exclusion (ENVIRONMENT=prod → skip)
+ *   - prod seeds too (no environment short-circuit)
+ *   - Marker-based adoption: only a record carrying the fixture marker is
+ *     adopted or updated; a same-named foreign record is skipped
+ *   - PENDING_APPROVAL logs one operator line and never self-approves
  *   - Smoke-disabled exclusion (SMOKE_FIXTURES_ENABLED absent → skip)
  *   - Missing SMOKE_ECHO_FUNCTION_ARN → failure
  *   - Happy path: registry create with a lambda integration binding +
@@ -20,6 +23,7 @@ import {
   afterEach,
 } from "@jest/globals";
 import type { CloudFormationCustomResourceEvent, Context } from "aws-lambda";
+import { createHash } from "crypto";
 
 // ---------------------------------------------------------------------------
 // Mocks — must be declared before the import under test.
@@ -32,6 +36,8 @@ const mockRegistrySubmitForApproval =
   jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockRegistryListResourceSummaries =
   jest.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockRegistryUpdateResource =
+  jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
 jest.mock("../../services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
@@ -39,6 +45,7 @@ jest.mock("../../services/registry-service", () => ({
     createResource: mockRegistryCreateResource,
     submitForApproval: mockRegistrySubmitForApproval,
     listResourceSummaries: mockRegistryListResourceSummaries,
+    updateResource: mockRegistryUpdateResource,
   })),
 }));
 
@@ -63,6 +70,9 @@ import {
   handler,
   TOOL_ID,
   ORG_ID,
+  FIXTURE_MARKER_KEY,
+  FIXTURE_MARKER_VALUE,
+  SKIPPED_FOREIGN,
   INPUT_SCHEMA,
   SAFETY_MARGIN_MS,
   MAX_POLL_BUDGET_MS,
@@ -72,6 +82,31 @@ import {
 
 const ECHO_FUNCTION_ARN =
   "arn:aws:lambda:us-east-1:123456789012:function:citadel-smoke-echo-dev";
+
+/** The seeder's own content hash for ECHO_FUNCTION_ARN. */
+const OWN_HASH = createHash("sha256")
+  .update(`${TOOL_ID}:${ECHO_FUNCTION_ARN}`)
+  .digest("hex");
+
+/** customDescriptorContent of a record this seeder created. */
+function ownMetadata(contentHash: string = OWN_HASH): string {
+  return JSON.stringify({
+    citadelKind: "tool",
+    [FIXTURE_MARKER_KEY]: FIXTURE_MARKER_VALUE,
+    toolId: TOOL_ID,
+    contentHash,
+  });
+}
+
+/** customDescriptorContent of a same-named record someone else created. */
+function foreignMetadata(): string {
+  return JSON.stringify({
+    citadelKind: "tool",
+    toolId: TOOL_ID,
+    createdBy: "SYSTEM_SEED",
+    contentHash: OWN_HASH,
+  });
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -122,11 +157,28 @@ describe("seed-smoke-echo-tool", () => {
     process.env = originalEnv;
   });
 
-  // --- Production exclusion ------------------------------------------------
-  it("skips when ENVIRONMENT is prod", async () => {
+  // --- prod seeds too ------------------------------------------------------
+  it("prod seeds too: creates the record when ENVIRONMENT is prod", async () => {
     process.env.ENVIRONMENT = "prod";
+    mockRegistryListResourceSummaries.mockResolvedValueOnce([]);
+    mockRegistryGetResource.mockResolvedValueOnce(null);
+    mockRegistryCreateResource.mockResolvedValueOnce({
+      recordId: "rec-prod",
+      status: "DRAFT",
+    });
+    mockRegistryGetResource.mockResolvedValueOnce({
+      recordId: "rec-prod",
+      status: "DRAFT",
+    });
+    mockRegistrySubmitForApproval.mockResolvedValueOnce({
+      recordId: "rec-prod",
+      status: "PENDING_APPROVAL",
+    });
+
     await handler(makeEvent(), mockContext, jest.fn());
-    expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+
+    expect(mockRegistryCreateResource).toHaveBeenCalledTimes(1);
+    expect(mockRegistrySubmitForApproval).toHaveBeenCalledWith("rec-prod");
   });
 
   // --- Smoke-disabled exclusion --------------------------------------------
@@ -191,6 +243,7 @@ describe("seed-smoke-echo-tool", () => {
     expect(metadata.orgId).toBe(ORG_ID);
     expect(metadata.inputSchema).toBe(INPUT_SCHEMA);
     expect(metadata.createdBy).toBe("SYSTEM_SEED");
+    expect(metadata[FIXTURE_MARKER_KEY]).toBe(FIXTURE_MARKER_VALUE);
     expect(metadata.integrationBindings).toEqual([
       {
         integrationId: "smoke-echo-lambda",
@@ -215,6 +268,11 @@ describe("seed-smoke-echo-tool", () => {
     mockRegistryListResourceSummaries.mockResolvedValueOnce([
       { recordId: "rec-existing", name: TOOL_ID, status: "APPROVED" },
     ]);
+    mockRegistryGetResource.mockResolvedValueOnce({
+      recordId: "rec-existing",
+      status: "APPROVED",
+      customDescriptorContent: ownMetadata(),
+    });
 
     await handler(makeEvent(), mockContext, jest.fn());
 
@@ -227,6 +285,11 @@ describe("seed-smoke-echo-tool", () => {
     mockRegistryListResourceSummaries.mockResolvedValueOnce([
       { recordId: "rec-draft", name: TOOL_ID, status: "DRAFT" },
     ]);
+    mockRegistryGetResource.mockResolvedValueOnce({
+      recordId: "rec-draft",
+      status: "DRAFT",
+      customDescriptorContent: ownMetadata(),
+    });
     mockRegistrySubmitForApproval.mockResolvedValueOnce({
       recordId: "rec-draft",
       status: "APPROVED",
@@ -236,6 +299,229 @@ describe("seed-smoke-echo-tool", () => {
 
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
     expect(mockRegistrySubmitForApproval).toHaveBeenCalledWith("rec-draft");
+  });
+
+  // --- Marker-based adoption ------------------------------------------------
+  describe("marker-based adoption", () => {
+    it("skips a same-named record that lacks the fixture marker (APPROVED)", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-foreign", name: TOOL_ID, status: "APPROVED" },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-foreign",
+        status: "APPROVED",
+        customDescriptorContent: foreignMetadata(),
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
+      expect(warn.mock.calls.flat().join(" ")).toContain("lacks the");
+      warn.mockRestore();
+    });
+
+    it("skips a foreign DRAFT record instead of submitting it for approval", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-foreign-draft", name: TOOL_ID, status: "DRAFT" },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-foreign-draft",
+        status: "DRAFT",
+        customDescriptorContent: foreignMetadata(),
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("skips a record whose descriptor is not valid JSON", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-garbled", name: TOOL_ID, status: "DRAFT" },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-garbled",
+        status: "DRAFT",
+        customDescriptorContent: "{not json",
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("skips when the existing record cannot be loaded to verify the marker", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-unreadable", name: TOOL_ID, status: "DRAFT" },
+      ]);
+      mockRegistryGetResource.mockRejectedValueOnce(new Error("type mismatch"));
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("skips a foreign record found by the getResource fallback", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: TOOL_ID,
+        status: "APPROVED",
+        customDescriptorContent: foreignMetadata(),
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("updates its own record when the stored content hash is stale, then resubmits", async () => {
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-own", name: TOOL_ID, status: "APPROVED" },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-own",
+        status: "APPROVED",
+        customDescriptorContent: ownMetadata("stale-hash"),
+      });
+      // An edit demotes an APPROVED record to DRAFT.
+      mockRegistryUpdateResource.mockResolvedValueOnce({
+        recordId: "rec-own",
+        status: "DRAFT",
+      });
+      mockRegistrySubmitForApproval.mockResolvedValueOnce({
+        recordId: "rec-own",
+        status: "APPROVED",
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).toHaveBeenCalledTimes(1);
+      const [type, id, input] = mockRegistryUpdateResource.mock.calls[0] as [
+        string,
+        string,
+        { customMetadata: string },
+      ];
+      expect(type).toBe("tool");
+      expect(id).toBe("rec-own");
+      const meta = JSON.parse(input.customMetadata);
+      expect(meta[FIXTURE_MARKER_KEY]).toBe(FIXTURE_MARKER_VALUE);
+      expect(meta.contentHash).toBe(OWN_HASH);
+      expect(mockRegistrySubmitForApproval).toHaveBeenCalledWith("rec-own");
+    });
+
+    it("leaves its own up-to-date record untouched (no update, no create)", async () => {
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        { recordId: "rec-own", name: TOOL_ID, status: "APPROVED" },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-own",
+        status: "APPROVED",
+        customDescriptorContent: ownMetadata(),
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+      expect(mockRegistryCreateResource).not.toHaveBeenCalled();
+    });
+
+    it("exports the skip sentinel the CFN response reports for a foreign record", () => {
+      expect(SKIPPED_FOREIGN).toBe("SKIPPED_FOREIGN");
+    });
+  });
+
+  // --- PENDING_APPROVAL: tell the operator, never self-approve ---------------
+  describe("PENDING_APPROVAL", () => {
+    it("logs one operator line when submit leaves the new record PENDING_APPROVAL", async () => {
+      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([]);
+      mockRegistryGetResource.mockResolvedValueOnce(null);
+      mockRegistryCreateResource.mockResolvedValueOnce({
+        recordId: "rec-pending",
+        status: "DRAFT",
+      });
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-pending",
+        status: "DRAFT",
+      });
+      mockRegistrySubmitForApproval.mockResolvedValueOnce({
+        recordId: "rec-pending",
+        status: "PENDING_APPROVAL",
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      const lines = log.mock.calls
+        .flat()
+        .filter((l) => typeof l === "string" && l.includes("ACTION REQUIRED"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain("An admin must approve smoke-echo-tool once");
+      log.mockRestore();
+    });
+
+    it("does not log the operator line when the record lands APPROVED", async () => {
+      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([]);
+      mockRegistryGetResource.mockResolvedValueOnce(null);
+      mockRegistryCreateResource.mockResolvedValueOnce({
+        recordId: "rec-ok",
+        status: "DRAFT",
+      });
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-ok",
+        status: "DRAFT",
+      });
+      mockRegistrySubmitForApproval.mockResolvedValueOnce({
+        recordId: "rec-ok",
+        status: "APPROVED",
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(
+        log.mock.calls
+          .flat()
+          .some((l) => String(l).includes("ACTION REQUIRED")),
+      ).toBe(false);
+      log.mockRestore();
+    });
+
+    it("never approves: no decide/update call is made for a PENDING_APPROVAL own record", async () => {
+      mockRegistryListResourceSummaries.mockResolvedValueOnce([
+        {
+          recordId: "rec-own-pending",
+          name: TOOL_ID,
+          status: "PENDING_APPROVAL",
+        },
+      ]);
+      mockRegistryGetResource.mockResolvedValueOnce({
+        recordId: "rec-own-pending",
+        status: "PENDING_APPROVAL",
+        customDescriptorContent: ownMetadata(),
+      });
+
+      await handler(makeEvent(), mockContext, jest.fn());
+
+      expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
+      expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
+    });
   });
 
   // --- Record shape assertions -----------------------------------------------
@@ -329,6 +615,11 @@ describe("seed-smoke-echo-tool", () => {
     mockRegistryListResourceSummaries.mockResolvedValueOnce([
       { recordId: "rec-existing-abc", name: TOOL_ID, status: "APPROVED" },
     ]);
+    mockRegistryGetResource.mockResolvedValueOnce({
+      recordId: "rec-existing-abc",
+      status: "APPROVED",
+      customDescriptorContent: ownMetadata(),
+    });
 
     await handler(makeEvent(), mockContext, jest.fn());
 

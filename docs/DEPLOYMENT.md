@@ -393,9 +393,19 @@ stack outputs. The rest comes from the environment: `SMOKE_USERNAME`,
 `SMOKE_ECHO_WORKFLOW_ID` and `SMOKE_TOOL_ID` (see
 `backend/scripts/smoke/README.md`). When any of them is unset, `dev` and `test`
 skip the smoke with a warning; every other environment fails the run, and
-`--no-verify` is the explicit opt-out. The smoke echo tool is seeded outside
-`prod` only, so a prod environment needs its own tool fixture or a decision to
-run with `--no-verify`.
+`--no-verify` is the explicit opt-out.
+
+The smoke echo tool is seeded in every environment, `prod` included, as the
+registry record `smoke-echo-tool` (set `SMOKE_TOOL_ID=smoke-echo-tool`).
+<a id="smoke-fixture-approval"></a>**Smoke fixture approval.** In an
+environment whose registry has no auto-approval the record lands
+`PENDING_APPROVAL`; an admin approves it once per environment on the
+`/approvals` page (the seeder never approves its own record and logs an
+`ACTION REQUIRED` line in the `SeedSmokeEchoToolFunction` log group). The
+seeder adopts or updates only a record carrying its marker
+(`citadelFixture=smoke-echo-tool`); a same-named record without it is left
+untouched, so rename or delete that record first. The smoke user should be a
+dedicated user with access only to the smoke project (no customer data).
 
 ### Deploy pipelines
 
