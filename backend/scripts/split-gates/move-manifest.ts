@@ -3275,7 +3275,7 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     },
   ],
 
-  // CIT-584: role gate (utils/write-gate.ts, "conversation" kind) on
+  // CIT-584: role gate (utils/write-gate.ts, "project" kind since CIT-599) on
   // updateAgentStatus. Same two statements as the conversation resolver above:
   // the role-gate and live-membership mode parameters (one merged read-only
   // ssm:GetParameter statement) and dynamodb:GetItem on the UserOrgMembership
