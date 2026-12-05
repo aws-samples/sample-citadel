@@ -501,3 +501,26 @@ class TestDecisionFunctionSeam:
     def test_default_build_returns_none_until_a_policy_exists(self):
         import agent_runner
         assert agent_runner._build_approval_decision_fn() is None
+
+
+# ---------------------------------------------------------------------------
+# CIT-606 (Continuum 2026-12-04): an approved call key resumes ONE call per turn
+# ---------------------------------------------------------------------------
+class TestApprovedCallIsSingleUseInProcess:
+    def test_second_identical_call_parks_after_the_first_resumed(self):
+        key = tool_call_key('write_db', {'table': 't'})
+        ev = _evaluator(approved=[key])
+
+        assert ev.evaluate(_event(tool_use_id='tu-1')) is False  # resumed
+        assert ev.evaluate(_event(tool_use_id='tu-2')) is True  # parks again
+
+        signals = drain_awaiting_approval()
+        assert [s['toolUseId'] for s in signals] == ['tu-2']
+
+    def test_a_different_argument_set_is_unaffected_by_the_consumed_key(self):
+        key = tool_call_key('write_db', {'table': 't'})
+        other = tool_call_key('write_db', {'table': 'u'})
+        ev = _evaluator(approved=[key, other])
+
+        assert ev.evaluate(_event(tool_use_id='tu-1')) is False
+        assert ev.evaluate(_event(tool_use_id='tu-2', tool_input={'table': 'u'})) is False

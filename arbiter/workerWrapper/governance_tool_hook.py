@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import threading
 import sys
 from dataclasses import dataclass
 from typing import Any
@@ -233,6 +234,11 @@ class GovernanceEvaluator:
         # ``CITADEL_APPROVED_TOOL_CALLS``. A REQUIRE_APPROVAL call whose key is
         # in this set resumes instead of parking again.
         self._approved_call_keys = frozenset(approved_call_keys or ())
+        # CIT-606: an approved call key resumes ONE call per turn; a second
+        # identical call parks (in-process, alongside the parent's durable
+        # consumption).
+        self._consumed_call_keys: set = set()
+        self._consume_lock = threading.Lock()
         # Constitution gate (``constitution_gate.ConstitutionGate``): evaluates
         # each tool dispatch against the governance constitution AFTER the
         # deny-list and approval gates. ``None`` leaves the layer inert.
@@ -415,7 +421,14 @@ class GovernanceEvaluator:
             event.selected_tool = _GovernanceDeniedTool(selected, result)
             return True
 
-        if call_key in self._approved_call_keys:
+        with self._consume_lock:
+            approved = (
+                call_key in self._approved_call_keys
+                and call_key not in self._consumed_call_keys
+            )
+            if approved and not latched:
+                self._consumed_call_keys.add(call_key)
+        if approved:
             if latched:
                 return self._refuse_parked(event, selected, tool_use_id, tool_name)
             logger.info(

@@ -2502,6 +2502,75 @@ def _extract_worker_trace_context(event, message_attributes):
         pass
     return extract_carried(event)
 
+# (executionId, nodeId, callKey, decidedAt) of every node-scope approval this
+# process already consumed (CIT-606). ``decidedAt`` is part of the key because a
+# re-approval writes a fresh decision, which must be usable exactly once more.
+_CONSUMED_TOOL_APPROVALS: set = set()
+
+
+def _consume_tool_approval(
+    table, execution_id: str, node_id: str, call_key: str, decided_at,
+) -> bool:
+    """Consume a node-scope tool approval exactly once (CIT-606).
+
+    A conditional ``UpdateItem`` sets
+    ``nodeResults.<node>.toolApprovals.<callKey>.consumedAt`` only while the
+    grant exists and has no ``consumedAt``. The agent child holds no AWS
+    credentials, so the parent (which does) consumes the grant BEFORE the child
+    may run the approved call. Returns True only when this call won the write.
+    ``ConditionalCheckFailedException`` (already consumed) and any other write
+    error return False: the call is then not approved and parks again (fail
+    closed). The write touches only ``nodeResults``, inside the worker's
+    existing attribute-scoped ``dynamodb:UpdateItem`` grant.
+    """
+    memo = (execution_id, node_id, call_key, str(decided_at))
+    if memo in _CONSUMED_TOOL_APPROVALS:
+        print(json.dumps({
+            'level': 'INFO', 'component': 'WorkerWrapper',
+            'action': 'tool_approval_not_granted', 'reason': 'already_consumed_in_process',
+            'executionId': execution_id, 'nodeId': node_id, 'callKey': call_key,
+        }))
+        return False
+    try:
+        table.update_item(
+            Key={'executionId': execution_id},
+            UpdateExpression='SET nodeResults.#nid.#ta.#key.#consumedAt = :now',
+            ConditionExpression=(
+                'attribute_exists(nodeResults.#nid.#ta.#key) AND '
+                'attribute_not_exists(nodeResults.#nid.#ta.#key.#consumedAt)'
+            ),
+            ExpressionAttributeNames={
+                '#nid': node_id,
+                '#ta': _approval_requests.TOOL_APPROVALS_ATTR,
+                '#key': call_key,
+                '#consumedAt': 'consumedAt',
+            },
+            ExpressionAttributeValues={':now': _now_iso()},
+        )
+    except ClientError as exc:
+        reason = (
+            'already_consumed'
+            if exc.response.get('Error', {}).get('Code') == 'ConditionalCheckFailedException'
+            else f'consume_write_failed: {exc}'
+        )
+        print(json.dumps({
+            'level': 'WARN', 'component': 'WorkerWrapper',
+            'action': 'tool_approval_not_granted', 'reason': reason,
+            'executionId': execution_id, 'nodeId': node_id, 'callKey': call_key,
+        }))
+        return False
+    except Exception as exc:  # noqa: BLE001 — any write problem fails closed (call re-parks)
+        print(json.dumps({
+            'level': 'WARN', 'component': 'WorkerWrapper',
+            'action': 'tool_approval_not_granted',
+            'reason': f'consume_write_failed: {exc}',
+            'executionId': execution_id, 'nodeId': node_id, 'callKey': call_key,
+        }))
+        return False
+    _CONSUMED_TOOL_APPROVALS.add(memo)
+    return True
+
+
 def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
     """Call keys approved for ``node_id`` of ``execution_id`` (CIT-031).
 
@@ -2514,6 +2583,13 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
     approved call runs instead of parking the node again. The child honours a
     tool-scope key only for a call whose policy asks for that scope.
 
+    A node-scope approval is SINGLE-USE (CIT-606, Continuum 2026-12-04): each
+    key is consumed here with a conditional write (:func:`_consume_tool_approval`)
+    and handed to the child only when this call won it. A grant already carrying
+    ``consumedAt``, a lost race, or a write error leaves the key out, so the call
+    parks again. ``approve_execution`` clears ``consumedAt`` on re-approval.
+    Execution-scope keys stay reusable by design.
+
     Strongly consistent (the approval was written an instant before the
     re-dispatch) and projected to this node's map plus the execution-level map.
     Best-effort and fail-safe: any read problem returns ``[]``, which only
@@ -2523,7 +2599,8 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
     if not (table_name and execution_id and node_id) or _approval_requests is None:
         return []
     try:
-        resp = _get_dynamodb().Table(table_name).get_item(
+        table = _get_dynamodb().Table(table_name)
+        resp = table.get_item(
             Key={'executionId': execution_id},
             ProjectionExpression='nodeResults.#nid.#ta, #tae',
             ExpressionAttributeNames={
@@ -2540,10 +2617,23 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
         node = node_results.get(node_id) if isinstance(node_results, dict) else None
         node_approvals = node.get(_approval_requests.TOOL_APPROVALS_ATTR) if isinstance(node, dict) else None
         exec_approvals = item.get(_approval_requests.EXECUTION_TOOL_APPROVALS_ATTR)
+
         keys: list = []
-        for approvals in (node_approvals, exec_approvals):
-            if isinstance(approvals, dict):
-                keys.extend(approvals)
+        if isinstance(node_approvals, dict):
+            for call_key in _approval_requests.sanitize_call_keys(list(node_approvals)):
+                entry = node_approvals.get(call_key)
+                if isinstance(entry, dict) and entry.get('consumedAt'):
+                    print(json.dumps({
+                        'level': 'INFO', 'component': 'WorkerWrapper',
+                        'action': 'tool_approval_not_granted', 'reason': 'already_consumed',
+                        'executionId': execution_id, 'nodeId': node_id, 'callKey': call_key,
+                    }))
+                    continue
+                decided_at = entry.get('decidedAt') if isinstance(entry, dict) else None
+                if _consume_tool_approval(table, execution_id, node_id, call_key, decided_at):
+                    keys.append(call_key)
+        if isinstance(exec_approvals, dict):
+            keys.extend(exec_approvals)
         return _approval_requests.sanitize_call_keys(keys)
     except Exception as exc:  # noqa: BLE001 — best-effort, fail-safe (nothing approved)
         print(json.dumps({

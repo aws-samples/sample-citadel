@@ -2108,12 +2108,21 @@ def approve_execution(
         _existing = ((_pre.get('nodeResults') or {}).get(node_id) or {}).get(TOOL_APPROVALS_ATTR)
         _tool_approvals_value = dict(_existing) if isinstance(_existing, dict) else {}
         for _call in _pending_calls:
-            _tool_approvals_value.setdefault(_call['callKey'], {
+            _fresh_entry = {
                 'decidedBy': decided_by,
                 'decidedAt': now,
                 'toolName': _call['toolName'],
                 'argsHash': _call['argsHash'],
-            })
+            }
+            _prior_entry = _tool_approvals_value.get(_call['callKey'])
+            if isinstance(_prior_entry, dict) and _prior_entry.get('consumedAt'):
+                # CIT-606: an approved call is single-use. This call parked
+                # again after its grant was consumed, and this decision
+                # re-approves it, so replace the entry (dropping consumedAt):
+                # it may run exactly once more.
+                _tool_approvals_value[_call['callKey']] = _fresh_entry
+            else:
+                _tool_approvals_value.setdefault(_call['callKey'], _fresh_entry)
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
 
