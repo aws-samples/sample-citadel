@@ -18,6 +18,14 @@
 #   --profile <name>     Use specific AWS profile
 #   --dry-run            Preview changes without deploying (cdk diff only)
 #   --no-verify          Skip post-deploy health checks and the post-deploy smoke
+#   --allow-unbounded-roles
+#                        Deploy the gateway and arbiter stacks although minted
+#                        roles lack their permissions boundary (default: refuse)
+#   --allow-unsnapshotted-mode-parameters
+#                        Proceed although the diff deletes a governance or
+#                        authz mode parameter whose value could not be read
+#                        beforehand (default: refuse; --allow-deletions does
+#                        not override it)
 #   --admin-email <addr>  Admin email for initial user (overrides ADMIN_EMAIL env var)
 #   --help               Show this help message
 #
@@ -31,11 +39,14 @@
 #                                -c importInvokeLegacyCutoff. Unset = refused.
 #   SMOKE_USERNAME, SMOKE_PASSWORD, SMOKE_PROJECT_ID, SMOKE_ECHO_WORKFLOW_ID,
 #   SMOKE_TOOL_ID                Fixtures for the post-deploy smoke
-#                                (backend/scripts/smoke/README.md). Missing in
-#                                dev/test: the smoke is skipped with a warning.
-#                                Missing elsewhere: the run fails unless
-#                                --no-verify. SMOKE_TIMEOUT_SECONDS caps the
-#                                smoke (default 600).
+#                                (backend/scripts/smoke/README.md). The first
+#                                four are operator-supplied; SMOKE_TOOL_ID is
+#                                optional and defaults to smoke-echo-tool, the
+#                                id the seeder registers. Missing in dev/test:
+#                                the smoke is skipped with a warning. Missing
+#                                elsewhere: the run fails unless --no-verify.
+#                                SMOKE_TIMEOUT_SECONDS caps the smoke
+#                                (default 600).
 
 set -euo pipefail
 
@@ -474,6 +485,213 @@ ensure_api_key_pepper() {
   ok "API-key HMAC pepper created at $param_name"
 }
 
+# --- Mode parameter snapshot (CIT-610) ---
+# The create-only seed migration (CIT-558) removes the CloudFormation-managed
+# copy of the governance and live-membership mode parameters on the first
+# deploy that carries the seed, and the role gate parameter followed the same
+# path. The values are the operator's, so deploy.sh reads them BEFORE the
+# deploy, writes them to deployment-mode-parameters.json (gitignored by the
+# `deployment-*.json` rule, uploaded as an artifact by deploy.yml) and prints
+# the exact command that restores each one. It NEVER writes a parameter: the
+# values are not secrets, and restoring one stays the operator's call.
+MODE_SNAPSHOT_FILE="deployment-mode-parameters.json"
+MODE_SNAPSHOT_WRITTEN=false
+MODE_PARAM_NAMES=()
+MODE_PARAM_IDS=()
+MODE_PARAM_STATUS=()    # present | absent | error
+MODE_PARAM_VALUES=()
+MODE_PARAM_MESSAGES=()
+
+# name|logical id of the CloudFormation-managed resource the seed replaced.
+mode_parameter_specs() {
+  printf '%s\n' \
+    "/citadel/governance/enforce/${ENVIRONMENT}|GovernanceEnforceParam" \
+    "/citadel/governance/effective_at/${ENVIRONMENT}|GovernanceEffectiveAtParam" \
+    "/citadel/authz/live-membership/${ENVIRONMENT}|LiveMembershipModeParam" \
+    "/citadel/authz/role-gate/${ENVIRONMENT}|RoleGateModeParam"
+}
+
+# Quotes a value for a POSIX shell: 'it'\''s'.
+shell_single_quote() {
+  local value="$1" quote="'" escaped="'\\''"
+  printf "'%s'" "${value//$quote/$escaped}"
+}
+
+# The command that restores one parameter, with its value quoted.
+mode_restore_command() {
+  local name="$1" value="$2"
+  printf 'aws ssm put-parameter --name %s --type String --value %s --overwrite --region %s%s' \
+    "$name" "$(shell_single_quote "$value")" "$CDK_DEFAULT_REGION" "${AWS_PROFILE:+ --profile $AWS_PROFILE}"
+}
+
+# Sets MODE_SNAP_VALUE and returns 0 when the snapshot holds a value for <name>.
+mode_snapshot_lookup() {
+  local name="$1" i
+  MODE_SNAP_VALUE=""
+  for ((i = 0; i < ${#MODE_PARAM_NAMES[@]}; i++)); do
+    if [ "${MODE_PARAM_NAMES[$i]}" = "$name" ] && [ "${MODE_PARAM_STATUS[$i]}" = "present" ]; then
+      MODE_SNAP_VALUE="${MODE_PARAM_VALUES[$i]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The snapshot is taken when the run can migrate a mode parameter: all and
+# backend deploys, and a single-stack deploy of the backend or governance stack.
+mode_snapshot_in_scope() {
+  case "${DEPLOY_MODE:-all}" in
+    all|backend) return 0 ;;
+    single)
+      case "${STACK_NAME:-}" in
+        citadel-backend-*|citadel-governance-*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# Reads the four mode parameters, writes $MODE_SNAPSHOT_FILE and prints a
+# restore command per present parameter. A parameter ends present(value),
+# absent (ParameterNotFound) or error(message). Errors are warnings here;
+# check_mode_parameter_deletions turns one into a refusal when the diff deletes
+# that parameter. Always returns 0.
+snapshot_mode_parameters() {
+  local profile_flag=""
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+
+  MODE_PARAM_NAMES=()
+  MODE_PARAM_IDS=()
+  MODE_PARAM_STATUS=()
+  MODE_PARAM_VALUES=()
+  MODE_PARAM_MESSAGES=()
+  MODE_SNAPSHOT_WRITTEN=false
+
+  log "Recording the mode parameters before the deploy..."
+
+  local errfile
+  errfile=$(mktemp "${TMPDIR:-/tmp}/deploy-mode-snapshot-stderr.XXXXXX")
+  local name id value rc stderr_output status message
+  while IFS='|' read -r name id; do
+    rc=0
+    value=$(aws ssm get-parameter \
+      --name "$name" \
+      --region "$CDK_DEFAULT_REGION" \
+      $profile_flag \
+      --query Parameter.Value --output text 2>"$errfile") || rc=$?
+    stderr_output=$(tr '\n' ' ' < "$errfile")
+    message=""
+    if [ $rc -eq 0 ]; then
+      status="present"
+    elif echo "$stderr_output" | grep -q "ParameterNotFound"; then
+      status="absent"
+      value=""
+    else
+      status="error"
+      value=""
+      message="$stderr_output"
+    fi
+    MODE_PARAM_NAMES+=("$name")
+    MODE_PARAM_IDS+=("$id")
+    MODE_PARAM_STATUS+=("$status")
+    MODE_PARAM_VALUES+=("$value")
+    MODE_PARAM_MESSAGES+=("$message")
+  done < <(mode_parameter_specs)
+  rm -f "$errfile"
+
+  local i
+  for ((i = 0; i < ${#MODE_PARAM_NAMES[@]}; i++)); do
+    case "${MODE_PARAM_STATUS[$i]}" in
+      present)
+        ok "Recorded ${MODE_PARAM_NAMES[$i]}"
+        log "  restore: $(mode_restore_command "${MODE_PARAM_NAMES[$i]}" "${MODE_PARAM_VALUES[$i]}")"
+        ;;
+      absent)
+        log "Mode parameter ${MODE_PARAM_NAMES[$i]} is absent before the deploy (nothing to restore)"
+        ;;
+      *)
+        warn "Could not record mode parameter ${MODE_PARAM_NAMES[$i]} before the deploy: ${MODE_PARAM_MESSAGES[$i]}"
+        ;;
+    esac
+  done
+
+  local args=()
+  for ((i = 0; i < ${#MODE_PARAM_NAMES[@]}; i++)); do
+    args+=("${MODE_PARAM_NAMES[$i]}" "${MODE_PARAM_STATUS[$i]}" "${MODE_PARAM_VALUES[$i]}" "${MODE_PARAM_MESSAGES[$i]}")
+  done
+  if python3 - "$MODE_SNAPSHOT_FILE" "$ENVIRONMENT" "$CDK_DEFAULT_REGION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${args[@]}" <<'PY'
+import json, sys
+path, environment, region, timestamp = sys.argv[1:5]
+rest = sys.argv[5:]
+parameters = []
+for i in range(0, len(rest), 4):
+    name, status, value, message = rest[i:i + 4]
+    entry = {"name": name, "status": status}
+    if status == "present":
+        entry["value"] = value
+    if status == "error":
+        entry["error"] = message
+    parameters.append(entry)
+with open(path, "w") as f:
+    json.dump({"environment": environment, "region": region, "timestamp": timestamp, "parameters": parameters}, f, indent=2)
+    f.write("\n")
+PY
+  then
+    MODE_SNAPSHOT_WRITTEN=true
+    ok "Mode parameter snapshot written to $MODE_SNAPSHOT_FILE (gitignored)"
+  else
+    warn "Could not write $MODE_SNAPSHOT_FILE; the restore commands above are the only record"
+  fi
+  return 0
+}
+
+# Fail-closed rule (CIT-610, D1). When the cdk diff deletes a mode parameter
+# (a column-1 `[-] AWS::SSM::Parameter` block that carries its logical id or its
+# name) and the snapshot could not read that parameter (error, not absent), the
+# value would be lost, so REFUSE. --allow-deletions does not override this;
+# --allow-unsnapshotted-mode-parameters does. Args: <diff_text> <allow:true|false>
+check_mode_parameter_deletions() {
+  local diff_text="$1"
+  local allow="${2:-false}"
+  [ "${#MODE_PARAM_NAMES[@]}" -gt 0 ] || return 0
+
+  # One line per deleted AWS::SSM::Parameter block: the header plus its
+  # indented property lines, so the name is found when the diff prints it.
+  local blocks
+  blocks=$(printf '%s\n' "$diff_text" \
+    | sed -E 's/\x1b\[[0-9;]*[mK]//g' \
+    | awk '
+        /^[^ \t]/ {
+          if (blk != "") print blk
+          blk = ""
+          if ($0 ~ /^\[-\][ \t]+AWS::SSM::Parameter([ \t]|$)/) blk = $0
+          next
+        }
+        { if (blk != "") blk = blk " " $0 }
+        END { if (blk != "") print blk }')
+  [ -n "$blocks" ] || return 0
+
+  local i name id refused=false
+  for ((i = 0; i < ${#MODE_PARAM_NAMES[@]}; i++)); do
+    [ "${MODE_PARAM_STATUS[$i]}" = "error" ] || continue
+    name="${MODE_PARAM_NAMES[$i]}"
+    id="${MODE_PARAM_IDS[$i]}"
+    if grep -qE "AWS::SSM::Parameter[[:space:]]+${id}" <<< "$blocks" || grep -qFw -- "$name" <<< "$blocks"; then
+      err "Mode parameter gate: this deploy DELETES $name and its value could not be recorded beforehand (${MODE_PARAM_MESSAGES[$i]})."
+      refused=true
+    fi
+  done
+  [ "$refused" = true ] || return 0
+
+  if [ "$allow" = "true" ]; then
+    warn "--allow-unsnapshotted-mode-parameters supplied: proceeding although a deleted mode parameter was not recorded."
+    return 0
+  fi
+  err "Refusing. Grant ssm:GetParameter on the parameter and re-run, or record its value yourself and re-run with --allow-unsnapshotted-mode-parameters."
+  err "--allow-deletions does NOT override this gate."
+  return 1
+}
+
 # --- Warn when the role gate mode parameter is missing after a deploy ---
 # The role gate (backend/src/utils/role-gate-mode.ts) reads
 # /citadel/authz/role-gate/<env> and fails closed to 'strict' when it cannot,
@@ -505,8 +723,13 @@ warn_if_role_gate_parameter_missing() {
 
   if echo "$stderr_output" | grep -q "ParameterNotFound"; then
     warn "Role gate mode parameter $param_name is MISSING. Every role gate reads 'strict' and refuses writes from roles without the permission until it exists."
-    warn "Restore it with the value recorded before the deploy (shadow is the seed value for a new environment):"
-    warn "  aws ssm put-parameter --name $param_name --type String --value shadow --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+    if mode_snapshot_lookup "$param_name"; then
+      warn "Restore it with the value deploy.sh recorded before this deploy ($MODE_SNAPSHOT_FILE):"
+      warn "  $(mode_restore_command "$param_name" "$MODE_SNAP_VALUE")"
+    else
+      warn "Restore it with the value recorded before the deploy (shadow is the seed value for a new environment):"
+      warn "  aws ssm put-parameter --name $param_name --type String --value shadow --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+    fi
     warn "See docs/RUNBOOKS.md, citadel-role-gate-mode-unresolved."
     return 0
   fi
@@ -558,8 +781,13 @@ warn_if_governance_mode_parameters_missing() {
 
     if echo "$stderr_output" | grep -q "ParameterNotFound"; then
       warn "Mode parameter $param_name is MISSING: $consequence."
-      warn "If this is the first deploy that moved it to a create-only seed, CloudFormation deleted its managed copy after the seed skipped. Restore it with the value you recorded before the deploy:"
-      warn "  aws ssm put-parameter --name $param_name --type String --value $restore_value --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+      if mode_snapshot_lookup "$param_name"; then
+        warn "If this is the first deploy that moved it to a create-only seed, CloudFormation deleted its managed copy after the seed skipped. Restore it with the value deploy.sh recorded before this deploy ($MODE_SNAPSHOT_FILE):"
+        warn "  $(mode_restore_command "$param_name" "$MODE_SNAP_VALUE")"
+      else
+        warn "If this is the first deploy that moved it to a create-only seed, CloudFormation deleted its managed copy after the seed skipped. Restore it with the value you recorded before the deploy:"
+        warn "  aws ssm put-parameter --name $param_name --type String --value $restore_value --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+      fi
       warn "See docs/RUNBOOKS.md, \"Mode parameters after a deploy\"."
       continue
     fi
@@ -567,6 +795,177 @@ warn_if_governance_mode_parameters_missing() {
     warn "Could not verify mode parameter $param_name: $stderr_output"
   done
   return 0
+}
+
+# --- CDK bootstrap preflight (CIT-616) ---
+# `cdk deploy` of an asset-bearing stack needs the bootstrap stack in the
+# stack's own region. The edge stack always lives in us-east-1, so a fresh
+# account (or a home region other than us-east-1) used to fail only after the
+# backend stacks had spent 15 minutes deploying. This probes the same SSM
+# parameter the CDK CLI reads, /cdk-bootstrap/<qualifier>/version, in seconds
+# and before any build. Read-only; it never bootstraps (cdk bootstrap creates
+# IAM roles, a bucket and a repository, which is the operator's call).
+cdk_bootstrap_qualifier() {
+  local cdk_json="${CDK_JSON_PATH:-${SCRIPT_DIR}/backend/cdk.json}" qualifier=""
+  if [ -f "$cdk_json" ]; then
+    qualifier=$(python3 - "$cdk_json" <<'PY' 2>/dev/null || true
+import json, sys
+with open(sys.argv[1]) as f:
+    print(json.load(f).get("context", {}).get("@aws-cdk/core:bootstrapQualifier", "") or "")
+PY
+)
+  fi
+  [ -n "$qualifier" ] || qualifier="hnb659fds"
+  printf '%s' "$qualifier"
+}
+
+# Args: <region>. Returns 0 when the bootstrap stack is present, exits 1 with
+# the exact `cdk bootstrap` command when it is not or when that cannot be told.
+check_cdk_bootstrap() {
+  local region="$1"
+  local qualifier param_name profile_flag="" version stderr_output rc=0
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+
+  qualifier=$(cdk_bootstrap_qualifier)
+  if ! [[ "$qualifier" =~ ^[A-Za-z0-9]+$ ]]; then
+    err "backend/cdk.json sets an invalid @aws-cdk/core:bootstrapQualifier ('$qualifier'): expected letters and digits only."
+    exit 1
+  fi
+  param_name="/cdk-bootstrap/${qualifier}/version"
+
+  log "Checking CDK bootstrap in $region ($param_name)..."
+  local errfile
+  errfile=$(mktemp "${TMPDIR:-/tmp}/deploy-bootstrap-stderr.XXXXXX")
+  version=$(aws ssm get-parameter \
+    --name "$param_name" \
+    --region "$region" \
+    $profile_flag \
+    --query Parameter.Value --output text 2>"$errfile") || rc=$?
+  stderr_output=$(tr '\n' ' ' < "$errfile")
+  rm -f "$errfile"
+
+  if [ $rc -eq 0 ]; then
+    ok "CDK bootstrap present in $region (qualifier $qualifier, version $version)"
+    return 0
+  fi
+
+  if echo "$stderr_output" | grep -q "ParameterNotFound"; then
+    err "CDK is not bootstrapped in $region: $param_name does not exist."
+    err "Bootstrap it once, then re-run (the edge stack and the cross-region export both use CDK assets):"
+    err "  npx cdk bootstrap aws://${CDK_DEFAULT_ACCOUNT}/${region}${profile_flag:+ $profile_flag}"
+    exit 1
+  fi
+
+  # Anything else is NOT evidence of absence. Fail closed and name the cause,
+  # with the same classification ensure_api_key_pepper uses.
+  err "Could not verify the CDK bootstrap in $region ($param_name) — aborting deploy."
+  if echo "$stderr_output" | grep -qiE "ExpiredToken|InvalidClientTokenId|UnrecognizedClientException|could not be found|Unable to locate credentials|You need to authenticate|Midway"; then
+    err "Cause: AWS credentials appear to be missing or expired. Re-authenticate and retry."
+  elif echo "$stderr_output" | grep -qiE "AccessDenied|not authorized|UnauthorizedOperation"; then
+    err "Cause: AccessDenied — the current identity lacks ssm:GetParameter on $param_name in $region."
+  elif echo "$stderr_output" | grep -qiE "could not connect to the endpoint|InvalidRegion|is not a valid region"; then
+    err "Cause: region error — check the region ($region)."
+  else
+    err "Cause: unrecognized error from aws ssm get-parameter (see below)."
+  fi
+  err "aws ssm get-parameter said: $stderr_output"
+  exit 1
+}
+
+# The edge stack (us-east-1) is in scope for all and frontend deploys and for a
+# single-stack deploy of the edge or frontend stack.
+edge_stack_in_scope() {
+  case "${DEPLOY_MODE:-all}" in
+    all|frontend) return 0 ;;
+    single)
+      case "${STACK_NAME:-}" in
+        citadel-edge-*|citadel-frontend-*) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# Main-flow entry: the home region always, the edge region when the edge stack
+# is in scope and differs from it. Runs under --dry-run too (read-only).
+check_cdk_bootstrap_regions() {
+  check_cdk_bootstrap "$CDK_DEFAULT_REGION"
+  if edge_stack_in_scope; then
+    local edge_region
+    edge_region=$(stack_region "citadel-edge-${ENVIRONMENT}")
+    if [ "$edge_region" != "$CDK_DEFAULT_REGION" ]; then
+      check_cdk_bootstrap "$edge_region"
+    fi
+  fi
+}
+
+# --- Permissions boundary preflight (CIT-612) ---
+# The grant-bearing stacks (gateway: publish handler; arbiter: credential
+# vender and worker wrapper) hold iam:CreateRole / iam:PutRolePolicy conditioned
+# on the family permissions boundary. A minted role without its boundary cannot
+# have its policy rewritten, so the rollout order in docs/POLICY_MANAGER.md
+# ("Rolling out the boundaries") is: deploy the backend stack, attach the
+# boundaries, deploy the rest. This enforces it by running the read-only
+# `boundaries:check` script after the backend stack and before those two.
+# Exit 0 = every minted role carries its boundary. Exit 1 = a role lacks it (or
+# an error or conflict). Exit 3 = the boundary policies do not exist yet. Any
+# other outcome (npm missing, the script crashing) fails closed.
+# --allow-unbounded-roles turns the refusal into a warning.
+preflight_minted_role_boundaries() {
+  local env="$ENVIRONMENT" region="$CDK_DEFAULT_REGION"
+  local out="" rc=0 reason=""
+  local npm_env=()
+  [ -n "${AWS_PROFILE:-}" ] && npm_env=(env "AWS_PROFILE=$AWS_PROFILE")
+
+  log "Checking permissions boundaries on minted roles (before gateway and arbiter)..."
+  if ! command -v npm >/dev/null 2>&1; then
+    rc=127
+    reason="npm is not available, so the boundaries could not be checked"
+  else
+    out=$(${npm_env[@]+"${npm_env[@]}"} npm run --silent boundaries:check --prefix backend -- \
+      --environment "$env" --region "$region" 2>&1) || rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out" | tee -a "$DEPLOY_LOG"
+  fi
+
+  if [ $rc -eq 0 ]; then
+    ok "Every minted role carries its permissions boundary"
+    return 0
+  fi
+
+  local profile_prefix="${AWS_PROFILE:+AWS_PROFILE=$AWS_PROFILE }"
+  local attach="${profile_prefix}npx ts-node --project tsconfig.scripts.json scripts/attach-permissions-boundaries.ts --environment $env --region $region"
+  if [ $rc -eq 3 ]; then
+    reason="the boundary policies do not exist yet (first rollout)"
+  elif [ $rc -eq 1 ]; then
+    reason="a minted role lacks its permissions boundary (see the report above)"
+  elif [ -z "$reason" ]; then
+    reason="boundaries:check failed with exit $rc (see above), so the boundaries could not be verified"
+  fi
+
+  if [ "${ALLOW_UNBOUNDED_ROLES:-false}" = "true" ]; then
+    warn "Permissions boundary preflight: $reason."
+    warn "--allow-unbounded-roles supplied: deploying the grant-bearing stacks anyway. Roles without a boundary cannot have their policy rewritten until it is attached."
+    return 0
+  fi
+
+  err "Permissions boundary preflight: $reason."
+  err "Refusing to deploy citadel-gateway-$env and citadel-arbiter-$env (they hold the role-minting grants)."
+  if [ $rc -eq 3 ]; then
+    err "Deploy citadel-backend-$env first (./deploy.sh citadel-backend-$env), which creates the boundary policies, then attach and re-run."
+  fi
+  err "Attach the boundaries (dry run first, then apply), then re-run:"
+  err "  (cd backend && $attach --dry-run)"
+  err "  (cd backend && $attach --apply)"
+  err "To deploy anyway, pass --allow-unbounded-roles (docs/POLICY_MANAGER.md, \"Rolling out the boundaries\")."
+  return 1
+}
+
+# Single-stack deploys: only the arbiter and gateway stacks carry the grants.
+gate_single_stack_boundaries() {
+  case "$1" in
+    citadel-arbiter-*|citadel-gateway-*) preflight_minted_role_boundaries ;;
+    *) return 0 ;;
+  esac
 }
 
 # --- Classify a failed deploy attempt's captured output ---
@@ -773,6 +1172,16 @@ deploy_all_stacks() {
   # which stacks deploy.sh attempts and in what order.
   deploy_stack "citadel-backend-$env" || failed+=("backend")
 
+  # CIT-612: the gateway and arbiter stacks hold the role-minting grants, which
+  # only work on roles that carry their permissions boundary. Check right after
+  # the backend stack (it creates the boundary policies). On a refusal the two
+  # stacks are skipped and the run fails; the stacks that mint no roles still
+  # deploy. A skipped arbiter also skips telemetry, edge and frontend.
+  local boundaries_ok=true
+  if [ ${#failed[@]} -eq 0 ]; then
+    preflight_minted_role_boundaries || boundaries_ok=false
+  fi
+
   if [ ${#failed[@]} -eq 0 ]; then
     # ProjectsStack, RegistryStack, ServicesStack, GatewayStack, and
     # GovernanceStack all depend on BackendStack only (no interdependency
@@ -782,13 +1191,21 @@ deploy_all_stacks() {
     deploy_stack "citadel-projects-$env"   || failed+=("projects")
     deploy_stack "citadel-registry-$env"   || failed+=("registry")
     deploy_stack "citadel-services-$env"   || failed+=("services")
-    deploy_stack "citadel-gateway-$env"    || failed+=("gateway")
+    if [ "$boundaries_ok" = true ]; then
+      deploy_stack "citadel-gateway-$env"  || failed+=("gateway")
+    else
+      warn "Skipping gateway — minted roles lack their permissions boundary"
+      failed+=("gateway")
+    fi
     deploy_stack "citadel-governance-$env" || failed+=("governance")
   else
     warn "Skipping projects/registry/services/gateway/governance — backend failed"
   fi
 
-  if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " services " ]]; then
+  if [ "$boundaries_ok" != true ]; then
+    warn "Skipping arbiter — minted roles lack their permissions boundary"
+    failed+=("arbiter")
+  elif [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " services " ]]; then
     deploy_stack "citadel-arbiter-$env" || failed+=("arbiter")
   else
     warn "Skipping arbiter — dependency failed (${failed[*]})"
@@ -959,8 +1376,13 @@ run_post_deploy_smoke() {
   header "Post-deploy smoke"
   SMOKE_STATUS="failed"
 
+  # CIT-611: the seeder (backend/src/lambda/seed-smoke-echo-tool) registers the
+  # tool under a constant id, so SMOKE_TOOL_ID is optional. Only the user and
+  # project fixtures are operator-supplied.
+  [ -n "${SMOKE_TOOL_ID:-}" ] || SMOKE_TOOL_ID="smoke-echo-tool"
+
   local missing=() var
-  for var in SMOKE_USERNAME SMOKE_PASSWORD SMOKE_PROJECT_ID SMOKE_ECHO_WORKFLOW_ID SMOKE_TOOL_ID; do
+  for var in SMOKE_USERNAME SMOKE_PASSWORD SMOKE_PROJECT_ID SMOKE_ECHO_WORKFLOW_ID; do
     [ -n "${!var:-}" ] || missing+=("$var")
   done
   if [ ${#missing[@]} -gt 0 ]; then
@@ -1054,6 +1476,12 @@ write_manifest() {
   local expected_ref_json="null"
   [ -n "${EXPECT_REF:-}" ] && expected_ref_json="\"${EXPECT_REF}\""
 
+  # CIT-610: point at the mode parameter snapshot when this run wrote one.
+  local mode_snapshot_line=""
+  if [ "${MODE_SNAPSHOT_WRITTEN:-false}" = "true" ]; then
+    mode_snapshot_line=$'\n'"  \"mode_parameters_snapshot\": \"${MODE_SNAPSHOT_FILE}\","
+  fi
+
   cat > "$manifest_file" <<EOF
 {
   "started_at": "${DEPLOY_STARTED_AT:-unknown}",
@@ -1068,7 +1496,7 @@ write_manifest() {
   "expected_ref": ${expected_ref_json},
   "deployer": "$deployer",
   "deploy_mode": "$DEPLOY_MODE",
-  "smoke": "${SMOKE_STATUS:-not_run}",
+  "smoke": "${SMOKE_STATUS:-not_run}",${mode_snapshot_line}
   "stacks": ${stacks_json}
 }
 EOF
@@ -1484,6 +1912,8 @@ print_usage() {
   echo "  --expect-ref <ref>   Abort unless HEAD resolves to <ref> (branch name, full or short sha)"
   echo "  --allow-deletions    Proceed even if cdk diff shows resource DELETIONS (default: refuse)"
   echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse; Lambda layer/version replacements are not gated)"
+  echo "  --allow-unbounded-roles Deploy the gateway and arbiter stacks even if minted roles lack their permissions boundary (default: refuse)"
+  echo "  --allow-unsnapshotted-mode-parameters Proceed even if the diff deletes a mode parameter whose value could not be read beforehand (default: refuse; --allow-deletions does not override it)"
   echo "  --allow-dirty        Proceed even if the working tree is dirty (default: refuse)"
   echo "  --allow-untracked    Proceed even if non-ignored untracked files exist (default: refuse)"
   echo "  --admin-email <addr> Admin email for initial user (overrides ADMIN_EMAIL env var)"
@@ -1520,6 +1950,8 @@ ADMIN_EMAIL_ARG=""
 EXPECT_REF=""
 ALLOW_DELETIONS=false
 ALLOW_REPLACEMENTS=false
+ALLOW_UNBOUNDED_ROLES=false
+ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=false
 ALLOW_DIRTY=false
 ALLOW_UNTRACKED=false
 DEPLOY_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1538,6 +1970,8 @@ while [[ $# -gt 0 ]]; do
     --expect-ref)     EXPECT_REF="$2"; shift 2 ;;
     --allow-deletions) ALLOW_DELETIONS=true; shift ;;
     --allow-replacements) ALLOW_REPLACEMENTS=true; shift ;;
+    --allow-unbounded-roles) ALLOW_UNBOUNDED_ROLES=true; shift ;;
+    --allow-unsnapshotted-mode-parameters) ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=true; shift ;;
     --allow-dirty)    ALLOW_DIRTY=true; shift ;;
     --allow-untracked) ALLOW_UNTRACKED=true; shift ;;
     --admin-email)    ADMIN_EMAIL_ARG="$2"; shift 2 ;;
@@ -1630,6 +2064,12 @@ else
   ok "Container runtime: $DOCKER_CMD"
 fi
 
+# CIT-616: CDK must be bootstrapped in the home region and, when the edge stack
+# is in scope, in its region (us-east-1). Fail in seconds, before any build,
+# rather than after the backend stacks have deployed. Read-only, so it also
+# runs under --dry-run.
+check_cdk_bootstrap_regions
+
 # Build phase
 if [ "$SKIP_FRONTEND_BUILD" = false ]; then
   build_frontend
@@ -1670,6 +2110,11 @@ fi
 # Ensure the API-key HMAC pepper exists before any stack deploys (idempotent)
 ensure_api_key_pepper
 
+# CIT-610: record the mode parameters before a deploy that can migrate them.
+if mode_snapshot_in_scope; then
+  snapshot_mode_parameters
+fi
+
 # Synthesise once — all subsequent cdk commands reuse backend/cdk.out
 cdk_synth_once
 
@@ -1685,6 +2130,13 @@ ok "Deploy target: account=$CDK_DEFAULT_ACCOUNT region=$AWS_DEFAULT_REGION"
 if [ "$DRY_RUN" = true ]; then
   ok "Dry run complete — no changes deployed"
   exit 0
+fi
+
+# --- Mode parameter gate (CIT-610) — FAIL CLOSED ---
+# Refuses when the diff deletes a mode parameter whose value the snapshot could
+# not read. Runs before the deletion gate and is NOT lifted by --allow-deletions.
+if ! check_mode_parameter_deletions "${CDK_DIFF_OUTPUT:-}" "$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"; then
+  exit 1
 fi
 
 # --- Deletion gate (finding 9c92a738) — FAIL CLOSED ---
@@ -1709,20 +2161,41 @@ case "$DEPLOY_MODE" in
   all)      deploy_all_stacks ;;
   backend)
     deploy_stack "citadel-backend-$ENVIRONMENT"
+    # CIT-612: refuse the grant-bearing stacks (gateway, arbiter) while minted
+    # roles lack their permissions boundary; the stacks that mint no roles
+    # still deploy, then the run fails.
+    BOUNDARIES_OK=true
+    preflight_minted_role_boundaries || BOUNDARIES_OK=false
     deploy_stack "citadel-projects-$ENVIRONMENT"
     deploy_stack "citadel-registry-$ENVIRONMENT"
     deploy_stack "citadel-services-$ENVIRONMENT"
-    deploy_stack "citadel-gateway-$ENVIRONMENT"
+    if [ "$BOUNDARIES_OK" = true ]; then
+      deploy_stack "citadel-gateway-$ENVIRONMENT"
+    else
+      warn "Skipping gateway — minted roles lack their permissions boundary"
+    fi
     deploy_stack "citadel-governance-$ENVIRONMENT"
-    deploy_stack "citadel-arbiter-$ENVIRONMENT"
-    deploy_stack "citadel-telemetry-$ENVIRONMENT"
+    if [ "$BOUNDARIES_OK" = true ]; then
+      deploy_stack "citadel-arbiter-$ENVIRONMENT"
+      deploy_stack "citadel-telemetry-$ENVIRONMENT"
+    else
+      warn "Skipping arbiter and telemetry — minted roles lack their permissions boundary"
+      err "Failed stacks: gateway arbiter telemetry (not deployed: permissions boundary preflight)"
+      exit 1
+    fi
     ;;
   frontend)
     # Edge first: the frontend reads the CloudFront web ACL ARN from it.
     deploy_stack "citadel-edge-$ENVIRONMENT"
     deploy_stack "citadel-frontend-$ENVIRONMENT"
     ;;
-  single)   deploy_stack "$STACK_NAME" "true" ;;
+  single)
+    # CIT-612: the arbiter and gateway stacks carry the role-minting grants.
+    if ! gate_single_stack_boundaries "$STACK_NAME"; then
+      exit 1
+    fi
+    deploy_stack "$STACK_NAME" "true"
+    ;;
 esac
 
 # Post-deploy: the role gate fails closed when its mode parameter is absent
