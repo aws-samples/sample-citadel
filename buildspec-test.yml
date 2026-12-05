@@ -4,12 +4,12 @@ version: 0.2
 
 env:
   variables:
-    NODE_VERSION: "24"
+    NODE_VERSION: "26"
 
 phases:
   install:
     runtime-versions:
-      nodejs: 24
+      nodejs: 26
       python: 3.15
     commands:
       - echo "Installing root + backend dependencies (single workspace lockfile)..."

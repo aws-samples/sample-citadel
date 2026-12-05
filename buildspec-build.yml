@@ -12,7 +12,7 @@ env:
 phases:
   install:
     runtime-versions:
-      nodejs: 24
+      nodejs: 26
       python: 3.15
     commands:
       - npm --version
@@ -64,6 +64,7 @@ artifacts:
         - "**/*"
 
 cache:
+  # Flush the CodeBuild cache once after a Node major bump (native modules were compiled under the old runtime).
   paths:
     - "backend/node_modules/**/*"
     - "frontend/node_modules/**/*"
