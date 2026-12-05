@@ -122,7 +122,7 @@ describe("every CloudWatch alarm links to an existing runbook section", () => {
   });
 
   test("BackendStack: every alarm links to a documented runbook anchor", () => {
-    backendTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 12);
+    backendTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 13);
     expect(findRunbookProblems(backendTemplate.toJSON().Resources)).toEqual([]);
   });
 

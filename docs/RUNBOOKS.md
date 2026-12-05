@@ -32,6 +32,7 @@ Backend
 - [citadel-\<Function\>-throttles (shared)](#citadel-function-throttles)
 - [citadel-\<Table\>-read-throttles (shared)](#citadel-table-read-throttles)
 - [citadel-appsync-4xx](#citadel-appsync-4xx)
+- [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 
 Governance
 
@@ -631,6 +632,29 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 3. If the errors are legitimate guard rejections, tune the threshold only after confirming no real users are affected.
 
 **Escalation.** Record the top error types, the fields, and the caller identity if identifiable. The platform on-call engineer triages; the backend service owner decides on rollback; the security architect reviews any cross-tenant access attempts.
+
+<a id="citadel-provisioner-role-sweeper"></a>
+## citadel-provisioner-role-sweeper
+
+**Symptom.** The sum of `Citadel/Reconciler ProvisionerRoleSweepErrors` (dimension `Environment`) was 1 or more in a 1 hour period. The scheduled `ProvisionerRoleSweeperFunction` (hourly) removes orphaned transient provisioner roles `citadel-ds-prov-<dataStoreId>`: roles that `createDataStore` created to provision a resource and failed to delete (see [POLICY_MANAGER.md](POLICY_MANAGER.md#transient-provisioner-role)). The metric counts a role it could not delete and a run that could not list roles. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-backend-async-dlq` (see [citadel-dlq-not-empty](#citadel-dlq-not-empty)). The same run publishes `ProvisionerRolesSwept`, the number of roles it deleted; a value above 0 means a `finally` delete failed or a resolver invocation died since the last run, which is worth a look even when the alarm is OK.
+
+**First checks.**
+
+1. Open the log group of `ProvisionerRoleSweeperFunction` and read the last `summary:` line. It carries `scanned`, `eligible`, `swept`, `skippedUntagged` and `errors`.
+2. Find the failures: filter for `failed to sweep`. Each line names the role and the IAM error.
+3. Find roles the sweeper skipped: filter for `skipping`. A `citadel-ds-prov-*` role without the `citadel:transient` tag is never deleted by the sweeper; it was not created by the current `createDataStore`.
+4. In IAM, list roles named `citadel-ds-prov-` and compare their creation dates with the log.
+
+**Likely causes.**
+
+- `AccessDenied`: the function role lost a grant on `arn:aws:iam::<account>:role/citadel-ds-prov-*`, or a permissions boundary or SCP now blocks `iam:DeleteRole`, `iam:DeleteRolePolicy` or `iam:DetachRolePolicy`.
+- `DeleteConflict`: the role still has an instance profile or a policy the sweeper does not remove. The sweeper removes inline policies and detaches managed policies only.
+- `Throttling`: IAM rate limits. The next hourly run retries.
+- Repeated `swept` above 0: `createDataStore` keeps failing between creating the provisioner role and its `finally`. Check the `DataStoreResolverFunction` logs for `failed to delete provisioner role` and for timeouts.
+
+**Remediation.** Fix the cause and wait for the next run, or invoke the function once and read the new `summary:` line. A role the sweeper cannot remove can be deleted by hand once its policies are gone: confirm it is older than 2 hours and no `createDataStore` for its data store id is running, delete its inline policy and detach managed ones, then delete the role. To stop deletions while investigating, set `PROVISIONER_SWEEP_DRY_RUN` to `true` on the function; the run then logs `would sweep` for each role and deletes nothing. `PROVISIONER_SWEEP_MAX_ROLES` (default 25) caps the roles deleted per run; a backlog larger than the cap clears over several runs, oldest first.
+
+**Escalation.** Record the role names and the IAM error. The platform on-call engineer owns the IAM grant and the resolver failure. A `citadel-ds-prov-*` role whose trust policy names a principal other than the datastore resolver role goes to the security owner.
 
 <a id="citadel-governance-notifier-outcome-write-failure"></a>
 ## citadel-governance-notifier-outcome-write-failure

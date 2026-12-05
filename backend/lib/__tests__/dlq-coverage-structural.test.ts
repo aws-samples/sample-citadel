@@ -313,6 +313,7 @@ const PINNED_COVERED_CONSUMERS: Record<string, readonly string[]> = {
     "DeadLetterConfig:AppInvokeHandlerFD7933F8->citadel-backend-async-dlq",
     "DeadLetterConfig:GatewayRegistrationHandler00584901->citadel-backend-async-dlq",
     "DeadLetterConfig:ModelCatalogSyncFunction25BE66F5->citadel-backend-async-dlq",
+    "DeadLetterConfig:ProvisionerRoleSweeperFunction59ECA127->citadel-backend-async-dlq",
     "DeadLetterConfig:ReconcileAppsMetaScheduledFunction4D0CB960->citadel-backend-async-dlq",
     "DeadLetterConfig:WorkflowProgressFanoutFunctionB24A2000->citadel-backend-async-dlq",
   ],

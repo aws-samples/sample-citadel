@@ -149,3 +149,12 @@ export const METRIC_PROJECTION_ORPHAN_TOOLS = "ProjectionOrphanTools";
 export const METRIC_PROJECTION_ORPHAN_DELETED = "ProjectionOrphanDeleted";
 export const METRIC_PROJECTION_ORPHAN_REFUSED = "ProjectionOrphanRefused";
 export const METRIC_PROJECTION_SWEEP_ERRORS = "ProjectionSweepErrors";
+
+// ── Provisioner role sweeper (scheduled, hourly) ─────────────────────────
+// Per-run counts published by the provisioner-role-sweeper handler
+// (src/lambda/provisioner-role-sweeper-handler.ts), Count, dimensioned by
+// Environment only, in the same Citadel/Reconciler namespace. The
+// citadel-provisioner-role-sweeper alarm in lib/backend-stack.ts reads the
+// errors metric. Import these at both the emission and the alarm site.
+export const METRIC_PROVISIONER_ROLES_SWEPT = "ProvisionerRolesSwept";
+export const METRIC_PROVISIONER_SWEEP_ERRORS = "ProvisionerRoleSweepErrors";
