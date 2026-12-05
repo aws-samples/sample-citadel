@@ -226,3 +226,24 @@ class TestExecutionScopeGrantsStayReusable:
 
         assert scope_key in first and scope_key in second
         assert KA in first and KA not in second
+
+
+class TestTwoGatedCallsInOneTurn:
+    def test_rearming_a_consumed_sibling_lets_the_replayed_turn_finish(self, env):
+        index, table = env
+        # Round 2: A is consumed and runs, then B parks.
+        assert index._read_approved_tool_calls(EXEC_ID, NODE) == [KA]
+        # Approving B re-arms the consumed sibling A (executor.approve_execution)
+        # and writes B, each with a fresh decidedAt.
+        for key, decided_at in ((KA, '2026-12-04T12:00:00Z'), (KB, '2026-12-04T12:00:00Z')):
+            table.update_item(
+                Key={'executionId': EXEC_ID},
+                UpdateExpression='SET nodeResults.n0.toolApprovals.#k = :e',
+                ExpressionAttributeNames={'#k': key},
+                ExpressionAttributeValues={':e': _entry(decided_at)},
+            )
+
+        # Round 3 replays the turn: both gated calls pass.
+        assert set(index._read_approved_tool_calls(EXEC_ID, NODE)) == {KA, KB}
+        # A later re-run of the node still parks.
+        assert index._read_approved_tool_calls(EXEC_ID, NODE) == []

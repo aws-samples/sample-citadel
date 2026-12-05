@@ -328,7 +328,7 @@ class TestReApprovalClearsConsumption:
         assert entry['decidedAt'] >= first_decided_at
         assert entry['decidedBy'] == DECIDER
 
-    def test_other_consumed_grants_stay_consumed(self, table):
+    def test_other_consumed_grants_are_rearmed_for_the_replayed_turn(self, table):
         _park([_call(KA, 'tool_a'), _call(KB, 'tool_b', 'tu-2')])
         assert _approve(table)
         self._consume(table, KA)
@@ -340,7 +340,9 @@ class TestReApprovalClearsConsumption:
 
         approvals = _row(table)['nodeResults']['n0']['toolApprovals']
         assert 'consumedAt' not in approvals[KA]
-        assert approvals[KB]['consumedAt'] == '2026-12-04T10:30:00Z'
+        assert 'consumedAt' not in approvals[KB]
+        assert approvals[KB]['toolName'] == 'tool_b'
+        assert approvals[KB]['decidedAt'] == approvals[KA]['decidedAt']
 
     def test_approving_a_call_that_was_never_consumed_keeps_the_original_entry(self, table):
         _park([_call(KA, 'tool_a')])
