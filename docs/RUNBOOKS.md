@@ -206,13 +206,14 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Likely causes.**
 
 - IAM drift removed the watchdog's grants on the worker-state or orchestration table, or on the event bus.
-- DynamoDB throttling or a scan that outgrew the Lambda timeout.
+- DynamoDB throttling, or a tracking-table scan that outgrew the Lambda timeout.
+- The orchestration table's `status-index` is missing or still `CREATING`, or the function lost `dynamodb:Query` on `<orchestration table ARN>/index/status-index`; the parked-orchestration sweep then fails on every run.
 - `WATCHDOG_TRACKING_TABLE`, `WATCHDOG_ORCHESTRATION_TABLE` or `EVENT_BUS_NAME` missing from the function environment after a deploy.
 
 **Remediation.**
 
 1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
-2. If the scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded.
+2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded. Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is still backfilling DynamoDB refuses the Query (`Cannot read from backfilling global secondary index`), so the sweep can raise and this alarm can fire for the first few runs after the deploy; it clears once the index is `ACTIVE`. The tracking-table sweep still runs before that error, so stalled workflows are still failed.
 3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
 
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.

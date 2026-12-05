@@ -73,16 +73,38 @@ class Harness:
         self.events = MagicMock(name="events")
         self.cw = MagicMock(name="cloudwatch")
         self._orchestrations = orchestrations or {}
+        self._parked = {row["orchestrationId"]: row for row in (parked or [])}
         self.tracking_table.scan.return_value = {"Items": tracking or []}
-
-        def orch_scan(**kwargs):
-            return {"Items": parked or []}
-
-        self.orch_table.scan.side_effect = orch_scan
+        self.orch_table.query.side_effect = self._query
         self.orch_table.get_item.side_effect = self._get_item
+
+    def _query(self, **kwargs):
+        """Fake of the sparse keys-only ``status-index`` (CIT-617).
+
+        Honours ``IndexName`` and the ``status`` equality in the key condition,
+        and returns keys only (``orchestrationId``, ``status``, ``instance``),
+        as KEYS_ONLY does. Anything else fails the test.
+        """
+        assert kwargs.get("IndexName") == "status-index"
+        assert kwargs.get("KeyConditionExpression") == "#status = :awaiting"
+        assert kwargs["ExpressionAttributeNames"] == {"#status": "status"}
+        wanted = kwargs["ExpressionAttributeValues"][":awaiting"]
+        return {
+            "Items": [
+                {
+                    "orchestrationId": row["orchestrationId"],
+                    "status": row["status"],
+                    "instance": row.get("instance", 0),
+                }
+                for row in self._parked.values()
+                if row.get("status") == wanted
+            ]
+        }
 
     def _get_item(self, Key, **kwargs):
         item = self._orchestrations.get(Key["orchestrationId"])
+        if item is None:
+            item = self._parked.get(Key["orchestrationId"])
         return {"Item": item} if item is not None else {}
 
     def __enter__(self):
@@ -456,6 +478,55 @@ class TestMetricAndConfig:
         assert "attribute_exists(orchestrationId)" in kwargs["FilterExpression"]
         assert "createdAt" in kwargs["FilterExpression"]
         assert kwargs["ExpressionAttributeValues"][":cutoff"] == NOW_EPOCH - STALL
+
+
+class TestParkedSweepUsesTheStatusIndex:
+    """CIT-617: the parked sweep queries ``status-index``; it never scans."""
+
+    def test_parked_orchestrations_are_queried_not_scanned(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        h.orch_table.query.assert_called_once()
+        h.orch_table.scan.assert_not_called()
+
+    def test_a_row_decided_since_the_query_is_skipped(self):
+        # The index still lists the key, but the row was un-parked before the
+        # get_item: it has no status now, so it is neither counted nor failed.
+        parked = _waiting()
+        with Harness(parked=[parked]) as h:
+            h._orchestrations["orch-1"] = {
+                k: v for k, v in parked.items() if k != "status"
+            }
+            result = wd.handler({}, None)
+
+        assert result["scannedParked"] == 0
+        assert result["parkedExpired"] == 0
+        h.orch_table.update_item.assert_not_called()
+
+    def test_a_key_whose_row_is_gone_is_skipped(self):
+        with Harness(parked=[_waiting()]) as h:
+            h.orch_table.get_item.side_effect = lambda **kw: {}
+            result = wd.handler({}, None)
+
+        assert result["scannedParked"] == 0
+        h.orch_table.update_item.assert_not_called()
+
+    def test_each_parked_key_is_read_with_get_item_for_its_fields(self):
+        with Harness(parked=[_waiting()]) as h:
+            wd.handler({}, None)
+
+        keys = [c.kwargs["Key"] for c in h.orch_table.get_item.call_args_list]
+        assert {"orchestrationId": "orch-1"} in keys
+
+    def test_a_running_orchestration_is_never_listed(self):
+        # Sparse index: no status, not indexed, so not read.
+        running = _orchestration(orchestrationId="orch-7")
+        with Harness(orchestrations={"orch-7": running}) as h:
+            result = wd.handler({}, None)
+
+        assert result["scannedParked"] == 0
+        h.orch_table.get_item.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

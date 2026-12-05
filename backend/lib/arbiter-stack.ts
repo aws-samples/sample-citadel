@@ -292,6 +292,10 @@ export function computeSeedModuleDigest(seedConfigDir: string): string {
  * purpose. Mirrors `_ORG_RESERVATION_ATTRIBUTES` + `_ORG_ROW_ATTRIBUTES` in
  * arbiter/governance/hierarchy.py.
  */
+// Sparse GSI on the orchestration table (CIT-617); the supervisor watchdog
+// (arbiter/supervisorWatchdog/index.py ORCHESTRATION_STATUS_INDEX) queries it.
+const ORCHESTRATION_STATUS_INDEX = "status-index";
+
 const ORG_ENFORCEMENT_READ_ATTRIBUTES = [
   "orgId",
   "itemType",
@@ -513,6 +517,21 @@ export class ArbiterStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+    });
+    // CIT-617: the supervisor watchdog finds parked orchestrations with a
+    // Query on this index instead of scanning the table every 5 minutes.
+    // `status` is absent while an orchestration runs and is set only when it
+    // parks (`awaiting_approval`), fails or is denied, so the index is sparse.
+    // Every writer of `status` updates a row that create_orchestration made,
+    // and that row always carries `instance` (epoch seconds), so every
+    // statused row is indexed. KEYS_ONLY: the watchdog reads the row itself.
+    // Adding a GSI to a PAY_PER_REQUEST table is an in-place update; DynamoDB
+    // backfills rows parked before the deploy.
+    this.orchestrationTable.addGlobalSecondaryIndex({
+      indexName: ORCHESTRATION_STATUS_INDEX,
+      partitionKey: { name: "status", type: dynamodb.AttributeType.STRING },
+      sortKey: { name: "instance", type: dynamodb.AttributeType.NUMBER },
+      projectionType: dynamodb.ProjectionType.KEYS_ONLY,
     });
 
     const workerStateTable = new dynamodb.Table(this, "WorkerStateTable", {
@@ -2903,8 +2922,18 @@ export class ArbiterStack extends cdk.Stack {
     supervisorWatchdogFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["dynamodb:GetItem", "dynamodb:Scan", "dynamodb:UpdateItem"],
+        actions: ["dynamodb:GetItem", "dynamodb:UpdateItem"],
         resources: [this.orchestrationTable.tableArn],
+      }),
+    );
+    // CIT-617: Query on the status index only, not on the table.
+    supervisorWatchdogFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Query"],
+        resources: [
+          `${this.orchestrationTable.tableArn}/index/${ORCHESTRATION_STATUS_INDEX}`,
+        ],
       }),
     );
     props.agentEventBus.grantPutEventsTo(supervisorWatchdogFunction);

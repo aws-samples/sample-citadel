@@ -10,7 +10,8 @@ A self-contained Lambda handler run on an EventBridge schedule. Two sweeps:
    ``orchestrationId``. A row that still has an open node after
    ``SUPERVISOR_STALL_TIMEOUT_SECONDS`` (default 3600) fails its orchestration.
 
-2. **Parked orchestrations.** With ``APPROVAL_GATE_ENABLED=true`` an ESCALATE
+2. **Parked orchestrations.** Found with a Query on the orchestration table's
+   sparse ``status-index`` (CIT-617), not a scan. With ``APPROVAL_GATE_ENABLED=true`` an ESCALATE
    decision parks the orchestration as ``awaiting_approval`` with an approval
    request (scope ``orchestration``, CIT-032) that expires at ``expiresAt``.
    A human decision resumes it through the supervisor
@@ -101,6 +102,10 @@ SUPERVISOR_RESPONSE_SOURCE = "citadel.supervisor"
 # The detail-type of the same event. Consumers (the callback owner's rule)
 # match on the reserved source, not on this string.
 TASK_RESPONSE_DETAIL_TYPE = "task.response"
+
+# Sparse, keys-only GSI on the orchestration table (status, instance); see
+# backend/lib/arbiter-stack.ts ORCHESTRATION_STATUS_INDEX.
+ORCHESTRATION_STATUS_INDEX = "status-index"
 
 STALLED_ERROR_TYPE = "OrchestrationStalled"
 APPROVAL_TIMEOUT_ERROR_TYPE = "ApprovalTimeout"
@@ -390,14 +395,34 @@ def _process_tracking_row(
 # ---------------------------------------------------------------------------
 
 
-def _scan_parked_orchestrations() -> list[dict]:
+def _query_parked_orchestrations() -> list[dict]:
+    """Parked orchestrations, found through the sparse ``status-index`` (CIT-617).
+
+    The index is keys-only and holds only rows that carry a ``status``, so the
+    query reads the parked rows and nothing else; a running orchestration has
+    no ``status``. Each key is then read with ``get_item`` for the fields the
+    sweep needs. A row that is gone or no longer parked by the time it is read
+    (decided, failed or deleted since the query) is skipped, as the old scan's
+    filter would have dropped it.
+    """
     table = _dynamodb.Table(os.environ["WATCHDOG_ORCHESTRATION_TABLE"])
-    return collect_items(
-        table.scan,
-        FilterExpression="#status = :awaiting",
+    keys = collect_items(
+        table.query,
+        IndexName=ORCHESTRATION_STATUS_INDEX,
+        KeyConditionExpression="#status = :awaiting",
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":awaiting": "awaiting_approval"},
     )
+    rows: list[dict] = []
+    for key in keys:
+        orchestration_id = key.get("orchestrationId")
+        if not orchestration_id:
+            continue
+        row = table.get_item(Key={"orchestrationId": orchestration_id}).get("Item")
+        if row is None or row.get("status") != "awaiting_approval":
+            continue
+        rows.append(row)
+    return rows
 
 
 def _parked_request_expired(request: dict, now: datetime, timeout_seconds: int) -> bool:
@@ -651,7 +676,7 @@ def handler(event, context):
                 "supervisor watchdog: tracking row %s failed", row.get("requestId")
             )
 
-    parked = _scan_parked_orchestrations()
+    parked = _query_parked_orchestrations()
     counts["scannedParked"] = len(parked)
     waiting_since: list[datetime] = []
     for orchestration in parked:
