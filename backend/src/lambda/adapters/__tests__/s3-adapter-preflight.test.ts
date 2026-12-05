@@ -8,7 +8,7 @@
  * 4. Happy path: preflight → ensureRole → connect → CONNECTED
  */
 import { S3Adapter } from "../s3-adapter";
-import { ProvisioningError } from "../errors";
+import { ProvisioningError, ValidationError } from "../errors";
 
 // Recording fake to assert call order
 const callLog: string[] = [];
@@ -222,6 +222,92 @@ describe("S3Adapter.preflight — CIT-298", () => {
     expect(metricLog).toBeDefined();
     consoleSpy.mockRestore();
   });
+
+  it("CREATE_NEW with a mixed-case name sends HeadBucket with the lowercase name", async () => {
+    mockSend.mockImplementation(() => {
+      const err = new Error("NotFound") as Error & {
+        name: string;
+        $metadata: { httpStatusCode: number };
+      };
+      err.name = "NotFound";
+      err.$metadata = { httpStatusCode: 404 };
+      throw err;
+    });
+    const config: Record<string, unknown> = {
+      bucketName: "  Citadel-Documents-Prod ",
+    };
+
+    await adapter.preflight(config, {
+      dataStoreId: "ds-002",
+      orgId: "org-001",
+      provisionMode: "CREATE_NEW",
+    });
+
+    const head = mockSend.mock.calls
+      .map((c) => c[0])
+      .find((c: { _type: string }) => c._type === "HeadBucket");
+    expect(head.input.Bucket).toBe("citadel-documents-prod");
+    // written back so requiredPolicies and provision see the same name
+    expect(config.bucketName).toBe("citadel-documents-prod");
+  });
+
+  it("mixed-case spelling of an existing foreign-tagged bucket is refused", async () => {
+    mockSend.mockImplementation(
+      (cmd: { _type: string; input: { Bucket: string } }) => {
+        if (cmd.input.Bucket !== "citadel-documents-prod") {
+          const err = new Error("NotFound") as Error & { name: string };
+          err.name = "NotFound";
+          throw err;
+        }
+        if (cmd._type === "GetBucketTagging") {
+          return {
+            TagSet: [
+              { Key: "citadel:dataStoreId", Value: "ds-VICTIM" },
+              { Key: "citadel:orgId", Value: "org-VICTIM" },
+            ],
+          };
+        }
+        return {}; // HeadBucket on the real (lowercase) name succeeds
+      },
+    );
+
+    await expect(
+      adapter.preflight(
+        { bucketName: "Citadel-Documents-PROD" },
+        {
+          dataStoreId: "ds-002",
+          orgId: "org-001",
+          provisionMode: "CREATE_NEW",
+        },
+      ),
+    ).rejects.toThrow("Bucket ownership verification failed");
+  });
+
+  it.each([
+    "citadel-a..b",
+    "citadel_underscore",
+    "-citadel-leading",
+    "citadel-trailing-",
+    ".citadel-dot",
+    "citadel-trailing.",
+    "ci",
+    "citadel-" + "x".repeat(60),
+  ])(
+    "CREATE_NEW refuses the invalid bucket name %s before any S3 call",
+    async (name) => {
+      await expect(
+        adapter.preflight(
+          { bucketName: name },
+          {
+            dataStoreId: "ds-002",
+            orgId: "org-001",
+            provisionMode: "CREATE_NEW",
+          },
+        ),
+      ).rejects.toThrow(ValidationError);
+      expect(mockSend).not.toHaveBeenCalled();
+    },
+  );
 
   it("skips check when bucketName is absent (validated later)", async () => {
     await expect(

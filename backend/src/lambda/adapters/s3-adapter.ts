@@ -6,6 +6,7 @@ import {
   GetBucketTaggingCommand,
   HeadBucketCommand,
   ListObjectsV2Command,
+  type Tag,
   DeleteObjectsCommand,
   DeleteBucketCommand,
 } from "@aws-sdk/client-s3";
@@ -41,6 +42,23 @@ const CITADEL_BUCKET_PREFIX = "citadel-";
  * 3-63 chars, lowercase letters, numbers, hyphens, and periods only.
  */
 const BUCKET_NAME_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/**
+ * Conservative S3 bucket-name rules, applied to the NORMALISED (trimmed,
+ * lowercased) name: 3-63 chars, [a-z0-9.-], no leading or trailing dot or
+ * dash (the pattern's first and last character are alphanumeric), and no
+ * "..". Every spelling that passes names exactly one bucket.
+ */
+function isValidBucketName(name: string): boolean {
+  return BUCKET_NAME_PATTERN.test(name) && !name.includes("..");
+}
+
+/** The one place a bucket name is normalised (trim + lowercase). */
+function normaliseBucketName(raw: unknown): string {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase();
+}
 
 export class S3Adapter implements ConnectorAdapter {
   readonly category: ConnectorCategory = "datastore";
@@ -149,7 +167,7 @@ export class S3Adapter implements ConnectorAdapter {
     // (requiredPolicies, the record the resolver stores) uses the exact
     // name that was actually created instead of re-deriving it from the
     // raw (possibly mixed-case) input.
-    const bucketName = rawBucketName.toLowerCase();
+    const bucketName = normaliseBucketName(rawBucketName);
     config.bucketName = bucketName;
 
     // Citadel-managed buckets must use the platform prefix
@@ -160,7 +178,7 @@ export class S3Adapter implements ConnectorAdapter {
       );
     }
 
-    if (!BUCKET_NAME_PATTERN.test(bucketName)) {
+    if (!isValidBucketName(bucketName)) {
       throw new ProvisioningError(
         `Invalid bucket name "${rawBucketName}": must be 3-63 characters, lowercase letters, numbers, hyphens, and periods only`,
       );
@@ -169,24 +187,17 @@ export class S3Adapter implements ConnectorAdapter {
     const dataStoreId = config.dataStoreId as string | undefined;
     const orgId = config.orgId as string | undefined;
 
+    // Without the datastore and org ids the adapter cannot tell a new bucket
+    // from an existing one it must not touch: refuse before creating anything.
+    if (!dataStoreId || !orgId) {
+      this.emitBucketOwnershipRefused();
+      throw new ProvisioningError("Bucket ownership verification failed");
+    }
+
+    let created = false;
     try {
       await client.send(new CreateBucketCommand({ Bucket: bucketName }));
-
-      // Tag the new bucket with Citadel ownership metadata
-      if (dataStoreId && orgId) {
-        await client.send(
-          new PutBucketTaggingCommand({
-            Bucket: bucketName,
-            Tagging: {
-              TagSet: [
-                { Key: "ManagedBy", Value: "citadel" },
-                { Key: "citadel:dataStoreId", Value: dataStoreId },
-                { Key: "citadel:orgId", Value: orgId },
-              ],
-            },
-          }),
-        );
-      }
+      created = true;
     } catch (error) {
       const err = error as SdkError;
       if (
@@ -200,20 +211,16 @@ export class S3Adapter implements ConnectorAdapter {
           dataStoreId,
           orgId,
         );
-      } else if (
-        err.name === "AccessDenied" ||
-        err.name === "AccessDeniedException"
-      ) {
-        throw new PermissionError(
-          `Permission denied creating bucket ${bucketName}`,
-          err,
-        );
       } else {
-        throw new ProvisioningError(
-          `Failed to create bucket ${bucketName}: ${err.message}`,
-          err,
-        );
+        throw this.mapBucketWriteError(err, bucketName);
       }
+    }
+
+    if (created) {
+      // CreateBucket answering 200 does not prove the bucket is new: in
+      // us-east-1 it also answers 200 for a bucket the account already owns.
+      // Read the tags first and write them only onto a bucket that has none.
+      await this.claimCreatedBucket(client, bucketName, dataStoreId, orgId);
     }
 
     if (config.versioning) {
@@ -247,6 +254,98 @@ export class S3Adapter implements ConnectorAdapter {
     };
   }
 
+  private mapBucketWriteError(err: SdkError, bucketName: string): Error {
+    if (err.name === "AccessDenied" || err.name === "AccessDeniedException") {
+      return new PermissionError(
+        `Permission denied creating bucket ${bucketName}`,
+        err,
+      );
+    }
+    return new ProvisioningError(
+      `Failed to create bucket ${bucketName}: ${err.message}`,
+      err,
+    );
+  }
+
+  /**
+   * Runs after CreateBucket answered 200 (the provisioner credentials hold
+   * s3:GetBucketTagging and s3:PutBucketTagging on this bucket, see
+   * requiredPolicies().provision).
+   *  - NoSuchTagSet / empty TagSet: the bucket is new, tag it.
+   *  - TagSet naming this datastore and org: idempotent re-provision, accept.
+   *  - Any other TagSet, or a failed read: refuse without tagging.
+   */
+  private async claimCreatedBucket(
+    client: S3Client,
+    bucketName: string,
+    dataStoreId: string,
+    orgId: string,
+  ): Promise<void> {
+    let tags: Tag[];
+    try {
+      const tagging = await client.send(
+        new GetBucketTaggingCommand({ Bucket: bucketName }),
+      );
+      tags = tagging?.TagSet ?? [];
+    } catch (error) {
+      const err = error as SdkError;
+      if (err.name !== "NoSuchTagSet") {
+        this.emitBucketOwnershipRefused();
+        throw new ProvisioningError(
+          "Bucket ownership verification failed",
+          err,
+        );
+      }
+      tags = [];
+    }
+
+    if (tags.length > 0) {
+      this.assertTagsOwned(tags, bucketName, dataStoreId, orgId);
+      return;
+    }
+
+    try {
+      await client.send(
+        new PutBucketTaggingCommand({
+          Bucket: bucketName,
+          Tagging: {
+            TagSet: [
+              { Key: "ManagedBy", Value: "citadel" },
+              { Key: "citadel:dataStoreId", Value: dataStoreId },
+              { Key: "citadel:orgId", Value: orgId },
+            ],
+          },
+        }),
+      );
+    } catch (error) {
+      throw this.mapBucketWriteError(error as SdkError, bucketName);
+    }
+  }
+
+  /** Throws the opaque refusal unless the tags name this datastore and org. */
+  private assertTagsOwned(
+    tags: Tag[],
+    bucketName: string,
+    dataStoreId: string,
+    orgId: string,
+  ): void {
+    const hasCitadelDs = tags.some(
+      (t) => t.Key === "citadel:dataStoreId" && t.Value === dataStoreId,
+    );
+    const hasCitadelOrg = tags.some(
+      (t) => t.Key === "citadel:orgId" && t.Value === orgId,
+    );
+    if (!hasCitadelDs || !hasCitadelOrg) {
+      console.warn("Bucket ownership tag mismatch", {
+        bucketName,
+        expectedDataStoreId: dataStoreId,
+        expectedOrgId: orgId,
+      });
+      this.emitBucketOwnershipRefused();
+      throw new ProvisioningError("Bucket ownership verification failed");
+    }
+  }
+
   /**
    * Verifies that an existing bucket was created by Citadel for the given
    * datastore and org. Reads bucket tags via the scoped credential; if the
@@ -268,22 +367,12 @@ export class S3Adapter implements ConnectorAdapter {
       const tagging = await client.send(
         new GetBucketTaggingCommand({ Bucket: bucketName }),
       );
-      const tags = tagging.TagSet || [];
-      const hasCitadelDs = tags.some(
-        (t) => t.Key === "citadel:dataStoreId" && t.Value === dataStoreId,
+      this.assertTagsOwned(
+        tagging.TagSet || [],
+        bucketName,
+        dataStoreId,
+        orgId,
       );
-      const hasCitadelOrg = tags.some(
-        (t) => t.Key === "citadel:orgId" && t.Value === orgId,
-      );
-      if (!hasCitadelDs || !hasCitadelOrg) {
-        console.warn("Bucket ownership tag mismatch", {
-          bucketName,
-          expectedDataStoreId: dataStoreId,
-          expectedOrgId: orgId,
-        });
-        this.emitBucketOwnershipRefused();
-        throw new ProvisioningError("Bucket ownership verification failed");
-      }
     } catch (error) {
       if (error instanceof ProvisioningError) throw error;
       const err = error as SdkError;
@@ -334,8 +423,21 @@ export class S3Adapter implements ConnectorAdapter {
     config: Record<string, unknown>,
     ctx: { dataStoreId: string; orgId: string; provisionMode?: string },
   ): Promise<void> {
-    const bucketName = config.bucketName as string | undefined;
-    if (!bucketName) return; // validated later
+    if (!config.bucketName) return; // validated later
+
+    // Normalise ONCE, before any S3 call, and write the result back so
+    // preflight, requiredPolicies and provision all act on one name. A
+    // mixed-case spelling of an existing bucket otherwise looks up a
+    // different (non-existent) name here and passes.
+    const bucketName = normaliseBucketName(config.bucketName);
+    config.bucketName = bucketName;
+
+    if (ctx.provisionMode === "CREATE_NEW" && !isValidBucketName(bucketName)) {
+      throw new ValidationError(
+        "Invalid bucket name: must be 3-63 characters, lowercase letters, numbers, hyphens, and periods only, " +
+          "with no leading or trailing period or hyphen and no consecutive periods",
+      );
+    }
 
     // Platform client — NO scoped credentials, uses the Lambda execution role
     const client = this.platformS3Client();
