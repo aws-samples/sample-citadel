@@ -37,6 +37,13 @@ or agent needs and refuses the rest:
   ``__init__``, ``__name__`` and ``__doc__``. Frame, code and generator
   internals (``gi_frame``, ``f_globals``, ``co_code``, ...) and module pivots
   (``typing.sys``, ``logging.os``) are refused by name.
+* Annotations: no string constant inside an annotation (argument, return,
+  annotated assignment, nested subscript), because ``typing.get_type_hints``
+  and the strands ``@tool`` decorator evaluate it; ``typing.Literal[...]``
+  arguments and ``typing.Annotated[...]`` metadata are exempt. The typing
+  helpers that evaluate strings (``get_type_hints``, ``ForwardRef``,
+  ``_eval_type``, ``evaluate_forward_ref``) are refused. ``from __future__
+  import annotations`` is accepted: its annotations stay real AST nodes.
 * Encoded payloads: no base64/hex/zlib decoding calls, no
   ``codecs``/``zlib``/``binascii`` imports, and no long base64 literal that
   decodes to source code.
@@ -153,6 +160,32 @@ _DENIED_MODULE_PREFIXES = (
     "strands_tools.shell",
     "strands_tools.python_repl",
     "strands_tools.use_computer",
+    # CIT-629 (Continuum 01a2484c4c86). botocore.credentials has
+    # ProcessProvider (Popen of a credential_process) and botocore.session
+    # builds a session that reads the shared config; strands.tools.loader
+    # imports a file by path and strands.tools.registry loads tools through
+    # it. boto3.session stays allowed.
+    "botocore.credentials",
+    "botocore.session",
+    "strands.tools.loader",
+    "strands.tools.registry",
+    # Audit of the installed botocore and strands (CIT-629): the remaining
+    # submodules that spawn a process, execute code or import by path.
+    "botocore.plugin",  # importlib.import_module of a config-named module
+    "botocore.vendored",  # six.exec_ runs a code string
+    "strands.tools.watcher",  # loads tool files from a directory via the loader
+    "strands.sandbox",  # local shell, docker and ssh process execution
+    "strands.vended_tools.shell",
+    "strands.vended_tools.python_repl",
+    "strands.vended_tools._bash",
+    "strands.experimental.agent_config",  # loads tools by file path or module name
+)
+
+# Typing helpers that evaluate a string as Python source (``eval``), directly
+# or through ``typing.get_type_hints``, which the strands ``@tool`` decorator
+# also calls on the decorated function at import time.
+_TYPING_EVAL_NAMES = frozenset(
+    {"get_type_hints", "ForwardRef", "_eval_type", "evaluate_forward_ref"}
 )
 
 # Names that are submodules of an exact-only allowed module and must not be
@@ -660,6 +693,11 @@ def _check_import_from(node: ast.ImportFrom) -> None:
                 f"forbidden import: from {module!r} import {name!r} "
                 "(reaches another module or interpreter facility)"
             )
+        if name in _TYPING_EVAL_NAMES:
+            raise GeneratedCodeRejected(
+                f"forbidden import: from {module!r} import {name!r} "
+                "(evaluates a string as code)"
+            )
         if name in _DECODER_NAMES:
             raise GeneratedCodeRejected(
                 f"forbidden import: from {module!r} import {name!r} "
@@ -705,7 +743,32 @@ def _literal_attr_problem(name: str) -> str:
         return "payload decoder"
     if name in _FORBIDDEN_CALL_NAMES:
         return "dynamic code or import"
+    if name in _TYPING_EVAL_NAMES:
+        return "evaluates a string as code"
     return ""
+
+
+_TYPING_SPECIAL = frozenset({"typing.Literal", "typing.Annotated"})
+
+
+def _rebound_names(tree: ast.AST) -> frozenset:
+    """Names the source assigns, defines or takes as a parameter.
+
+    ``Literal`` only counts as ``typing.Literal`` while nothing rebinds it.
+    """
+    names: set = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            names.add(node.name)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+    return frozenset(names)
 
 
 class _Checker(ast.NodeVisitor):
@@ -714,6 +777,7 @@ class _Checker(ast.NodeVisitor):
         self._os_aliases = frozenset(
             bound for bound, module in self._aliases.items() if module == "os"
         )
+        self._rebound = _rebound_names(tree)
 
     # -- binding sites: a denied builtin may not be shadowed or aliased -----
 
@@ -723,11 +787,70 @@ class _Checker(ast.NodeVisitor):
 
     def visit_arg(self, node: ast.arg) -> None:
         self._check_binding(node.arg, "parameter")
+        if node.annotation is not None:
+            self._scan_annotation(node.annotation)
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._check_binding(node.name, "function")
+        if node.returns is not None:
+            self._scan_annotation(node.returns)
         self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self._scan_annotation(node.annotation)
+        self.generic_visit(node)
+
+    # -- annotations (CIT-629) ----------------------------------------------
+    #
+    # ``typing.get_type_hints`` (which the strands ``@tool`` decorator calls
+    # on the decorated function at import time) evaluates a string annotation
+    # with ``eval``. A string constant inside an annotation is therefore code,
+    # so it is refused. The only strings that are data are the arguments of
+    # ``typing.Literal[...]`` and the metadata (every argument after the first)
+    # of ``typing.Annotated[...]``.
+
+    def _typing_special(self, node: ast.expr) -> str:
+        """Return ``Literal`` or ``Annotated`` when *node* is that typing name."""
+        if isinstance(node, ast.Name):
+            if node.id in self._rebound:
+                return ""
+            target = self._aliases.get(node.id, "")
+            return target.split(".", 1)[1] if target in _TYPING_SPECIAL else ""
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id not in self._rebound
+            and self._aliases.get(node.value.id) == "typing"
+            and node.attr in ("Literal", "Annotated")
+        ):
+            return node.attr
+        return ""
+
+    def _scan_annotation(self, node: ast.AST) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            raise GeneratedCodeRejected(
+                "forbidden annotation: a string annotation is evaluated as code "
+                "(use a real type expression; strings are allowed only inside "
+                "typing.Literal[...] and typing.Annotated[...] metadata)"
+            )
+        if isinstance(node, ast.JoinedStr):
+            raise GeneratedCodeRejected(
+                "forbidden annotation: an f-string annotation is evaluated as code"
+            )
+        if isinstance(node, ast.Subscript):
+            kind = self._typing_special(node.value)
+            if kind == "Literal":
+                return
+            if kind == "Annotated":
+                members = node.slice
+                if isinstance(members, ast.Tuple) and members.elts:
+                    self._scan_annotation(members.elts[0])
+                else:
+                    self._scan_annotation(members)
+                return
+        for child in ast.iter_child_nodes(node):
+            self._scan_annotation(child)
 
     visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
 
@@ -771,6 +894,16 @@ class _Checker(ast.NodeVisitor):
 
     # -- attributes --------------------------------------------------------
 
+    def _dotted(self, node: ast.expr) -> str:
+        """Dotted module path of ``name.a.b`` when ``name`` is an import alias."""
+        parts: list = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name) or node.id not in self._aliases:
+            return ""
+        return ".".join([self._aliases[node.id], *reversed(parts)])
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
         attr = node.attr
         base = node.value
@@ -783,6 +916,16 @@ class _Checker(ast.NodeVisitor):
             return
         if attr in _FORBIDDEN_ATTR_NAMES:
             raise GeneratedCodeRejected(f"forbidden attribute access: *.{attr}")
+        if attr in _TYPING_EVAL_NAMES:
+            raise GeneratedCodeRejected(
+                f"forbidden attribute access: *.{attr} (evaluates a string as code)"
+            )
+        dotted = self._dotted(node)
+        if dotted and _module_denied_by_prefix(dotted):
+            raise GeneratedCodeRejected(
+                f"forbidden attribute access: {dotted} "
+                "(module on the denied list; reached without an import)"
+            )
         if _is_dunder(attr) and attr not in _ALLOWED_DUNDER_NAMES:
             raise GeneratedCodeRejected(f"forbidden attribute access: *.{attr}")
         if attr in _FORBIDDEN_CALL_NAMES and not (
