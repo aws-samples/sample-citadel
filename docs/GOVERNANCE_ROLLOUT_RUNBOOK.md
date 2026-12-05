@@ -112,7 +112,8 @@ production or `strict` → `shadow` without complaint), no `effective_at` stamp,
 audit event and no refresher. A `shadow` or `strict` written this way over an
 `__EMPTY__` cutoff grandfathers nobody until `effective_at` is stamped: both
 runtimes carry the decision reason `cutoff_missing`, `strict` blocks and
-`shadow` records would-block, and `GovernanceModeUnresolved` fires with
+`shadow` records would-block in the Python gates (the TypeScript project phase
+gates C3, C7 and C10 reject in every mode), and `GovernanceModeUnresolved` fires with
 `Reason=cutoff_missing`. **Out-of-band flips: always stamp `effective_at`.**
 `setGovernanceMode` does it for you; after a CLI flip run
 
@@ -432,7 +433,7 @@ Notes on the table:
    aws ssm get-parameter --name /citadel/governance/effective_at/<env> --query Parameter.Value --output text # an ISO timestamp, not __EMPTY__
    ```
 
-   `__EMPTY__` means nothing is grandfathered in `shadow` or `strict` (`GovernanceModeUnresolved` fires with `Reason=cutoff_missing`, see [RUNBOOKS.md](RUNBOOKS.md#governance-cutoff-missing)): `strict` would block every project and every agent without a release, and `shadow` records them all as would-block, which buries the soak signal. Find out why the trigger did not run, and stamp the cutoff, before going further.
+   `__EMPTY__` means nothing is grandfathered in `shadow` or `strict` (`GovernanceModeUnresolved` fires with `Reason=cutoff_missing`, see [RUNBOOKS.md](RUNBOOKS.md#governance-cutoff-missing)): `strict` would block every project and every agent without a release. Under `shadow` the Python gates (release gate, record-approval) record would-block only, which buries the soak signal, but the TypeScript project phase gates C3, C7 and C10 (`backend/src/lambda/project-resolver.ts`: `checkC3Assessment`, `checkC7Adr`, `checkC10Spec`) are not mode-aware and reject a non-grandfathered project in every mode. Stamp `effective_at` BEFORE moving `enforce` to `shadow` or `strict`. Making C3/C7/C10 mode-aware is tracked as a separate backlog story. Find out why the trigger did not run, and stamp the cutoff, before going further.
 3. **Confirm the gate is evaluating.** `ApprovalDispatchEvaluated` and, when the release gate is wired, `ReleaseDispatchEvaluated` must be non-zero within the first day of real traffic. Zero means the gate is not being reached.
 4. **Confirm nothing is unresolved.** `GovernanceModeUnresolved` and `GovernancePolicyInvalid` stay at zero. A non-zero `GovernancePolicyInvalid` means a policy row is unusable and `strict` would refuse or drop it; fix it first ([citadel-governance-policy-invalid](RUNBOOKS.md#citadel-governance-policy-invalid)).
 5. **Soak.** Run at least 7 days in `shadow` (longer needs no sign-off, shorter needs a tech-lead sign-off in the change ticket). Read the would-block counters every day: `ApprovalDispatchWouldBlock`, `ReleaseDispatchWouldBlock` (when wired), `ApprovalPolicyWouldBlock` and `TagPolicyWouldBlock`. Each non-zero day is a request `strict` would have refused. Find the caller, then fix the data or the policy, or accept the refusal. The soak restarts after any fix that changes what would be blocked.

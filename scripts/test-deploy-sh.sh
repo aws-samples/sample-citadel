@@ -2050,6 +2050,191 @@ else
 fi
 
 ########################################
+# G27: shadow or strict without a grandfathering cutoff, read-only
+########################################
+# warn_if_cutoff_missing reads the enforce mode and, when it is shadow or
+# strict, the effective_at cutoff. It reuses the modes fake aws (keyed on the
+# parameter name) and warns only when the cutoff is absent or __EMPTY__.
+run_cutoff_check() {
+  local env_name="$1"; shift
+  ( export ENVIRONMENT="$env_name"
+    for kv in "$@"; do export "$kv"; done
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" warn_if_cutoff_missing 2>&1 ) | strip_ansi
+  return "${PIPESTATUS[0]}"
+}
+
+CF_ENFORCE="/citadel/governance/enforce/prod"
+CF_CUTOFF="/citadel/governance/effective_at/prod"
+
+section "cutoff: strict + __EMPTY__ -> warning naming the parameter, the C3/C7/C10 effect and both stamping commands"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=strict $CF_CUTOFF=__EMPTY__"
+unset FAKE_MS_DENIED FAKE_MS_ABSENT
+rm -f "$TMP_DIR/put-called"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ]; then
+  pass "a missing cutoff does not fail the deploy (rc=0)"
+else
+  fail "expected rc=0; rc=$cf_rc"
+fi
+if echo "$cf_out" | grep -qF "$CF_CUTOFF" && echo "$cf_out" | grep -q "not grandfathered\|no project is grandfathered" \
+  && echo "$cf_out" | grep -q "C3, C7 and C10 reject a non-grandfathered project in every mode"; then
+  pass "warning names the parameter, says nothing is grandfathered and that C3/C7/C10 reject in every mode"
+else
+  fail "warning incomplete: $cf_out"
+fi
+if echo "$cf_out" | grep -q "setGovernanceMode" \
+  && echo "$cf_out" | grep -qF "aws ssm put-parameter --name $CF_CUTOFF --type String --value <ISO timestamp" \
+  && echo "$cf_out" | grep -q -- "--overwrite"; then
+  pass "warning prints the setGovernanceMode route and the exact aws ssm put-parameter command"
+else
+  fail "stamping commands missing: $cf_out"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "cutoff: shadow + __EMPTY__ and shadow + absent both warn"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=shadow $CF_CUTOFF=__EMPTY__"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && echo "$cf_out" | grep -q "enforce is 'shadow'" && echo "$cf_out" | grep -qF "$CF_CUTOFF"; then
+  pass "shadow + __EMPTY__ warns and names the mode"
+else
+  fail "expected a shadow warning; rc=$cf_rc output=$cf_out"
+fi
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=shadow"
+export FAKE_MS_ABSENT="$CF_CUTOFF"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && echo "$cf_out" | grep -q "absent or __EMPTY__" && echo "$cf_out" | grep -qF "$CF_CUTOFF"; then
+  pass "shadow + absent cutoff warns"
+else
+  fail "expected an absent-cutoff warning; rc=$cf_rc output=$cf_out"
+fi
+unset FAKE_MS_ABSENT
+
+section "cutoff: strict + an ISO timestamp -> silent"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=strict $CF_CUTOFF=2026-01-01T00:00:00Z"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && ! echo "$cf_out" | grep -qi "grandfathered\|could not verify\|put-parameter\|__EMPTY__"; then
+  pass "a stamped cutoff prints no warning"
+else
+  fail "expected no warning; rc=$cf_rc output=$cf_out"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called"
+else
+  fail "put-parameter was called by the check"
+fi
+
+section "cutoff: permissive + __EMPTY__ -> silent, the cutoff is not even read"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=permissive $CF_CUTOFF=__EMPTY__"
+: > "$TMP_DIR/aws-call-log"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && ! echo "$cf_out" | grep -qi "grandfathered\|could not verify\|put-parameter\|__EMPTY__"; then
+  pass "permissive with no cutoff prints no warning"
+else
+  fail "expected no warning; rc=$cf_rc output=$cf_out"
+fi
+if ! grep -q "$CF_CUTOFF" "$TMP_DIR/aws-call-log"; then
+  pass "permissive: the cutoff parameter is not read"
+else
+  fail "permissive read the cutoff; calls: $(cat "$TMP_DIR/aws-call-log")"
+fi
+
+section "cutoff: AccessDenied on either parameter -> could not verify, no put, rc=0"
+make_modes_fake_aws
+export FAKE_MS_DENIED="$CF_ENFORCE"
+unset FAKE_MS_VALUES FAKE_MS_ABSENT
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && echo "$cf_out" | grep -qi "could not verify" && echo "$cf_out" | grep -qF "$CF_ENFORCE" && ! echo "$cf_out" | grep -q "put-parameter"; then
+  pass "enforce unreadable: could-not-verify warning, no put command, rc=0"
+else
+  fail "expected a cannot-verify warning; rc=$cf_rc output=$cf_out"
+fi
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=strict"
+export FAKE_MS_DENIED="$CF_CUTOFF"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && echo "$cf_out" | grep -qi "could not verify" && echo "$cf_out" | grep -qF "$CF_CUTOFF" \
+  && ! echo "$cf_out" | grep -q "put-parameter" && ! echo "$cf_out" | grep -q "no project is grandfathered"; then
+  pass "cutoff unreadable: could-not-verify warning, not reported as missing, rc=0"
+else
+  fail "expected a cannot-verify warning for the cutoff; rc=$cf_rc output=$cf_out"
+fi
+if [ ! -f "$TMP_DIR/put-called" ]; then
+  pass "put-parameter never called on AccessDenied"
+else
+  fail "put-parameter was called on AccessDenied"
+fi
+unset FAKE_MS_DENIED FAKE_MS_VALUES
+
+section "cutoff: absent enforce parameter -> silent (the missing-parameter check reports it)"
+make_modes_fake_aws
+export FAKE_MS_ABSENT="$CF_ENFORCE"
+set +e
+cf_out=$(run_cutoff_check prod); cf_rc=$?
+set -e 2>/dev/null || true
+if [ $cf_rc -eq 0 ] && ! echo "$cf_out" | grep -qi "grandfathered\|could not verify\|put-parameter"; then
+  pass "absent enforce parameter prints no cutoff warning"
+else
+  fail "expected silence; rc=$cf_rc output=$cf_out"
+fi
+unset FAKE_MS_ABSENT
+
+section "cutoff: --profile and --region are carried into both reads"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$CF_ENFORCE=strict $CF_CUTOFF=__EMPTY__"
+set +e
+cf_out=$(run_cutoff_check prod AWS_PROFILE=citadel-test); cf_rc=$?
+set -e 2>/dev/null || true
+if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 2 ] && [ "$(grep -c -- "--region us-east-1" "$TMP_DIR/aws-call-log")" -eq 2 ] \
+  && echo "$cf_out" | grep -qF -- "--profile citadel-test"; then
+  pass "profile and region used for both reads and echoed in the stamping command"
+else
+  fail "profile/region not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null) output=$cf_out"
+fi
+unset FAKE_MS_VALUES
+
+section "cutoff: structural pin, the function never writes and is called right after the governance mode check"
+cf_body=$(awk '/^warn_if_cutoff_missing\(\) \{/{f=1} f{print} f && /^}/{exit}' "$DEPLOY_SH")
+if [ -n "$cf_body" ] && ! echo "$cf_body" | grep -v '^ *#' | grep -v 'warn "' | grep -q "put-parameter\|put_parameter\|delete-parameter"; then
+  pass "function body issues no put-parameter or delete-parameter (only printed in a warning)"
+else
+  fail "function body missing or writes a parameter"
+fi
+if echo "$cf_body" | grep -q "get-parameter" && echo "$cf_body" | grep -q "^  return 0$"; then
+  pass "function reads with get-parameter and ends with return 0"
+else
+  fail "function does not read with get-parameter or does not return 0"
+fi
+cf_call_line=$(grep -n '^  warn_if_cutoff_missing$' "$DEPLOY_SH" | cut -d: -f1)
+if [ -n "$cf_call_line" ] && [ -n "$gm_call_line" ] && [ "$cf_call_line" -eq "$((gm_call_line + 1))" ]; then
+  pass "call (line $cf_call_line) directly follows warn_if_governance_mode_parameters_missing (line $gm_call_line) in the all|backend guard"
+else
+  fail "cutoff check not placed right after the governance mode check; governance=$gm_call_line call=$cf_call_line"
+fi
+
+########################################
 # CIT-561: post-deploy smoke
 ########################################
 # Fakes: `aws cloudformation describe-stacks` answers the three backend stack
