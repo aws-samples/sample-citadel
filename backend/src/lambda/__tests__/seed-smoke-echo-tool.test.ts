@@ -175,7 +175,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "PENDING_APPROVAL",
     });
 
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
 
     expect(mockRegistryCreateResource).toHaveBeenCalledTimes(1);
     expect(mockRegistrySubmitForApproval).toHaveBeenCalledWith("rec-prod");
@@ -184,21 +184,20 @@ describe("seed-smoke-echo-tool", () => {
   // --- Smoke-disabled exclusion --------------------------------------------
   it("skips when SMOKE_FIXTURES_ENABLED is not true", async () => {
     delete process.env.SMOKE_FIXTURES_ENABLED;
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
   });
 
   // --- Delete no-op --------------------------------------------------------
   it("is a no-op on Delete", async () => {
-    await handler(makeEvent("Delete"), mockContext, jest.fn());
+    await handler(makeEvent("Delete"), mockContext);
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
   });
 
   // --- Missing function ARN -------------------------------------------------
   it("fails when SMOKE_ECHO_FUNCTION_ARN is not set", async () => {
     delete process.env.SMOKE_ECHO_FUNCTION_ARN;
-    const sendResponseSpy = jest.fn();
-    await handler(makeEvent(), mockContext, sendResponseSpy);
+    await handler(makeEvent(), mockContext);
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
     // https.request mock resolves regardless of status; assert via console
     // error path indirectly by confirming no registry call occurred and the
@@ -227,7 +226,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "APPROVED",
     });
 
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
 
     // Registry create + submit
     expect(mockRegistryCreateResource).toHaveBeenCalledTimes(1);
@@ -274,7 +273,7 @@ describe("seed-smoke-echo-tool", () => {
       customDescriptorContent: ownMetadata(),
     });
 
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
 
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
     expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
@@ -295,7 +294,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "APPROVED",
     });
 
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
 
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
     expect(mockRegistrySubmitForApproval).toHaveBeenCalledWith("rec-draft");
@@ -314,7 +313,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: foreignMetadata(),
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistryCreateResource).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -334,7 +333,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: foreignMetadata(),
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -352,7 +351,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: "{not json",
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -366,7 +365,7 @@ describe("seed-smoke-echo-tool", () => {
       ]);
       mockRegistryGetResource.mockRejectedValueOnce(new Error("type mismatch"));
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistryCreateResource).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -383,7 +382,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: foreignMetadata(),
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistryCreateResource).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -409,7 +408,7 @@ describe("seed-smoke-echo-tool", () => {
         status: "APPROVED",
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistryCreateResource).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).toHaveBeenCalledTimes(1);
@@ -436,7 +435,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: ownMetadata(),
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
       expect(mockRegistryCreateResource).not.toHaveBeenCalled();
@@ -466,7 +465,7 @@ describe("seed-smoke-echo-tool", () => {
         status: "PENDING_APPROVAL",
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       const lines = log.mock.calls
         .flat()
@@ -493,7 +492,7 @@ describe("seed-smoke-echo-tool", () => {
         status: "APPROVED",
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(
         log.mock.calls
@@ -517,7 +516,7 @@ describe("seed-smoke-echo-tool", () => {
         customDescriptorContent: ownMetadata(),
       });
 
-      await handler(makeEvent(), mockContext, jest.fn());
+      await handler(makeEvent(), mockContext);
 
       expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
       expect(mockRegistryUpdateResource).not.toHaveBeenCalled();
@@ -546,7 +545,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "APPROVED",
     });
 
-    await handler(makeEvent("Update"), mockContext, jest.fn());
+    await handler(makeEvent("Update"), mockContext);
 
     expect(mockRegistryCreateResource).toHaveBeenCalledTimes(1);
   });
@@ -575,7 +574,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "APPROVED",
     });
 
-    const handlerPromise = handler(makeEvent(), mockContext, jest.fn());
+    const handlerPromise = handler(makeEvent(), mockContext);
     await jest.advanceTimersByTimeAsync(120_000);
     await handlerPromise;
 
@@ -600,7 +599,7 @@ describe("seed-smoke-echo-tool", () => {
       status: "CREATING",
     });
 
-    const handlerPromise = handler(makeEvent(), mockContext, jest.fn());
+    const handlerPromise = handler(makeEvent(), mockContext);
     await jest.advanceTimersByTimeAsync(120_000);
     await handlerPromise;
 
@@ -621,7 +620,7 @@ describe("seed-smoke-echo-tool", () => {
       customDescriptorContent: ownMetadata(),
     });
 
-    await handler(makeEvent(), mockContext, jest.fn());
+    await handler(makeEvent(), mockContext);
 
     expect(mockRegistryCreateResource).not.toHaveBeenCalled();
     expect(mockRegistrySubmitForApproval).not.toHaveBeenCalled();
