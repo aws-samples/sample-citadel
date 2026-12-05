@@ -9,9 +9,9 @@
  * quality gate in the org evaluates against — a platform-wide
  * governance-policy decision, deliberately stricter than any release:*
  * permission). Asserted structurally:
- *  - each op's function body calls requireAdmin;
- *  - requireAdmin itself checks `roles.includes("admin")` and throws;
- *  - setPromotionPolicy's requireAdmin precedes its DynamoDB write (bite:
+ *  - each op's function body calls requireAdminOrOrgAdmin;
+ *  - requireAdminOrOrgAdmin itself checks `roles.includes("admin")` and throws;
+ *  - setPromotionPolicy's requireAdminOrOrgAdmin precedes its DynamoDB write (bite:
  *    source-position ordering vs docClient.send);
  *  - the persisted config's `updatedBy:` is the server-derived
  *    authContext.userId, never caller input.
@@ -43,11 +43,11 @@ const HANDLER_PATH = path.join(__dirname, "..", "promotion-policy-resolver.ts");
 const GATED_OPS: Record<string, { fn: string; gate: string }> = {
   setPromotionPolicy: {
     fn: "setPromotionPolicy",
-    gate: "admin-only write (requireAdmin)",
+    gate: "admin-only write (requireAdminOrOrgAdmin)",
   },
   getPromotionPolicy: {
     fn: "getPromotionPolicy",
-    gate: "admin-only read (requireAdmin)",
+    gate: "admin-only read (requireAdminOrOrgAdmin)",
   },
 };
 
@@ -112,16 +112,18 @@ describe("promotion-policy-resolver — dispatch enumeration completeness", () =
         ).toBe(true);
       });
 
-      test(`${meta.fn}'s body calls requireAdmin`, () => {
+      test(`${meta.fn}'s body calls requireAdminOrOrgAdmin`, () => {
         const body = functionBody(findTopLevelFunction(sf, meta.fn));
         const calls = collectCalls(body, sf);
-        expect(calls.some((c) => c.callee === "requireAdmin")).toBe(true);
+        expect(calls.some((c) => c.callee === "requireAdminOrOrgAdmin")).toBe(
+          true,
+        );
       });
     },
   );
 
-  test("requireAdmin checks roles.includes('admin') and throws otherwise (the gate has teeth)", () => {
-    const fn = findTopLevelFunction(sf, "requireAdmin");
+  test("requireAdminOrOrgAdmin checks roles.includes('admin') and throws otherwise (the gate has teeth)", () => {
+    const fn = findTopLevelFunction(sf, "requireAdminOrOrgAdmin");
     const body = functionBody(fn);
     // roles?.includes("admin") is a PropertyAccess chain on `roles`, so
     // collectCalls can't name it via a simple identifier receiver — assert
@@ -143,10 +145,10 @@ describe("promotion-policy-resolver — dispatch enumeration completeness", () =
     expect(containsThrow(body)).toBe(true);
   });
 
-  test("setPromotionPolicy's requireAdmin precedes its DynamoDB write (bite: ordering)", () => {
+  test("setPromotionPolicy's requireAdminOrOrgAdmin precedes its DynamoDB write (bite: ordering)", () => {
     const fn = findTopLevelFunction(sf, "setPromotionPolicy");
     const calls = collectCalls(functionBody(fn), sf);
-    const gates = calls.filter((c) => c.callee === "requireAdmin");
+    const gates = calls.filter((c) => c.callee === "requireAdminOrOrgAdmin");
     const sends = calls.filter((c) => c.callee === "docClient.send");
     expect(gates.length).toBeGreaterThanOrEqual(1);
     expect(sends.length).toBeGreaterThanOrEqual(1);

@@ -33,7 +33,10 @@ import {
   type TagPolicy,
   type TagPolicyRule,
 } from "../utils/tag-policy";
-import { extractUserIdFromEvent } from "../utils/auth";
+import {
+  assertCallerMayAdministerOrg,
+  extractUserIdFromEvent,
+} from "../utils/auth";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { assertLiveAuthority } from "../utils/live-authz";
 import {
@@ -162,6 +165,24 @@ function requireAdmin(authContext: AuthContext, action: string): void {
   }
 }
 
+// Platform admin OR organisation administrator (CIT-567 slice 2), for the
+// own-organisation settings an org-admin may change (today: updateTagPolicy).
+// This is only the role gate. The organisation confinement is
+// `assertCallerMayAdministerOrg(event, <the target org's NAME>)`, which the
+// delegate runs BEFORE its first write; a platform admin passes it, an
+// org-admin passes only for the organisation named by their own claim.
+function requireAdminOrOrgAdmin(
+  authContext: AuthContext,
+  action: string,
+): void {
+  if (
+    !authContext.roles?.includes("admin") &&
+    !authContext.roles?.includes("org-admin")
+  ) {
+    throw new Error(`UnauthorizedError: admin role required to ${action}`);
+  }
+}
+
 // Every admin-gated case in the dispatch switch below runs
 // `await assertLiveAuthority(event)` straight after requireAdmin (CIT-463).
 // requireAdmin reads the role from the token's claims, which outlive a
@@ -250,7 +271,7 @@ export const handler = async (
       }
       case "updateTagPolicy": {
         const authContext = authContextFromEvent(event);
-        requireAdmin(authContext, "update tag policy");
+        requireAdminOrOrgAdmin(authContext, "update tag policy");
         await assertLiveAuthority(event);
         return await updateTagPolicy(
           args.input as unknown as UpdateTagPolicyInput,
@@ -908,6 +929,10 @@ async function updateTagPolicy(
   // The policy is keyed by org NAME (the tenancy key tag-policy-check.ts
   // reads with), so map the UUID the caller supplied to the name first.
   const orgName = await resolveOrgName(input.orgId);
+  // CIT-567 slice 2: an org-admin may write only their own organisation's
+  // policy. Checked before the existence error so a foreign or unknown id is
+  // indistinguishable to them, and before the first write.
+  await assertCallerMayAdministerOrg(event, orgName);
   if (!orgName) {
     throw new Error(
       `ValidationError: organization ${input.orgId} does not exist`,
