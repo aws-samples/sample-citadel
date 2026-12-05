@@ -203,6 +203,8 @@ The platform supports three categories of integrations:
 | AgentCore | AWS_LAMBDA, AWS_SMITHY, MCP_SERVER | Dynamic (runtime discovery) |
 | External | Custom API endpoints | Manual configuration |
 
+The GraphQL `IntegrationType` enum lists exactly the ten SaaS and AgentCore types above. SharePoint, Salesforce and GitHub are not integration types; reach SharePoint through MICROSOFT. A test keeps the enum and the connector registry in step. Before deploying the change that removed them, run `npm run integrations:scan-types` (see [INTEGRATION_SETUP.md](INTEGRATION_SETUP.md#pre-deploy-check-rows-with-a-removed-type)).
+
 ### Operations Registry
 
 A static backend registry maps data store types and integration types to operation descriptors. Each operation has an ID, name, description, method, and parameter list. The registry is used by:

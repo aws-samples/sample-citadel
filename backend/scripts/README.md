@@ -257,6 +257,29 @@ finding. Organisation values are never printed. Classes: `ok`, `cross-org`,
 `unresolved`, `app-org-unknown`. The exit code is 1 only when a registry read
 failed; findings alone exit 0.
 
+## scan-integration-types
+
+Read-only scan (CIT-574). There is no `--apply`, and the script imports no
+write command. It lists integrations-table rows whose `integrationType` is not a
+key of `BACKEND_CONNECTOR_REGISTRY`: the rows of the removed `SHAREPOINT`,
+`SALESFORCE` and `GITHUB` types, and rows with no type. Run it before deploying
+the schema change that removed those enum values.
+
+```bash
+npm run integrations:scan-types -- --env <env> --region <region>
+npm run integrations:scan-types -- --table <table-name> --region <region>
+```
+
+Flags: `--env` or `--table` (one is required), `--region` (see Region
+requirement). Without `--table` the table name comes from the
+`citadel-backend-<env>` stack output whose key contains `IntegrationsTable`,
+else the fixed name `citadel-integrations-<env>`. Permissions:
+`dynamodb:Scan` on the table and `cloudformation:DescribeStacks` on the stack.
+
+Output is one `[FINDING] integrationId=... type=... organisation=...` line per
+row and a count by type; credentials, configuration and secret ARNs are never
+printed. Exit code 1 when any row has an unknown type, else 0.
+
 ## resync-datastore-roles
 
 Re-issues the scoped IAM inline policy for each S3 datastore's `citadel-ds-{id}` role **and** backfills Citadel ownership tags on the S3 buckets. After the S3 adapter's `requiredPolicies` was tightened to scope `DeleteBucket`/`DeleteObject` to the specific bucket ARN (instead of `*`), existing roles still carry the old wildcard grants. Additionally, the new tag-based adoption guard requires `citadel:dataStoreId` + `citadel:orgId` tags on every bucket — existing buckets created before the guard have none.

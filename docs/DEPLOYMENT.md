@@ -155,6 +155,12 @@ export AWS_PROFILE="your-profile-name"
 
 Or use the `--profile` flag with deployment commands.
 
+## Before you deploy
+
+Run these read-only checks first. Each exits non-zero when it finds something to resolve.
+
+- **Integration rows with a removed type.** The GraphQL `IntegrationType` enum no longer lists `SHAREPOINT`, `SALESFORCE` or `GITHUB` (they never had a connector). A stored row of one of those types cannot be returned once the schema is deployed. Run `cd backend && npm run integrations:scan-types -- --env <env> --region <region>` and resolve every `[FINDING]` before deploying. See [Pre-deploy check](INTEGRATION_SETUP.md#pre-deploy-check-rows-with-a-removed-type).
+
 ## Deployment Steps
 
 ### Step 1: First Deployment

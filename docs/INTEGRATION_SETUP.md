@@ -30,7 +30,22 @@ Ten integration types are supported. Each has a connector spec in `BACKEND_CONNE
 | SaaS (7) | Confluence, Jira, ServiceNow, Slack, Microsoft, Zendesk, PagerDuty | API key (Confluence, Jira, Zendesk), basic auth (ServiceNow), OAuth 2.0 (Slack, Microsoft), bearer token (PagerDuty) |
 | AgentCore (3) | AWS Lambda, AWS Services (Smithy), MCP Server | IAM role (Lambda, Smithy), configurable (MCP Server) |
 
-**Not supported:** the GraphQL `IntegrationType` enum (`backend/src/schema/schema.graphql`) also lists `SHAREPOINT`, `SALESFORCE` and `GITHUB`. None of them has a connector spec, so `createIntegration` rejects them with `Unknown connector type`, and they are not partially implemented. To reach SharePoint files and sites, use the [Microsoft](#microsoft) connector (Graph API). `scripts/verify-doc-claims.js` fails when this document, the README or another doc states a count that differs from `BACKEND_CONNECTOR_REGISTRY`.
+**Not supported:** SharePoint, Salesforce and GitHub. They were once listed in the GraphQL `IntegrationType` enum without a connector spec, and `createIntegration` rejected them with `Unknown connector type`. They are no longer in the enum, so AppSync rejects them at the API layer. To reach SharePoint files and sites, use the [Microsoft](#microsoft) connector (Graph API). `backend/src/utils/__tests__/connector-registry.test.ts` fails when the enum and `BACKEND_CONNECTOR_REGISTRY` list different types, and `scripts/verify-doc-claims.js` fails when this document, the README or another doc states a count that differs from the registry.
+
+### Pre-deploy check: rows with a removed type
+
+A row stored with one of the removed types can no longer be returned by the API, because its `integrationType` is no longer a valid enum value. Before you deploy the change that removed them, scan the integrations table:
+
+```bash
+cd backend
+npm run integrations:scan-types -- --env <env> --region <region>
+# or name the table yourself
+npm run integrations:scan-types -- --table <table-name> --region <region>
+```
+
+The scan is read-only (it has no `--apply`). It prints one `[FINDING] integrationId=... type=... organisation=...` line for every row whose type is not a connector-registry key, then a count by type, and exits 1 when any exist. It prints no credentials, configuration or secret ARN. Needs `dynamodb:Scan` on the table and `cloudformation:DescribeStacks` on `citadel-backend-<env>` (not needed with `--table`). Without `--table` it takes the table from the stack output whose key contains `IntegrationsTable`, and falls back to `citadel-integrations-<env>` when the stack has none.
+
+Exit 0 means the deploy is safe for integrations. On exit 1, decide per row (delete it, or recreate it as a supported type) before deploying. See [backend/scripts/README.md](../backend/scripts/README.md#scan-integration-types).
 
 ---
 
