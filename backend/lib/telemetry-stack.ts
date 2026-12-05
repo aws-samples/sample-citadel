@@ -27,6 +27,7 @@ import {
   METRIC_NODE_DURATION_MS,
   METRIC_NODE_FAILURE,
   METRIC_NODE_QUEUE_WAIT_MS,
+  METRIC_PROVISIONER_SWEEP_ERRORS,
   DIMENSION_WORKFLOW_ID,
   DIMENSION_AGENT_ID,
 } from "../src/utils/metrics-constants";
@@ -592,6 +593,96 @@ export class TelemetryStack extends cdk.Stack {
     costReconcilerScheduleRule.addTarget(
       new targets.LambdaFunction(this.costLedgerReconcilerFunction),
     );
+
+    // --- Provisioner role orphan sweeper (CIT-602) ---------------------------
+    // createDataStore mints a transient citadel-ds-prov-<dataStoreId> role and
+    // deletes it in a `finally`. A timeout or crash in between, or a failed
+    // delete, orphans it. No existing scheduled function holds IAM rights on
+    // datastore roles (the reconciler and the health monitor do not), so a small
+    // dedicated function sweeps them hourly. It lives in this stack, with the
+    // other scheduled reconcilers, because the backend stack is being split and
+    // must not gain resources. It deletes a role only when its name starts
+    // with citadel-ds-prov-, it carries the citadel:transient tag, and it is
+    // older than two hours (the resolver times out at 10 minutes); the code
+    // enforces the tag and age, IAM enforces the name prefix.
+    // PROVISIONER_SWEEP_DRY_RUN=true makes it log without deleting. Errors alarm
+    // as citadel-provisioner-role-sweeper (docs/RUNBOOKS.md).
+    const provisionerRoleSweeperFunction = new lambda.Function(
+      this,
+      "ProvisionerRoleSweeperFunction",
+      {
+        runtime: NODE_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "provisioner-role-sweeper-handler.handler",
+        code: lambda.Code.fromAsset("dist/lambda"),
+        environment: {
+          ENVIRONMENT: props.environment,
+          PROVISIONER_SWEEP_DRY_RUN: "false",
+          PROVISIONER_SWEEP_MAX_ROLES: "25",
+        },
+        timeout: cdk.Duration.minutes(5),
+        logGroup: new logs.LogGroup(
+          this,
+          "ProvisionerRoleSweeperFunctionLogs",
+          {
+            retention: logs.RetentionDays.ONE_WEEK,
+            removalPolicy: cdk.RemovalPolicy.DESTROY,
+          },
+        ),
+        deadLetterQueueEnabled: true,
+        deadLetterQueue: telemetryAsyncDlq,
+      },
+    );
+    // iam:ListRoles has no resource-level scoping (the account's roles are
+    // listed, then filtered by name prefix in code), so Resource must be "*".
+    provisionerRoleSweeperFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["iam:ListRoles"],
+        resources: ["*"],
+      }),
+    );
+    // Everything else is scoped to the provisioner role family. No action here
+    // creates a role or writes a role policy, so no permissions boundary is
+    // involved (minting-grants guard).
+    provisionerRoleSweeperFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          "iam:GetRole",
+          "iam:ListRolePolicies",
+          "iam:DeleteRolePolicy",
+          "iam:ListAttachedRolePolicies",
+          "iam:DetachRolePolicy",
+          "iam:DeleteRole",
+        ],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-ds-prov-*`],
+      }),
+    );
+    // Run counts (Citadel/Reconciler ProvisionerRolesSwept and
+    // ProvisionerRoleSweepErrors). PutMetricData has no resource-level scoping,
+    // so Resource is "*", narrowed by the namespace condition.
+    provisionerRoleSweeperFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": METRIC_NAMESPACE_RECONCILER },
+        },
+      }),
+    );
+    new events.Rule(this, "ProvisionerRoleSweeperSchedule", {
+      description:
+        "Hourly sweep of orphaned citadel-ds-prov-* provisioner roles older than 2 hours",
+      schedule: events.Schedule.rate(cdk.Duration.hours(1)),
+      targets: [
+        new targets.LambdaFunction(provisionerRoleSweeperFunction, {
+          retryAttempts: 1,
+          maxEventAge: cdk.Duration.minutes(30),
+        }),
+      ],
+    });
 
     // --- Cost query API (org-scoped summary/series; budgets is a
     // separate Lambda below) --------------------------------------------
@@ -2567,6 +2658,42 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-602: the provisioner role sweeper (above) counts a role it could not
+    // delete, or a failed listing, as ProvisionerRoleSweepErrors
+    // (Citadel/Reconciler, dimension Environment) once per hourly run. Sum >= 1
+    // means orphaned citadel-ds-prov-* roles are not being cleaned up. A run
+    // that never starts publishes nothing (missing data is not breaching); its
+    // failed event lands in citadel-telemetry-async-dlq
+    // (citadel-dlq-not-empty-shared).
+    const provisionerRoleSweeperAlarm = new cloudwatch.Alarm(
+      this,
+      "ProvisionerRoleSweeperAlarm",
+      {
+        alarmName: `citadel-provisioner-role-sweeper-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_RECONCILER,
+          metricName: METRIC_PROVISIONER_SWEEP_ERRORS,
+          dimensionsMap: { [DIMENSION_ENVIRONMENT]: props.environment },
+          statistic: "Sum",
+          period: cdk.Duration.hours(1),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The provisioner role sweeper could not delete an orphaned " +
+            "citadel-ds-prov-* IAM role or could not list roles. Find the role " +
+            "names in the sweeper log group, then follow the runbook.",
+          "citadel-provisioner-role-sweeper",
+        ),
+      },
+    );
+    provisionerRoleSweeperAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2581,6 +2708,7 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-dlq-not-empty-shared": dlqNotEmptySharedAlarm,
       "citadel-appsync-5xx": appSync5xxAlarm,
       "citadel-apps-meta-reconciler": appsMetaReconcilerAlarm,
+      "citadel-provisioner-role-sweeper": provisionerRoleSweeperAlarm,
       "citadel-cost-reconciler-stalled": reconcilerStalledAlarm,
       "citadel-cost-drift-high": costDriftHighAlarm,
       "citadel-eval-drift": evalDriftAlarm,

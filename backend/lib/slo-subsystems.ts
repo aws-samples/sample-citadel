@@ -30,7 +30,11 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
   {
     id: "api",
     title: "API and app registry sync",
-    alarms: ["citadel-appsync-5xx", "citadel-apps-meta-reconciler"],
+    alarms: [
+      "citadel-appsync-5xx",
+      "citadel-apps-meta-reconciler",
+      "citadel-provisioner-role-sweeper",
+    ],
   },
   {
     id: "cost",

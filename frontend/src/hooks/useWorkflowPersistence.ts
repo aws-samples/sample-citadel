@@ -18,7 +18,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { workflowApiService } from '../services/workflowApiService';
-import { workflowOfflineStorageKey } from '../utils/userScopedStorage';
+import { workflowOfflineStorageKey, type DraftScope } from '../utils/userScopedStorage';
 
 /** Shape accepted by save(): the fields updateWorkflow needs for an update. */
 interface WorkflowSaveData {
@@ -40,7 +40,13 @@ interface WorkflowRecord {
 
 export function useWorkflowPersistence(
   workflowId: string | null,
-  getVersion?: () => number
+  getVersion?: () => number,
+  /**
+   * The signed-in user (OrganizationContext currentUser). Offline drafts are
+   * scoped by the user's sub and organisation (CIT-602). Without a user there
+   * is nobody to attribute a draft to, so none is parked and none is replayed.
+   */
+  user?: { userId?: string; organization?: string } | null
 ) {
   const [isSaving, setIsSaving] = useState(false);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
@@ -52,6 +58,11 @@ export function useWorkflowPersistence(
   const inFlightRef = useRef(false);
   const pendingDataRef = useRef<WorkflowSaveData | null>(null);
   const getVersionRef = useRef(getVersion);
+
+  const userId = user?.userId;
+  const organization = user?.organization;
+  const scopeRef = useRef<DraftScope | null>(null);
+  scopeRef.current = userId ? { userId, organization } : null;
 
   // Keep the latest getVersion callback available without re-creating save().
   useEffect(() => {
@@ -93,12 +104,18 @@ export function useWorkflowPersistence(
         setConflict(true);
         await load();
       } else {
-        // Offline fallback — persist to localStorage. Not user-scoped, so
-        // sign-out clears it (clearSignedOutUserStorage, CIT-590).
-        localStorage.setItem(
-          workflowOfflineStorageKey(data.workflowId),
-          JSON.stringify(data)
-        );
+        // Offline fallback — persist to localStorage under a key scoped by
+        // user and organisation (CIT-602). Sign-out, session expiry and a
+        // user change also clear it (userScopedStorage).
+        const scope = scopeRef.current;
+        if (scope) {
+          localStorage.setItem(
+            workflowOfflineStorageKey(scope, data.workflowId),
+            JSON.stringify(data)
+          );
+        } else {
+          console.warn('useWorkflowPersistence: no signed-in user, offline draft not stored');
+        }
       }
     } finally {
       if (mountedRef.current) setIsSaving(false);
@@ -152,10 +169,12 @@ export function useWorkflowPersistence(
 
   // Retry pending localStorage saves when coming back online
   useEffect(() => {
-    if (!workflowId) return;
+    if (!workflowId || !userId) return;
 
     const handleOnline = async () => {
-      const key = workflowOfflineStorageKey(workflowId);
+      const scope = scopeRef.current;
+      if (!scope) return;
+      const key = workflowOfflineStorageKey(scope, workflowId);
       const pending = localStorage.getItem(key);
       if (!pending) return;
 
@@ -170,7 +189,7 @@ export function useWorkflowPersistence(
 
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [workflowId]);
+  }, [workflowId, userId, organization]);
 
   return { save, load, isSaving, lastSaved, conflict, workflow };
 }

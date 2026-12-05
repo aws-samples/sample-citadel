@@ -222,6 +222,28 @@ describe("createDataStore - CREATE_NEW S3 provision policy stays off the tenant-
     expect(call[6]).toBeUndefined();
   });
 
+  test("the provisioner role is tagged citadel:transient so the orphan sweeper can recognise it (CIT-602)", async () => {
+    const event = makeCreateEvent({ bucketName: "citadel-new-bucket" });
+    (
+      event as unknown as { arguments: { input: Record<string, unknown> } }
+    ).arguments.input.tags = JSON.stringify({
+      team: "data",
+      "citadel:transient": "false",
+    });
+
+    await handler(event);
+
+    const [call] = ensureRoleCallsFor(PROVISIONER_ID);
+    expect(call[7]).toEqual(
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          team: "data",
+          "citadel:transient": "true",
+        }),
+      }),
+    );
+  });
+
   test("the provisioner credentials create the bucket without the tenant cross-account hop", async () => {
     await handler(makeCreateEvent({ bucketName: "citadel-new-bucket" }));
 
