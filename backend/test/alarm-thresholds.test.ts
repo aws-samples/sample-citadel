@@ -117,7 +117,7 @@ describe("alarmThresholdProfile", () => {
     },
   );
 
-  test.each(["prod", "production", "prod-eu", "prd", "staging"])(
+  test.each(["prod", "production", "prod-eu", "prd", "staging", "stage"])(
     "%s uses the prod set",
     (env) => {
       expect(alarmThresholdProfile(env, {})).toBe("prod");
@@ -125,10 +125,31 @@ describe("alarmThresholdProfile", () => {
   );
 
   // Near misses: names that merely contain the letters.
-  test.each(["product-demo-dev", "reprod", "nonprod-sandbox", "stage"])(
+  test.each(["reprod", "nonprod-sandbox", "devprod"])(
     "%s is not mistaken for a production environment",
     (env) => {
       expect(alarmThresholdProfile(env, {})).toBe("dev");
+    },
+  );
+
+  // CIT-614: names that START like a production name are ambiguous. The
+  // classifier refuses to guess; ENVIRONMENT_CLASS (or the profile override)
+  // resolves them.
+  test.each(["product-demo", "product-demo-dev"])(
+    "%s is ambiguous and throws until ENVIRONMENT_CLASS says which it is",
+    (env) => {
+      expect(() => alarmThresholdProfile(env, {})).toThrow(
+        /ENVIRONMENT_CLASS=production/,
+      );
+      expect(
+        alarmThresholdProfile(env, { ENVIRONMENT_CLASS: "development" }),
+      ).toBe("dev");
+      expect(
+        alarmThresholdProfile(env, { ENVIRONMENT_CLASS: "production" }),
+      ).toBe("prod");
+      expect(
+        alarmThresholdProfile(env, { ALARM_THRESHOLD_PROFILE: "dev" }),
+      ).toBe("dev");
     },
   );
 

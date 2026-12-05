@@ -1341,8 +1341,8 @@ health_check() {
 #     backend/scripts/smoke/README.md):
 #       SMOKE_USERNAME, SMOKE_PASSWORD, SMOKE_PROJECT_ID,
 #       SMOKE_ECHO_WORKFLOW_ID, SMOKE_TOOL_ID
-#     SMOKE_TOOL_ID names the smoke echo tool, which backend/lib only seeds
-#     outside prod (services-stack.ts `isNonProdSmokeEnv`).
+#     SMOKE_TOOL_ID names the smoke echo tool, which backend/lib seeds in
+#     every environment as `smoke-echo-tool` (optional, defaulted below).
 #   - SMOKE_TIMEOUT_SECONDS (default 600) caps the whole run.
 #
 # Sets SMOKE_STATUS (recorded in deployment-manifest.json):

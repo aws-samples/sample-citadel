@@ -86,6 +86,12 @@ export function crossRegionPrefix(region: string): string {
 
 export interface ServicesStackProps extends cdk.StackProps {
   environment: string;
+  /**
+   * Seed the smoke echo tool (SmokeEchoLambdaFunction + registry record).
+   * Defaults to true in every environment, prod included: the post-deploy
+   * smoke's `test-tool` check needs it wherever it runs.
+   */
+  smokeFixturesEnabled?: boolean;
   agentEventBus: events.EventBus;
   documentBucket: s3.Bucket;
   // Optional AppSync handles so the intake runtime can call the 4 IAM-only
@@ -1078,13 +1084,20 @@ def handler(event, context):
     );
 
     // ================================================================
-    // Seed Smoke Echo Tool — non-prod only
+    // Seed Smoke Echo Tool — every environment
     // ================================================================
     // Registers a registry record for the smoke echo tool with a `lambda`
     // integration binding pointed at SmokeEchoLambdaFunction, then submits
     // it for approval (auto-approved when the registry has autoApproval
-    // configured). Gated identically to the arbiter smoke agent:
-    // ENVIRONMENT !== 'prod'.
+    // configured).
+    //
+    // Seeded in EVERY environment (prod included) under the constant tool
+    // id `smoke-echo-tool`, because the post-deploy smoke's `test-tool`
+    // check needs a runnable fixture wherever it runs. Without registry
+    // autoApproval the record lands PENDING_APPROVAL and an admin approves
+    // it once per environment; the seeder never self-approves, and it only
+    // adopts or updates a record carrying its own fixture marker. The
+    // `smokeFixturesEnabled` prop (default true) is the single switch.
     //
     // Replaces the retired vm-sandbox fixture (board task 10c3bf48 Slice 2
     // — ToolSandboxFunction/ToolsBucket deleted): `deployed-smoke.mjs`'s
@@ -1093,9 +1106,9 @@ def handler(event, context):
     // worker's governed `invoke_binding("lambda", ...)` path (see
     // `tool-run-resolver.ts`), which invokes SmokeEchoLambdaFunction
     // directly — no code-upload bucket needed.
-    const isNonProdSmokeEnv = props.environment !== "prod";
+    const smokeFixturesEnabled = props.smokeFixturesEnabled ?? true;
 
-    if (isNonProdSmokeEnv) {
+    if (smokeFixturesEnabled) {
       // --- Smoke Echo Lambda — the lambda-binding target itself ---------
       const smokeEchoLambdaFunction = new lambda.Function(
         this,
@@ -1170,7 +1183,7 @@ def handler(event, context):
         },
       );
 
-      // Registry: Create + Get + List + SubmitForApproval
+      // Registry: Create + Get + List + Update + SubmitForApproval
       if (registryArn) {
         seedSmokeToolFn.addToRolePolicy(
           new iam.PolicyStatement({
@@ -1180,6 +1193,9 @@ def handler(event, context):
               "agent-registry:GetRegistryRecord",
               "agent-registry:ListRegistryRecords",
               "agent-registry:SubmitRegistryRecordForApproval",
+              // Update only touches a record carrying the seeder's own
+              // fixture marker (checked in the handler before the call).
+              "agent-registry:UpdateRegistryRecord",
             ],
             resources: [registryArn, `${registryArn}/*`],
           }),

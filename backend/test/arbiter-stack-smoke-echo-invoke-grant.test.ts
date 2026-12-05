@@ -128,7 +128,7 @@ describe("ArbiterStack — worker role invoke grant on the smoke echo fixture", 
     });
   });
 
-  test("synthesizes cleanly without the grant when the prop is omitted (e.g. prod, where the fixture does not exist)", () => {
+  test("synthesizes cleanly without the grant when the prop is omitted (e.g. smokeFixturesEnabled=false, where the fixture does not exist)", () => {
     expect(() => buildTemplate(false)).not.toThrow();
   });
 });
