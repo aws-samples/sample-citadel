@@ -1,3 +1,5 @@
+import { isProductionLikeEnvironment } from "./environment-class";
+
 /**
  * Per-environment thresholds of the four platform-health alarms in
  * telemetry-stack.ts (CIT-565).
@@ -8,10 +10,13 @@
  *
  *   dev   every environment that is not production-like (dev, test, a PR
  *         stack, a sandbox). This is exactly what was hard-coded before.
- *   prod  `staging`, and `prod` / `production` / `prd` on their own or
- *         followed by `-`, `_`, `.` or a digit and more (`prod-eu`, `prd1`).
- *         A name that only starts with those letters (`product-demo`) is
- *         not production. These are documented STARTING defaults, not
+ *   prod  the shared production-like set (`environment-class.ts`):
+ *         `staging`, `stage`, `preprod`, `pre-prod`, `prod`, `production`
+ *         and `prd` on their own or followed by `-`, `_`, `.` or a digit
+ *         and more (`prod-eu`, `prd1`), case-insensitively. A name that
+ *         only starts with those letters (`product-demo`) is ambiguous and
+ *         fails the synth until `ENVIRONMENT_CLASS=production|development`
+ *         says which it is. These are documented STARTING defaults, not
  *         calibrated values: they are less twitchy than dev (a single failed node or a
  *         lone 5XX burst should not page a production on-call) and keep the
  *         user-visible bounds (queue wait, any DLQ message) as they were.
@@ -71,18 +76,6 @@ export const ALARM_THRESHOLDS: Readonly<
 > = Object.freeze({ dev: DEV_ALARM_THRESHOLDS, prod: PROD_ALARM_THRESHOLDS });
 
 /**
- * `staging`, or `prod` / `production` / `prd` on their own or followed by a
- * separator or digit (prod-eu, prod_2, prd1). A name that merely starts with
- * the letters (`product-demo`) is not production.
- */
-function isProductionLike(environment: string): boolean {
-  return (
-    environment === "staging" ||
-    /^(prod(uction)?|prd)([-_.\d].*)?$/.test(environment)
-  );
-}
-
-/**
  * The profile for `environment`: ALARM_THRESHOLD_PROFILE when set, else `prod`
  * for a production-like name and `dev` for everything else.
  */
@@ -99,7 +92,7 @@ export function alarmThresholdProfile(
     }
     return forced;
   }
-  return isProductionLike(environment) ? "prod" : "dev";
+  return isProductionLikeEnvironment(environment, env) ? "prod" : "dev";
 }
 
 export function resolveAlarmThresholds(

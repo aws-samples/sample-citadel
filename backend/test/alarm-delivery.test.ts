@@ -263,8 +263,13 @@ describe("resolveAlarmDeliveryConfig", () => {
 
   // CIT-564: isProdLikeEnvironment matched only the exact strings staging
   // and prod, so `production` or `prd` deployed with an unrouted alarm topic.
+  // CIT-614: it now delegates to the shared classifier (environment-class.ts),
+  // so `stage` and `preprod` are prod-like and `product-demo` is ambiguous.
   test.each([
     "staging",
+    "stage",
+    "preprod",
+    "pre-prod",
     "prod",
     "production",
     "prod-eu",
@@ -282,6 +287,17 @@ describe("resolveAlarmDeliveryConfig", () => {
     "isProdLikeEnvironment(%j) is false",
     (environment) => {
       expect(isProdLikeEnvironment(environment)).toBe(false);
+    },
+  );
+
+  // CIT-614: these used to read as prod-like by prefix. They now refuse to
+  // guess and name the override.
+  test.each(["product-demo", "product-demo-dev", "prodeu", "preproduction"])(
+    "isProdLikeEnvironment(%j) throws as ambiguous",
+    (environment) => {
+      expect(() => isProdLikeEnvironment(environment)).toThrow(
+        /ENVIRONMENT_CLASS=production/,
+      );
     },
   );
 
