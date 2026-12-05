@@ -53,6 +53,7 @@ import {
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
 import { describeAlarm } from "./runbook-links";
+import { orchestrationTableName } from "./orchestration-table-name";
 import {
   boundaryEnvironment,
   roleMintingStatements,
@@ -504,7 +505,7 @@ export class ArbiterStack extends cdk.Stack {
     );
 
     this.orchestrationTable = new dynamodb.Table(this, "OrchestrationTable", {
-      tableName: `citadel-agent-orchestration-${props.environment}`,
+      tableName: orchestrationTableName(props.environment),
       partitionKey: {
         name: "orchestrationId",
         type: dynamodb.AttributeType.STRING,

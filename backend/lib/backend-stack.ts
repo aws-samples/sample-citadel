@@ -33,6 +33,7 @@ import {
   resolveBackendSrcDir,
 } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
+import { orchestrationTableName } from "./orchestration-table-name";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
@@ -2588,6 +2589,11 @@ export class BackendStack extends cdk.Stack {
           EVENT_BUS_NAME: this.agentEventBus.eventBusName,
           USER_POOL_ID: this.userPool.userPoolId,
           ENVIRONMENT: props.environment,
+          // CIT-032: the arbiter's orchestration table, by its deterministic
+          // name (ArbiterStack depends on this stack, so the construct cannot
+          // come back without a cycle). Read-only: lists and decides parked
+          // supervisor orchestrations.
+          ORCHESTRATION_TABLE: orchestrationTableName(props.environment),
           // Role gate (utils/write-gate.ts) on startExecution, cancelExecution
           // and resumeExecution: same wiring as the workflow resolver.
           ROLE_GATE_PARAMETER: roleGateParameterName,
@@ -2608,6 +2614,23 @@ export class BackendStack extends cdk.Stack {
     this.executionsTable.grantReadWriteData(executionResolverFunction);
     this.workflowsTable.grantReadData(executionResolverFunction);
     this.agentEventBus.grantPutEventsTo(executionResolverFunction);
+    // CIT-032: read the arbiter's orchestration table to list and decide
+    // supervisor orchestrations parked on an ESCALATE decision. GetItem (one
+    // row, by id) and Scan (the parked ones) on that one table ARN: no Query,
+    // no index, and never a write; the supervisor alone writes the row.
+    executionResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem", "dynamodb:Scan"],
+        resources: [
+          this.formatArn({
+            service: "dynamodb",
+            resource: "table",
+            resourceName: orchestrationTableName(props.environment),
+          }),
+        ],
+      }),
+    );
     // Role gate: enforcement-mode parameter, plus a registry record read for
     // the app ACL (assertWriteAllowed workflow rule). Read-only.
     executionResolverFunction.addToRolePolicy(
