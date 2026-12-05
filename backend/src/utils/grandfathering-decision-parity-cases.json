@@ -1,0 +1,266 @@
+{
+  "description": "Shared decision cases for decideGrandfathered (TS, backend/src/utils/is-grandfathered.ts) and decide_grandfathered (Python, arbiter/governance/grandfathering.py): the G27 fail-closed rule for a missing cutoff under shadow/strict. Consumed verbatim by backend/src/utils/__tests__/is-grandfathered.decision.parity.test.ts and arbiter/governance/__tests__/test_grandfathering_decision_parity.py. This file is separate from grandfathering-parity-cases.json on purpose: the decision lives outside the PARITY-GUARD region, so that file's region hashes and cases stay untouched. effectiveAt strings are literal ('__EMPTY__' is the seed placeholder, '__EFFECTIVE_AT_UNRESOLVED__' the degraded-read sentinel); expectedReason is null or 'cutoff_missing'.",
+  "cases": [
+    {
+      "branch": "shadow_null_not_grandfathered",
+      "description": "shadow with a null cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": null,
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_empty_string_not_grandfathered",
+      "description": "shadow with a empty_string cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_empty_placeholder_not_grandfathered",
+      "description": "shadow with a empty_placeholder cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "__EMPTY__",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_unresolved_sentinel_not_grandfathered",
+      "description": "shadow with a unresolved_sentinel cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "__EFFECTIVE_AT_UNRESOLVED__",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_unparseable_text_not_grandfathered",
+      "description": "shadow with a unparseable_text cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "not-a-date",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_unparseable_month_not_grandfathered",
+      "description": "shadow with a unparseable_month cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "2026-13-45T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_null_cutoff_absent_created_at_not_grandfathered",
+      "description": "shadow with a null cutoff does not fall back to the malformed-createdAt bypass",
+      "mode": "shadow",
+      "createdAt": null,
+      "effectiveAt": null,
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "shadow_valid_cutoff_created_before",
+      "description": "shadow with a valid cutoff keeps the pure rule: before the cutoff is grandfathered",
+      "mode": "shadow",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "shadow_valid_cutoff_created_equal",
+      "description": "shadow with a valid cutoff keeps the pure rule: exactly at the cutoff is not grandfathered",
+      "mode": "shadow",
+      "createdAt": "2026-05-15T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "shadow_valid_cutoff_created_after",
+      "description": "shadow with a valid cutoff keeps the pure rule: after the cutoff is not grandfathered",
+      "mode": "shadow",
+      "createdAt": "2026-05-20T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "shadow_valid_cutoff_absent_created_at_bypass",
+      "description": "shadow with a valid cutoff keeps the malformed-createdAt conservative bypass",
+      "mode": "shadow",
+      "createdAt": null,
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "strict_null_not_grandfathered",
+      "description": "strict with a null cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": null,
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_empty_string_not_grandfathered",
+      "description": "strict with a empty_string cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_empty_placeholder_not_grandfathered",
+      "description": "strict with a empty_placeholder cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "__EMPTY__",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_unresolved_sentinel_not_grandfathered",
+      "description": "strict with a unresolved_sentinel cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "__EFFECTIVE_AT_UNRESOLVED__",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_unparseable_text_not_grandfathered",
+      "description": "strict with a unparseable_text cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "not-a-date",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_unparseable_month_not_grandfathered",
+      "description": "strict with a unparseable_month cutoff grandfathers nobody (cutoff_missing)",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "2026-13-45T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_null_cutoff_absent_created_at_not_grandfathered",
+      "description": "strict with a null cutoff does not fall back to the malformed-createdAt bypass",
+      "mode": "strict",
+      "createdAt": null,
+      "effectiveAt": null,
+      "expectedGrandfathered": false,
+      "expectedReason": "cutoff_missing"
+    },
+    {
+      "branch": "strict_valid_cutoff_created_before",
+      "description": "strict with a valid cutoff keeps the pure rule: before the cutoff is grandfathered",
+      "mode": "strict",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "strict_valid_cutoff_created_equal",
+      "description": "strict with a valid cutoff keeps the pure rule: exactly at the cutoff is not grandfathered",
+      "mode": "strict",
+      "createdAt": "2026-05-15T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "strict_valid_cutoff_created_after",
+      "description": "strict with a valid cutoff keeps the pure rule: after the cutoff is not grandfathered",
+      "mode": "strict",
+      "createdAt": "2026-05-20T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "strict_valid_cutoff_absent_created_at_bypass",
+      "description": "strict with a valid cutoff keeps the malformed-createdAt conservative bypass",
+      "mode": "strict",
+      "createdAt": null,
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "permissive_null_cutoff_grandfathered",
+      "description": "permissive keeps the pre-flip rule: null cutoff grandfathers everyone",
+      "mode": "permissive",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": null,
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "permissive_empty_string_cutoff_grandfathered",
+      "description": "permissive keeps the pre-flip rule: empty cutoff grandfathers everyone",
+      "mode": "permissive",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "permissive_unresolved_sentinel_not_grandfathered",
+      "description": "permissive keeps the unresolved-sentinel rule: not grandfathered, no reason",
+      "mode": "permissive",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "__EFFECTIVE_AT_UNRESOLVED__",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "permissive_valid_cutoff_created_before",
+      "description": "permissive with a valid cutoff keeps the pure rule (before: true)",
+      "mode": "permissive",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "permissive_valid_cutoff_created_after",
+      "description": "permissive with a valid cutoff keeps the pure rule (after: false)",
+      "mode": "permissive",
+      "createdAt": "2026-05-20T00:00:00Z",
+      "effectiveAt": "2026-05-15T00:00:00Z",
+      "expectedGrandfathered": false,
+      "expectedReason": null
+    },
+    {
+      "branch": "unknown_mode_null_cutoff_grandfathered",
+      "description": "an unknown mode is treated like permissive: null cutoff grandfathers everyone",
+      "mode": "bogus",
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": null,
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    },
+    {
+      "branch": "null_mode_null_cutoff_grandfathered",
+      "description": "a null mode is treated like permissive: null cutoff grandfathers everyone",
+      "mode": null,
+      "createdAt": "2026-05-10T00:00:00Z",
+      "effectiveAt": null,
+      "expectedGrandfathered": true,
+      "expectedReason": null
+    }
+  ]
+}

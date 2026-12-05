@@ -13,6 +13,8 @@
  * isolated test App — no real AWS calls, no dependency on the wider
  * backend-stack split tooling.
  */
+import * as fs from "fs";
+import * as path from "path";
 import * as cdk from "aws-cdk-lib";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import * as cognito from "aws-cdk-lib/aws-cognito";
@@ -21,6 +23,10 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as sns from "aws-cdk-lib/aws-sns";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import { TelemetryStack } from "../telemetry-stack";
+import {
+  LIVE_MEMBERSHIP_METRIC_NAMESPACE,
+  LIVE_MEMBERSHIP_MODE_UNRESOLVED_METRIC,
+} from "../../src/utils/live-membership-mode";
 import {
   METRIC_NAMESPACE,
   METRIC_NODE_FAILURE,
@@ -1125,8 +1131,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // role gate mode parameter, and the 10th (AppsMetaReconcilerAlarm)
     // pages on a refusal or error in the apps-meta reconciler run, and the
     // 11th (ProvisionerRoleSweeperAlarm, CIT-602) pages on an orphaned
-    // provisioner role the sweeper could not delete.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 11);
+    // provisioner role the sweeper could not delete, and the 12th
+    // (LiveMembershipModeUnresolvedAlarm, N7) pages on an unreadable
+    // live-membership mode parameter, whose fallback is the weaker 'shadow'.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 12);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1344,6 +1352,107 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     });
   });
 
+  describe("live-membership-mode-unresolved", () => {
+    const ALARM_NAME = "citadel-live-membership-mode-unresolved-test";
+    const REASONS = ["invalid_value", "not_configured", "ssm_error"];
+
+    const findAlarm = () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      return alarm!;
+    };
+
+    test("same shape as the role gate alarm: threshold, comparison, periods, datapoints, treatMissingData, summed Reason expression", () => {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: ALARM_NAME,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        DatapointsToAlarm: 1,
+        TreatMissingData: "notBreaching",
+        Metrics: Match.arrayWith([
+          Match.objectLike({
+            Expression:
+              "FILL(ssm_err, 0) + FILL(invalid, 0) + FILL(not_cfg, 0)",
+            ReturnData: true,
+          }),
+        ]),
+      });
+    });
+
+    test.each(REASONS)(
+      "covers Reason=%s of Citadel/Authz LiveMembershipModeUnresolved with Sum over 5 minutes",
+      (reason) => {
+        const { template } = buildStack();
+        template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+          AlarmName: ALARM_NAME,
+          Metrics: Match.arrayWith([
+            Match.objectLike({
+              MetricStat: Match.objectLike({
+                Metric: Match.objectLike({
+                  Namespace: "Citadel/Authz",
+                  MetricName: "LiveMembershipModeUnresolved",
+                  Dimensions: [{ Name: "Reason", Value: reason }],
+                }),
+                Period: 300,
+                Stat: "Sum",
+              }),
+              ReturnData: false,
+            }),
+          ]),
+        });
+      },
+    );
+
+    test("covers exactly the three Reason values the reader emits", () => {
+      const reasons = (
+        findAlarm().Properties?.Metrics as Array<{
+          MetricStat?: { Metric?: { Dimensions?: Array<{ Value: string }> } };
+        }>
+      )
+        .flatMap((m) => m.MetricStat?.Metric?.Dimensions ?? [])
+        .map((d) => d.Value)
+        .sort();
+      expect(reasons).toEqual(REASONS);
+    });
+
+    test("the reader's metric name, namespace and Reason values are the ones the alarm watches (pinned-contract guard)", () => {
+      expect(LIVE_MEMBERSHIP_MODE_UNRESOLVED_METRIC).toBe(
+        "LiveMembershipModeUnresolved",
+      );
+      expect(LIVE_MEMBERSHIP_METRIC_NAMESPACE).toBe("Citadel/Authz");
+      const source = fs.readFileSync(
+        path.join(
+          __dirname,
+          "..",
+          "..",
+          "src",
+          "utils",
+          "live-membership-mode.ts",
+        ),
+        "utf8",
+      );
+      const typeLine = source.match(/type Reason = ([^;]+);/);
+      expect(typeLine).not.toBeNull();
+      const emitted = [...typeLine![1].matchAll(/"([a-z_]+)"/g)]
+        .map((m) => m[1])
+        .sort();
+      expect(emitted).toEqual(REASONS);
+    });
+
+    test("action is the shared alarm topic and the description links the runbook section", () => {
+      const alarm = findAlarm();
+      expect((alarm.Properties?.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(String(alarm.Properties?.AlarmDescription)).toContain(
+        "docs/RUNBOOKS.md#citadel-live-membership-mode-unresolved",
+      );
+    });
+  });
+
   describe("A9 apps-meta-reconciler", () => {
     const ALARM_NAME = "citadel-apps-meta-reconciler-test";
     // One run period: the reconciler runs every 6 hours.
@@ -1429,8 +1538,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     // 6 platform-health alarms (decision ab73ae1b) + 1 Phase 3 eval-drift
     // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
-    // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm.
-    expect(Object.keys(alarms)).toHaveLength(11);
+    // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm
+    // + 1 live-membership-mode alarm.
+    expect(Object.keys(alarms)).toHaveLength(12);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1441,7 +1551,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9 are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9 and live-membership-mode-unresolved are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1457,6 +1567,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     expect(byName["citadel-dlq-not-empty-test"]).toBe("notBreaching");
     expect(byName["citadel-cost-drift-high-test"]).toBe("notBreaching");
     expect(byName["citadel-role-gate-mode-unresolved-test"]).toBe(
+      "notBreaching",
+    );
+    expect(byName["citadel-live-membership-mode-unresolved-test"]).toBe(
       "notBreaching",
     );
     expect(byName["citadel-apps-meta-reconciler-test"]).toBe("notBreaching");

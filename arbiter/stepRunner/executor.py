@@ -160,6 +160,7 @@ try:
     resolve_release = _gov_pkg.release_resolution.resolve_release
     ReleaseResolutionStatus = _gov_pkg.release_resolution.ReleaseResolutionStatus
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
+    decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
     # Record-approval dispatch gate (this story). Same single-try/except
     # load as every other governance symbol above — a packaging
     # regression that drops record_approval.py surfaces as the SAME
@@ -515,6 +516,7 @@ def _check_release_gate(
         )
         return False, None
 
+    grandfather_reason = None
     release_result = resolve_release(
         org_id=release_org_id,
         agent_target_id=agent_id,
@@ -539,7 +541,13 @@ def _check_release_gate(
         # NO_POINTER — clean backward-compat state. Strict refuses unless
         # grandfathered via the ported pure rule.
         created_at = _resolve_agent_created_at(agent_id)
-        grandfathered = is_grandfathered_pure(created_at, getattr(state, 'effective_at', None))
+        # Mode-aware: under shadow/strict a missing cutoff grandfathers
+        # nobody (reason cutoff_missing); permissive is unchanged.
+        grandfather = decide_grandfathered(
+            created_at, getattr(state, 'effective_at', None), enforcement_mode,
+        )
+        grandfathered = grandfather.grandfathered
+        grandfather_reason = grandfather.reason
         outcome = 'refused' if (enforcement_mode == 'strict' and not grandfathered) else 'proceed'
         would_block = enforcement_mode != 'strict'
 
@@ -556,9 +564,9 @@ def _check_release_gate(
         )
         _logger.error(
             "release dispatch refused: %s; workflow_id=%s target_agent=%s "
-            "environment=%s detail=%s",
+            "environment=%s detail=%s grandfather_reason=%s",
             refusal_reason, workflow_id, agent_id, release_dispatch_environment,
-            release_result.error,
+            release_result.error, grandfather_reason,
         )
         return True, refusal_reason
 

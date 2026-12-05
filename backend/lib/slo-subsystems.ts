@@ -44,7 +44,11 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
   {
     id: "governance",
     title: "Governance and evaluation",
-    alarms: ["citadel-eval-drift", "citadel-role-gate-mode-unresolved"],
+    alarms: [
+      "citadel-eval-drift",
+      "citadel-role-gate-mode-unresolved",
+      "citadel-live-membership-mode-unresolved",
+    ],
   },
 ]);
 

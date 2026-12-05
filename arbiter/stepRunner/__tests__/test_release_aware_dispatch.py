@@ -144,6 +144,28 @@ def test_strict_no_release_but_grandfathered_dispatches():
     fake_sqs.send_message.assert_called_once()
 
 
+@pytest.mark.parametrize("cutoff", [None, "", "__EMPTY__", "not-a-date"])
+def test_strict_no_release_without_usable_cutoff_refuses_dispatch(cutoff, caplog):
+    """G27: strict with no usable effective_at grandfathers nobody, even an
+    agent with no created_at signal; the refusal log names cutoff_missing."""
+    executor, ctx, fake_sqs = _patched_executor()
+    fake_state = MagicMock(enforcement_mode='strict', effective_at=cutoff)
+    fake_resolution = MagicMock(status=executor.ReleaseResolutionStatus.NO_POINTER, error=None)
+
+    with ctx[0], ctx[1], ctx[2], \
+         patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release', return_value=fake_resolution), \
+         patch.object(executor, 'handle_node_failure') as mock_fail, \
+         caplog.at_level('ERROR'):
+        os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
+        os.environ['RELEASE_DEFAULT_ORG_ID'] = 'Default'
+        executor.invoke_node('exec-1', 'wf-1', NODE, {'k': 'v'}, {'cfg': 1})
+
+    fake_sqs.send_message.assert_not_called()
+    mock_fail.assert_called_once_with('exec-1', 'n0', 'no_release_resolvable')
+    assert 'grandfather_reason=cutoff_missing' in caplog.text
+
+
 def test_strict_resolved_release_dispatches():
     executor, ctx, fake_sqs = _patched_executor()
     fake_state = MagicMock(enforcement_mode='strict', effective_at=None)

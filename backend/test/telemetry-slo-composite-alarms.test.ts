@@ -39,7 +39,11 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-provisioner-role-sweeper",
   ],
   cost: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
-  governance: ["citadel-eval-drift", "citadel-role-gate-mode-unresolved"],
+  governance: [
+    "citadel-eval-drift",
+    "citadel-role-gate-mode-unresolved",
+    "citadel-live-membership-mode-unresolved",
+  ],
 };
 
 const RUNBOOKS = fs.readFileSync(

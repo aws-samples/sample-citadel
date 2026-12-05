@@ -797,6 +797,164 @@ warn_if_governance_mode_parameters_missing() {
   return 0
 }
 
+# --- Warn when shadow or strict has no grandfathering cutoff (G27) ---
+# A mode flipped outside setGovernanceMode (for example aws ssm put-parameter on
+# /citadel/governance/enforce/<env>) does not stamp
+# /citadel/governance/effective_at/<env>. With `shadow` or `strict` and an
+# absent, empty or seeded `__EMPTY__` cutoff nothing is grandfathered, and the
+# TypeScript project phase gates C3, C7 and C10 reject a non-grandfathered
+# project in every mode (they are not mode-aware). This prints the parameter
+# and the stamping commands. Skips when the mode is permissive or absent (the
+# missing-parameter check above already reports an absent enforce parameter).
+# Read-only (ssm get-parameter): it NEVER writes a parameter, because the
+# cutoff instant is the operator's call, and it always returns 0 so a warning
+# cannot fail a deploy that already finished.
+warn_if_cutoff_missing() {
+  local profile_flag=""
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+  local enforce_param="/citadel/governance/enforce/${ENVIRONMENT}"
+  local cutoff_param="/citadel/governance/effective_at/${ENVIRONMENT}"
+  local mode cutoff stderr_file stderr_output rc
+
+  log "Checking the governance grandfathering cutoff..."
+
+  stderr_file=$(mktemp)
+  rc=0
+  mode=$(aws ssm get-parameter \
+    --name "$enforce_param" \
+    --region "$CDK_DEFAULT_REGION" \
+    $profile_flag \
+    --query Parameter.Value --output text \
+    2>"$stderr_file") || rc=$?
+  stderr_output=$(cat "$stderr_file" 2>/dev/null || true)
+  rm -f "$stderr_file"
+  if [ $rc -ne 0 ]; then
+    if ! echo "$stderr_output" | grep -q "ParameterNotFound"; then
+      warn "Could not verify the grandfathering cutoff: reading $enforce_param failed: ${stderr_output:-aws exited $rc}"
+    fi
+    return 0
+  fi
+  mode=$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  case "$mode" in
+    shadow|strict) ;;
+    *) return 0 ;;
+  esac
+
+  stderr_file=$(mktemp)
+  rc=0
+  cutoff=$(aws ssm get-parameter \
+    --name "$cutoff_param" \
+    --region "$CDK_DEFAULT_REGION" \
+    $profile_flag \
+    --query Parameter.Value --output text \
+    2>"$stderr_file") || rc=$?
+  stderr_output=$(cat "$stderr_file" 2>/dev/null || true)
+  rm -f "$stderr_file"
+  if [ $rc -ne 0 ]; then
+    if echo "$stderr_output" | grep -q "ParameterNotFound"; then
+      cutoff=""
+    else
+      warn "Could not verify the grandfathering cutoff: reading $cutoff_param failed: ${stderr_output:-aws exited $rc}"
+      return 0
+    fi
+  fi
+  cutoff=$(printf '%s' "$cutoff" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+  if [ -z "$cutoff" ] || [ "$cutoff" = "__EMPTY__" ]; then
+    warn "Governance enforce is '$mode' but $cutoff_param is absent or __EMPTY__: no project is grandfathered, and the project phase gates C3, C7 and C10 reject a non-grandfathered project in every mode."
+    warn "Stamp the cutoff with the setGovernanceMode mutation (Governance UI, Rollout page; it stamps a cutoff that is still __EMPTY__), or:"
+    warn "  aws ssm put-parameter --name $cutoff_param --type String --value <ISO timestamp, for example $(date -u +%Y-%m-%dT%H:%M:%SZ)> --overwrite --region $CDK_DEFAULT_REGION${profile_flag:+ $profile_flag}"
+    warn "See docs/RUNBOOKS.md#governance-cutoff-missing."
+  else
+    ok "Grandfathering cutoff present at $cutoff_param"
+  fi
+  return 0
+}
+
+# --- Is this environment production-like? (bash twin of the shared classifier) ---
+# Parity: backend/lib/environment-class.ts, classifyEnvironment (ADR 0002,
+# docs/adr/0002-shared-environment-classifier.md). Keep the two in step.
+#   - ENVIRONMENT_CLASS=production|development (trimmed) overrides the name rule.
+#   - Otherwise, after trim and lowercase, production means the name STARTS
+#     with staging, stage, preprod, pre-prod, production, prod or prd and that
+#     token is followed by the end of the name, '-', '_', '.' or a digit.
+# Differences from the TypeScript: an ambiguous name (product-demo, prodeu,
+# stager) makes the TypeScript throw, and the synth refuses it before a deploy
+# gets this far, so here it counts as not production-like. An invalid
+# ENVIRONMENT_CLASS also throws there; here it is ignored and the name rule
+# applies. Returns 0 for production-like, 1 otherwise. Pure: no AWS calls.
+is_production_like_environment() {
+  local name override
+  name=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  override=$(printf '%s' "${ENVIRONMENT_CLASS:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  case "$override" in
+    production) return 0 ;;
+    development) return 1 ;;
+  esac
+  [[ "$name" =~ ^(staging|stage|preprod|pre-prod|production|prod|prd)($|[-_.0-9]) ]]
+}
+
+# --- Warn when a go-live mode parameter still reads shadow or permissive ---
+# N7. A production-like environment is seeded `shadow` for three parameters:
+# /citadel/governance/enforce/<env>, /citadel/authz/role-gate/<env> and
+# /citadel/authz/live-membership/<env>. Nothing else tells an operator that a
+# go-live left one of them in shadow, so this prints one warning per parameter
+# whose value is `shadow` or `permissive` and names the checklist
+# (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md, "The three mode parameters"). A
+# deliberate shadow still warns: the warning is a reminder to record the
+# decision, not a verdict. Skips (no AWS call) outside production-like
+# environments. Read-only (ssm get-parameter): it NEVER writes a parameter and
+# it always returns 0, so a warning cannot fail a deploy that already finished.
+warn_if_modes_still_shadow() {
+  is_production_like_environment "${ENVIRONMENT:-}" || return 0
+
+  local profile_flag=""
+  [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
+  local checklist="docs/GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters"
+
+  log "Checking go-live mode parameters (governance enforce, role gate, live membership)..."
+
+  # name|label
+  local specs=(
+    "/citadel/governance/enforce/${ENVIRONMENT}|governance enforce"
+    "/citadel/authz/role-gate/${ENVIRONMENT}|role gate"
+    "/citadel/authz/live-membership/${ENVIRONMENT}|live membership"
+  )
+  local spec param_name label value stderr_file stderr_output rc
+  for spec in "${specs[@]}"; do
+    IFS='|' read -r param_name label <<<"$spec"
+    stderr_file=$(mktemp)
+    rc=0
+    value=$(aws ssm get-parameter \
+      --name "$param_name" \
+      --region "$CDK_DEFAULT_REGION" \
+      $profile_flag \
+      --query Parameter.Value --output text \
+      2>"$stderr_file") || rc=$?
+    stderr_output=$(cat "$stderr_file" 2>/dev/null || true)
+    rm -f "$stderr_file"
+
+    if [ $rc -ne 0 ]; then
+      warn "Go-live check: could not verify the $label mode at $param_name: ${stderr_output:-aws exited $rc}"
+      continue
+    fi
+
+    value=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    case "$value" in
+      strict)
+        ok "Go-live: $label is strict ($param_name)"
+        ;;
+      shadow|permissive)
+        warn "Go-live: $label mode at $param_name is still '$value' in production-like environment '$ENVIRONMENT'. Flip it to strict after its soak, or record the decision to stay. See $checklist."
+        ;;
+      *)
+        warn "Go-live check: the $label mode at $param_name holds an unexpected value '$value'. See $checklist."
+        ;;
+    esac
+  done
+  return 0
+}
+
 # --- CDK bootstrap preflight (CIT-616) ---
 # `cdk deploy` of an asset-bearing stack needs the bootstrap stack in the
 # stack's own region. The edge stack always lives in us-east-1, so a fresh
@@ -2201,10 +2359,15 @@ esac
 # Post-deploy: the role gate fails closed when its mode parameter is absent
 # (a migration deploy can remove it), and the governance and live-membership
 # mode parameters read as strict, no cutoff or shadow when absent (CIT-558).
-# Warn only; never write them here.
+# A production-like environment also gets one reminder per mode parameter that
+# still reads shadow or permissive (N7), and shadow or strict with no
+# grandfathering cutoff gets a stamping reminder (G27). Warn only; never write
+# them here.
 if [ "$DEPLOY_MODE" = "all" ] || [ "$DEPLOY_MODE" = "backend" ]; then
   warn_if_role_gate_parameter_missing
   warn_if_governance_mode_parameters_missing
+  warn_if_cutoff_missing
+  warn_if_modes_still_shadow
 fi
 
 # Post-deploy: CloudFront invalidation + verification

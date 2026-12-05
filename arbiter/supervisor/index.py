@@ -215,6 +215,7 @@ try:
     ReleaseResolution = _gov_pkg.release_resolution.ReleaseResolution
     ReleaseResolutionStatus = _gov_pkg.release_resolution.ReleaseResolutionStatus
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
+    decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
     # Record-approval dispatch gate (step 5c, this story). Same
     # single-try/except load as every other governance symbol above — a
     # packaging regression that drops record_approval.py surfaces as the
@@ -1159,6 +1160,7 @@ def governed_process_agent_call(
         orchestration.pop('releaseArm', None)
         orchestration.pop('resolvedReleaseId', None)
         canary_stickiness_key = orchestration.get('orchestrationId') or ''
+        grandfather_reason = None
         release_result = resolve_release(
             org_id=os.environ.get('RELEASE_DEFAULT_ORG_ID') or '',
             agent_target_id=agent_name,
@@ -1204,7 +1206,13 @@ def governed_process_agent_call(
             # signal available today grandfathers by default rather than
             # hardening into a block.
             created_at = _resolve_agent_created_at(agent_name)
-            grandfathered = is_grandfathered_pure(created_at, state.effective_at)
+            # Mode-aware: under shadow/strict a missing cutoff grandfathers
+            # nobody (reason cutoff_missing); permissive is unchanged.
+            grandfather = decide_grandfathered(
+                created_at, state.effective_at, enforcement_mode,
+            )
+            grandfather_reason = grandfather.reason
+            grandfathered = grandfather.grandfathered
             if enforcement_mode == 'strict' and not grandfathered:
                 release_gate_outcome = 'refused'
             else:
@@ -1226,14 +1234,15 @@ def governed_process_agent_call(
             )
             logger.error(
                 "release dispatch refused: %s; workflow_id=%s target_agent=%s "
-                "environment=%s detail=%s",
+                "environment=%s detail=%s grandfather_reason=%s",
                 refusal_reason,
                 workflow_id,
                 agent_name,
                 release_dispatch_environment,
                 release_result.error,
+                grandfather_reason,
             )
-            return {
+            denial = {
                 'denied': True,
                 'reason': refusal_reason,
                 'detail': release_result.error,
@@ -1241,6 +1250,11 @@ def governed_process_agent_call(
                 'target_agent': agent_name,
                 'agent_use_id': agent_use_id,
             }
+            if grandfather_reason:
+                # G27: the grandfathering excuse was withheld because the
+                # effective_at cutoff is missing (see grandfathering.py).
+                denial['grandfather_reason'] = grandfather_reason
+            return denial
 
     # 5c. Record-approval dispatch gate (this story). A separate, additive
     # gate layered after the release gate: resolve_record_approval reads

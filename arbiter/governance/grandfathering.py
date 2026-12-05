@@ -32,6 +32,8 @@ block), so no additional branching is needed to accommodate it.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 # Returned by ``hierarchy._resolve_effective_at`` when the cutoff could not
@@ -81,3 +83,78 @@ def is_grandfathered_pure(
     # timezone-normalized, matching the TS side's string comparison.
     return created_at < effective_at
     # PARITY-GUARD:END
+
+
+# ---------------------------------------------------------------------------
+# Mode-aware decision (G27: fail-closed on a missing cutoff)
+#
+# Lives OUTSIDE the parity-guarded region on purpose, like the
+# ``EFFECTIVE_AT_UNRESOLVED`` short-circuit above: it layers a mode-aware
+# policy on top of the shared pure rule and never edits that rule, so the
+# region hashes in ``grandfathering-parity-cases.json`` do not change. The
+# TypeScript twin is ``decideGrandfathered`` in
+# ``backend/src/utils/is-grandfathered.ts``; both are pinned to the shared
+# ``backend/src/utils/grandfathering-decision-parity-cases.json``.
+# ---------------------------------------------------------------------------
+
+# ``GovernanceModeUnresolved`` Reason / decision reason for "the mode is
+# shadow or strict but there is no usable grandfathering cutoff".
+CUTOFF_MISSING = "cutoff_missing"
+
+# The seeded ``/citadel/governance/effective_at/{env}`` placeholder.
+EMPTY_CUTOFF_PLACEHOLDER = "__EMPTY__"
+
+# Modes in which a missing cutoff must not grandfather anyone. ``permissive``
+# is telemetry-only and keeps treating "no cutoff" as "grandfather everyone".
+CUTOFF_REQUIRED_MODES = frozenset({"shadow", "strict"})
+
+
+@dataclass(frozen=True)
+class GrandfatherDecision:
+    """Outcome of :func:`decide_grandfathered`.
+
+    ``reason`` is ``None`` unless the decision was forced by a missing cutoff
+    (``CUTOFF_MISSING``); the plain rule outcome carries no reason.
+    """
+
+    grandfathered: bool
+    reason: str | None = None
+
+
+def is_cutoff_missing(effective_at: Any) -> bool:
+    """True when ``effective_at`` is not a usable cutoff.
+
+    Missing: ``None``, ``''``, the ``'__EMPTY__'`` seed placeholder, the
+    ``EFFECTIVE_AT_UNRESOLVED`` sentinel, a non-string, or a string that is
+    not an ISO-8601 timestamp (the same ``datetime.fromisoformat`` test the
+    SSM reader in ``hierarchy.py`` applies before it accepts a value).
+    """
+    if not isinstance(effective_at, str):
+        return True
+    if effective_at in ("", EMPTY_CUTOFF_PLACEHOLDER, EFFECTIVE_AT_UNRESOLVED):
+        return True
+    try:
+        datetime.fromisoformat(effective_at)
+    except ValueError:
+        return True
+    return False
+
+
+def decide_grandfathered(
+    created_at: Any,
+    effective_at: str | None,
+    mode: str | None,
+) -> GrandfatherDecision:
+    """Mode-aware grandfathering decision.
+
+    * ``mode`` is ``shadow`` or ``strict`` and the cutoff is missing
+      (:func:`is_cutoff_missing`): NOT grandfathered, reason ``cutoff_missing``.
+      Strict callers then block; shadow callers record a would-block.
+    * Anything else: exactly :func:`is_grandfathered_pure` with no reason, so
+      ``permissive`` (and any unknown mode) is unchanged.
+    """
+    if mode in CUTOFF_REQUIRED_MODES and is_cutoff_missing(effective_at):
+        return GrandfatherDecision(grandfathered=False, reason=CUTOFF_MISSING)
+    return GrandfatherDecision(
+        grandfathered=is_grandfathered_pure(created_at, effective_at)
+    )

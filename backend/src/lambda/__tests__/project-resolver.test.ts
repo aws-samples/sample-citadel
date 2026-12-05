@@ -868,6 +868,61 @@ describe("phase-transition gates", () => {
     expect(bypasses[0].bypassedGate).toBe("C10_spec_required");
   });
 
+  // ---- shadow + unstamped cutoff (G27 fail-closed sentinel) ----------------
+  // The TypeScript phase gates are not mode-aware: they ask only whether the
+  // project is grandfathered. Under shadow the sentinel `__EMPTY__` makes
+  // nothing grandfathered, so the gate rejects and emits no bypass event.
+  // Pinned so the effect of the sentinel on C3/C7/C10 is explicit. Making the
+  // gates mode-aware is a separate backlog story.
+  test.each([
+    {
+      gate: "C3",
+      from: "CREATED",
+      to: "IN_PROGRESS",
+      error: /IN_PROGRESS requires a completed AgentDesignAssessment/,
+    },
+    {
+      gate: "C7",
+      from: "DESIGN_COMPLETE",
+      to: "PLANNING_COMPLETE",
+      error: /PLANNING_COMPLETE requires at least one LOCKED ADR/,
+    },
+    {
+      gate: "C10",
+      from: "PLANNING_COMPLETE",
+      to: "IMPLEMENTATION_READY",
+      error:
+        /IMPLEMENTATION_READY requires at least one APPROVED ExecutionSpecification/,
+    },
+  ])(
+    "$gate: mode shadow with effective_at __EMPTY__ rejects a project lacking the artefact and emits no bypass event",
+    async ({ from, to, error }) => {
+      ssmMock
+        .on(GetParameterCommand, {
+          Name: "/citadel/governance/effective_at/dev",
+        })
+        .resolves({ Parameter: { Value: "__EMPTY__" } });
+      // Even a project created before any plausible cutoff is not grandfathered.
+      const existing = makeExistingProject({
+        status: from,
+        createdAt: GF_CREATED_AT,
+      });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+
+      await expect(
+        invokeHandler(
+          makeEvent("updateProject", {
+            id: existing.id,
+            input: { status: to },
+          }),
+        ),
+      ).rejects.toThrow(error);
+
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(bypassEvents()).toHaveLength(0);
+    },
+  );
+
   // ---- Non-gated transitions pass through ---------------------------------
 
   test("non-gated transition ASSESSMENT_COMPLETE → DESIGN_COMPLETE resolves with no bypass event", async () => {

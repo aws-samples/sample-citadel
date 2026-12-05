@@ -313,9 +313,12 @@ class TestStrictReleaseGate:
         mock_dispatch.assert_called_once()
         assert result == {"dispatched": True}
 
-    def test_no_pointer_pre_flip_effective_at_none_proceeds(self, monkeypatch):
-        """effective_at unset (pre-shadow-flip) -> everyone grandfathered
-        regardless of created_at -> proceeds."""
+    @pytest.mark.parametrize("cutoff", [None, "", "__EMPTY__", "not-a-date"])
+    def test_no_pointer_strict_without_usable_cutoff_refuses_with_cutoff_missing(
+        self, monkeypatch, cutoff,
+    ):
+        """G27: strict with no usable effective_at grandfathers nobody, even
+        an agent with no created_at signal; the denial names cutoff_missing."""
         monkeypatch.setattr(supervisor_mod, "_GOVERNANCE_AVAILABLE", True)
         monkeypatch.setenv("RELEASE_DISPATCH_ENVIRONMENT", "PROD")
         finding = _make_finding(ArbitrationDecision.PERMIT)
@@ -326,7 +329,31 @@ class TestStrictReleaseGate:
              patches[4] as mock_dispatch, \
              patch.object(supervisor_mod, "_resolve_agent_created_at",
                           return_value="2026-06-01T00:00:00Z"):
-            mock_load.return_value = _make_state("strict", effective_at=None)
+            mock_load.return_value = _make_state("strict", effective_at=cutoff)
+            MockEngine.return_value.evaluate.return_value = finding
+
+            result = supervisor_mod.governed_process_agent_call(
+                _AGENTS_CONFIG, _ORCH, "agent-a", {"x": 1}, "use-1",
+            )
+
+        mock_dispatch.assert_not_called()
+        assert result["denied"] is True
+        assert result["reason"] == "no_release_resolvable"
+        assert result["grandfather_reason"] == "cutoff_missing"
+
+    @pytest.mark.parametrize("mode", ["permissive", "shadow"])
+    def test_no_pointer_non_strict_without_cutoff_still_proceeds(self, monkeypatch, mode):
+        """Only strict refuses: shadow records a would-block, permissive is
+        unchanged, and neither denies on a missing cutoff."""
+        monkeypatch.setattr(supervisor_mod, "_GOVERNANCE_AVAILABLE", True)
+        monkeypatch.setenv("RELEASE_DISPATCH_ENVIRONMENT", "PROD")
+        finding = _make_finding(ArbitrationDecision.PERMIT)
+        resolve_return = ReleaseResolution(status=ReleaseResolutionStatus.NO_POINTER)
+
+        patches = _common_patches(mode, finding, resolve_return)
+        with patches[0] as mock_load, patches[1] as MockEngine, patches[2], patches[3], \
+             patches[4] as mock_dispatch:
+            mock_load.return_value = _make_state(mode, effective_at=None)
             MockEngine.return_value.evaluate.return_value = finding
 
             result = supervisor_mod.governed_process_agent_call(
