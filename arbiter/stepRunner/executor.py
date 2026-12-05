@@ -428,7 +428,7 @@ def _emit_canary_assignment_metric(arm: str, workflow_id: str = '') -> None:
     if arm not in ('stable', 'candidate'):
         return
     try:
-        cw = _get_cloudwatch()
+        cw = _get_cloudwatch_client()
         dimensions = [{'Name': DIMENSION_RELEASE_ARM, 'Value': arm}]
         if workflow_id:
             dimensions.append({'Name': DIMENSION_WORKFLOW_ID, 'Value': workflow_id})
