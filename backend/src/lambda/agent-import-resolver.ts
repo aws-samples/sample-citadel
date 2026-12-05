@@ -1579,6 +1579,7 @@ export async function importAgent(
   // actually written.
   const buildStampedCustomMetadata = async (
     adrId?: string,
+    gatewayPublication?: GatewayPublicationMetadata,
   ): Promise<string> => {
     // Deployment mode tightened by the importing org's override (`orgId`
     // is the caller's org name); an org read failure yields the deployment
@@ -1610,6 +1611,7 @@ export async function importAgent(
         createdBy,
         governanceAttestation,
         tags,
+        gatewayPublication,
       }),
     );
   };
@@ -1729,6 +1731,27 @@ export async function importAgent(
     }
     // replace → overwrite the existing record in place (preserve its recordId).
     if (onConflict === "replace") {
+      // CIT-583: the rewrite below resets governance to 'pending' and drops the
+      // record's publication metadata, which would leave a live (and now
+      // unattested) gateway target nobody can unpublish. Tear it down FIRST; a
+      // failure here aborts the replace with the record untouched (still
+      // 'published', so the caller can retry or unpublish). The publication is
+      // carried forward as 'unpublished' to keep its audit fields.
+      let carriedPublication: GatewayPublicationMetadata | undefined = readMeta(
+        registryService,
+        match,
+      ).gatewayPublication;
+      if (
+        carriedPublication?.status === "published" &&
+        carriedPublication.gatewayTargetId
+      ) {
+        await teardownGatewayPublication(
+          match.recordId,
+          carriedPublication.gatewayTargetId,
+          carriedPublication,
+        );
+        carriedPublication = { ...carriedPublication, status: "unpublished" };
+      }
       await ensureInvocationSecretStored();
       const adrId = await createImportAdrBestEffort();
       const replaced = await registryService.updateResource(
@@ -1742,7 +1765,10 @@ export async function importAgent(
             invocation,
             origin,
           ),
-          customMetadata: await buildStampedCustomMetadata(adrId),
+          customMetadata: await buildStampedCustomMetadata(
+            adrId,
+            carriedPublication,
+          ),
         },
       );
       const config = registryService.mapToAgentConfig(replaced);
@@ -2302,6 +2328,41 @@ export async function publishImportToGateway(
 }
 
 /**
+ * Removes the live gateway target of a publication (and, when auth was
+ * offloaded, its credential provider). Shared by
+ * {@link unpublishImportFromGateway} and the importAgent REPLACE path (CIT-583),
+ * which must not leave a live target behind once it rewrites the record.
+ *
+ * Resolves + bridges the gateway id first (deleteTargetAndProvider reads it
+ * from env). When auth was offloaded, REUSES
+ * gateway-target-manager.deleteTargetAndProvider (target THEN provider, in the
+ * safe order; integrationId=importId matches the publish-time provider name). A
+ * NONE publication has no provider, so the target is deleted directly. Throws
+ * on failure so callers can abort before changing any record state.
+ */
+async function teardownGatewayPublication(
+  importId: string,
+  gatewayTargetId: string,
+  pub: GatewayPublicationMetadata,
+): Promise<void> {
+  const gatewayId = await resolveGatewayId();
+  if (pub.credentialProviderArn) {
+    await deleteTargetAndProvider({
+      targetId: gatewayTargetId,
+      integrationId: importId,
+      credentialProviderType: "API_KEY",
+    });
+    return;
+  }
+  await bedrockAgentCoreClient.send(
+    new DeleteGatewayTargetCommand({
+      gatewayIdentifier: gatewayId,
+      targetId: gatewayTargetId,
+    }),
+  );
+}
+
+/**
  * Unpublishes an imported agent from the shared AgentCore Gateway: removes its
  * gateway target (and, when auth was offloaded, its credential provider) and
  * flips `customMetadata.gatewayPublication.status` to 'unpublished'. Like
@@ -2336,27 +2397,7 @@ export async function unpublishImportFromGateway(
     };
   }
 
-  // Resolve + bridge the gateway id (deleteTargetAndProvider reads it from env).
-  const gatewayId = await resolveGatewayId();
-
-  // Remove the gateway target. When auth was offloaded, REUSE
-  // gateway-target-manager.deleteTargetAndProvider (target THEN provider, in the
-  // safe order; integrationId=importId matches the publish-time provider name).
-  // A NONE publication has no provider, so delete the target directly.
-  if (pub.credentialProviderArn) {
-    await deleteTargetAndProvider({
-      targetId: pub.gatewayTargetId,
-      integrationId: importId,
-      credentialProviderType: "API_KEY",
-    });
-  } else {
-    await bedrockAgentCoreClient.send(
-      new DeleteGatewayTargetCommand({
-        gatewayIdentifier: gatewayId,
-        targetId: pub.gatewayTargetId,
-      }),
-    );
-  }
+  await teardownGatewayPublication(importId, pub.gatewayTargetId, pub);
 
   // Flip status to 'unpublished' (retain the audit fields). INVARIANT: never
   // change state/governanceAttestation; the update sends customMetadata only.
@@ -3206,6 +3247,7 @@ function buildImportedMetadata(args: {
   createdBy: string;
   governanceAttestation?: AgentCustomMetadata["governanceAttestation"];
   tags?: Record<string, string>;
+  gatewayPublication?: GatewayPublicationMetadata;
 }): ImportedAgentMetadata {
   const meta: ImportedAgentMetadata = {
     citadelKind: "agent" as const,
@@ -3225,6 +3267,11 @@ function buildImportedMetadata(args: {
   // CIT-042: carry user-supplied tags when present.
   if (args.tags) {
     meta.tags = args.tags;
+  }
+  // CIT-583: a REPLACE carries the prior (now unpublished) gateway publication
+  // forward so its audit fields survive the metadata rewrite.
+  if (args.gatewayPublication) {
+    meta.gatewayPublication = args.gatewayPublication;
   }
   return meta;
 }

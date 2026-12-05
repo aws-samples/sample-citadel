@@ -18,6 +18,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { workflowApiService } from '../services/workflowApiService';
+import { workflowOfflineStorageKey } from '../utils/userScopedStorage';
 
 /** Shape accepted by save(): the fields updateWorkflow needs for an update. */
 interface WorkflowSaveData {
@@ -92,9 +93,10 @@ export function useWorkflowPersistence(
         setConflict(true);
         await load();
       } else {
-        // Offline fallback — persist to localStorage
+        // Offline fallback — persist to localStorage. Not user-scoped, so
+        // sign-out clears it (clearSignedOutUserStorage, CIT-590).
         localStorage.setItem(
-          `workflow-${data.workflowId}`,
+          workflowOfflineStorageKey(data.workflowId),
           JSON.stringify(data)
         );
       }
@@ -153,7 +155,7 @@ export function useWorkflowPersistence(
     if (!workflowId) return;
 
     const handleOnline = async () => {
-      const key = `workflow-${workflowId}`;
+      const key = workflowOfflineStorageKey(workflowId);
       const pending = localStorage.getItem(key);
       if (!pending) return;
 

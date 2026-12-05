@@ -1295,3 +1295,130 @@ describe("gateway-registration-handler — handleDisconnect ordering", () => {
     expect(mockDeprovisionCredentialProvider).not.toHaveBeenCalled();
   });
 });
+
+// ===========================================================================
+// CIT-587. disconnectIntegration (keepResources) and deleteIntegration (full
+// teardown) emit the same `integration.disconnect.requested` detail-type, so a
+// key of `<detailType>:<integrationId>` made a delete after a disconnect look
+// like a duplicate and skip the credential teardown.
+// ===========================================================================
+describe("gateway-registration-handler — disconnect vs delete idempotency keys (CIT-587)", () => {
+  const detailFor = (keepResources: boolean) => ({
+    integrationId: "conf-del",
+    integrationType: "CONFLUENCE",
+    orgId: "org-1",
+    gatewayTargetId: "tgt-del-1",
+    credentialProviderArn: REAL_PROVIDER_ARN,
+    credentialProviderType: "API_KEY" as const,
+    secretArn: SECRET_ARN,
+    keepResources,
+  });
+
+  // Stateful stand-in for the DynamoDB guard: a key already claimed is skipped.
+  function useStatefulGuard(): string[] {
+    const claimed = new Set<string>();
+    const keys: string[] = [];
+    mockWithIdempotency.mockImplementation(
+      async (key: string, fn: () => Promise<unknown>) => {
+        keys.push(key);
+        if (claimed.has(key)) return { executed: false };
+        claimed.add(key);
+        await fn();
+        return { executed: true };
+      },
+    );
+    return keys;
+  }
+
+  beforeEach(() => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "conf-del",
+          gatewayTargetId: "tgt-del-1",
+        }),
+      ],
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+    ddbMock.on(DeleteCommand).resolves({});
+    bedrockMock.on(DeleteGatewayTargetCommand).resolves({});
+    secretsMock.on(DeleteSecretCommand).resolves({});
+  });
+
+  test("delete after disconnect still tears down the credential provider and secret", async () => {
+    useStatefulGuard();
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(true)),
+    );
+    expect(mockDeprovisionCredentialProvider).not.toHaveBeenCalled();
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(false)),
+    );
+
+    expect(mockDeprovisionCredentialProvider).toHaveBeenCalledWith(
+      "conf-del",
+      "API_KEY",
+    );
+    expect(secretsMock.commandCalls(DeleteSecretCommand)).toHaveLength(1);
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(1);
+  });
+
+  test("disconnect and delete of one integration use different keys", async () => {
+    const keys = useStatefulGuard();
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(true)),
+    );
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(false)),
+    );
+
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+    expect(keys.every((k) => k.includes("conf-del"))).toBe(true);
+  });
+
+  test("a repeated delete of the same integration is still skipped", async () => {
+    useStatefulGuard();
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(false)),
+    );
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(false)),
+    );
+
+    expect(mockDeprovisionCredentialProvider).toHaveBeenCalledTimes(1);
+  });
+
+  test("a repeated disconnect of the same integration is still skipped", async () => {
+    useStatefulGuard();
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(true)),
+    );
+    await handler(
+      makeEvent("integration.disconnect.requested", detailFor(true)),
+    );
+
+    expect(bedrockMock.commandCalls(DeleteGatewayTargetCommand)).toHaveLength(
+      1,
+    );
+  });
+
+  test("connect keeps its integration-scoped key", async () => {
+    const keys = useStatefulGuard();
+
+    await handler(
+      makeEvent("integration.connect.requested", {
+        integrationId: "conf-del",
+        integrationType: "UNKNOWN_TYPE",
+        orgId: "org-1",
+      }),
+    );
+
+    expect(keys).toEqual(["integration.connect.requested:conf-del"]);
+  });
+});

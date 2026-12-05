@@ -81,6 +81,17 @@ async function getAdditionalTrustedPrincipals(): Promise<string[]> {
   return _healthMonitorRoleArn ? [_healthMonitorRoleArn] : [];
 }
 
+/**
+ * Resource id of the transient provisioner role for a datastore (CIT-585).
+ * PolicyManager names it `citadel-ds-prov-<dataStoreId>`: inside the datastore
+ * role family (so the datastore permissions boundary and the existing
+ * citadel-ds-* IAM grants apply) but distinct from the tenant-assumable
+ * `citadel-ds-<dataStoreId>` role.
+ */
+function provisionerResourceId(dataStoreId: string): string {
+  return `prov-${dataStoreId}`;
+}
+
 // --- Types ---
 
 interface AppSyncEventIdentity {
@@ -1044,60 +1055,85 @@ async function createDataStore(
       // the flag are unaffected — `provisionScopedCredentials` stays
       // undefined and provision() is called exactly as before.
       let provisionScopedCredentials: ScopedCredentials | undefined;
-      if (adapter.provisionRequiresScopedCredentials === true) {
-        const provisionPolicies = adapter.requiredPolicies(
-          config,
-          accountId,
-          region,
-        ).provision;
-        const provisionCrossAccountExternalId =
+      // CIT-585: the provision policies (s3:CreateBucket, ...) are attached to
+      // a transient PROVISIONER role, never to the tenant-assumable
+      // citadel-ds-<id> role (which is minted from `.connect` below). The
+      // provisioner is trusted by the platform Lambda role alone: no
+      // crossAccountRoleArn and no additional principal reach its trust
+      // policy, and it is assumed without the tenant's cross-account hop. It
+      // is a `citadel-ds-` role, so it carries the datastore permissions
+      // boundary (CIT-557) and falls under the existing citadel-ds-* grants.
+      const provisionerId = provisionerResourceId(dataStoreId);
+      let provisionerCreated = false;
+      try {
+        if (adapter.provisionRequiresScopedCredentials === true) {
+          const provisionPolicies = adapter.requiredPolicies(
+            config,
+            accountId,
+            region,
+          ).provision;
+          // Same write-time validation of the tenant's crossAccountRoleArn as
+          // the connect path; the id it returns is for the tenant hop, which
+          // the provisioner does not make.
           await validateCrossAccountConfig(config, policyManager, {
             org: callerOrgId,
             mode: "new",
           });
-        await policyManager.ensureRole(
-          dataStoreId,
-          provisionPolicies,
-          accountId,
-          "datastore",
-          config.crossAccountRoleArn,
-          await getAdditionalTrustedPrincipals(),
-          provisionCrossAccountExternalId,
-          { orgId: callerOrgId, agentId: dataStoreId, tags },
+          provisionerCreated = true;
+          await policyManager.ensureRole(
+            provisionerId,
+            provisionPolicies,
+            accountId,
+            "datastore",
+            undefined,
+            [],
+            undefined,
+            { orgId: callerOrgId, agentId: dataStoreId, tags },
+          );
+          provisionScopedCredentials = await policyManager.assumeScopedRole(
+            provisionerId,
+            accountId,
+            "datastore",
+          );
+        }
+
+        // Update status to PROVISIONING
+        await dynamodb.send(
+          new UpdateCommand({
+            TableName: DATASTORES_TABLE,
+            Key: { dataStoreId },
+            UpdateExpression: "SET #status = :status, updatedAt = :now",
+            ExpressionAttributeNames: { "#status": "status" },
+            ExpressionAttributeValues: {
+              ":status": "PROVISIONING",
+              ":now": new Date().toISOString(),
+            },
+          }),
         );
-        roleCreated = true;
-        provisionScopedCredentials = await policyManager.assumeScopedRole(
-          dataStoreId,
-          accountId,
-          "datastore",
-          config.crossAccountRoleArn,
-          provisionCrossAccountExternalId,
-          datastoreTrust(config, callerOrgId),
-        );
+
+        const provisionResult = provisionScopedCredentials
+          ? await retryFirstScopedCallOnAccessDenied(() =>
+              adapter.provision!(config, provisionScopedCredentials),
+            )
+          : await adapter.provision!(config, undefined);
+        resourceArn = provisionResult.resourceArn;
+        size = provisionResult.size;
+        records = provisionResult.records;
+      } finally {
+        // The provisioner only exists to create the resource: drop it as soon
+        // as provisioning ends, success or failure. A failed delete is logged
+        // and never masks the provisioning outcome.
+        if (provisionerCreated) {
+          try {
+            await policyManager.deleteRole(provisionerId, "datastore");
+          } catch (cleanupErr) {
+            console.error(
+              "createDataStore: failed to delete provisioner role (best-effort)",
+              { dataStoreId, cleanupErr },
+            );
+          }
+        }
       }
-
-      // Update status to PROVISIONING
-      await dynamodb.send(
-        new UpdateCommand({
-          TableName: DATASTORES_TABLE,
-          Key: { dataStoreId },
-          UpdateExpression: "SET #status = :status, updatedAt = :now",
-          ExpressionAttributeNames: { "#status": "status" },
-          ExpressionAttributeValues: {
-            ":status": "PROVISIONING",
-            ":now": new Date().toISOString(),
-          },
-        }),
-      );
-
-      const provisionResult = provisionScopedCredentials
-        ? await retryFirstScopedCallOnAccessDenied(() =>
-            adapter.provision!(config, provisionScopedCredentials),
-          )
-        : await adapter.provision!(config, undefined);
-      resourceArn = provisionResult.resourceArn;
-      size = provisionResult.size;
-      records = provisionResult.records;
 
       // CIT-299: adapters may enrich config during provision (e.g.
       // KnowledgeBaseAdapter adds collectionId). Persist the updated config

@@ -132,6 +132,29 @@ interface IntegrationEvent {
   keepResources?: boolean;
 }
 
+/**
+ * Idempotency key of one gateway-registration event (D-03: keyed by integration,
+ * not by event id, so a retried or re-delivered event for the same operation is
+ * skipped).
+ *
+ * `disconnectIntegration` (keepResources=true: target only) and
+ * `deleteIntegration` (full teardown) both emit `integration.disconnect.requested`,
+ * so the detail-type alone cannot tell them apart. A delete after a disconnect
+ * must still run (CIT-587), or the credential provider, secret and record would
+ * outlive an integration the user deleted. The two operations therefore get
+ * distinct keys.
+ */
+function idempotencyKeyFor(
+  detailType: string,
+  detail: IntegrationEvent,
+): string {
+  if (detailType === "integration.disconnect.requested") {
+    const operation = detail.keepResources ? "disconnect" : "delete";
+    return `${detailType}:${operation}:${detail.integrationId}`;
+  }
+  return `${detailType}:${detail.integrationId}`;
+}
+
 export async function handler(
   event: EventBridgeEvent<string, IntegrationEvent>,
 ) {
@@ -154,7 +177,7 @@ export async function handler(
   );
 
   // D-03: Use integrationId as idempotency key (not event.id) to handle race conditions
-  const idempotencyKey = `${detailType}:${detail.integrationId}`;
+  const idempotencyKey = idempotencyKeyFor(detailType, detail);
   const { executed } = await idempotencyGuard.withIdempotency(
     idempotencyKey,
     async () => {

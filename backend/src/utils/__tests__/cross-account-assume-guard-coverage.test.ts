@@ -99,7 +99,9 @@ describe("cross-account assume call sites are guarded (CIT-573)", () => {
       .filter((call) =>
         call.slice(0, 400).includes("config.crossAccountRoleArn"),
       );
-    expect(crossCalls.length).toBeGreaterThanOrEqual(4);
+    // The CREATE_NEW provisioner role (CIT-585) is assumed without the
+    // tenant's cross-account hop, so it is no longer one of these calls.
+    expect(crossCalls.length).toBeGreaterThanOrEqual(3);
     for (const call of crossCalls) {
       expect(call.slice(0, 500)).toMatch(/datastoreTrust\(/);
     }
