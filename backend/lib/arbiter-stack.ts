@@ -3773,6 +3773,31 @@ export class ArbiterStack extends cdk.Stack {
       true,
     );
 
+    // Resources the operator-run go-live check reads (CIT-615):
+    // backend/scripts/verify-ledger-export.mjs resolves them from this stack's
+    // outputs. See docs/RUNBOOKS.md citadel-ledger-export-lag.
+    new cdk.CfnOutput(this, "LedgerExportBucketName", {
+      value: ledgerExportBucket.bucketName,
+      description: "Object Lock archive bucket of the governance ledger export",
+    });
+    new cdk.CfnOutput(this, "LedgerExportKeyArn", {
+      value: ledgerExportKey.keyArn,
+      description: "KMS key that encrypts the ledger export bucket",
+    });
+    new cdk.CfnOutput(this, "LedgerExportStateParameterName", {
+      value: ledgerExportStateParamName,
+      description:
+        "SSM parameter holding the ledger export watermark and pending export",
+    });
+    new cdk.CfnOutput(this, "LedgerExportFunctionName", {
+      value: ledgerExportFunction.functionName,
+      description: "Lambda that starts the scheduled ledger exports",
+    });
+    new cdk.CfnOutput(this, "LedgerTableName", {
+      value: governanceLedgerTable.tableName,
+      description: "Governance ledger table the export copies",
+    });
+
     new events.Rule(this, "LedgerExportSchedule", {
       ruleName: `citadel-ledger-export-${props.environment}`,
       description:
