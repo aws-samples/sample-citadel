@@ -282,12 +282,15 @@ COUNTED_CLIENT_CODES = [
     "ServiceUnavailableException",
     "InternalServerException",
     "ModelTimeoutException",
-    "ModelNotReadyException",
     "ServiceQuotaExceededException",
     # ModelErrorException is classified service-side (the taxonomy cannot
     # tell an input-caused model error apart).
     "ModelErrorException",
 ]
+# Counted toward the circuit but NOT auto-retried (the fabricator deliberately
+# does not retry ModelNotReadyException, so the taxonomy leaves it UNKNOWN and
+# the breaker counts it through an explicit code list).
+COUNTED_NOT_RETRIED_CLIENT_CODES = ["ModelNotReadyException"]
 EXCLUDED_CLIENT_CODES = [
     "ValidationException",
     "AccessDeniedException",
@@ -311,7 +314,7 @@ def _transport_errors():
 
 
 class TestCountsTowardCircuit:
-    @pytest.mark.parametrize("code", COUNTED_CLIENT_CODES)
+    @pytest.mark.parametrize("code", COUNTED_CLIENT_CODES + COUNTED_NOT_RETRIED_CLIENT_CODES)
     def test_service_side_client_error_counts(self, code):
         assert counts_toward_circuit(_client_error(code)) is True
 
@@ -355,6 +358,25 @@ class TestBreakerCountsOnlyServiceSide:
 
         with pytest.raises(CircuitBreakerOpen):
             cb.call(boom)
+        assert cb.state == CircuitState.OPEN
+
+    @pytest.mark.parametrize("code", COUNTED_NOT_RETRIED_CLIENT_CODES)
+    def test_counted_but_not_retried_code_opens_circuit_across_calls(self, code):
+        cb = CircuitBreaker(failure_threshold=2, max_retries=5)
+        attempts = []
+
+        def boom():
+            attempts.append(1)
+            raise _client_error(code)
+
+        # No in-call retry: each call runs once and re-raises the original
+        # error, yet each failure counts, so the second call opens the circuit.
+        with pytest.raises(type(_client_error(code))):
+            cb.call(boom)
+        assert cb.state == CircuitState.CLOSED
+        with pytest.raises(type(_client_error(code))):
+            cb.call(boom)
+        assert len(attempts) == 2
         assert cb.state == CircuitState.OPEN
 
     @pytest.mark.parametrize("exc", _transport_errors(), ids=lambda e: type(e).__name__)

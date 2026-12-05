@@ -289,7 +289,7 @@ class TestApprovalDeniedClass:
 
 class TestCountsTowardCircuitClass:
     def test_only_service_side_classes_count(self):
-        for fc in FC:
+        for fc in list(FC):
             expected = fc in (FC.TRANSIENT, FC.THROTTLE, FC.TIMEOUT)
             assert ft.counts_toward_circuit_class(fc) is expected, fc
 
@@ -297,7 +297,6 @@ class TestCountsTowardCircuitClass:
         expected = {
             "TooManyRequestsException": FC.THROTTLE,
             "ServiceQuotaExceededException": FC.THROTTLE,
-            "ModelNotReadyException": FC.TRANSIENT,
             "ModelErrorException": FC.TRANSIENT,
             "EndpointConnectionError": FC.TRANSIENT,
             "ConnectionClosedError": FC.TRANSIENT,
@@ -310,3 +309,15 @@ class TestCountsTowardCircuitClass:
     def test_caller_caused_codes_stay_uncounted(self):
         for code in ("ValidationException", "AccessDeniedException", "ResourceNotFoundException"):
             assert ft.counts_toward_circuit_class(ft.classify(code)) is False, code
+
+    def test_model_not_ready_is_counted_by_breaker_but_not_auto_retryable(self):
+        # The fabricator's is_transient_bedrock_error is
+        # is_auto_retryable(classify(exc)); the breaker uses counts_toward_circuit.
+        # The two predicates differ on purpose for ModelNotReadyException.
+        for err in ("ModelNotReadyException", "modelNotReadyException"):
+            assert ft.is_auto_retryable(ft.classify(err)) is False, err
+            assert ft.counts_toward_circuit(err) is True, err
+
+    def test_counts_toward_circuit_rejects_caller_caused_and_near_miss_codes(self):
+        for code in ("ValidationException", "ModelNotReadyExceptionX", "NotModelNotReady"):
+            assert ft.counts_toward_circuit(code) is False, code

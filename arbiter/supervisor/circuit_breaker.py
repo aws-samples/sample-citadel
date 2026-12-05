@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from common.failure_taxonomy import (
     classify,
-    counts_toward_circuit_class,
+    counts_toward_circuit as _taxonomy_counts_toward_circuit,
     is_auto_retryable,
 )
 
@@ -39,12 +39,14 @@ def counts_toward_circuit(exc: BaseException) -> bool:
     """True iff ``exc`` is a service-side failure that may open the circuit.
 
     Only TRANSIENT, THROTTLE and TIMEOUT classes (per the failure taxonomy)
-    count. Caller-caused errors (ValidationException, AccessDeniedException,
+    count, plus ModelNotReadyException, which the taxonomy leaves UNKNOWN so
+    the fabricator does not retry it but which still means the service is
+    unhealthy. Caller-caused errors (ValidationException, AccessDeniedException,
     ResourceNotFoundException, ...) and unclassified errors never count, so one
     tenant's bad request cannot open the breaker shared by every tenant
     (CIT-604, Continuum 2026-12-04).
     """
-    return counts_toward_circuit_class(classify(exc))
+    return _taxonomy_counts_toward_circuit(exc)
 
 
 class CircuitBreaker:
