@@ -363,6 +363,20 @@ describe("evaluateTrustPolicy action matching (CIT-609)", () => {
     },
   );
 
+  it.each([
+    ["a long star run", "*".repeat(2000) + "x"],
+    ["alternating star and question mark", "*?".repeat(500) + "*x"],
+    ["star-prefixed repeats", "*s".repeat(500) + "*z"],
+  ])(
+    "evaluates a hostile non-matching pattern (%s) quickly with no grant",
+    (_n, action) => {
+      const start = Date.now();
+      const result = noCondition({ Action: action });
+      expect(Date.now() - start).toBeLessThan(100);
+      expect(result).toEqual([]);
+    },
+  );
+
   it("still passes a wildcard action that carries the ExternalId condition", () => {
     expect(
       evalPolicy(

@@ -139,14 +139,35 @@ const ASSUME_ROLE_ACTION = "sts:assumerole";
 /**
  * IAM action pattern match: case-insensitive, `*` matches any run of
  * characters and `?` any single character, anchored at both ends.
+ *
+ * The pattern comes from a customer's trust policy, so it is untrusted. A
+ * regex built from it backtracks exponentially on a run of stars, so this is a
+ * two-pointer glob matcher: O(pattern x action) worst case, no backtracking
+ * blow-up.
  */
 function actionPatternMatches(pattern: string, action: string): boolean {
-  const source = pattern
-    .toLowerCase()
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${source}$`).test(action);
+  const p = pattern.toLowerCase();
+  const a = action.toLowerCase();
+  let pi = 0;
+  let ai = 0;
+  let starPi = -1;
+  let starAi = 0;
+  while (ai < a.length) {
+    if (pi < p.length && p[pi] === "*") {
+      starPi = pi++;
+      starAi = ai;
+    } else if (pi < p.length && (p[pi] === "?" || p[pi] === a[ai])) {
+      pi++;
+      ai++;
+    } else if (starPi >= 0) {
+      pi = starPi + 1;
+      ai = ++starAi;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
 }
 
 /**
