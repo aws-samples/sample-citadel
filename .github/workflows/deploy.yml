@@ -15,10 +15,22 @@
 #      reviewer approves.
 #   3. ./deploy.sh is the only thing that runs `cdk deploy`. It refuses a
 #      HEAD that is not --expect-ref, a dirty or untracked tree, a stack list
-#      that drifted from bin/app.ts, any resource deletion and any hard
-#      replacement in the cdk diff, and it creates the API-key pepper before
-#      the first stack deploys. The diff is printed in the step log and kept
-#      in the uploaded deploy log.
+#      that drifted from bin/app.ts, a CDK bootstrap that is missing in the
+#      home region or in us-east-1 (the edge stack), any resource deletion and
+#      any hard replacement in the cdk diff, and it creates the API-key pepper
+#      before the first stack deploys. Before the deploy it records the four
+#      governance and authz mode parameters in deployment-mode-parameters.json
+#      (uploaded below) and prints the command that restores each one; it
+#      refuses a diff that deletes a mode parameter it could not read. After
+#      the backend stack it refuses the gateway and arbiter stacks while a
+#      minted role lacks its permissions boundary. The diff is printed in the
+#      step log and kept in the uploaded deploy log.
+#      The allow_deletions and allow_replacements inputs pass the matching
+#      deploy.sh override; read the diff in the run log first. A diff that
+#      deletes the governance or authz mode parameters (the create-only seed
+#      migration, docs/RUNBOOKS.md "Mode parameters after a deploy") needs
+#      allow_deletions. The no_verify input skips the post-deploy smoke; use it
+#      only for an environment that has no smoke fixtures yet.
 #   4. After the deploy, deploy.sh runs the deployed smoke test
 #      (backend/scripts/smoke/deployed-smoke.mjs) against the environment and
 #      fails the run when a check fails. Its JSON report is uploaded with the
@@ -36,6 +48,14 @@
 #   - OIDC identity provider configured in AWS for GitHub Actions
 #   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
 #     API-key pepper parameter (deploy.sh creates it when absent)
+#   - Read access for deploy.sh's preflights: ssm:GetParameter on the four
+#     mode parameters (/citadel/governance/enforce/<env>,
+#     /citadel/governance/effective_at/<env>,
+#     /citadel/authz/live-membership/<env>, /citadel/authz/role-gate/<env>),
+#     ssm:GetParameter on /cdk-bootstrap/*/version in the home region and in
+#     us-east-1 (the CDK bootstrap check), and iam:ListRoles, iam:GetRole and
+#     iam:GetPolicy (the permissions boundary check). deploy.sh never writes
+#     the mode parameters.
 #   - A Docker runtime on the runner (ubuntu-24.04-arm has one)
 #   - GitHub environment secrets: AWS_ROLE_ARN, CDK_DEFAULT_ACCOUNT
 #   - GitHub environment variables: ENVIRONMENT, CDK_DEFAULT_REGION
@@ -46,7 +66,8 @@
 #     prod-like names; ALARM_DELIVERY=none there needs a future
 #     ALARM_DELIVERY_NONE_ACK_UNTIL date.
 #   - Smoke fixtures: secrets SMOKE_USERNAME, SMOKE_PASSWORD and variables
-#     SMOKE_PROJECT_ID, SMOKE_ECHO_WORKFLOW_ID, SMOKE_TOOL_ID
+#     SMOKE_PROJECT_ID, SMOKE_ECHO_WORKFLOW_ID. SMOKE_TOOL_ID is optional:
+#     deploy.sh defaults it to smoke-echo-tool, the id the seeder registers.
 name: Deploy
 
 on:
@@ -60,6 +81,21 @@ on:
         default: dev
         type: choice
         options: [dev, staging, prod]
+      allow_deletions:
+        description: "Proceed even if the diff deletes resources (read the diff first)"
+        required: false
+        default: false
+        type: boolean
+      allow_replacements:
+        description: "Proceed even if the diff hard-replaces resources (read the diff first)"
+        required: false
+        default: false
+        type: boolean
+      no_verify:
+        description: "Skip the post-deploy smoke and health checks (only where no smoke fixtures exist yet)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-${{ inputs.environment || 'dev' }}
@@ -110,7 +146,8 @@ jobs:
       # Post-deploy smoke fixtures (CIT-561): a dedicated smoke user and the
       # project, Echo Demo workflow and smoke tool it exercises; see
       # backend/scripts/smoke/README.md. Unset in dev: deploy.sh skips the
-      # smoke with a warning. Unset elsewhere: deploy.sh fails the run.
+      # smoke with a warning. Unset elsewhere: deploy.sh fails the run (the
+      # no_verify input skips it on purpose). SMOKE_TOOL_ID is optional.
       SMOKE_USERNAME: ${{ secrets.SMOKE_USERNAME }}
       SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
       SMOKE_PROJECT_ID: ${{ vars.SMOKE_PROJECT_ID }}
@@ -157,7 +194,16 @@ jobs:
       # the diff gates, deploys every stack in order, invalidates CloudFront,
       # verifies the bundle, runs the health check and writes the manifest.
       - name: Deploy all stacks (./deploy.sh)
-        run: ./deploy.sh --expect-ref "$GITHUB_SHA" --all
+        env:
+          ALLOW_DELETIONS: ${{ inputs.allow_deletions }}
+          ALLOW_REPLACEMENTS: ${{ inputs.allow_replacements }}
+          NO_VERIFY: ${{ inputs.no_verify }}
+        run: |
+          overrides=()
+          if [ "$ALLOW_DELETIONS" = "true" ]; then overrides+=(--allow-deletions); fi
+          if [ "$ALLOW_REPLACEMENTS" = "true" ]; then overrides+=(--allow-replacements); fi
+          if [ "$NO_VERIFY" = "true" ]; then overrides+=(--no-verify); fi
+          ./deploy.sh --expect-ref "$GITHUB_SHA" --all "${overrides[@]}"
 
       - name: Upload deploy log and manifest
         if: always()
@@ -167,6 +213,7 @@ jobs:
           path: |
             deploy-*.log
             deployment-manifest.json
+            deployment-mode-parameters.json
             deployment-smoke-report.json
           if-no-files-found: warn
 
