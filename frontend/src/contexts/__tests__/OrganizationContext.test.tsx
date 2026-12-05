@@ -243,3 +243,81 @@ describe('OrganizationContext — draft storage lifecycle (CIT-602)', () => {
     expect(localStorage.getItem(draftKey('sub-a'))).toBeNull();
   });
 });
+
+describe('OrganizationContext — isOrgAdmin (CIT-567)', () => {
+  const profile = (role: string) => ({
+    userId: 'u1', email: 'a@b.com', name: 'User', givenName: 'A', familyName: 'B',
+    role, organization: 'Acme', status: 'active', enabled: true, createdAt: '2024-01-01',
+  });
+
+  function RoleConsumer() {
+    const { isAdmin, isOrgAdmin, organizations, selectedOrganization, organizationExternalId, loading } =
+      useOrganization();
+    if (loading) return <div>loading</div>;
+    return (
+      <div>
+        <span data-testid="is-admin">{String(isAdmin)}</span>
+        <span data-testid="is-org-admin">{String(isOrgAdmin)}</span>
+        <span data-testid="orgs">{organizations.join('|')}</span>
+        <span data-testid="selected">{selectedOrganization ?? 'none'}</span>
+        <span data-testid="external-id">{organizationExternalId ?? 'none'}</span>
+      </div>
+    );
+  }
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    (userManagementService.listOrganizations as jest.Mock).mockResolvedValue([
+      { name: 'Acme' },
+      { name: 'Globex' },
+    ]);
+  });
+
+  async function renderAs(role: string) {
+    (userManagementService.getCurrentUserProfile as jest.Mock).mockResolvedValue(profile(role));
+    render(<OrganizationProvider><RoleConsumer /></OrganizationProvider>);
+    await waitFor(() => expect(screen.queryByText('loading')).not.toBeInTheDocument());
+  }
+
+  it('is true for org-admin and leaves isAdmin false', async () => {
+    await renderAs('org-admin');
+    expect(screen.getByTestId('is-org-admin')).toHaveTextContent('true');
+    expect(screen.getByTestId('is-admin')).toHaveTextContent('false');
+  });
+
+  it('is false for the platform admin, who keeps isAdmin', async () => {
+    await renderAs('admin');
+    expect(screen.getByTestId('is-org-admin')).toHaveTextContent('false');
+    expect(screen.getByTestId('is-admin')).toHaveTextContent('true');
+  });
+
+  it.each(['developer', 'architect', 'viewer', 'org-administrator', 'Org-Admin'])(
+    'is false for %s (exact group match only)',
+    async (role) => {
+      await renderAs(role);
+      expect(screen.getByTestId('is-org-admin')).toHaveTextContent('false');
+      expect(screen.getByTestId('is-admin')).toHaveTextContent('false');
+    },
+  );
+
+  it('is false while there is no profile', async () => {
+    (userManagementService.getCurrentUserProfile as jest.Mock).mockResolvedValue(null);
+    render(<OrganizationProvider><RoleConsumer /></OrganizationProvider>);
+    await waitFor(() => expect(screen.queryByText('loading')).not.toBeInTheDocument());
+    expect(screen.getByTestId('is-org-admin')).toHaveTextContent('false');
+  });
+
+  it('scopes an org-admin to its own organisation: no cross-organisation list, no "All Organizations", no external id', async () => {
+    await renderAs('org-admin');
+    expect(screen.getByTestId('orgs')).toHaveTextContent(/^Acme$/);
+    expect(screen.getByTestId('selected')).toHaveTextContent(/^Acme$/);
+    expect(userManagementService.listOrganizations).not.toHaveBeenCalled();
+    expect(userManagementService.issueOrganizationExternalId).not.toHaveBeenCalled();
+    expect(screen.getByTestId('external-id')).toHaveTextContent('none');
+  });
+
+  it('still lists every organisation for the platform admin', async () => {
+    await renderAs('admin');
+    expect(screen.getByTestId('orgs')).toHaveTextContent('All Organizations|Acme|Globex');
+  });
+});
