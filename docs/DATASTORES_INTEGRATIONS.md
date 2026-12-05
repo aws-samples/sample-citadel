@@ -283,6 +283,10 @@ The direction field lives on bindings, not on DataStore or Integration items. Th
 
 Each integration gets a dedicated IAM role: `citadel-int-{integrationId}`. When an agent runs a tool with integration bindings, the Worker_Wrapper aggregates all binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials.
 
+### S3 Bucket Names and Ownership (CREATE_NEW)
+
+For an S3 `CREATE_NEW` datastore, `S3Adapter.preflight` trims and lowercases the bucket name once, writes it back to the config and checks it against the bucket-name rules (3-63 characters, lowercase letters, digits, `.` and `-`, no leading or trailing `.` or `-`, no `..`). The ownership preflight, the IAM policies and `provision` therefore act on one name, and a mixed-case spelling of an existing bucket is looked up as that bucket and refused. `provision` never treats a `CreateBucket` 200 as proof of a new bucket (in us-east-1 it also answers 200 for a bucket the account already owns): it reads `GetBucketTagging` with the provisioner credentials, tags the bucket only when it has no tag set, accepts a tag set that already names this datastore and organisation, and refuses any other tag set without tagging. The provisioner role's policy holds `s3:GetBucketTagging` and `s3:PutBucketTagging` on that one bucket (`requiredPolicies().provision`). To find buckets whose tags were rewritten before this check existed, run `npm run datastores:scan-s3-tags` (see [RUNBOOKS.md](RUNBOOKS.md#s3-datastore-bucket-tag-scan)).
+
 ### Cross-Account Roles and the Organisation External Id
 
 A data store may name a customer role with `config.crossAccountRoleArn`. A cross-account role takes two hops, and both present the same STS external id:
