@@ -178,13 +178,16 @@ describe("agent-resolver — dispatch enumeration completeness", () => {
     );
   });
 
-  test("updateAgentStatus runs the role gate with the conversation kind before any read or write (CIT-584)", () => {
+  test("updateAgentStatus runs the role gate with the project kind and the update action before any read or write (CIT-584, CIT-599)", () => {
     const body = functionBody(findTopLevelFunction(sf, "updateAgentStatus"));
     const gates = collectCalls(body, sf).filter(
       (c) => c.callee === "assertWriteAllowed",
     );
     expect(gates).toHaveLength(1);
-    expect(gates[0].node.arguments[0].getText(sf)).toBe('"conversation"');
+    expect(gates[0].node.arguments[0].getText(sf)).toBe('"project"');
+    expect(gates[0].node.arguments[2].getText(sf)).toMatch(
+      /action:\s*"update"/,
+    );
     const sends = collectCalls(body, sf).filter((c) =>
       c.callee.endsWith(".send"),
     );

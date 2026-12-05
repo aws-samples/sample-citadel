@@ -411,10 +411,10 @@ export class ProjectsStack extends cdk.Stack {
           // Dimension of the role-gate and live-role metrics (utils/emf.ts);
           // unset would label them with the default "dev".
           ENVIRONMENT: props.environment,
-          // Role gate (utils/write-gate.ts, "conversation" kind on
-          // updateAgentStatus, CIT-584): the parameter is owned by
-          // BackendStack and referenced here by deterministic name, as for
-          // the conversation resolver.
+          // Role gate (utils/write-gate.ts, "project" kind with the update
+          // action on updateAgentStatus, CIT-584, CIT-599): the parameter is
+          // owned by BackendStack and referenced here by deterministic name,
+          // as for the conversation resolver.
           ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
           // Live role (CIT-551): the mode parameter, owned by BackendStack and
           // referenced by deterministic name.

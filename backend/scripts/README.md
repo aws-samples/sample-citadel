@@ -94,7 +94,14 @@ organisation _name_ in `orgId` (decision 228b3cc8). Apps from before the
 server-side stamping can carry it in another case (manifest `default`, `#META`
 `Default`). An organisation difference that is only letter case counts as equal,
 and the stamped value is the canonical name from the organisations table
-(`--organizations-table` or `ORGANIZATIONS_TABLE`; organisation rows only). The
+(`--organizations-table` or `ORGANIZATIONS_TABLE`). The table is read (strongly
+consistent) and matched by the shared tombstone-aware matcher in
+`src/utils/org-identity.ts`, the one the resolvers use (CIT-603): organisations
+are compared by canonical id, and a name whose `NAME#` row is a tombstone belongs
+to a deleted organisation, so it is refused (`organisation-not-found`) instead of
+being mapped onto a live organisation that differs only by case. A `#META` name
+that differs from the manifest's by case must denote the same live organisation,
+otherwise `meta-differs-from-manifest`. The
 reconciler compares the top-level `orgId` with `manifest.orgId` by exact string,
 so for such an app the same write also sets `manifest.orgId` to the canonical
 name (the plan line shows `manifestOrgId=default->Default`); every other manifest

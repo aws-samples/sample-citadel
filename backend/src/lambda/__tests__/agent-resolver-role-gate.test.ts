@@ -1,6 +1,6 @@
 /**
  * Role gate on agent-resolver's updateAgentStatus (CIT-584, remainder of
- * CIT-427). The gate itself is covered in utils/__tests__/write-gate.test.ts;
+ * CIT-427; CIT-599 moved it to the project kind like the sibling mutations). The gate itself is covered in utils/__tests__/write-gate.test.ts;
  * here we pin which field calls it, with what row, that a denial stops the
  * write before any read or event, and that the read path stays ungated.
  * A second block runs the real gate against a mocked SSM mode parameter.
@@ -84,12 +84,13 @@ describe("agent-resolver role gate wiring", () => {
 
   afterEach(() => jest.restoreAllMocks());
 
-  test("updateAgentStatus: the gate runs with the conversation kind and the write action", async () => {
+  test("updateAgentStatus: the gate runs with the project kind, the update action and the target project", async () => {
     mockProject();
     await invoke(makeEvent("updateAgentStatus"));
     expect(gateSpy).toHaveBeenCalledTimes(1);
-    expect(gateSpy).toHaveBeenCalledWith("conversation", expect.anything(), {
-      action: "write",
+    expect(gateSpy).toHaveBeenCalledWith("project", expect.anything(), {
+      action: "update",
+      projectId: "proj-1",
     });
   });
 
@@ -140,16 +141,53 @@ describe("agent-resolver role gate, real gate", () => {
     setMode("strict");
     await expect(
       invoke(makeEvent("updateAgentStatus", ["guest"])),
-    ).rejects.toThrow(/platform role is required/);
+    ).rejects.toThrow(/project:update permission required/);
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 
-  test("strict: a developer may write an agent status", async () => {
+  test("strict: a developer is refused (project:update is not a developer permission)", async () => {
     setMode("strict");
     await expect(
       invoke(makeEvent("updateAgentStatus", ["developer"])),
-    ).resolves.toMatchObject({ agentId: "agent-1", status: "WORKING" });
-    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+    ).rejects.toThrow(/project:update permission required/);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+  });
+
+  test.each(["project_manager", "architect", "admin"])(
+    "strict: a %s may write an agent status",
+    async (role) => {
+      setMode("strict");
+      await expect(
+        invoke(makeEvent("updateAgentStatus", [role])),
+      ).resolves.toMatchObject({ agentId: "agent-1", status: "WORKING" });
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(1);
+    },
+  );
+
+  test("shadow: a developer is logged and the write proceeds", async () => {
+    setMode("shadow");
+    await expect(
+      invoke(makeEvent("updateAgentStatus", ["developer"])),
+    ).resolves.toMatchObject({ agentId: "agent-1" });
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining("role_gate_denied"),
+    );
+    expect(console.warn).toHaveBeenCalledWith(
+      expect.stringContaining('"kind":"project"'),
+    );
+  });
+
+  test("strict: a project that does not exist is denied by the gate, with no write", async () => {
+    setMode("strict");
+    ddbMock.reset();
+    ddbMock.on(GetCommand).resolves({});
+    await expect(
+      invoke(makeEvent("updateAgentStatus", ["architect"])),
+    ).rejects.toThrow("Access denied");
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
   });
 
   test("shadow: the no-role caller is logged and the write proceeds", async () => {

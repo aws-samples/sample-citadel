@@ -100,11 +100,14 @@ export function sameOrganisation(
  * The organisations table as an OrgDirectory: every organisation row (no
  * `itemType`) and the name of every tombstoned `NAME#` row. Live reservation
  * rows are neither. A scan, because the table has no index on name; it holds
- * one row per organisation plus one reservation row per name.
+ * one row per organisation plus one reservation row per name. Request
+ * handlers read eventually consistent; an owner-run script that acts on the
+ * list passes `consistentRead: true`.
  */
 export async function listOrganisationDirectory(
   doc: DynamoDBDocumentClient,
   tableName: string,
+  options: { consistentRead?: boolean } = {},
 ): Promise<OrgDirectory> {
   const live: LiveOrganisation[] = [];
   const deletedNames: string[] = [];
@@ -118,6 +121,7 @@ export async function listOrganisationDirectory(
         ProjectionExpression: "orgId, #name, itemType",
         ExpressionAttributeNames: { "#name": "name" },
         ExpressionAttributeValues: { ":tombstone": TOMBSTONE_ITEM_TYPE },
+        ...(options.consistentRead ? { ConsistentRead: true } : {}),
         ...(lastKey ? { ExclusiveStartKey: lastKey } : {}),
       }),
     );
