@@ -477,3 +477,83 @@ export function authorizeImportInvoke(args: {
   });
   return "legacy";
 }
+
+// ─── HTTP_ENDPOINT + SIGV4 (CIT-608) ─────────────────────────
+
+/**
+ * Metric for a roleless SIGV4 HTTP invoke that the legacy grace period still
+ * lets sign with the platform identity. `Protocol` is HTTP_ENDPOINT.
+ */
+export const HTTP_SIGV4_LEGACY_PLATFORM_INVOKE_METRIC =
+  "HttpSigv4LegacyPlatformInvoke";
+
+/** True for an invocation that signs its HTTP request with SigV4. */
+export function isHttpSigv4Invocation(invocation: {
+  protocol?: unknown;
+  auth?: { mode?: unknown } | null;
+}): boolean {
+  return (
+    invocation.protocol === "HTTP_ENDPOINT" && invocation.auth?.mode === "SIGV4"
+  );
+}
+
+/**
+ * Whose credentials sign an HTTP_ENDPOINT SIGV4 request: the credentials
+ * assumed from the record's own role (`"vended"`), or, only for a roleless
+ * legacy record inside the grace period, the platform's (`"legacy"`).
+ *
+ * A record that names a role never signs as the platform, cutoff or not: with
+ * no assumed credentials it is refused. A roleless record is refused once the
+ * legacy cutoff has passed (the same {@link legacyCutoffState} that governs
+ * the AWS-native protocols); before it, the invoke is allowed with a warning
+ * log and a metric on every use.
+ */
+export function authorizeHttpSigv4Invoke(args: {
+  invocation: Pick<AgentInvocationBlock, "roleArn">;
+  hasVendedCredentials: boolean;
+  now?: number;
+}): "vended" | "legacy" {
+  const roleArn = nonBlank(args.invocation.roleArn);
+  if (roleArn) {
+    if (args.hasVendedCredentials) return "vended";
+    throw new ImportInvokeIdentityError(
+      "HTTP_ENDPOINT SIGV4 refused: the record's invoke role was not assumed, so no credentials are available; not signing with the platform identity",
+    );
+  }
+  allowRolelessHttpSigvDuringGrace("invoke", args.now);
+  return "legacy";
+}
+
+/**
+ * Throw unless the legacy grace period still allows a roleless SIGV4 HTTP
+ * record to be used. Inside the period, log a warning and count it. Used by
+ * the invoke and attestation paths.
+ */
+export function allowRolelessHttpSigvDuringGrace(
+  action: string,
+  now?: number,
+): void {
+  if (legacyCutoffState(now ?? Date.now()) === "refused") {
+    throw new ImportInvokeIdentityError(
+      `HTTP_ENDPOINT SIGV4 ${action} refused: the record has no invoke role (invocation.roleArn), and SIGV4 requests are signed with the credentials of that role, never the platform's. Re-import the agent with an invoke role.`,
+    );
+  }
+  console.warn(
+    JSON.stringify({
+      level: "warn",
+      msg: "HTTP_ENDPOINT SIGV4 record has no invoke role; legacy grace period lets it use the platform identity",
+      action,
+    }),
+  );
+  emitMetrics({
+    namespace: IMPORT_IDENTITY_METRIC_NAMESPACE,
+    metrics: [
+      {
+        name: HTTP_SIGV4_LEGACY_PLATFORM_INVOKE_METRIC,
+        value: 1,
+        unit: "Count",
+      },
+    ],
+    dimensions: { Protocol: "HTTP_ENDPOINT" },
+  });
+}

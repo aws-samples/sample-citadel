@@ -5,10 +5,13 @@
  *
  *   - credentialProvider supplied  -> SignatureV4 is built with THOSE credentials;
  *                                     the default provider is never constructed.
- *   - cross-account roleArn but NO credentialProvider (nothing was vended)
- *                                  -> SIGV4 is REFUSED: no signer, no default
+ *   - a roleArn (same- or cross-account) but NO credentialProvider (nothing was
+ *     vended)                      -> SIGV4 is REFUSED: no signer, no default
  *                                     provider, no outbound request.
- *   - same-account / no roleArn    -> unchanged (default chain).
+ *   - no roleArn (CIT-608)         -> refused once IMPORT_INVOKE_LEGACY_CUTOFF
+ *                                     has passed (the default); inside the
+ *                                     grace period it signs as the platform,
+ *                                     with a warning log and a metric.
  *   - non-SIGV4 modes              -> unaffected.
  *
  * `@aws-sdk/signature-v4` and `@aws-sdk/credential-provider-node` are mocked so
@@ -30,6 +33,9 @@ const mockDefaultProvider = jest.fn(() => DEFAULT_CHAIN);
 jest.mock("@aws-sdk/credential-provider-node", () => ({
   defaultProvider: mockDefaultProvider,
 }));
+
+const mockEmitMetrics = jest.fn();
+jest.mock("../../../utils/emf", () => ({ emitMetrics: mockEmitMetrics }));
 
 import { HttpEndpointAdapter } from "../http-endpoint-adapter";
 import type {
@@ -95,10 +101,13 @@ const baseReq: InvokeRequest = { prompt: "hello", sessionId: "s1" };
 beforeEach(() => {
   jest.clearAllMocks();
   process.env.ACCOUNT_ID = DEPLOY_ACCOUNT;
+  delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
+  delete process.env.AGENTCORE_RUNTIME_LEGACY_CUTOFF;
 });
 
 afterAll(() => {
   delete process.env.ACCOUNT_ID;
+  delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
 });
 
 describe("HttpEndpointAdapter SIGV4 — assumed credentials", () => {
@@ -160,24 +169,74 @@ describe("HttpEndpointAdapter SIGV4 — assumed credentials", () => {
     expect(transport).not.toHaveBeenCalled();
   });
 
-  it("keeps the default chain for a same-account role (unchanged)", async () => {
+  it("signs a same-account role with the assumed credentials, never the platform chain", async () => {
+    const transport = makeTransport();
+    const adapter = new HttpEndpointAdapter({
+      transport,
+      dnsLookup: publicLookup,
+      credentialProvider: ASSUMED,
+    });
+
+    await adapter.invoke(baseReq, descriptorFor({ roleArn: SAME_ROLE }));
+
+    const cfg = (mockSignatureV4.mock.calls[0] as unknown[])[0] as {
+      credentials: unknown;
+    };
+    expect(cfg.credentials).toEqual(ASSUMED);
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("REFUSES a same-account role when no credentials were vended, even inside the grace period", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
     const transport = makeTransport();
     const adapter = new HttpEndpointAdapter({
       transport,
       dnsLookup: publicLookup,
     });
 
-    await adapter.invoke(baseReq, descriptorFor({ roleArn: SAME_ROLE }));
+    await expect(
+      adapter.invoke(baseReq, descriptorFor({ roleArn: SAME_ROLE })),
+    ).rejects.toThrow(/not signing with the platform identity/);
 
-    expect(mockDefaultProvider).toHaveBeenCalledTimes(1);
-    const cfg = (mockSignatureV4.mock.calls[0] as unknown[])[0] as {
-      credentials: unknown;
-    };
-    expect(cfg.credentials).toBe(DEFAULT_CHAIN);
-    expect(transport).toHaveBeenCalledTimes(1);
+    expect(mockSignatureV4).not.toHaveBeenCalled();
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
   });
 
-  it("keeps the default chain when no roleArn is set (unchanged)", async () => {
+  it("REFUSES SIGV4 with no roleArn after the legacy cutoff (the default)", async () => {
+    const transport = makeTransport();
+    const adapter = new HttpEndpointAdapter({
+      transport,
+      dnsLookup: publicLookup,
+    });
+
+    await expect(adapter.invoke(baseReq, descriptorFor({}))).rejects.toThrow(
+      /no invoke role/,
+    );
+
+    expect(mockSignatureV4).not.toHaveBeenCalled();
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
+    expect(DEFAULT_CHAIN).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("REFUSES SIGV4 with no roleArn when the cutoff date has passed", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2020-01-01T00:00:00Z";
+    const adapter = new HttpEndpointAdapter({
+      transport: makeTransport(),
+      dnsLookup: publicLookup,
+    });
+
+    await expect(adapter.invoke(baseReq, descriptorFor({}))).rejects.toThrow(
+      /no invoke role/,
+    );
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
+  });
+
+  it("allows SIGV4 with no roleArn before the cutoff, with a warning and a metric", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
     const transport = makeTransport();
     const adapter = new HttpEndpointAdapter({
       transport,
@@ -186,8 +245,31 @@ describe("HttpEndpointAdapter SIGV4 — assumed credentials", () => {
 
     await adapter.invoke(baseReq, descriptorFor({}));
 
-    expect(mockDefaultProvider).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(mockEmitMetrics).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metrics: [
+          expect.objectContaining({ name: "HttpSigv4LegacyPlatformInvoke" }),
+        ],
+        dimensions: { Protocol: "HTTP_ENDPOINT" },
+      }),
+    );
     expect(transport).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("never touches the platform chain for a vended invoke, cutoff or not", async () => {
+    process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
+    const adapter = new HttpEndpointAdapter({
+      transport: makeTransport(),
+      dnsLookup: publicLookup,
+      credentialProvider: ASSUMED,
+    });
+
+    await adapter.invoke(baseReq, descriptorFor({ roleArn: CROSS_ROLE }));
+
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
+    expect(mockEmitMetrics).not.toHaveBeenCalled();
   });
 
   it("does not refuse a non-SIGV4 call that carries a cross-account roleArn (no signing involved)", async () => {

@@ -69,6 +69,7 @@ import {
 import { parsePublicHttpsUrl, UrlRejectedError } from "../utils/url-safety";
 import {
   evaluateImportInvokeIdentity,
+  isHttpSigv4Invocation,
   isImportInvokeProtocol,
 } from "../utils/import-invoke-identity";
 import {
@@ -2839,6 +2840,27 @@ export function validateImportInvokeIdentity(
   // value cannot slip past a comparison that a trimmed one would fail.
   const protocol = trimmedWhenString(invocation?.protocol);
   const rawTarget = invocation?.target;
+  // CIT-608: a SIGV4 HTTP target is signed as the record's own invoke role,
+  // so registering one without a role is refused for every caller.
+  if (
+    invocation &&
+    isHttpSigv4Invocation({
+      protocol,
+      auth: isPlainObject(invocation.auth) ? invocation.auth : undefined,
+    }) &&
+    !(
+      nonBlankString(root.invocationRoleArn) ??
+      nonBlankString(invocation.roleArn)
+    )
+  ) {
+    return {
+      valid: false,
+      errors: [
+        "HTTP_ENDPOINT with SIGV4 auth requires an invoke role (invocationRoleArn): the request is signed with credentials assumed from that role, never the platform's",
+      ],
+      platformTargetApproved: false,
+    };
+  }
   if (
     !invocation ||
     !isImportInvokeProtocol(protocol) ||

@@ -142,6 +142,7 @@ describe("validateImportDescriptor: AGENTCORE_RUNTIME invoke identity", () => {
       descriptor({
         protocol: "HTTP_ENDPOINT",
         target: "https://agent.example.com/invoke",
+        auth: { mode: "NONE" },
       }),
       asArchitect,
     );

@@ -303,8 +303,9 @@ describe("testImportedAgent — HTTP_ENDPOINT SIGV4 signs as the assumed role", 
     expect(mockSafeFetch).not.toHaveBeenCalled();
   });
 
-  it("same-account admin is unchanged: no assume, signs with the default chain", async () => {
+  it("same-account admin with a role: assumes it and signs with the assumed credentials (CIT-608)", async () => {
     asAdmin();
+    mockVend.mockResolvedValue({ ...vendedOk(), roleArn: SAME_ROLE });
 
     const res = await testImportedAgent(
       sigv4Input({ invocationRoleArn: SAME_ROLE, account: DEPLOY_ACCOUNT }),
@@ -312,9 +313,9 @@ describe("testImportedAgent — HTTP_ENDPOINT SIGV4 signs as the assumed role", 
     );
 
     expect(res.ok).toBe(true);
-    expect(mockVend).not.toHaveBeenCalled();
-    expect(mockDefaultProvider).toHaveBeenCalledTimes(1);
-    expect(signerCredentials()).toBe(DEFAULT_CHAIN);
+    expect(mockVend).toHaveBeenCalledTimes(1);
+    expect(signerCredentials()).toMatchObject({ accessKeyId: ASSUMED_KEY });
+    expect(mockDefaultProvider).not.toHaveBeenCalled();
   });
 
   it("same-account non-admin is still refused by the platform-identity gate", async () => {

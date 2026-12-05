@@ -2861,6 +2861,7 @@ describe("attestAgentImport", () => {
       status?: "pending" | "attested";
       attestedBy?: string;
       attestedAt?: string;
+      invocation?: Record<string, unknown>;
     } = {},
   ) {
     const ga: Record<string, unknown> = {
@@ -2881,7 +2882,7 @@ describe("attestAgentImport", () => {
         orgId: opts.orgId ?? ORG,
         manifest: {},
         origin: { sourceArn: SOURCE_ARN, ownership: "external" },
-        invocation: {
+        invocation: opts.invocation ?? {
           protocol: "AGENTCORE_RUNTIME",
           target: SOURCE_ARN,
           auth: { mode: "SIGV4" },
@@ -3086,6 +3087,80 @@ describe("attestAgentImport", () => {
     expect(emittedAttested()[0].payload).toEqual(
       expect.objectContaining({ orgId: "other-org" }),
     );
+  });
+
+  describe("HTTP_ENDPOINT SIGV4 record without an invoke role (CIT-608)", () => {
+    const httpInvocation = (extra: Record<string, unknown> = {}) => ({
+      protocol: "HTTP_ENDPOINT",
+      target: "https://agent.example.com/invoke",
+      auth: { mode: "SIGV4" },
+      mode: "sync",
+      ...extra,
+    });
+
+    beforeEach(() => {
+      delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
+      delete process.env.AGENTCORE_RUNTIME_LEGACY_CUTOFF;
+      mockIsAdminFromEvent.mockReturnValue(true);
+      mockUpdateResource.mockResolvedValue(
+        importedAgentRecord({ status: "attested", attestedBy: "admin-1" }),
+      );
+    });
+
+    afterEach(() => {
+      delete process.env.IMPORT_INVOKE_LEGACY_CUTOFF;
+    });
+
+    it("is refused after the legacy cutoff (the default): no write", async () => {
+      mockGetResource.mockResolvedValue(
+        importedAgentRecord({ invocation: httpInvocation() }),
+      );
+
+      await expect(attestAgentImport("rec-imp", adminEvent)).rejects.toThrow(
+        /SIGV4 attestation refused/,
+      );
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+    });
+
+    it("is attested inside the grace period, with a warning", async () => {
+      process.env.IMPORT_INVOKE_LEGACY_CUTOFF = "2999-01-01T00:00:00Z";
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockGetResource.mockResolvedValue(
+        importedAgentRecord({ invocation: httpInvocation() }),
+      );
+
+      await attestAgentImport("rec-imp", adminEvent);
+
+      expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalled();
+      warn.mockRestore();
+    });
+
+    it("is attested when the record names a role", async () => {
+      mockGetResource.mockResolvedValue(
+        importedAgentRecord({
+          invocation: httpInvocation({
+            roleArn: "arn:aws:iam::222222222222:role/citadel-access",
+          }),
+        }),
+      );
+
+      await attestAgentImport("rec-imp", adminEvent);
+
+      expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves non-SIGV4 HTTP records unaffected", async () => {
+      mockGetResource.mockResolvedValue(
+        importedAgentRecord({
+          invocation: httpInvocation({ auth: { mode: "API_KEY" } }),
+        }),
+      );
+
+      await attestAgentImport("rec-imp", adminEvent);
+
+      expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("emit failure does NOT fail the mutation — the attested agent is still returned", async () => {
