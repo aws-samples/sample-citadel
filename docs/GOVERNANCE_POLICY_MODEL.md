@@ -166,6 +166,7 @@ The role gate is separate from the governance mode above. It decides whether a c
   | Caller group      | `project:update`                   | `updateAgentStatus` under `strict`                                                       |
   | ----------------- | ---------------------------------- | ---------------------------------------------------------------------------------------- |
   | `admin`           | yes (admin holds every permission) | allowed                                                                                  |
+  | `org-admin`       | no                                 | refused with `UnauthorizedError: project:update permission required to update a project` |
   | `project_manager` | yes                                | allowed                                                                                  |
   | `architect`       | yes                                | allowed                                                                                  |
   | `developer`       | no                                 | refused with `UnauthorizedError: project:update permission required to update a project` |

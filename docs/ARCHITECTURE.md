@@ -261,7 +261,7 @@ The Bedrock model each arbiter role uses is resolved at runtime rather than hard
 ### User Authentication
 
 - Cognito User Pools handle email/password authentication
-- Four RBAC groups: `admin`, `project_manager`, `architect`, `developer`
+- Five RBAC groups: `admin` (platform), `org-admin` (one organisation, see [TENANCY.md](TENANCY.md#admin-tiers-and-cross-tenant-role-assignment-rr-08)), `project_manager`, `architect`, `developer`
 - AppSync uses `@aws_cognito_user_pools` directive for user-facing operations
 - AppSync uses `@aws_iam` directive for service-to-service operations (fan-out, progress publishing)
 
