@@ -681,6 +681,47 @@ describe("ArbiterStack — handler env-var parity (deployment contract)", () => 
   });
 
   // -----------------------------------------------------------------
+  // CIT-632: the supervisor reads its loop bounds from the function env at
+  // call time. The values must match the DEFAULT_SUPERVISOR_* constants in
+  // arbiter/supervisor/index.py, so a deployed function behaves like the
+  // documented defaults until an operator changes them.
+  // -----------------------------------------------------------------
+  test("supervisor loop caps are wired with the documented defaults", () => {
+    const fns = template.findResources("AWS::Lambda::Function");
+    const match = Object.entries(fns).find(([id]) =>
+      id.startsWith("SupervisorAgent"),
+    );
+    expect(match).toBeDefined();
+    const vars =
+      (
+        match![1] as {
+          Properties?: {
+            Environment?: { Variables?: Record<string, unknown> };
+          };
+        }
+      ).Properties?.Environment?.Variables ?? {};
+    expect(vars.SUPERVISOR_MAX_ROUNDS).toBe("25");
+    expect(vars.SUPERVISOR_MAX_DISPATCHES_PER_ROUND).toBe("16");
+    expect(vars.SUPERVISOR_TOOL_RESULT_MAX_CHARS).toBe("16000");
+
+    const src = fs.readFileSync(
+      path.join(ARBITER_ROOT, "supervisor/index.py"),
+      "utf8",
+    );
+    const pyDefault = (name: string) =>
+      src.match(new RegExp(`^${name}\\s*=\\s*(\\d+)`, "m"))?.[1];
+    expect(pyDefault("DEFAULT_SUPERVISOR_MAX_ROUNDS")).toBe(
+      vars.SUPERVISOR_MAX_ROUNDS,
+    );
+    expect(pyDefault("DEFAULT_SUPERVISOR_MAX_DISPATCHES_PER_ROUND")).toBe(
+      vars.SUPERVISOR_MAX_DISPATCHES_PER_ROUND,
+    );
+    expect(pyDefault("DEFAULT_SUPERVISOR_TOOL_RESULT_MAX_CHARS")).toBe(
+      vars.SUPERVISOR_TOOL_RESULT_MAX_CHARS,
+    );
+  });
+
+  // -----------------------------------------------------------------
   // Execution pause/resume engine: APPROVAL_GATE_ENABLED must be set on
   // the StepRunnerFunction (executor.py reads it at module level) with
   // default 'false', and APPROVAL_TIMEOUT_SECONDS must be set on the

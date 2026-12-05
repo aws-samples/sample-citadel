@@ -215,6 +215,18 @@ Worker agents run user-uploaded Python code in an isolated subprocess (`subproce
 
 The Supervisor uses a circuit breaker for Bedrock API calls with three states: CLOSED (normal), OPEN (rejecting — after 3 failures), HALF_OPEN (probe after 30s recovery timeout). Retries use exponential backoff with full jitter. This prevents cascading failures when Bedrock is throttled or unavailable.
 
+### Supervisor Loop Bounds
+
+Every `task.completion` re-runs Converse on the growing conversation and dispatches again while the model emits `toolUse`, so a hostile agent output could otherwise keep an orchestration going and spend Bedrock quota. The Supervisor keeps a `roundCount` on the orchestration row and adds one before each Converse call in `_run_orchestration`. The counter lives on the row, so it survives `task.completion` re-entry and the escalation resume path (CIT-032). Three environment variables on the Supervisor function set the bounds. The function reads each one at call time, and an unset, non-numeric or non-positive value uses the default:
+
+| Variable | Default | Effect when exceeded |
+| --- | --- | --- |
+| `SUPERVISOR_MAX_ROUNDS` | 25 | The next round fails with reason `round_cap_exceeded`. No Converse call and no SQS dispatch happen. |
+| `SUPERVISOR_MAX_DISPATCHES_PER_ROUND` | 16 | A model message with more `toolUse` blocks than this fails with reason `dispatch_cap_exceeded`, before any block is dispatched. |
+| `SUPERVISOR_TOOL_RESULT_MAX_CHARS` | 16000 | Each worker result fed back to the model is cut to this size and ends with a `[truncated: N of M characters omitted]` marker. |
+
+A cap fails the orchestration through `_report_orchestration_failure`: the row becomes `failed`, and the caller gets a `task.response` with `status: failed` and `error.reason` set to the cap reason. A cap is a deliberate end, so the Lambda does not raise and EventBridge does not redeliver the event. The Supervisor emits the `SupervisorRounds` metric (namespace `Citadel/Arbiter`, no dimension) once when an orchestration ends, whether it completed, was denied or failed. Read its maximum against `SUPERVISOR_MAX_ROUNDS` before lowering the cap. The CDK defaults are set in `backend/lib/arbiter-stack.ts` on the Supervisor function.
+
 ### Active Tracing (X-Ray)
 
 Every Lambda across every stack has active X-Ray tracing enabled via a CDK

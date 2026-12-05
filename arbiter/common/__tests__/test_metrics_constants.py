@@ -57,6 +57,7 @@ def test_supervisor_approval_metric_family_is_pinned():
     assert mc.METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED == 'SupervisorApprovalResumeFailed'
     assert mc.METRIC_SUPERVISOR_APPROVAL_LATE_DECISION == 'SupervisorApprovalLateDecision'
     assert mc.METRIC_SUPERVISOR_APPROVAL_CONFLICT == 'SupervisorApprovalConflict'
+    assert mc.METRIC_SUPERVISOR_ROUNDS == 'SupervisorRounds'
     assert mc.METRIC_SUPERVISOR_PARKED_ORCHESTRATIONS == 'SupervisorParkedOrchestrations'
     assert mc.METRIC_SUPERVISOR_PARKED_OLDEST_AGE_SECONDS == 'SupervisorParkedOldestAgeSeconds'
 

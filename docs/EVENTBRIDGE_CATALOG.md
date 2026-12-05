@@ -756,7 +756,7 @@ The supervisor watchdog owns expiry (`arbiter/supervisorWatchdog/index.py`). A r
 
 #### Metrics
 
-Namespace `Citadel/Arbiter`, no per-orchestration dimension: `SupervisorApprovalParked`, `SupervisorApprovalDecided` (`Decision` = `approved`, `denied`, `expired`), `SupervisorApprovalWaitSeconds` (`Decision`), `SupervisorApprovalResumeFailed` (`Reason`), `SupervisorApprovalLateDecision`, `SupervisorApprovalConflict`, and the watchdog gauges `SupervisorParkedOrchestrations` and `SupervisorParkedOldestAgeSeconds` (0 included). `StalledOrchestrations` keeps its meaning: any orchestration the watchdog failed, an expired approval included.
+Namespace `Citadel/Arbiter`, no per-orchestration dimension: `SupervisorApprovalParked`, `SupervisorApprovalDecided` (`Decision` = `approved`, `denied`, `expired`), `SupervisorApprovalWaitSeconds` (`Decision`), `SupervisorApprovalResumeFailed` (`Reason`), `SupervisorApprovalLateDecision`, `SupervisorApprovalConflict`, `SupervisorRounds` (the rounds one orchestration used, emitted once when it ends; see [ARCHITECTURE.md](ARCHITECTURE.md#supervisor-loop-bounds)), and the watchdog gauges `SupervisorParkedOrchestrations` and `SupervisorParkedOldestAgeSeconds` (0 included). `StalledOrchestrations` keeps its meaning: any orchestration the watchdog failed, an expired approval included.
 
 ## App Lifecycle Events (source: `citadel.apps`)
 
