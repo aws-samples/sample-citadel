@@ -23,6 +23,15 @@ ToolResultEvent`` statements (which Python evaluates as
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Static-analysis binding only (never executed): ``ToolResultEvent`` is
+    # resolved lazily by ``__getattr__`` below, which pyflakes and type
+    # checkers cannot see, so without this line ``__all__`` names an
+    # undefined symbol (CIT-598 follow-up).
+    from strands.types._events import ToolResultEvent  # type: ignore[attr-defined]
+
 __all__ = ["ToolResultEvent"]
 
 

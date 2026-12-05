@@ -23,6 +23,7 @@ scripts/*
 !scripts/test-deploy-sh.sh
 !scripts/verify-doc-claims.js
 !scripts/check-allowlist-expiry.sh
+!scripts/check-arbiter-undefined-names.sh
 !scripts/audit_missing_required_permissions.py
 !scripts/dev-python-setup.sh
 !scripts/check-no-live-identifiers.mjs

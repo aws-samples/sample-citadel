@@ -391,6 +391,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r arbiter/requirements-ci.txt
 
+      - name: Undefined-name check (pyflakes)
+        # Fails on an undefined name or an undefined `__all__` entry, which
+        # pytest misses when no test imports the path (CIT-598).
+        run: bash scripts/check-arbiter-undefined-names.sh
+
       - name: Run tests
         run: pytest arbiter/ -v --tb=short
 

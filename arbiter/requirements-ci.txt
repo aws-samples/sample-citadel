@@ -11,3 +11,8 @@
 -r eval_judge/requirements.txt
 -r layers/common/requirements.txt
 -r requirements-dev.txt
+
+# Static undefined-name check run by the Arbiter CI job
+# (scripts/check-arbiter-undefined-names.sh). Version resolved from PyPI
+# (latest, no advisories), not hand-written.
+pyflakes==4.1.0
