@@ -8,7 +8,11 @@
 * ``worker-tool-policy`` findings that say ``would_*`` are counted as the
   ``ApprovalPolicyWouldBlock`` metric when the outbox is drained;
 * ``agent_runner`` builds the gate and hands it, with the approved keys, to
-  the governance evaluator.
+  the governance evaluator;
+* the supervisor task path (CIT-628) has no snapshot or in-child gate, so the
+  parent turns deny / require_approval policy matches into denied tools in
+  strict mode, only logs and counts them in shadow / permissive, and refuses
+  the dispatch when the policy read fails.
 """
 
 from __future__ import annotations
@@ -402,3 +406,282 @@ class TestAgentRunnerWiring:
             strands.Agent = original
         assert fake.call_args.kwargs['approval_policy_gate'] is sentinel
         assert seen == {'agent': 'agent-1', 'keys': {K1}}
+
+
+# ---------------------------------------------------------------------------
+# supervisor task path (CIT-628)
+# ---------------------------------------------------------------------------
+_SUP_EVENT = {
+    'orchestration_id': 'orch-1',
+    'agent_use_id': 'use-1',
+    'agent_input': {'x': 1},
+    'node': 'agent-A',
+    'orgId': 'org-1',
+}
+_SUP_ENV = {
+    'AGENT_CONFIG_TABLE': 'test-table',
+    'AGENT_BUCKET_NAME': 'test-bucket',
+    'COMPLETION_BUS_NAME': 'citadel-agents-test',
+    'APPROVAL_POLICIES_TABLE': 'policies',
+}
+
+
+def _row(policy_id, tool, action, *, agent='*', arg_match=None, org='org-1'):
+    selector = {'agentId': agent, 'toolName': tool, 'riskClass': '*'}
+    if arg_match is not None:
+        selector['argMatch'] = arg_match
+    return {
+        'orgId': org,
+        'policyId': policy_id,
+        'version': 3,
+        'enabled': True,
+        'priority': 500,
+        'selector': selector,
+        'action': action,
+    }
+
+
+class _State:
+    def __init__(self, mode):
+        self.enforcement_mode = mode
+
+
+def _run_supervisor(
+    rows=None,
+    *,
+    mode='strict',
+    tools=('safe_tool', 'shell'),
+    load_error=None,
+    write_error=None,
+    table=True,
+    env_extra=None,
+):
+    """Run the supervisor path once. Returns (outcome dict)."""
+    import constitution_gate
+    import governance.ledger as ledger
+
+    env = dict(_SUP_ENV)
+    if not table:
+        env.pop('APPROVAL_POLICIES_TABLE')
+    env.update(env_extra or {})
+    written: list = []
+
+    def _write(finding):
+        if write_error is not None:
+            raise write_error
+        written.append(finding)
+
+    def _load_policies(org):
+        if load_error is not None:
+            raise load_error
+        return rows
+
+    agent = {
+        'agentId': 'agent-A',
+        'orgId': 'org-1',
+        'config': json.dumps(
+            {
+                'tools': list(tools),
+                'filename': 'agent.py',
+                'description': 'd',
+                'credentialMode': 'none',
+            }
+        )
+    }
+    out: dict = {'written': written, 'error': None}
+    with patch.dict('os.environ', env), patch.dict(
+        'os.environ', {}, clear=False
+    ):
+        if not table:
+            _o.environ.pop('APPROVAL_POLICIES_TABLE', None)
+        index = _fresh_index()
+        with patch.object(
+            constitution_gate, '_default_load_policies', side_effect=_load_policies
+        ) as loader, patch.object(
+            constitution_gate,
+            '_default_load_state',
+            side_effect=lambda **kw: _State(mode),
+        ), patch.object(ledger, 'write_finding', side_effect=_write), patch.object(
+            index, 'load_config_from_dynamodb', return_value=agent
+        ), patch.object(
+            index, 'get_scoped_credentials', return_value=None
+        ), patch.object(
+            index, 'load_file_from_s3_into_tmp'
+        ), patch.object(
+            index, 'run_agent_in_subprocess', return_value='ok'
+        ) as run, patch.object(
+            index, 'post_task_complete'
+        ) as post, patch.object(
+            index, 'build_subprocess_env', wraps=index.build_subprocess_env
+        ) as build, patch.object(
+            index, 'TOOLS_CONFIG_TABLE', 'fake-tools-table'
+        ), patch.object(
+            index, 'load_tool_configs', return_value=[]
+        ), patch(
+            'emf_metrics.emit_count'
+        ) as emit:
+            try:
+                index.process_event(dict(_SUP_EVENT), {})
+            except Exception as exc:  # noqa: BLE001 — the test asserts on the type
+                out['error'] = exc
+            out.update(loader=loader, run=run, post=post, build=build, emit=emit)
+            if build.call_args is not None:
+                out['denied'] = set(build.call_args.kwargs.get('denied_tools') or [])
+                out['build_kwargs'] = build.call_args.kwargs
+    return out
+
+
+class TestSupervisorPathPolicies:
+    def test_deny_policy_puts_the_tool_in_denied_tools(self):
+        out = _run_supervisor([_row('p-deny', 'shell', 'deny')])
+        assert out['error'] is None
+        assert 'shell' in out['denied']
+        assert 'safe_tool' not in out['denied']
+
+    def test_require_approval_is_denied_in_strict(self):
+        out = _run_supervisor([_row('p-req', 'shell', 'require_approval')])
+        assert out['error'] is None
+        assert 'shell' in out['denied']
+
+    def test_one_worker_tool_policy_finding_per_match(self):
+        out = _run_supervisor(
+            [_row('p-deny', 'shell', 'deny'), _row('p-req', 'safe_tool', 'require_approval')]
+        )
+        findings = out['written']
+        assert sorted(f.target_agent for f in findings) == ['tool:safe_tool', 'tool:shell']
+        for f in findings:
+            assert f.scope_evaluated == 'worker-tool-policy'
+            assert f.reason.startswith('supervisor_path_policy:')
+            assert f.workflow_id == 'orch-1'
+            assert f.org_id == 'org-1'
+        by_tool = {f.target_agent: f for f in findings}
+        assert by_tool['tool:shell'].decision == ArbitrationDecision.DENY
+        assert (
+            by_tool['tool:safe_tool'].decision == ArbitrationDecision.REQUIRE_APPROVAL
+        )
+
+    def test_the_subprocess_is_not_given_the_in_child_gate_flag(self):
+        out = _run_supervisor([_row('p-deny', 'shell', 'deny')])
+        assert not out['build_kwargs'].get('approval_policies_enabled')
+
+    def test_shadow_logs_and_counts_but_denies_nothing(self, capsys):
+        out = _run_supervisor([_row('p-deny', 'shell', 'deny')], mode='shadow')
+        assert out['error'] is None
+        assert 'shell' not in out['denied']
+        assert out['written'] == []
+        out['emit'].assert_called_once()
+        assert out['emit'].call_args.args == ('ApprovalPolicyWouldBlock', 1)
+        assert '"outcome": "would_block"' in capsys.readouterr().out
+
+    def test_permissive_logs_and_counts_but_denies_nothing(self):
+        out = _run_supervisor(
+            [_row('p-req', 'shell', 'require_approval')], mode='permissive'
+        )
+        assert 'shell' not in out['denied']
+        assert out['written'] == []
+        assert out['emit'].call_args.args == ('ApprovalPolicyWouldBlock', 1)
+
+    def test_unrecognised_mode_is_treated_as_strict(self):
+        out = _run_supervisor([_row('p-deny', 'shell', 'deny')], mode='whatever')
+        assert 'shell' in out['denied']
+
+    def test_policy_read_failure_refuses_the_dispatch(self):
+        from credential_guard import CredentialRefusal
+
+        out = _run_supervisor(load_error=RuntimeError('ddb down'))
+        assert isinstance(out['error'], CredentialRefusal)
+        assert out['error'].reason == 'APPROVAL_POLICIES_UNAVAILABLE'
+        out['run'].assert_not_called()
+        out['post'].assert_called_once()
+        assert 'Task refused' in out['post'].call_args.args[0]
+
+    def test_policy_read_failure_refuses_in_shadow_too_and_writes_a_finding(self):
+        from credential_guard import CredentialRefusal
+
+        out = _run_supervisor(load_error=RuntimeError('ddb down'), mode='shadow')
+        assert isinstance(out['error'], CredentialRefusal)
+        out['run'].assert_not_called()
+        assert [f.reason for f in out['written']] == [
+            'credential_refusal_fail_closed:APPROVAL_POLICIES_UNAVAILABLE'
+        ]
+
+    def test_a_policy_finding_that_cannot_be_written_refuses_the_dispatch(self):
+        from credential_guard import CredentialRefusal
+
+        out = _run_supervisor(
+            [_row('p-deny', 'shell', 'deny')], write_error=RuntimeError('ledger down')
+        )
+        assert isinstance(out['error'], CredentialRefusal)
+        assert out['error'].reason == 'APPROVAL_POLICIES_UNAVAILABLE'
+        out['run'].assert_not_called()
+
+    def test_table_unset_skips_the_phase(self):
+        out = _run_supervisor([_row('p-deny', 'shell', 'deny')], table=False)
+        assert out['error'] is None
+        out['loader'].assert_not_called()
+        assert 'shell' not in out['denied']
+        assert out['written'] == []
+
+    def test_no_matching_policy_changes_nothing(self):
+        out = _run_supervisor([])
+        assert out['error'] is None
+        assert not out['denied']
+        assert out['written'] == []
+
+    def test_auto_approve_policy_denies_nothing(self):
+        out = _run_supervisor([_row('p-ok', 'shell', 'auto_approve')])
+        assert 'shell' not in out['denied']
+        assert out['written'] == []
+
+    def test_a_policy_for_another_agent_does_not_apply(self):
+        out = _run_supervisor([_row('p-b', 'shell', 'deny', agent='agent-B')])
+        assert 'shell' not in out['denied']
+
+    def test_a_policy_for_this_agent_applies(self):
+        out = _run_supervisor([_row('p-a', 'shell', 'deny', agent='agent-A')])
+        assert 'shell' in out['denied']
+
+    def test_a_disabled_policy_is_ignored(self):
+        row = _row('p-off', 'shell', 'deny')
+        row['enabled'] = False
+        out = _run_supervisor([row])
+        assert 'shell' not in out['denied']
+
+    def test_another_orgs_policy_is_ignored(self):
+        out = _run_supervisor([_row('p-x', 'shell', 'deny', org='org-2')])
+        assert 'shell' not in out['denied']
+
+    def test_argument_conditions_over_block(self):
+        row = _row(
+            'p-arg',
+            'shell',
+            'deny',
+            arg_match=[{'path': 'command', 'op': 'prefix', 'value': 'rm '}],
+        )
+        out = _run_supervisor([row])
+        assert 'shell' in out['denied']
+
+    def test_a_glob_selector_covers_a_declared_tool(self):
+        out = _run_supervisor(
+            [_row('p-glob', 'aws_*', 'deny')], tools=('aws_s3_delete', 'safe_tool')
+        )
+        assert out['denied'] == {'aws_s3_delete'}
+
+    def test_an_exact_policy_tool_the_agent_does_not_declare_is_still_denied(self):
+        out = _run_supervisor([_row('p-sh', 'python_repl', 'deny')])
+        assert 'python_repl' in out['denied']
+
+    def test_a_more_specific_auto_approve_does_not_lift_a_deny(self):
+        out = _run_supervisor(
+            [
+                _row('p-deny', 'shell', 'deny'),
+                _row('p-ok', 'shell', 'auto_approve', agent='agent-A'),
+            ]
+        )
+        assert 'shell' in out['denied']
+
+    def test_only_the_covered_tools_are_denied(self):
+        out = _run_supervisor(
+            [_row('p-deny', 'shell', 'deny')], tools=('safe_tool', 'shell')
+        )
+        assert out['denied'] == {'shell'}
