@@ -116,7 +116,20 @@ def _eval_single_condition(item, expr, names, values):
             else:
                 return True  # attribute does not exist
         return False  # attribute exists
-    op = '<>' if '<>' in expr else '='
+    # attribute_type(path, :type): only the NULL type is modelled (a stored
+    # None), which is what an absent expiry looks like on a request.
+    m = re.match(r'^attribute_type\((.+?),\s*(:\w+)\)$', expr)
+    if m:
+        resolved = [names[s.strip()] if s.strip().startswith('#') else s.strip()
+                    for s in m.group(1).split('.')]
+        target = item
+        for seg in resolved:
+            if isinstance(target, dict) and seg in target:
+                target = target[seg]
+            else:
+                return False
+        return values[m.group(2)] == 'NULL' and target is None
+    op = '<>' if '<>' in expr else ('>' if '>' in expr else '=')
     lhs, rhs = expr.split(op, 1)
     resolved = [names[s.strip()] if s.strip().startswith('#') else s.strip()
                 for s in lhs.strip().split('.')]
@@ -128,6 +141,9 @@ def _eval_single_condition(item, expr, names, values):
             found, target = False, None
             break
     expected = values[rhs.strip()]
+    if op == '>':
+        # A missing or NULL attribute never compares greater (as in DynamoDB).
+        return found and isinstance(target, str) and target > expected
     return (found and target == expected) if op == '=' else ((not found) or target != expected)
 
 
