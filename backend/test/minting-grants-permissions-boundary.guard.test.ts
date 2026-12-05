@@ -2,9 +2,9 @@
  * CIT-557: every grant that lets a Lambda mint IAM roles is conditioned on the
  * family's permissions boundary.
  *
- * Three stacks hold such grants (BackendStack: datastore and integration
- * resolvers; ArbiterStack: credential vender and worker wrapper; GatewayStack:
- * publish handler). The test synthesises each one and reads the real policy
+ * Three stacks hold such grants (BackendStack: the datastore resolver;
+ * ArbiterStack: credential vender and worker wrapper; GatewayStack: publish
+ * handler). No function mints citadel-int-* roles (CIT-595). The test synthesises each one and reads the real policy
  * documents, so a grant written by hand, by a helper or by a CDK `grant*`
  * call is judged by what CloudFormation receives. A second check scans the
  * CDK sources so a stack this test does not synthesise cannot add a raw grant.
@@ -239,7 +239,7 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
     stacks = [createBackendStack(), createArbiterStack(), createGatewayStack()];
   });
 
-  test("the three stacks hold role-minting grants for all three families", () => {
+  test("the three stacks hold role-minting grants for the agent and datastore families only", () => {
     const families = new Set<BoundaryFamily>();
     let count = 0;
     for (const { template } of stacks) {
@@ -251,9 +251,23 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
         }
       }
     }
-    // vender, worker wrapper, publish handler, datastore resolver, integration resolver
-    expect(count).toBeGreaterThanOrEqual(5);
-    expect([...families].sort()).toEqual(["agent", "datastore", "integration"]);
+    // vender, worker wrapper, publish handler, datastore resolver
+    expect(count).toBeGreaterThanOrEqual(4);
+    // No Lambda mints a citadel-int-* role (CIT-595): the integration resolver
+    // never calls PolicyManager.ensureRole, so a grant for that family would
+    // be unused authority.
+    expect([...families].sort()).toEqual(["agent", "datastore"]);
+  });
+
+  test("no function holds an allow on role creation or role policy writes for citadel-int-* roles", () => {
+    for (const { template } of stacks) {
+      const offenders = allStatements(template)
+        .filter(isMintingStatement)
+        .filter((s) =>
+          resourcesOf(s).some((r) => familyOfResource(r) === "integration"),
+        );
+      expect(offenders).toEqual([]);
+    }
   });
 
   test("every minting statement names one family's roles and requires that family's boundary", () => {
@@ -351,7 +365,6 @@ describe("CIT-557 functions that mint roles are told their boundary ARN", () => 
   // vender), so it is not listed.
   const minters: Array<[string, string, BoundaryFamily[]]> = [
     ["BackendStack", "datastore-resolver.handler", ["datastore"]],
-    ["BackendStack", "integration-resolver.handler", ["integration"]],
     ["ArbiterStack", "agent-credential-vender.handler", ["agent"]],
     ["GatewayStack", "app-publish-handler.handler", ["agent"]],
   ];

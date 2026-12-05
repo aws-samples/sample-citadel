@@ -66,7 +66,7 @@ A discriminated union that controls the role name prefix and logically separates
 type PolicyScope = 'datastore' | 'integration' | 'agent';
 ```
 
-Each scope gets its own prefix so that CDK wildcard grants (`arn:aws:iam::*:role/citadel-ds-*`) can be scoped per Lambda function. This means the datastore resolver Lambda can only manage `citadel-ds-*` roles, the integration resolver can only manage `citadel-int-*` roles, and so on.
+Each scope gets its own prefix so that CDK wildcard grants (`arn:aws:iam::*:role/citadel-ds-*`) can be scoped per Lambda function. This means the datastore resolver Lambda can only manage `citadel-ds-*` roles, the agent credential vender and publish handler only `citadel-agent-*` roles, and so on. No function mints `citadel-int-*` roles today.
 
 ### PolicyStatement
 
@@ -347,11 +347,10 @@ Which function holds which family:
 | Stack | Function | Family |
 |-------|----------|--------|
 | `backend-stack.ts` | datastore resolver | `citadel-ds-*` |
-| `backend-stack.ts` | integration resolver | `citadel-int-*` |
 | `arbiter-stack.ts` | agent credential vender, worker wrapper | `citadel-agent-*` |
 | `gateway-stack.ts` | app publish handler | `citadel-agent-*` |
 
-The functions that run PolicyManager (the four TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`, `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`).
+The functions that run PolicyManager (the three TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`). The integration resolver never calls `ensureRole`, so it holds no `citadel-int-*` minting grant and gets no `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`; the `citadel-int-*` boundary policy stays because PolicyManager's `integration` scope and `attach-permissions-boundaries.ts` still name it, so a future minter needs only the grant and the variable.
 
 ### 2. STS Permissions
 

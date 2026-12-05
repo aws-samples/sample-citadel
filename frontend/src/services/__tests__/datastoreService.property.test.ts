@@ -37,6 +37,11 @@ describe('Property 17: DATA_STORE_TYPE_META covers all DataStoreType values', ()
 // **Validates: Requirements 14.2, 14.3**
 describe('Property 18: Provision mode availability matches isAws flag', () => {
   const allTypes = Object.values(DataStoreType);
+  // Snowflake and Databricks are external SaaS stores without an EXTERNAL_ prefix.
+  const isExternalType = (t: DataStoreType) =>
+    t.startsWith('EXTERNAL_') ||
+    t === DataStoreType.SNOWFLAKE ||
+    t === DataStoreType.DATABRICKS;
 
   it('AWS types support both CREATE_NEW and CONNECT_EXISTING; external types only support CONNECT_EXISTING', () => {
     fc.assert(
@@ -61,10 +66,10 @@ describe('Property 18: Provision mode availability matches isAws flag', () => {
     );
   });
 
-  it('all EXTERNAL_ prefixed types have isAws=false', () => {
+  it('all external types (EXTERNAL_*, SNOWFLAKE, DATABRICKS) have isAws=false', () => {
     fc.assert(
       fc.property(
-        fc.constantFrom(...allTypes.filter(t => t.startsWith('EXTERNAL_'))),
+        fc.constantFrom(...allTypes.filter(isExternalType)),
         (type: DataStoreType) => {
           expect(DATA_STORE_TYPE_META[type].isAws).toBe(false);
         },
@@ -73,10 +78,10 @@ describe('Property 18: Provision mode availability matches isAws flag', () => {
     );
   });
 
-  it('all non-EXTERNAL_ types have isAws=true', () => {
+  it('all non-external types have isAws=true', () => {
     fc.assert(
       fc.property(
-        fc.constantFrom(...allTypes.filter(t => !t.startsWith('EXTERNAL_'))),
+        fc.constantFrom(...allTypes.filter(t => !isExternalType(t))),
         (type: DataStoreType) => {
           expect(DATA_STORE_TYPE_META[type].isAws).toBe(true);
         },

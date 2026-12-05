@@ -297,7 +297,7 @@ If the health monitor needs to check this datastore type, ensure the health moni
 
 ### Credential-backed datastores (external SaaS stores)
 
-A datastore that lives outside AWS (Snowflake and Databricks today) has no AWS resource to scope an IAM role to. Do not declare `IAM_ROLE` for it. `dispatchCreds()` in `backend/src/lambda/datastore-resolver.ts` hands an `IAM_ROLE` adapter only the platform-vended scoped credentials and never anything the caller supplied. An adapter with empty `requiredPolicies()` is vended none, so it would receive `undefined` and fail on every call. Declare the credentials the store needs instead:
+A datastore that lives outside AWS (Snowflake, Databricks and the `EXTERNAL_*` types today) has no AWS resource to scope an IAM role to. Do not declare `IAM_ROLE` for it. `dispatchCreds()` in `backend/src/lambda/datastore-resolver.ts` hands an `IAM_ROLE` adapter only the platform-vended scoped credentials and never anything the caller supplied. An adapter with empty `requiredPolicies()` is vended none, so it would receive `undefined` and fail on every call. Declare the credentials the store needs instead:
 
 ```typescript
 authentication: {
@@ -324,7 +324,7 @@ Rules for such an adapter:
 - `configuration.required` lists exactly the config fields `testConnection` reads. A required name the code never reads (Databricks once required `serverHostname` while the code read `host` and `httpPath`) makes the spec lie to every tool that reads it.
 - `provision()` throws `ProvisioningError`: the platform cannot create a Snowflake account or a Databricks workspace.
 - `getMetrics()` throws `DataStoreError` with code `METRICS_UNAVAILABLE` when the store reports no size or record count. Never return a made-up `0 MB`. The resolver keeps the store `CONNECTED` and records `Metrics unavailable: ...` in `errorMessage` (`datastore-resolver.ts`, `metricsErrorMessage`).
-- Reachability: the GraphQL `DataStoreType` enum (`backend/src/schema/schema.graphql`) does not list `SNOWFLAKE` or `DATABRICKS` (nor `S3_TABLES` or `SAGEMAKER_LAKEHOUSE`), so a client cannot select them through `createDataStore` yet. The adapters and the resolver path below are exercised by unit tests that call the handler directly. Adding the enum values and the wizard fields is the remaining work before these stores are usable from the UI.
+- Reachability: `SNOWFLAKE` and `DATABRICKS` are in the GraphQL `DataStoreType` enum (`backend/src/schema/schema.graphql`) and in the create wizard (`frontend/src/components/CreateDataStoreWizard.tsx`), which sends `username`/`password` or `token` in the `credentials` bag. `S3_TABLES` and `SAGEMAKER_LAKEHOUSE` are registered but not in the enum, so a client cannot select them yet. `backend/test/datastore-type-enum-parity.guard.test.ts` fails when a registered adapter is neither in the enum nor listed as unreachable there.
 - The adapter specs and the tests that pin them: `backend/src/lambda/adapters/snowflake-adapter.ts`, `databricks-adapter.ts`, `__tests__/snowflake-adapter.test.ts`, `__tests__/databricks-adapter.test.ts`, `backend/src/lambda/__tests__/datastore-resolver-snowflake-databricks-credentials.test.ts` (resolver path) and `health-monitor-stored-credentials.test.ts` (health probe).
 
 ## Adding a New Integration Type

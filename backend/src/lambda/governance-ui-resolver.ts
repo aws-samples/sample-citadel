@@ -1262,7 +1262,7 @@ const READINESS_CHECK_DEFINITIONS: Array<{
   },
   {
     id: "rb-1",
-    label: "GOVERNANCE_MODE controllable via CFN parameter",
+    label: "Governance mode parameter exists and holds a valid value",
     category: "rollback",
   },
   {

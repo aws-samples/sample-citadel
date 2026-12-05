@@ -159,7 +159,7 @@ function makeReport(overrides: Partial<any> = {}) {
     { id: 'tel-1', label: 'governance-gate-decisions dashboard shows ≥7 days of shadow traffic', status: 'PASS', detail: 'Shadow traffic spans 8 days', evidence: null, category: 'telemetry' },
     { id: 'tel-2', label: 'workload-identity-mismatch-rate < 0.5% over 24h', status: 'PASS', detail: 'Mismatch rate 0.10% over 24h (10 mismatches in 10000 total findings)', evidence: null, category: 'telemetry' },
     { id: 'tel-3', label: 'registry-sync-failures DLQ empty for ≥48h', status: 'PASS', detail: 'Zero sync failures in last 48h', evidence: null, category: 'telemetry' },
-    { id: 'rb-1', label: 'GOVERNANCE_MODE controllable via CFN parameter', status: 'PASS', detail: 'Mode parameter present, value: permissive', evidence: null, category: 'rollback' },
+    { id: 'rb-1', label: 'Governance mode parameter exists and holds a valid value', status: 'PASS', detail: 'Mode parameter present, value: permissive', evidence: null, category: 'rollback' },
     { id: 'rb-2', label: 'permissive fallback exercised in non-prod within 7 days', status: 'PASS', detail: 'Permissive fallback exercised on 2026-05-14T10:30:00Z', evidence: null, category: 'rollback' },
     { id: 'own-1', label: 'On-call runbook entry updated and PagerDuty escalation verified', status: 'STUB', detail: STUB_DETAIL, evidence: null, category: 'ownership' },
     { id: 'own-2', label: 'Flip announced to stakeholders ≥48h in advance', status: 'STUB', detail: STUB_DETAIL, evidence: null, category: 'ownership' },
