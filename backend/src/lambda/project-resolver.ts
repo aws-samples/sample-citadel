@@ -25,9 +25,16 @@ import { assertWriteAllowed } from "../utils/write-gate";
 import { LifecycleManager, PROJECT_TRANSITIONS } from "../adapters/lifecycle";
 import { projectAccessAllowed } from "../utils/project-access-policy";
 import {
-  isGrandfathered,
+  isGrandfatheredDecision,
   emitGrandfatheredBypass,
 } from "../utils/is-grandfathered";
+import { decideGateOutcome } from "../utils/governance-gate-decision";
+import { emitMetrics } from "../utils/emf";
+import {
+  METRIC_NAMESPACE,
+  METRIC_PROJECT_PHASE_GATE_WOULD_BLOCK,
+  DIMENSION_GATE,
+} from "../utils/metrics-constants";
 import { listADRsForProject } from "./adr-resolver";
 import { listExecutionSpecifications } from "./execspec-resolver";
 import { getAgentDesignAssessment } from "./agent-design-assessment-resolver";
@@ -385,25 +392,28 @@ async function createProject(
 }
 
 /**
- * phase-transition guard.
+ * phase-transition guard (mode-aware and org-aware, CIT-623).
  *
  * Runs governance preconditions on project status changes:
  *   - CREATED → IN_PROGRESS                     requires completed AgentDesignAssessment (C3)
  *   - DESIGN_COMPLETE → PLANNING_COMPLETE       requires ≥1 LOCKED ADR (C7)
  *   - PLANNING_COMPLETE → IMPLEMENTATION_READY  requires ≥1 APPROVED ExecutionSpecification (C10)
  *
- * Grandfathered projects (createdAt < ssm.effective_at) bypass the gate
- * and emit `governance.grandfathered.bypass` for telemetry (QT2B-10).
- *
- * Throws `ValidationError: …` on gate failure. The LifecycleManager
- * transition-map check runs first, so invalid transitions throw BEFORE
- * the governance hook is consulted.
+ * Grandfathered projects (createdAt < effective cutoff) bypass the gate
+ * and emit `governance.grandfathered.bypass` for telemetry (QT2B-10). For
+ * anyone else the outcome depends on the effective enforcement mode (the
+ * stricter of the deployment mode and the project's organisation override;
+ * see `runPhaseGate`): strict throws `ValidationError: …`, shadow allows and
+ * records `ProjectPhaseGateWouldBlock`, permissive allows without reading
+ * the artefact. The LifecycleManager transition-map check runs first, so
+ * invalid transitions throw BEFORE the governance hook is consulted.
  */
 async function projectPhaseGuard(
   currentStatus: string,
   nextStatus: string,
   project: Project,
   userId: string,
+  event: ResolverEvent,
 ): Promise<void> {
   const lifecycle = new LifecycleManager(PROJECT_TRANSITIONS);
   await lifecycle.validateTransitionWithHook(
@@ -413,54 +423,121 @@ async function projectPhaseGuard(
       // Only the three governance-gated next-statuses trigger a check.
       // Other transitions (ASSESSMENT_COMPLETE, COMPLETED, ERROR, …) pass through.
       if (next === "IN_PROGRESS") {
-        await checkC3Assessment(project);
+        await checkC3Assessment(project, event);
       } else if (next === "PLANNING_COMPLETE") {
-        await checkC7Adr(project);
+        await checkC7Adr(project, event);
       } else if (next === "IMPLEMENTATION_READY") {
-        await checkC10Spec(project);
+        await checkC10Spec(project, event);
       }
     },
     { projectId: project.id, actorUserId: userId },
   );
 }
 
-async function checkC3Assessment(project: Project): Promise<void> {
-  if (await isGrandfathered(project)) {
-    await emitBypass(project, "C3_assessment_required");
+type PhaseGate =
+  "C3_assessment_required" | "C7_adr_required" | "C10_spec_required";
+
+const PHASE_GATE_MESSAGES: Record<PhaseGate, string> = {
+  C3_assessment_required:
+    "ValidationError: IN_PROGRESS requires a completed AgentDesignAssessment",
+  C7_adr_required:
+    "ValidationError: PLANNING_COMPLETE requires at least one LOCKED ADR",
+  C10_spec_required:
+    "ValidationError: IMPLEMENTATION_READY requires at least one APPROVED ExecutionSpecification",
+};
+
+/**
+ * Shared body of the C3/C7/C10 gates.
+ *
+ * The organisation is `project.organization` (the org NAME), falling back to
+ * the caller's `custom:organization` claim; a failed claim read leaves the
+ * deployment mode and cutoff in force. Flow:
+ *   grandfathered         ⇒ emit the bypass event and allow
+ *   permissive            ⇒ allow, artefact not read
+ *   requirement met       ⇒ allow
+ *   strict                ⇒ throw ValidationError
+ *   shadow                ⇒ allow and record `ProjectPhaseGateWouldBlock`
+ */
+async function runPhaseGate(
+  project: Project,
+  gate: PhaseGate,
+  event: ResolverEvent,
+  requirementMet: () => Promise<boolean>,
+): Promise<void> {
+  let orgName: string | undefined = project.organization || undefined;
+  if (!orgName) {
+    try {
+      orgName = (await extractOrgFromEvent(event)) || undefined;
+    } catch (err) {
+      console.warn("project-phase-gate: org claim unreadable", err);
+    }
+  }
+  const decision = await isGrandfatheredDecision(
+    project,
+    process.env.ENVIRONMENT ?? "dev",
+    { orgName },
+  );
+  if (decision.grandfathered) {
+    await emitBypass(project, gate);
     return;
   }
-  const assessment = await getAgentDesignAssessment(project.id);
-  if (!assessment || !assessment.completedAt) {
-    throw new Error(
-      "ValidationError: IN_PROGRESS requires a completed AgentDesignAssessment",
-    );
-  }
+  const outcome = decideGateOutcome(decision.mode, false);
+  if (outcome === "allow") return;
+  if (await requirementMet()) return;
+  if (outcome === "reject") throw new Error(PHASE_GATE_MESSAGES[gate]);
+  const reason = decision.reason ?? "requirement_unmet";
+  console.warn(
+    JSON.stringify({
+      level: "warn",
+      msg: "project-phase-gate: would_block",
+      projectId: project.id,
+      gate,
+      mode: decision.mode,
+      reason,
+    }),
+  );
+  emitMetrics({
+    namespace: METRIC_NAMESPACE,
+    metrics: [
+      {
+        name: METRIC_PROJECT_PHASE_GATE_WOULD_BLOCK,
+        value: 1,
+        unit: "Count",
+      },
+    ],
+    dimensions: { [DIMENSION_GATE]: gate, Mode: decision.mode },
+    properties: { projectId: project.id, reason },
+  });
 }
 
-async function checkC7Adr(project: Project): Promise<void> {
-  if (await isGrandfathered(project)) {
-    await emitBypass(project, "C7_adr_required");
-    return;
-  }
-  const adrs = await listADRsForProject(project.id);
-  if (!adrs.some((a) => a.status === "LOCKED")) {
-    throw new Error(
-      "ValidationError: PLANNING_COMPLETE requires at least one LOCKED ADR",
-    );
-  }
+async function checkC3Assessment(
+  project: Project,
+  event: ResolverEvent,
+): Promise<void> {
+  await runPhaseGate(project, "C3_assessment_required", event, async () => {
+    const assessment = await getAgentDesignAssessment(project.id);
+    return Boolean(assessment && assessment.completedAt);
+  });
 }
 
-async function checkC10Spec(project: Project): Promise<void> {
-  if (await isGrandfathered(project)) {
-    await emitBypass(project, "C10_spec_required");
-    return;
-  }
-  const specs = await listExecutionSpecifications(project.id);
-  if (!specs.some((s) => s.status === "APPROVED")) {
-    throw new Error(
-      "ValidationError: IMPLEMENTATION_READY requires at least one APPROVED ExecutionSpecification",
-    );
-  }
+async function checkC7Adr(
+  project: Project,
+  event: ResolverEvent,
+): Promise<void> {
+  await runPhaseGate(project, "C7_adr_required", event, async () => {
+    const adrs = await listADRsForProject(project.id);
+    return adrs.some((a) => a.status === "LOCKED");
+  });
+}
+
+async function checkC10Spec(
+  project: Project,
+  event: ResolverEvent,
+): Promise<void> {
+  await runPhaseGate(project, "C10_spec_required", event, async () => {
+    const specs = await listExecutionSpecifications(project.id);
+    return specs.some((s) => s.status === "APPROVED");
+  });
 }
 
 async function emitBypass(
@@ -531,6 +608,7 @@ async function updateProject(
       input.status,
       existingProject as Project,
       userId,
+      event,
     );
     updateExpression.push("#status = :status");
     expressionAttributeNames["#status"] = "status";

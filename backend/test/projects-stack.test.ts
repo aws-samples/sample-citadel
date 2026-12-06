@@ -161,6 +161,15 @@ function createFixture(app: cdk.App) {
     },
   );
 
+  const organisationTable = new dynamodb.Table(
+    backendStack,
+    "OrganisationTable",
+    {
+      tableName: "citadel-organisations-test",
+      partitionKey: { name: "orgId", type: dynamodb.AttributeType.STRING },
+    },
+  );
+
   return {
     appSyncApi,
     agentEventBus,
@@ -175,6 +184,7 @@ function createFixture(app: cdk.App) {
     userPool,
     alarmTopic,
     userOrgMembershipTable,
+    organisationTable,
   };
 }
 
@@ -874,5 +884,72 @@ describe("ProjectsStack — live membership + subscription invalidation (CIT-463
     expect(sdl).not.toMatch(
       /invalidateUserSubscriptions\([^)]*\):[^\n]*@aws_cognito_user_pools/,
     );
+  });
+});
+
+// CIT-623: the C3/C7/C10 phase gates apply the organisation's enforcement
+// override, so ProjectResolver needs the organisations table (env + GetItem)
+// and the deployment governance parameters.
+describe("ProjectsStack — project-resolver phase-gate wiring (CIT-623)", () => {
+  let template: Template;
+  beforeAll(() => {
+    ({ template } = createTestStack());
+  });
+
+  function resolverStatements(): { env: AnyJson; statements: AnyJson[] } {
+    const fns = template.findResources("AWS::Lambda::Function", {
+      Properties: { Handler: "project-resolver.handler" },
+    });
+    const [fn] = Object.values(fns) as AnyJson[];
+    const roleRef = fn.Properties.Role["Fn::GetAtt"][0] as string;
+    const statements = Object.values(template.findResources("AWS::IAM::Policy"))
+      .filter((p) =>
+        JSON.stringify((p as AnyJson).Properties.Roles ?? []).includes(roleRef),
+      )
+      .flatMap((p) => (p as AnyJson).Properties.PolicyDocument.Statement);
+    return { env: fn.Properties.Environment.Variables, statements };
+  }
+
+  test("ORGANIZATIONS_TABLE is set on the ProjectResolver Lambda", () => {
+    const { env } = resolverStatements();
+    expect(env.ORGANIZATIONS_TABLE).toBeDefined();
+    expect(JSON.stringify(env.ORGANIZATIONS_TABLE)).toContain(
+      "OrganisationTable",
+    );
+  });
+
+  test("ProjectResolver can GetItem on the organisations table", () => {
+    const { statements } = resolverStatements();
+    expect(
+      statements.some(
+        (s) =>
+          JSON.stringify(s.Action).includes("dynamodb:GetItem") &&
+          JSON.stringify(s.Resource).includes("OrganisationTable"),
+      ),
+    ).toBe(true);
+  });
+
+  test("the organisations table grant is GetItem on the table ARN only: no other action, no index", () => {
+    const { statements } = resolverStatements();
+    const orgStatements = statements.filter((s) =>
+      JSON.stringify(s.Resource).includes("OrganisationTable"),
+    );
+    expect(orgStatements.length).toBeGreaterThan(0);
+    for (const s of orgStatements) {
+      expect(s.Action).toBe("dynamodb:GetItem");
+      expect(JSON.stringify(s.Resource)).not.toContain("/index/");
+    }
+  });
+
+  test("ProjectResolver can read the governance enforce and effective_at parameters only", () => {
+    const { statements } = resolverStatements();
+    const governance = statements.find((s) =>
+      JSON.stringify(s.Resource).includes("/citadel/governance/"),
+    );
+    expect(governance).toBeDefined();
+    expect(governance!.Action).toBe("ssm:GetParameter");
+    const resources = JSON.stringify(governance!.Resource);
+    expect(resources).toContain("/citadel/governance/enforce/test");
+    expect(resources).toContain("/citadel/governance/effective_at/test");
   });
 });

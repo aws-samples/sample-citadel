@@ -165,6 +165,10 @@ describe("ProjectsStack — document-upload resolver jobs-table read path", () =
           partitionKey: { name: "sub", type: dynamodb.AttributeType.STRING },
         },
       ),
+      organisationTable: new dynamodb.Table(backendStack, "OrganisationTable", {
+        tableName: "citadel-organisations-test",
+        partitionKey: { name: "orgId", type: dynamodb.AttributeType.STRING },
+      }),
     });
     template = Template.fromStack(stack);
   });

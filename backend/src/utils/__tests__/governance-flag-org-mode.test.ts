@@ -13,6 +13,7 @@ import {
   resolveEnforcementModeForOrg,
   resolveEnforcementModeForOrgName,
   resolveEffectiveAtForOrg,
+  resolveEffectiveAtForOrgName,
   ORG_FAILURE_RETRY_TTL_SECONDS,
 } from "../governance-flag";
 
@@ -238,6 +239,41 @@ describe("resolveEffectiveAtForOrg", () => {
     setDeployment("shadow", "2026-05-15T00:00:00Z");
     ddbMock.on(GetCommand).rejects(new Error("boom"));
     expect(await resolveEffectiveAtForOrg(ORG, ENV)).toBe(
+      "2026-05-15T00:00:00Z",
+    );
+  });
+});
+
+describe("resolveEffectiveAtForOrgName", () => {
+  beforeEach(() => {
+    ssmMock.reset();
+    ddbMock.reset();
+    __resetGovernanceFlagCacheForTest();
+    process.env.ORGANIZATIONS_TABLE = "test-orgs";
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test("the earlier of the deployment and org cutoffs wins", async () => {
+    setDeployment("shadow", "2026-05-15T00:00:00Z");
+    ddbMock.on(GetCommand, { Key: { orgId: "NAME#acme" } }).resolves({
+      Item: {
+        orgId: "NAME#acme",
+        itemType: "name_reservation",
+        reservedOrgId: ORG,
+      },
+    });
+    orgRow({ enforcementEffectiveAt: "2026-05-01T00:00:00Z" });
+    expect(await resolveEffectiveAtForOrgName("acme", ENV)).toBe(
+      "2026-05-01T00:00:00Z",
+    );
+  });
+
+  test("an unknown name yields the deployment cutoff", async () => {
+    setDeployment("shadow", "2026-05-15T00:00:00Z");
+    expect(await resolveEffectiveAtForOrgName("nobody", ENV)).toBe(
       "2026-05-15T00:00:00Z",
     );
   });

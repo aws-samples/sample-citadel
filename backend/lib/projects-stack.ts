@@ -88,6 +88,11 @@ export interface ProjectsStackProps extends cdk.StackProps {
   alarmTopic: sns.ITopic;
   /** Owner-org fallback for the intake consent resolver's org derivation. */
   userOrgMembershipTable: dynamodb.ITable;
+  /**
+   * Organisations table, read-only: the C3/C7/C10 phase gates apply the
+   * organisation's enforcement-mode and cutoff override (CIT-623).
+   */
+  organisationTable: dynamodb.ITable;
 }
 
 export class ProjectsStack extends cdk.Stack {
@@ -175,6 +180,9 @@ export class ProjectsStack extends cdk.Stack {
             props.environment,
           ),
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Phase gates (CIT-623): org enforcement-mode / cutoff override
+          // (utils/governance-flag.ts reads the organisations table).
+          ORGANIZATIONS_TABLE: props.organisationTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "ProjectResolverFunctionLogs", {
@@ -191,6 +199,31 @@ export class ProjectsStack extends cdk.Stack {
     props.executionSpecificationsTable.grantReadData(projectResolverFunction);
     props.agentDesignAssessmentsTable.grantReadData(projectResolverFunction);
     props.agentEventBus.grantPutEventsTo(projectResolverFunction);
+
+    // Phase gates (CIT-623): the organisation override is read with GetItem
+    // only (governance-flag.ts readOrgRow), so grant that one action on the
+    // table itself: no Scan/Query/BatchGetItem and no index/* resource, which
+    // grantReadData would add.
+    projectResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.organisationTable.tableArn],
+      }),
+    );
+    // Phase gates: the deployment enforcement mode and cutoff
+    // (governance-flag.ts). Without these reads the mode fails closed to
+    // strict and the cutoff is unresolved.
+    projectResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+        ],
+      }),
+    );
 
     projectResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({

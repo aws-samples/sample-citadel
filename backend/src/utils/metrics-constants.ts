@@ -73,6 +73,14 @@ export const METRIC_RELEASE_DISPATCH_REFUSED = "ReleaseDispatchRefused";
 export const DIMENSION_RELEASE_MODE = "ReleaseDispatchMode";
 export const DIMENSION_RELEASE_OUTCOME = "ReleaseDispatchOutcome";
 
+// ── Project phase gates (CIT-623) ───────────────────────────────────────
+// Emitted by the C3/C7/C10 gates in lambda/project-resolver.ts when the
+// effective mode is shadow and a non-grandfathered project lacks the
+// required artefact (the transition is allowed). Dimensions: Gate, Mode.
+export const METRIC_PROJECT_PHASE_GATE_WOULD_BLOCK =
+  "ProjectPhaseGateWouldBlock";
+export const DIMENSION_GATE = "Gate";
+
 // ── Canary arm assignment (attribution-only, decision D2) ───────────────
 // Per-dispatch counter of which arm a stickiness key resolved to, so the
 // canary split can be measured. Dimensioned ONLY by low-cardinality keys:

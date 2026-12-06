@@ -6,6 +6,11 @@
  * without altering data. Every bypass emits
  * `governance.grandfathered.bypass` for telemetry. No forced retrofit.
  *
+ * Mode and cutoff are org-aware when the caller passes the organisation
+ * name (`isGrandfatheredDecision(project, env, { orgName })`); the gates in
+ * project-resolver.ts do, and then decide allow / record / reject from the
+ * returned mode with `decideGateOutcome` (governance-gate-decision.ts).
+ *
  * The `effective_at` cutoff is auto-written by a CDK custom resource on
  * the first `permissive → shadow` flip (QT3-8). While it remains empty
  * (pre-flip), every project is grandfathered — which matches the C3/C7/C10
@@ -13,6 +18,7 @@
  */
 
 import type { Project } from "../types";
+import type { GovernanceEnforce } from "./governance-flag";
 
 /** Canonical gate identifiers used in the bypass event's `bypassedGate` field. */
 export type GrandfatheredBypassedGate =
@@ -134,12 +140,25 @@ export function decideGrandfathered(
   };
 }
 
+/** Decision plus the effective mode and cutoff it was made with. */
+export interface GrandfatherDecisionDetail extends GrandfatherDecision {
+  mode: GovernanceEnforce;
+  effectiveAt: string | null;
+}
+
 /**
- * I/O-bound convenience wrapper. Reads the current `effective_at` and the
- * enforcement mode from SSM (`getGovernanceEffectiveAt(env)` /
- * `getGovernanceEnforce(env)`) and applies `decideGrandfathered`. When the
- * decision carries `cutoff_missing` it emits
+ * I/O-bound convenience wrapper. Reads the `effective_at` cutoff and the
+ * enforcement mode and applies `decideGrandfathered`. When the decision
+ * carries `cutoff_missing` it emits
  * `GovernanceModeUnresolved{Reason=cutoff_missing}` (throttled per env).
+ *
+ * Without `opts.orgName` the deployment mode and cutoff are used
+ * (`getGovernanceEnforce` / `getGovernanceEffectiveAt`). With it, the mode is
+ * the stricter of the deployment mode and the org override
+ * (`resolveEnforcementModeForOrgName`) and the cutoff is the earliest of the
+ * deployment and org cutoffs (`resolveEffectiveAtForOrgName`), like the
+ * Python gates. The result carries `mode` and `effectiveAt` so gates can
+ * decide their outcome with `decideGateOutcome`.
  *
  * Env resolution: callers either pass `env` explicitly (tests) or rely
  * on the default `process.env.ENVIRONMENT`. If neither is present, throws
@@ -149,22 +168,33 @@ export function decideGrandfathered(
 export async function isGrandfatheredDecision(
   project: Pick<Project, "createdAt">,
   env?: string,
-): Promise<GrandfatherDecision> {
+  opts?: { orgName?: string },
+): Promise<GrandfatherDecisionDetail> {
   const resolvedEnv = env ?? process.env.ENVIRONMENT;
   if (!resolvedEnv) {
     throw new Error(
       "isGrandfathered: env argument or process.env.ENVIRONMENT must be set",
     );
   }
-  const { getGovernanceEffectiveAt, getGovernanceEnforce, noteCutoffMissing } =
-    await import("./governance-flag");
+  const orgName = opts?.orgName;
+  const {
+    getGovernanceEffectiveAt,
+    getGovernanceEnforce,
+    resolveEnforcementModeForOrgName,
+    resolveEffectiveAtForOrgName,
+    noteCutoffMissing,
+  } = await import("./governance-flag");
   const [effectiveAt, mode] = await Promise.all([
-    getGovernanceEffectiveAt(resolvedEnv),
-    getGovernanceEnforce(resolvedEnv),
+    orgName
+      ? resolveEffectiveAtForOrgName(orgName, resolvedEnv)
+      : getGovernanceEffectiveAt(resolvedEnv),
+    orgName
+      ? resolveEnforcementModeForOrgName(orgName, resolvedEnv)
+      : getGovernanceEnforce(resolvedEnv),
   ]);
   const decision = decideGrandfathered(project.createdAt, effectiveAt, mode);
   if (decision.reason === CUTOFF_MISSING) noteCutoffMissing(resolvedEnv);
-  return decision;
+  return { ...decision, mode, effectiveAt };
 }
 
 /** Boolean form of `isGrandfatheredDecision`. */

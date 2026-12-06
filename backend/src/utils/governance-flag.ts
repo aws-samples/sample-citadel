@@ -496,6 +496,21 @@ export async function resolveEffectiveAtForOrg(
   return effectiveGrandfatheringCutoff(deployment, entry.effectiveAt);
 }
 
+/**
+ * Same as `resolveEffectiveAtForOrg` for callers that hold the org NAME.
+ * Reuses the cached name lookup of `resolveEnforcementModeForOrgName`.
+ */
+export async function resolveEffectiveAtForOrgName(
+  orgName: string,
+  env: string = defaultEnv(),
+): Promise<string | null> {
+  const deployment = await getGovernanceEffectiveAt(env);
+  const entry = await cachedOrgOverride(`name:${orgName}`, () =>
+    loadOrgOverrideByName(orgName),
+  );
+  return effectiveGrandfatheringCutoff(deployment, entry.effectiveAt);
+}
+
 /** Test-only: reset the internal cache. Do not call from production code. */
 export function __resetGovernanceFlagCacheForTest(): void {
   cache.clear();

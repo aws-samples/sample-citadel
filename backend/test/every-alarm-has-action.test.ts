@@ -85,6 +85,7 @@ describe("every CloudWatch alarm has at least one action (muted-alarm regression
       userPool: backend.userPool,
       alarmTopic: backend.alarmTopic,
       userOrgMembershipTable: backend.userOrgMembershipTable,
+      organisationTable: backend.organisationTable,
     });
 
     const arbiter = new ArbiterStack(app, "citadel-arbiter-test", {
