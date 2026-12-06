@@ -16,6 +16,7 @@ record (Decision #6), one design-assessment gate per record (US-ARB-017).
   - [Enabling manual review in a development deployment](#enabling-manual-review-in-a-development-deployment)
   - [Tools re-approval confirmation (wiring contract)](#tools-re-approval-confirmation-wiring-contract)
 - [Governance Integration](#governance-integration)
+- [Agent Code Binding](#agent-code-binding)
 - [Imported Agent Records (Agent Import)](#imported-agent-records-agent-import)
 - [Migration Guide — AgentApp to RegistryRecord](#migration-guide--agentapp-to-registryrecord)
 - [Python Bridge — arbiter/catalog/registry_client.py](#python-bridge--arbitercatalogregistry_clientpy)
@@ -585,6 +586,51 @@ Any of these requires a binding-model architecture decision outside the
 scope of the AgentCore Registry governance retrofit. This document tracks
 the retrofit only; see [Known Deferrals](#known-deferrals) for the deferred
 migration.
+
+## Agent Code Binding
+
+An agent record points at executable code in the code bucket. The code is **bound** to the record by two fields in the record's custom metadata (`AgentCustomMetadata.codeKey` and `codeSha256`, `backend/src/services/registry-service.ts`):
+
+| Field | Value |
+|-------|-------|
+| `codeKey` | the record's own key, `agents/{recordId}/{basename}` |
+| `codeSha256` | SHA-256 (hex) of the code stored at that key |
+
+`basename` is the last path component of `config.filename`.
+
+### How a fabricated agent is bound
+
+1. `upload_agent_to_s3` writes the generated file to a job-scoped key (`agents/{orgId}/{jobId}/{basename}`) and records `basename -> (key, sha256)` in a per-job map (`arbiter/fabricator/fabrication_context.py`). Neither the org nor the job id comes from the model.
+2. `store_agent_config_registry` refuses a `file_name` whose basename this job did not upload. It creates the record with `codeSha256` set to the digest computed at upload time.
+3. When `CreateRegistryRecord` returns the record id, the fabricator copies the job object server-side to `agents/{recordId}/{basename}` and stamps `codeKey` on the record.
+4. If the copy or the stamp fails, the fabricator deletes the record and the registration fails with an error that says whether the record was removed. A record that could not be deleted still carries `codeSha256` but has no scoped object, so every reader refuses it; it is never approvable with unbound code.
+5. `store_tool_config_registry` likewise refuses to create a tool record when the job uploaded no such tool file.
+
+An idempotent re-registration of an existing record writes no content and is not re-bound.
+
+### How readers resolve a record
+
+| Record | Worker (`load_file_from_s3_into_tmp`) and `getAgentCode` |
+|--------|-----------------------------------------------------------|
+| **Bound** (has `codeSha256` or `codeKey`) | Reads `agents/{recordId}/{basename}` only. There is no flat fallback: a missing object is an error (`getAgentCode` reports no code). A `codeKey` naming any other key is refused. The object's SHA-256 must equal `codeSha256`; a mismatch is refused and the downloaded file is removed. A malformed digest value fails the check rather than turning the record back into a legacy one. |
+| **Legacy** (neither field) | Reads the scoped key, then falls back to the shared flat key `agents/{basename}`. Each flat read logs a warning and emits the `LegacyAgentKeyFallback` metric. |
+
+`registry-sync` copies `codeKey` and `codeSha256` from the record into the AgentConfig cache row (`buildAgentCacheRecordBase`), which is where the worker reads them. The worker follows a thin pointer row to its canonical row and takes the binding from the canonical row.
+
+`updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and a legacy record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
+
+### The `LegacyAgentKeyFallback` metric
+
+| Emitter | Namespace | Dimension |
+|---------|-----------|-----------|
+| Worker (`arbiter/workerWrapper`, via `emf_metrics`) | `Citadel/Workflows` | `Site` = `load_file_from_s3_into_tmp` |
+| `getAgentCode` (`backend/src/lambda/agent-code-resolver.ts`) | `Citadel/AgentCodeKey` | `Site` = `getAgentCode` |
+
+A non-zero value counts reads of the shared flat key by records that were not bound. It is the signal for the later slice that retires the flat fallback.
+
+### Migration note
+
+Records created before this binding (including every hand-authored agent) carry neither field and keep the flat-key fallback for now. They are migrated in a later slice. The rule that attributes a shared flat object to one record is not decided yet, because the flat namespace was shared across tenants; until it is, those records are not bound and the metric above counts their reads.
 
 ## Imported Agent Records (Agent Import)
 

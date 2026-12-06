@@ -66,6 +66,14 @@ METRIC_RETRY_GOVERNANCE_SMELL = 'RetryGovernanceSmell'
 # non-zero value means agent code tried to outlive its invocation.
 METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'
 
+# Agent code key binding (CIT-625, Count): the worker loaded agent code from
+# the shared flat ``agents/{basename}`` key because the record carries neither
+# ``codeSha256`` nor ``codeKey``. Records bound by the fabricator never take
+# this path; a non-zero value counts legacy records still to be migrated, and
+# the metric is the signal for retiring the flat fallback. Dimensioned by Site,
+# the call site (the backend emits the same name from its own namespace).
+METRIC_LEGACY_AGENT_KEY_FALLBACK = 'LegacyAgentKeyFallback'
+
 # Governance outbox (Count): lines the worker dropped because the agent
 # subprocess wrote identity fields that disagree with the dispatch, or an
 # unknown scope. Any non-zero value means a forged or corrupt outbox line.

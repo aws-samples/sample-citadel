@@ -22,6 +22,9 @@ import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
   emitAgentCodeKeyRefused,
+  emitLegacyAgentKeyFallback,
+  readAgentCodeBinding,
+  sha256Hex,
 } from "../utils/agent-code-key";
 
 const s3Client = new S3Client({});
@@ -217,6 +220,52 @@ async function invalidateApprovalForCodeChange(
   );
 }
 
+/**
+ * Write `codeKey` and `codeSha256` into the agent record's custom metadata
+ * (CIT-625). Re-reads the record so the write merges onto the latest metadata
+ * (including the `codeUpdatedAt` stamp invalidateApprovalForCodeChange just
+ * wrote). A no-op when the record already carries these exact values.
+ */
+async function stampCodeBinding(
+  agentId: string,
+  codeKey: string,
+  codeSha256: string,
+): Promise<void> {
+  const registryService = getRegistryService();
+  const current = await registryService.getResource("agent", agentId);
+  if (!current) {
+    throw new Error(`cannot stamp code digest: agent ${agentId} not found`);
+  }
+
+  let existingMeta: unknown;
+  try {
+    existingMeta = JSON.parse(current.customDescriptorContent ?? "");
+  } catch {
+    existingMeta = undefined;
+  }
+  if (
+    typeof existingMeta !== "object" ||
+    existingMeta === null ||
+    Array.isArray(existingMeta)
+  ) {
+    throw new Error(
+      `cannot stamp code digest for agent ${agentId}: record metadata is not a JSON object`,
+    );
+  }
+  const meta = existingMeta as AgentCustomMetadata;
+  if (meta.codeKey === codeKey && meta.codeSha256 === codeSha256) {
+    return;
+  }
+
+  await registryService.updateResource("agent", agentId, {
+    customMetadata: registryService.serializeCustomMetadata({
+      ...meta,
+      codeKey,
+      codeSha256,
+    }),
+  });
+}
+
 export const handler = async (
   event: AppSyncResolverEvent<Partial<GetAgentCodeArgs & UpdateAgentCodeArgs>>,
 ) => {
@@ -244,6 +293,31 @@ export const handler = async (
     throw error;
   }
 };
+
+/** Placeholder returned when an agent has no code object yet. */
+function defaultAgentCode(agentId: string) {
+  return {
+    agentId,
+    code: `# Agent: ${agentId}
+# Add your agent code here
+
+def handler(event, context):
+    """
+    Main handler for the agent.
+    
+    Args:
+        event: The event data passed to the agent
+        context: Runtime information
+    
+    Returns:
+        dict: Response from the agent
+    """
+    pass
+`,
+    version: null,
+    lastModified: null,
+  };
+}
 
 async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
   const { agentId } = args;
@@ -298,7 +372,59 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
       throw err;
     }
 
-    // Try scoped key first; fall back to legacy key for pre-scoped agents.
+    const binding = readAgentCodeBinding(rec.customDescriptorContent);
+
+    // Bound record (CIT-625): the fabricator copied this agent's code to its
+    // own key and stamped codeKey/codeSha256. Read that key only, verify the
+    // digest, and never fall back to the shared flat key.
+    if (binding.bound) {
+      if (binding.codeKey !== undefined && binding.codeKey !== keys.scopedKey) {
+        emitAgentCodeKeyRefused("getAgentCode");
+        throw new Error("Access denied");
+      }
+      try {
+        const s3Response = await s3Client.send(
+          new GetObjectCommand({
+            Bucket: AGENT_BUCKET_NAME,
+            Key: keys.scopedKey,
+          }),
+        );
+        const bytes = await s3Response.Body?.transformToByteArray();
+        if (
+          binding.codeSha256 !== undefined &&
+          sha256Hex(bytes ?? new Uint8Array()) !== binding.codeSha256
+        ) {
+          emitAgentCodeKeyRefused("getAgentCode.digest");
+          console.error(
+            JSON.stringify({
+              level: "ERROR",
+              action: "agent_code_digest_mismatch",
+              agentId,
+              key: keys.scopedKey,
+            }),
+          );
+          throw new Error("Agent code failed its integrity check");
+        }
+        const code = bytes ? Buffer.from(bytes).toString("utf-8") : "";
+
+        return {
+          agentId,
+          code: code || "# Agent code not found\n",
+          version: s3Response.VersionId,
+          lastModified: s3Response.LastModified?.toISOString(),
+        };
+      } catch (error: unknown) {
+        if (error instanceof Error && error.name === "NoSuchKey") {
+          // The record's own object is absent: report no code. A bound record
+          // never reads the flat key.
+          return defaultAgentCode(agentId);
+        }
+        throw error;
+      }
+    }
+
+    // Legacy record (no codeKey / codeSha256): try the scoped key first, then
+    // the legacy flat key for seeded and pre-scoped agents.
     try {
       const s3Response = await s3Client.send(
         new GetObjectCommand({
@@ -317,10 +443,11 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
     } catch (error: unknown) {
       if (error instanceof Error && error.name === "NoSuchKey") {
         // Scoped key not found — try legacy flat key (seeder/pre-scoped agents).
-        console.log(
+        console.warn(
           JSON.stringify({
-            level: "INFO",
+            level: "WARN",
             action: "legacy_code_key_fallback",
+            agentId,
             scopedKey: keys.scopedKey,
             legacyKey: keys.legacyKey,
           }),
@@ -333,6 +460,7 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
             }),
           );
           const code = await s3Response.Body?.transformToString();
+          emitLegacyAgentKeyFallback("getAgentCode");
 
           return {
             agentId,
@@ -346,27 +474,7 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
             legacyError.name === "NoSuchKey"
           ) {
             // Neither scoped nor legacy key exists — return default code.
-            return {
-              agentId,
-              code: `# Agent: ${agentId}
-# Add your agent code here
-
-def handler(event, context):
-    """
-    Main handler for the agent.
-    
-    Args:
-        event: The event data passed to the agent
-        context: Runtime information
-    
-    Returns:
-        dict: Response from the agent
-    """
-    pass
-`,
-              version: null,
-              lastModified: null,
-            };
+            return defaultAgentCode(agentId);
           }
           throw legacyError;
         }
@@ -452,6 +560,12 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
     });
 
     const s3Response = await s3Client.send(s3Command);
+
+    // CIT-625: re-stamp codeKey/codeSha256 for the code just written, so the
+    // worker's digest check runs against it (and a legacy record becomes
+    // bound). Runs after the write: a failure here leaves a DRAFT record whose
+    // digest does not match, which readers refuse until the update is retried.
+    await stampCodeBinding(agentId, keys.scopedKey, sha256Hex(code));
 
     return {
       agentId,

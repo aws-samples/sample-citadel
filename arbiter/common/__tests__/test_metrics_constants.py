@@ -32,6 +32,10 @@ def test_dimension_keys_are_pinned():
     assert mc.DIMENSION_AGENT_ID == 'AgentId'
 
 
+def test_legacy_agent_key_fallback_metric_is_pinned():
+    assert mc.METRIC_LEGACY_AGENT_KEY_FALLBACK == 'LegacyAgentKeyFallback'
+
+
 def test_tool_spec_gate_refused_metric_is_pinned():
     assert mc.METRIC_TOOL_SPEC_GATE_REFUSED == 'ToolSpecGateRefused'
     assert mc.DIMENSION_GATE_REASON == 'GateReason'

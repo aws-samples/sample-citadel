@@ -10,6 +10,10 @@
  * resolver logs "approval invalidated by content edit" and does NOT
  * auto-resubmit. The demotion runs BEFORE the S3 write so a failure leaves
  * the agent demoted (fail-closed) rather than approved with unreviewed code.
+ *
+ * CIT-625: after the S3 write the resolver stamps codeKey/codeSha256 on the
+ * record, so every successful update makes one further Registry write (the
+ * stamp) on top of the demotion, if there was one.
  */
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
@@ -95,8 +99,9 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
 
     await handler(makeEvent());
 
+    // The demotion, then the digest stamp.
     expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
-      1,
+      2,
     );
     expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
     expect(info).toHaveBeenCalledWith(
@@ -112,6 +117,7 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
 
     await handler(makeEvent());
 
+    // [0] is the demotion write; [1] is the CIT-625 digest stamp.
     const input = registryMock.commandCalls(UpdateRegistryRecordCommand)[0]
       .args[0].input as {
       descriptors?: {
@@ -143,7 +149,8 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
 
     await handler(makeEvent());
 
-    expect(order).toEqual(["registry", "s3"]);
+    // demotion, code write, digest stamp
+    expect(order).toEqual(["registry", "s3", "registry"]);
   });
 
   test("PENDING_APPROVAL agent: code change also invalidates (the approver must not approve code they did not review)", async () => {
@@ -153,18 +160,21 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
     await handler(makeEvent());
 
     expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
-      1,
+      2,
     );
     expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
   });
 
-  test("DRAFT agent: code change is a plain S3 write with no Registry write", async () => {
+  test("DRAFT agent: code change writes S3 and only stamps the digest (no demotion write)", async () => {
     mockRecord("DRAFT");
+    mockUpdateResult("DRAFT");
 
     await handler(makeEvent());
 
+    // One Registry write: the CIT-625 stamp. A DRAFT record has no approval
+    // to invalidate.
     expect(registryMock.commandCalls(UpdateRegistryRecordCommand)).toHaveLength(
-      0,
+      1,
     );
     expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
   });
@@ -250,9 +260,10 @@ describe("agent-code-resolver — approval invalidation on code change", () => {
 
       await handler(makeEvent());
 
+      // demotion + digest stamp
       expect(
         registryMock.commandCalls(UpdateRegistryRecordCommand),
-      ).toHaveLength(1);
+      ).toHaveLength(2);
       expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
     });
 

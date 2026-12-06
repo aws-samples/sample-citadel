@@ -415,6 +415,16 @@ export interface AgentCustomMetadata {
    * content edit, so this marker guarantees the write changes the record.
    */
   codeUpdatedAt?: string;
+  /**
+   * Code binding (CIT-625). `codeKey` is the record's own S3 key
+   * (`agents/{recordId}/{basename}`) and `codeSha256` the SHA-256 (hex) of the
+   * code stored there. The fabricator stamps both after copying the job object
+   * to the record's key; updateAgentCode re-stamps them. A record that carries
+   * either is read from its own key only, with the digest verified. Absent on
+   * records that predate the binding (they keep the legacy flat-key fallback).
+   */
+  codeKey?: string;
+  codeSha256?: string;
   /** Present only on imported agents (US-IMP-001). Absent ⇒ AGENTCORE_RUNTIME. */
   invocation?: AgentInvocationBlock;
   /** Present only on imported agents (US-IMP-001). */

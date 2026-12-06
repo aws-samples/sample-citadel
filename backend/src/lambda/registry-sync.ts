@@ -387,11 +387,19 @@ const AGENT_METADATA_DEFAULTS = {
   createdBy: undefined as string | undefined,
   sourceProjectId: undefined as string | undefined,
   tags: undefined as Record<string, string> | undefined,
+  // Code binding (CIT-625): stamped by the fabricator / updateAgentCode.
+  codeKey: undefined as string | undefined,
+  codeSha256: undefined as string | undefined,
   // Decision audit fields (CIT-244 projection completeness)
   decidedBy: undefined as string | undefined,
   decidedAt: undefined as string | undefined,
   statusReason: undefined as string | undefined,
 };
+
+/** A non-blank string, else undefined (a bad metadata value is never copied). */
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
 
 const TOOL_METADATA_DEFAULTS = {
   categories: [] as string[],
@@ -577,6 +585,14 @@ export type AgentCacheRecord = {
   statusUpdatedAt: string | undefined;
   /** User-supplied resource tags (CIT-042). Absent on legacy/pre-tag records. */
   tags: Record<string, string> | undefined;
+  /**
+   * Code binding stamped by the fabricator and by updateAgentCode (CIT-625):
+   * the record's own S3 key and the SHA-256 (hex) of the code stored there.
+   * Denormalized so the worker's digest check runs; absent (undefined) on
+   * records that predate the binding, which keep the legacy flat-key fallback.
+   */
+  codeKey: string | undefined;
+  codeSha256: string | undefined;
 };
 
 /**
@@ -646,6 +662,8 @@ export function buildAgentCacheRecordBase(
     statusUpdatedAt:
       rawStatus !== undefined ? new Date().toISOString() : undefined,
     tags: meta.tags,
+    codeKey: nonEmptyString(meta.codeKey),
+    codeSha256: nonEmptyString(meta.codeSha256),
   });
 }
 
