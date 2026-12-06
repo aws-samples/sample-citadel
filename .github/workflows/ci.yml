@@ -523,6 +523,9 @@ jobs:
       - name: deploy.sh gate tests
         run: bash scripts/test-deploy-sh.sh
 
+      - name: deploy.sh under bash 3.2 (stack orchestration, CIT-636)
+        run: bash scripts/test-deploy-sh-bash32.sh
+
       - name: Root guard suites (parity, live identifiers, deploys only through deploy.sh)
         run: npx jest --ci
 

@@ -136,14 +136,14 @@ load_env() {
 # --- Validate required vars ---
 validate_env() {
   local missing=()
-  for var in "${REQUIRED_VARS[@]}"; do
+  for var in ${REQUIRED_VARS[@]+"${REQUIRED_VARS[@]}"}; do
     if [ -z "${!var:-}" ]; then
       missing+=("$var")
     fi
   done
   if [ ${#missing[@]} -ne 0 ]; then
     err "Missing required environment variables:"
-    printf '   - %s\n' "${missing[@]}"
+    printf '   - %s\n' ${missing[@]+"${missing[@]}"}
     exit 1
   fi
   # Ensure AWS SDK region vars match CDK_DEFAULT_REGION so the CLI config
@@ -402,7 +402,7 @@ verify_stack_coverage() {
 
   local expected=()
   local stack
-  for stack in "${KNOWN_STACKS[@]}"; do
+  for stack in ${KNOWN_STACKS[@]+"${KNOWN_STACKS[@]}"}; do
     expected+=("${stack}-${ENVIRONMENT}")
   done
 
@@ -410,12 +410,12 @@ verify_stack_coverage() {
   # Direction 1: stack in cdk app but not in this script → would be skipped
   while IFS= read -r stack; do
     [ -z "$stack" ] && continue
-    if [[ ! " ${expected[*]} " =~ " ${stack} " ]]; then
+    if [[ ! " ${expected[*]-} " =~ " ${stack} " ]]; then
       mismatches+=("'$stack' is defined in backend/bin/app.ts but MISSING from deploy.sh KNOWN_STACKS — it would be silently skipped")
     fi
   done <<< "$cdk_stacks"
   # Direction 2: stack in this script but not in cdk app → stale entry
-  for stack in "${expected[@]}"; do
+  for stack in ${expected[@]+"${expected[@]}"}; do
     if ! grep -Fxq "$stack" <<< "$cdk_stacks"; then
       mismatches+=("'$stack' is listed in deploy.sh KNOWN_STACKS but NOT defined in backend/bin/app.ts — stale entry")
     fi
@@ -423,7 +423,7 @@ verify_stack_coverage() {
 
   if [ ${#mismatches[@]} -ne 0 ]; then
     err "Stack coverage mismatch between deploy.sh and 'cdk list':"
-    printf '   - %s\n' "${mismatches[@]}" | tee -a "$DEPLOY_LOG"
+    printf '   - %s\n' ${mismatches[@]+"${mismatches[@]}"} | tee -a "$DEPLOY_LOG"
     err "Update KNOWN_STACKS and deploy_all_stacks/--backend-only in deploy.sh to match backend/bin/app.ts"
     exit 1
   fi
@@ -642,7 +642,7 @@ snapshot_mode_parameters() {
   for ((i = 0; i < ${#MODE_PARAM_NAMES[@]}; i++)); do
     args+=("${MODE_PARAM_NAMES[$i]}" "${MODE_PARAM_STATUS[$i]}" "${MODE_PARAM_VALUES[$i]}" "${MODE_PARAM_MESSAGES[$i]}")
   done
-  if python3 - "$MODE_SNAPSHOT_FILE" "$ENVIRONMENT" "$CDK_DEFAULT_REGION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${args[@]}" <<'PY'
+  if python3 - "$MODE_SNAPSHOT_FILE" "$ENVIRONMENT" "$CDK_DEFAULT_REGION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ${args[@]+"${args[@]}"} <<'PY'
 import json, sys
 path, environment, region, timestamp = sys.argv[1:5]
 rest = sys.argv[5:]
@@ -788,7 +788,7 @@ warn_if_governance_mode_parameters_missing() {
     "/citadel/authz/live-membership/${ENVIRONMENT}|shadow|the live-membership check reads 'shadow' (logged, not enforced), so a 'strict' flip stops applying"
   )
   local spec param_name restore_value consequence stderr_output rc
-  for spec in "${specs[@]}"; do
+  for spec in ${specs[@]+"${specs[@]}"}; do
     IFS='|' read -r param_name restore_value consequence <<<"$spec"
     rc=0
     stderr_output=$(aws ssm get-parameter \
@@ -944,7 +944,7 @@ warn_if_modes_still_shadow() {
     "/citadel/authz/live-membership/${ENVIRONMENT}|live membership"
   )
   local spec param_name label value stderr_file stderr_output rc
-  for spec in "${specs[@]}"; do
+  for spec in ${specs[@]+"${specs[@]}"}; do
     IFS='|' read -r param_name label <<<"$spec"
     stderr_file=$(mktemp)
     rc=0
@@ -1386,34 +1386,34 @@ deploy_all_stacks() {
   if [ "$boundaries_ok" != true ]; then
     warn "Skipping arbiter — minted roles lack their permissions boundary"
     failed+=("arbiter")
-  elif [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " services " ]]; then
+  elif [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]-} " =~ " backend " && ! " ${failed[*]-} " =~ " services " ]]; then
     deploy_stack "citadel-arbiter-$env" || failed+=("arbiter")
   else
-    warn "Skipping arbiter — dependency failed (${failed[*]})"
+    warn "Skipping arbiter — dependency failed (${failed[*]-})"
   fi
 
-  if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " arbiter " ]]; then
+  if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]-} " =~ " backend " && ! " ${failed[*]-} " =~ " arbiter " ]]; then
     deploy_stack "citadel-telemetry-$env" || failed+=("telemetry")
   else
-    warn "Skipping telemetry — dependency failed (${failed[*]})"
+    warn "Skipping telemetry — dependency failed (${failed[*]-})"
   fi
 
-  if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]} " =~ " backend " && ! " ${failed[*]} " =~ " arbiter " && ! " ${failed[*]} " =~ " telemetry " ]]; then
+  if [ ${#failed[@]} -eq 0 ] || [[ ! " ${failed[*]-} " =~ " backend " && ! " ${failed[*]-} " =~ " arbiter " && ! " ${failed[*]-} " =~ " telemetry " ]]; then
     # EdgeStack (us-east-1, CloudFront WAF) deploys BEFORE the frontend: the
     # frontend reads its web ACL ARN through a cross-region export, so the
     # export must exist first. The edge stack depends on nothing itself.
     deploy_stack "citadel-edge-$env" || failed+=("edge")
-    if [[ " ${failed[*]} " =~ " edge " ]]; then
+    if [[ " ${failed[*]-} " =~ " edge " ]]; then
       warn "Skipping frontend — the edge stack failed. A fresh account needs us-east-1 bootstrapped first (see docs/DEPLOYMENT.md, 'Edge stack')."
     else
       deploy_stack "citadel-frontend-$env" || failed+=("frontend")
     fi
   else
-    warn "Skipping edge and frontend — dependency failed (${failed[*]})"
+    warn "Skipping edge and frontend — dependency failed (${failed[*]-})"
   fi
 
   if [ ${#failed[@]} -ne 0 ]; then
-    err "Failed stacks: ${failed[*]}"
+    err "Failed stacks: ${failed[*]-}"
     return 1
   fi
   ok "All stacks deployed"
@@ -1569,13 +1569,13 @@ run_post_deploy_smoke() {
   if [ ${#missing[@]} -gt 0 ]; then
     case "$ENVIRONMENT" in
       dev|test)
-        warn "Post-deploy smoke skipped: ${missing[*]} not set (see backend/scripts/smoke/README.md)"
+        warn "Post-deploy smoke skipped: ${missing[*]-} not set (see backend/scripts/smoke/README.md)"
         SMOKE_STATUS="skipped"
         return 0
         ;;
       *)
         SMOKE_STATUS="not_configured"
-        err "Post-deploy smoke cannot run in '$ENVIRONMENT': ${missing[*]} not set."
+        err "Post-deploy smoke cannot run in '$ENVIRONMENT': ${missing[*]-} not set."
         err "Provide the smoke user and fixtures (backend/scripts/smoke/README.md), or pass --no-verify to skip the smoke on purpose."
         return 1
         ;;
@@ -1592,7 +1592,7 @@ run_post_deploy_smoke() {
   [ -n "$client_id" ]    || out_missing+=("UserPoolClientId")
   [ -n "$appsync_url" ]  || out_missing+=("GraphQLApiUrl")
   if [ ${#out_missing[@]} -gt 0 ]; then
-    err "Post-deploy smoke cannot run: $backend_stack has no output ${out_missing[*]}."
+    err "Post-deploy smoke cannot run: $backend_stack has no output ${out_missing[*]-}."
     return 1
   fi
 
@@ -2020,11 +2020,11 @@ resolve_deployed_stack_names() {
   local env="$ENVIRONMENT"
   case "$DEPLOY_MODE" in
     all)
-      printf '%s\n' "${KNOWN_STACKS[@]/%/-$env}"
+      printf '%s\n' ${KNOWN_STACKS[@]+"${KNOWN_STACKS[@]/%/-$env}"}
       ;;
     backend)
       local s
-      for s in "${KNOWN_STACKS[@]}"; do
+      for s in ${KNOWN_STACKS[@]+"${KNOWN_STACKS[@]}"}; do
         # The edge stack only serves the frontend; it travels with it.
         [ "$s" = "citadel-frontend" ] && continue
         [ "$s" = "citadel-edge" ] && continue
@@ -2055,7 +2055,7 @@ is_known_stack_arg() {
   local arg="$1"
   local env="$2"
   local s
-  for s in "${KNOWN_STACKS[@]}"; do
+  for s in ${KNOWN_STACKS[@]+"${KNOWN_STACKS[@]}"}; do
     if [ "$arg" = "$s" ]; then
       echo "${s}-${env}"
       return 0
