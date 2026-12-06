@@ -246,6 +246,32 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _approval_not_expired_condition(expires_at_path: str, now_iso: str):
+    """Condition term and values that refuse an approve after ``expiresAt``.
+
+    ``expires_at_path`` is the DynamoDB path of the request's expiry, written
+    with the aliases the caller declares for it (``#expiresAt``). ``now_iso``
+    must come from ``_now_iso()``: the request's ``expiresAt`` is written as
+    ``datetime.now(timezone.utc)...isoformat()``, the same format, and ISO
+    strings of that format compare in time order (a missing fraction sorts
+    before a present one, as the earlier time does).
+
+    A request with no expiry passes: ``build_approval_request`` stores
+    ``expiresAt=None``, which DynamoDB keeps as the NULL type, so the term
+    accepts a NULL value as well as an absent attribute. Denial never uses
+    this term; the timeout watchdog denies expired requests itself.
+
+    Returns ``(clause, values)``; the caller adds ``'#expiresAt': 'expiresAt'``
+    to its attribute names.
+    """
+    clause = (
+        f'(attribute_not_exists({expires_at_path}) '
+        f'OR attribute_type({expires_at_path}, :expiryNullType) '
+        f'OR {expires_at_path} > :expiryNow)'
+    )
+    return clause, {':expiryNullType': 'NULL', ':expiryNow': now_iso}
+
+
 def retry_backoff_pending(node_result, now: datetime | None = None) -> bool:
     """True while a retried node is still inside its backoff window.
 
@@ -2159,6 +2185,7 @@ def approve_execution(
         '#pauseRequested': 'pauseRequested',
         '#pausedAt': 'pausedAt',
         '#pausedSeconds': 'pausedSeconds',
+        '#expiresAt': 'expiresAt',
     }
     _remove_clause = '#pauseRequested, #pausedAt'
     if not _has_other_undecided:
@@ -2245,6 +2272,11 @@ def approve_execution(
     # Terminal executions are absorbing: this write sets the execution status
     # to running, so it must not run against a completed/failed/cancelled row.
     _not_terminal, _not_terminal_values = _status_guard()
+    # An expired request cannot be approved (Continuum 01a2484c4c7f); only the
+    # timeout watchdog used to enforce expiresAt.
+    _not_expired, _not_expired_values = _approval_not_expired_condition(
+        'approvalRequests.#nid.#expiresAt', now,
+    )
     _approve_values = {
         ':pending': 'pending',
         ':awaiting': AWAITING_APPROVAL,
@@ -2257,6 +2289,7 @@ def approve_execution(
         ':running': 'running',
         ':pausedSeconds': _new_paused_seconds,
         **_not_terminal_values,
+        **_not_expired_values,
     }
     if _tool_approvals_value is not None:
         _approve_values[':toolApprovals'] = _tool_approvals_value
@@ -2282,6 +2315,7 @@ def approve_execution(
                 'AND (attribute_not_exists(approvalRequests.#nid.#decision) '
                 'OR approvalRequests.#nid.#decision = :undecided '
                 'OR approvalRequests.#nid.#decision = :decision) '
+                f'AND {_not_expired} '
                 f'AND {_not_terminal}'
             ),
             ExpressionAttributeNames=_names,
@@ -2455,13 +2489,22 @@ def _approve_execution_scoped(
     # match, the request is still undecided (or already approved: idempotent
     # retry), and every node we are about to flip is still awaiting approval.
     _not_terminal, _not_terminal_values = _status_guard()
-    names.update({'#orgId': 'orgId', '#resumeToken': 'resumeToken'})
+    names.update({
+        '#orgId': 'orgId',
+        '#resumeToken': 'resumeToken',
+        '#expiresAt': 'expiresAt',
+    })
+    # An expired request cannot be approved (Continuum 01a2484c4c7f).
+    _not_expired, _not_expired_values = _approval_not_expired_condition(
+        '#ar.#sentinel.#expiresAt', now,
+    )
     values.update({
         ':org': org_id,
         ':token': resume_token,
         ':undecided': None,
         ':awaiting': AWAITING_APPROVAL,
         **_not_terminal_values,
+        **_not_expired_values,
     })
     conditions = [
         _not_terminal,
@@ -2470,6 +2513,7 @@ def _approve_execution_scoped(
         '(attribute_not_exists(#ar.#sentinel.#decision) '
         'OR #ar.#sentinel.#decision = :undecided '
         'OR #ar.#sentinel.#decision = :approved)',
+        _not_expired,
     ]
     for i in range(len(still_parked)):
         conditions.append(f'nodeResults.#sn{i}.#status = :awaiting')

@@ -280,6 +280,17 @@ Output is one `[FINDING] integrationId=... type=... organisation=...` line per
 row and a count by type; credentials, configuration and secret ARNs are never
 printed. Exit code 1 when any row has an unknown type, else 0.
 
+## scan-s3-datastore-tags
+
+Read-only scan (CIT-624). There is no `--apply`, and the script imports no write command. It lists the `citadel-*` buckets in the region, reads their tags and the S3 rows of the datastores table, and reports buckets whose `citadel:dataStoreId` / `citadel:orgId` tags do not match the datastore record, and platform buckets (CDK tags `Project=Citadel`, `ManagedBy=cdk`) that carry `citadel:dataStoreId`. Run it once per environment, us-east-1 first.
+
+```bash
+npm run datastores:scan-s3-tags -- --env <env> --region <region>
+npm run datastores:scan-s3-tags -- --table <datastores-table> --region <region>
+```
+
+Flags: `--table`, or `--env` for the fixed name `citadel-datastores-<env>`; `--bucket-prefix` (default `citadel-`); `--region` (see Region requirement). Permissions: `s3:ListAllMyBuckets`, `s3:GetBucketTagging`, `dynamodb:Scan`. Output is one `[FINDING] <reason> bucket=<name> dataStoreId=<id>` line per finding and a count per reason; organisation and tag values are never printed. Exit code 1 on any finding or read error. Triage steps are in [docs/RUNBOOKS.md](../../docs/RUNBOOKS.md#s3-datastore-bucket-tag-scan).
+
 ## resync-datastore-roles
 
 Re-issues the scoped IAM inline policy for each S3 datastore's `citadel-ds-{id}` role **and** backfills Citadel ownership tags on the S3 buckets. After the S3 adapter's `requiredPolicies` was tightened to scope `DeleteBucket`/`DeleteObject` to the specific bucket ARN (instead of `*`), existing roles still carry the old wildcard grants. Additionally, the new tag-based adoption guard requires `citadel:dataStoreId` + `citadel:orgId` tags on every bucket — existing buckets created before the guard have none.

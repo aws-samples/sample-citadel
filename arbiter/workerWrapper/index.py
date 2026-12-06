@@ -53,6 +53,7 @@ from worker_governance import (
 # needed (unlike the layer-staged imports above): credential_guard.py is
 # always co-deployed with index.py.
 from credential_guard import (
+    APPROVAL_POLICIES_UNAVAILABLE,
     CredentialRefusal,
     MODEL_CATALOG_UNAVAILABLE,
     MODEL_NOT_ENABLED,
@@ -73,6 +74,10 @@ from credential_guard import (
 harden_parent_process()
 
 import emf_metrics
+from supervisor_path_policy import (
+    SupervisorPolicyUnavailable,
+    evaluate_supervisor_path_policies,
+)
 
 # Governed single-tool-run request path (board task 10c3bf48, Slice 1):
 # bundle-sibling module, always co-deployed with index.py (same convention
@@ -961,25 +966,66 @@ _adopt_orphans()
 atexit.register(_end_invocation_dir)  # nothing private outlives the process
 
 
-def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None):
+def _agent_code_scoped_key(record_id, basename):
+    return f"agents/{record_id}/{basename}"
+
+
+def _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id):
+    """Warn and count one read of the shared flat agent-code key (CIT-625)."""
+    print(json.dumps({
+        'level': 'WARNING',
+        'component': 'WorkerWrapper',
+        'action': 'legacy_code_key',
+        'scoped_key': scoped_key,
+        'legacy_key': legacy_key,
+        'record_id': record_id,
+        'metric': emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK,
+    }))
+    emf_metrics.emit_count(
+        emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK, 1,
+        dimensions={'Site': 'load_file_from_s3_into_tmp'},
+    )
+
+
+def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None, code_key=None):
     """Download agent code, validating key derivation and optional digest.
 
-    Key derivation: when *record_id* is supplied, tries the scoped key
-    ``agents/{record_id}/{basename}`` first; on a 404/NoSuchKey it falls
-    back to the legacy flat key ``agents/{basename}`` (with a structured
-    INFO log).  When *record_id* is empty/None the legacy key is used
-    directly.  Basename enforcement strips traversal components.
+    Basename enforcement strips traversal components.
 
-    When *expected_sha256* is supplied, the downloaded file's SHA-256
-    is verified.  A mismatch raises ``ValueError`` and REMOVES the file.
+    A record that carries ``expected_sha256`` or ``code_key`` was bound to its
+    own code by the fabricator (CIT-625). It is read from
+    ``agents/{record_id}/{basename}`` ONLY: there is no flat fallback, a
+    missing object raises, a ``code_key`` that names any other key is refused,
+    and the downloaded file's SHA-256 must match ``expected_sha256``. A
+    mismatch raises ``ValueError`` and REMOVES the file.
+
+    A record with neither (seeded or pre-binding) keeps the legacy behaviour:
+    with *record_id* the scoped key is tried first and a 404/NoSuchKey falls
+    back to the flat key ``agents/{basename}``; with no *record_id* the flat key
+    is used directly. Each flat read logs a WARNING and emits the
+    ``LegacyAgentKeyFallback`` metric.
     """
     import hashlib
     s3 = boto3.client('s3')
     basename = os.path.basename(file_name)  # strip traversal
     module_path = loaded_module_path()
+    bound = bool(expected_sha256 or code_key)
 
-    if record_id:
-        scoped_key = f"agents/{record_id}/{basename}"
+    if bound:
+        if not record_id:
+            raise ValueError(
+                "agent code is bound to its record but no record id was supplied"
+            )
+        scoped_key = _agent_code_scoped_key(record_id, basename)
+        if code_key and code_key != scoped_key:
+            raise ValueError(
+                f"agent codeKey {code_key!r} does not match the record's own key "
+                f"{scoped_key!r}"
+            )
+        s3.download_file(bucket_name, scoped_key, module_path)
+        s3_key = scoped_key
+    elif record_id:
+        scoped_key = _agent_code_scoped_key(record_id, basename)
         legacy_key = f"agents/{basename}"
         try:
             s3.download_file(bucket_name, scoped_key, module_path)
@@ -987,19 +1033,14 @@ def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_
         except ClientError as exc:
             error_code = exc.response.get('Error', {}).get('Code', '')
             if error_code in ('404', 'NoSuchKey'):
-                print(json.dumps({
-                    'level': 'INFO',
-                    'component': 'WorkerWrapper',
-                    'action': 'legacy_code_key',
-                    'scoped_key': scoped_key,
-                    'legacy_key': legacy_key,
-                }))
+                _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id)
                 s3.download_file(bucket_name, legacy_key, module_path)
                 s3_key = legacy_key
             else:
                 raise
     else:
         s3_key = f"agents/{basename}"  # legacy fallback
+        _note_legacy_agent_key_fallback(None, s3_key, record_id)
         s3.download_file(bucket_name, s3_key, module_path)
 
     if expected_sha256:
@@ -1047,6 +1088,11 @@ def load_config_from_dynamodb(agent_name: str):
             item['config'] = canonical_item['config']
             # Use the canonical agentId (= recordId) for S3 scoped key
             item['agentId'] = canonical_item['agentId']
+            # The code binding (CIT-625) lives on the canonical row; without
+            # it a bound record would be read as a legacy one.
+            for binding_field in ('codeSha256', 'codeKey'):
+                if canonical_item.get(binding_field):
+                    item[binding_field] = canonical_item[binding_field]
             print(json.dumps({
                 'level': 'INFO',
                 'component': 'WorkerWrapper',
@@ -3050,6 +3096,7 @@ def _process_workflow_node(event, message_attributes=None):
                 fileName,
                 record_id=agent.get('agentId'),
                 expected_sha256=agent.get('codeSha256'),
+                code_key=agent.get('codeKey'),
             )
 
             # Layer-2 governance parity with the supervisor task path: build the
@@ -3418,6 +3465,42 @@ def process_event(event, context, message_attributes=None):
             )
             raise
 
+    # CIT-628: approval policies on the supervisor task path. This path has
+    # no execution row and so no snapshot or in-child policy gate, so the
+    # parent reads the org's policies and, in strict mode, denies every tool a
+    # deny / require_approval policy covers. A policy read failure refuses the
+    # dispatch before any credential is vended or any child is spawned.
+    try:
+        policy_result = evaluate_supervisor_path_policies(
+            agent_id=agent_name,
+            declared_tools=config.get('tools') or [],
+            org_id=org_id,
+            workflow_id=orchestration_id,
+            enabled=_approval_policies_enabled(),
+        )
+    except SupervisorPolicyUnavailable as exc:
+        print(json.dumps({
+            'level': 'ERROR',
+            'component': 'WorkerWrapper',
+            'action': 'supervisor_path_policy_unavailable',
+            'agentId': agent_name,
+            'workflowId': orchestration_id,
+            'error': str(exc),
+        }))
+        try:
+            _refuse_dispatch_fail_closed(
+                agent_id=agent_name,
+                reason=APPROVAL_POLICIES_UNAVAILABLE,
+                workflow_id=orchestration_id,
+                org_id=org_id,
+            )
+        except CredentialRefusal as refusal:
+            post_task_complete(
+                f"Task refused: {refusal.message}", agent_use_id, agent_name,
+                orchestration_id,
+            )
+            raise
+
     # Vend scoped credentials based on merged permissions
     # When appId is present, use app-scoped IAM role (Req 4 AC 5)
     # Eventual consistency: binding updates are picked up on next invocation (Req 10.8)
@@ -3457,6 +3540,7 @@ def process_event(event, context, message_attributes=None):
         fileName,
         record_id=agent.get('agentId'),
         expected_sha256=agent.get('codeSha256'),
+        code_key=agent.get('codeKey'),
     )
 
     # Build extra env vars for governance and config overrides
@@ -3483,6 +3567,8 @@ def process_event(event, context, message_attributes=None):
         denied_tools_set.update(tool_restrictions)
     if forbidden_tools:
         denied_tools_set.update(forbidden_tools)
+    # CIT-628: tools an approval policy denies or holds for approval (strict).
+    denied_tools_set.update(policy_result.denied_tools)
 
     extra_env = build_subprocess_env(
         {},

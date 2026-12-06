@@ -320,7 +320,13 @@ The policy phase sits inside the REQUIRE_APPROVAL phase of the composed tool hoo
 
 A parked or refused call never reaches the breaker, the reserve or the tool, so it leaves no ledger row and is not counted as a tool outcome. `auto_approve` only means the policy layer has no objection: the deny-list, the breaker, the legacy pre-grant gate and the constitution still apply.
 
-The gate covers workflow-node dispatches. The supervisor task path has no node to park, no execution record and no snapshot, so it is not covered (`arbiter/workerWrapper/agent_runner.py:752-773`).
+The in-child gate covers workflow-node dispatches. The supervisor task path has no node to park, no execution record and no snapshot, so the child runs no gate (`arbiter/workerWrapper/agent_runner.py:752-773`). The worker covers that path from the parent instead (CIT-628, `arbiter/workerWrapper/supervisor_path_policy.py`). When `APPROVAL_POLICIES_TABLE` is set, it reads the organisation's policies and effective enforcement mode before it spawns the child, and then:
+
+- `strict` (or any unrecognised mode): every tool a `deny` or `require_approval` policy covers for this agent is added to the denied-tool set, and one `worker-tool-policy` finding with reason `supervisor_path_policy:<action>:<policyId>:<tool>` is written per match. `require_approval` is refused, not parked, because this path has no node to park. The orchestration escalation described below is a separate mechanism.
+- `shadow`, `permissive` or `ARBITER_GOVERNANCE_BYPASS=true`: the match is logged and counted as `ApprovalPolicyWouldBlock`. No tool is denied and no finding is written.
+- The policies, the mode or a required finding cannot be read or written while the table is configured: the dispatch is refused in every mode (`CredentialRefusal` `APPROVAL_POLICIES_UNAVAILABLE`, a `credential_refusal_fail_closed` finding, and a failed `task.completion`), before any credential is vended.
+
+The parent cannot see the arguments of a future call, so a selector with `argMatch` matches as if its conditions held, and a `deny` or `require_approval` match is not lifted by a more specific `auto_approve`. A policy whose `argMatch` limits it to some arguments therefore denies the tool for every call on this path. The covered tools are the agent's declared tools plus every exact tool name a `deny` or `require_approval` policy names, so a built-in tool the agent does not declare is still covered. A glob or `*` selector covers only declared tools.
 
 The supervisor task path has its own wait, which is not an approval policy: an engine `ESCALATE` with `APPROVAL_GATE_ENABLED=true` parks the orchestration (CIT-032). The request lives on the orchestration row (scope `orchestration`, `metadata.calls` = the escalated calls of the turn, `expiresAt`), one decision covers every held call, and a human decides it through `approveExecution` / `denyExecution` with `nodeId` `__orchestration__`. The supervisor then:
 

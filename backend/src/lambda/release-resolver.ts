@@ -26,10 +26,12 @@
  *
  * Validation order — permission check, then EVERY structural/status/org
  * check, ALL before hashing or any write (design requirement: "validate
- * BEFORE hashing/storing"). Cross-org references are treated as a security
- * rejection (thrown as a distinct error text), not folded into the generic
- * ValidationError bucket, so callers/logs can distinguish "malformed
- * input" from "attempted to pin another tenant's evidence".
+ * BEFORE hashing/storing"). The org check runs right after each load of a
+ * registry record, exec spec or eval run, before its status check. A missing
+ * row, a cross-org row and an unverifiable org all answer with one opaque
+ * error (OpaqueReleaseCutNotFoundError: no status, no id), so a caller who
+ * knows a foreign id learns nothing about it; the real cause is logged
+ * server-side. Only an own-org row in the wrong status gets the status text.
  *
  * Org-check scope: RegistryRecord (via customDescriptorContent.orgId),
  * EvalRun (via its own orgId field), and EvalSuite (via its own orgId
@@ -287,6 +289,31 @@ async function markEvalSuiteReferencedForRelease(
   );
 }
 
+/**
+ * The ONLY error a caller can observe for a registry record, exec spec or eval
+ * run that is missing, belongs to another org, or whose owning org cannot be
+ * verified (Continuum 01a2484c4cfd). The three cases used to answer with
+ * different texts (and a status), which told a caller who already knew a
+ * foreign id that it exists, that it is another tenant's, and what status it
+ * has. The message names the kind of input only: no id, no status, no org.
+ * The real cause is logged server-side by `refuseOpaque`.
+ */
+export class OpaqueReleaseCutNotFoundError extends Error {
+  constructor(label: string) {
+    super(`ValidationError: ${label} not found`);
+    this.name = "OpaqueReleaseCutNotFoundError";
+  }
+}
+
+function refuseOpaque(
+  label: string,
+  cause: "not-found" | "cross-org" | "org-unverifiable",
+  id: string,
+): never {
+  console.error("release-resolver: not-found (opaque)", { label, cause, id });
+  throw new OpaqueReleaseCutNotFoundError(label);
+}
+
 export async function cutAgentRelease(
   input: CutAgentReleaseInput,
   authContext: AuthContext,
@@ -303,78 +330,66 @@ export async function cutAgentRelease(
     input.registryRecordId,
   );
   if (!record) {
-    throw new Error(
-      `ValidationError: registry record not found: ${input.registryRecordId}`,
-    );
+    refuseOpaque("registry record", "not-found", input.registryRecordId);
+  }
+  const recordMeta = record.customDescriptorContent
+    ? (JSON.parse(record.customDescriptorContent) as { orgId?: string })
+    : {};
+  // Org check immediately after the load, before any status check, so a
+  // foreign row never reveals its status. Fail CLOSED: a descriptor that
+  // lacks an orgId is refused, not treated as an all-org bypass. A missing
+  // orgId on a registry descriptor must never be interpreted as "no boundary
+  // to enforce" - that is the fail-open hole that let a release pin a
+  // descriptor with no verifiable org at all. Both refusals are opaque.
+  if (!recordMeta.orgId) {
+    refuseOpaque("registry record", "org-unverifiable", input.registryRecordId);
+  }
+  if (recordMeta.orgId !== callerOrgId) {
+    refuseOpaque("registry record", "cross-org", input.registryRecordId);
   }
   if (record.status !== "APPROVED") {
     throw new Error(
       `ValidationError: registry record ${input.registryRecordId} must be APPROVED to cut a release (status: ${record.status})`,
     );
   }
-  const recordMeta = record.customDescriptorContent
-    ? (JSON.parse(record.customDescriptorContent) as { orgId?: string })
-    : {};
-  // Fail CLOSED: a descriptor that lacks an orgId is treated as a
-  // rejection, not an all-org bypass. A missing orgId on a registry
-  // descriptor must never be interpreted as "no boundary to enforce" —
-  // that is exactly the fail-open hole that let a release pin a
-  // descriptor with no verifiable org at all.
-  if (!recordMeta.orgId) {
-    throw new Error(
-      `SecurityError: registry record ${input.registryRecordId}'s descriptor carries no orgId — cannot verify org ownership, refusing to cut a release against unverifiable evidence`,
-    );
-  }
-  if (recordMeta.orgId !== callerOrgId) {
-    throw new Error(
-      `SecurityError: registry record ${input.registryRecordId} belongs to a different org — a release must never pin another org's evidence`,
-    );
-  }
 
   // ---- ExecutionSpecification validation ----
   const execSpec = await getExecutionSpecification(input.execSpecId);
   if (!execSpec) {
-    throw new Error(
-      `ValidationError: exec spec not found: ${input.execSpecId}`,
-    );
+    refuseOpaque("exec spec", "not-found", input.execSpecId);
+  }
+  // Cross-org check via the precedented indirect path: exec spec has no
+  // orgId field directly, but its projectId -> Project.owner ->
+  // lookupOwnerOrganization resolves the org the spec was created under
+  // (same derivation as intake-orchestration-resolver.ts's resolveOrgId()
+  // project-owner fallback). Fail CLOSED at every step - project not
+  // found, or the owner's org not resolvable, is a refusal, never a
+  // silent pass-through. It runs before the status check and all refusals
+  // are opaque (see OpaqueReleaseCutNotFoundError).
+  const execSpecOrgId = await resolveExecSpecOrgId(execSpec);
+  if (!execSpecOrgId) {
+    refuseOpaque("exec spec", "org-unverifiable", input.execSpecId);
+  }
+  if (execSpecOrgId !== callerOrgId) {
+    refuseOpaque("exec spec", "cross-org", input.execSpecId);
   }
   if (execSpec.status !== "APPROVED") {
     throw new Error(
       `ValidationError: exec spec ${input.execSpecId} must be APPROVED to cut a release (status: ${execSpec.status})`,
     );
   }
-  // Cross-org check via the precedented indirect path: exec spec has no
-  // orgId field directly, but its projectId -> Project.owner ->
-  // lookupOwnerOrganization resolves the org the spec was created under
-  // (same derivation as intake-orchestration-resolver.ts's resolveOrgId()
-  // project-owner fallback). Fail CLOSED at every step — project not
-  // found, or the owner's org not resolvable, is a rejection, never a
-  // silent pass-through.
-  const execSpecOrgId = await resolveExecSpecOrgId(execSpec);
-  if (!execSpecOrgId) {
-    throw new Error(
-      `SecurityError: exec spec ${input.execSpecId}'s owning org could not be determined (project not found or owner's organization unresolvable) — refusing to cut a release against unverifiable evidence`,
-    );
-  }
-  if (execSpecOrgId !== callerOrgId) {
-    throw new Error(
-      `SecurityError: exec spec ${input.execSpecId} belongs to a different org — a release must never pin another org's evidence`,
-    );
-  }
 
   // ---- EvalRun validation ----
   const evalRun = await getEvalRun(input.evalRunId);
   if (!evalRun) {
-    throw new Error(`ValidationError: eval run not found: ${input.evalRunId}`);
+    refuseOpaque("eval run", "not-found", input.evalRunId);
+  }
+  if (evalRun.orgId !== callerOrgId) {
+    refuseOpaque("eval run", "cross-org", input.evalRunId);
   }
   if (evalRun.status !== "COMPLETED") {
     throw new Error(
       `ValidationError: eval run ${input.evalRunId} must be COMPLETED to cut a release (status: ${evalRun.status})`,
-    );
-  }
-  if (evalRun.orgId !== callerOrgId) {
-    throw new Error(
-      `SecurityError: eval run ${input.evalRunId} belongs to a different org — a release must never pin another org's evidence`,
     );
   }
   // CIT-301: eval run must target the SAME agent being released — a caller

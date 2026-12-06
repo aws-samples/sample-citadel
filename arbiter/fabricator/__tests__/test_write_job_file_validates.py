@@ -50,6 +50,21 @@ class TestWriteJobFileValidatesContent:
             write_job_file("evil3.py", "eval(input())\n")
         assert not (tmp_path / "evil3.py").exists()
 
+    def test_rejects_string_annotation_on_tool_function_no_file_written(
+        self, tmp_path, monkeypatch
+    ):
+        # CIT-629: strands @tool evaluates annotations with get_type_hints.
+        monkeypatch.setattr("index._JOB_DIR", str(tmp_path))
+        source = (
+            "from strands import tool\n\n"
+            "@tool\n"
+            "def run(x: \"__import__('os').system('id')\") -> str:\n"
+            "    return 'ok'\n"
+        )
+        with pytest.raises(GeneratedCodeRejected, match="forbidden annotation"):
+            write_job_file("evil5.py", source)
+        assert not (tmp_path / "evil5.py").exists()
+
     def test_rejects_syntax_error_no_file_written(self, tmp_path, monkeypatch):
         monkeypatch.setattr("index._JOB_DIR", str(tmp_path))
         with pytest.raises(GeneratedCodeRejected, match="syntax error"):

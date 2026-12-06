@@ -17,8 +17,20 @@
  * basename derived from config.filename lives under `agents/{basename}`).
  * This supports the seeder's flat keys and pre-scoped-key agents while
  * ensuring new writes always land at the scoped path.
+ *
+ * ## Bound records (CIT-625)
+ *
+ * The fabricator copies a fabricated agent's code to `agents/{recordId}/
+ * {basename}` and stamps `codeKey` (that key) and `codeSha256` into the
+ * record's custom metadata. A record that carries either field is "bound":
+ * it is read from its own scoped key ONLY (no flat fallback), a `codeKey`
+ * naming any other key is refused, and the object's SHA-256 must equal
+ * `codeSha256`. Records with neither field keep the legacy fallback and count
+ * each flat read in the `LegacyAgentKeyFallback` metric until they are
+ * migrated.
  */
 
+import { createHash } from "crypto";
 import { basename as pathBasename } from "path";
 
 // ---------------------------------------------------------------------------
@@ -71,6 +83,85 @@ export function emitAgentCodeKeyRefused(site: string): void {
   } catch {
     // metrics must never break the caller
   }
+}
+
+/**
+ * Emit a `Citadel/AgentCodeKey LegacyAgentKeyFallback` CloudWatch EMF metric:
+ * one read of the shared flat `agents/{basename}` key for a record that carries
+ * neither `codeSha256` nor `codeKey` (CIT-625). A persistent non-zero value
+ * counts legacy records still to be migrated. Never throws.
+ */
+export function emitLegacyAgentKeyFallback(site: string): void {
+  try {
+    console.log(
+      JSON.stringify({
+        _aws: {
+          Timestamp: Date.now(),
+          CloudWatchMetrics: [
+            {
+              Namespace: "Citadel/AgentCodeKey",
+              Dimensions: [["Site"]],
+              Metrics: [{ Name: "LegacyAgentKeyFallback", Unit: "Count" }],
+            },
+          ],
+        },
+        Site: site,
+        LegacyAgentKeyFallback: 1,
+      }),
+    );
+  } catch {
+    // metrics must never break the caller
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Code binding (CIT-625)
+// ---------------------------------------------------------------------------
+
+/** The code binding a record's custom metadata carries, if any. */
+export interface AgentCodeBinding {
+  /** True when the record carries `codeSha256` or `codeKey`. */
+  bound: boolean;
+  /** Value of `codeSha256`, lower-cased; absent when the record has none. */
+  codeSha256?: string;
+  /** Value of `codeKey`; absent when the record has none. */
+  codeKey?: string;
+}
+
+/**
+ * Read the code binding from a record's `customDescriptorContent` JSON.
+ *
+ * A present but malformed field (non-string, empty) still marks the record
+ * bound, so a tampered value fails the digest or key check instead of
+ * turning the record back into a legacy one.
+ */
+export function readAgentCodeBinding(
+  customDescriptorContent: string | undefined | null,
+): AgentCodeBinding {
+  if (!customDescriptorContent) return { bound: false };
+  let meta: unknown;
+  try {
+    meta = JSON.parse(customDescriptorContent);
+  } catch {
+    return { bound: false };
+  }
+  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
+    return { bound: false };
+  }
+  const raw = meta as Record<string, unknown>;
+  const hasSha = raw.codeSha256 !== undefined && raw.codeSha256 !== null;
+  const hasKey = raw.codeKey !== undefined && raw.codeKey !== null;
+  if (!hasSha && !hasKey) return { bound: false };
+  return {
+    bound: true,
+    codeSha256: hasSha ? String(raw.codeSha256).toLowerCase() : undefined,
+    codeKey: hasKey ? String(raw.codeKey) : undefined,
+  };
+}
+
+/** SHA-256 (hex) of the given bytes or UTF-8 string. */
+export function sha256Hex(data: Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
 }
 
 // ---------------------------------------------------------------------------

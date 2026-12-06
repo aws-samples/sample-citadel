@@ -42,7 +42,7 @@ import {
   decodeAwaitingToken,
   encodeAwaitingToken,
   isOpenOrchestrationRequest,
-  isOrchestrationRequestExpired,
+  isApprovalRequestExpired,
   orchestrationRequest,
   toOrchestrationApiExecution,
   type AwaitingCursors,
@@ -922,6 +922,17 @@ async function approveExecution(
     }
   }
 
+  // Continuum 01a2484c4c7f: a request whose expiresAt has passed cannot be
+  // approved (per-node and `__execution__` alike). The step runner's approve
+  // fence enforces the same bound, so this is the early, clear refusal; only
+  // the timeout watchdog used to enforce it. denyExecution is not gated: a
+  // denial after expiry has the outcome the watchdog would have produced.
+  if (isApprovalRequestExpired(approvalRequest)) {
+    throw new Error(
+      `Approval request for node '${nodeId}' expired at ${approvalRequest.expiresAt}`,
+    );
+  }
+
   const resumeToken = approvalRequest.resumeToken;
   if (!resumeToken) {
     throw new Error(`No resume token found for node '${nodeId}'`);
@@ -1124,7 +1135,7 @@ async function decideOrchestration(
       `Cannot ${verb} execution: status is '${row.status ?? "unknown"}', expected 'awaiting_approval'`,
     );
   }
-  if (isOrchestrationRequestExpired(request)) {
+  if (isApprovalRequestExpired(request)) {
     throw new Error(
       `Approval request for node '${ORCHESTRATION_SENTINEL}' expired at ${request.expiresAt}`,
     );
