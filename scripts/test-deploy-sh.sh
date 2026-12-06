@@ -3646,6 +3646,55 @@ else
   fail "diff temp file lifecycle wrong: $bigenv_f path='$bigenv_path' still_exists=$([ -n "$bigenv_path" ] && [ -e "$bigenv_path" ] && echo yes || echo no)"
 fi
 
+########################################
+# bash 3.2: array value expansions must be guarded for `set -u` (CIT-636)
+########################################
+# Before bash 4.4, `set -u` treats "${arr[@]}" and "${arr[*]}" of an empty array
+# as an unbound variable in every context. deploy_all_stacks hit this on the
+# success path (an empty `failed` array) and died after the edge stack, so the
+# frontend stack was never deployed. The safe forms are
+# ${arr[@]+"${arr[@]}"} for word lists and ${arr[*]-} inside strings and
+# [[ ]] tests. The length form ${#arr[@]} is safe and exempt.
+find_unguarded_array_expansions() {
+  perl -ne '
+    next if /^\s*#/;
+    my $l = $_;
+    $l =~ s/\$\{(\w+)\[\@\]\+"\$\{\1\[\@\][^}]*\}"\}//g;
+    $l =~ s/\$\{\w+\[\*\]-[^}]*\}//g;
+    while ($l =~ /(\$\{\w+\[[\@*]\][^}]*\})/g) { print "$.: $1\n"; }
+  '
+}
+
+section "bash 3.2: no unguarded array value expansion in deploy.sh"
+unguarded=$(find_unguarded_array_expansions < "$DEPLOY_SH")
+if [ -z "$unguarded" ]; then
+  pass "every \${arr[@]} / \${arr[*]} in deploy.sh is in the guarded form"
+else
+  fail "unguarded array expansions in deploy.sh (line: expansion): $(echo "$unguarded" | tr '\n' ' ')"
+fi
+
+section "bash 3.2: the unguarded-expansion check flags unguarded forms and passes guarded ones"
+sample_bad=$(printf '%s\n' \
+  'if [[ " ${failed[*]} " =~ " edge " ]]; then' \
+  'for s in "${arr[@]}"; do' \
+  'x=${arr[@]/%/-a}' | find_unguarded_array_expansions | wc -l | tr -d ' ')
+sample_good=$(printf '%s\n' \
+  'if [[ " ${failed[*]-} " =~ " edge " ]]; then' \
+  'for s in ${arr[@]+"${arr[@]}"}; do' \
+  'printf "%s\n" ${arr[@]+"${arr[@]/%/-$env}"}' \
+  'if [ ${#failed[@]} -eq 0 ]; then' \
+  '# for s in "${arr[@]}"; do' | find_unguarded_array_expansions | wc -l | tr -d ' ')
+if [ "$sample_bad" = "3" ]; then
+  pass "flags the three unguarded sample forms"
+else
+  fail "expected 3 flagged unguarded samples, got $sample_bad"
+fi
+if [ "$sample_good" = "0" ]; then
+  pass "passes guarded, length-form and comment samples"
+else
+  fail "guarded samples were flagged ($sample_good)"
+fi
+
 # Summary
 ########################################
 echo ""

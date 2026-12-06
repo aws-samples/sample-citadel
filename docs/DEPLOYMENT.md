@@ -23,6 +23,7 @@ That's it! The Gateway ID is automatically configured from the Services Stack.
 - **AWS CLI** configured with credentials
 - **AWS CDK** CLI installed: `npm install -g aws-cdk`
 - **Container runtime** — Docker or Finch (for Lambda bundling, see below)
+- **Bash** 3.2 or later — `deploy.sh` runs on the macOS default bash 3.2 as well as newer versions. CI runs the `deploy_all_stacks` stack-orchestration path and a few helpers under bash 3.2 (`scripts/test-deploy-sh-bash32.sh`); the rest of the script is not run there.
 - **AWS Account** with appropriate permissions
 
 ### Python Dev Environment Setup

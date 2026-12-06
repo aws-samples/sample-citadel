@@ -21,6 +21,9 @@ ENV/
 # E2E test artifacts
 scripts/*
 !scripts/test-deploy-sh.sh
+!scripts/test-deploy-sh-bash32.sh
+!scripts/lib/
+!scripts/lib/**
 !scripts/verify-doc-claims.js
 !scripts/check-allowlist-expiry.sh
 !scripts/check-arbiter-undefined-names.sh

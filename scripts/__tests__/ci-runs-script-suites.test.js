@@ -106,6 +106,22 @@ describe("ci.yml runs the repo script suites (CIT-559)", () => {
     expect(found).toBeDefined();
   });
 
+  test("the job also runs scripts/test-deploy-sh-bash32.sh (deploy.sh under bash 3.2, CIT-636)", () => {
+    expect(found).toBeDefined();
+    expect(jobText).toMatch(/bash scripts\/test-deploy-sh-bash32\.sh/);
+  });
+
+  test("the bash 3.2 suite is a file that exists", () => {
+    expect(
+      fs.existsSync(path.join(REPO_ROOT, "scripts", "test-deploy-sh-bash32.sh")),
+    ).toBe(true);
+    expect(
+      fs.existsSync(
+        path.join(REPO_ROOT, "scripts", "lib", "deploy-sh-bash32-inner.sh"),
+      ),
+    ).toBe(true);
+  });
+
   test("the job also runs the root jest suites", () => {
     expect(jobText).toMatch(/\bnpx jest\b/);
   });
@@ -172,6 +188,14 @@ describe("bite-proof: the checks flag a missing or weakened job", () => {
   test("a workflow without the deploy.sh test step has no scripts job", () => {
     const wf = MINIMAL.replace("bash scripts/test-deploy-sh.sh", "true");
     expect(scriptsJob(wf)).toBeUndefined();
+  });
+
+  test("a job that drops the bash 3.2 step does not name the bash 3.2 suite", () => {
+    const withStep = MINIMAL + "\n      - run: bash scripts/test-deploy-sh-bash32.sh";
+    const [, withText] = scriptsJob(withStep);
+    const [, withoutText] = scriptsJob(MINIMAL);
+    expect(withText).toMatch(/bash scripts\/test-deploy-sh-bash32\.sh/);
+    expect(withoutText).not.toMatch(/bash scripts\/test-deploy-sh-bash32\.sh/);
   });
 
   test("a job-level if: or continue-on-error: is flagged", () => {
