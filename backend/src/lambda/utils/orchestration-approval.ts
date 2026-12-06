@@ -79,9 +79,14 @@ export function isOpenOrchestrationRequest(
   return !!request && row?.status === "awaiting_approval" && !request.decision;
 }
 
-/** True when the request's expiry has passed (never for a missing or unparseable one). */
-export function isOrchestrationRequestExpired(
-  request: OrchestrationApprovalRequest,
+/**
+ * True when an approval request's expiry has passed (never for a missing,
+ * null or unparseable one). Shared by the supervisor-orchestration branch and
+ * the per-node / `__execution__` branches of approveExecution, so every
+ * approve path refuses a request the policy's timeout has already run out.
+ */
+export function isApprovalRequestExpired(
+  request: { expiresAt?: string | null },
   now: number = Date.now(),
 ): boolean {
   if (!request.expiresAt) return false;

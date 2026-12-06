@@ -1131,26 +1131,45 @@ export async function publishWorkflow(
     );
   }
 
+  // The checks above validated the definition of the row as read at
+  // workflow.version. The write is conditional on that version, so an
+  // updateWorkflow that swapped in an unvalidated definition in between makes
+  // it fail instead of publishing (and ledgering) a definition nobody checked.
   const now = new Date().toISOString();
-  const result = await docClient.send(
-    new UpdateCommand({
-      TableName: WORKFLOWS_TABLE,
-      Key: { workflowId },
-      UpdateExpression:
-        "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
-      ExpressionAttributeNames: {
-        "#status": "status",
-        "#updatedAt": "updatedAt",
-        "#version": "version",
-      },
-      ExpressionAttributeValues: {
-        ":status": "PUBLISHED",
-        ":updatedAt": now,
-        ":nextVersion": workflow.version + 1,
-      },
-      ReturnValues: "ALL_NEW",
-    }),
-  );
+  let result;
+  try {
+    result = await docClient.send(
+      new UpdateCommand({
+        TableName: WORKFLOWS_TABLE,
+        Key: { workflowId },
+        UpdateExpression:
+          "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
+        ConditionExpression: "#version = :validatedVersion",
+        ExpressionAttributeNames: {
+          "#status": "status",
+          "#updatedAt": "updatedAt",
+          "#version": "version",
+        },
+        ExpressionAttributeValues: {
+          ":status": "PUBLISHED",
+          ":updatedAt": now,
+          ":nextVersion": workflow.version + 1,
+          ":validatedVersion": workflow.version,
+        },
+        ReturnValues: "ALL_NEW",
+      }),
+    );
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error(
+        "Conflict: workflow was modified concurrently. Please retry.",
+      );
+    }
+    throw error;
+  }
 
   await emitEvent("workflow.published", {
     workflowId,
@@ -1288,7 +1307,8 @@ async function unpublishWorkflow(
         Key: { workflowId },
         UpdateExpression:
           "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
-        ConditionExpression: "#status = :published",
+        ConditionExpression:
+          "#status = :published AND #version = :validatedVersion",
         ExpressionAttributeNames: {
           "#status": "status",
           "#updatedAt": "updatedAt",
@@ -1299,6 +1319,7 @@ async function unpublishWorkflow(
           ":published": "PUBLISHED",
           ":updatedAt": now,
           ":nextVersion": workflow.version + 1,
+          ":validatedVersion": workflow.version,
         },
         ReturnValues: "ALL_NEW",
       }),

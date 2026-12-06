@@ -284,7 +284,7 @@ describe("cutAgentRelease — registry record validation", () => {
     );
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/cross-org|different org/i);
+    ).rejects.toThrow("ValidationError: registry record not found");
   });
 
   test("rejects (fail-closed) when the registry record's descriptor lacks an orgId entirely", async () => {
@@ -298,7 +298,7 @@ describe("cutAgentRelease — registry record validation", () => {
     );
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/SecurityError.*org/i);
+    ).rejects.toThrow("ValidationError: registry record not found");
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 
@@ -376,7 +376,7 @@ describe("cutAgentRelease — exec spec validation", () => {
     });
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/SecurityError.*exec spec/i);
+    ).rejects.toThrow("ValidationError: exec spec not found");
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 
@@ -418,7 +418,7 @@ describe("cutAgentRelease — exec spec validation", () => {
     });
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/SecurityError.*exec spec/i);
+    ).rejects.toThrow("ValidationError: exec spec not found");
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
   });
 
@@ -447,9 +447,168 @@ describe("cutAgentRelease — exec spec validation", () => {
     });
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/SecurityError.*exec spec/i);
+    ).rejects.toThrow("ValidationError: exec spec not found");
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
     expect(cognitoMock.commandCalls(AdminGetUserCommand)).toHaveLength(0);
+  });
+});
+
+describe("cutAgentRelease — opaque not-found / cross-org errors (CIT-634)", () => {
+  type Kind = "registry" | "execspec" | "evalrun";
+  const KINDS: Array<{ kind: Kind; message: string }> = [
+    { kind: "registry", message: "ValidationError: registry record not found" },
+    { kind: "execspec", message: "ValidationError: exec spec not found" },
+    { kind: "evalrun", message: "ValidationError: eval run not found" },
+  ];
+
+  /** Wires the happy path, then makes exactly one input foreign / missing. */
+  function wire(
+    kind: Kind,
+    variant: "foreign-approved" | "foreign-draft" | "missing" | "own-draft",
+  ): void {
+    mockHappyPath();
+    const foreign =
+      variant === "foreign-approved" || variant === "foreign-draft";
+    const status =
+      variant === "foreign-draft" || variant === "own-draft"
+        ? "DRAFT"
+        : "APPROVED";
+    if (kind === "registry") {
+      mockGetResource.mockResolvedValue(
+        variant === "missing"
+          ? null
+          : approvedRegistryRecord(
+              { status },
+              { orgId: foreign ? "org-OTHER" : "org-1" },
+            ),
+      );
+      return;
+    }
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+        return kind === "execspec" && variant === "missing"
+          ? {}
+          : {
+              Item: approvedExecSpec(kind === "execspec" ? { status } : {}),
+            };
+      }
+      if (input.TableName === process.env.EVAL_RUNS_TABLE) {
+        if (kind === "evalrun" && variant === "missing") return {};
+        return {
+          Item:
+            kind === "evalrun"
+              ? completedEvalRun({
+                  orgId: foreign ? "org-OTHER" : "org-1",
+                  status: status === "APPROVED" ? "COMPLETED" : "RUNNING",
+                })
+              : completedEvalRun(),
+        };
+      }
+      if (input.TableName === process.env.EVAL_SUITES_TABLE) {
+        return { Item: frozenSuite() };
+      }
+      if (input.TableName === process.env.PROJECTS_TABLE) {
+        return {
+          Item: {
+            id: "project-1",
+            owner:
+              kind === "execspec" && foreign
+                ? OWNER_IN_ORG_OTHER
+                : OWNER_IN_ORG_1,
+          },
+        };
+      }
+      if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE) {
+        return membershipGet(input);
+      }
+      return {};
+    });
+  }
+
+  async function messageFor(): Promise<string> {
+    try {
+      await cutAgentRelease(
+        baseCutInput(),
+        authContextFor("architect"),
+        "org-1",
+      );
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("expected cutAgentRelease to reject");
+  }
+
+  test.each(KINDS)(
+    "$kind: a foreign APPROVED row, a foreign DRAFT row and a missing row give one identical message",
+    async ({ kind, message }) => {
+      wire(kind, "foreign-approved");
+      const foreignApproved = await messageFor();
+      wire(kind, "foreign-draft");
+      const foreignDraft = await messageFor();
+      wire(kind, "missing");
+      const missing = await messageFor();
+
+      expect(foreignApproved).toBe(message);
+      expect(foreignDraft).toBe(message);
+      expect(missing).toBe(message);
+    },
+  );
+
+  test.each(KINDS)(
+    "$kind: the opaque message carries no status and no id",
+    async ({ kind }) => {
+      wire(kind, "foreign-draft");
+      const msg = await messageFor();
+      expect(msg).not.toMatch(
+        /DRAFT|APPROVED|RUNNING|status|org|spec-123|run-1|agent-1/i,
+      );
+    },
+  );
+
+  test.each(KINDS)(
+    "$kind: the real cause is logged server-side",
+    async ({ kind }) => {
+      const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        wire(kind, "foreign-approved");
+        await messageFor();
+        expect(spy).toHaveBeenCalledWith(
+          expect.stringContaining("opaque"),
+          expect.objectContaining({ cause: expect.any(String) }),
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  );
+
+  test.each([
+    {
+      kind: "registry" as Kind,
+      pattern: /ValidationError.*APPROVED.*status: DRAFT/,
+    },
+    {
+      kind: "execspec" as Kind,
+      pattern: /ValidationError.*APPROVED.*status: DRAFT/,
+    },
+    {
+      kind: "evalrun" as Kind,
+      pattern: /ValidationError.*COMPLETED.*status: RUNNING/,
+    },
+  ])(
+    "$kind: an own-org row in the wrong status keeps the status message",
+    async ({ kind, pattern }) => {
+      wire(kind, "own-draft");
+      await expect(
+        cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+      ).rejects.toThrow(pattern);
+    },
+  );
+
+  test("the org check runs before the status check: a foreign row is never status-checked", async () => {
+    wire("registry", "foreign-draft");
+    const msg = await messageFor();
+    expect(msg).not.toMatch(/status/);
   });
 });
 
@@ -515,7 +674,7 @@ describe("cutAgentRelease — eval run validation", () => {
     });
     await expect(
       cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
-    ).rejects.toThrow(/cross-org|different org/i);
+    ).rejects.toThrow("ValidationError: eval run not found");
   });
 
   test("rejects when the pinned suite version does not match the eval run's suiteVersion", async () => {

@@ -1843,3 +1843,57 @@ describe("storeAgentInvocationSecret", () => {
     ).rejects.toThrow(/no ARN/i);
   });
 });
+
+/**
+ * Continuum 01a2484c4bed: the write-time URL check ran only on the camelCase
+ * config keys, so a kebab-case alias (`server-url`, the spelling storeConfiguration
+ * writes to SSM first) skipped it.
+ */
+describe("storeCredentials validates URL fields under their kebab aliases", () => {
+  beforeEach(() => {
+    secretsManagerMock.reset();
+    ssmMock.reset();
+    secretsManagerMock.on(CreateSecretCommand).resolves({
+      ARN: "arn:aws:secretsmanager:us-east-1:123456789012:secret:alias-1",
+    });
+    ssmMock.on(PutParameterCommand).resolves({});
+  });
+
+  const credentials = { authMethod: "API_KEY", apiKey: "k" };
+
+  test("refuses a private URL under server-url even when serverUrl is public", async () => {
+    await expect(
+      storeCredentials("MCP_SERVER", "int-1", "org-a", credentials, {
+        serverUrl: "https://mcp.example.com/rpc",
+        "server-url": "https://169.254.169.254/latest",
+      }),
+    ).rejects.toThrow(/Invalid endpoint for server-url/);
+    expect(secretsManagerMock.commandCalls(CreateSecretCommand)).toHaveLength(
+      0,
+    );
+  });
+
+  test("refuses a private URL under base-url for a connector with a base URL", async () => {
+    await expect(
+      storeCredentials(
+        "CONFLUENCE",
+        "int-2",
+        "org-a",
+        { email: "a@acme.com", apiToken: "t" },
+        {
+          baseUrl: "https://acme.atlassian.net",
+          "base-url": "https://169.254.169.254/latest",
+        },
+      ),
+    ).rejects.toThrow(/Invalid endpoint for base-url/);
+  });
+
+  test("accepts a public URL under the kebab alias", async () => {
+    await expect(
+      storeCredentials("MCP_SERVER", "int-3", "org-a", credentials, {
+        serverUrl: "https://mcp.example.com/rpc",
+        "server-url": "https://mcp.example.com/rpc",
+      }),
+    ).resolves.toMatchObject({ secretArn: expect.any(String) });
+  });
+});

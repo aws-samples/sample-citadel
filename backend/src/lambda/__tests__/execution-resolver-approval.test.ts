@@ -97,7 +97,7 @@ const EXECUTION_AWAITING = {
       requestedBy: "system",
       requestedAt: "2026-10-05T00:00:00Z",
       resumeToken: "secret-token-uuid",
-      expiresAt: "2026-10-06T00:00:00Z",
+      expiresAt: "2099-01-01T00:00:00Z",
       decidedBy: null,
       decidedAt: null,
       decision: null,
@@ -795,7 +795,7 @@ describe("approvalRequests normalisation on every return path", () => {
         requestedBy: "system",
         requestedAt: "2026-10-05T00:00:00Z",
         resumeToken: "secret-resume-tok",
-        expiresAt: "2026-10-06T00:00:00Z",
+        expiresAt: "2099-01-01T00:00:00Z",
         decidedBy: null,
         decidedAt: null,
         decision: null,
@@ -1421,5 +1421,131 @@ describe("approve/deny pre-check — stamped decision + node status", () => {
       (e) => e.DetailType === "execution.resume.requested",
     );
     expect(resumeEvent).toBeDefined();
+  });
+});
+
+// ─── Continuum 01a2484c4c7f: approve is refused after expiresAt ──────────
+describe("approveExecution refuses an expired approval request (CIT-631)", () => {
+  const PAST = "2020-01-01T00:00:00Z";
+  const FUTURE = "2099-01-01T00:00:00Z";
+
+  beforeEach(() => {
+    ddbMock.reset();
+    ebMock.reset();
+    cwMock.reset();
+    cognitoMock.reset();
+    ebMock.on(PutEventsCommand).resolves({});
+    cwMock.on(PutMetricDataCommand).resolves({});
+    cognitoMock.on(AdminGetUserCommand).resolves({
+      UserAttributes: [
+        { Name: "sub", Value: "user-123" },
+        { Name: "custom:organization", Value: "org-1" },
+      ],
+    });
+    __resetColdStartForTest();
+  });
+
+  function withExpiry(expiresAt: string | null | undefined) {
+    const request: Record<string, unknown> = {
+      ...EXECUTION_AWAITING.approvalRequests["node-a"],
+    };
+    if (expiresAt === undefined) delete request.expiresAt;
+    else request.expiresAt = expiresAt;
+    return {
+      ...EXECUTION_AWAITING,
+      approvalRequests: { "node-a": request },
+    };
+  }
+
+  function approve() {
+    return invoke(
+      makeEvent(
+        "approveExecution",
+        { executionId: "exec-1", nodeId: "node-a" },
+        { groups: ["architect"], org: "org-1" },
+      ),
+    );
+  }
+
+  function resumeEvents() {
+    return ebMock
+      .commandCalls(PutEventsCommand)
+      .flatMap((c) => c.args[0].input.Entries ?? [])
+      .filter((e) => e.DetailType === "execution.resume.requested");
+  }
+
+  test("an expired node request is refused and no resume event is emitted", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry(PAST) });
+
+    await expect(approve()).rejects.toThrow(/expired/);
+    expect(resumeEvents()).toHaveLength(0);
+  });
+
+  test("an unexpired node request is accepted", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry(FUTURE) });
+
+    await approve();
+    expect(resumeEvents()).toHaveLength(1);
+  });
+
+  test("a node request without expiresAt is accepted", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry(undefined) });
+
+    await approve();
+    expect(resumeEvents()).toHaveLength(1);
+  });
+
+  test("a node request with a null expiresAt is accepted", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry(null) });
+
+    await approve();
+    expect(resumeEvents()).toHaveLength(1);
+  });
+
+  test("an unparseable expiresAt is not treated as expired", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry("not-a-date") });
+
+    await approve();
+    expect(resumeEvents()).toHaveLength(1);
+  });
+
+  test("denyExecution stays allowed after the request expired", async () => {
+    ddbMock.on(GetCommand).resolves({ Item: withExpiry(PAST) });
+
+    await invoke(
+      makeEvent(
+        "denyExecution",
+        { executionId: "exec-1", nodeId: "node-a", reason: "too late" },
+        { groups: ["architect"], org: "org-1" },
+      ),
+    );
+    expect(resumeEvents()).toHaveLength(1);
+  });
+
+  test("an expired __execution__ request is refused", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        ...EXECUTION_AWAITING,
+        approvalRequests: {
+          __execution__: {
+            ...EXECUTION_AWAITING.approvalRequests["node-a"],
+            expiresAt: PAST,
+            scope: "execution",
+            nodeIds: ["node-a"],
+          },
+        },
+      },
+    });
+
+    await expect(
+      invoke(
+        makeEvent(
+          "approveExecution",
+          { executionId: "exec-1", nodeId: "__execution__" },
+          { groups: ["architect"], org: "org-1" },
+        ),
+      ),
+    ).rejects.toThrow(/expired/);
+    expect(resumeEvents()).toHaveLength(0);
   });
 });
