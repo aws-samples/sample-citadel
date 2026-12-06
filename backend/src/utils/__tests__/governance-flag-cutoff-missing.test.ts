@@ -4,6 +4,7 @@
  * `GovernanceModeUnresolved{Reason=cutoff_missing}` once per retry window.
  */
 import { mockClient } from "aws-sdk-client-mock";
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { SSMClient, GetParameterCommand } from "@aws-sdk/client-ssm";
 import * as emf from "../emf";
 import {
@@ -14,6 +15,7 @@ import { isGrandfathered, isGrandfatheredDecision } from "../is-grandfathered";
 
 const ENV = "dev";
 const ssmMock = mockClient(SSMClient);
+const ddbMock = mockClient(DynamoDBDocumentClient);
 
 function parameterNotFound(): Error {
   return Object.assign(new Error("Parameter not found"), {
@@ -52,6 +54,7 @@ function cutoffMissingEmissions(): unknown[] {
 describe("isGrandfathered: cutoff_missing (G27)", () => {
   beforeEach(() => {
     ssmMock.reset();
+    ddbMock.reset();
     __resetGovernanceFlagCacheForTest();
     emitSpy = jest.spyOn(emf, "emitMetrics").mockImplementation(() => {});
     jest.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -75,7 +78,7 @@ describe("isGrandfathered: cutoff_missing (G27)", () => {
           ENV,
         );
 
-        expect(first).toEqual({
+        expect(first).toMatchObject({
           grandfathered: false,
           reason: "cutoff_missing",
         });
@@ -99,13 +102,13 @@ describe("isGrandfathered: cutoff_missing (G27)", () => {
           { createdAt: "2026-05-10T00:00:00Z" },
           ENV,
         ),
-      ).toEqual({ grandfathered: true, reason: null });
+      ).toMatchObject({ grandfathered: true, reason: null });
       expect(
         await isGrandfatheredDecision(
           { createdAt: "2026-05-20T00:00:00Z" },
           ENV,
         ),
-      ).toEqual({ grandfathered: false, reason: null });
+      ).toMatchObject({ grandfathered: false, reason: null });
       expect(cutoffMissingEmissions()).toHaveLength(0);
     });
   });
@@ -124,7 +127,7 @@ describe("isGrandfathered: cutoff_missing (G27)", () => {
             { createdAt: "2030-01-01T00:00:00Z" },
             ENV,
           ),
-        ).toEqual({ grandfathered: true, reason: null });
+        ).toMatchObject({ grandfathered: true, reason: null });
         expect(cutoffMissingEmissions()).toHaveLength(0);
       },
     );
@@ -171,6 +174,43 @@ describe("isGrandfathered: cutoff_missing (G27)", () => {
         )
       ).reason,
     ).toBe("cutoff_missing");
+  });
+
+  test("with orgName the mode and cutoff come from the org override and the result carries them", async () => {
+    process.env.ORGANIZATIONS_TABLE = "test-orgs";
+    const orgId = "11111111-1111-4111-8111-111111111111";
+    seed("shadow", "2026-05-15T00:00:00Z");
+    ddbMock.on(GetCommand, { Key: { orgId: "NAME#acme" } }).resolves({
+      Item: {
+        orgId: "NAME#acme",
+        itemType: "name_reservation",
+        reservedOrgId: orgId,
+      },
+    });
+    ddbMock.on(GetCommand, { Key: { orgId } }).resolves({
+      Item: {
+        orgId,
+        name: "acme",
+        enforcementMode: "strict",
+        enforcementEffectiveAt: "2026-05-01T00:00:00Z",
+      },
+    });
+
+    const project = { createdAt: "2026-05-10T00:00:00Z" };
+    expect(await isGrandfatheredDecision(project, ENV)).toEqual({
+      grandfathered: true,
+      reason: null,
+      mode: "shadow",
+      effectiveAt: "2026-05-15T00:00:00Z",
+    });
+    expect(
+      await isGrandfatheredDecision(project, ENV, { orgName: "acme" }),
+    ).toEqual({
+      grandfathered: false,
+      reason: null,
+      mode: "strict",
+      effectiveAt: "2026-05-01T00:00:00Z",
+    });
   });
 
   test("throws when no env can be resolved (unchanged contract)", async () => {
