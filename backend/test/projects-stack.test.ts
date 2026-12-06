@@ -929,6 +929,18 @@ describe("ProjectsStack — project-resolver phase-gate wiring (CIT-623)", () =>
     ).toBe(true);
   });
 
+  test("the organisations table grant is GetItem on the table ARN only: no other action, no index", () => {
+    const { statements } = resolverStatements();
+    const orgStatements = statements.filter((s) =>
+      JSON.stringify(s.Resource).includes("OrganisationTable"),
+    );
+    expect(orgStatements.length).toBeGreaterThan(0);
+    for (const s of orgStatements) {
+      expect(s.Action).toBe("dynamodb:GetItem");
+      expect(JSON.stringify(s.Resource)).not.toContain("/index/");
+    }
+  });
+
   test("ProjectResolver can read the governance enforce and effective_at parameters only", () => {
     const { statements } = resolverStatements();
     const governance = statements.find((s) =>

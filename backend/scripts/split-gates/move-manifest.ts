@@ -2592,6 +2592,14 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // ssm:GetParameter statement, so the allowed statement lists both) and
   // dynamodb:GetItem on the UserOrgMembership table, one row by `sub`
   // (backend/lib/live-membership.ts). Confirmed via `npm run split:gates`.
+  // CIT-623: the C3/C7/C10 phase gates now apply the organisation's
+  // enforcement override, so the function gains (1) dynamodb:GetItem on the
+  // OrganisationTable (table ARN only: governance-flag.ts readOrgRow issues one
+  // GetCommand; no Scan/Query/BatchGetItem and no index/* resource) and (2)
+  // ssm:GetParameter on the deployment governance enforce and effective_at
+  // parameters (governance-flag.ts). CDK merges both into the existing
+  // GetItem and GetParameter statements, so the allowed statements list the
+  // merged resources. Confirmed via `npm run split:gates`.
   ProjectResolverFunction1AB69E16: [
     {
       effect: "Allow",
@@ -2599,13 +2607,18 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
       conditionKeys: [],
     },
     {
       effect: "Allow",
       actions: ["dynamodb:GetItem"],
-      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
+      resources: [
+        "GETATT:OrganisationTableF468D173:Arn",
+        "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
+      ],
       conditionKeys: [],
     },
   ],
@@ -3288,13 +3301,18 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
       conditionKeys: [],
     },
     {
       effect: "Allow",
       actions: ["dynamodb:GetItem"],
-      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
+      resources: [
+        "GETATT:OrganisationTableF468D173:Arn",
+        "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
+      ],
       conditionKeys: [],
     },
   ],
@@ -3311,13 +3329,18 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
       conditionKeys: [],
     },
     {
       effect: "Allow",
       actions: ["dynamodb:GetItem"],
-      resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
+      resources: [
+        "GETATT:OrganisationTableF468D173:Arn",
+        "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
+      ],
       conditionKeys: [],
     },
   ],

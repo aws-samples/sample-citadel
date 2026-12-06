@@ -201,8 +201,16 @@ export class ProjectsStack extends cdk.Stack {
     props.agentEventBus.grantPutEventsTo(projectResolverFunction);
 
     // Phase gates (CIT-623): the organisation override is read with GetItem
-    // only (governance-flag.ts readOrgRow).
-    props.organisationTable.grantReadData(projectResolverFunction);
+    // only (governance-flag.ts readOrgRow), so grant that one action on the
+    // table itself: no Scan/Query/BatchGetItem and no index/* resource, which
+    // grantReadData would add.
+    projectResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.organisationTable.tableArn],
+      }),
+    );
     // Phase gates: the deployment enforcement mode and cutoff
     // (governance-flag.ts). Without these reads the mode fails closed to
     // strict and the cutoff is unresolved.
