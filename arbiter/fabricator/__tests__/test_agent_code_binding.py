@@ -421,7 +421,9 @@ def _run_process_event(inside):
             "org_id": "org-a",
             "agent_input": {"taskDetails": "build an agent"},
         }
-        index.process_event(event, {}, request_type="tool-creation")
+        # Third positional parameter of arbiter/fabricator/index.py:process_event
+        # (request_type); workerWrapper/index.py declares a different third name.
+        index.process_event(event, {}, "tool-creation")
 
 
 class TestProcessEventInstallsMaps:
