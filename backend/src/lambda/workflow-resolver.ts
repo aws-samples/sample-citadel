@@ -26,7 +26,7 @@ import {
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
-import { assertWriteAllowed } from "../utils/write-gate";
+import { assertAppOwner, assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import {
@@ -36,6 +36,7 @@ import {
 import {
   bind as bindingServiceBind,
   unbind as bindingServiceUnbind,
+  PublishedAppBindingError,
   type BindingServiceDeps,
 } from "../services/app-workflow-binding";
 
@@ -280,12 +281,26 @@ async function gateWorkflowWrite(
       });
     // unpublishWorkflow shares publishWorkflow's gate category: whoever may
     // publish a workflow may retire it.
-    case "publishWorkflow":
     case "unpublishWorkflow":
       return assertWriteAllowed("workflow", event, {
         action: "publish",
         appId: await storedWorkflowAppId(args.workflowId),
       });
+    case "publishWorkflow": {
+      const boundAppId = await storedWorkflowAppId(args.workflowId);
+      await assertWriteAllowed("workflow", event, {
+        action: "publish",
+        appId: boundAppId,
+      });
+      // CIT-630: publishing a workflow bound to a PUBLISHED app makes it
+      // callable on the live endpoint, which only the app's owner may do.
+      // The editor-level publish gate above is staged and weaker, so the owner
+      // is required in addition to it, never instead.
+      if (boundAppId && (await publishedBoundAppId({ appId: boundAppId }))) {
+        await assertAppOwner(boundAppId, event);
+      }
+      return;
+    }
     default:
       return;
   }
@@ -611,7 +626,7 @@ async function updateWorkflow(
       if (publishedAppId) {
         throw new Error(
           `Cannot change the definition of workflow ${input.workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
-            `Unpublish the app first, or unbind the workflow from the app.`,
+            `Unpublish the app first.`,
         );
       }
       resetToDraft = true;
@@ -720,6 +735,9 @@ async function deleteWorkflow(
         userId,
       });
     } catch (err) {
+      // CIT-630: deleting the row while the PUBLISHED app still lists it
+      // would leave a dangling id in the live workflow set; refuse instead.
+      if (err instanceof PublishedAppBindingError) throw err;
       console.error("deleteWorkflow: unbind failed (non-fatal)", {
         workflowId,
         appId: workflow.appId,
@@ -1294,7 +1312,7 @@ async function unpublishWorkflow(
   if (publishedAppId) {
     throw new Error(
       `Cannot unpublish workflow ${workflowId}: it is bound to app ${publishedAppId}, which is PUBLISHED. ` +
-        `Unpublish the app first, or unbind the workflow from the app.`,
+        `Unpublish the app first.`,
     );
   }
 
@@ -1475,6 +1493,13 @@ export async function importBlueprint(
   // against their server-derived org and denied (fail-closed) when that
   // org is unresolvable.
   await assertRowOrg(app as { orgId?: unknown }, event);
+
+  // CIT-630: the workflow set of a PUBLISHED app is frozen. The binding
+  // service refuses too, but only after the workflow row below is written, so
+  // refuse here first and leave no orphan row behind.
+  if (app.status === "PUBLISHED") {
+    throw new PublishedAppBindingError(appId);
+  }
 
   const now = new Date().toISOString();
   const workflowId = uuidv4();
