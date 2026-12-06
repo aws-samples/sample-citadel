@@ -53,6 +53,7 @@ from worker_governance import (
 # needed (unlike the layer-staged imports above): credential_guard.py is
 # always co-deployed with index.py.
 from credential_guard import (
+    APPROVAL_POLICIES_UNAVAILABLE,
     CredentialRefusal,
     MODEL_CATALOG_UNAVAILABLE,
     MODEL_NOT_ENABLED,
@@ -73,6 +74,10 @@ from credential_guard import (
 harden_parent_process()
 
 import emf_metrics
+from supervisor_path_policy import (
+    SupervisorPolicyUnavailable,
+    evaluate_supervisor_path_policies,
+)
 
 # Governed single-tool-run request path (board task 10c3bf48, Slice 1):
 # bundle-sibling module, always co-deployed with index.py (same convention
@@ -3460,6 +3465,42 @@ def process_event(event, context, message_attributes=None):
             )
             raise
 
+    # CIT-628: approval policies on the supervisor task path. This path has
+    # no execution row and so no snapshot or in-child policy gate, so the
+    # parent reads the org's policies and, in strict mode, denies every tool a
+    # deny / require_approval policy covers. A policy read failure refuses the
+    # dispatch before any credential is vended or any child is spawned.
+    try:
+        policy_result = evaluate_supervisor_path_policies(
+            agent_id=agent_name,
+            declared_tools=config.get('tools') or [],
+            org_id=org_id,
+            workflow_id=orchestration_id,
+            enabled=_approval_policies_enabled(),
+        )
+    except SupervisorPolicyUnavailable as exc:
+        print(json.dumps({
+            'level': 'ERROR',
+            'component': 'WorkerWrapper',
+            'action': 'supervisor_path_policy_unavailable',
+            'agentId': agent_name,
+            'workflowId': orchestration_id,
+            'error': str(exc),
+        }))
+        try:
+            _refuse_dispatch_fail_closed(
+                agent_id=agent_name,
+                reason=APPROVAL_POLICIES_UNAVAILABLE,
+                workflow_id=orchestration_id,
+                org_id=org_id,
+            )
+        except CredentialRefusal as refusal:
+            post_task_complete(
+                f"Task refused: {refusal.message}", agent_use_id, agent_name,
+                orchestration_id,
+            )
+            raise
+
     # Vend scoped credentials based on merged permissions
     # When appId is present, use app-scoped IAM role (Req 4 AC 5)
     # Eventual consistency: binding updates are picked up on next invocation (Req 10.8)
@@ -3526,6 +3567,8 @@ def process_event(event, context, message_attributes=None):
         denied_tools_set.update(tool_restrictions)
     if forbidden_tools:
         denied_tools_set.update(forbidden_tools)
+    # CIT-628: tools an approval policy denies or holds for approval (strict).
+    denied_tools_set.update(policy_result.denied_tools)
 
     extra_env = build_subprocess_env(
         {},

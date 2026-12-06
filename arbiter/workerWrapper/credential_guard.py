@@ -36,6 +36,10 @@ NO_ORG = "NO_ORG"
 # not ``enabled`` in, the model catalog (or the catalog could not be read).
 MODEL_NOT_ENABLED = "MODEL_NOT_ENABLED"
 MODEL_CATALOG_UNAVAILABLE = "MODEL_CATALOG_UNAVAILABLE"
+# Supervisor task path (CIT-628): the approval policy table is configured but
+# the organisation's policies, its enforcement mode or a policy finding could
+# not be read or written.
+APPROVAL_POLICIES_UNAVAILABLE = "APPROVAL_POLICIES_UNAVAILABLE"
 
 
 class CredentialRefusal(Exception):

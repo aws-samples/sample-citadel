@@ -133,6 +133,7 @@ from common.metrics_constants import (
     METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
     METRIC_SUPERVISOR_APPROVAL_LATE_DECISION,
     METRIC_SUPERVISOR_APPROVAL_CONFLICT,
+    METRIC_SUPERVISOR_ROUNDS,
 )
 
 # Tracing foundation (architect task 5459301e-1e7b-4bfd-bccb-b106aba2748c):
@@ -1747,6 +1748,7 @@ def _report_governance_denials(orchestration, denials):
     """
     orchestration['status'] = 'denied'
     orchestration['deniedAt'] = int(time.time())
+    _emit_supervisor_rounds(orchestration)
     try:
         save_orchestration(orchestration=orchestration)
     except Exception:
@@ -1793,6 +1795,22 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
 
     print(f'Invoking agents from message: {json.dumps(output_message, default=str)}')
     print(f'Message content: {output_message.get("content", [])}')
+
+    # CIT-632: bound the fan-out of one round BEFORE anything is dispatched, so
+    # a refused round sends nothing.
+    requested = sum(
+        1 for content in output_message.get('content', []) if 'toolUse' in content
+    )
+    max_dispatches = _env_positive_int(
+        'SUPERVISOR_MAX_DISPATCHES_PER_ROUND', DEFAULT_SUPERVISOR_MAX_DISPATCHES_PER_ROUND,
+    )
+    if requested > max_dispatches:
+        raise SupervisorCapExceeded(
+            REASON_DISPATCH_CAP_EXCEEDED,
+            f"{REASON_DISPATCH_CAP_EXCEEDED}: the model requested {requested} agent "
+            f"calls in one round, over the {max_dispatches} allowed "
+            f"(SUPERVISOR_MAX_DISPATCHES_PER_ROUND)",
+        )
 
     for content in output_message.get('content', []):
         print(f'Processing content item: {json.dumps(content, default=str)}')
@@ -1846,6 +1864,7 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
         _report_governance_denials(orchestration, orchestration['denials'])
     else:
         print('No agents were invoked - model may have responded with text only')
+        _emit_supervisor_rounds(orchestration)
         
         # Send final response to callback if orchestration is complete
         callback_info = orchestration.get('callback')
@@ -1905,7 +1924,7 @@ def update_orchestration_with_results(results, orchestration):
         tool_result = {
             "toolResult": {
                 "toolUseId": data['agent_use_id'],
-                "content": [{"json": {'data': data['data']}}],
+                "content": [{"json": {'data': _bound_tool_result_data(data['data'])}}],
             }
         }
         tool_results.append(tool_result)
@@ -1971,9 +1990,95 @@ def orchestrate(initial_message=None, orchestration=None, callback=None, app_id=
 
     try:
         _run_orchestration(orchestration, app_id)
+    except SupervisorCapExceeded as exc:
+        # A cap is a deliberate end, not a crash: tell the caller and stop.
+        # Raising would only make Lambda redeliver an event that is already
+        # claimed.
+        _report_orchestration_failure(orchestration, exc)
     except Exception as exc:
         _report_orchestration_failure(orchestration, exc)
         raise
+
+
+# Loop bounds (CIT-632). Every task.completion re-runs Converse on the growing
+# conversation and dispatches again while the model emits toolUse, so injected
+# agent output could keep an orchestration going. These caps end it. All three
+# are read from the environment at call time, so a deployment tunes them with
+# no code change; an unset, non-numeric or non-positive value uses the default.
+DEFAULT_SUPERVISOR_MAX_ROUNDS = 25
+DEFAULT_SUPERVISOR_MAX_DISPATCHES_PER_ROUND = 16
+DEFAULT_SUPERVISOR_TOOL_RESULT_MAX_CHARS = 16000
+
+REASON_ROUND_CAP_EXCEEDED = 'round_cap_exceeded'
+REASON_DISPATCH_CAP_EXCEEDED = 'dispatch_cap_exceeded'
+
+
+def _env_positive_int(name, default):
+    """A positive integer from the environment, read now; ``default`` on any
+    unset, malformed or non-positive value."""
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        logger.warning('%s=%r is not an integer; using %d', name, raw, default)
+        return default
+    if value < 1:
+        logger.warning('%s=%r is not positive; using %d', name, raw, default)
+        return default
+    return value
+
+
+class SupervisorCapExceeded(Exception):
+    """An orchestration hit a round or dispatch cap (CIT-632).
+
+    A deliberate, terminal outcome: ``orchestrate`` reports it through
+    ``_report_orchestration_failure`` and does not re-raise it, so the Lambda
+    invocation succeeds and nothing is redelivered.
+    """
+
+    def __init__(self, reason, message):
+        self.reason = reason
+        super().__init__(message)
+
+
+def _bound_tool_result_data(value):
+    """Bound one worker result fed back to the model (CIT-632).
+
+    ``value`` is returned unchanged when its text form fits in
+    ``SUPERVISOR_TOOL_RESULT_MAX_CHARS``. Otherwise the text is cut to that
+    size and ends with a marker that states how much was omitted.
+    """
+    limit = _env_positive_int(
+        'SUPERVISOR_TOOL_RESULT_MAX_CHARS', DEFAULT_SUPERVISOR_TOOL_RESULT_MAX_CHARS,
+    )
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    if len(text) <= limit:
+        return value
+    omitted = len(text) - limit
+    return f"{text[:limit]}\n[truncated: {omitted} of {len(text)} characters omitted]"
+
+
+def _round_count(orchestration):
+    try:
+        return int(orchestration.get('roundCount') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _emit_supervisor_rounds(orchestration):
+    """SupervisorRounds: the rounds one orchestration used, emitted when it ends.
+
+    Best effort and never raises, so a telemetry failure cannot change the
+    outcome.
+    """
+    try:
+        _emit_supervisor_approval_metric(
+            METRIC_SUPERVISOR_ROUNDS, float(_round_count(orchestration)),
+        )
+    except Exception as exc:  # noqa: BLE001 — telemetry must never raise
+        logger.warning('SupervisorRounds metric emit failed: %s', exc)
 
 
 # Cap on the error text echoed to the caller and persisted on the row, so a
@@ -1999,6 +2104,9 @@ def _report_orchestration_failure(orchestration, exc):
         'type': type(exc).__name__,
         'message': str(exc)[:FAILURE_MESSAGE_MAX_CHARS],
     }
+    reason = getattr(exc, 'reason', None)
+    if isinstance(exc, SupervisorCapExceeded) and isinstance(reason, str):
+        error['reason'] = reason
     logger.error(
         "orchestration %s failed: %s: %s",
         orchestration.get('orchestrationId', 'unknown'),
@@ -2009,6 +2117,7 @@ def _report_orchestration_failure(orchestration, exc):
     orchestration['status'] = 'failed'
     orchestration['error'] = error
     orchestration['failedAt'] = int(time.time())
+    _emit_supervisor_rounds(orchestration)
     try:
         save_orchestration(orchestration=orchestration)
     except Exception:
@@ -2069,6 +2178,20 @@ def _run_orchestration(orchestration, app_id=None):
             org_id=orchestration.get('orgId'),
         )
         return
+    # CIT-632: count the round BEFORE Converse and refuse a round over the cap.
+    # The counter lives on the row, so it survives task.completion re-entry and
+    # the escalation resume path, which both reach this function. No Converse
+    # call and no dispatch happen for a refused round.
+    max_rounds = _env_positive_int('SUPERVISOR_MAX_ROUNDS', DEFAULT_SUPERVISOR_MAX_ROUNDS)
+    rounds_used = _round_count(orchestration)
+    if rounds_used >= max_rounds:
+        raise SupervisorCapExceeded(
+            REASON_ROUND_CAP_EXCEEDED,
+            f"{REASON_ROUND_CAP_EXCEEDED}: the orchestration used its {max_rounds} "
+            f"allowed rounds (SUPERVISOR_MAX_ROUNDS)",
+        )
+    orchestration['roundCount'] = rounds_used + 1
+
     print(f"Calling Bedrock with conversation: {json.dumps(orchestration['conversation'], default=str)}")
 
     _converse_start = time.perf_counter()

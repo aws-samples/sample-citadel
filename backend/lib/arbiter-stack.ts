@@ -753,6 +753,18 @@ export class ArbiterStack extends cdk.Stack {
         // as the supervisor watchdog's fallback below, so the request's
         // expiresAt and the watchdog's window agree.
         APPROVAL_TIMEOUT_SECONDS: resolvedApprovalTimeoutSeconds,
+        // CIT-632: loop bounds. Every task.completion re-runs Converse and
+        // dispatches again while the model emits toolUse, so injected agent
+        // output could keep an orchestration going. The supervisor reads all
+        // three at call time (arbiter/supervisor/index.py); an operator can
+        // change them on the function without a deploy. Above the round or
+        // dispatch cap the orchestration fails (round_cap_exceeded /
+        // dispatch_cap_exceeded) and each worker result fed back to the model
+        // is cut at the character limit. Keep these equal to the
+        // DEFAULT_SUPERVISOR_* constants in the supervisor.
+        SUPERVISOR_MAX_ROUNDS: "25",
+        SUPERVISOR_MAX_DISPATCHES_PER_ROUND: "16",
+        SUPERVISOR_TOOL_RESULT_MAX_CHARS: "16000",
       },
       initialPolicy: [
         new PolicyStatement({

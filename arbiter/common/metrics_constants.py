@@ -191,6 +191,10 @@ METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED = 'SupervisorApprovalResumeFailed'
 METRIC_SUPERVISOR_APPROVAL_LATE_DECISION = 'SupervisorApprovalLateDecision'
 # Count: a second, different decision lost to the first one.
 METRIC_SUPERVISOR_APPROVAL_CONFLICT = 'SupervisorApprovalConflict'
+# Count, no dimension: the rounds (Converse calls) one supervisor orchestration
+# used, emitted once when it ends (CIT-632). Read the maximum against
+# SUPERVISOR_MAX_ROUNDS to see how close real orchestrations run to the cap.
+METRIC_SUPERVISOR_ROUNDS = 'SupervisorRounds'
 # Gauges the watchdog emits every sweep, 0 included.
 METRIC_SUPERVISOR_PARKED_ORCHESTRATIONS = 'SupervisorParkedOrchestrations'
 METRIC_SUPERVISOR_PARKED_OLDEST_AGE_SECONDS = 'SupervisorParkedOldestAgeSeconds'
