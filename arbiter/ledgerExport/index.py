@@ -10,10 +10,16 @@ no read capacity and no table scan.
 
 State machine, one SSM parameter (``LEDGER_EXPORT_STATE_PARAM``) holding JSON::
 
-    {"watermark": <epoch|None>, "pending": {"arn", "type", "toTime"} | None}
+    {"watermark": <epoch|None>, "pending": {"arn", "type", "toTime"} | None,
+     "firstRunAt": <epoch|None>}
 
 ``watermark`` is the end of the newest COMPLETED export: everything inserted
 before it is in the bucket. ``pending`` is the export started by the last run.
+``firstRunAt`` is the time of the first run. The first run creates the
+parameter with a create-only write, so a later run never replaces it
+(CIT-638); it dates the lag while there is no watermark. It stays null on an
+environment whose first export completed before CIT-638 (the run saves
+``"firstRunAt": null``): that state has a watermark, which dates the lag.
 
 Each run:
   1. If an export is pending, ``DescribeExport`` it. IN_PROGRESS: stop (no
@@ -24,8 +30,11 @@ Each run:
      the later TTL deletes; the archive only needs the inserts), or a FULL
      export when there is no watermark or it is older than the 35 day PITR
      window (an incremental could no longer cover it).
-  3. Emit ``Citadel/Arbiter LedgerExportLagSeconds`` (now minus watermark) so
-     the alarm sees a stalled export. Metrics are best effort.
+  3. Emit ``Citadel/Arbiter LedgerExportLagSeconds`` on every run so the alarm
+     sees a stalled export: now minus the watermark, or, while there is no
+     watermark, now minus ``firstRunAt``. The first run therefore emits 0, and a
+     FULL export that never completes makes the value grow until the alarm
+     fires. Metrics are best effort.
 
 Idempotent: the ``ClientToken`` is derived from the export window, so a
 retried or concurrent start of the same window is the same export. A failed
@@ -97,25 +106,41 @@ def _from_epoch(value: int) -> datetime:
 # ---------------------------------------------------------------------------
 
 
-def _load_state(param: str) -> dict:
+def _load_state(param: str) -> tuple[dict, bool]:
+    """The stored state and whether the parameter exists."""
     try:
         raw = _ssm.get_parameter(Name=param)["Parameter"]["Value"]
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") == "ParameterNotFound":
-            return {"watermark": None, "pending": None}
+            return {"watermark": None, "pending": None, "firstRunAt": None}, False
         raise
     state = json.loads(raw)
-    return {"watermark": state.get("watermark"), "pending": state.get("pending")}
+    return {
+        "watermark": state.get("watermark"),
+        "pending": state.get("pending"),
+        "firstRunAt": state.get("firstRunAt"),
+    }, True
 
 
-def _save_state(param: str, state: dict) -> None:
-    _ssm.put_parameter(
-        Name=param,
-        Value=json.dumps(state),
-        Type="String",
-        Overwrite=True,
-        Description="Governance ledger export state (CIT-569). Written by the ledger export Lambda.",
-    )
+def _save_state(param: str, state: dict, create_only: bool = False) -> bool:
+    """Write the state. With ``create_only`` an existing parameter is kept and
+    False is returned; every other write overwrites."""
+    try:
+        _ssm.put_parameter(
+            Name=param,
+            Value=json.dumps(state),
+            Type="String",
+            Overwrite=not create_only,
+            Description="Governance ledger export state (CIT-569). Written by the ledger export Lambda.",
+        )
+    except ClientError as exc:
+        if (
+            create_only
+            and exc.response.get("Error", {}).get("Code") == "ParameterAlreadyExists"
+        ):
+            return False
+        raise
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +214,7 @@ def handler(event, context):
     _config("LEDGER_EXPORT_BUCKET")
     param = _config("LEDGER_EXPORT_STATE_PARAM")
 
-    state = _load_state(param)
+    state, state_exists = _load_state(param)
     result = {
         "started": None,
         "pending": None,
@@ -234,10 +259,32 @@ def handler(event, context):
             result["started"] = kind
             _logger.info("ledger export: started %s %s", kind, state["pending"]["arn"])
 
-    # Persist before the metric: the export exists, the state must say so.
-    if pending or result["started"]:
-        _save_state(param, state)
+    # Without a watermark the lag counts from the first run, stored once. A
+    # state written before this field existed that held a pending FULL export
+    # (whatever became of it in step 1) takes that export's start time.
+    first_run_dirty = False
+    if state["firstRunAt"] is None and state["watermark"] is None:
+        if pending and pending.get("type") == "FULL_EXPORT":
+            state["firstRunAt"] = pending["toTime"]
+        else:
+            state["firstRunAt"] = _epoch(now)
+        first_run_dirty = True
 
-    if state["watermark"] is not None:
-        _emit(LAG_METRIC_NAME, _epoch(now) - state["watermark"], "Seconds")
+    # Persist before the metric: the export exists, the state must say so. The
+    # write that creates the parameter is create-only: a run that lost the race
+    # to create it keeps the stored state and reports the lag from it.
+    if pending or result["started"] or first_run_dirty:
+        if not _save_state(param, state, create_only=not state_exists):
+            _logger.warning(
+                "ledger export: state parameter %s was created by another run; "
+                "keeping it",
+                param,
+            )
+            state, _ = _load_state(param)
+
+    since = state["watermark"]
+    if since is None:
+        since = state["firstRunAt"]
+    if since is not None:
+        _emit(LAG_METRIC_NAME, _epoch(now) - since, "Seconds")
     return result

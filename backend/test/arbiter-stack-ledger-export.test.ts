@@ -12,6 +12,7 @@ import * as cdk from "aws-cdk-lib";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
+import * as sns from "aws-cdk-lib/aws-sns";
 import { Bucket } from "aws-cdk-lib/aws-s3";
 import {
   scaffoldBackendAssetDirs,
@@ -23,7 +24,7 @@ scaffoldArbiterStubs();
 
 import { ArbiterStack } from "../lib/arbiter-stack";
 
-function buildStack(): cdk.Stack {
+function buildStack(opts: { platformAlarmTopic?: boolean } = {}): cdk.Stack {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
   const backendStack = new cdk.Stack(app, "MockBackendStackLe", {
     env: { account: "123456789012", region: "us-east-1" },
@@ -54,9 +55,15 @@ function buildStack(): cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     },
   );
+  const alarmTopic = opts.platformAlarmTopic
+    ? new sns.Topic(backendStack, "PlatformAlarmTopic", {
+        topicName: "citadel-alarms-test-le",
+      })
+    : undefined;
   return new ArbiterStack(app, "TestArbiterStackLe", {
     environment: "test",
     env: { account: "123456789012", region: "us-east-1" },
+    alarmTopic,
     agentEventBus,
     agentConfigTable,
     codeBucket,
@@ -75,6 +82,8 @@ type Resource = {
   Properties?: {
     AlarmName?: string;
     AlarmActions?: unknown[];
+    InsufficientDataActions?: unknown[];
+    TreatMissingData?: string;
     AlarmDescription?: unknown;
     Handler?: string;
     Layers?: unknown[];
@@ -85,6 +94,10 @@ type Resource = {
     PolicyDocument?: { Statement?: Statement[] };
   };
 };
+
+// Logical id of the lag alarm before CIT-638 (origin/main). The fix must not
+// change it: a new id would replace the alarm.
+const PRE_CHANGE_LAG_ALARM_LOGICAL_ID = "LedgerExportLagAlarmBB2021D1";
 
 const actionsOf = (s: Statement): string[] => ([] as string[]).concat(s.Action);
 
@@ -339,7 +352,7 @@ describe("ArbiterStack — governance ledger export (CIT-569)", () => {
           r.Properties?.AlarmName === name,
       );
 
-    test("export-lag alarm: Maximum lag over 36h for 4 consecutive 6h periods; no data is a breach", () => {
+    test("export-lag alarm: Maximum lag over 36h for 4 consecutive 6h periods; missing data is not a breach", () => {
       template.hasResourceProperties("AWS::CloudWatch::Alarm", {
         AlarmName: "citadel-ledger-export-lag-test",
         Namespace: "Citadel/Arbiter",
@@ -351,8 +364,51 @@ describe("ArbiterStack — governance ledger export (CIT-569)", () => {
         EvaluationPeriods: 4,
         DatapointsToAlarm: 4,
         ComparisonOperator: "GreaterThanThreshold",
-        TreatMissingData: "breaching",
+        TreatMissingData: "missing",
       });
+    });
+
+    test("export-lag alarm keeps its logical id (updated in place, not replaced)", () => {
+      const ids = Object.entries(resources)
+        .filter(
+          ([, r]) =>
+            r.Type === "AWS::CloudWatch::Alarm" &&
+            r.Properties?.AlarmName === "citadel-ledger-export-lag-test",
+        )
+        .map(([id]) => id);
+      expect(ids).toHaveLength(1);
+      expect(ids[0]).toMatch(/^LedgerExportLagAlarm[0-9A-F]{8}$/);
+      expect(ids[0]).toBe(PRE_CHANGE_LAG_ALARM_LOGICAL_ID);
+    });
+
+    test("export-lag alarm runs its notification action on INSUFFICIENT_DATA too", () => {
+      const props = find("citadel-ledger-export-lag-test")!.Properties!;
+      expect((props.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(props.InsufficientDataActions).toEqual(props.AlarmActions);
+    });
+
+    test("export-lag alarm: the same holds when the platform alarm topic is wired", () => {
+      const t = Template.fromStack(buildStack({ platformAlarmTopic: true }));
+      const alarm = Object.values(
+        t.toJSON().Resources as Record<string, Resource>,
+      ).find(
+        (r) =>
+          r.Type === "AWS::CloudWatch::Alarm" &&
+          r.Properties?.AlarmName === "citadel-ledger-export-lag-test",
+      )!;
+      expect(JSON.stringify(alarm.Properties?.AlarmActions)).toContain(
+        "PlatformAlarmTopic",
+      );
+      expect(alarm.Properties?.InsufficientDataActions).toEqual(
+        alarm.Properties?.AlarmActions,
+      );
+    });
+
+    test("error alarm gets no INSUFFICIENT_DATA action (its missing data is not a breach)", () => {
+      expect(
+        find("citadel-ledger-export-errors-test")!.Properties
+          ?.InsufficientDataActions,
+      ).toBeUndefined();
     });
 
     test("error alarm fires on a single failed run", () => {
