@@ -34,13 +34,10 @@ _WORKER_DIR = _o.path.abspath(_o.path.join(_o.path.dirname(__file__), '..'))
 if _WORKER_DIR not in sys.path:
     sys.path.insert(0, _WORKER_DIR)
 
+import constitution_gate  # noqa: E402
+import governance.ledger as ledger  # noqa: E402
 from governance.models import ArbitrationDecision, GovernanceFinding  # noqa: E402
 
-from constitution_gate import (  # noqa: E402
-    OutboxIdentity,
-    drain_findings_outbox,
-    prepare_governance_snapshot,
-)
 from test_constitution_gate_scope_and_snapshot import _state  # noqa: E402
 
 K1 = 'a' * 64
@@ -59,7 +56,7 @@ ROWS = [
 
 
 def _snapshot(tmp_path, **kw):
-    return prepare_governance_snapshot(
+    return constitution_gate.prepare_governance_snapshot(
         execution_id='exec-1',
         registry_id=None,
         org_id=kw.pop('org_id', 'org-1'),
@@ -271,7 +268,7 @@ class TestApprovedKeysIncludeExecutionScope:
 # ---------------------------------------------------------------------------
 # would-block metric on drain
 # ---------------------------------------------------------------------------
-_IDENTITY = OutboxIdentity(
+_IDENTITY = constitution_gate.OutboxIdentity(
     workflow_id='exec-1',
     org_id='org-1',
     agent_id='agent-A',
@@ -295,12 +292,10 @@ def _policy_finding(
 
 
 def _drain(tmp_path, findings, capsys):
-    from governance.ledger import _serialize_finding
-
     path = tmp_path / 'outbox.jsonl'
-    path.write_text(''.join(json.dumps(_serialize_finding(f)) + '\n' for f in findings))
+    path.write_text(''.join(json.dumps(ledger._serialize_finding(f)) + '\n' for f in findings))
     write = MagicMock()
-    result = drain_findings_outbox(
+    result = constitution_gate.drain_findings_outbox(
         str(path), identity=_IDENTITY, write_finding_fn=write
     )
     emf = [
@@ -457,9 +452,6 @@ def _run_supervisor(
     env_extra=None,
 ):
     """Run the supervisor path once. Returns (outcome dict)."""
-    import constitution_gate
-    import governance.ledger as ledger
-
     env = dict(_SUP_ENV)
     if not table:
         env.pop('APPROVAL_POLICIES_TABLE')
