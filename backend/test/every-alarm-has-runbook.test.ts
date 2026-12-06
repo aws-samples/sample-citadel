@@ -99,6 +99,7 @@ describe("every CloudWatch alarm links to an existing runbook section", () => {
       userPool: backend.userPool,
       alarmTopic: backend.alarmTopic,
       userOrgMembershipTable: backend.userOrgMembershipTable,
+      organisationTable: backend.organisationTable,
     });
 
     const arbiter = new ArbiterStack(app, "citadel-arbiter-test", {

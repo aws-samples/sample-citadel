@@ -134,6 +134,7 @@ const projectsStack = new ProjectsStack(
     // topic.
     alarmTopic: backendStack.alarmTopic,
     userOrgMembershipTable: backendStack.userOrgMembershipTable,
+    organisationTable: backendStack.organisationTable,
   },
 );
 projectsStack.addStackDependency(backendStack);

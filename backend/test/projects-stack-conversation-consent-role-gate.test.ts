@@ -159,6 +159,10 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
           partitionKey: { name: "sub", type: dynamodb.AttributeType.STRING },
         },
       ),
+      organisationTable: new dynamodb.Table(backendStack, "OrganisationTable", {
+        tableName: "citadel-organisations-test",
+        partitionKey: { name: "orgId", type: dynamodb.AttributeType.STRING },
+      }),
     });
     template = Template.fromStack(stack);
   });
