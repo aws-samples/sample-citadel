@@ -63,6 +63,7 @@ Procedures
 
 - [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip)
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
+- [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 
 ## Shared Lambda error triage
 
@@ -1123,3 +1124,25 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 **Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
 
 **Stack deletion.** The seeds have no delete call, so deleting the backend or governance stack leaves the parameters in place. Delete them by hand if the environment is being retired.
+
+<a id="s3-datastore-bucket-tag-scan"></a>
+## S3 datastore bucket tag scan
+
+This is a detective procedure, not an alarm. Before CIT-624, an S3 `CREATE_NEW` datastore whose bucket name was a mixed-case spelling of an existing `citadel-*` bucket passed the ownership preflight, and on us-east-1 `CreateBucket` then answered 200 for the bucket the account already owned. The adapter overwrote that bucket's tags with the caller's `citadel:dataStoreId` and `citadel:orgId`, and the datastore role got access to it. The adapter now normalises the name once, reads `GetBucketTagging` after `CreateBucket` and refuses any existing TagSet that does not name this datastore and organisation (`backend/src/lambda/adapters/s3-adapter.ts`). Buckets hijacked before that fix are still tagged wrongly, so run the scan once per environment and region, us-east-1 first.
+
+```bash
+cd backend
+npm run datastores:scan-s3-tags -- --env <env> --region <region>
+```
+
+The scan is read-only (`s3:ListAllMyBuckets`, `s3:GetBucketTagging`, `dynamodb:Scan`); it has no `--apply`. It prints one `[FINDING] <reason> bucket=<name> dataStoreId=<id>` line per finding and a count per reason, and never prints organisation or tag values. Exit code 1 means a finding or a read error.
+
+| Finding | Meaning | Action |
+| --- | --- | --- |
+| `platform-bucket-tagged` | A platform bucket (CDK tags `Project=Citadel`, `ManagedBy=cdk`) carries `citadel:dataStoreId`. This is the takeover signature. | Treat as an incident. Read the bucket's tags and CloudTrail `PutBucketTagging` events, restore the platform tags, delete the datastore row and its `citadel-ds-<id>` role, and review the bucket's objects. |
+| `tag-unknown-datastore`, `tag-org-mismatch`, `tag-bucket-mismatch` | The bucket's datastore tag names no row, a row of another organisation, or a row that records a different bucket. | Find the writer of the tags in CloudTrail. Do not retag until you know which datastore owns the bucket. |
+| `row-tag-points-elsewhere`, `row-bucket-untagged` | A datastore row whose bucket is tagged for someone else, or not tagged. | The row's role may reach a bucket it does not own. Disconnect the datastore, then re-provision. |
+| `row-bucket-missing` | The row names a `citadel-*` bucket that is not in this region. | Usually a deleted bucket or a row in another region; confirm and clean up the row. |
+| `tags-unreadable` | `GetBucketTagging` failed for a reason other than "no tags". | Fix the permission or region and run the scan again. |
+
+Escalation: any `platform-bucket-tagged` finding goes to the security owner at once.

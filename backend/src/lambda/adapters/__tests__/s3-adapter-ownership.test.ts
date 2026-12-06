@@ -206,3 +206,138 @@ describe("S3Adapter — CIT-298 bucket ownership on connect", () => {
     consoleSpy.mockRestore();
   });
 });
+
+describe("S3Adapter.provision — CreateBucket 200 is not proof of a new bucket (CIT-624)", () => {
+  let adapter: S3Adapter;
+  const config = () => ({
+    bucketName: "citadel-documents-prod",
+    dataStoreId: "ds-001",
+    orgId: "org-001",
+  });
+  const sent = (type: string) =>
+    mockSend.mock.calls.map((c) => c[0]).filter((c) => c._type === type);
+
+  beforeEach(() => {
+    adapter = new S3Adapter();
+    mockSend.mockReset();
+  });
+
+  it("refuses a foreign TagSet after CreateBucket 200 and never writes tags", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) => {
+      if (cmd._type === "GetBucketTagging") {
+        return {
+          TagSet: [
+            { Key: "citadel:dataStoreId", Value: "ds-VICTIM" },
+            { Key: "citadel:orgId", Value: "org-VICTIM" },
+          ],
+        };
+      }
+      return {}; // CreateBucket 200 (us-east-1 answer for an owned bucket)
+    });
+
+    await expect(
+      adapter.provision(config(), MOCK_SCOPED_CREDENTIALS),
+    ).rejects.toThrow(ProvisioningError);
+    expect(sent("PutBucketTagging")).toHaveLength(0);
+    expect(sent("PutBucketVersioning")).toHaveLength(0);
+  });
+
+  it("refuses a platform bucket carrying only CDK app tags", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) =>
+      cmd._type === "GetBucketTagging"
+        ? { TagSet: [{ Key: "Project", Value: "citadel" }] }
+        : {},
+    );
+
+    await expect(
+      adapter.provision(config(), MOCK_SCOPED_CREDENTIALS),
+    ).rejects.toThrow("Bucket ownership verification failed");
+    expect(sent("PutBucketTagging")).toHaveLength(0);
+  });
+
+  it("writes the ownership tags when GetBucketTagging says NoSuchTagSet (new bucket)", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) => {
+      if (cmd._type === "GetBucketTagging") {
+        const err = new Error("no tags") as Error & { name: string };
+        err.name = "NoSuchTagSet";
+        throw err;
+      }
+      return {};
+    });
+
+    await adapter.provision(config(), MOCK_SCOPED_CREDENTIALS);
+
+    const put = sent("PutBucketTagging");
+    expect(put).toHaveLength(1);
+    expect(put[0].input.Tagging.TagSet).toEqual(
+      expect.arrayContaining([
+        { Key: "citadel:dataStoreId", Value: "ds-001" },
+        { Key: "citadel:orgId", Value: "org-001" },
+      ]),
+    );
+  });
+
+  it("accepts a TagSet that names this datastore and org without re-tagging (idempotent)", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) =>
+      cmd._type === "GetBucketTagging"
+        ? {
+            TagSet: [
+              { Key: "citadel:dataStoreId", Value: "ds-001" },
+              { Key: "citadel:orgId", Value: "org-001" },
+            ],
+          }
+        : {},
+    );
+
+    await expect(
+      adapter.provision(config(), MOCK_SCOPED_CREDENTIALS),
+    ).resolves.toEqual({ resourceArn: "arn:aws:s3:::citadel-documents-prod" });
+    expect(sent("PutBucketTagging")).toHaveLength(0);
+  });
+
+  it("refuses when GetBucketTagging fails with an unexpected error", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) => {
+      if (cmd._type === "GetBucketTagging") {
+        const err = new Error("denied") as Error & { name: string };
+        err.name = "AccessDenied";
+        throw err;
+      }
+      return {};
+    });
+
+    await expect(
+      adapter.provision(config(), MOCK_SCOPED_CREDENTIALS),
+    ).rejects.toThrow(ProvisioningError);
+    expect(sent("PutBucketTagging")).toHaveLength(0);
+  });
+
+  it("normalises a mixed-case name once and creates the lowercase bucket", async () => {
+    mockSend.mockImplementation((cmd: { _type: string }) => {
+      if (cmd._type === "GetBucketTagging") {
+        const err = new Error("no tags") as Error & { name: string };
+        err.name = "NoSuchTagSet";
+        throw err;
+      }
+      return {};
+    });
+    const cfg = { ...config(), bucketName: " Citadel-Documents-PROD " };
+
+    await adapter.provision(cfg, MOCK_SCOPED_CREDENTIALS);
+
+    expect(sent("CreateBucket")[0].input.Bucket).toBe("citadel-documents-prod");
+    expect(cfg.bucketName).toBe("citadel-documents-prod");
+  });
+
+  it("requires s3:GetBucketTagging on the bucket for the provisioner credentials", () => {
+    const provision = adapter.requiredPolicies(
+      { bucketName: "Citadel-Documents-PROD" },
+      "123456789012",
+      "us-east-1",
+    ).provision;
+    const stmt = provision.find((p) =>
+      p.actions.includes("s3:GetBucketTagging"),
+    );
+    expect(stmt?.resources).toEqual(["arn:aws:s3:::citadel-documents-prod"]);
+    expect(stmt?.actions).toContain("s3:PutBucketTagging");
+  });
+});

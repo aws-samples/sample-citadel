@@ -173,12 +173,14 @@ describe("S3Adapter", () => {
   describe("provision — tagging on creation", () => {
     it("tags the bucket with Citadel ownership metadata after creation", async () => {
       mockSend.mockResolvedValueOnce({}); // CreateBucket
+      mockSend.mockResolvedValueOnce({}); // GetBucketTagging (no tags yet)
       mockSend.mockResolvedValueOnce({}); // PutBucketTagging
       await adapter.provision(config, MOCK_SCOPED_CREDENTIALS);
 
-      // Second call should be PutBucketTagging
-      expect(mockSend).toHaveBeenCalledTimes(2);
-      const tagCall = mockSend.mock.calls[1][0];
+      // Third call should be PutBucketTagging, after the GetBucketTagging read
+      expect(mockSend).toHaveBeenCalledTimes(3);
+      expect(mockSend.mock.calls[1][0]._type).toBe("GetBucketTagging");
+      const tagCall = mockSend.mock.calls[2][0];
       expect(tagCall._type).toBe("PutBucketTagging");
       expect(tagCall.input.Bucket).toBe("citadel-my-test-bucket");
       expect(tagCall.input.Tagging.TagSet).toEqual(
@@ -190,14 +192,15 @@ describe("S3Adapter", () => {
       );
     });
 
-    it("skips tagging when dataStoreId or orgId is absent", async () => {
-      mockSend.mockResolvedValueOnce({}); // CreateBucket only
-      await adapter.provision(
-        { bucketName: "citadel-no-ids" },
-        MOCK_SCOPED_CREDENTIALS,
-      );
-      // Only CreateBucket call, no PutBucketTagging
-      expect(mockSend).toHaveBeenCalledTimes(1);
+    it("refuses before creating anything when dataStoreId or orgId is absent", async () => {
+      await expect(
+        adapter.provision(
+          { bucketName: "citadel-no-ids" },
+          MOCK_SCOPED_CREDENTIALS,
+        ),
+      ).rejects.toThrow(/Bucket ownership verification failed/);
+      // Ownership cannot be proven without the ids: no CreateBucket either
+      expect(mockSend).not.toHaveBeenCalled();
     });
   });
 
@@ -336,13 +339,14 @@ describe("S3Adapter", () => {
 
     it("enables versioning when config.versioning is true", async () => {
       mockSend.mockResolvedValueOnce({}); // CreateBucket
+      mockSend.mockResolvedValueOnce({}); // GetBucketTagging
       mockSend.mockResolvedValueOnce({}); // PutBucketTagging
       mockSend.mockResolvedValueOnce({}); // PutBucketVersioning
       await adapter.provision(
         { ...config, versioning: true },
         MOCK_SCOPED_CREDENTIALS,
       );
-      expect(mockSend).toHaveBeenCalledTimes(3);
+      expect(mockSend).toHaveBeenCalledTimes(4);
     });
 
     it("wraps AccessDenied in PermissionError", async () => {
@@ -377,6 +381,7 @@ describe("S3Adapter", () => {
 
     it("wraps versioning AccessDenied in PermissionError", async () => {
       mockSend.mockResolvedValueOnce({}); // CreateBucket succeeds
+      mockSend.mockResolvedValueOnce({}); // GetBucketTagging
       mockSend.mockResolvedValueOnce({}); // PutBucketTagging
       const sdkError = new Error("Access Denied");
       sdkError.name = "AccessDenied";
