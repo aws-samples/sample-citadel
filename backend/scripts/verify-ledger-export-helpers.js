@@ -189,21 +189,209 @@ function exportObjectPrefix(s3Prefix, exportId) {
 }
 
 /**
- * Classify the object keys listed under an export prefix.
- * @returns {{summaryKey: string|null, filesKey: string|null, dataKeys: string[]}}
+ * Find the two manifests among the object keys listed under an export prefix.
+ * Data objects are deliberately not classified here: a FULL export writes them
+ * under `<exportId>/data/`, an INCREMENTAL export writes them to the shared
+ * `AWSDynamoDB/data/` folder, so only manifest-files.json knows where they are
+ * (see parseManifestFiles).
+ * @returns {{summaryKey: string|null, filesKey: string|null}}
  */
 function classifyListing(keys, prefix) {
-  const result = { summaryKey: null, filesKey: null, dataKeys: [] };
+  const result = { summaryKey: null, filesKey: null };
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
     const rest = key.slice(prefix.length);
     if (rest === "manifest-summary.json") result.summaryKey = key;
     else if (rest === "manifest-files.json") result.filesKey = key;
-    else if (rest.startsWith("data/") && rest.length > "data/".length) {
-      result.dataKeys.push(key);
-    }
   }
   return result;
+}
+
+/**
+ * Parse manifest-files.json: one JSON object per line, each naming a data
+ * object by its full key (`dataFileS3Key`) and its `itemCount`. An export that
+ * wrote no data file has an empty manifest.
+ * @returns {{ok: true, files: {key: string, itemCount: number|null}[]}
+ *   | {ok: false, reason: string}}
+ */
+function parseManifestFiles(text) {
+  const files = [];
+  const lines = String(text ?? "").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].trim() === "") continue;
+    let entry;
+    try {
+      entry = JSON.parse(lines[i]);
+    } catch {
+      return {
+        ok: false,
+        reason: `manifest-files.json line ${i + 1} is not valid JSON`,
+      };
+    }
+    if (
+      !entry ||
+      typeof entry.dataFileS3Key !== "string" ||
+      entry.dataFileS3Key === ""
+    ) {
+      return {
+        ok: false,
+        reason: `manifest-files.json line ${i + 1} has no dataFileS3Key`,
+      };
+    }
+    files.push({
+      key: entry.dataFileS3Key,
+      itemCount: Number.isInteger(entry.itemCount) ? entry.itemCount : null,
+    });
+  }
+  return { ok: true, files };
+}
+
+const HEAD_BATCH = 8;
+const MAX_NAMED_KEYS = 5;
+
+/**
+ * The `objects` check. Lists the export prefix for the two manifests, then
+ * takes the data object keys from manifest-files.json (not from an assumed
+ * `<exportId>/data/` prefix) and HeadObjects every one of them.
+ *
+ * `io` is the S3 access, injected so the check is testable and reusable:
+ *   listKeys(prefix) -> string[]; getText(key) -> string;
+ *   head(key) -> HeadObject response, or null when the object does not exist.
+ *
+ * @param {{io: object, bucket: string, prefix: string,
+ *   exportType: string|null, itemCount: number|null}} args
+ * @returns {Promise<{status: "pass"|"fail", detail: string,
+ *   value?: {summaryKey: string, filesKey: string,
+ *   files: {key: string, itemCount: number|null, head: object}[]}}>}
+ */
+async function inspectExportObjects({
+  io,
+  bucket,
+  prefix,
+  exportType,
+  itemCount,
+}) {
+  const where = `s3://${bucket}/${prefix}`;
+  const found = classifyListing(await io.listKeys(prefix), prefix);
+  const lacking = [];
+  if (!found.summaryKey) lacking.push("manifest-summary.json");
+  if (!found.filesKey) lacking.push("manifest-files.json");
+  if (lacking.length > 0) {
+    return { status: "fail", detail: `${where} lacks ${lacking.join(", ")}` };
+  }
+
+  const parsed = parseManifestFiles(await io.getText(found.filesKey));
+  if (!parsed.ok) {
+    return { status: "fail", detail: `${where}: ${parsed.reason}` };
+  }
+  const label = exportType ?? "export of unknown type";
+  const items = Number.isInteger(itemCount)
+    ? `${itemCount} items`
+    : "an unknown number of items";
+
+  if (parsed.files.length === 0) {
+    if (itemCount !== 0) {
+      return {
+        status: "fail",
+        detail: `${label}: manifest-files.json lists no data file but the export holds ${items}`,
+      };
+    }
+    return {
+      status: "pass",
+      detail: `${label}: manifest-summary.json and manifest-files.json under ${where}, 0 data file(s) (the manifest lists none), ${items}`,
+      value: {
+        summaryKey: found.summaryKey,
+        filesKey: found.filesKey,
+        files: [],
+      },
+    };
+  }
+
+  const files = [];
+  const missing = [];
+  for (let i = 0; i < parsed.files.length; i += HEAD_BATCH) {
+    const batch = parsed.files.slice(i, i + HEAD_BATCH);
+    const heads = await Promise.all(batch.map((f) => io.head(f.key)));
+    batch.forEach((f, j) => {
+      if (heads[j]) files.push({ ...f, head: heads[j] });
+      else missing.push(f.key);
+    });
+  }
+  if (missing.length > 0) {
+    const named = missing
+      .slice(0, MAX_NAMED_KEYS)
+      .map((k) => `s3://${bucket}/${k}`);
+    const more =
+      missing.length > MAX_NAMED_KEYS
+        ? ` and ${missing.length - MAX_NAMED_KEYS} more`
+        : "";
+    return {
+      status: "fail",
+      detail: `${label}: ${missing.length} of ${parsed.files.length} data object(s) named in manifest-files.json do not exist: ${named.join(", ")}${more}`,
+    };
+  }
+  return {
+    status: "pass",
+    detail: `${label}: manifest-summary.json and manifest-files.json under ${where}, ${files.length} data file(s) named in manifest-files.json, ${items}`,
+    value: { summaryKey: found.summaryKey, filesKey: found.filesKey, files },
+  };
+}
+
+/** The data object to read and decrypt: one that holds items, else the first. */
+function pickProbeFile(files) {
+  if (!files || files.length === 0) return null;
+  return files.find((f) => (f.itemCount ?? 0) > 0) ?? files[0];
+}
+
+/** SSE check (checkSse) on every data object; the first failure names its key. */
+function checkSseAll(files, expectedKeyArn) {
+  if (!files || files.length === 0) {
+    return { status: "pass", detail: "the export has no data object to check" };
+  }
+  for (const f of files) {
+    const checked = checkSse(f.head, expectedKeyArn);
+    if (checked.status !== "pass") {
+      return { status: "fail", detail: `${f.key}: ${checked.detail}` };
+    }
+  }
+  return {
+    status: "pass",
+    detail: `${files.length} data object(s), each ${checkSse(files[0].head, expectedKeyArn).detail}`,
+  };
+}
+
+/**
+ * kms-decrypt check on the bytes read from `file`. An empty gzip stream passes
+ * only for a file the manifest says holds no items (DynamoDB writes one, 20
+ * bytes, for a zero-item file): it still proves the object was decrypted and is
+ * a gzip stream, but an empty file listed with items fails.
+ */
+function checkDecryptProbe(file, bytes) {
+  if (!bytes || bytes.length === 0) {
+    return {
+      status: "fail",
+      detail: `${file.key}: the data object has no bytes`,
+    };
+  }
+  const line = firstExportLine(bytes);
+  if (!line.ok)
+    return { status: "fail", detail: `${file.key}: ${line.reason}` };
+  if (line.empty) {
+    if (file.itemCount === 0) {
+      return {
+        status: "pass",
+        detail: `read and gunzipped ${file.key}: an empty gzip stream, as manifest-files.json says it holds 0 items`,
+      };
+    }
+    return {
+      status: "fail",
+      detail: `${file.key}: the data object is an empty gzip stream but manifest-files.json lists ${file.itemCount ?? "an unknown number of"} items for it`,
+    };
+  }
+  return {
+    status: "pass",
+    detail: `read and gunzipped the first line of ${file.key}`,
+  };
 }
 
 /**
@@ -362,9 +550,16 @@ function retentionReference(lastModified, now) {
 
 /**
  * First line of a gzip stream, tolerating a truncated stream (a ranged GET of
- * the start of a data object). Returns the parsed `{Item: ...}` line.
+ * the start of a data object). Returns the parsed `{Item: ...}` line, or
+ * `{ok: true, empty: true, line: null}` for a valid gzip stream with no line
+ * (what DynamoDB writes for a file with zero items).
  */
 function firstExportLine(gzipBytes) {
+  // An empty buffer is no gzip stream (the tolerant gunzip below would return
+  // "" for it); an empty gzip stream is 20 bytes.
+  if (!gzipBytes || gzipBytes.length === 0) {
+    return { ok: false, reason: "the data object has no bytes" };
+  }
   let text;
   try {
     text = zlib
@@ -374,8 +569,7 @@ function firstExportLine(gzipBytes) {
     return { ok: false, reason: `not a readable gzip stream: ${err.message}` };
   }
   const line = text.split("\n").find((l) => l.trim().length > 0);
-  if (line === undefined)
-    return { ok: false, reason: "the data object is empty" };
+  if (line === undefined) return { ok: true, empty: true, line: null };
   let parsed;
   try {
     parsed = JSON.parse(line);
@@ -424,19 +618,24 @@ module.exports = {
   buildReport,
   checkItemCount,
   checkRetention,
+  checkDecryptProbe,
   checkSse,
+  checkSseAll,
   classifyListing,
   exitCodeFor,
   exportIdFromArn,
   exportObjectPrefix,
   firstExportLine,
   incrementalTooYoung,
+  inspectExportObjects,
   kindFromType,
   kmsKeyId,
   parseArgs,
   parseLockConfiguration,
+  parseManifestFiles,
   parseManifestSummary,
   parseState,
+  pickProbeFile,
   resolveOutputs,
   retentionReference,
 };
