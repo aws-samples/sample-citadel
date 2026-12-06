@@ -87,11 +87,19 @@ header()  { echo -e "\n==========================================" | tee -a "$DE
             echo -e "$1" | tee -a "$DEPLOY_LOG"
             echo -e "==========================================\n" | tee -a "$DEPLOY_LOG"; }
 
+# Captured `cdk diff` output (CIT-635). A file path, deliberately NOT exported.
+CDK_DIFF_FILE=""
+CDK_DIFF_RC=1
+
 # --- Cleanup trap ---
 cleanup() {
   local exit_code=$?
   if [ $exit_code -ne 0 ]; then
     err "Deployment failed (exit code: $exit_code). Log: $DEPLOY_LOG"
+  fi
+  # CIT-635: remove the captured cdk diff (see cdk_diff).
+  if [ -n "${CDK_DIFF_FILE:-}" ]; then
+    rm -f -- "$CDK_DIFF_FILE"
   fi
 }
 trap cleanup EXIT
@@ -338,23 +346,38 @@ cdk_diff() {
   # but a failure is now named instead of silently swallowed by `|| true`.
   # Note: --all is intentionally NOT passed; it is not a supported cdk diff
   # flag (cdk diff diffs all stacks in the app by default with no args).
-  local diff_output
+  #
+  # CIT-635: the diff goes to a file, never into the environment. A real diff
+  # is hundreds of KB, and Linux caps one environment string at 128 KB
+  # (MAX_ARG_STRLEN), so an exported copy makes every later external command
+  # (tee, grep, sed, ...) fail with E2BIG "Argument list too long".
+  # CDK_DIFF_FILE and CDK_DIFF_RC are plain shell variables: never export them,
+  # and never pass the diff text as an argument to an external program.
   local diff_rc=0
-  diff_output=$($diff_cmd 2>&1) || diff_rc=$?
-  echo "$diff_output" | tee -a "$DEPLOY_LOG"
+  [ -z "$CDK_DIFF_FILE" ] || rm -f -- "$CDK_DIFF_FILE"
+  CDK_DIFF_FILE=$(mktemp "${TMPDIR:-/tmp}/deploy-cdk-diff.XXXXXX")
+  $diff_cmd > "$CDK_DIFF_FILE" 2>&1 || diff_rc=$?
+  tee -a "$DEPLOY_LOG" < "$CDK_DIFF_FILE"
   if [ $diff_rc -ne 0 ]; then
     local last_error
-    last_error=$(echo "$diff_output" | grep -v '^[[:space:]]*$' | tail -1)
+    last_error=$(grep -v '^[[:space:]]*$' "$CDK_DIFF_FILE" | tail -1)
     warn "cdk diff unavailable: $last_error"
   fi
-  # Expose the captured diff to the deletion gate (finding 9c92a738). These
-  # globals let the main flow parse the SAME diff text for resource deletions
-  # without re-invoking cdk. CDK_DIFF_RC=0 means the diff succeeded and its
-  # output can be trusted; non-zero means the gate must fail closed.
-  CDK_DIFF_OUTPUT="$diff_output"
+  # Expose the captured diff to the gates (finding 9c92a738): the main flow
+  # reads the SAME diff text back with cdk_diff_text, without re-invoking cdk.
+  # CDK_DIFF_RC=0 means the diff succeeded and its output can be trusted;
+  # non-zero means the gate must fail closed.
   CDK_DIFF_RC="$diff_rc"
-  export CDK_DIFF_OUTPUT CDK_DIFF_RC
   popd > /dev/null
+}
+
+# Prints the diff captured by cdk_diff (empty when none was captured). Callers
+# pass it to deploy.sh's own functions, which are not exec'd, so a large diff is
+# never an argument of an external program. Trailing newlines are dropped.
+cdk_diff_text() {
+  if [ -n "${CDK_DIFF_FILE:-}" ] && [ -f "$CDK_DIFF_FILE" ]; then
+    cat -- "$CDK_DIFF_FILE"
+  fi
 }
 
 # --- Recurrence guard: script stack list vs `cdk list` ---
@@ -2293,7 +2316,7 @@ fi
 # --- Mode parameter gate (CIT-610) — FAIL CLOSED ---
 # Refuses when the diff deletes a mode parameter whose value the snapshot could
 # not read. Runs before the deletion gate and is NOT lifted by --allow-deletions.
-if ! check_mode_parameter_deletions "${CDK_DIFF_OUTPUT:-}" "$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"; then
+if ! check_mode_parameter_deletions "$(cdk_diff_text)" "$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"; then
   exit 1
 fi
 
@@ -2303,14 +2326,14 @@ fi
 # empty or failed, refuse rather than assume no deletions.
 diff_ok="true"
 [ "${CDK_DIFF_RC:-1}" -eq 0 ] || diff_ok="false"
-if ! deletion_gate "${CDK_DIFF_OUTPUT:-}" "$ALLOW_DELETIONS" "$diff_ok"; then
+if ! deletion_gate "$(cdk_diff_text)" "$ALLOW_DELETIONS" "$diff_ok"; then
   exit 1
 fi
 
 # --- Replacement gate — sibling of the deletion gate ---
 # Parse the same cdk diff for HARD resource REPLACEMENTS ("[~] ... replace" or
 # "(requires replacement)") and REFUSE unless --allow-replacements was passed.
-if ! replacement_gate "${CDK_DIFF_OUTPUT:-}" "$ALLOW_REPLACEMENTS"; then
+if ! replacement_gate "$(cdk_diff_text)" "$ALLOW_REPLACEMENTS"; then
   exit 1
 fi
 
