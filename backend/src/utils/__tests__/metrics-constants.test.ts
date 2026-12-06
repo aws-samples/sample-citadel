@@ -28,6 +28,8 @@ import {
   METRIC_PROJECTION_ORPHAN_REFUSED,
   METRIC_PROJECTION_SWEEP_ERRORS,
   METRIC_COST_LEDGER_ORG_UNRESOLVED,
+  METRIC_PROJECT_PHASE_GATE_WOULD_BLOCK,
+  DIMENSION_GATE,
   METRIC_NAMESPACE_BACKEND,
 } from "../metrics-constants";
 
@@ -79,5 +81,14 @@ describe("metrics-constants — cost-ledger org resolution (CIT-580)", () => {
   test("the unresolved-org counter is pinned and lives in the backend namespace", () => {
     expect(METRIC_COST_LEDGER_ORG_UNRESOLVED).toBe("CostLedgerOrgUnresolved");
     expect(METRIC_NAMESPACE_BACKEND).toBe("Citadel/Backend");
+  });
+});
+
+describe("metrics-constants — project phase gates (CIT-623)", () => {
+  test("the would-block metric and the Gate dimension are pinned", () => {
+    expect(METRIC_PROJECT_PHASE_GATE_WOULD_BLOCK).toBe(
+      "ProjectPhaseGateWouldBlock",
+    );
+    expect(DIMENSION_GATE).toBe("Gate");
   });
 });

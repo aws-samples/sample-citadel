@@ -49,6 +49,7 @@ import * as execspecResolver from "../execspec-resolver";
 import * as assessmentResolver from "../agent-design-assessment-resolver";
 import { __resetGovernanceNotifierForTest } from "../../utils/notifier-base";
 import { __resetGovernanceFlagCacheForTest } from "../../utils/governance-flag";
+import * as emf from "../../utils/emf";
 import { OrgUnresolvedError } from "../../utils/auth-event";
 
 const dynamoMock = mockClient(DynamoDBDocumentClient);
@@ -627,6 +628,7 @@ describe("phase-transition gates", () => {
   let adrSpy: jest.SpyInstance;
   let specSpy: jest.SpyInstance;
   let assessmentSpy: jest.SpyInstance;
+  let emitSpy: jest.SpyInstance;
 
   const makeExistingProject = (overrides: Record<string, unknown> = {}) => ({
     id: "proj-gate-1",
@@ -657,17 +659,20 @@ describe("phase-transition gates", () => {
     cognitoMock.on(AdminGetUserCommand).resolves({ UserAttributes: [] });
     eventBridgeMock.on(PutEventsCommand).resolves({});
 
-    // SSM returns shadow + a populated effective_at so isGrandfathered()
-    // compares project.createdAt against EFFECTIVE_AT (not the null bypass).
+    // SSM returns strict + a populated effective_at so the gates compare
+    // project.createdAt against EFFECTIVE_AT (not the null bypass) and reject
+    // when the artefact is missing. Tests for the other modes override it.
     ssmMock
       .on(GetParameterCommand, { Name: "/citadel/governance/enforce/dev" })
-      .resolves({ Parameter: { Value: "shadow" } });
+      .resolves({ Parameter: { Value: "strict" } });
     ssmMock
       .on(GetParameterCommand, { Name: "/citadel/governance/effective_at/dev" })
       .resolves({ Parameter: { Value: EFFECTIVE_AT } });
 
     // Spy on sibling resolver modules (C7/C10/C3 data sources). Each test
     // overrides the return value as needed. Default: empty arrays / null.
+    emitSpy = jest.spyOn(emf, "emitMetrics").mockImplementation(() => {});
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
     adrSpy = jest
       .spyOn(adrResolver, "listADRsForProject")
       .mockResolvedValue([]);
@@ -683,6 +688,8 @@ describe("phase-transition gates", () => {
     adrSpy.mockRestore();
     specSpy.mockRestore();
     assessmentSpy.mockRestore();
+    emitSpy.mockRestore();
+    jest.restoreAllMocks();
     delete process.env.PROJECTS_TABLE;
     delete process.env.EVENT_BUS_NAME;
     delete process.env.USER_POOL_ID;
@@ -868,60 +875,262 @@ describe("phase-transition gates", () => {
     expect(bypasses[0].bypassedGate).toBe("C10_spec_required");
   });
 
-  // ---- shadow + unstamped cutoff (G27 fail-closed sentinel) ----------------
-  // The TypeScript phase gates are not mode-aware: they ask only whether the
-  // project is grandfathered. Under shadow the sentinel `__EMPTY__` makes
-  // nothing grandfathered, so the gate rejects and emits no bypass event.
-  // Pinned so the effect of the sentinel on C3/C7/C10 is explicit. Making the
-  // gates mode-aware is a separate backlog story.
-  test.each([
+  // ---- mode-aware gates (CIT-623) ------------------------------------------
+  // Requirement unmet and not grandfathered: strict rejects, shadow records a
+  // would-block and allows, permissive allows without reading the artefact.
+  // The `__EMPTY__` cutoff makes nothing grandfathered under shadow/strict
+  // (G27), so it exercises the same path as a post-cutoff project.
+  const GATES = [
     {
       gate: "C3",
+      gateName: "C3_assessment_required",
       from: "CREATED",
       to: "IN_PROGRESS",
       error: /IN_PROGRESS requires a completed AgentDesignAssessment/,
+      artefactSpy: () => assessmentSpy,
     },
     {
       gate: "C7",
+      gateName: "C7_adr_required",
       from: "DESIGN_COMPLETE",
       to: "PLANNING_COMPLETE",
       error: /PLANNING_COMPLETE requires at least one LOCKED ADR/,
+      artefactSpy: () => adrSpy,
     },
     {
       gate: "C10",
+      gateName: "C10_spec_required",
       from: "PLANNING_COMPLETE",
       to: "IMPLEMENTATION_READY",
       error:
         /IMPLEMENTATION_READY requires at least one APPROVED ExecutionSpecification/,
+      artefactSpy: () => specSpy,
     },
-  ])(
-    "$gate: mode shadow with effective_at __EMPTY__ rejects a project lacking the artefact and emits no bypass event",
-    async ({ from, to, error }) => {
+  ];
+
+  const seedMode = (mode: string, cutoff?: string) => {
+    ssmMock
+      .on(GetParameterCommand, { Name: "/citadel/governance/enforce/dev" })
+      .resolves({ Parameter: { Value: mode } });
+    if (cutoff !== undefined) {
       ssmMock
         .on(GetParameterCommand, {
           Name: "/citadel/governance/effective_at/dev",
         })
-        .resolves({ Parameter: { Value: "__EMPTY__" } });
+        .resolves({ Parameter: { Value: cutoff } });
+    }
+  };
+
+  const wouldBlockEmissions = () =>
+    emitSpy.mock.calls.filter(([arg]) =>
+      arg.metrics.some(
+        (m: { name: string }) => m.name === "ProjectPhaseGateWouldBlock",
+      ),
+    );
+
+  const cutoffMissingEmissions = () =>
+    emitSpy.mock.calls.filter(
+      ([arg]) =>
+        arg.metrics.some(
+          (m: { name: string }) => m.name === "GovernanceModeUnresolved",
+        ) && arg.dimensions?.Reason === "cutoff_missing",
+    );
+
+  const transition = async (existing: { id: string }, to: string) =>
+    invokeHandler(
+      makeEvent("updateProject", { id: existing.id, input: { status: to } }),
+    );
+
+  test.each(GATES)(
+    "$gate: mode shadow with effective_at __EMPTY__ allows, issues Update, records ProjectPhaseGateWouldBlock and emits no bypass event",
+    async ({ gateName, from, to }) => {
+      seedMode("shadow", "__EMPTY__");
       // Even a project created before any plausible cutoff is not grandfathered.
       const existing = makeExistingProject({
         status: from,
         createdAt: GF_CREATED_AT,
       });
       dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: { ...existing, status: to, version: 1 },
+      });
 
-      await expect(
-        invokeHandler(
-          makeEvent("updateProject", {
-            id: existing.id,
-            input: { status: to },
-          }),
-        ),
-      ).rejects.toThrow(error);
+      const result = await transition(existing, to);
+
+      expect(result.status).toBe(to);
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      expect(bypassEvents()).toHaveLength(0);
+      const emissions = wouldBlockEmissions();
+      expect(emissions).toHaveLength(1);
+      expect(emissions[0][0]).toMatchObject({
+        namespace: "Citadel/Workflows",
+        dimensions: { Gate: gateName, Mode: "shadow" },
+        properties: { projectId: existing.id, reason: "cutoff_missing" },
+      });
+      expect(cutoffMissingEmissions()).toHaveLength(1);
+    },
+  );
+
+  test.each(GATES)(
+    "$gate: mode strict with effective_at __EMPTY__ rejects a project lacking the artefact and emits no bypass event",
+    async ({ from, to, error }) => {
+      seedMode("strict", "__EMPTY__");
+      const existing = makeExistingProject({
+        status: from,
+        createdAt: GF_CREATED_AT,
+      });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+
+      await expect(transition(existing, to)).rejects.toThrow(error);
 
       expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
       expect(bypassEvents()).toHaveLength(0);
+      expect(wouldBlockEmissions()).toHaveLength(0);
     },
   );
+
+  test.each(GATES)(
+    "$gate: mode shadow with a valid cutoff and a non-grandfathered project lacking the artefact allows and records would-block",
+    async ({ gateName, from, to }) => {
+      seedMode("shadow", EFFECTIVE_AT);
+      const existing = makeExistingProject({ status: from });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: { ...existing, status: to, version: 1 },
+      });
+
+      const result = await transition(existing, to);
+
+      expect(result.status).toBe(to);
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      expect(bypassEvents()).toHaveLength(0);
+      const emissions = wouldBlockEmissions();
+      expect(emissions).toHaveLength(1);
+      expect(emissions[0][0]).toMatchObject({
+        dimensions: { Gate: gateName, Mode: "shadow" },
+        properties: { reason: "requirement_unmet" },
+      });
+      expect(cutoffMissingEmissions()).toHaveLength(0);
+    },
+  );
+
+  test.each(GATES)(
+    "$gate: mode shadow with the artefact present allows and records nothing",
+    async ({ from, to }) => {
+      seedMode("shadow", EFFECTIVE_AT);
+      adrSpy.mockResolvedValue([{ status: "LOCKED" }]);
+      specSpy.mockResolvedValue([{ status: "APPROVED" }]);
+      assessmentSpy.mockResolvedValue({ completedAt: NON_GF_CREATED_AT });
+      const existing = makeExistingProject({ status: from });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: { ...existing, status: to, version: 1 },
+      });
+
+      await transition(existing, to);
+
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      expect(wouldBlockEmissions()).toHaveLength(0);
+    },
+  );
+
+  test.each(GATES)(
+    "$gate: mode permissive allows, does not read the artefact and emits nothing",
+    async ({ from, to, artefactSpy }) => {
+      seedMode("permissive", EFFECTIVE_AT);
+      const existing = makeExistingProject({ status: from });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock.on(UpdateCommand).resolves({
+        Attributes: { ...existing, status: to, version: 1 },
+      });
+
+      const result = await transition(existing, to);
+
+      expect(result.status).toBe(to);
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+      expect(artefactSpy()).not.toHaveBeenCalled();
+      expect(bypassEvents()).toHaveLength(0);
+      expect(wouldBlockEmissions()).toHaveLength(0);
+    },
+  );
+
+  test("org override: an org set to strict rejects although the deployment is shadow", async () => {
+    process.env.ORGANIZATIONS_TABLE = "test-orgs";
+    try {
+      seedMode("shadow", EFFECTIVE_AT);
+      const orgId = "11111111-1111-4111-8111-111111111111";
+      const existing = makeExistingProject({
+        status: "DESIGN_COMPLETE",
+        organization: "org-a",
+      });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock.on(GetCommand, { TableName: "test-orgs" }).resolves({});
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "NAME#org-a" },
+        })
+        .resolves({
+          Item: {
+            orgId: "NAME#org-a",
+            itemType: "name_reservation",
+            reservedOrgId: orgId,
+          },
+        });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId } })
+        .resolves({
+          Item: { orgId, name: "org-a", enforcementMode: "strict" },
+        });
+
+      const orgAEvent = {
+        info: { fieldName: "updateProject" },
+        arguments: { id: existing.id, input: { status: "PLANNING_COMPLETE" } },
+        identity: { sub: "user-123", "custom:organization": "org-a" },
+      } as unknown as HandlerEvent;
+
+      await expect(invokeHandler(orgAEvent)).rejects.toThrow(
+        /PLANNING_COMPLETE requires at least one LOCKED ADR/,
+      );
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(wouldBlockEmissions()).toHaveLength(0);
+    } finally {
+      delete process.env.ORGANIZATIONS_TABLE;
+    }
+  });
+
+  test("org lookup falls back to the caller's organisation claim when the project has none", async () => {
+    process.env.ORGANIZATIONS_TABLE = "test-orgs";
+    try {
+      seedMode("shadow", EFFECTIVE_AT);
+      const orgId = "22222222-2222-4222-8222-222222222222";
+      const existing = makeExistingProject({ status: "DESIGN_COMPLETE" });
+      dynamoMock.on(GetCommand).resolves({ Item: existing });
+      dynamoMock
+        .on(GetCommand, {
+          TableName: "test-orgs",
+          Key: { orgId: "NAME#Default" },
+        })
+        .resolves({
+          Item: {
+            orgId: "NAME#Default",
+            itemType: "name_reservation",
+            reservedOrgId: orgId,
+          },
+        });
+      dynamoMock
+        .on(GetCommand, { TableName: "test-orgs", Key: { orgId } })
+        .resolves({
+          Item: { orgId, name: "Default", enforcementMode: "strict" },
+        });
+
+      await expect(transition(existing, "PLANNING_COMPLETE")).rejects.toThrow(
+        /PLANNING_COMPLETE requires at least one LOCKED ADR/,
+      );
+    } finally {
+      delete process.env.ORGANIZATIONS_TABLE;
+    }
+  });
 
   // ---- Non-gated transitions pass through ---------------------------------
 
