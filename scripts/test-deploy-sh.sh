@@ -349,7 +349,7 @@ chmod +x "$FAKE_BIN/npx"
 # cdk_diff is called directly (function already loaded in this process);
 # capture its output and confirm the script does not exit non-zero.
 set +e
-diff_output=$(cd "$TMP_DIR" && PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" cdk_diff 2>&1)
+diff_output=$(cd "$TMP_DIR" && PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" TMPDIR="$TMP_DIR" cdk_diff 2>&1)
 diff_fn_rc=$?
 set -e 2>/dev/null || true
 if [ $diff_fn_rc -eq 0 ]; then
@@ -1207,7 +1207,7 @@ chmod +x "$FAKE_BIN/docker"
 mkdir -p "$TMP_DIR/backend"
 (
   cd "$TMP_DIR" || exit 1
-  export PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log"
+  export PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" TMPDIR="$TMP_DIR"
   # capture_git_info is what main flow runs before any cdk call; it must
   # resolve the FULL sha (not the short one) for the tag.
   capture_git_info >/dev/null 2>&1
@@ -3008,7 +3008,7 @@ if [ -n "$sn_gate_line" ] && [ "$sn_gate_line" -gt "$sn_diff_line" ] && [ "$sn_g
 else
   fail "mode parameter gate placement wrong: diff=$sn_diff_line gate=$sn_gate_line deletion=$sn_del_line"
 fi
-if grep -q 'check_mode_parameter_deletions "\${CDK_DIFF_OUTPUT:-}" "\$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"' "$DEPLOY_SH" \
+if grep -q 'check_mode_parameter_deletions "\$(cdk_diff_text)" "\$ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS"' "$DEPLOY_SH" \
   && ! grep -q 'check_mode_parameter_deletions.*ALLOW_DELETIONS' "$DEPLOY_SH"; then
   pass "the gate takes --allow-unsnapshotted-mode-parameters, never --allow-deletions"
 else
@@ -3474,6 +3474,176 @@ if [ -n "$bs_dry_line" ] && [ "$bs_call_line" -lt "$bs_dry_line" ]; then
   pass "the check precedes the --dry-run exit, so a dry run runs it too"
 else
   fail "bootstrap check is not before the dry-run exit: call=$bs_call_line dry=$bs_dry_line"
+fi
+
+########################################
+# CIT-635: a large cdk diff must stay out of the environment.
+# deploy.sh used to `export CDK_DIFF_OUTPUT`. Linux caps one environment string
+# at 128 KB (MAX_ARG_STRLEN), so a ~700 KB real diff made every later external
+# command fail with E2BIG ("Argument list too long"), before the deletion and
+# replacement gates ran. The fake `npx cdk diff` below prints more than 300 KB.
+########################################
+section "large diff (CIT-635): the diff stays out of the environment and every gate still reads it"
+reset_fakes
+mkdir -p "$TMP_DIR/backend"
+BIGENV_DIFF_FILE="$TMP_DIR/bigenv-diff.txt"
+{
+  printf 'Stack citadel-governance-test\n'
+  printf 'Resources\n'
+  printf '[-] AWS::SSM::Parameter GovernanceEnforceParam destroy\n'
+  printf ' └─ Name: /citadel/governance/enforce/test\n'
+  printf '[-] AWS::S3::Bucket OtherGoneBucket destroy\n'
+  printf '[~] AWS::RDS::DBInstance ReplacedDb replace\n'
+  printf ' └─ [~] DBInstanceIdentifier (requires replacement)\n'
+} > "$BIGENV_DIFF_FILE"
+bigenv_i=0
+bigenv_bytes=0
+while [ "$bigenv_bytes" -lt 307200 ]; do
+  bigenv_block="[~] AWS::Lambda::Function BigFn${bigenv_i} BigFn${bigenv_i}ABCDEF
+ └─ [~] Code
+     └─ [~] .S3Key:
+         ├─ [-] 02ad290bbad20c98533eca320b22aa9905aa479f067a0be3b0eb98a5ff39675f.zip
+         └─ [+] 3d75b07052b2d0183a7437a38be7dea763082f4b5a27ea8490cd6c9584a478ae.zip"
+  printf '%s\n' "$bigenv_block" >> "$BIGENV_DIFF_FILE"
+  bigenv_bytes=$((bigenv_bytes + ${#bigenv_block} + 1))
+  bigenv_i=$((bigenv_i + 1))
+done
+BIGENV_SIZE=$(wc -c < "$BIGENV_DIFF_FILE")
+cat > "$FAKE_BIN/npx" <<FAKE_NPX_EOF
+#!/bin/bash
+if [ "\$1" = "cdk" ] && [ "\$2" = "diff" ]; then
+  cat "$BIGENV_DIFF_FILE"
+  exit 0
+fi
+exit 0
+FAKE_NPX_EOF
+chmod +x "$FAKE_BIN/npx"
+
+# Runs "$@" (a bash snippet) in a subshell after cdk_diff captured the large
+# diff. The snippet may call deploy.sh's functions; it prints its own result.
+bigenv_run() {
+  (
+    cd "$TMP_DIR" || exit 1
+    export PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" TMPDIR="$TMP_DIR"
+    set +e
+    cdk_diff >/dev/null 2>&1
+    eval "$1"
+  )
+}
+
+if [ "$BIGENV_SIZE" -gt 300000 ]; then
+  pass "fixture diff is ${BIGENV_SIZE} bytes (> 300 KB, above the 128 KB single-string limit)"
+else
+  fail "fixture diff too small to prove anything: ${BIGENV_SIZE} bytes"
+fi
+
+# (a) after cdk_diff, external commands still run.
+set +e
+bigenv_a=$(bigenv_run '
+  /usr/bin/env true >/dev/null 2>&1; echo "env_rc=$?"
+  echo probe | /usr/bin/tee /dev/null >/dev/null 2>&1; echo "tee_rc=${PIPESTATUS[1]}"
+  echo probe | grep -q probe >/dev/null 2>&1; echo "grep_rc=$?"')
+set -e 2>/dev/null || true
+if echo "$bigenv_a" | grep -qx 'env_rc=0' && echo "$bigenv_a" | grep -qx 'tee_rc=0' && echo "$bigenv_a" | grep -qx 'grep_rc=0'; then
+  pass "after cdk_diff on a ${BIGENV_SIZE}-byte diff, /usr/bin/env, tee and grep all succeed"
+else
+  fail "an external command failed after cdk_diff (E2BIG?): $(echo "$bigenv_a" | tr '\n' ' ')"
+fi
+
+# (b) deletion_gate refuses without --allow-deletions, passes with it.
+set +e
+bigenv_b1=$(bigenv_run 'deletion_gate "$(cdk_diff_text)" false true 2>&1; echo "rc=$?"')
+bigenv_b2=$(bigenv_run 'deletion_gate "$(cdk_diff_text)" true true 2>&1; echo "rc=$?"')
+set -e 2>/dev/null || true
+bigenv_b1p=$(echo "$bigenv_b1" | strip_ansi)
+bigenv_b2p=$(echo "$bigenv_b2" | strip_ansi)
+if echo "$bigenv_b1p" | grep -qx 'rc=1' \
+  && echo "$bigenv_b1p" | grep -q 'DELETE → AWS::SSM::Parameter GovernanceEnforceParam' \
+  && echo "$bigenv_b1p" | grep -q 'DELETE → AWS::S3::Bucket OtherGoneBucket'; then
+  pass "deletion_gate refuses the large diff without --allow-deletions and names both deleted resources"
+else
+  fail "deletion_gate (no flag) wrong on the large diff: $bigenv_b1p"
+fi
+if echo "$bigenv_b2p" | grep -qx 'rc=0' && echo "$bigenv_b2p" | grep -q -- '--allow-deletions supplied'; then
+  pass "deletion_gate passes the large diff with --allow-deletions"
+else
+  fail "deletion_gate (--allow-deletions) wrong on the large diff: $bigenv_b2p"
+fi
+
+# (c) replacement_gate detects the replacement.
+set +e
+bigenv_c=$(bigenv_run 'replacement_gate "$(cdk_diff_text)" false 2>&1; echo "rc=$?"')
+set -e 2>/dev/null || true
+bigenv_cp=$(echo "$bigenv_c" | strip_ansi)
+if echo "$bigenv_cp" | grep -qx 'rc=1' && echo "$bigenv_cp" | grep -q 'REPLACE → .*ReplacedDb'; then
+  pass "replacement_gate detects the replacement in the large diff"
+else
+  fail "replacement_gate missed the replacement in the large diff: $bigenv_cp"
+fi
+
+# (d) check_mode_parameter_deletions fires on snapshot status error, not on present.
+set +e
+bigenv_d_err=$(bigenv_run '
+  MODE_PARAM_NAMES=("/citadel/governance/enforce/test"); MODE_PARAM_IDS=("GovernanceEnforceParam")
+  MODE_PARAM_STATUS=("error"); MODE_PARAM_VALUES=(""); MODE_PARAM_MESSAGES=("AccessDenied")
+  check_mode_parameter_deletions "$(cdk_diff_text)" false 2>&1; echo "rc=$?"')
+bigenv_d_ok=$(bigenv_run '
+  MODE_PARAM_NAMES=("/citadel/governance/enforce/test"); MODE_PARAM_IDS=("GovernanceEnforceParam")
+  MODE_PARAM_STATUS=("present"); MODE_PARAM_VALUES=("strict"); MODE_PARAM_MESSAGES=("")
+  check_mode_parameter_deletions "$(cdk_diff_text)" false 2>&1; echo "rc=$?"')
+set -e 2>/dev/null || true
+bigenv_dep=$(echo "$bigenv_d_err" | strip_ansi)
+bigenv_dop=$(echo "$bigenv_d_ok" | strip_ansi)
+if echo "$bigenv_dep" | grep -qx 'rc=1' && echo "$bigenv_dep" | grep -q 'Mode parameter gate: this deploy DELETES /citadel/governance/enforce/test'; then
+  pass "check_mode_parameter_deletions refuses the large diff when the snapshot status is error"
+else
+  fail "mode parameter gate did not fire on the large diff with status error: $bigenv_dep"
+fi
+if echo "$bigenv_dop" | grep -qx 'rc=0'; then
+  pass "check_mode_parameter_deletions passes the large diff when the snapshot status is present"
+else
+  fail "mode parameter gate fired although the snapshot was present or did not run: $bigenv_dop"
+fi
+
+# (e) structural: nothing that can hold the diff is exported.
+bigenv_export_re='^[[:space:]]*(export|declare[[:space:]]+-[a-zA-Z]*x|typeset[[:space:]]+-[a-zA-Z]*x)[[:space:]]'
+if ! grep -qE "${bigenv_export_re}.*CDK_DIFF_OUTPUT" "$DEPLOY_SH"; then
+  pass "deploy.sh does not export CDK_DIFF_OUTPUT"
+else
+  fail "deploy.sh still exports CDK_DIFF_OUTPUT"
+fi
+if ! grep -iE "${bigenv_export_re}.*diff" "$DEPLOY_SH" | grep -q .; then
+  pass "no export/declare -x line in deploy.sh names a diff variable"
+else
+  fail "deploy.sh exports a variable whose name mentions the diff: $(grep -inE "${bigenv_export_re}.*diff" "$DEPLOY_SH" | head -3)"
+fi
+set +e
+bigenv_e=$(bigenv_run '
+  echo "exported_diff_vars=$(export -p | grep -ci "CDK_DIFF")"
+  echo "exported_bytes=$(export -p | wc -c)"')
+set -e 2>/dev/null || true
+bigenv_e_vars=$(echo "$bigenv_e" | sed -n 's/^exported_diff_vars=//p')
+bigenv_e_bytes=$(echo "$bigenv_e" | sed -n 's/^exported_bytes=//p')
+if [ "$bigenv_e_vars" = "0" ] && [ -n "$bigenv_e_bytes" ] && [ "$bigenv_e_bytes" -lt 100000 ]; then
+  pass "at run time no CDK_DIFF* variable is exported and the exported environment is ${bigenv_e_bytes} bytes"
+else
+  fail "after cdk_diff the environment carries the diff: vars=$bigenv_e_vars bytes=$bigenv_e_bytes"
+fi
+
+# (f) the temp file exists after cdk_diff and is removed by the EXIT trap.
+BIGENV_PATH_FILE="$TMP_DIR/bigenv-path"
+rm -f "$BIGENV_PATH_FILE"
+set +e
+bigenv_f=$(bigenv_run '
+  trap cleanup EXIT
+  printf "%s" "${CDK_DIFF_FILE:-}" > "'"$BIGENV_PATH_FILE"'"
+  if [ -n "${CDK_DIFF_FILE:-}" ] && [ -s "$CDK_DIFF_FILE" ]; then echo "during=exists"; else echo "during=missing"; fi')
+set -e 2>/dev/null || true
+bigenv_path=$(cat "$BIGENV_PATH_FILE" 2>/dev/null || true)
+if echo "$bigenv_f" | grep -qx 'during=exists' && [ -n "$bigenv_path" ] && [ ! -e "$bigenv_path" ]; then
+  pass "the captured diff file exists while the run lives and is removed by the EXIT trap ($bigenv_path)"
+else
+  fail "diff temp file lifecycle wrong: $bigenv_f path='$bigenv_path' still_exists=$([ -n "$bigenv_path" ] && [ -e "$bigenv_path" ] && echo yes || echo no)"
 fi
 
 # Summary
