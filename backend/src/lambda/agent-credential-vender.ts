@@ -60,6 +60,8 @@ interface VendCredentialsResult {
     sessionToken: string;
   } | null;
   error?: string;
+  /** Present and true only when a retry may succeed (transient catalog read error). */
+  retryable?: boolean;
 }
 
 /**
@@ -74,57 +76,95 @@ function modelKeyFromId(id: string): string {
 }
 
 /**
- * Looks up model catalog entries and computes the full set of IAM resource
- * ARNs (foundation-model + inference-profile) for the declared models.
- * Falls back to foundation-model-only ARNs when the catalog is unavailable.
+ * Strict Bedrock model-id pattern: starts alphanumeric, then letters, digits,
+ * `.`, `_`, `:` and `-`. No `*`, `?`, `/` or whitespace. An ARN is rejected
+ * separately (it would otherwise satisfy the character class).
+ */
+const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+function isValidModelId(modelId: unknown): modelId is string {
+  return (
+    typeof modelId === "string" &&
+    MODEL_ID_PATTERN.test(modelId) &&
+    !modelId.toLowerCase().startsWith("arn:")
+  );
+}
+
+/** A vend refusal that the worker should not retry (bad input, disabled model). */
+class ModelVendRefusal extends Error {
+  readonly retryable: boolean;
+  constructor(message: string, retryable = false) {
+    super(message);
+    this.retryable = retryable;
+  }
+}
+
+/**
+ * Resolves every declared model against the model catalog and returns the
+ * IAM resource ARNs (foundation-model + inference-profile), built from the
+ * catalog entry only. Fails closed (CIT-626): an invalid id, an unset
+ * MODEL_CATALOG_TABLE, a missing or non-`enabled` entry, or a catalog read
+ * error all refuse the vend. Only a read error is marked retryable.
  */
 async function resolveModelResources(
-  models: string[],
+  models: unknown[],
   accountId: string,
   region: string,
 ): Promise<string[]> {
-  const catalogTable = getModelCatalogTable();
-  if (!catalogTable) {
-    console.warn(
-      "MODEL_CATALOG_TABLE not set — falling back to foundation-model ARNs only",
-    );
-    return [];
+  for (const modelId of models) {
+    if (!isValidModelId(modelId)) {
+      throw new ModelVendRefusal(
+        `Vend refused: invalid model id ${JSON.stringify(modelId)} (wildcards, ARNs and malformed ids are not allowed).`,
+      );
+    }
   }
 
-  const allArns: string[] = [];
-  for (const modelId of models) {
+  const catalogTable = getModelCatalogTable();
+  if (!catalogTable) {
+    throw new ModelVendRefusal(
+      "Vend refused: MODEL_CATALOG_TABLE is not configured, so declared models cannot be verified.",
+    );
+  }
+
+  const allArns = new Set<string>();
+  for (const modelId of models as string[]) {
+    let item: Record<string, unknown> | undefined;
     try {
-      const modelKey = modelKeyFromId(modelId);
       const result = await dynamodb.send(
         new GetCommand({
           TableName: catalogTable,
-          Key: { modelKey },
+          Key: { modelKey: modelKeyFromId(modelId) },
         }),
       );
-
-      if (result.Item?.regionProfiles) {
-        const regionProfiles = result.Item.regionProfiles as Record<
-          string,
-          string
-        >;
-        const resources = computeModelResources(
-          modelId,
-          regionProfiles,
-          accountId,
-          region,
-        );
-        allArns.push(...resources.allResourceArns);
-      }
-      // If no catalog entry, fall through — computeAgentPolicies will
-      // use the foundation-model ARN from the models array.
+      item = result.Item as Record<string, unknown> | undefined;
     } catch (err) {
-      console.warn(
-        `Failed to look up model catalog for ${modelId}: ${String(err)}`,
+      console.error(`Failed to read model catalog for ${modelId}`, err);
+      throw new ModelVendRefusal(
+        "Vend refused: the model catalog could not be read; retry.",
+        true,
       );
-      // Graceful degradation: proceed without inference-profile ARNs
     }
+
+    // modelKeyFromId is lossy, so require the entry to be for exactly this id.
+    if (!item || item.status !== "enabled" || item.baseModelId !== modelId) {
+      throw new ModelVendRefusal(
+        `Vend refused: MODEL_NOT_ENABLED for '${modelId}' (missing from the model catalog or not enabled).`,
+      );
+    }
+
+    const regionProfiles =
+      item.regionProfiles && typeof item.regionProfiles === "object"
+        ? (item.regionProfiles as Record<string, string>)
+        : {};
+    const resources = computeModelResources(
+      modelId,
+      regionProfiles,
+      accountId,
+      region,
+    );
+    for (const arn of resources.allResourceArns) allArns.add(arn);
   }
-  return allArns;
+  return [...allArns];
 }
 
 /** Thrown internally to short-circuit to the fail-closed error response. */
@@ -258,25 +298,19 @@ export async function handler(
 
     const { accountId, region } = await policyManager.getAccountContext();
 
-    // Resolve inference-profile ARNs from the model catalog before
-    // computing the IAM policies. Gracefully degrades to
-    // foundation-model-only ARNs when the catalog is unavailable.
-    let modelResources: string[] | undefined;
-    if (requiredPermissions.models && requiredPermissions.models.length > 0) {
-      const resolved = await resolveModelResources(
-        requiredPermissions.models,
+    // CIT-626: caller-supplied modelResources are never trusted. Copy the
+    // declared permissions, drop modelResources, and rebuild the Bedrock
+    // resources from the enabled model catalog only (fail closed).
+    const { modelResources: _ignoredModelResources, ...declared } =
+      requiredPermissions;
+    const policiesPermissions: AgentPermissions = { ...declared };
+    if (declared.models && declared.models.length > 0) {
+      policiesPermissions.modelResources = await resolveModelResources(
+        declared.models,
         accountId,
         region,
       );
-      if (resolved.length > 0) {
-        modelResources = resolved;
-      }
     }
-
-    const policiesPermissions: AgentPermissions = {
-      ...requiredPermissions,
-      ...(modelResources ? { modelResources } : {}),
-    };
 
     const policies = computeAgentPolicies(
       agentId,
@@ -317,6 +351,18 @@ export async function handler(
       },
     };
   } catch (error: unknown) {
+    if (error instanceof ModelVendRefusal) {
+      console.error("Failed to vend agent credentials: model refusal", {
+        agentId,
+        org,
+        error: error.message,
+      });
+      return {
+        credentials: null,
+        error: error.message,
+        ...(error.retryable ? { retryable: true } : {}),
+      };
+    }
     console.error("Failed to vend agent credentials:", {
       agentId,
       org,

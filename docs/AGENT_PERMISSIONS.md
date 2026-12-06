@@ -70,7 +70,7 @@ When an agent is created (via the Fabricator or manually), its config in DynamoD
 
 | Field | Type | Effect |
 |-------|------|--------|
-| `models` | `string[]` | Grants `bedrock:InvokeModel` scoped to those specific foundation model ARNs |
+| `models` | `string[]` | Grants `bedrock:InvokeModel` scoped to the ARNs of those models, built from the model catalog. Each id must be an `enabled` catalog model (see below) |
 | `dataStores` | `string[]` | Grants `sts:AssumeRole` on the datastore's scoped role (`citadel-ds-{id}`) |
 | `integrations` | `string[]` | Grants `sts:AssumeRole` on the integration's scoped role (`citadel-int-{id}`) |
 
@@ -87,10 +87,11 @@ When the Python worker wrapper processes a task from SQS, it:
 
 The TypeScript credential vender Lambda (`backend/src/lambda/agent-credential-vender.ts`):
 
-1. Calls `computeAgentPolicies()` to convert the declared permissions into IAM `PolicyStatement` arrays
-2. Calls `PolicyManager.ensureRole(agentId, policies, accountId, 'agent')` to create or update an IAM role named `citadel-agent-{agentId}` with an inline policy containing exactly those statements. A new role is created with the agent permissions boundary (see [Permissions boundary](#permissions-boundary))
-3. Calls `PolicyManager.assumeScopedRole(agentId, accountId, 'agent')` to get temporary STS credentials for that role
-4. Returns the credentials to the worker wrapper
+1. Resolves every declared model against the model catalog. Each id must match a strict pattern (no `*`, `?`, `/` or ARN), and its catalog row must exist, name the same base model, and be `enabled`. Bedrock resource ARNs are built from the catalog row only; a `modelResources` list in the request is discarded. An invalid id, a missing or non-`enabled` row (`MODEL_NOT_ENABLED`), an unset `MODEL_CATALOG_TABLE`, or a catalog read error refuses the vend with `{credentials: null, error}`; only the read error carries `retryable: true`. See [MODEL_SELECTION.md](MODEL_SELECTION.md#per-agent-and-per-slot-scope)
+2. Calls `computeAgentPolicies()` to convert the declared permissions into IAM `PolicyStatement` arrays. It refuses any model entry that contains a wildcard
+3. Calls `PolicyManager.ensureRole(agentId, policies, accountId, 'agent')` to create or update an IAM role named `citadel-agent-{agentId}` with an inline policy containing exactly those statements. A new role is created with the agent permissions boundary (see [Permissions boundary](#permissions-boundary))
+4. Calls `PolicyManager.assumeScopedRole(agentId, accountId, 'agent')` to get temporary STS credentials for that role
+5. Returns the credentials to the worker wrapper
 
 ### 4. Agent code runs in an isolated subprocess
 

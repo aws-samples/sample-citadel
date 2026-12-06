@@ -66,6 +66,7 @@ jest.mock("@aws-sdk/lib-dynamodb", () => {
 process.env.AGENT_CONFIG_TABLE = "agent-config-table";
 process.env.DATASTORES_TABLE = "datastores-table";
 process.env.INTEGRATIONS_TABLE = "integrations-table";
+process.env.MODEL_CATALOG_TABLE = "model-catalog-table";
 
 import { handler } from "../agent-credential-vender";
 
@@ -86,6 +87,16 @@ function mockDynamoResolvers(opts: {
     if (tableName === "agent-config-table") {
       return Promise.resolve({
         Item: opts.agent === undefined ? AGENT_ORG_A : opts.agent,
+      });
+    }
+    if (tableName === "model-catalog-table") {
+      return Promise.resolve({
+        Item: {
+          modelKey: "anthropic-claude-sonnet-4-20250514",
+          baseModelId: "anthropic.claude-sonnet-4-20250514",
+          status: "enabled",
+          regionProfiles: {},
+        },
       });
     }
     if (tableName === "datastores-table") {
