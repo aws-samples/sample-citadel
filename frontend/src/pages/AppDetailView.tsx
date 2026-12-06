@@ -1025,8 +1025,21 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
     }
   };
 
+  // A PUBLISHED app serves its workflow set, so the backend refuses bind and
+  // unbind until the app is unpublished (PublishedAppBindingError).
+  const appPublished = app?.status === 'PUBLISHED';
+  const frozenHint = 'Unpublish the app first: a published app serves its workflows';
+  const frozenBindingMessage = (err: unknown, fallback: string): string => {
+    const raw = err instanceof Error ? err.message : fallback;
+    if (/is PUBLISHED: unpublish the app before changing its workflows/.test(raw)) {
+      console.warn('Workflow binding refused for published app:', raw);
+      return frozenHint;
+    }
+    return raw;
+  };
+
   const handleBindWorkflow = async (workflowId: string) => {
-    if (!app) return;
+    if (!app || appPublished) return;
     try {
       setBindingWorkflow(workflowId);
       await appApiService.bindWorkflowToApp(app.appId, workflowId);
@@ -1034,22 +1047,20 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
       await loadApp();
     } catch (err: unknown) {
       if (offerRetryOnConflict(err, () => handleBindWorkflow(workflowId))) return;
-      const message = err instanceof Error ? err.message : 'Failed to bind workflow';
-      setError(message);
+      setError(frozenBindingMessage(err, 'Failed to bind workflow'));
     } finally {
       setBindingWorkflow(null);
     }
   };
 
   const handleUnbindWorkflow = async (workflowId: string) => {
-    if (!app) return;
+    if (!app || appPublished) return;
     try {
       await appApiService.unbindWorkflowFromApp(app.appId, workflowId);
       await loadApp();
     } catch (err: unknown) {
       if (offerRetryOnConflict(err, () => handleUnbindWorkflow(workflowId))) return;
-      const message = err instanceof Error ? err.message : 'Failed to unbind workflow';
-      setError(message);
+      setError(frozenBindingMessage(err, 'Failed to unbind workflow'));
     }
   };
 
@@ -1402,6 +1413,8 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             variant="outline"
             size="sm"
             className="gap-1 text-xs"
+            disabled={appPublished}
+            title={appPublished ? frozenHint : undefined}
             onClick={() => {
               loadUnboundWorkflows();
               setBindWorkflowDialogOpen(true);
@@ -1410,6 +1423,11 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             <Plus className="size-3" /> Bind Workflow
           </Button>
         </div>
+        {appPublished && (
+          <p className="text-xs text-muted-foreground" data-testid="workflows-frozen-hint">
+            {frozenHint}
+          </p>
+        )}
 
         {workflows.length === 0 ? (
           <div className="text-center py-12">
@@ -1419,6 +1437,8 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               variant="outline"
               size="sm"
               className="gap-1 text-xs"
+              disabled={appPublished}
+              title={appPublished ? frozenHint : undefined}
               onClick={() => {
                 loadUnboundWorkflows();
                 setBindWorkflowDialogOpen(true);
@@ -1550,6 +1570,9 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                       variant="ghost"
                       size="sm"
                       className="text-xs text-destructive hover:text-destructive h-7 px-2"
+                      aria-label={`Unbind ${wf.name}`}
+                      disabled={appPublished}
+                      title={appPublished ? frozenHint : undefined}
                       onClick={() => handleUnbindWorkflow(wf.workflowId)}
                     >
                       <Trash2 className="size-3 mr-1" /> Unbind
@@ -2851,7 +2874,8 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                           size="sm"
                           className="text-xs bg-primary hover:bg-primary text-foreground h-7 px-3 flex-shrink-0"
                           onClick={() => handleBindWorkflow(wf.workflowId)}
-                          disabled={bindingWorkflow === wf.workflowId || boundElsewhere}
+                          disabled={bindingWorkflow === wf.workflowId || boundElsewhere || appPublished}
+                          title={appPublished ? frozenHint : undefined}
                         >
                           {bindingWorkflow === wf.workflowId ? (
                             <Loader2 className="size-3 animate-spin" />
