@@ -9,11 +9,15 @@
  *   a. invoke the export function (unless --no-invoke), read pending.arn from
  *      the SSM state parameter
  *   b. poll DynamoDB DescribeExport until COMPLETED, FAILED or the timeout
- *   c. list the export's objects (manifest-summary.json, manifest-files.json,
- *      at least one data object) and parse manifest-summary.json
- *   d. HeadObject one data object: SSE-KMS with the export key; GetObject and
- *      gunzip one line to prove kms:Decrypt works
- *   e. GetObjectLockConfiguration on the bucket, GetObjectRetention on the
+ *   c. list the export's objects (manifest-summary.json, manifest-files.json),
+ *      take the data object keys from manifest-files.json (dataFileS3Key; a
+ *      FULL export keeps them under <exportId>/data/, an INCREMENTAL export in
+ *      the shared AWSDynamoDB/data/ folder), HeadObject every one, and parse
+ *      manifest-summary.json. An export of 0 items may list no data file, and
+ *      its data files are empty gzip streams.
+ *   d. SSE-KMS with the export key on every data object; GetObject one data
+ *      object and gunzip its first line to prove kms:Decrypt works
+ *   e. GetObjectLockConfiguration on the bucket, GetObjectRetention on that
  *      data object
  *   f. print a JSON report and exit non-zero unless every check passed
  *
@@ -60,6 +64,51 @@ const POLL_INTERVAL_MS = 15_000;
 /** Enough of a data object to hold its first line. */
 const DECRYPT_PROBE_RANGE = "bytes=0-65535";
 const MAX_LISTED_KEYS = 5000;
+
+/** S3 access for helpers.inspectExportObjects. */
+function s3Io(s3, bucket) {
+  return {
+    async listKeys(prefix) {
+      const keys = [];
+      let token;
+      do {
+        const page = await s3.send(
+          new ListObjectsV2Command({
+            Bucket: bucket,
+            Prefix: prefix,
+            ContinuationToken: token,
+          }),
+        );
+        for (const o of page.Contents ?? []) keys.push(o.Key);
+        token = page.IsTruncated ? page.NextContinuationToken : undefined;
+      } while (token && keys.length < MAX_LISTED_KEYS);
+      return keys;
+    },
+    async getText(key) {
+      const res = await s3.send(
+        new GetObjectCommand({ Bucket: bucket, Key: key }),
+      );
+      return res.Body.transformToString();
+    },
+    /** The HeadObject response, or null when the object does not exist. */
+    async head(key) {
+      try {
+        return await s3.send(
+          new HeadObjectCommand({ Bucket: bucket, Key: key }),
+        );
+      } catch (err) {
+        if (
+          err?.name === "NotFound" ||
+          err?.name === "NoSuchKey" ||
+          err?.$metadata?.httpStatusCode === 404
+        ) {
+          return null;
+        }
+        throw err;
+      }
+    },
+  };
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const errText = (err) => `${err?.name ?? "Error"}: ${err?.message ?? err}`;
@@ -257,34 +306,17 @@ async function main(argv) {
   const bucket = out.LedgerExportBucketName;
   const exportId = helpers.exportIdFromArn(pending.arn);
   const prefix = helpers.exportObjectPrefix(description.S3Prefix, exportId);
-  const listing = await step("objects", async () => {
-    const keys = [];
-    let token;
-    do {
-      const page = await s3.send(
-        new ListObjectsV2Command({
-          Bucket: bucket,
-          Prefix: prefix,
-          ContinuationToken: token,
-        }),
-      );
-      for (const o of page.Contents ?? []) keys.push(o.Key);
-      token = page.IsTruncated ? page.NextContinuationToken : undefined;
-    } while (token && keys.length < MAX_LISTED_KEYS);
-    const found = helpers.classifyListing(keys, prefix);
-    const problems = [];
-    if (!found.summaryKey) problems.push("manifest-summary.json");
-    if (!found.filesKey) problems.push("manifest-files.json");
-    if (found.dataKeys.length === 0) problems.push("a data object under data/");
-    if (problems.length > 0) {
-      return { status: "fail", detail: `s3://${bucket}/${prefix} lacks ${problems.join(", ")}` };
-    }
-    return {
-      status: "pass",
-      detail: `manifest-summary.json, manifest-files.json and ${found.dataKeys.length} data object(s) under s3://${bucket}/${prefix}`,
-      value: found,
-    };
-  });
+  const listing = await step("objects", () =>
+    helpers.inspectExportObjects({
+      io: s3Io(s3, bucket),
+      bucket,
+      prefix,
+      exportType: description.ExportType ?? pending.type ?? null,
+      itemCount: Number.isInteger(description.ItemCount)
+        ? description.ItemCount
+        : null,
+    }),
+  );
   if (!listing.ok) return finish();
   const found = listing.value;
 
@@ -308,23 +340,37 @@ async function main(argv) {
     };
   });
 
-  // d. encryption and decryptability of one data object.
-  const dataKey = found.dataKeys[0];
-  const head = await step("sse-kms", async () => {
-    const res = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: dataKey }));
-    const checked = helpers.checkSse(res, out.LedgerExportKeyArn);
-    return { ...checked, value: res };
-  });
+  // d. encryption of every data object, decryptability of one. An export of
+  // 0 items may list no data file; then there is nothing to read.
+  const probe = helpers.pickProbeFile(found.files);
+  await step("sse-kms", async () =>
+    helpers.checkSseAll(found.files, out.LedgerExportKeyArn),
+  );
 
-  await step("kms-decrypt", async () => {
-    const res = await s3.send(
-      new GetObjectCommand({ Bucket: bucket, Key: dataKey, Range: DECRYPT_PROBE_RANGE }),
+  if (probe) {
+    await step("kms-decrypt", async () => {
+      let bytes;
+      try {
+        const res = await s3.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: probe.key,
+            Range: DECRYPT_PROBE_RANGE,
+          }),
+        );
+        bytes = Buffer.from(await res.Body.transformToByteArray());
+      } catch (err) {
+        return { status: "fail", detail: `${probe.key}: ${errText(err)}` };
+      }
+      return helpers.checkDecryptProbe(probe, bytes);
+    });
+  } else {
+    add(
+      "kms-decrypt",
+      "pass",
+      "the export lists no data file (0 items), so there is no object to decrypt",
     );
-    const bytes = await res.Body.transformToByteArray();
-    const line = helpers.firstExportLine(Buffer.from(bytes));
-    if (!line.ok) return { status: "fail", detail: `${dataKey}: ${line.reason}` };
-    return { status: "pass", detail: `read and gunzipped the first line of ${dataKey}` };
-  });
+  }
 
   // e. Object Lock: bucket default, then the object itself.
   const lock = await step("object-lock-configuration", async () => {
@@ -338,13 +384,19 @@ async function main(argv) {
     };
   });
 
-  if (lock.ok) {
+  if (lock.ok && !probe) {
+    add(
+      "object-retention",
+      "pass",
+      "the export lists no data file (0 items), so there is no object to check",
+    );
+  } else if (lock.ok) {
     await step("object-retention", async () => {
       const res = await s3.send(
-        new GetObjectRetentionCommand({ Bucket: bucket, Key: dataKey }),
+        new GetObjectRetentionCommand({ Bucket: bucket, Key: probe.key }),
       );
       const reference = helpers.retentionReference(
-        head.value?.LastModified,
+        probe.head?.LastModified,
         new Date(),
       );
       return helpers.checkRetention(res.Retention, lock.value.days, reference);

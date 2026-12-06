@@ -14,18 +14,23 @@ const {
   buildReport,
   checkItemCount,
   checkRetention,
+  checkDecryptProbe,
   checkSse,
+  checkSseAll,
   classifyListing,
   exitCodeFor,
   exportIdFromArn,
   exportObjectPrefix,
   firstExportLine,
   incrementalTooYoung,
+  inspectExportObjects,
   kindFromType,
   parseArgs,
   parseLockConfiguration,
+  parseManifestFiles,
   parseManifestSummary,
   parseState,
+  pickProbeFile,
   resolveOutputs,
   retentionReference,
 } = require("../verify-ledger-export-helpers.js");
@@ -211,35 +216,72 @@ describe("export ids and listings", () => {
   });
 
   const prefix = "ledger/dev/full/AWSDynamoDB/id1/";
-  it("finds both manifests and the data objects", () => {
+  it("finds both manifests and ignores every other key", () => {
     expect(
       classifyListing(
         [
+          `${prefix}_started`,
           `${prefix}manifest-summary.json`,
           `${prefix}manifest-files.json`,
           `${prefix}manifest-summary.md5`,
           `${prefix}data/a.json.gz`,
-          `${prefix}data/b.json.gz`,
-          `${prefix}data/`,
-          "ledger/dev/full/AWSDynamoDB/id2/data/other.json.gz",
+          "ledger/dev/full/AWSDynamoDB/id2/manifest-summary.json",
         ],
         prefix,
       ),
     ).toEqual({
       summaryKey: `${prefix}manifest-summary.json`,
       filesKey: `${prefix}manifest-files.json`,
-      dataKeys: [`${prefix}data/a.json.gz`, `${prefix}data/b.json.gz`],
     });
   });
 
   it("reports what is missing", () => {
     expect(classifyListing([`${prefix}manifest-summary.json`], prefix)).toEqual(
-      {
-        summaryKey: `${prefix}manifest-summary.json`,
-        filesKey: null,
-        dataKeys: [],
-      },
+      { summaryKey: `${prefix}manifest-summary.json`, filesKey: null },
     );
+  });
+});
+
+describe("parseManifestFiles", () => {
+  const entry = (key: string, itemCount: number) =>
+    JSON.stringify({
+      itemCount,
+      md5Checksum: "AAAAAAAAAAAAAAAAAAAAAA==",
+      etag: "00000000000000000000000000000000-1",
+      dataFileS3Key: key,
+    });
+
+  it("reads one data file per JSON line, keeping its key and item count", () => {
+    expect(
+      parseManifestFiles(
+        `${entry("p/data/a.json.gz", 7)}\n${entry("p/data/b.json.gz", 0)}\n`,
+      ),
+    ).toEqual({
+      ok: true,
+      files: [
+        { key: "p/data/a.json.gz", itemCount: 7 },
+        { key: "p/data/b.json.gz", itemCount: 0 },
+      ],
+    });
+  });
+
+  it("accepts a manifest that lists no data file", () => {
+    expect(parseManifestFiles("")).toEqual({ ok: true, files: [] });
+    expect(parseManifestFiles("\n\n")).toEqual({ ok: true, files: [] });
+  });
+
+  it("fails on a line that is not JSON, naming the line", () => {
+    const result = parseManifestFiles(
+      `${entry("p/data/a.json.gz", 1)}\nnope\n`,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/line 2/);
+  });
+
+  it("fails on a line without a dataFileS3Key", () => {
+    const result = parseManifestFiles('{"itemCount":1}\n');
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/dataFileS3Key/);
   });
 });
 
@@ -504,12 +546,285 @@ describe("firstExportLine", () => {
     expect(result.reason).toMatch(/gzip/);
   });
 
-  it("fails on an empty object and on non-JSON lines", () => {
-    expect(firstExportLine(zlib.gzipSync("")).reason).toMatch(/empty/);
+  it("accepts an empty gzip stream, which DynamoDB writes for a zero-item file", () => {
+    expect(zlib.gzipSync("").length).toBe(20);
+    expect(firstExportLine(zlib.gzipSync(""))).toEqual({
+      ok: true,
+      empty: true,
+      line: null,
+    });
+  });
+
+  it("fails on a zero-byte object, which is not a gzip stream", () => {
+    const result = firstExportLine(Buffer.alloc(0));
+    expect(result.ok).toBe(false);
+    expect(result.reason).toMatch(/no bytes/);
+  });
+
+  it("fails on non-JSON lines and on lines without an item", () => {
     expect(firstExportLine(zlib.gzipSync("nope\n")).reason).toMatch(
       /not valid JSON/,
     );
     expect(firstExportLine(zlib.gzipSync('{"x":1}\n')).reason).toMatch(/Item/);
+  });
+});
+
+const BUCKET = "citadel-ledger-export-dev-111111111111-us-west-2";
+const KMS_HEAD = { ServerSideEncryption: "aws:kms", SSEKMSKeyId: KEY_ARN };
+const manifestLine = (key: string, itemCount: number) =>
+  JSON.stringify({
+    itemCount,
+    md5Checksum: "AAAAAAAAAAAAAAAAAAAAAA==",
+    etag: "00000000000000000000000000000000-1",
+    dataFileS3Key: key,
+  });
+
+/** An in-memory bucket behind the I/O the object check takes. */
+function fakeIo(objects: Record<string, string>) {
+  return {
+    listKeys: async (prefix: string) =>
+      Object.keys(objects).filter((k) => k.startsWith(prefix)),
+    getText: async (key: string) => {
+      if (!(key in objects)) throw new Error(`NoSuchKey: ${key}`);
+      return objects[key];
+    },
+    head: async (key: string) => (key in objects ? KMS_HEAD : null),
+  };
+}
+
+describe("inspectExportObjects", () => {
+  // FULL layout: data sits under <exportId>/data/.
+  const fullPrefix = "ledger/dev/full/AWSDynamoDB/id1/";
+  const fullA = `${fullPrefix}data/a.json.gz`;
+  const fullB = `${fullPrefix}data/b.json.gz`;
+  const fullBucket = {
+    [`${fullPrefix}manifest-summary.json`]: "{}",
+    [`${fullPrefix}manifest-files.json`]: `${manifestLine(fullA, 7)}\n${manifestLine(fullB, 4)}\n`,
+    [fullA]: "gz",
+    [fullB]: "gz",
+  };
+
+  // INCREMENTAL layout: only manifests under <exportId>/, data in the shared
+  // AWSDynamoDB/data/ folder (AWS DynamoDB "table export output format").
+  const incPrefix = "ledger/dev/incremental/AWSDynamoDB/id2/";
+  const incA = "ledger/dev/incremental/AWSDynamoDB/data/x.json.gz";
+  const incB = "ledger/dev/incremental/AWSDynamoDB/data/y.json.gz";
+  const incBucket = (counts: [number, number]) => ({
+    [`${incPrefix}_started`]: "",
+    [`${incPrefix}manifest-summary.json`]: "{}",
+    [`${incPrefix}manifest-files.json`]: `${manifestLine(incA, counts[0])}\n${manifestLine(incB, counts[1])}\n`,
+    [incA]: "gz",
+    [incB]: "gz",
+  });
+
+  const run = (
+    objects: Record<string, string>,
+    prefix: string,
+    exportType: string,
+    itemCount: number | null,
+  ) =>
+    inspectExportObjects({
+      io: fakeIo(objects),
+      bucket: BUCKET,
+      prefix,
+      exportType,
+      itemCount,
+    });
+
+  it("passes a full export whose data is under <exportId>/data/", async () => {
+    const result = await run(fullBucket, fullPrefix, "FULL_EXPORT", 11);
+    expect(result.status).toBe("pass");
+    expect(result.value.files.map((f: { key: string }) => f.key)).toEqual([
+      fullA,
+      fullB,
+    ]);
+  });
+
+  it("passes an incremental export with items, taking its keys from the manifest", async () => {
+    const result = await run(
+      incBucket([3, 2]),
+      incPrefix,
+      "INCREMENTAL_EXPORT",
+      5,
+    );
+    expect(result.status).toBe("pass");
+    expect(result.value.files.map((f: { key: string }) => f.key)).toEqual([
+      incA,
+      incB,
+    ]);
+  });
+
+  it("passes an incremental export of zero items whose data files are empty gzips", async () => {
+    const result = await run(
+      incBucket([0, 0]),
+      incPrefix,
+      "INCREMENTAL_EXPORT",
+      0,
+    );
+    expect(result.status).toBe("pass");
+  });
+
+  it("names the export type, the number of data files and the item count", async () => {
+    const result = await run(
+      incBucket([0, 0]),
+      incPrefix,
+      "INCREMENTAL_EXPORT",
+      0,
+    );
+    expect(result.detail).toContain("INCREMENTAL_EXPORT");
+    expect(result.detail).toContain("2 data file(s)");
+    expect(result.detail).toContain("0 items");
+    const full = await run(fullBucket, fullPrefix, "FULL_EXPORT", 11);
+    expect(full.detail).toContain("FULL_EXPORT");
+    expect(full.detail).toContain("2 data file(s)");
+    expect(full.detail).toContain("11 items");
+  });
+
+  it("places only the manifests under the export prefix, in both layouts", async () => {
+    const inc = await run(
+      incBucket([0, 0]),
+      incPrefix,
+      "INCREMENTAL_EXPORT",
+      0,
+    );
+    const full = await run(fullBucket, fullPrefix, "FULL_EXPORT", 11);
+    expect(inc.detail).toContain(
+      `manifest-summary.json and manifest-files.json under s3://${BUCKET}/${incPrefix}`,
+    );
+    expect(full.detail).toContain(
+      `manifest-summary.json and manifest-files.json under s3://${BUCKET}/${fullPrefix}`,
+    );
+    expect(inc.detail).not.toMatch(/data file\(s\)[^,]*, [^,]*, under /);
+  });
+
+  it("fails when a data key named in the manifest is not in the bucket, naming that key", async () => {
+    const objects: Record<string, string> = incBucket([3, 2]);
+    delete objects[incB];
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", 5);
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain(incB);
+    expect(result.detail).not.toContain(incA);
+    expect(result.detail).not.toMatch(/lacks a data object under data\//);
+  });
+
+  it("does not count an object under <exportId>/data/ that the manifest does not list", async () => {
+    const objects = {
+      [`${fullPrefix}manifest-summary.json`]: "{}",
+      [`${fullPrefix}manifest-files.json`]: "",
+      [`${fullPrefix}data/unlisted.json.gz`]: "gz",
+    };
+    const result = await run(objects, fullPrefix, "FULL_EXPORT", 3);
+    expect(result.status).toBe("fail");
+  });
+
+  it("fails when the item count is above 0 and the manifest lists no data file", async () => {
+    const objects = {
+      [`${incPrefix}manifest-summary.json`]: "{}",
+      [`${incPrefix}manifest-files.json`]: "",
+    };
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", 3);
+    expect(result.status).toBe("fail");
+    expect(result.detail).toMatch(/lists no data file/);
+    expect(result.detail).toContain("3 items");
+  });
+
+  it("fails when the item count is unknown and the manifest lists no data file", async () => {
+    const objects = {
+      [`${incPrefix}manifest-summary.json`]: "{}",
+      [`${incPrefix}manifest-files.json`]: "",
+    };
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", null);
+    expect(result.status).toBe("fail");
+  });
+
+  it("passes an export of 0 items whose manifest lists no data file", async () => {
+    const objects = {
+      [`${incPrefix}manifest-summary.json`]: "{}",
+      [`${incPrefix}manifest-files.json`]: "",
+    };
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", 0);
+    expect(result.status).toBe("pass");
+    expect(result.detail).toContain("0 data file(s)");
+    expect(result.value.files).toEqual([]);
+  });
+
+  it("fails when a manifest is missing, naming it and the location", async () => {
+    const objects: Record<string, string> = incBucket([0, 0]);
+    delete objects[`${incPrefix}manifest-files.json`];
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", 0);
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain("manifest-files.json");
+    expect(result.detail).toContain(`s3://${BUCKET}/${incPrefix}`);
+  });
+
+  it("fails on a manifest-files.json that cannot be parsed", async () => {
+    const objects = {
+      ...incBucket([0, 0]),
+      [`${incPrefix}manifest-files.json`]: "nope",
+    };
+    const result = await run(objects, incPrefix, "INCREMENTAL_EXPORT", 0);
+    expect(result.status).toBe("fail");
+    expect(result.detail).toMatch(/manifest-files\.json/);
+  });
+});
+
+describe("data object checks", () => {
+  const file = (key: string, itemCount: number) => ({
+    key,
+    itemCount,
+    head: KMS_HEAD,
+  });
+
+  it("passes the encryption check on every listed object", () => {
+    const result = checkSseAll([file("k1", 1), file("k2", 0)], KEY_ARN);
+    expect(result.status).toBe("pass");
+    expect(result.detail).toContain("2 data object(s)");
+  });
+
+  it("fails when any object is not encrypted with the export key, naming its key", () => {
+    const bad = { ...file("k2", 0), head: { ServerSideEncryption: "AES256" } };
+    const result = checkSseAll([file("k1", 1), bad], KEY_ARN);
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain("k2");
+  });
+
+  it("passes the encryption check when there are no data objects", () => {
+    expect(checkSseAll([], KEY_ARN).status).toBe("pass");
+  });
+
+  it("probes a file that holds items before an empty one", () => {
+    expect(pickProbeFile([file("k1", 0), file("k2", 4)]).key).toBe("k2");
+    expect(pickProbeFile([file("k1", 0), file("k2", 0)]).key).toBe("k1");
+    expect(pickProbeFile([])).toBeNull();
+  });
+
+  const line = `${JSON.stringify({ Item: { id: { S: "a" } } })}\n`;
+
+  it("passes a data object whose first line reads", () => {
+    const result = checkDecryptProbe(file("k1", 1), zlib.gzipSync(line));
+    expect(result.status).toBe("pass");
+    expect(result.detail).toContain("k1");
+  });
+
+  it("passes an empty gzip for a file the manifest says holds 0 items", () => {
+    const result = checkDecryptProbe(file("k1", 0), zlib.gzipSync(""));
+    expect(result.status).toBe("pass");
+    expect(result.detail).toMatch(/empty gzip/);
+  });
+
+  it("fails an empty gzip for a file the manifest says holds items", () => {
+    const result = checkDecryptProbe(file("k1", 3), zlib.gzipSync(""));
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain("k1");
+  });
+
+  it("fails bytes that are not gzip and a zero-byte object, naming the key", () => {
+    const notGzip = checkDecryptProbe(file("k1", 0), Buffer.from("plain"));
+    expect(notGzip.status).toBe("fail");
+    expect(notGzip.detail).toContain("k1");
+    expect(checkDecryptProbe(file("k1", 0), Buffer.alloc(0)).status).toBe(
+      "fail",
+    );
   });
 });
 
