@@ -1,5 +1,5 @@
 /**
- * Tests for parseProvisioningTags — CIT-216: datastore/integration create
+ * Tests for parseProvisioningTags — CIT-674: datastore/integration create
  * inputs carry `tags` as AWSJSON (a JSON string over the wire, an object in
  * unit tests). Same format limits as records (normaliseTags).
  */

@@ -574,12 +574,12 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
     "LOG_LEVEL",
     "AWS_REGION",
     "AGENTCORE_GATEWAY_ID",
-    // tag-policy-check -> governance-flag.ts (CIT-216): overridable TTL
+    // tag-policy-check -> governance-flag.ts (CIT-674): overridable TTL
     // tunable with a hardcoded default when unset.
     "GOVERNANCE_FLAG_CACHE_TTL_SECONDS",
   ]),
   // datastore-resolver reaches the same governance-flag.ts TTL tunable via
-  // tag-policy-check (CIT-216). EXTERNAL_ID_LEGACY_CUTOFF
+  // tag-policy-check (CIT-674). EXTERNAL_ID_LEGACY_CUTOFF
   // (utils/external-id.ts): the datastore resolver sets it only when the
   // deploy context supplies one.
   //

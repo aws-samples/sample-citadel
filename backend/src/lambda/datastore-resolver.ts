@@ -826,7 +826,7 @@ function datastoreTrust(
 }
 
 /**
- * Tags persisted at create time (CIT-216), re-applied when connect recreates
+ * Tags persisted at create time (CIT-674), re-applied when connect recreates
  * the citadel-ds-* role. They were validated on the way in; a row that does
  * not parse is logged and treated as untagged rather than failing connect.
  */
@@ -882,7 +882,7 @@ async function createDataStore(
   const dataStoreId = uuidv4();
   const timestamp = new Date().toISOString();
 
-  // CIT-042 / CIT-216: tag-policy enforcement at provisioning time. Same
+  // CIT-042 / CIT-674: tag-policy enforcement at provisioning time. Same
   // contract as registry records: format limits always apply to supplied
   // tags, the org policy is enforced BEFORE any write (secret, row, role),
   // and omitted tags skip enforcement.

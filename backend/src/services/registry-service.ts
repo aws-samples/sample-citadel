@@ -2571,7 +2571,7 @@ export class RegistryService {
       registryStatus: record.status ?? null,
       // Surface createdBy when present (CIT-043 ownership visibility).
       ...(meta.createdBy ? { createdBy: meta.createdBy } : {}),
-      // Surface decision audit fields when present (CIT-215).
+      // Surface decision audit fields when present (CIT-673).
       ...(meta.decidedBy ? { decidedBy: meta.decidedBy } : {}),
       ...(meta.decidedAt ? { decidedAt: meta.decidedAt } : {}),
       ...(meta.statusReason ? { statusReason: meta.statusReason } : {}),
