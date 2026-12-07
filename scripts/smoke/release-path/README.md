@@ -33,7 +33,9 @@ directly (never guessed):
 - `cutAgentRelease` needs, IN THIS ORDER: `release:cut` permission
   (`custom:role` → `architect`/`admin`), a non-empty caller org
   (`extractOrgFromEvent`), an **APPROVED** registry record whose
-  `customDescriptorContent.orgId` equals the caller's org, an **APPROVED**
+  `customDescriptorContent.orgId` equals the caller's org and whose `recordId`
+  equals `agentTargetId` (CIT-639; checked after the org check, before the
+  status check), an **APPROVED**
   `ExecutionSpecification` whose project's owner resolves (via Cognito) to
   the caller's org, and a **COMPLETED** `EvalRun` whose `orgId` matches and
   whose `suiteVersion` matches its suite's current `version` — and that
@@ -41,6 +43,8 @@ directly (never guessed):
   builds exactly this shape and `assertArrangeInvariants()` re-checks every
   one of these predicates by reading the rows back through the API before
   `run-smoke.ts` ever calls `cutAgentRelease`.
+  The harness passes the agent name for both ids, not the registry recordId,
+  so `cutAgentRelease` refuses its cut until it passes the recordId.
 - `promoteEnvironmentReleasePointer` needs `release:promote` permission
   (same `architect`/`admin` grantee set), a non-empty caller org, and a
   target release that exists and belongs to that org — `run-smoke.ts`

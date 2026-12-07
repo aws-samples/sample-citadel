@@ -46,6 +46,14 @@ Use `cutAgentRelease`. A release bundles the agent config, prompt
 versions, exec-spec, model/tool snapshots, policy snapshot, and eval
 evidence. Only a successfully-cut release can be promoted.
 
+The registry record named by `registryRecordId` must be the released
+agent's own record: `cutAgentRelease` refuses the cut unless the loaded
+record's `recordId` equals `agentTargetId`, so the release can only snapshot
+the approved record of the agent it releases. The refusal comes after the
+organisation refusals and names no id. A name-keyed target (an
+`agentTargetId` that is an agent name, not a registry `recordId`) cannot be
+cut until it is keyed by `recordId`.
+
 ## 4. Promotion ladder (G1 — adjacency)
 
 Promotion is **strictly adjacent**: DEV → STAGING → PROD, one hop at a

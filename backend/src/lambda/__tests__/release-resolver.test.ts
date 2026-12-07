@@ -806,6 +806,138 @@ describe("cutAgentRelease — eval run validation", () => {
   });
 });
 
+describe("cutAgentRelease — CIT-639 registry record bound to the released agent", () => {
+  const MISMATCH =
+    "ValidationError: registry record belongs to a different agent than the release";
+
+  /** The release targets agent-1 (eval run and suite agree); the input
+   * points at agent-B's record. */
+  function cutInputForB() {
+    return { ...baseCutInput(), registryRecordId: "agent-B" };
+  }
+
+  test("refuses another approved same-org agent's record and writes nothing", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({ recordId: "agent-B", name: "other-agent" }),
+    );
+    await expect(
+      cutAgentRelease(cutInputForB(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(MISMATCH);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  test("the refusal names neither agent id", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({ recordId: "agent-B" }),
+    );
+    const err = await cutAgentRelease(
+      cutInputForB(),
+      authContextFor("architect"),
+      "org-1",
+    ).then(
+      () => new Error("should have thrown"),
+      (e: unknown) => e as Error,
+    );
+    expect(err.message).toBe(MISMATCH);
+    expect(err.message).not.toContain("agent-B");
+    expect(err.message).not.toContain("agent-1");
+  });
+
+  test("closes the approval bypass: an APPROVED foreign record cannot stand in for the agent's own DRAFT record", async () => {
+    mockHappyPath();
+    mockGetResource.mockImplementation(async (_type: string, id: string) =>
+      id === "agent-B"
+        ? approvedRegistryRecord({ recordId: "agent-B", status: "APPROVED" })
+        : approvedRegistryRecord({ recordId: "agent-1", status: "DRAFT" }),
+    );
+    await expect(
+      cutAgentRelease(cutInputForB(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(MISMATCH);
+    // With the agent's own DRAFT record the status refusal still applies.
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(/ValidationError.*APPROVED/);
+  });
+
+  test("a cross-org record with a mismatched target still gets the opaque not-found error", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord(
+        { recordId: "agent-B", status: "DEPRECATED" },
+        { orgId: "org-OTHER" },
+      ),
+    );
+    const err = await cutAgentRelease(
+      cutInputForB(),
+      authContextFor("architect"),
+      "org-1",
+    ).then(
+      () => new Error("should have thrown"),
+      (e: unknown) => e as Error,
+    );
+    expect(err.name).toBe("OpaqueReleaseCutNotFoundError");
+    expect(err.message).toBe("ValidationError: registry record not found");
+  });
+
+  test("a record without an orgId and a mismatched target still gets the opaque not-found error", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({
+        recordId: "agent-B",
+        customDescriptorContent: JSON.stringify({ manifest: {} }),
+      }),
+    );
+    await expect(
+      cutAgentRelease(cutInputForB(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow("ValidationError: registry record not found");
+  });
+
+  test("an own-org DEPRECATED record with a mismatched target gets the binding error, not the status text", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({ recordId: "agent-B", status: "DEPRECATED" }),
+    );
+    await expect(
+      cutAgentRelease(cutInputForB(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(MISMATCH);
+  });
+
+  test("a matching record still cuts, and agentConfig.sourceId is record.recordId", async () => {
+    mockHappyPath();
+    const record = approvedRegistryRecord({ recordId: "agent-1" });
+    mockGetResource.mockResolvedValue(record);
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.agentConfig.sourceId).toBe(record.recordId);
+    expect(release.agentConfig.sourceId).toBe(baseCutInput().agentTargetId);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+  });
+
+  test("sourceId comes from the loaded record, not the input string", async () => {
+    mockHappyPath();
+    // The lookup key differs from the loaded record's recordId. The record
+    // is the released agent's own (recordId equals agentTargetId), so the
+    // binding check accepts it, and sourceId must be the record's id, not
+    // the lookup key from the input.
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({ recordId: "agent-1" }),
+    );
+    const release = await cutAgentRelease(
+      { ...baseCutInput(), registryRecordId: "agent-1-lookup-key" },
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(mockGetResource).toHaveBeenCalledWith("agent", "agent-1-lookup-key");
+    expect(release.agentConfig.sourceId).toBe("agent-1");
+  });
+});
+
 describe("cutAgentRelease — release orgId is derived from callerOrgId, not trusted from input", () => {
   test("the stored release's orgId is the caller's org even when input.orgId claims a different org", async () => {
     mockHappyPath();
