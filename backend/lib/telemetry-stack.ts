@@ -21,6 +21,8 @@ import { resolveTraceBackend } from "./trace-backend";
 import {
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_REFUSED,
+  METRIC_DEPLOY_SMOKE_FAILED,
+  METRIC_NAMESPACE_DEPLOY,
   METRIC_NAMESPACE_RECONCILER,
   METRIC_NAMESPACE,
   METRIC_NODE_COLD_START,
@@ -2749,6 +2751,44 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-647: deploy.sh publishes Citadel/Deploy SmokeFailed (dimension
+    // Environment) after every post-deploy smoke that ran: 1 failed, 0 passed.
+    // Maximum >= 1 in one 5 minute period means the last deploy's smoke
+    // failed, so the stacks are deployed but not verified. A failed probe
+    // otherwise reaches only the person running deploy.sh (the Deploy
+    // workflow is disabled). Missing data is NOT breaching: no deploy means no
+    // datapoint, and the alarm returns to OK once the period passes. The
+    // publish is best effort, so a deploy that could not publish raises
+    // nothing; its non-zero exit is still the primary signal.
+    const deploySmokeFailedAlarm = new cloudwatch.Alarm(
+      this,
+      "DeploySmokeFailedAlarm",
+      {
+        alarmName: `citadel-deploy-smoke-failed-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_DEPLOY,
+          metricName: METRIC_DEPLOY_SMOKE_FAILED,
+          dimensionsMap: { [DIMENSION_ENVIRONMENT]: props.environment },
+          statistic: "Maximum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The post-deploy smoke failed after the last deploy: the stacks " +
+            "are deployed but not verified. Read deployment-smoke-report.json " +
+            "from the run, then fix forward or roll back per the runbook.",
+          "citadel-deploy-smoke-failed",
+        ),
+      },
+    );
+    deploySmokeFailedAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2764,6 +2804,7 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-appsync-5xx": appSync5xxAlarm,
       "citadel-apps-meta-reconciler": appsMetaReconcilerAlarm,
       "citadel-provisioner-role-sweeper": provisionerRoleSweeperAlarm,
+      "citadel-deploy-smoke-failed": deploySmokeFailedAlarm,
       "citadel-cost-reconciler-stalled": reconcilerStalledAlarm,
       "citadel-cost-drift-high": costDriftHighAlarm,
       "citadel-eval-drift": evalDriftAlarm,

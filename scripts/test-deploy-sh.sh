@@ -2252,6 +2252,13 @@ if [ "$1" = "cloudformation" ] && [ "$2" = "describe-stacks" ]; then
     *"'GraphQLApiUrl'"*)    [ "${FAKE_SMOKE_OUTPUTS:-yes}" = "yes" ] && echo "https://x.appsync-api.us-east-1.amazonaws.com/graphql" || echo "None" ;;
   esac
 fi
+# CIT-647: FAKE_PUT_METRIC_RC makes the smoke-result publish fail.
+if [ "$1" = "cloudwatch" ] && [ "$2" = "put-metric-data" ]; then
+  if [ "${FAKE_PUT_METRIC_RC:-0}" != "0" ]; then
+    echo "An error occurred (AccessDenied) when calling the PutMetricData operation: not allowed" >&2
+  fi
+  exit "${FAKE_PUT_METRIC_RC:-0}"
+fi
 exit 0
 FAKE_AWS_EOF
   cat > "$FAKE_BIN/npm" <<'FAKE_NPM_EOF'
@@ -2442,6 +2449,175 @@ else
   fail "smoke ran without stack outputs: $(cat "$FAKE_NPM_LOG")"
 fi
 unset FAKE_SMOKE_OUTPUTS
+
+########################################
+# CIT-647: the smoke result is published as a metric
+########################################
+# One datapoint of Citadel/Deploy SmokeFailed (dimension Environment) after
+# every smoke that ran: 1 failed, 0 passed. The publish is best effort. The
+# telemetry stack's citadel-deploy-smoke-failed-<env> alarm reads it.
+put_metric_calls() { local n; n=$(grep -c "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null || true); echo "${n:-0}"; }
+put_metric_line() { grep "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null | head -1 || true; }
+
+section "smoke metric: a failed smoke publishes SmokeFailed=1 with the Environment dimension"
+make_smoke_fakes
+export FAKE_NPM_RC=1
+run_smoke_case staging
+pm_line=$(put_metric_line)
+if [ "$(put_metric_calls)" = "1" ] \
+  && echo "$pm_line" | grep -q -- "--namespace Citadel/Deploy " \
+  && echo "$pm_line" | grep -q -- "--metric-name SmokeFailed " \
+  && echo "$pm_line" | grep -q -- "--dimensions Environment=staging " \
+  && echo "$pm_line" | grep -q -- "--value 1 "; then
+  pass "one datapoint: Citadel/Deploy SmokeFailed, Environment=staging, value 1"
+else
+  fail "expected one put-metric-data with value 1; calls=$(put_metric_calls) line=$pm_line"
+fi
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ]; then
+  pass "the failed smoke still returns 1 with status failed"
+else
+  fail "expected rc=1 status=failed; rc=$smoke_rc status=$smoke_status"
+fi
+export FAKE_NPM_RC=0
+
+section "smoke metric: a passed smoke publishes SmokeFailed=0"
+make_smoke_fakes
+export FAKE_NPM_RC=0
+run_smoke_case staging
+pm_line=$(put_metric_line)
+if [ "$(put_metric_calls)" = "1" ] \
+  && echo "$pm_line" | grep -q -- "--metric-name SmokeFailed " \
+  && echo "$pm_line" | grep -q -- "--dimensions Environment=staging " \
+  && echo "$pm_line" | grep -q -- "--value 0 "; then
+  pass "one datapoint: SmokeFailed value 0"
+else
+  fail "expected one put-metric-data with value 0; calls=$(put_metric_calls) line=$pm_line"
+fi
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ]; then
+  pass "the passed smoke still returns 0 with status passed"
+else
+  fail "expected rc=0 status=passed; rc=$smoke_rc status=$smoke_status"
+fi
+
+section "smoke metric: a failed publish warns and does not change a failed smoke"
+make_smoke_fakes
+export FAKE_NPM_RC=1 FAKE_PUT_METRIC_RC=254
+run_smoke_case staging
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ]; then
+  pass "failed smoke + failed publish: rc=1, status failed"
+else
+  fail "expected rc=1 status=failed; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+if echo "$smoke_plain" | grep -q "Could not publish" && echo "$smoke_plain" | grep -q "AccessDenied"; then
+  pass "the failed publish prints a warning with the CLI error"
+else
+  fail "no publish warning: $smoke_plain"
+fi
+
+section "smoke metric: a failed publish does not change a passed smoke"
+make_smoke_fakes
+export FAKE_NPM_RC=0 FAKE_PUT_METRIC_RC=254
+run_smoke_case staging
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ] && echo "$smoke_plain" | grep -q "Could not publish"; then
+  pass "passed smoke + failed publish: rc=0, status passed, warning printed"
+else
+  fail "expected rc=0 status=passed with a warning; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+unset FAKE_PUT_METRIC_RC
+
+section "smoke metric: a publish that exits 127 does not change the result"
+make_smoke_fakes
+export FAKE_NPM_RC=1
+# A publish that cannot even start (exit 127) is still only a warning.
+export FAKE_PUT_METRIC_RC=127
+run_smoke_case prod
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ]; then
+  pass "publish exit 127: smoke result unchanged (rc=1, failed)"
+else
+  fail "expected rc=1 status=failed; rc=$smoke_rc status=$smoke_status"
+fi
+unset FAKE_PUT_METRIC_RC
+export FAKE_NPM_RC=0
+
+section "smoke metric: stack outputs missing counts as a failed smoke (value 1)"
+make_smoke_fakes
+export FAKE_SMOKE_OUTPUTS=no
+run_smoke_case staging
+pm_line=$(put_metric_line)
+if [ $smoke_rc -eq 1 ] && echo "$pm_line" | grep -q -- "--value 1 "; then
+  pass "a smoke that could not run in a gated environment publishes 1"
+else
+  fail "expected rc=1 and value 1; rc=$smoke_rc line=$pm_line"
+fi
+unset FAKE_SMOKE_OUTPUTS
+
+section "smoke metric: fixtures missing outside dev (not_configured) publishes 1"
+make_smoke_fakes
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="prod" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="" SMOKE_PASSWORD="" SMOKE_PROJECT_ID="p" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+  rc=$?
+  echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+  exit $rc
+)
+smoke_rc=$?
+set -e 2>/dev/null || true
+pm_line=$(put_metric_line)
+if [ $smoke_rc -eq 1 ] && echo "$pm_line" | grep -q -- "--dimensions Environment=prod " && echo "$pm_line" | grep -q -- "--value 1 "; then
+  pass "an unverified production deploy publishes 1 for Environment=prod"
+else
+  fail "expected rc=1 and value 1 for prod; rc=$smoke_rc line=$pm_line"
+fi
+
+section "smoke metric: a skipped smoke (dev, fixtures missing) publishes nothing"
+make_smoke_fakes
+set +e
+smoke_out=$(
+  cd "$SMOKE_DIR" || exit 1
+  export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+)
+smoke_rc=$?
+set -e 2>/dev/null || true
+if [ $smoke_rc -eq 0 ] && [ "$(put_metric_calls)" = "0" ]; then
+  pass "no smoke ran, so no datapoint"
+else
+  fail "expected rc=0 and no put-metric-data; rc=$smoke_rc calls=$(put_metric_calls)"
+fi
+
+section "smoke metric: --dry-run publishes nothing"
+make_smoke_fakes
+export FAKE_NPM_RC=1
+DRY_RUN=true run_smoke_case staging
+if [ "$(put_metric_calls)" = "0" ]; then
+  pass "DRY_RUN=true: no put-metric-data call"
+else
+  fail "dry run published a metric: $(put_metric_line)"
+fi
+export FAKE_NPM_RC=0
+
+section "smoke metric: the publish names the profile and region like the other aws calls"
+make_smoke_fakes
+export FAKE_NPM_RC=1
+AWS_PROFILE=my-profile run_smoke_case staging
+pm_line=$(put_metric_line)
+if echo "$pm_line" | grep -q -- "--region us-east-1" && echo "$pm_line" | grep -q -- "--profile my-profile"; then
+  pass "put-metric-data gets --region and --profile"
+else
+  fail "region/profile missing: $pm_line"
+fi
+export FAKE_NPM_RC=0
+
+section "smoke metric: --no-verify and non-backend modes publish nothing (smoke never runs)"
+if sed -n '/^if \[ "\$DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]; then$/,/^write_manifest$/p' "$DEPLOY_SH" | grep -q 'publish_smoke_result'; then
+  fail "main flow calls publish_smoke_result directly; it must only run inside run_post_deploy_smoke"
+else
+  pass "publishing happens only inside run_post_deploy_smoke, which --no-verify and frontend/stack modes never reach"
+fi
 
 section "smoke: write_manifest records the smoke status"
 reset_fakes

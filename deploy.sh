@@ -1553,7 +1553,7 @@ stack_output() {
   printf '%s' "$value"
 }
 
-run_post_deploy_smoke() {
+execute_deployed_smoke() {
   header "Post-deploy smoke"
   SMOKE_STATUS="failed"
 
@@ -1633,6 +1633,62 @@ for check in report.get("checks", []):
         print("  failed check: %s: %s" % (check.get("name"), check.get("error", "no detail")))
 PY
   return 1
+}
+
+# --- Smoke result metric (CIT-647) ---
+# Publishes one datapoint of Citadel/Deploy SmokeFailed (Count, dimension
+# Environment): 1 for a failed smoke, 0 for a passed one. The telemetry
+# stack's citadel-deploy-smoke-failed-<env> alarm reads it, so a failed probe
+# reaches the alarm topic and not only the person running this script. The
+# namespace and metric name are pinned against backend/src/utils/
+# metrics-constants.ts by backend/test/telemetry-stack-deploy-smoke-alarm.test.ts.
+# Needs cloudwatch:PutMetricData for the Citadel/Deploy namespace (see
+# docs/DEPLOYMENT.md). Best effort: a failed publish prints a warning and
+# always returns 0, so it never changes the smoke result or the exit code. No
+# publish in dry-run mode.
+publish_smoke_result() {
+  local value="$1" put_err first_line
+  if [ "${DRY_RUN:-false}" = true ]; then
+    return 0
+  fi
+  put_err=$(mktemp "${TMPDIR:-/tmp}/deploy-smoke-metric.XXXXXX" 2>/dev/null) || put_err=""
+  if [ -z "$put_err" ]; then
+    warn "Could not publish the smoke result metric (no temp file); the deploy-smoke-failed alarm will not see this run"
+    return 0
+  fi
+  if aws cloudwatch put-metric-data \
+      --namespace Citadel/Deploy \
+      --metric-name SmokeFailed \
+      --dimensions "Environment=$ENVIRONMENT" \
+      --value "$value" \
+      --unit Count \
+      --region "$CDK_DEFAULT_REGION" \
+      --cli-connect-timeout 10 --cli-read-timeout 20 \
+      ${AWS_PROFILE:+--profile "$AWS_PROFILE"} \
+      >/dev/null 2> "$put_err"; then
+    log "Published smoke result metric (Citadel/Deploy SmokeFailed=$value, Environment=$ENVIRONMENT)"
+  else
+    first_line=$(head -n 1 "$put_err" 2>/dev/null || true)
+    warn "Could not publish the smoke result metric (needs cloudwatch:PutMetricData on namespace Citadel/Deploy): ${first_line:-no error output}. The smoke result and exit code are unchanged."
+  fi
+  rm -f "$put_err"
+  return 0
+}
+
+# Runs the post-deploy smoke (execute_deployed_smoke) and publishes its
+# result: 0 when it passed, 1 when it returned non-zero (a failed check, a
+# timeout, missing stack outputs, or fixtures not configured outside dev/test:
+# in each the stacks are deployed but not verified). A smoke that did not run
+# (skipped in dev/test) publishes nothing. Returns the smoke's own status.
+run_post_deploy_smoke() {
+  local smoke_rc=0
+  execute_deployed_smoke || smoke_rc=$?
+  if [ $smoke_rc -ne 0 ]; then
+    publish_smoke_result 1
+  elif [ "$SMOKE_STATUS" = "passed" ]; then
+    publish_smoke_result 0
+  fi
+  return $smoke_rc
 }
 
 # --- Write deployment manifest ---

@@ -57,6 +57,7 @@ Telemetry
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
+- [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
 - [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
 
 Procedures
@@ -705,6 +706,29 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 
 **Escalation.** Record the role names and the IAM error. The platform on-call engineer owns the IAM grant and the resolver failure. A `citadel-ds-prov-*` role whose trust policy names a principal other than the datastore resolver role goes to the security owner.
 
+<a id="citadel-deploy-smoke-failed"></a>
+## citadel-deploy-smoke-failed
+
+**Symptom.** The maximum of `Citadel/Deploy SmokeFailed` (dimension `Environment`) was 1 in a 5 minute period. `deploy.sh` publishes that metric once after every post-deploy smoke that ran: 1 when the smoke step failed, 0 when it passed. The step fails when a check fails, the run exceeds `SMOKE_TIMEOUT_SECONDS`, a `citadel-backend-<env>` stack output is missing, or the smoke fixtures are not configured in an environment other than `dev` and `test`. In each case `deploy.sh` exited 1 and the stacks are deployed but not verified. Missing data does not breach: no deploy means no datapoint, and the alarm returns to OK once the period passes with no new failure. A smoke that did not run (`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without fixtures) and `--dry-run` publish nothing. The publish is best effort: if the deploying principal lacks `cloudwatch:PutMetricData` for the `Citadel/Deploy` namespace, `deploy.sh` prints a warning, the alarm sees nothing, and the exit code and the manifest are the only signals ([DEPLOYMENT.md, smoke result metric](DEPLOYMENT.md#smoke-result-metric)).
+
+**First checks.**
+
+1. Find the failed run: the person or pipeline that ran `deploy.sh` for this environment shortly before the alarm. Its output names each failed check (`failed check: <name>: <error>`), and `deployment-smoke-report.json` (a build artifact in `buildspec-deploy.yml` and the Deploy workflow) holds the full report. `deployment-manifest.json` records `smoke` as `failed` or `not_configured`.
+2. Read which check failed. The checks are Cognito auth, the project subscription authorizer (a negative probe), a chat round-trip, a tool run, the Echo Demo workflow and the blueprint catalog (`backend/scripts/smoke/README.md`).
+3. If the output says a stack output or fixture variable is missing, no check ran: see the likely causes below.
+4. Compare the failure with the other alarms of the same time window, for example [citadel-appsync-5xx](#citadel-appsync-5xx) and [citadel-workflow-node-failure](#citadel-workflow-node-failure). A real regression usually shows in them as well.
+
+**Likely causes.**
+
+- A defect in the release that was just deployed: a broken connect-time authorizer, chat path, tool run or workflow.
+- The smoke fixtures: the smoke user's password changed or expired, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` names a record that no longer exists, or the smoke echo tool record is `PENDING_APPROVAL` in an environment without registry auto-approval (see [Smoke fixture approval](DEPLOYMENT.md#smoke-fixture-approval)).
+- `not_configured`: `SMOKE_USERNAME`, `SMOKE_PASSWORD`, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` was not set for an environment other than `dev` or `test`. Nothing was probed.
+- A timeout: the environment was still settling after the deploy (cold starts, a slow model call). Re-run the smoke before concluding that the release is broken.
+
+**Remediation.** The stacks stay deployed: CloudFormation had already committed them. Fix forward with a new deploy, or redeploy the previous commit with the Rollback workflow (`.github/workflows/rollback.yml`). To re-check without deploying, run `npm run smoke --prefix backend` with the environment the smoke needs (`backend/scripts/smoke/README.md`); that run publishes no metric. Only a deploy that runs the smoke publishes `SmokeFailed` 0, and the alarm returns to OK by itself after one period with no new failure, so an OK alarm does not prove the release is verified. Check the manifest (`smoke: passed`) before closing the incident.
+
+**Escalation.** Record the failed check names, the commit and the environment. The platform on-call engineer owns the fix-forward or rollback decision. A failing authorizer probe (the negative subscription check) goes to the security owner before the environment is used again.
+
 <a id="citadel-governance-notifier-outcome-write-failure"></a>
 ## citadel-governance-notifier-outcome-write-failure
 
@@ -1053,7 +1077,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 1. Open the composite in the CloudWatch console. Its alarm rule lists the members; the ones in ALARM are the cause.
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
-   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper).
+   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
    - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved).
 
