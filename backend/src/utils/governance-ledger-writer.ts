@@ -21,9 +21,10 @@
  * JSON string (ids and counts only, secret-looking keys and values redacted,
  * see sanitizeDetails) that is written only when the caller passes it.
  *
- * Retention is LEDGER_RETENTION_DAYS (365, utils/ledger-retention.ts) unless
- * the scope has a longer entry in RETENTION_DAYS_BY_SCOPE; an entry can only
- * extend the shared figure, never shorten it.
+ * Retention is the LEDGER_RETENTION_DAYS setting (365 by default,
+ * utils/ledger-retention.ts) unless the scope has a longer entry in
+ * RETENTION_DAYS_BY_SCOPE; an entry can only extend the shared figure, never
+ * shorten it.
  *
  * `decision` is lowercase `permit` | `deny` (the ArbitrationDecision literals
  * Ledger.tsx filters on). `orgId` is REQUIRED: an org-less row is visible to
@@ -40,13 +41,13 @@
 import { randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
-import { LEDGER_RETENTION_DAYS } from "./ledger-retention";
+import { ledgerRetentionDays } from "./ledger-retention";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
 /**
- * Per-scope retention overrides. Scopes not listed use LEDGER_RETENTION_DAYS;
- * a listed scope keeps the longer of the two.
+ * Per-scope retention overrides. Scopes not listed use the LEDGER_RETENTION_DAYS
+ * setting; a listed scope keeps the longer of the two.
  */
 const RETENTION_DAYS_BY_SCOPE: Readonly<Partial<Record<string, number>>> = {
   "app-delete": 365,
@@ -79,10 +80,8 @@ const SECRET_VALUE_RES: readonly RegExp[] = [
 
 /** Retention in days for a scope: the shared figure, or its longer override. */
 export function retentionDaysForScope(scope: string): number {
-  return Math.max(
-    LEDGER_RETENTION_DAYS,
-    RETENTION_DAYS_BY_SCOPE[scope] ?? LEDGER_RETENTION_DAYS,
-  );
+  const shared = ledgerRetentionDays();
+  return Math.max(shared, RETENTION_DAYS_BY_SCOPE[scope] ?? shared);
 }
 
 /** Ledger scopes written by this module (stored as `scope_evaluated`). */
@@ -345,7 +344,8 @@ function validateDeleteAudit(input: DeleteAuditInput): void {
  * caller must then abort without deleting anything. Resolves to the findingId.
  *
  * A retry after a mid-cascade failure writes another row, so rows mean
- * "delete committed to", not "exactly once". Retention is 365 days.
+ * "delete committed to", not "exactly once". Retention is the longer of the
+ * LEDGER_RETENTION_DAYS setting and 365 days (RETENTION_DAYS_BY_SCOPE).
  */
 export async function recordDeleteAudit(
   input: DeleteAuditInput,

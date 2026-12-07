@@ -38,6 +38,7 @@ import {
   METRIC_DRIFT_DELTA,
   DIMENSION_ENVIRONMENT_EVAL,
 } from "../src/utils/eval-metrics-constants";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { resolveAlarmThresholds } from "./alarm-thresholds";
@@ -1718,6 +1719,8 @@ export class TelemetryStack extends cdk.Stack {
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
           GOVERNANCE_LEDGER_TABLE: props.governanceLedgerTable.tableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(

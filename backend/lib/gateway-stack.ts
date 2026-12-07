@@ -11,6 +11,7 @@ import {
   roleMintingStatements,
 } from "./permissions-boundaries";
 import { REGISTRY_GENERATION } from "./registry-generation";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import {
   APP_API_INVOKE_BURST_LIMIT_ENV,
@@ -171,6 +172,8 @@ export class GatewayStack extends cdk.Stack {
         // instantiated after this stack (a construct reference would be a
         // cyclic stack dependency).
         GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+        // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+        ...ledgerRetentionEnv(),
         // Route throttling for each per-app HTTP API's POST /invoke (CIT-570).
         [APP_API_INVOKE_RATE_LIMIT_ENV]: String(invokeRateLimit),
         [APP_API_INVOKE_BURST_LIMIT_ENV]: String(invokeBurstLimit),

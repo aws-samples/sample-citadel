@@ -13,7 +13,7 @@ Scope (decision f0056afe): an approval is PRE-GRANTED per the FULL tuple
 (un-grantable before dispatch) and NOT per tool (a standing bearer grant). The
 grant carries a short APPLICATION validity (``expiresAt``) that is DISTINCT
 from the row's DynamoDB ``ttl`` retention attribute: the ``ttl`` keeps the
-audit row for the accountability window (365 days), while ``expiresAt`` is the
+audit row for the accountability window (``retention.ledger_retention_days()``, 365 days by default), while ``expiresAt`` is the
 application-checked validity used here. NEVER conflate the two — a TTL deletion
 must never be the mechanism that "expires" an approval, and an expired approval
 must never delete the audit record.
@@ -71,7 +71,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 # and a bare float reaching DynamoDB is exactly what this boundary prevents.
 from common.ddb_marshalling import marshal_ddb_item
 
-from .retention import LEDGER_RETENTION_DAYS
+from .retention import ledger_retention_days
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +95,10 @@ _CONSUMPTION_ID_PREFIX = "tool-approval-consumption:"
 # the APPLICATION validity, NOT the row's DDB ttl retention (see module doc).
 DEFAULT_APPROVAL_VALIDITY_SECONDS = 3600  # 1h
 
-# Retention window for the consumption marker's DDB ttl attribute. The same
-# figure as every other governance ledger row (``retention.LEDGER_RETENTION_DAYS``,
-# CIT-569) — the consumption row is an audit artifact of single-use, kept well
+# The consumption marker's DDB ttl attribute uses the same window as every
+# other governance ledger row (``retention.ledger_retention_days()``, CIT-569 and
+# CIT-649): the consumption row is an audit artifact of single-use, kept well
 # beyond the approval's validity so TTL deletion never races the audit trail.
-_CONSUMPTION_TTL_DAYS = LEDGER_RETENTION_DAYS
 
 
 def _scope_digest(org_id: str, workflow_definition_id: str, node_id: str, tool_name: str) -> str:
@@ -302,7 +301,7 @@ def consume(
         "consumedAt": now_i,
         # DDB retention ttl (accountability), DISTINCT from any approval
         # validity — this row is the durable single-use audit marker.
-        "ttl": now_i + _CONSUMPTION_TTL_DAYS * 86400,
+        "ttl": now_i + ledger_retention_days() * 86400,
     }
     try:
         _table().put_item(

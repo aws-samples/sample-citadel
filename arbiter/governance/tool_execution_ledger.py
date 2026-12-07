@@ -44,8 +44,8 @@ org/execution prefix on read (:class:`CrossOrgResultRefError`), so a forged or
 confused-deputy ref cannot cross orgs.
 
 NOT an audit artifact: TTL is 48h operational (server-write-time based),
-distinct from the 365-day ``arbiter/governance/ledger.py`` accountability
-record. Do not conflate the two.
+distinct from the ``arbiter/governance/ledger.py`` accountability
+record (365 days by default). Do not conflate the two.
 
 Fail-closed: every failure path raises (never a bare ``except: pass``); a
 ledger write/read failure must fail the call closed, never fall through to an
