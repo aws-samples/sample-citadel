@@ -1341,7 +1341,7 @@ type Integration {
   authorizationUrl: String
   # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
   # native map type — the value is a JSON object of string→string pairs.
-  # Validated against the organisation tag policy at create time (CIT-216).
+  # Validated against the organisation tag policy at create time (CIT-674).
   tags: AWSJSON
 }
 
@@ -1579,7 +1579,7 @@ input CreateIntegrationInput {
   credentials: AWSJSON!
   # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
   # native map type — the value is a JSON object of string→string pairs.
-  # Validated against the organisation tag policy at create time (CIT-216).
+  # Validated against the organisation tag policy at create time (CIT-674).
   tags: AWSJSON
 }
 
@@ -1828,7 +1828,7 @@ type DataStore {
   version: Int!
   # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
   # native map type — the value is a JSON object of string→string pairs.
-  # Validated against the organisation tag policy at create time (CIT-216).
+  # Validated against the organisation tag policy at create time (CIT-674).
   tags: AWSJSON
 }
 
@@ -1883,7 +1883,7 @@ input CreateDataStoreInput {
   usage: DataStoreUsage
   # User-supplied resource tags (CIT-042). AWSJSON since GraphQL has no
   # native map type — the value is a JSON object of string→string pairs.
-  # Validated against the organisation tag policy at create time (CIT-216).
+  # Validated against the organisation tag policy at create time (CIT-674).
   tags: AWSJSON
 }
 

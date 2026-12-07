@@ -560,7 +560,7 @@ async function createIntegration(
   const integrationId = uuidv4();
   const timestamp = new Date().toISOString();
 
-  // CIT-042 / CIT-216: tag-policy enforcement at provisioning time. Same
+  // CIT-042 / CIT-674: tag-policy enforcement at provisioning time. Same
   // contract as registry records: format limits always apply to supplied
   // tags, the org policy is enforced BEFORE any write (secret, SSM, row),
   // and omitted tags skip enforcement.

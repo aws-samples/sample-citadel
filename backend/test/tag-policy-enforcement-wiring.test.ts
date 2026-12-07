@@ -8,7 +8,7 @@
  *  - All five Lambdas have dynamodb:GetItem on the organisations table.
  *  - tool-config, agent-import, fabricator-request also have ssm:GetParameter
  *    on the governance enforce + effective_at parameters.
- *  - datastore-resolver and integration-resolver (BackendStack, CIT-216) have
+ *  - datastore-resolver and integration-resolver (BackendStack, CIT-674) have
  *    ORGANIZATIONS_TABLE, GetItem on the organisations table itself, and the
  *    governance enforce ssm:GetParameter grant.
  */
@@ -265,7 +265,7 @@ describe("tag-policy enforcement — ORGANIZATIONS_TABLE wiring + grants", () =>
     hasSsmGovernanceGrant(registryTemplate, "fabricator-request-resolver");
   });
 
-  // ── CIT-216: datastore + integration provisioning ───────────────────────
+  // ── CIT-674: datastore + integration provisioning ───────────────────────
 
   function roleStatements(
     template: Template,

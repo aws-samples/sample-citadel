@@ -1,6 +1,6 @@
 /**
  * Tests for tool record approval/rejection decision logic in
- * updateToolConfigRegistry (CIT-215).
+ * updateToolConfigRegistry (CIT-673).
  *
  * The registry fake models real AWS registry behaviour:
  *   - updateResource on a non-DRAFT record demotes it to DRAFT (content-edit rule)

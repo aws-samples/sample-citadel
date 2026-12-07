@@ -1832,7 +1832,7 @@ export class BackendStack extends cdk.Stack {
           // a redeploy if a future runtime SSM read is wired in P3.A.
           OAUTH_DEFAULT_RETURN_URL: oauthReturnUrlValue,
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
-          // Tag-policy enforcement at create time (CIT-216).
+          // Tag-policy enforcement at create time (CIT-674).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
@@ -1879,7 +1879,7 @@ export class BackendStack extends cdk.Stack {
     // Grant permissions to integration resolver
     integrationsTable.grantReadWriteData(integrationResolverFunction);
 
-    // CIT-216: createIntegration loads the org tag policy (read-only) and the
+    // CIT-674: createIntegration loads the org tag policy (read-only) and the
     // governance enforcement mode before it writes anything.
     organisationTable.grantReadData(integrationResolverFunction);
     integrationResolverFunction.addToRolePolicy(
@@ -3673,7 +3673,7 @@ export class BackendStack extends cdk.Stack {
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
           // Organisation-minted STS external id (utils/external-id.ts): the
           // cross-account hops read it from the organisations table. Also
-          // tag-policy enforcement at create time (CIT-216).
+          // tag-policy enforcement at create time (CIT-674).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
           ...externalIdLegacyCutoffEnv(this),
           // Role gate (utils/write-gate.ts, "datastore" kind on
@@ -3697,7 +3697,7 @@ export class BackendStack extends cdk.Stack {
     // Read-only organisations-table access for two readers:
     //   - the organisation's external id, issued by the organisation
     //     resolver (admin read, lazy mint); hops never write it.
-    //   - CIT-216: createDataStore loads the org tag policy (read-only) and
+    //   - CIT-674: createDataStore loads the org tag policy (read-only) and
     //     the governance enforcement mode before it writes anything.
     organisationTable.grantReadData(dataStoreResolverFunction);
     // Datastore hop (assumes the customer's role for cross-account stores).
