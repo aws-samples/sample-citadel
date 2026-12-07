@@ -78,20 +78,20 @@ describe('AgentCard — registry-backed APPROVED agents', () => {
   const noop = () => {};
 
   it('does not show Deactivate for an active registry-backed agent', () => {
-    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} />);
+    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} userRole="admin" />);
 
     expect(screen.queryByText('Deactivate')).not.toBeInTheDocument();
   });
 
   it('shows Deprecate (not Deactivate) for an active registry-backed agent', () => {
-    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} />);
+    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} userRole="admin" />);
 
     expect(screen.getByText('Deprecate')).toBeInTheDocument();
   });
 
   it('does not call onToggleState until the confirm dialog is accepted', () => {
     const onToggleState = jest.fn();
-    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={onToggleState} onConfigure={noop} />);
+    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={onToggleState} onConfigure={noop} userRole="admin" />);
 
     fireEvent.click(screen.getByText('Deprecate'));
     expect(onToggleState).not.toHaveBeenCalled();
@@ -99,7 +99,7 @@ describe('AgentCard — registry-backed APPROVED agents', () => {
   });
 
   it('states the deprecation is irreversible and the agent will not be dispatchable or releasable', () => {
-    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} />);
+    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={noop} onConfigure={noop} userRole="admin" />);
 
     fireEvent.click(screen.getByText('Deprecate'));
     expect(screen.getByText(/irreversible/i)).toBeInTheDocument();
@@ -109,7 +109,7 @@ describe('AgentCard — registry-backed APPROVED agents', () => {
   it('calls onToggleState with the agent once the confirm dialog is accepted', () => {
     const onToggleState = jest.fn();
     const agent = makeRegistryAgent('active');
-    render(<AgentCard agent={agent} onToggleState={onToggleState} onConfigure={noop} />);
+    render(<AgentCard agent={agent} onToggleState={onToggleState} onConfigure={noop} userRole="admin" />);
 
     fireEvent.click(screen.getByText('Deprecate'));
     fireEvent.click(screen.getByTestId('deprecate-confirm'));
@@ -119,7 +119,7 @@ describe('AgentCard — registry-backed APPROVED agents', () => {
 
   it('cancelling the confirm dialog does not call onToggleState', () => {
     const onToggleState = jest.fn();
-    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={onToggleState} onConfigure={noop} />);
+    render(<AgentCard agent={makeRegistryAgent('active')} onToggleState={onToggleState} onConfigure={noop} userRole="admin" />);
 
     fireEvent.click(screen.getByText('Deprecate'));
     fireEvent.click(screen.getByTestId('deprecate-cancel'));
@@ -268,10 +268,10 @@ describe('AgentCard — admin actions for inactive registry records (CIT-537)', 
       expect(screen.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
     });
 
-    it('hides Deprecate and Delete from a developer, who keeps Configure', () => {
+    it('hides Configure, Deprecate and Delete from a developer (CIT-660: the record is not a DRAFT)', () => {
       renderCard(agent, 'developer');
 
-      expect(screen.getByRole('button', { name: 'Configure' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Configure' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Deprecate' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
     });
@@ -432,6 +432,92 @@ describe('AgentCard — admin actions for inactive registry records (CIT-537)', 
       fireEvent.click(screen.getByRole('button', { name: 'Configure' }));
 
       expect(onConfigure).toHaveBeenCalledWith('agent-1');
+    });
+  });
+});
+
+/**
+ * CIT-660: the card offers Deprecate and Configure only to the roles the
+ * backend lets use them (updateAgentConfigRegistry, CIT-640). Deprecating is
+ * admin or architect at any status. Changing a registry record whose status
+ * is not DRAFT is admin or architect. A DRAFT, and a legacy record that has
+ * no registry status, stay open to the roles that could already configure.
+ */
+describe('AgentCard — role-gated Deprecate and Configure (CIT-660)', () => {
+  const noop = () => {};
+
+  function renderCard(agent: AgentConfig, userRole: string | undefined) {
+    return render(
+      <AgentCard
+        agent={agent}
+        userRole={userRole}
+        onToggleState={noop}
+        onConfigure={noop}
+        onDeprecate={noop}
+      />,
+    );
+  }
+  const configure = () => screen.queryByRole('button', { name: 'Configure' });
+  const deprecate = () => screen.queryByRole('button', { name: /^Deprecate$/ });
+
+  describe.each([
+    ['APPROVED', makeRegistryAgent('active', 'APPROVED')],
+    ['PENDING_APPROVAL', makeRegistryAgent('active', 'PENDING_APPROVAL')],
+    ['UPDATING', makeRegistryAgent('active', 'UPDATING')],
+    ['REJECTED', makeRegistryAgent('inactive', 'REJECTED')],
+    ['CREATE_FAILED', makeRegistryAgent('inactive', 'CREATE_FAILED')],
+  ])('non-draft registry record (%s)', (_status, agent) => {
+    it.each(['developer', 'project-manager', 'org-admin', 'viewer', undefined])(
+      'offers neither Configure nor Deprecate to %s',
+      (role) => {
+        renderCard(agent, role);
+
+        expect(configure()).not.toBeInTheDocument();
+        expect(deprecate()).not.toBeInTheDocument();
+      },
+    );
+
+    it.each(['admin', 'architect'])('offers Configure and Deprecate to %s', (role) => {
+      renderCard(agent, role);
+
+      expect(configure()).toBeInTheDocument();
+      expect(deprecate()).toBeInTheDocument();
+    });
+  });
+
+  describe('DRAFT registry record', () => {
+    const draft = makeRegistryAgent('maintenance', 'DRAFT');
+
+    it.each(['admin', 'architect', 'developer'])('still offers Configure to %s', (role) => {
+      renderCard(draft, role);
+
+      expect(configure()).toBeInTheDocument();
+    });
+
+    it.each(['project-manager', 'org-admin', undefined])('still offers no Configure to %s', (role) => {
+      renderCard(draft, role);
+
+      expect(configure()).not.toBeInTheDocument();
+    });
+
+    it('still offers Activate to a developer', () => {
+      renderCard(draft, 'developer');
+
+      expect(screen.getByText('Activate')).toBeInTheDocument();
+    });
+  });
+
+  describe('legacy record with no registry status', () => {
+    it.each(['admin', 'architect', 'developer'])('still offers Configure to %s', (role) => {
+      renderCard(makeLegacyAgent('active'), role);
+
+      expect(configure()).toBeInTheDocument();
+    });
+
+    it('still offers Deactivate to a developer', () => {
+      renderCard(makeLegacyAgent('active'), 'developer');
+
+      expect(screen.getByText('Deactivate')).toBeInTheDocument();
     });
   });
 });

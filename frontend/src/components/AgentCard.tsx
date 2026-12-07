@@ -15,6 +15,7 @@ import {
 } from './ui/alert-dialog';
 import { AgentConfig } from '../services/agentConfigService';
 import { registryStatusLabel } from './registry-status-label';
+import { mayDeprecateAgent, mayEditAgent } from './agent-write-access';
 
 interface AgentCardProps {
   agent: AgentConfig;
@@ -56,10 +57,15 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
   // Display name: prefer agent.name (from registry), then config.name, then agentId
   const displayName = (agent as any).name || config?.name || agent.agentId;
 
-  // Configure is offered to admin, architect and developer roles.
-  const canConfigure = userRole === 'admin' || userRole === 'architect' || userRole === 'developer';
-  // Deprecate (on an inactive record) and Delete are admin/architect actions,
-  // the same roles the backend requires to delete an agent.
+  // Configure is offered to admin, architect and developer roles, and on a
+  // Registry record that is not DRAFT only to admin and architect: the
+  // backend refuses any other caller (CIT-640, mirrored in agent-write-access).
+  const canConfigure =
+    (userRole === 'admin' || userRole === 'architect' || userRole === 'developer') &&
+    mayEditAgent(agent, userRole);
+  // Deprecate is admin/architect at any status (CIT-640). Delete is
+  // admin/architect too, the roles the backend requires to delete an agent.
+  const canDeprecate = mayDeprecateAgent(userRole);
   const canAdminister = userRole === 'admin' || userRole === 'architect';
 
   const registryBacked = isRegistryBacked(agent);
@@ -196,7 +202,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
         
         <div className="flex gap-2 pt-2">
           {isTerminalDeprecated ? null : isInactiveRegistryRecord ? (
-            canAdminister && (
+            canDeprecate && (
               <Button
                 variant="outline"
                 size="sm"
@@ -208,15 +214,17 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
               </Button>
             )
           ) : agent.state === 'active' && registryBacked ? (
-            <Button
-              variant="outline"
-              size="sm"
-              className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
-              onClick={() => setShowDeprecateConfirm(true)}
-            >
-              <AlertTriangle className="size-4 mr-1" />
-              Deprecate
-            </Button>
+            canDeprecate && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+                onClick={() => setShowDeprecateConfirm(true)}
+              >
+                <AlertTriangle className="size-4 mr-1" />
+                Deprecate
+              </Button>
+            )
           ) : agent.state === 'active' ? (
             <Button
               variant="outline"

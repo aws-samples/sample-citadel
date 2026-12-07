@@ -191,6 +191,14 @@ filtered, and a non-admin with no organisation claim is refused; an agent that s
 approval still needs an admin decision unless the registry was deployed with
 `registryAutoApproval=true`.
 
+The Agent Catalog mirrors this rule so it does not offer an action the backend
+will refuse (CIT-660). `AgentCard` and `AgentDetails` show Deprecate only to an
+admin or architect. On a Registry record whose status is not `DRAFT`, they show
+Configure (the card), and Edit on the details and code tabs, only to an admin
+or architect. A `DRAFT` and a legacy record with no registry status keep the
+buttons they had. The rule lives in `frontend/src/components/agent-write-access.ts`.
+The backend check stays the control; a caller who skips the UI is still refused.
+
 Transient / error (reported by the AgentCore Registry service directly; not
 targets of `updateResourceStatus`, so `REGISTRY_TRANSITIONS` does not model
 them):

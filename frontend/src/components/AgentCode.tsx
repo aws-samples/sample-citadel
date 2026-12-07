@@ -19,6 +19,8 @@ interface AgentCodeProps {
   onStartEdit: () => void;
   onSave: () => void;
   onCancel: () => void;
+  /** When false the Edit button is not offered. Defaults to true. */
+  canEdit?: boolean;
 }
 
 export const AgentCodeTab: React.FC<AgentCodeProps> = ({
@@ -29,6 +31,7 @@ export const AgentCodeTab: React.FC<AgentCodeProps> = ({
   onStartEdit,
   onSave,
   onCancel,
+  canEdit = true,
 }) => {
   const handleEditorMount = (_editor: editor.IStandaloneCodeEditor, monaco: MonacoNamespace) => {
     // Configure Python language for better f-string support
@@ -178,7 +181,7 @@ export const AgentCodeTab: React.FC<AgentCodeProps> = ({
       <div className="code-editor-header">
         <h3 className="config-section-title">Agent Code</h3>
         <div className="config-section-actions">
-          {!isCreating && !isEditing && (
+          {!isCreating && !isEditing && canEdit && (
             <Button
               variant="outline"
               onClick={onStartEdit}
