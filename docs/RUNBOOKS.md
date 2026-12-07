@@ -64,6 +64,7 @@ Procedures
 - [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip)
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
+- [Worker-state ttl backfill](#worker-state-ttl-backfill)
 
 ## Shared Lambda error triage
 
@@ -216,7 +217,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Remediation.**
 
 1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
-2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded. Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is missing or still backfilling after the deploy, DynamoDB refuses the Query and the parked sweep is skipped with a warning (`skipping the parked sweep for this run`), without raising, so this alarm does not fire for it; the tracking-table sweep runs first and still fails stalled workflows, and the parked sweep resumes once the index is `ACTIVE`.
+2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows written since PR #822 expire after 7 days through the table TTL, so growth is bounded; rows written before it have no `ttl` until the [worker-state ttl backfill](#worker-state-ttl-backfill) has run in that environment. The Scan itself is a recorded, accepted deviation with a review date ([ADR 0004](adr/0004-watchdog-tracking-table-scan.md)). Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is missing or still backfilling after the deploy, DynamoDB refuses the Query and the parked sweep is skipped with a warning (`skipping the parked sweep for this run`), without raising, so this alarm does not fire for it; the tracking-table sweep runs first and still fails stalled workflows, and the parked sweep resumes once the index is `ACTIVE`.
 3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
 
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
@@ -1153,3 +1154,36 @@ The scan is read-only (`s3:ListAllMyBuckets`, `s3:GetBucketTagging`, `dynamodb:S
 | `tags-unreadable` | `GetBucketTagging` failed for a reason other than "no tags". | Fix the permission or region and run the scan again. |
 
 Escalation: any `platform-bucket-tagged` finding goes to the security owner at once.
+
+<a id="worker-state-ttl-backfill"></a>
+## Worker-state ttl backfill
+
+This is a one-time procedure, not an alarm. The supervisor watchdog scans `citadel-worker-state-<env>` every 5 minutes. The Scan is kept because the table is TTL-bounded ([ADR 0004](adr/0004-watchdog-tracking-table-scan.md)), but a tracking row written before PR #822 has no `ttl`, never expires and is read by every scan. `backend/scripts/backfill-worker-state-ttl.ts` gives each such row `ttl = now + 7 days`, the lifetime the supervisor gives a new row (`TRACKING_ROW_TTL_SECONDS` in `arbiter/supervisor/index.py`; a unit test keeps the two equal).
+
+**When.** Once per environment, by the owner, after the release that holds the script. Running it again is safe and finds nothing once every row has a `ttl`.
+
+**How.** From `backend/`, with credentials for the target account, dry run first:
+
+```bash
+npm run backfill:worker-state-ttl -- --environment <env> --region <region>
+# read the summary, then:
+npm run backfill:worker-state-ttl -- --environment <env> --region <region> --apply
+```
+
+The script refuses to run without `--environment` and without a region (`--region`, `AWS_REGION` or `AWS_DEFAULT_REGION`). The table is `citadel-worker-state-<env>`. The dry run reads only `requestId` and `ttl` and writes nothing.
+
+**Expected output.** A JSON summary and up to five sample request ids; no other row attribute is read or printed.
+
+| Field | Meaning |
+| --- | --- |
+| `scanned` | Rows read. |
+| `eligible` | Rows with no `ttl` attribute. After `--apply`, this is what the run tried to update. |
+| `updated` | Rows given a `ttl` (`--apply` only). |
+| `skipped` | Eligible rows that another writer stamped, or deleted, before the update. The write is conditional on the row existing and having no `ttl`, so the writer wins and nothing is recreated. |
+| `failed` | Updates that errored, or rows without a `requestId`. |
+
+Exit codes: 0 nothing left to do; 1 a failure (re-run, and read the `ERROR` lines); 3 a dry run found rows that `--apply` would update. After a successful `--apply`, a second dry run reports `eligible` 0 and exits 0.
+
+**What it does not do.** It never changes a row that has a `ttl`, and it does not skip open rows: a legacy open row has no `createdAt`, so the watchdog could never fail it, and a new row gets the same 7 days whether it is open, complete or parked. DynamoDB deletes a row some time after its `ttl` passes, so a row is not removed at the moment the ttl is set or reached.
+
+**Escalation.** A non-zero `failed` after a re-run goes to the platform on-call engineer. Record the environment, the counts and the first error line.

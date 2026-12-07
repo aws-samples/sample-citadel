@@ -29,6 +29,7 @@
     "backfill:org-name-reservations": "ts-node scripts/backfill-org-name-reservations.ts",
     "backfill:registry-status": "ts-node scripts/backfill-registry-status.ts",
     "backfill:membership-roles": "ts-node scripts/backfill-membership-roles.ts",
+    "backfill:worker-state-ttl": "ts-node scripts/backfill-worker-state-ttl.ts",
     "backfill:user-org-membership": "ts-node scripts/backfill-user-org-membership.ts",
     "datastores:scan-s3-tags": "ts-node --project tsconfig.scripts.json scripts/scan-s3-datastore-tags.ts",
     "integrations:scan-types": "ts-node --project tsconfig.scripts.json scripts/scan-integration-types.ts",

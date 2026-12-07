@@ -169,6 +169,15 @@ plus its name reservations); a table that cannot be read stops the run before an
 write. Exit code 1 when any record was refused, any approval is outstanding or
 any error occurred. Re-running is safe: stamped records are skipped.
 
+## backfill-worker-state-ttl
+
+Gives tracking rows in `citadel-worker-state-<env>` that have no `ttl` one (`now + 7 days`, the lifetime the supervisor gives a new row), so the supervisor watchdog's Scan reads a TTL-bounded table (CIT-656, [ADR 0004](../../docs/adr/0004-watchdog-tracking-table-scan.md)). The update is conditional on the row existing and still having no `ttl`; a row that has a `ttl` is never touched. Dry run is the default; `--environment` and a region are required. Procedure and expected output: [RUNBOOKS.md](../../docs/RUNBOOKS.md#worker-state-ttl-backfill).
+
+```bash
+npm run backfill:worker-state-ttl -- --environment <env> --region <region>          # dry run
+npm run backfill:worker-state-ttl -- --environment <env> --region <region> --apply
+```
+
 ## sweep-kind-mismatches
 
 Owner-run (CIT-544, CIT-517). The registry stores apps and agents under one
