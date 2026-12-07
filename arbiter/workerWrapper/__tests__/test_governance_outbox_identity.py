@@ -35,7 +35,7 @@ from test_constitution_gate_scope_and_snapshot import _state  # noqa: E402
 
 def _snapshot(tmp_path):
     return prepare_governance_snapshot(
-        execution_id='exec-1', registry_id=None,
+        execution_id='exec-1', registry_id=None, agent_id='agent-A',
         load_state_fn=lambda registry_id=None: _state(),
         execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
         directory=str(tmp_path),
@@ -176,6 +176,39 @@ class TestOutboxIdentityStamping:
         ids = constitution_gate.snapshot_scope_ids(path)
 
         assert ids == frozenset(u.unit_id for u in _state().authority_units)
+
+    def test_another_agents_unit_id_is_not_an_accepted_scope(self, tmp_path, capsys):
+        """CIT-642: the snapshot (and so the allowed scopes) holds only the
+        dispatching agent's reachable units, so a child cannot name a unit
+        that belongs to another agent or application."""
+        from governance.hierarchy import GovernanceState
+        from test_constitution_gate_scope_and_snapshot import _unit_for
+
+        state = GovernanceState(authority_units=[
+            _unit_for('own-unit', 'agent-A'),
+            _unit_for('fabricator-app-org-b-create-agents', 'fabricator'),
+        ])
+        path = prepare_governance_snapshot(
+            execution_id='exec-1', registry_id=None, agent_id='agent-A',
+            load_state_fn=lambda registry_id=None: state,
+            execution_lookup_fn=lambda _e: {'executionId': 'exec-1'},
+            directory=str(tmp_path),
+        )
+        identity = OutboxIdentity(
+            workflow_id='exec-1', org_id='org-1', agent_id='agent-A',
+            allowed_scopes=constitution_gate.snapshot_scope_ids(path),
+        )
+
+        result, written = _drain(tmp_path, [
+            _child_finding(scope_evaluated='fabricator-app-org-b-create-agents'),
+            _child_finding(scope_evaluated='own-unit'),
+        ], identity=identity)
+
+        assert [w.scope_evaluated for w in written] == ['own-unit']
+        assert result.rejected == 1
+        emf = [json.loads(line) for line in capsys.readouterr().out.splitlines()
+               if '"_aws"' in line][0]
+        assert emf['GovernanceOutboxRejected'] == 1
 
     def test_forged_line_does_not_stop_the_legitimate_ones(self, tmp_path):
         result, written = _drain(tmp_path, [

@@ -3781,10 +3781,12 @@ export class ArbiterStack extends cdk.Stack {
           reason:
             "cloudwatch:PutMetricData has no resource-level scoping (narrowed by " +
             "a cloudwatch:namespace condition to Citadel/Arbiter). The export " +
-            "writes objects under keys DynamoDB chooses (<prefix>/AWSDynamoDB/" +
-            "<exportId>/...) in the archive bucket only, and DescribeExport is " +
-            "addressed by export id (<table>/export/<id>), neither known at " +
-            "deploy time.",
+            "writes objects under keys DynamoDB chooses in the archive bucket " +
+            "only (a full export under <prefix>/full/AWSDynamoDB/<exportId>/" +
+            "data/, incremental exports under the shared <prefix>/incremental/" +
+            "AWSDynamoDB/data/ and per-export manifests), and DescribeExport " +
+            "is addressed by export id (<table>/export/<id>), neither known " +
+            "at deploy time.",
           appliesTo: ["Resource::*", { regex: "/^Resource::.*\\/\\*$/" }],
         },
       ],
@@ -3824,15 +3826,26 @@ export class ArbiterStack extends cdk.Stack {
       targets: [new targets.LambdaFunction(ledgerExportFunction)],
     });
 
-    // Export lag: now minus the end of the newest COMPLETED export, emitted by
-    // every run. Over 36 h for four 6 h periods in a row, or no data for as
-    // long (the Lambda stopped running), means rows are at risk of expiring
-    // un-archived. Four periods keeps a fresh deploy (no data for the first 6
-    // h) from alarming.
+    // Export lag, emitted by every run (arbiter/ledgerExport/index.py): now
+    // minus the end of the newest COMPLETED export, or, until one completes,
+    // now minus the first run. Over 36 h for four 6 h periods in a row means
+    // rows are at risk of expiring un-archived.
+    // Missing data is MISSING, not breaching (CIT-638). With breaching, a new
+    // alarm went to ALARM seconds after it was created: the four periods it
+    // looks back over predate the deploy and had no data. It stayed there
+    // until the first datapoint, which came with the first scheduled run 6 h
+    // after the rule is created, because the first run emitted nothing. With
+    // MISSING a new alarm stays in its initial INSUFFICIENT_DATA state, which
+    // ran no action in a 6-minute dev test on 2026-12-06 (docs/RUNBOOKS.md
+    // citadel-ledger-export-lag). The same topic is attached as the
+    // INSUFFICIENT_DATA action, so an exporter that stops reporting after the
+    // alarm has been OK still notifies.
     // The operationalAlarms action loop above has already run (the ledger
     // table is created below it), so the topic action is attached here.
-    const ledgerExportAlarms = [
-      new cloudwatch.Alarm(this, "LedgerExportLagAlarm", {
+    const ledgerExportLagAlarm = new cloudwatch.Alarm(
+      this,
+      "LedgerExportLagAlarm",
+      {
         alarmName: `citadel-ledger-export-lag-${props.environment}`,
         metric: new cloudwatch.Metric({
           namespace: "Citadel/Arbiter",
@@ -3846,14 +3859,17 @@ export class ArbiterStack extends cdk.Stack {
         datapointsToAlarm: 4,
         comparisonOperator:
           cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+        treatMissingData: cloudwatch.TreatMissingData.MISSING,
         alarmDescription: describeAlarm(
           "The governance ledger export is more than 36 hours behind, or has " +
             "stopped reporting. Ledger rows expire after 365 days; an export " +
             "that stays down risks losing audit rows beyond that.",
           "citadel-ledger-export-lag",
         ),
-      }),
+      },
+    );
+    const ledgerExportAlarms = [
+      ledgerExportLagAlarm,
       new cloudwatch.Alarm(this, "LedgerExportErrorAlarm", {
         alarmName: `citadel-ledger-export-errors-${props.environment}`,
         metric: ledgerExportFunction.metricErrors({
@@ -3874,6 +3890,10 @@ export class ArbiterStack extends cdk.Stack {
     for (const alarm of ledgerExportAlarms) {
       alarm.addAlarmAction(new cw_actions.SnsAction(operationalAlarmTopic));
     }
+    // Only the lag alarm: the error alarm treats missing data as not breaching.
+    ledgerExportLagAlarm.addInsufficientDataAction(
+      new cw_actions.SnsAction(operationalAlarmTopic),
+    );
 
     // ============================================================
     // Governance legibility wiring for WorkerAgentWrapper (Bug C)

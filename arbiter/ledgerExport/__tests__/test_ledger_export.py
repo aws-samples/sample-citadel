@@ -16,7 +16,11 @@ Contract under test:
     run re-covers the same window (no gap) and the failure is counted;
   * a watermark older than the PITR window forces a FULL export again;
   * a window shorter than 15 minutes is skipped;
-  * ``LedgerExportLagSeconds`` is emitted on every run once a watermark exists;
+  * ``LedgerExportLagSeconds`` is emitted on every run (CIT-638): with a
+    watermark it is now minus the watermark; without one it is now minus the
+    time of the exporter's first run, which the first run stores once in the
+    state (``firstRunAt``, never overwritten), so the first run emits 0 and a
+    FULL export that never completes makes the value grow;
   * state lives in one SSM parameter; a missing parameter means first run.
 
 All AWS is mocked; no network or credentials are touched.
@@ -62,6 +66,7 @@ class Harness:
         self.ssm = MagicMock(name="ssm")
         self.cw = MagicMock(name="cloudwatch")
         self.saved: list[dict] = []
+        self.puts: list[dict] = []
 
         if state is None:
             self.ssm.get_parameter.side_effect = ClientError(
@@ -71,13 +76,15 @@ class Harness:
             self.ssm.get_parameter.return_value = {
                 "Parameter": {"Value": json.dumps(state)}
             }
-        self.ssm.put_parameter.side_effect = lambda **kw: self.saved.append(
-            json.loads(kw["Value"])
-        )
+        self.ssm.put_parameter.side_effect = self._put
         self.ddb.describe_export.return_value = describe or {}
         self.ddb.export_table_to_point_in_time.return_value = {
             "ExportDescription": {"ExportArn": TABLE_ARN + "/export/01"}
         }
+
+    def _put(self, **kw):
+        self.puts.append(kw)
+        self.saved.append(json.loads(kw["Value"]))
 
     def __enter__(self):
         self._patches = [
@@ -157,11 +164,53 @@ class TestFirstRun:
         assert state["pending"]["type"] == "FULL_EXPORT"
         assert state["pending"]["toTime"] == _epoch(NOW)
 
-    def test_no_lag_metric_without_a_watermark(self):
+    def test_first_run_emits_a_lag_of_zero(self):
         with Harness() as h:
             le.handler({}, None)
 
-        assert h.lag() is None
+        assert h.lag() == 0
+
+    def test_first_run_stores_its_time_in_the_state(self):
+        with Harness() as h:
+            le.handler({}, None)
+
+        assert h.saved[-1]["firstRunAt"] == _epoch(NOW)
+
+    def test_first_run_state_is_written_with_overwrite_false(self):
+        with Harness() as h:
+            le.handler({}, None)
+
+        assert [p["Overwrite"] for p in h.puts] == [False]
+
+    def test_a_run_that_lost_the_create_race_keeps_the_stored_state(self):
+        # Another first run created the parameter between our read and write.
+        stored = {
+            "watermark": None,
+            "pending": None,
+            "firstRunAt": _epoch(NOW - timedelta(hours=3)),
+        }
+        with Harness() as h:
+            h.ssm.get_parameter.side_effect = [
+                ClientError({"Error": {"Code": "ParameterNotFound"}}, "GetParameter"),
+                {"Parameter": {"Value": json.dumps(stored)}},
+            ]
+            h.ssm.put_parameter.side_effect = ClientError(
+                {"Error": {"Code": "ParameterAlreadyExists"}}, "PutParameter"
+            )
+            result = le.handler({}, None)
+
+        assert h.ssm.put_parameter.call_count == 1
+        assert h.ssm.put_parameter.call_args.kwargs["Overwrite"] is False
+        assert result["started"] == "FULL_EXPORT"
+        assert h.lag() == 3 * 3600
+
+    def test_another_put_error_is_not_swallowed(self):
+        with Harness() as h:
+            h.ssm.put_parameter.side_effect = ClientError(
+                {"Error": {"Code": "AccessDeniedException"}}, "PutParameter"
+            )
+            with pytest.raises(ClientError):
+                le.handler({}, None)
 
 
 class TestPendingExport:
@@ -213,6 +262,96 @@ class TestPendingExport:
         spec = h.started()["IncrementalExportSpecification"]
         assert spec["ExportFromTime"] == NOW - timedelta(hours=30)
         assert h.metric("LedgerExportFailures") == 1
+
+
+class TestLagWithoutWatermark:
+    """CIT-638: no watermark yet, the lag is measured from the first run."""
+
+    FIRST = NOW - timedelta(hours=40)
+
+    def _state(self, **over):
+        state = {
+            "watermark": None,
+            "firstRunAt": _epoch(self.FIRST),
+            "pending": {
+                "arn": TABLE_ARN + "/export/01",
+                "type": "FULL_EXPORT",
+                "toTime": _epoch(self.FIRST),
+            },
+        }
+        state.update(over)
+        return state
+
+    def test_a_later_run_emits_now_minus_the_first_run(self):
+        with Harness(
+            self._state(), {"ExportDescription": {"ExportStatus": "IN_PROGRESS"}}
+        ) as h:
+            le.handler({}, None)
+
+        assert h.lag() == 40 * 3600
+
+    def test_the_first_run_time_is_not_overwritten(self):
+        # A failed FULL export is restarted with a later export time; the lag
+        # still counts from the first run.
+        with Harness(
+            self._state(),
+            {"ExportDescription": {"ExportStatus": "FAILED", "FailureCode": "X"}},
+        ) as h:
+            le.handler({}, None)
+
+        assert h.started()["ExportType"] == "FULL_EXPORT"
+        assert h.saved[-1]["firstRunAt"] == _epoch(self.FIRST)
+        assert h.lag() == 40 * 3600
+
+    def test_the_pending_full_export_start_is_used_when_no_first_run_is_stored(self):
+        state = self._state()
+        del state["firstRunAt"]
+        with Harness(
+            state, {"ExportDescription": {"ExportStatus": "IN_PROGRESS"}}
+        ) as h:
+            le.handler({}, None)
+
+        assert h.lag() == 40 * 3600
+        assert h.saved[-1]["firstRunAt"] == _epoch(self.FIRST)
+
+    def test_a_failed_pending_full_export_start_is_used_when_no_first_run_is_stored(
+        self,
+    ):
+        # A state written before CIT-638: its FULL export started 40 h ago and
+        # has now ended FAILED. The lag counts from that start, not from now.
+        state = self._state()
+        del state["firstRunAt"]
+        with Harness(
+            state,
+            {"ExportDescription": {"ExportStatus": "FAILED", "FailureCode": "X"}},
+        ) as h:
+            le.handler({}, None)
+
+        assert h.started()["ExportType"] == "FULL_EXPORT"
+        assert h.saved[-1]["firstRunAt"] == _epoch(self.FIRST)
+        assert h.lag() == 40 * 3600
+
+    def test_a_later_save_overwrites_and_carries_the_stored_first_run_time(self):
+        with Harness(
+            self._state(),
+            {"ExportDescription": {"ExportStatus": "FAILED", "FailureCode": "X"}},
+        ) as h:
+            le.handler({}, None)
+
+        assert [p["Overwrite"] for p in h.puts] == [True]
+        assert h.saved[-1]["firstRunAt"] == _epoch(self.FIRST)
+
+    def test_a_watermark_is_unchanged_by_the_first_run_time(self):
+        state = self._state(watermark=_epoch(NOW - timedelta(hours=24)), pending=None)
+        with Harness(state) as h:
+            le.handler({}, None)
+
+        assert h.lag() == 24 * 3600
+
+    def test_a_metric_error_does_not_fail_the_first_run(self):
+        with Harness() as h:
+            h.cw.put_metric_data.side_effect = RuntimeError("cw down")
+            assert le.handler({}, None)["started"] == "FULL_EXPORT"
 
 
 class TestSteadyState:

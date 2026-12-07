@@ -132,9 +132,18 @@ jest.mock("../../utils/events", () => ({
 
 // ── Fixtures ───────────────────────────────────────────────────────────────
 
-/** AppSync identity carrying a tenant claim (so extractOrgFromEvent resolves). */
+/**
+ * AppSync identity carrying a tenant claim (so extractOrgFromEvent resolves).
+ * The caller is an architect: updating a record that is not a DRAFT needs
+ * admin or architect (CIT-640).
+ */
 const eventWithOrg = {
-  identity: { claims: { "custom:organization": "test-org-a" } },
+  identity: {
+    claims: {
+      "custom:organization": "test-org-a",
+      "cognito:groups": ["architect"],
+    },
+  },
 };
 
 const importedMeta = (status: "pending" | "attested") => ({

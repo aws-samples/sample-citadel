@@ -335,7 +335,7 @@ class TestPerInvocationDirectory:
 
 def _snapshot(tmp_path):
     path = prepare_governance_snapshot(
-        execution_id='exec-1', registry_id=None,
+        execution_id='exec-1', registry_id=None, agent_id='agent-1',
         load_state_fn=lambda registry_id=None: _state(),
         execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
         directory=str(tmp_path),

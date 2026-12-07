@@ -462,14 +462,36 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(mockUpdateResource).not.toHaveBeenCalled();
     });
 
-    test("same-org caller is allowed", async () => {
-      const record = recordWithOrg("agent-1", "test-org-a");
+    // CIT-640: editing a record whose registry status is not DRAFT needs admin
+    // or architect. The role gate itself is covered in
+    // agent-config-resolver-update-role-gate.test.ts; these two pin the org
+    // gate's same-org pass for a DRAFT (any member) and an APPROVED record
+    // (architect).
+    test("same-org caller is allowed to edit a DRAFT record", async () => {
+      const record = {
+        ...recordWithOrg("agent-1", "test-org-a"),
+        status: "DRAFT",
+      };
       mockGetResource.mockResolvedValue(record);
       mockUpdateResource.mockResolvedValue(record);
 
       const result = await updateAgentConfigRegistry(
         { agentId: "agent-1", categories: ["x"] },
         sameOrgEvent,
+      );
+
+      expect(mockUpdateResource).toHaveBeenCalled();
+      expect(result.agentId).toBe("agent-1");
+    });
+
+    test("same-org architect is allowed to edit an APPROVED record", async () => {
+      const record = recordWithOrg("agent-1", "test-org-a");
+      mockGetResource.mockResolvedValue(record);
+      mockUpdateResource.mockResolvedValue(record);
+
+      const result = await updateAgentConfigRegistry(
+        { agentId: "agent-1", categories: ["x"] },
+        architectSameOrgEvent,
       );
 
       expect(mockUpdateResource).toHaveBeenCalled();

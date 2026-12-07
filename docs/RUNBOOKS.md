@@ -224,13 +224,20 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 <a id="citadel-ledger-export-lag"></a>
 ## citadel-ledger-export-lag
 
-**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row, or the metric had no data for as long (missing data counts as a breach). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket; the metric is the time since the end of the newest completed export. Ledger rows expire from the table after 365 days, so an export that stays down for months puts audit rows at risk of being lost.
+**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row (state `ALARM`), or the alarm went to `INSUFFICIENT_DATA` after it had been `OK` (the exporter stopped reporting). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket. Every run emits the metric: the time since the end of the newest completed export, or, until the first export completes, the time since the exporter's first run (the first run stores that time once, as `firstRunAt` in the state parameter, with a create-only write, and emits 0; `firstRunAt` stays null on an environment whose first export completed before CIT-638, where the watermark dates the lag). A first full export that never completes therefore makes the lag grow until the alarm fires. Ledger rows expire from the table after 365 days, so an export that stays down for months puts audit rows at risk of being lost.
+
+**Alarm states.** The alarm treats missing data as missing, and the same notification topic is attached to its `ALARM` and `INSUFFICIENT_DATA` actions.
+
+- `ALARM`: the lag stayed above 36 hours for four 6 hour periods.
+- `INSUFFICIENT_DATA` after the alarm has been `OK`: the exporter stopped reporting (stalled or disabled). Triage it like `ALARM`.
+- `INSUFFICIENT_DATA` on a new environment: expected until the first scheduled run, up to 6 hours after the schedule rule is created. No notification was observed for it. Test evidence, 2026-12-06 (dev): an alarm of this shape (6 hour period, 4 of 4, threshold 129600, missing data treated as missing, one SNS topic as its `ALARM` and `INSUFFICIENT_DATA` action) on a metric that was never emitted stayed in its initial `INSUFFICIENT_DATA` state for the 6 minutes it was watched, with no state update, no action in its history and no SNS publish. After a manual `OK` state it returned to `INSUFFICIENT_DATA`, ran the action and published once. The window was 6 minutes; this is an observation, not documented CloudWatch behaviour.
+- Go-live check: the alarm is `OK` after the first scheduled run.
 
 **First checks.**
 
 1. Open the `LedgerExportFunction` log group. Each run logs `ledger export: started ...`, `... still in progress`, `... completed` or `... ended FAILED (<code>)`.
-2. Check the EventBridge rule `citadel-ledger-export-<env>` is enabled and has recent invocations. No data usually means the rule is disabled, the function is failing before it emits, or the function was deleted.
-3. Read the state parameter `/citadel/<env>/ledger-export/state` (JSON): `watermark` is the epoch second up to which rows are archived, `pending` is the export started by the last run.
+2. Check the EventBridge rule `citadel-ledger-export-<env>` is enabled and has recent invocations. `INSUFFICIENT_DATA` after `OK` usually means the rule is disabled, the function is failing before it emits, or the function was deleted.
+3. Read the state parameter `/citadel/<env>/ledger-export/state` (JSON): `watermark` is the epoch second up to which rows are archived, `pending` is the export started by the last run, `firstRunAt` is the epoch second of the exporter's first run (it dates the lag while `watermark` is null; do not edit it; it is null on an environment whose first export completed before CIT-638).
 4. In the DynamoDB console, open the ledger table, Exports and streams, and read the status and failure reason of the export named in `pending.arn`.
 
 **Likely causes.**
@@ -243,7 +250,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Remediation.**
 
 1. Fix the cause named by the log or the export's failure reason, then wait for the next run (6 hours) or invoke the function by hand. A failed export keeps the watermark, so the next export re-covers the same window; nothing is skipped.
-2. Never edit the state parameter to move the watermark forward: rows before it would never be archived. To force a fresh full export, delete the parameter; the next run starts a full export.
+2. Never edit the state parameter to move the watermark forward: rows before it would never be archived. To force a fresh full export, delete the parameter; the next run starts a full export and stores a new `firstRunAt`.
 3. The lag falls back under the threshold once an export completes and the next run records it.
 
 **Restore and query.** Exports are DynamoDB JSON in gzip files. The first (full) export keeps its data files under `s3://<bucket>/ledger/<env>/full/AWSDynamoDB/<exportId>/data/`. A later (incremental) export keeps only `_started` and its manifests under `.../incremental/AWSDynamoDB/<exportId>/`; the data files of every incremental export share one folder, `.../incremental/AWSDynamoDB/data/`, so find an export's files through the `dataFileS3Key` entries in its `manifest-files.json` (one JSON object per line, each with the full key). An incremental export of a window with no changes still writes data files, each an empty 20-byte gzip. Each file has one `{"Item": {...}}` per line (incremental exports use `NewImage` / `OldImage` and `Keys`; a TTL expiry shows as a record with no `NewImage`). The archived rows are the `NewImage` records.

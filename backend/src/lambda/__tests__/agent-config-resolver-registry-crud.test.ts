@@ -130,9 +130,15 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
   // Fixture identity that carries a tenant claim the same way AppSync
   // delivers it in production. Tests pass this to the registry-path
   // functions as the second arg so extractOrgFromEvent resolves without
-  // falling back to Cognito.
+  // falling back to Cognito. The caller is an architect: updating a record
+  // that is not a DRAFT needs admin or architect (CIT-640).
   const eventWithOrg = {
-    identity: { claims: { "custom:organization": "test-org-a" } },
+    identity: {
+      claims: {
+        "custom:organization": "test-org-a",
+        "cognito:groups": ["architect"],
+      },
+    },
   };
 
   beforeEach(() => {
@@ -701,7 +707,12 @@ describe("Registry-backed CRUD functions (task 6.4)", () => {
       await updateAgentConfigRegistry(
         { agentId: "agent-1", categories: ["new-cat"] },
         {
-          identity: { claims: { "custom:organization": "original-owner-org" } },
+          identity: {
+            claims: {
+              "custom:organization": "original-owner-org",
+              "cognito:groups": ["architect"],
+            },
+          },
         },
       );
 

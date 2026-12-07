@@ -127,7 +127,12 @@ import { handler, _resetRegistryService } from "../agent-config-resolver";
 // admin behaviour can supply their own identity.
 const defaultIdentity = {
   sub: "test-user",
-  claims: { "custom:organization": "test-org-a" },
+  // An architect: updating a record that is not a DRAFT needs admin or
+  // architect (CIT-640).
+  claims: {
+    "custom:organization": "test-org-a",
+    "cognito:groups": ["architect"],
+  },
 };
 
 const makeEvent = (
@@ -493,7 +498,12 @@ describe("handler switch dispatch (task 6.5)", () => {
         makeEvent(
           "updateAgentConfig",
           { input: { agentId: "agent-r1", categories: ["x"] } },
-          { claims: { "custom:organization": "original-owner-org" } },
+          {
+            claims: {
+              "custom:organization": "original-owner-org",
+              "cognito:groups": ["architect"],
+            },
+          },
         ),
       );
 

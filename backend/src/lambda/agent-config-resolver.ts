@@ -176,8 +176,13 @@ const AGENT_CONFIG_TABLE = process.env.AGENT_CONFIG_TABLE!;
  * architect-reserved, the same trust tier used for comparable mutations
  * elsewhere in this codebase (agent-import-resolver.ts gates import/attest/
  * activate/gateway-publish on isAdminFromEvent || hasRoleFromEvent(event,
- * 'architect')). NOT applied to activate/update/create — those remain
- * org-membership-gated only, per the same decision.
+ * 'architect')). NOT applied to create or activateProjectAgents — those
+ * remain org-membership-gated only.
+ *
+ * CIT-640 extends it to updateAgentConfigRegistry for the destructive cases:
+ * deprecating an agent, and changing any record whose registry status is not
+ * DRAFT (see assertMayChangeAgent). Authoring and submitting a DRAFT stays
+ * open to every member of the organisation.
  */
 const REQUIRED_WRITE_ROLE = "architect";
 
@@ -1278,6 +1283,28 @@ export async function updateAgentConfigRegistry(
     throw new Error(`Agent config not found: ${input.agentId}`);
   }
 
+  // CIT-640 role gate, after the org gate and kind guard (so a cross-org
+  // caller learns nothing) and before any trust-path or tag work. Deprecating
+  // is terminal, and a write to a record that is not DRAFT demotes or ends it
+  // (APPROVED and REJECTED fall back to DRAFT on a content write, and a state
+  // equal to the current status still reaches updateResource), so both need
+  // admin or architect, even when the call carries no content. A DRAFT stays
+  // open to every member of the organisation.
+  // A null or empty state means "no state change" (the same truthiness test
+  // as desiredRegistryStatus below), so it never reaches toRegistryStatus.
+  const isDeprecateRequest =
+    !!input.state &&
+    registryService.toRegistryStatus(input.state) ===
+      RegistryRecordStatusValues.DEPRECATED;
+  if (isDeprecateRequest) {
+    assertMayChangeAgent(input.agentId, event, "deprecate");
+  } else if (existing.status !== "DRAFT") {
+    // Raw string, like the approval-invalidated check at the end of this
+    // function, so a test that stubs the registry-service module without the
+    // status enum still works. A record with no status fails closed.
+    assertMayChangeAgent(input.agentId, event, "edit");
+  }
+
   // CIT-042 tag-policy enforcement: validate tags ONLY when input.tags is
   // present (decision ad393b11). Update without tags → skip enforcement.
   if (input.tags !== undefined) {
@@ -1701,17 +1728,23 @@ export async function updateAgentConfigRegistry(
 }
 
 /**
- * Role check shared by both delete paths: admin, or the architect role
- * (decision 31ee5b5d). Callers run it after the org gate so a cross-org
- * caller never learns whether they merely lack the role.
+ * Role check shared by both delete paths and the destructive update cases:
+ * admin, or the architect role (decision 31ee5b5d, CIT-640). Callers run it
+ * after the org gate so a cross-org caller never learns whether they merely
+ * lack the role. It reads the token's groups directly and is not staged by
+ * the role-gate mode.
  */
-function assertMayDeleteAgent(agentId: string, event?: OrgScopedEvent): void {
+function assertMayChangeAgent(
+  agentId: string,
+  event: OrgScopedEvent | undefined,
+  action: "delete" | "deprecate" | "edit",
+): void {
   if (
     !isAdminFromEvent(event) &&
     !hasRoleFromEvent(event, REQUIRED_WRITE_ROLE)
   ) {
     throw new Error(
-      `Access denied: requires ${REQUIRED_WRITE_ROLE} role to delete agent ${agentId}`,
+      `Access denied: requires ${REQUIRED_WRITE_ROLE} role to ${action} agent ${agentId}`,
     );
   }
 }
@@ -1785,7 +1818,7 @@ export async function deleteAgentConfigRegistry(
       throw new Error(`Agent config not found: ${agentId}`);
     }
 
-    assertMayDeleteAgent(agentId, event);
+    assertMayChangeAgent(agentId, event, "delete");
 
     if (isGatewayPublished(existing)) {
       return {
@@ -2634,7 +2667,7 @@ async function deleteAgentConfig(
       throw new Error(`Agent config not found: ${agentId}`);
     }
 
-    assertMayDeleteAgent(agentId, event);
+    assertMayChangeAgent(agentId, event, "delete");
 
     await docClient.send(
       new DeleteCommand({
