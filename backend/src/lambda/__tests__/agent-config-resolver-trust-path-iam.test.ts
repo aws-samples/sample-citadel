@@ -217,7 +217,14 @@ const approvedRecord = () => ({
 const activateEvent = () => ({
   info: { fieldName: "updateAgentConfig" },
   arguments: { input: { agentId: AGENT_ID, state: "active" } },
-  identity: { claims: { "custom:organization": "org-1" } },
+  // An architect: activating a non-DRAFT record needs admin or architect
+  // (CIT-640).
+  identity: {
+    claims: {
+      "custom:organization": "org-1",
+      "cognito:groups": ["architect"],
+    },
+  },
 });
 
 function persisted() {

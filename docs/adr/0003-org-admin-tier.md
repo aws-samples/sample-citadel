@@ -117,7 +117,7 @@ The admin skips an organisation comparison, filter or role check. Each needs its
 | `backend/src/lambda/agent-code-resolver.ts` | `assertAgentCodeAccess` |
 | `backend/src/lambda/agent-config-resolver.ts` | `getAgentConfigRegistry` |
 | `backend/src/lambda/agent-config-resolver.ts` | `listAgentConfigsRegistry` |
-| `backend/src/lambda/agent-config-resolver.ts` | `assertMayDeleteAgent` |
+| `backend/src/lambda/agent-config-resolver.ts` | `assertMayChangeAgent` |
 | `backend/src/lambda/agent-config-resolver.ts` | `publishAgentManifestRegistry` |
 | `backend/src/lambda/agent-config-resolver.ts` | `searchAgentConfigsRegistry` |
 | `backend/src/lambda/agent-resolver.ts` | `getAgentStatus` |

@@ -174,6 +174,19 @@ is reported in the message and does not undo the delete. The legacy
 (non-Registry) path applies the same organisation, role and kind checks but
 writes no audit row and runs no reference check.
 
+**Deprecating or editing an agent record.** `updateAgentConfig` on the Registry
+path checks the organisation first, then the role. Admin or architect is
+required when the call deprecates the agent (`state: "maintenance"`), and when
+the record's registry status is not `DRAFT` (`PENDING_APPROVAL`, `APPROVED`,
+`REJECTED` or `DEPRECATED`), including a call that carries no content, because
+a write to such a record demotes it or ends it. Any member of the organisation
+can still create a `DRAFT`, edit it and submit it for approval. The check reads
+the token's groups and is not staged by the role-gate mode. The legacy
+(non-Registry) update path is unchanged. `activateProjectAgents` and
+`createAgentConfig` stay organisation-gated only; an agent that submits for
+approval still needs an admin decision unless the registry was deployed with
+`registryAutoApproval=true`.
+
 Transient / error (reported by the AgentCore Registry service directly; not
 targets of `updateResourceStatus`, so `REGISTRY_TRANSITIONS` does not model
 them):
@@ -218,8 +231,8 @@ explicitly deferred outside the Registry lifecycle scope.
 | `DRAFT`            | `DEPRECATED`         | architect  | `UpdateRegistryRecordStatus` with `status=DEPRECATED`            |
 | `PENDING_APPROVAL` | `APPROVED`           | admin      | `UpdateRegistryRecordStatus` with `status=APPROVED`; `decidedBy` stamped server-side |
 | `PENDING_APPROVAL` | `REJECTED`           | admin      | `UpdateRegistryRecordStatus` with `status=REJECTED`, `statusReason` required |
-| `APPROVED`         | `DRAFT`              | any (content edit) | `UpdateRegistryRecordCommand` (name/description/manifest) settles `UPDATING` → `DRAFT`; approval invalidated — logged as INFO "approval invalidated by content edit". Re-approve via Submit/Activate. |
-| `REJECTED`         | `DRAFT`              | any (content edit) | Same as above — GA allows content edits on `REJECTED` records too; the settled status demotes to `DRAFT` and is surfaced the same way. `REJECTED` → `APPROVED` is API-legal via `UpdateRegistryRecordStatus` but unused by Citadel. |
+| `APPROVED`         | `DRAFT`              | content edit; admin or architect for an agent record (CIT-640) | `UpdateRegistryRecordCommand` (name/description/manifest) settles `UPDATING` → `DRAFT`; approval invalidated — logged as INFO "approval invalidated by content edit". Re-approve via Submit/Activate. |
+| `REJECTED`         | `DRAFT`              | content edit; admin or architect for an agent record (CIT-640) | Same as above — GA allows content edits on `REJECTED` records too; the settled status demotes to `DRAFT` and is surfaced the same way. `REJECTED` → `APPROVED` is API-legal via `UpdateRegistryRecordStatus` but unused by Citadel. |
 | `REJECTED`         | `DEPRECATED`         | architect  | `UpdateRegistryRecordStatus` with `status=DEPRECATED` (abandon; create new record to revise) |
 | `APPROVED`         | `DEPRECATED`         | architect / admin | `UpdateRegistryRecordStatus` with `status=DEPRECATED` (Archive; irreversible) |
 | `DEPRECATED`       | —                    | —          | Terminal; no outbound transitions                                |
