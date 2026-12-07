@@ -1776,7 +1776,7 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
         raise CredentialRefusal(VEND_FAILED, agent_name) from e
 
 def _prepare_governance_snapshot(
-    execution_id: str, org_id: str | None = None,
+    execution_id: str, org_id: str | None = None, *, agent_id: str,
 ) -> str | None:
     """Load the constitution gate's read-only evidence with the worker's role.
 
@@ -1784,12 +1784,15 @@ def _prepare_governance_snapshot(
     this call so the snapshot carries that org's effective enforcement mode
     (CIT-217 slice 2). An empty or missing org yields the deployment values.
 
+    ``agent_id`` is the agent the child runs as: the snapshot holds only the
+    rows that agent's tool checks can reach (CIT-642).
+
     None (logged) leaves the subprocess to read live, which fails closed.
     """
     try:
         from constitution_gate import prepare_governance_snapshot
         return prepare_governance_snapshot(
-            execution_id=execution_id, org_id=org_id or None,
+            execution_id=execution_id, org_id=org_id or None, agent_id=agent_id,
             directory=_begin_invocation_dir(),
         )
     except Exception:  # noqa: BLE001 — subprocess falls back to a fail-closed live read
@@ -3125,7 +3128,7 @@ def _process_workflow_node(event, message_attributes=None):
                 # in that org's effective enforcement mode (CIT-217 slice 2).
                 node_org_id = _resolve_execution_org_id(msg.execution_id)
                 governance_snapshot_path = _prepare_governance_snapshot(
-                    msg.execution_id, node_org_id,
+                    msg.execution_id, node_org_id, agent_id=msg.agent_id,
                 )
                 governance_outbox_path = _prepare_governance_outbox()
                 extra_env = build_subprocess_env(

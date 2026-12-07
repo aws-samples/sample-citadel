@@ -59,6 +59,7 @@ def _snapshot(tmp_path, **kw):
     return constitution_gate.prepare_governance_snapshot(
         execution_id='exec-1',
         registry_id=None,
+        agent_id='agent-1',
         org_id=kw.pop('org_id', 'org-1'),
         load_state_fn=lambda registry_id=None, org_id=None: _state(),
         execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},

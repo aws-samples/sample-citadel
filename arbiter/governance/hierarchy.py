@@ -717,6 +717,84 @@ def _apply_registry_filter(
 
 
 # ---------------------------------------------------------------------------
+# Per-agent projection (CIT-642)
+# ---------------------------------------------------------------------------
+
+_TOOL_TARGET_PREFIX = "tool:"
+_TOOL_ACTION = "invoke_tool"
+
+
+def _is_tool_party(party: Any) -> bool:
+    return isinstance(party, str) and party.startswith(_TOOL_TARGET_PREFIX)
+
+
+def project_for_requesting_agent(
+    state: GovernanceState, agent_id: str
+) -> GovernanceState:
+    """``state`` cut down to the rows one agent's tool checks can reach, on a copy.
+
+    The agent's own code runs in a subprocess that reads the governance
+    snapshot, so the snapshot must not carry another application's rows. The
+    only request that process evaluates is ``requesting_agent_id=agent_id``,
+    ``action_type='invoke_tool'`` and ``target_agent_id='tool:<name>'``. The
+    engine can reach, for such a request:
+
+    * units bound to ``agent_id``, to ``'*'`` or to a ``tool:`` target;
+    * the contract for (agent, ``tool:`` target), or for (a domain of one of the
+      agent's units, a domain of one of the ``tool:`` units);
+    * case-law entries whose pattern does not pin another requesting agent,
+      another action or a non-``tool:`` target;
+    * every constitutional layer.
+
+    Everything else is dropped, and ``encoded_by`` (the adjudicator identity,
+    never read by the engine) is blanked on the case law that stays. The mode,
+    the cutoff and the layers are unchanged. Like ``_with_org_cutoff``, the
+    cached state shared by every caller is never mutated.
+    """
+    units = [
+        u for u in state.authority_units
+        if u.agent_id == agent_id or u.agent_id == "*" or _is_tool_party(u.agent_id)
+    ]
+    own_domains = {
+        u.scope.domain for u in units
+        if u.agent_id == agent_id and u.scope.domain != "*"
+    }
+    tool_domains = {
+        u.scope.domain for u in units
+        if _is_tool_party(u.agent_id) and u.scope.domain != "*"
+    }
+
+    def _contract_reachable(c: CompositionContract) -> bool:
+        a, b = c.party_a, c.party_b
+        if (a == agent_id and _is_tool_party(b)) or (b == agent_id and _is_tool_party(a)):
+            return True
+        return (a in own_domains and b in tool_domains) or (
+            b in own_domains and a in tool_domains
+        )
+
+    def _case_reachable(e: CaseLawEntry) -> bool:
+        pattern = e.pattern
+        if "requesting_agent_id" in pattern and pattern["requesting_agent_id"] != agent_id:
+            return False
+        if "action_type" in pattern and pattern["action_type"] != _TOOL_ACTION:
+            return False
+        if "target_agent_id" in pattern and not _is_tool_party(pattern["target_agent_id"]):
+            return False
+        return True
+
+    return replace(
+        state,
+        authority_units=units,
+        composition_contracts=[
+            c for c in state.composition_contracts if _contract_reachable(c)
+        ],
+        case_law=[
+            replace(e, encoded_by="") for e in state.case_law if _case_reachable(e)
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Enforcement-mode resolution (SSM-backed, mirrors backend/src/utils/governance-flag.ts)
 # ---------------------------------------------------------------------------
 

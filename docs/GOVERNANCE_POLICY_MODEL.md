@@ -213,6 +213,15 @@ Fail-closed behaviour in the gate, in every mode:
 
 The agent subprocess has its AWS credentials scrubbed. The parent therefore loads the state and execution record before spawning and passes them through a private file (`arbiter/workerWrapper/constitution_gate.py:22-29`, `arbiter/workerWrapper/constitution_gate.py:133-166`). The subprocess appends findings to an outbox file, and the parent writes them to the ledger (`arbiter/workerWrapper/constitution_gate.py:31-38`, `arbiter/workerWrapper/constitution_gate.py:233-301`).
 
+The agent's own code runs in that subprocess and can read the file, so the parent writes a projection of the state, not the whole state (CIT-642, `project_for_requesting_agent` in `arbiter/governance/hierarchy.py`, called from `prepare_governance_snapshot`). For the dispatching agent the file holds:
+
+- authority units whose `agent_id` is that agent, `*` or a `tool:` target;
+- composition contracts for that agent and a `tool:` target, or between a domain of that agent's units and a domain of a `tool:` unit;
+- case-law entries whose pattern does not name another requesting agent, another action type or a target that is not a `tool:` target, with `encoded_by` blanked;
+- every constitutional layer, the enforcement mode and the cutoff.
+
+The engine can reach no other row for an `invoke_tool` request on a `tool:` target, so its decisions do not change (a property test compares the engine on the full and the projected state). The authority unit ids that the outbox drain accepts as `scope_evaluated` come from the same projection. Still visible to agent code: every constitutional layer, the `*` units, the `tool:` units and generic case law.
+
 **Organisation on supervisor findings.** The supervisor stamps `orgId` on the two findings it writes per dispatch, the authority finding and the record-approval finding, from the orchestration row's `orgId` (`arbiter/supervisor/index.py`, `governed_process_agent_call`, CIT-566). That is the organisation name, the same value that call uses to resolve the per-organisation mode in section 5.3, so a tenant sees the governance decisions made about its own agents. The stamp is best-effort and never changes a decision. An orchestration with no usable `orgId` writes rows without one; those rows are visible to admins only. The supervisor does not substitute `RELEASE_DEFAULT_ORG_ID`, which scopes release pointers for the deployment and is not a tenant.
 
 ### Human approval and intake audit rows

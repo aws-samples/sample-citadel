@@ -22,7 +22,6 @@ from __future__ import annotations
 import os
 import stat
 import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,15 +30,20 @@ _WORKER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if _WORKER_DIR not in sys.path:
     sys.path.insert(0, _WORKER_DIR)
 
+from governance.hierarchy import GovernanceState  # noqa: E402
 from governance.models import (  # noqa: E402
+    ArbitrationDecision,
     AuthorityScope,
     AuthorityUnit,
+    CaseLawEntry,
+    CompositionContract,
     ConstitutionalLayer,
 )
 from constitution_gate import (  # noqa: E402
     ConstitutionGate,
     build_constitution_gate_from_env,
     prepare_governance_snapshot,
+    snapshot_scope_ids,
     snapshot_sha256,
 )
 from worker_governance import (  # noqa: E402
@@ -66,11 +70,20 @@ _GLOBAL_LAYER = ConstitutionalLayer(
 )
 
 
-def _state(mode='strict'):
-    return SimpleNamespace(
+def _state(mode='strict', **rows):
+    fields = dict(
         authority_units=[_WILDCARD_UNIT], composition_contracts=[],
         case_law=[], constitutional_layers=[_GLOBAL_LAYER],
-        enforcement_mode=mode,
+    )
+    fields.update(rows)
+    return GovernanceState(enforcement_mode=mode, **fields)
+
+
+def _unit_for(unit_id, agent_id, registry_id='app-1', domain='*'):
+    return AuthorityUnit(
+        unit_id=unit_id, agent_id=agent_id,
+        scope=AuthorityScope(decision_type='invoke_tool', domain=domain),
+        registry_id=registry_id,
     )
 
 
@@ -168,7 +181,7 @@ class TestDeclaredToolMatching:
 class TestGovernanceSnapshot:
     def _prepare(self, tmp_path, **kw):
         return prepare_governance_snapshot(
-            execution_id='exec-1', registry_id=None,
+            execution_id='exec-1', registry_id=None, agent_id='agent-1',
             load_state_fn=kw.get('load_state_fn', lambda registry_id=None: _state()),
             execution_lookup_fn=kw.get(
                 'execution_lookup_fn',
@@ -262,7 +275,7 @@ class TestGovernanceSnapshotOrganisation:
 
     def _prepare(self, tmp_path, org_id, load_state_fn=None):
         return prepare_governance_snapshot(
-            execution_id='exec-1', registry_id=None, org_id=org_id,
+            execution_id='exec-1', registry_id=None, agent_id='agent-1', org_id=org_id,
             load_state_fn=load_state_fn or self._org_aware_state,
             execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
             directory=str(tmp_path),
@@ -361,3 +374,137 @@ class TestGovernanceSnapshotOrganisation:
         _default_load_state(registry_id='app-1', org_id='acme')
 
         assert captured == {'registry_id': 'app-1', 'org_id': 'acme'}
+
+
+class TestSnapshotIsScopedToTheDispatchingAgent:
+    """CIT-642: the file the agent's own code can read holds only the rows
+    that agent's tool checks can reach."""
+
+    ADJUDICATOR = 'operator@org-b.example'
+
+    @staticmethod
+    def _deployment_state():
+        return _state(
+            authority_units=[
+                _WILDCARD_UNIT,
+                _unit_for('unit-a', 'agent-a', registry_id='app-org-a'),
+                _unit_for('unit-b', 'agent-b', registry_id='app-org-b'),
+                _unit_for('fabricator-app-org-b-create-agents', 'fabricator',
+                          registry_id='app-org-b'),
+                _unit_for('tool-echo', 'tool:echo', registry_id='*GLOBAL*'),
+            ],
+            composition_contracts=[
+                CompositionContract(
+                    contract_id='contract-org-b', party_a='agent-b', party_b='agent-b2',
+                    authority_precedence='agent-b',
+                    invariants=['org-b-secret-invariant'],
+                ),
+                CompositionContract(
+                    contract_id='contract-a-echo', party_a='agent-a', party_b='tool:echo',
+                    authority_precedence='agent-a',
+                ),
+            ],
+            case_law=[
+                CaseLawEntry(
+                    case_id='case-org-b', pattern={'requesting_agent_id': 'agent-b'},
+                    resolution=ArbitrationDecision.DENY,
+                    encoded_at='2026-01-01T00:00:00Z', encoded_by=TestSnapshotIsScopedToTheDispatchingAgent.ADJUDICATOR,
+                ),
+                CaseLawEntry(
+                    case_id='case-generic', pattern={},
+                    resolution=ArbitrationDecision.DENY,
+                    encoded_at='2026-01-01T00:00:00Z', encoded_by=TestSnapshotIsScopedToTheDispatchingAgent.ADJUDICATOR,
+                ),
+            ],
+        )
+
+    def _snapshot(self, tmp_path, agent_id='agent-a'):
+        return prepare_governance_snapshot(
+            execution_id='exec-1', registry_id=None, agent_id=agent_id,
+            load_state_fn=lambda registry_id=None: self._deployment_state(),
+            execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
+            directory=str(tmp_path),
+        )
+
+    def _loaded(self, path):
+        from constitution_gate import _load_snapshot
+        return _load_snapshot(path, snapshot_sha256(path))['state']
+
+    def test_file_bytes_hold_nothing_of_another_agent_application_or_adjudicator(
+        self, tmp_path,
+    ):
+        path = self._snapshot(tmp_path)
+
+        with open(path, 'rb') as fh:
+            raw = fh.read()
+
+        for leaked in (b'agent-b', b'app-org-b', b'fabricator', b'org-b-secret-invariant',
+                       b'contract-org-b', b'case-org-b', self.ADJUDICATOR.encode()):
+            assert leaked not in raw
+
+    def test_state_holds_only_reachable_rows(self, tmp_path):
+        state = self._loaded(self._snapshot(tmp_path))
+
+        assert {u.unit_id for u in state.authority_units} == {
+            _WILDCARD_UNIT.unit_id, 'unit-a', 'tool-echo',
+        }
+        assert [c.contract_id for c in state.composition_contracts] == ['contract-a-echo']
+        assert [e.case_id for e in state.case_law] == ['case-generic']
+        assert [e.encoded_by for e in state.case_law] == ['']
+
+    def test_every_constitutional_layer_is_kept(self, tmp_path):
+        state = self._loaded(self._snapshot(tmp_path))
+
+        assert [layer.layer_id for layer in state.constitutional_layers] == [
+            'global-constitution',
+        ]
+
+    def test_unknown_agent_gets_the_minimal_snapshot(self, tmp_path):
+        state = self._loaded(self._snapshot(tmp_path, agent_id='nobody'))
+
+        assert {u.unit_id for u in state.authority_units} == {
+            _WILDCARD_UNIT.unit_id, 'tool-echo',
+        }
+        assert state.composition_contracts == []
+        assert len(state.constitutional_layers) == 1
+
+    def test_scope_ids_are_the_projected_unit_ids(self, tmp_path):
+        path = self._snapshot(tmp_path)
+
+        assert snapshot_scope_ids(path) == frozenset({
+            _WILDCARD_UNIT.unit_id, 'unit-a', 'tool-echo',
+        })
+
+    def test_agent_id_is_required(self, tmp_path):
+        with pytest.raises(TypeError):
+            prepare_governance_snapshot(
+                execution_id='exec-1',
+                load_state_fn=lambda registry_id=None: self._deployment_state(),
+                execution_lookup_fn=lambda _e: None,
+                directory=str(tmp_path),
+            )
+
+    def test_gate_decision_for_the_agent_is_unchanged_by_the_projection(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
+        monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
+        path = self._snapshot(tmp_path)
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
+        monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
+        gate = build_constitution_gate_from_env('agent-a')
+        gate._write_finding_fn = MagicMock()
+        projected = gate.evaluate('echo', 'tu-1', {})
+
+        full = self._deployment_state()
+        full_gate = ConstitutionGate(
+            agent_id='agent-a', workflow_id='exec-1', execution_id='exec-1',
+            node_id='node-1', org_id='org-1', run_id='run-1',
+            declared_tools=['echo'], load_state_fn=lambda registry_id=None: full,
+            write_finding_fn=MagicMock(),
+            execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
+            trace_id_fn=lambda: 'trace-1',
+        )
+        expected = full_gate.evaluate('echo', 'tu-1', {})
+
+        assert (projected.refuse, projected.reason) == (expected.refuse, expected.reason)
