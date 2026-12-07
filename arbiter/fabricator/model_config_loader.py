@@ -13,16 +13,22 @@ item, a malformed catalog item, or any other exception — returns the
 caller-supplied fallback and logs a warning. It never raises and never crashes
 module import.
 
-The read is a cold-start read (one config get + one catalog scan per Lambda
-container). TTL caching can be layered on later without changing the contract.
+The read is a cold-start read (one config get + one catalog scan that follows
+every page, per Lambda container). TTL caching can be layered on later without
+changing the contract.
 """
 import logging
 import os
 
+from common.dynamo_pagination import paginate_pages
 from common.model_mapping import resolve_model_id_from_items
 from common.model_types import Modality, SlotRequirements
 
 logger = logging.getLogger(__name__)
+
+# Hard cap on catalogue scan pages. The catalogue is a few hundred rows, so a
+# real table ends far below this; hitting it means the scan is not ending.
+_CATALOG_MAX_PAGES = 1000
 
 _SLOT = 'fabricator'
 _REQUIREMENTS = SlotRequirements(
@@ -48,7 +54,17 @@ def load_model_id(*, region, fallback_model_id, dynamodb_resource=None):
         import boto3
         resource = dynamodb_resource or boto3.resource('dynamodb')
         config_item = resource.Table(config_table).get_item(Key={'scope': 'platform'}).get('Item')
-        catalog_items = resource.Table(catalog_table).scan().get('Items', [])
+        # Read EVERY page: one scan page (at most 1 MB) drops later catalogue
+        # rows without an error once the table outgrows it (CIT-676). A
+        # failure on any page, or a hit page cap, raises into the handler
+        # below and returns the fallback: a partial catalogue is never used.
+        catalog_items = []
+        for page in paginate_pages(
+            resource.Table(catalog_table).scan,
+            max_pages=_CATALOG_MAX_PAGES,
+            raise_on_cap=True,
+        ):
+            catalog_items.extend(page.get('Items', []))
         return resolve_model_id_from_items(
             slot=_SLOT,
             requirements=_REQUIREMENTS,
