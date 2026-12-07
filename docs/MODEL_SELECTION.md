@@ -272,11 +272,13 @@ Each loader is handed a **bootstrap fallback** model id by its caller (a
 region-prefixed default constant defined at the call site) and returns that
 fallback on any failure, logging a warning — it never raises.
 
-The fabricator loader reads the catalog through the bounded shared paginator
-(`common.dynamo_pagination.paginate_pages`), so it sees every row however many
-1 MB scan pages the table spans. A failure on any page, or a scan that does not
-end within the page cap, returns the fallback; a partial catalog is never
-resolved against.
+The supervisor and fabricator loaders read the catalog through the bounded
+shared paginator (`common.dynamo_pagination.paginate_pages`), so they see every
+row however many 1 MB scan pages the table spans. A failure on any page, or a
+scan that does not end within the page cap, returns the fallback; a partial
+catalog is never resolved against. The supervisor's per-agent override read
+(`resolve_agent_override`) follows every page the same way and returns `None`
+on a failed page or a hit page cap.
 
 The intake runtime loaders (`load_intake_model_id`, `load_extraction_model_id`)
 follow every scan page with the same rule: identical scan arguments on each
@@ -385,8 +387,8 @@ seed file is the single sanctioned place a concrete model id appears.
   every arbiter slot keeps running on its caller-supplied bootstrap default.
   Nothing about model configuration is on the critical path for dispatch.
 - **Cold-start reads.** Each loader performs one config `GetItem` + one catalog
-  `Scan` per Lambda container (the fabricator and intake loaders follow every
-  scan page); TTL caching can be layered on later without changing the
+  `Scan` per Lambda container (the supervisor, fabricator and intake loaders
+  follow every scan page); TTL caching can be layered on later without changing the
   contract.
 - **Least privilege.** The Supervisor (`arbiter-stack.ts`) and the intake
   runtime (`services-stack.ts`) receive **read-only** grants on both tables; only
