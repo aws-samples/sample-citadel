@@ -22,6 +22,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { REGISTRY_GENERATION } from "./registry-generation";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import {
   PYTHON_RUNTIME,
   LAMBDA_ARCHITECTURE,
@@ -1583,6 +1584,8 @@ def handler(event, context):
             // this stack (a construct reference would be a cyclic stack
             // dependency).
             GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+            // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+            ...ledgerRetentionEnv(),
           },
           timeout: cdk.Duration.seconds(30),
           // 512MB (from the 128 default): the live triplicate-create

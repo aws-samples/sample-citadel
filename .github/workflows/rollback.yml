@@ -154,6 +154,10 @@ jobs:
       # and rollback. See docs/DEPLOYMENT.md, Ledger export.
       LEDGER_EXPORT_LOCK_MODE: ${{ vars.LEDGER_EXPORT_LOCK_MODE }}
       LEDGER_EXPORT_RETENTION_DAYS: ${{ vars.LEDGER_EXPORT_RETENTION_DAYS }}
+      # Ledger row TTL (CIT-649): days a ledger row or approval grant stays in the
+      # table, 30 to 3650. Unset or empty means 365; use the same value on deploy
+      # and rollback. See docs/DEPLOYMENT.md, Ledger retention.
+      LEDGER_RETENTION_DAYS: ${{ vars.LEDGER_RETENTION_DAYS }}
       # Post-deploy smoke fixtures (CIT-561): a dedicated smoke user and the
       # project, Echo Demo workflow and smoke tool it exercises; see
       # backend/scripts/smoke/README.md. Unset in dev: deploy.sh skips the

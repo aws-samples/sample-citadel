@@ -96,6 +96,7 @@ import { Construct } from "constructs";
 import { buildImportDiscoveryPolicy } from "../src/utils/agent-import-policy";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
@@ -1262,6 +1263,8 @@ $util.toJson($ctx.result)`;
           // is instantiated after this stack (a construct reference would
           // be a cyclic stack dependency).
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // utils/appsync-publish.ts reads this for updateApp's
           // publishAppStatusEvent (drives onAppStatusChange); unset, it
           // logs a warning and skips the push.

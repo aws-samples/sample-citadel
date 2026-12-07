@@ -45,6 +45,7 @@ import {
   boundaryEnvironment,
   roleMintingStatements,
 } from "./permissions-boundaries";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -1249,6 +1250,8 @@ export class BackendStack extends cdk.Stack {
           // table is owned by ArbiterStack, so it is named, not referenced
           // (see auditLedgerTableName below).
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1419,6 +1422,8 @@ export class BackendStack extends cdk.Stack {
           ...gateLiveRoleEnv,
           // Approve/reject decisions write a 'registry-approval' ledger row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1766,6 +1771,8 @@ export class BackendStack extends cdk.Stack {
           // assignUserRole writes a 'user-role-assignment' audit row before
           // it changes anything (CIT-568).
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -2189,6 +2196,8 @@ export class BackendStack extends cdk.Stack {
           // setOrganizationEnforcementMode writes one governance-ledger
           // audit row (utils/governance-ledger-writer.ts).
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // organizationTrustPolicy reads the execution role ARN of every
           // cross-account hop from SSM (children of this path).
           CROSS_ACCOUNT_HOPS_PARAMETER_PATH: crossAccountHopsParameterPath(
@@ -2510,6 +2519,8 @@ export class BackendStack extends cdk.Stack {
           // publishWorkflow writes a 'workflow-publish-approval' ledger row and
           // unpublishWorkflow a 'workflow-unpublish' row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // Node modelOverride is checked against the enabled model catalog
           // on save and publish (utils/model-catalog.ts).
           MODEL_CATALOG_TABLE: modelCatalogTable.tableName,

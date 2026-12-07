@@ -515,7 +515,7 @@ data-bearing stores carry `RemovalPolicy.RETAIN` and (for DynamoDB)
 | Resource | Stack | Protected | Rationale |
 |----------|-------|-----------|-----------|
 | `citadel-executions-*` | backend | RETAIN + deletionProtection | Workflow execution history. |
-| `citadel-governance-ledger-*` | arbiter | RETAIN + deletionProtection (keeps 365-day row TTL) | Accountability/audit ledger. |
+| `citadel-governance-ledger-*` | arbiter | RETAIN + deletionProtection (keeps the row TTL, 365 days by default) | Accountability/audit ledger. |
 | `citadel-ledger-export-*` (S3) | arbiter | RETAIN, versioned, SSE-KMS (key RETAIN), S3 Object Lock | Archive of every ledger row, written every 6 hours by the ledger export (CIT-569), kept beyond the table TTL. Lock mode and length: see "Ledger export" below. |
 | `citadel-tool-execution-ledger-*` | arbiter | RETAIN + deletionProtection (keeps row TTL) | Live in-flight idempotency state. |
 | `citadel-approval-policies-*` | arbiter | RETAIN + deletionProtection (no TTL) | Per-organisation approval policies (CIT-031). A silent delete would turn every configured `deny` and `require_approval` into allowed. |
@@ -526,8 +526,9 @@ data-bearing stores carry `RemovalPolicy.RETAIN` and (for DynamoDB)
 ### Ledger export (CIT-569)
 
 Governance ledger rows (findings, approval grants, approval consumption markers,
-audit rows) expire through the table's `ttl` after **365 days**
-(`arbiter/governance/retention.py` and `backend/src/utils/ledger-retention.ts`,
+audit rows) expire through the table's `ttl` after **365 days by default**, or
+the number of days `LEDGER_RETENTION_DAYS` sets ([Ledger retention](#ledger-retention-cit-649);
+`arbiter/governance/retention.py` and `backend/src/utils/ledger-retention.ts`,
 pinned equal by a test). A scheduled Lambda (`arbiter/ledgerExport`, every 6
 hours) copies every inserted row to the `citadel-ledger-export-<env>-<account>-<region>`
 bucket with DynamoDB's own point-in-time export (a full export first, then
@@ -537,8 +538,9 @@ Object Lock with a default retention, so an archived export cannot be altered
 or deleted during that period. Restore and query: [runbooks section
 `citadel-ledger-export-lag`](RUNBOOKS.md#citadel-ledger-export-lag).
 
-Two settings, read at synth time (an invalid value fails the synth); see
-`backend/.env.example`:
+Two archive settings, read at synth time (an invalid value fails the synth); see
+`backend/.env.example`. The table's own row TTL is a third setting,
+[`LEDGER_RETENTION_DAYS`](#ledger-retention-cit-649):
 
 | Variable | Values | Default | Notes |
 |---|---|---|---|
@@ -587,6 +589,53 @@ logical resource then fails **loudly** with `… already exists`
 3. If import is not viable, **rename** the logical resource (new physical name),
    deploy to create the fresh resource, then migrate/backfill data from the
    orphan and decommission it.
+
+### Ledger retention (CIT-649)
+
+Every governance ledger row and approval grant carries a DynamoDB `ttl`, and
+the table deletes the row once it passes. `LEDGER_RETENTION_DAYS` sets that
+window for the environment. It is read at synth time and passed to every
+function that writes a ledger row or an approval grant as an environment
+variable of the same name.
+
+| Variable | Values | Default | Notes |
+|---|---|---|---|
+| `LEDGER_RETENTION_DAYS` | integer from `30` to `3650` (unset or empty means the default) | `365` | Days a ledger row or approval grant stays in the table. Anything else fails the synth with a message naming the value and the bounds. |
+
+- **Lower bound, 30 days.** It is above every approval wait the ledger backs: a
+  tool approval grant is valid for at most 24 hours and the longest approval
+  policy timeout is 7 days, so a grant or its single-use consumption marker
+  never expires while its approval can still be open. It also leaves 28 days
+  between the export lag alarm (36 hours) and the first row expiring, to repair
+  a stalled export before rows the archive does not hold yet are deleted.
+- **Upper bound, 3650 days (ten years).** It keeps the `ttl` a sane epoch. Keep
+  an audit trail for longer in the archive bucket (`LEDGER_EXPORT_RETENTION_DAYS`,
+  default 2555), not in the table.
+- **Scope overrides only lengthen.** `RETENTION_DAYS_BY_SCOPE`
+  (`backend/src/utils/governance-ledger-writer.ts`) keeps the delete,
+  approval-policy and role-assignment scopes at 365 days at least, so a setting
+  below 365 shortens the other rows and leaves those at 365.
+- **Rows already written keep their `ttl`.** The writer stamps the `ttl` when it
+  writes the row. Changing the setting, up or down, does not rewrite rows that
+  exist; it applies to rows written after the deploy.
+- **The archive is separate.** The export bucket keeps its copy for
+  `LEDGER_EXPORT_RETENTION_DAYS` whatever this setting is, so a shorter table
+  window does not shorten the archive. The Ledger page reads the table, so it
+  shows only rows still within this window.
+- **A writer that does not receive the variable uses 365**, as before. The stacks
+  set it on every writer: the agent-config, tool-config, user-management,
+  organization, workflow, registry-agent-record, intake-orchestration,
+  tool-approval and approval-policy resolvers, the app publish handler, the
+  environment release pointer resolver, the agent release rollback evaluator,
+  the eval drift finding writer, and the worker, supervisor and orchestration
+  watchdog functions. Setting it changes the environment of those functions at
+  the next deploy and nothing else.
+
+Set it in `backend/.env`, in the shell, or, for the GitHub deploy and rollback
+workflows, as an environment variable named `LEDGER_RETENTION_DAYS` on the target
+GitHub environment. Set the same value on every route that deploys the
+environment: a deploy or rollback with a different value changes the window for
+rows written afterwards.
 
 ## CDK feature flags
 

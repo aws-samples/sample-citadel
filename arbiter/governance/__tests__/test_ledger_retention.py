@@ -1,4 +1,5 @@
-"""CIT-569: ledger rows and approval grants are kept for 365 days.
+"""CIT-569 / CIT-649: ledger rows and approval grants are kept for a
+per-environment number of days (default 365).
 
 Every writer used to hard-code its own 90 day figure, so the audit trail a
 regulated tenant needs vanished after one quarter. The figure now lives in one
@@ -6,6 +7,10 @@ place, ``arbiter/governance/retention.py``, mirrored by
 ``backend/src/utils/ledger-retention.ts`` (pinned equal by
 ``backend/src/utils/__tests__/ledger-retention.test.ts``). The scheduled
 export (``arbiter/ledgerExport``) preserves rows beyond even that.
+
+CIT-649: the figure is the ``LEDGER_RETENTION_DAYS`` environment variable, set
+on each writer Lambda by the stacks from a validated synth-time setting. A
+writer that does not receive it, or receives an unusable value, keeps 365.
 
 Covers the two Python writers into the ledger table:
   * ``ledger.write_finding``  (default retention, explicit override kept)
@@ -73,11 +78,95 @@ def table(monkeypatch: pytest.MonkeyPatch) -> _Table:
     return t
 
 
-def test_retention_constant_is_365_days() -> None:
-    assert retention.LEDGER_RETENTION_DAYS == 365
+@pytest.fixture(autouse=True)
+def _no_retention_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test starts without the setting; a test that wants one sets it."""
+    monkeypatch.delenv("LEDGER_RETENTION_DAYS", raising=False)
+
+
+def test_default_retention_is_365_days() -> None:
+    assert retention.DEFAULT_LEDGER_RETENTION_DAYS == 365
+
+
+def test_bounds_are_30_and_3650_days() -> None:
+    assert retention.MIN_LEDGER_RETENTION_DAYS == 30
+    assert retention.MAX_LEDGER_RETENTION_DAYS == 3650
+
+
+def test_unset_setting_means_the_default() -> None:
+    assert retention.ledger_retention_days() == 365
+
+
+@pytest.mark.parametrize("raw", ["30", "365", "730", "3650"])
+def test_in_range_integer_is_used(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", raw)
+    assert retention.ledger_retention_days() == int(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["", "   ", "abc", "0", "-5", "29", "3651", "1.5", "365.0", "0x10", "1e3", " 730", "730 "],
+)
+def test_unusable_setting_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    # The stacks reject these at synth; a writer never fails a ledger write
+    # over a bad value, it keeps today's 365.
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", raw)
+    assert retention.ledger_retention_days() == 365
 
 
 def test_write_finding_defaults_to_the_shared_retention(table: _Table) -> None:
+    before = int(time.time())
+    ledger.write_finding(_finding())
+    after = int(time.time())
+
+    ttl = int(table.items[0]["ttl"])
+    assert before + 365 * DAY <= ttl <= after + 365 * DAY
+
+
+def test_write_finding_uses_a_non_default_setting(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "730")
+    before = int(time.time())
+    ledger.write_finding(_finding())
+    after = int(time.time())
+
+    ttl = int(table.items[0]["ttl"])
+    assert before + 730 * DAY <= ttl <= after + 730 * DAY
+
+
+def test_write_finding_uses_a_shorter_setting(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "90")
+    before = int(time.time())
+    ledger.write_finding(_finding())
+    after = int(time.time())
+
+    ttl = int(table.items[0]["ttl"])
+    assert before + 90 * DAY <= ttl <= after + 90 * DAY
+
+
+def test_write_finding_explicit_figure_beats_the_setting(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "730")
+    before = int(time.time())
+    ledger.write_finding(_finding(), ttl_days=7)
+    after = int(time.time())
+
+    ttl = int(table.items[0]["ttl"])
+    assert before + 7 * DAY <= ttl <= after + 7 * DAY
+
+
+def test_write_finding_ignores_an_unusable_setting(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "abc")
     before = int(time.time())
     ledger.write_finding(_finding())
     after = int(time.time())
@@ -92,7 +181,7 @@ def test_write_finding_default_is_not_a_second_hard_coded_figure() -> None:
     default = inspect.signature(ledger.write_finding).parameters["ttl_days"].default
     assert (
         default is None
-    ), "the default must resolve to retention.LEDGER_RETENTION_DAYS"
+    ), "the default must resolve through retention.ledger_retention_days()"
 
 
 def test_write_finding_still_honours_an_explicit_figure(table: _Table) -> None:
@@ -119,6 +208,24 @@ def test_consumption_marker_uses_the_shared_retention(
     assert tool_approval.consume("org", "wf", "node", "tool", "exec-1", now=now) is True
 
     assert int(t.items[0]["ttl"]) == now + 365 * DAY
+
+
+def test_consumption_marker_uses_a_non_default_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from arbiter.governance import tool_approval
+
+    t = _Table()
+    resource = MagicMock()
+    resource.Table.return_value = t
+    monkeypatch.setenv("GOVERNANCE_LEDGER_TABLE", "ledger-test")
+    monkeypatch.setenv("LEDGER_RETENTION_DAYS", "730")
+    monkeypatch.setattr(tool_approval, "_get_dynamodb_resource", lambda: resource)
+
+    now = 1_800_000_000
+    assert tool_approval.consume("org", "wf", "node", "tool", "exec-1", now=now) is True
+
+    assert int(t.items[0]["ttl"]) == now + 730 * DAY
 
 
 def test_no_writer_keeps_its_own_ninety_day_constant() -> None:
