@@ -746,13 +746,19 @@ def project_for_requesting_agent(
       another action or a non-``tool:`` target;
     * every constitutional layer.
 
-    Everything else is dropped, and ``encoded_by`` (the adjudicator identity,
-    never read by the engine) is blanked on the case law that stays. The mode,
-    the cutoff and the layers are unchanged. Like ``_with_org_cutoff``, the
-    cached state shared by every caller is never mutated.
+    Everything else is dropped. Four fields that nothing in the engine or in
+    the child's gates reads are blanked on the rows that stay: ``encoded_by``
+    (the adjudicator identity) and ``scope_of_applicability`` on case law,
+    ``delegation_source`` (the grantor's unit id) on units, and ``applies_to``
+    (agent ids and domain names) on constitutional layers. They are read by the
+    loader and the seed and admin tools only. The mode, the cutoff and the
+    layers' ids, types, rules and parents are unchanged. Like
+    ``_with_org_cutoff``, the cached state shared by every caller is never
+    mutated.
     """
     units = [
-        u for u in state.authority_units
+        replace(u, delegation_source=None)
+        for u in state.authority_units
         if u.agent_id == agent_id or u.agent_id == "*" or _is_tool_party(u.agent_id)
     ]
     own_domains = {
@@ -788,8 +794,13 @@ def project_for_requesting_agent(
         composition_contracts=[
             c for c in state.composition_contracts if _contract_reachable(c)
         ],
+        constitutional_layers=[
+            replace(layer, applies_to=[]) for layer in state.constitutional_layers
+        ],
         case_law=[
-            replace(e, encoded_by="") for e in state.case_law if _case_reachable(e)
+            replace(e, encoded_by="", scope_of_applicability={})
+            for e in state.case_law
+            if _case_reachable(e)
         ],
     )
 

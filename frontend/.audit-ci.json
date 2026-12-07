@@ -6,6 +6,5 @@
   "critical": true,
   "allowlist": [],
   "report": true,
-  "skip-dev": false,
-  "_comment": "Frontend-scoped audit-ci gate (finding 9c287884). No active allowlist entries. Removed 2026-12-01: GHSA-3g3m-2fjr-6pw4 (glob; cleared by the overrides.glob floor >=14.0.6 <15 in frontend/package.json, resolves glob 14.0.7), GHSA-g3hv-75wg-m249 (minimatch; resolves 11.0.9 via the overrides.minimatch floor), GHSA-fc5q-39xc-vjpf (picomatch; advisory withdrawn upstream 2026-11-18), GHSA-rj75-hqrm-r3gf (postcss-selector-parser; resolves 6.1.6 via the overrides floor >=6.1.5 <7). Earlier removal: GHSA-gcqx-w48m-w2h4 (deepmerge, resolved). See ../audit-ci-allowlist-justifications.md for details."
+  "skip-dev": false
 }

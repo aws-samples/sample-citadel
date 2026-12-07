@@ -46,6 +46,7 @@ import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { describeAlarm } from "./runbook-links";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import {
   INVALIDATION_FILTER_ONLY_RESPONSE_VTL,
@@ -1691,6 +1692,8 @@ exports.handler = async (event) => {
           // grant for why this is a literal string, not a construct
           // reference.
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // G5 — best-effort RELEASE_POINTER_MOVED emit target. The
           // writer role's PutEvents grant on this bus is added in
           // backend-stack.ts (bus is BackendStack-owned).
@@ -1903,6 +1906,8 @@ exports.handler = async (event) => {
             props.promotionPolicyConfigTable.tableName,
           COST_LEDGER_TABLE: costLedgerTableName,
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           ENVIRONMENT: props.environment,
         },

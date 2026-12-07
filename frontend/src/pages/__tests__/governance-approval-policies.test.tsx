@@ -367,6 +367,31 @@ describe('creating a policy', () => {
     ]);
   });
 
+  test('the argument match field explains the supervisor-path rule and is tied to its controls', async () => {
+    await openCreate();
+    const help = screen.getByTestId('approval-policy-argmatch-help');
+    expect(help).toHaveTextContent(/supervisor/i);
+    expect(help).toHaveTextContent(/blocks the tool for the whole task/i);
+    expect(help).toHaveTextContent(/auto.approve does not lift/i);
+    expect(help).toHaveTextContent(/every (supervisor )?tool/i);
+
+    const group = screen.getByRole('group', { name: /argument matches/i });
+    expect(group).toHaveAttribute('aria-describedby', help.id);
+    expect(help.id).not.toBe('');
+    expect(screen.getByTestId('approval-policy-add-arg')).toHaveAttribute(
+      'aria-describedby',
+      help.id,
+    );
+
+    fireEvent.click(screen.getByTestId('approval-policy-add-arg'));
+    for (const part of ['path', 'value']) {
+      expect(screen.getByTestId(`approval-policy-arg-0-${part}`)).toHaveAttribute(
+        'aria-describedby',
+        help.id,
+      );
+    }
+  });
+
   test('an argument match can be removed again', async () => {
     await openCreate();
     fireEvent.click(screen.getByTestId('approval-policy-add-arg'));

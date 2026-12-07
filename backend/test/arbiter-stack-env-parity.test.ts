@@ -242,6 +242,9 @@ const TARGETS: Target[] = [
       // Governed-tool legibility seam (write-once ledger) — GOVERNANCE_LEDGER_TABLE
       // lives here, NOT in workerWrapper/. This is the Bug C seam.
       "governance/ledger.py",
+      // Row TTL of the ledger rows and approval grants the worker writes
+      // (CIT-649): retention.py reads LEDGER_RETENTION_DAYS.
+      "governance/retention.py",
       // Governance enforcement-mode resolution: hierarchy.py reads ENVIRONMENT
       // to build the SSM path for enforce/effective_at parameters.
       "governance/hierarchy.py",
@@ -352,6 +355,7 @@ const TARGETS: Target[] = [
       "governance/hierarchy.py",
       "governance/engine.py",
       "governance/ledger.py",
+      "governance/retention.py",
       "governance/release_resolution.py",
       "governance/grandfathering.py",
       "governance/record_approval.py",
@@ -369,7 +373,7 @@ const TARGETS: Target[] = [
     // CIT-563: asset is arbiter/supervisorWatchdog (handler index.handler).
     name: "OrchestrationWatchdogFunction",
     logicalIdPrefix: "OrchestrationWatchdogFunction",
-    sources: ["supervisorWatchdog/index.py"],
+    sources: ["supervisorWatchdog/index.py", "governance/retention.py"],
     optional: new Set<string>([]),
   },
   {

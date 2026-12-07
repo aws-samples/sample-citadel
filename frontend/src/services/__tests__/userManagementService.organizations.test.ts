@@ -173,64 +173,64 @@ describe('userManagementService organisations', () => {
     });
   });
 
-  describe('setOrganizationTrustedAccounts', () => {
+  describe('setOrganizationTrustedRoleArns', () => {
+    const ARNS = [
+      'arn:aws:iam::111111111111:role/citadel-access',
+      'arn:aws:iam::222222222222:role/team/citadel-access',
+    ];
     const updated = {
       orgId: 'org-1',
       name: 'Acme',
       description: null,
       createdAt: '2026-01-01T00:00:00Z',
-      trustedCrossAccountIds: ['111111111111', '222222222222'],
+      trustedCrossAccountRoleArns: ARNS,
+      trustedCrossAccountIds: [],
     };
 
-    it('sends the mutation with the org id and the account ids', async () => {
-      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+    it('sends the mutation with the org id and the role ARNs', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedRoleArns: updated });
 
-      await userManagementService.setOrganizationTrustedAccounts('org-1', [
-        '111111111111',
-        '222222222222',
-      ]);
+      await userManagementService.setOrganizationTrustedRoleArns('org-1', ARNS);
 
       expect(mockMutate).toHaveBeenCalledTimes(1);
       expect(mockMutate).toHaveBeenCalledWith(
-        expect.stringContaining('setOrganizationTrustedAccounts'),
-        { orgId: 'org-1', accountIds: ['111111111111', '222222222222'] },
+        expect.stringContaining('setOrganizationTrustedRoleArns'),
+        { orgId: 'org-1', roleArns: ARNS },
       );
     });
 
     it('sends an empty list to clear the allowlist', async () => {
       mockMutate.mockResolvedValue({
-        setOrganizationTrustedAccounts: { ...updated, trustedCrossAccountIds: [] },
+        setOrganizationTrustedRoleArns: { ...updated, trustedCrossAccountRoleArns: [] },
       });
 
-      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+      await userManagementService.setOrganizationTrustedRoleArns('org-1', []);
 
-      expect(mockMutate.mock.calls[0][1]).toEqual({ orgId: 'org-1', accountIds: [] });
+      expect(mockMutate.mock.calls[0][1]).toEqual({ orgId: 'org-1', roleArns: [] });
     });
 
     it('returns the updated organisation', async () => {
-      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+      mockMutate.mockResolvedValue({ setOrganizationTrustedRoleArns: updated });
 
-      const result = await userManagementService.setOrganizationTrustedAccounts('org-1', [
-        '111111111111',
-        '222222222222',
-      ]);
+      const result = await userManagementService.setOrganizationTrustedRoleArns('org-1', ARNS);
 
       expect(result).toEqual(updated);
     });
 
-    it('selects the list but not the external id', async () => {
-      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
+    it('selects both lists but not the external id', async () => {
+      mockMutate.mockResolvedValue({ setOrganizationTrustedRoleArns: updated });
 
-      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+      await userManagementService.setOrganizationTrustedRoleArns('org-1', []);
 
       const doc = mockMutate.mock.calls[0][0] as string;
+      expect(doc).toContain('trustedCrossAccountRoleArns');
       expect(doc).toContain('trustedCrossAccountIds');
       expect(doc).not.toContain('externalId');
     });
 
     it('validates against the backend schema', async () => {
-      mockMutate.mockResolvedValue({ setOrganizationTrustedAccounts: updated });
-      await userManagementService.setOrganizationTrustedAccounts('org-1', []);
+      mockMutate.mockResolvedValue({ setOrganizationTrustedRoleArns: updated });
+      await userManagementService.setOrganizationTrustedRoleArns('org-1', []);
 
       expect(validationMessages(mockMutate.mock.calls[0][0])).toEqual([]);
     });
@@ -240,8 +240,15 @@ describe('userManagementService organisations', () => {
       mockMutate.mockRejectedValue(new Error('Not authorized'));
 
       await expect(
-        userManagementService.setOrganizationTrustedAccounts('org-1', []),
+        userManagementService.setOrganizationTrustedRoleArns('org-1', []),
       ).rejects.toThrow('Not authorized');
+    });
+
+    it('no longer offers the retired account mutation', () => {
+      expect(
+        (userManagementService as unknown as Record<string, unknown>)
+          .setOrganizationTrustedAccounts,
+      ).toBeUndefined();
     });
   });
 

@@ -51,7 +51,7 @@ export interface CrossAccountTrustContext {
   /**
    * Read-only role in the TARGET account whose credentials read the target
    * role's trust policy. Absent: the target cannot be inspected, which strict
-   * mode refuses unless the account is allowlisted.
+   * mode refuses unless the target role ARN is registered for the organisation.
    */
   analysisRoleArn?: string;
 }

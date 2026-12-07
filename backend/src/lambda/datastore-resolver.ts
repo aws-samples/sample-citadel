@@ -782,7 +782,8 @@ async function validateCrossAccountConfig(
  * account as `config.crossAccountRoleArn`: IAM answers by role name inside the
  * account the client runs in, so an analysis role elsewhere could answer for a
  * same-named decoy. Absent is allowed here; strict mode refuses the hop later
- * unless the account is on the organisation's allowlist.
+ * unless its `crossAccountRoleArn` is registered for the organisation
+ * (`setOrganizationTrustedRoleArns`).
  */
 function assertAnalysisRole(
   config: Record<string, unknown>,

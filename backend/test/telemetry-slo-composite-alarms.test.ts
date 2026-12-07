@@ -37,6 +37,7 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-appsync-5xx",
     "citadel-apps-meta-reconciler",
     "citadel-provisioner-role-sweeper",
+    "citadel-deploy-smoke-failed",
   ],
   cost: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
   governance: [

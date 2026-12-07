@@ -118,14 +118,14 @@ jest.mock('@/components/governance/OrgTrustedAccountsControl', () => ({
       data-testid={`trusted-accounts-control-${props.org.orgId}`}
       data-admin={String(props.isAdmin)}
       data-architect={String(props.isArchitect)}
-      data-ids={(props.org.trustedCrossAccountIds ?? []).join(',')}
+      data-ids={(props.org.trustedCrossAccountRoleArns ?? []).join(',')}
     >
       <button
         onClick={() =>
           props.onChanged?.({
             orgId: props.org.orgId,
             name: props.org.name,
-            trustedCrossAccountIds: ['444455556666'],
+            trustedCrossAccountRoleArns: ['arn:aws:iam::444455556666:role/x'],
           })
         }
       >
@@ -181,6 +181,7 @@ const mockOrgs = [
     enforcementMode: null,
     enforcementEffectiveAt: null,
     trustedCrossAccountIds: [],
+    trustedCrossAccountRoleArns: [],
   },
   {
     orgId: 'org-2',
@@ -190,6 +191,7 @@ const mockOrgs = [
     enforcementMode: 'shadow',
     enforcementEffectiveAt: '2026-06-01T00:00:00Z',
     trustedCrossAccountIds: ['111111111111'],
+    trustedCrossAccountRoleArns: ['arn:aws:iam::111111111111:role/x'],
   },
 ];
 
@@ -340,7 +342,7 @@ describe('Team page — organisation trusted accounts control', () => {
     );
     expect(screen.getByTestId('trusted-accounts-control-org-2')).toHaveAttribute(
       'data-ids',
-      '111111111111',
+      'arn:aws:iam::111111111111:role/x',
     );
   });
 
@@ -362,7 +364,7 @@ describe('Team page — organisation trusted accounts control', () => {
     expect(screen.queryByTestId('trusted-accounts-control-org-1')).not.toBeInTheDocument();
   });
 
-  test('merges only the trusted ids into the row and keeps the enforcement fields', async () => {
+  test('merges only the registered role ARNs into the row and keeps the enforcement fields', async () => {
     render(<Team />);
     await openManageOrganizations();
 
@@ -371,7 +373,7 @@ describe('Team page — organisation trusted accounts control', () => {
     await waitFor(() =>
       expect(screen.getByTestId('trusted-accounts-control-org-2')).toHaveAttribute(
         'data-ids',
-        '444455556666',
+        'arn:aws:iam::444455556666:role/x',
       ),
     );
     expect(screen.getByTestId('mode-control-org-2')).toHaveAttribute('data-mode', 'shadow');
@@ -385,7 +387,7 @@ describe('Team page — organisation trusted accounts control', () => {
     fireEvent.click(screen.getByText('trust-org-1'));
 
     await waitFor(() =>
-      expect(toast.success).toHaveBeenCalledWith('Trusted accounts updated for Default'),
+      expect(toast.success).toHaveBeenCalledWith('Trusted roles updated for Default'),
     );
   });
 });

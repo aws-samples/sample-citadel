@@ -619,6 +619,7 @@ describe("listOrganizations — org-admin sees only its own organisation, withou
       createdAt: "2026-01-01T00:00:00Z",
       enforcementMode: "strict",
       trustedCrossAccountIds: ["111111111111"],
+      trustedCrossAccountRoleArns: ["arn:aws:iam::111111111111:role/x"],
     },
     {
       orgId: "id-b",
@@ -636,6 +637,7 @@ describe("listOrganizations — org-admin sees only its own organisation, withou
     expect(out.map((o) => o.name)).toEqual([ORG_A]);
     expect(out[0].enforcementMode).toBeNull();
     expect(out[0].trustedCrossAccountIds).toBeNull();
+    expect(out[0].trustedCrossAccountRoleArns).toBeNull();
   });
 
   test("a platform admin still gets every organisation", async () => {

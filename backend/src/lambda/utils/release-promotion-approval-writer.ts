@@ -42,7 +42,7 @@ import { createHash } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import type { EnvironmentLiteral } from "../../types";
-import { LEDGER_RETENTION_DAYS } from "../../utils/ledger-retention";
+import { ledgerRetentionDays } from "../../utils/ledger-retention";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -120,7 +120,7 @@ export async function writeReleasePromotionApprovalFinding(
   const findingId = findingIdFor(input);
   const workflowId = workflowIdFor(input);
   const timestamp = Date.now() / 1000;
-  const ttl = timestamp + LEDGER_RETENTION_DAYS * 86400;
+  const ttl = timestamp + ledgerRetentionDays() * 86400;
 
   const item: Record<string, unknown> = {
     // Unified camelCase convention (decision 2dd461f6, slice 1) — see

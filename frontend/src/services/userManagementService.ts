@@ -86,6 +86,7 @@ const LIST_ORGANIZATIONS = `
       enforcementMode
       enforcementEffectiveAt
       trustedCrossAccountIds
+      trustedCrossAccountRoleArns
     }
   }
 `;
@@ -168,14 +169,15 @@ const SET_ORGANIZATION_ENFORCEMENT_MODE = `
   }
 `;
 
-const SET_ORGANIZATION_TRUSTED_ACCOUNTS = `
-  mutation SetOrganizationTrustedAccounts($orgId: ID!, $accountIds: [String!]!) {
-    setOrganizationTrustedAccounts(orgId: $orgId, accountIds: $accountIds) {
+const SET_ORGANIZATION_TRUSTED_ROLE_ARNS = `
+  mutation SetOrganizationTrustedRoleArns($orgId: ID!, $roleArns: [String!]!) {
+    setOrganizationTrustedRoleArns(orgId: $orgId, roleArns: $roleArns) {
       orgId
       name
       description
       createdAt
       trustedCrossAccountIds
+      trustedCrossAccountRoleArns
     }
   }
 `;
@@ -234,10 +236,16 @@ export interface Organization {
    */
   externalId?: string | null;
   /**
-   * Target AWS accounts exempt from the cross-account trust-policy inspection
-   * (CIT-573). Returned to admins only; null for other callers.
+   * Account ids stored by the earlier account-level allowlist (CIT-573). They
+   * exempt nothing since CIT-651. Returned to admins only; null for other
+   * callers.
    */
   trustedCrossAccountIds?: string[] | null;
+  /**
+   * Exact role ARNs exempt from the cross-account trust-policy inspection
+   * (CIT-651). Returned to admins only; null for other callers.
+   */
+  trustedCrossAccountRoleArns?: string[] | null;
 }
 
 /** A cross-account hop and the execution role that runs it. */
@@ -466,22 +474,22 @@ export const userManagementService = {
   },
 
   /**
-   * Admin-only. Replace the organisation's trusted cross-account ids; an empty
-   * list clears them. The backend validates the ids (12 digits, at most 50) and
-   * refuses a non-admin caller.
+   * Admin-only. Replace the organisation's registered cross-account role ARNs;
+   * an empty list clears them. The backend validates the ARNs (full IAM role
+   * ARNs, no wildcard, at most 50) and refuses a non-admin caller.
    */
-  async setOrganizationTrustedAccounts(
+  async setOrganizationTrustedRoleArns(
     orgId: string,
-    accountIds: string[]
+    roleArns: string[]
   ): Promise<Organization> {
     try {
       const response = await serverService.mutate<{
-        setOrganizationTrustedAccounts: Organization;
-      }>(SET_ORGANIZATION_TRUSTED_ACCOUNTS, { orgId, accountIds });
+        setOrganizationTrustedRoleArns: Organization;
+      }>(SET_ORGANIZATION_TRUSTED_ROLE_ARNS, { orgId, roleArns });
 
-      return response.setOrganizationTrustedAccounts;
+      return response.setOrganizationTrustedRoleArns;
     } catch (error: unknown) {
-      console.error('Error setting organization trusted accounts:', error);
+      console.error('Error setting organization trusted role ARNs:', error);
       throw error;
     }
   },

@@ -675,6 +675,18 @@ class TestSupervisorPathPolicies:
         )
         assert 'shell' in out['denied']
 
+    def test_a_deny_star_with_auto_approve_exceptions_denies_every_declared_tool(self):
+        # RR-12 / docs/GOVERNANCE_POLICY_MODEL.md 9.3: the policy author's trap.
+        out = _run_supervisor(
+            [
+                _row('p-all', '*', 'deny'),
+                _row('p-ok-shell', 'shell', 'auto_approve', agent='agent-A'),
+                _row('p-ok-safe', 'safe_tool', 'auto_approve', agent='agent-A'),
+            ],
+            tools=('shell', 'safe_tool', 'other_tool'),
+        )
+        assert out['denied'] == {'shell', 'safe_tool', 'other_tool'}
+
     def test_only_the_covered_tools_are_denied(self):
         out = _run_supervisor(
             [_row('p-deny', 'shell', 'deny')], tools=('safe_tool', 'shell')

@@ -510,6 +510,10 @@ describe("ArbiterStack — ledger export knobs", () => {
     ["LEDGER_EXPORT_LOCK_MODE", "governance-ish"],
     ["LEDGER_EXPORT_RETENTION_DAYS", "0"],
     ["LEDGER_EXPORT_RETENTION_DAYS", "abc"],
+    // CIT-649: the table TTL setting is validated the same way.
+    ["LEDGER_RETENTION_DAYS", "abc"],
+    ["LEDGER_RETENTION_DAYS", "29"],
+    ["LEDGER_RETENTION_DAYS", "3651"],
   ])(
     "an invalid %s=%s is a synth error, not a silent default",
     (key, value) => {

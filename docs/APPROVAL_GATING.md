@@ -45,7 +45,7 @@ An approval is **pre-grantable** per the FULL tuple
   usable by any workflow/node/org.
 
 The grant carries a short **application validity** (`expiresAt`) that is
-**distinct** from the DynamoDB **retention** attribute (`ttl`, 365 days since CIT-569). The
+**distinct** from the DynamoDB **retention** attribute (`ttl`, the `LEDGER_RETENTION_DAYS` setting, 365 days by default; CIT-569, CIT-649). The
 `ttl` keeps the audit row for accountability long after the approval stops
 being usable; validity is checked in application code. **These are never
 conflated** — a TTL deletion must never be the mechanism that "expires" an

@@ -27,6 +27,7 @@ import {
   ObjectLockRetention,
 } from "aws-cdk-lib/aws-s3";
 import { resolveLedgerExportConfig } from "./ledger-export-config";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
@@ -1007,8 +1008,8 @@ export class ArbiterStack extends cdk.Stack {
     venderModelCatalogTable.grantReadData(credentialVenderLambda);
 
     // Tool-call idempotency ledger (PR1). Org-scoped, TTL'd operational
-    // dedupe table — NOT an audit artifact (distinct from the 365-day
-    // governance ledger). PK = orgId#executionId, SK =
+    // dedupe table — NOT an audit artifact (distinct from the governance ledger
+    // (365 days by default)). PK = orgId#executionId, SK =
     // nodeId#callIndex#toolName#argsHash. TTL (attribute `ttl`) is 48h,
     // derived server-side at write time by the worker; it exists to bound
     // storage, not to retain accountability records. Encrypted at rest with
@@ -3461,7 +3462,7 @@ export class ArbiterStack extends cdk.Stack {
     // append-only ledger. All five carry DeletionProtection and
     // RemovalPolicy.RETAIN so the corpus AND the accountability ledger
     // survive stack deletion / divergent-branch reconciliation (findings
-    // 7f42ae86, 9c92a738). The ledger additionally keeps a 365-day TTL (CIT-569)
+    // 7f42ae86, 9c92a738). The ledger additionally keeps a row TTL (LEDGER_RETENTION_DAYS, 365 days by default; CIT-569, CIT-649)
     // (`ttl` attr): deletionProtection guards the TABLE while the TTL still
     // expires individual rows, so operational self-cleaning is unchanged —
     // only silent whole-table teardown is now blocked.
@@ -3578,7 +3579,7 @@ export class ArbiterStack extends cdk.Stack {
         // is an accountability/audit store. RETAIN + deletionProtection so a
         // divergent-branch deploy cannot silently DELETE the table (finding
         // 9c92a738's DELETE_COMPLETE path). The `ttl` attribute still expires
-        // individual rows on its 365-day schedule (CIT-569; the ledger export keeps a copy beyond it) — deletionProtection guards
+        // individual rows after LEDGER_RETENTION_DAYS (365 days by default; CIT-569, CIT-649; the ledger export keeps a copy beyond it) — deletionProtection guards
         // the TABLE, not the rows — so operational self-cleaning is unchanged;
         // only whole-table teardown-by-reconcile is now blocked. Tradeoff:
         // orphaned-table-on-re-add (AlreadyExists) recovery in docs/DEPLOYMENT.md.
@@ -3603,8 +3604,8 @@ export class ArbiterStack extends cdk.Stack {
     // ============================================================
     // Governance ledger export (CIT-569)
     // ============================================================
-    // Ledger rows expire through the table's `ttl` after 365 days
-    // (arbiter/governance/retention.py). A regulated tenant needs the audit
+    // Ledger rows expire through the table's `ttl` after LEDGER_RETENTION_DAYS (365 days by default;
+    // lib/ledger-retention-config.ts, arbiter/governance/retention.py). A regulated tenant needs the audit
     // trail for longer, so a scheduled Lambda copies every inserted row to a
     // KMS-encrypted, versioned, Object Lock bucket with DynamoDB's own
     // point-in-time export (arbiter/ledgerExport/index.py): no read capacity,
@@ -3862,8 +3863,9 @@ export class ArbiterStack extends cdk.Stack {
         treatMissingData: cloudwatch.TreatMissingData.MISSING,
         alarmDescription: describeAlarm(
           "The governance ledger export is more than 36 hours behind, or has " +
-            "stopped reporting. Ledger rows expire after 365 days; an export " +
-            "that stays down risks losing audit rows beyond that.",
+            "stopped reporting. Ledger rows expire after LEDGER_RETENTION_DAYS " +
+            "(365 by default); an export that stays down risks losing audit " +
+            "rows beyond that.",
           "citadel-ledger-export-lag",
         ),
       },
@@ -3926,6 +3928,11 @@ export class ArbiterStack extends cdk.Stack {
       "GOVERNANCE_LEDGER_TABLE",
       governanceLedgerTable.tableName,
     );
+    // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649), read by
+    // arbiter/governance/retention.py when this function writes a ledger row.
+    for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+      workerAgentWrapperLambda.addEnvironment(name, value);
+    }
     // OPT-IN approval-required tool set (finding c947aa77), delivered on the
     // server-assembled dispatch path exactly like DENIED_TOOLS — NEVER via
     // the S3 tool module (finding 588c7fb8, which runs stale). Empty by
@@ -3967,6 +3974,11 @@ export class ArbiterStack extends cdk.Stack {
       "GOVERNANCE_LEDGER_TABLE",
       governanceLedgerTable.tableName,
     );
+    // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649), read by
+    // arbiter/governance/retention.py when this function writes a ledger row.
+    for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+      supervisorLambda.addEnvironment(name, value);
+    }
     supervisorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -3984,6 +3996,11 @@ export class ArbiterStack extends cdk.Stack {
       "GOVERNANCE_LEDGER_TABLE",
       governanceLedgerTable.tableName,
     );
+    // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649), read by
+    // arbiter/governance/retention.py when this function writes a ledger row.
+    for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+      supervisorWatchdogFunction.addEnvironment(name, value);
+    }
     supervisorWatchdogFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -4555,6 +4572,8 @@ export class ArbiterStack extends cdk.Stack {
           environment: {
             ENVIRONMENT: props.environment,
             GOVERNANCE_LEDGER_TABLE: this.governanceLedgerTable.tableName,
+            // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+            ...ledgerRetentionEnv(),
             // extractOrgFromEvent prefers the `custom:organization` JWT claim;
             // USER_POOL_ID enables the AdminGetUser fallback during the token-
             // refresh transition window. Derived from the pool ARN when wired.
@@ -4656,6 +4675,8 @@ export class ArbiterStack extends cdk.Stack {
             APPROVAL_POLICIES_TABLE: approvalPoliciesTable.tableName,
             // writeAuditRow appends one ledger row per policy change.
             GOVERNANCE_LEDGER_TABLE: this.governanceLedgerTable.tableName,
+            // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+            ...ledgerRetentionEnv(),
           },
           logGroup: new logs.LogGroup(this, "ApprovalPolicyResolverFnLogs", {
             retention: logs.RetentionDays.ONE_WEEK,

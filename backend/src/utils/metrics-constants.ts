@@ -166,3 +166,13 @@ export const METRIC_PROJECTION_SWEEP_ERRORS = "ProjectionSweepErrors";
 // errors metric. Import these at both the emission and the alarm site.
 export const METRIC_PROVISIONER_ROLES_SWEPT = "ProvisionerRolesSwept";
 export const METRIC_PROVISIONER_SWEEP_ERRORS = "ProvisionerRoleSweepErrors";
+
+// ── Post-deploy smoke result (published by deploy.sh) ────────────────────
+// deploy.sh publishes one datapoint after every post-deploy smoke that ran:
+// 1 for a failed smoke, 0 for a passed one (Count, dimensioned by
+// Environment only). The citadel-deploy-smoke-failed alarm in
+// lib/telemetry-stack.ts reads it. deploy.sh is bash and cannot import these:
+// test/telemetry-stack-deploy-smoke-alarm.test.ts fails when the strings in
+// deploy.sh and here differ.
+export const METRIC_NAMESPACE_DEPLOY = "Citadel/Deploy";
+export const METRIC_DEPLOY_SMOKE_FAILED = "SmokeFailed";

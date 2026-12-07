@@ -45,6 +45,7 @@ import {
   boundaryEnvironment,
   roleMintingStatements,
 } from "./permissions-boundaries";
+import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import {
   SEED_VERSION as SEED_BLUEPRINTS_VERSION,
@@ -1249,6 +1250,8 @@ export class BackendStack extends cdk.Stack {
           // table is owned by ArbiterStack, so it is named, not referenced
           // (see auditLedgerTableName below).
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1419,6 +1422,8 @@ export class BackendStack extends cdk.Stack {
           ...gateLiveRoleEnv,
           // Approve/reject decisions write a 'registry-approval' ledger row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1766,6 +1771,8 @@ export class BackendStack extends cdk.Stack {
           // assignUserRole writes a 'user-role-assignment' audit row before
           // it changes anything (CIT-568).
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -2009,14 +2016,8 @@ export class BackendStack extends cdk.Stack {
     // policy stays: PolicyManager's integration scope and
     // scripts/attach-permissions-boundaries.ts still name it.
 
-    // Grant STS permissions for PolicyManager (integration scope)
-    integrationResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["sts:AssumeRole"],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-int-*`],
-      }),
-    );
+    // The resolver holds no sts:AssumeRole on citadel-int-* either (CIT-643):
+    // no code mints such a role and the resolver never calls PolicyManager.
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2189,6 +2190,8 @@ export class BackendStack extends cdk.Stack {
           // setOrganizationEnforcementMode writes one governance-ledger
           // audit row (utils/governance-ledger-writer.ts).
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // organizationTrustPolicy reads the execution role ARN of every
           // cross-account hop from SSM (children of this path).
           CROSS_ACCOUNT_HOPS_PARAMETER_PATH: crossAccountHopsParameterPath(
@@ -2510,6 +2513,8 @@ export class BackendStack extends cdk.Stack {
           // publishWorkflow writes a 'workflow-publish-approval' ledger row and
           // unpublishWorkflow a 'workflow-unpublish' row.
           GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
           // Node modelOverride is checked against the enabled model catalog
           // on save and publish (utils/model-catalog.ts).
           MODEL_CATALOG_TABLE: modelCatalogTable.tableName,
@@ -3536,13 +3541,25 @@ export class BackendStack extends cdk.Stack {
       },
     );
 
-    // Admin-only per-organisation allowlist of cross-account target accounts
-    // that skip the trust-policy inspection (CIT-573).
+    // Retired (CIT-651): rejects every call. The resolver stays so an existing
+    // client gets a refusal that names setOrganizationTrustedRoleArns.
     organizationLambdaDataSource.createResolver(
       "SetOrganizationTrustedAccountsResolver",
       {
         typeName: "Mutation",
         fieldName: "setOrganizationTrustedAccounts",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
+    // Admin-only per-organisation allowlist of exact cross-account role ARNs
+    // that skip the trust-policy inspection (CIT-651).
+    organizationLambdaDataSource.createResolver(
+      "SetOrganizationTrustedRoleArnsResolver",
+      {
+        typeName: "Mutation",
+        fieldName: "setOrganizationTrustedRoleArns",
         requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
         responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
       },

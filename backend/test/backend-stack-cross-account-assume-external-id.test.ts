@@ -8,12 +8,16 @@
  *    `arn:aws:iam::*:role/*` sts:AssumeRole statement with
  *    `Null: { "sts:ExternalId": "false" }` (an assume without an ExternalId is
  *    denied by IAM).
- *  - The in-account prefixed assume grants (citadel-int-*, citadel-ds-*) carry
- *    NO Condition: those roles are Citadel-owned, same-account, and are assumed
- *    without an ExternalId by PolicyManager.
+ *  - The in-account prefixed assume grant (citadel-ds-*) carries NO Condition:
+ *    those roles are Citadel-owned, same-account, and are assumed without an
+ *    ExternalId by PolicyManager.
+ *  - No function holds an Allow for sts:AssumeRole on role/citadel-int-*
+ *    (CIT-643): nothing mints such a role.
  *  - No other unprefixed role/* assume statement exists without the condition.
  */
 import * as cdk from "aws-cdk-lib";
+import * as iam from "aws-cdk-lib/aws-iam";
+import * as lambda from "aws-cdk-lib/aws-lambda";
 import { Template } from "aws-cdk-lib/assertions";
 import * as path from "path";
 import * as fs from "fs";
@@ -46,12 +50,77 @@ interface CfnResource {
     Handler?: string;
     Role?: { "Fn::GetAtt"?: [string, string] };
     Roles?: Array<{ Ref?: string }>;
+    ManagedPolicyArns?: unknown[];
+    Policies?: Array<{ PolicyDocument?: { Statement?: CfnStatement[] } }>;
     PolicyDocument?: { Statement?: CfnStatement[] };
   };
 }
 
 function actionsOf(stmt: CfnStatement): string[] {
   return Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
+}
+
+/** IAM action pattern match, case-insensitive, `*` and `?` wildcards. */
+function actionCovers(pattern: string, action: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  const re = escaped.replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${re}$`, "i").test(action);
+}
+
+function mentionsIntRole(resource: unknown): boolean {
+  return JSON.stringify(resource ?? null).includes("role/citadel-int-");
+}
+
+/**
+ * Logical ids of the statements' owners that hold an Allow covering
+ * sts:AssumeRole (the literal action or a glob such as `sts:Assume*`, `sts:*`,
+ * `*`) on a role/citadel-int-* resource. Reads standalone policies, managed
+ * policies that are attached to a role (a non-empty `Roles`, or a reference
+ * from a role's `ManagedPolicyArns`) and inline role policies. An unattached
+ * managed policy grants nothing, so it is skipped: the agent permissions
+ * boundary allows this assume by design and is attached to no role.
+ */
+function findIntAssumeOffenders(
+  resources: Record<string, CfnResource>,
+): string[] {
+  const referencedByRole = new Set<string>();
+  for (const r of Object.values(resources)) {
+    if (r.Type !== "AWS::IAM::Role") continue;
+    for (const arn of r.Properties?.ManagedPolicyArns ?? []) {
+      const ref = (arn as { Ref?: string } | null)?.Ref;
+      if (ref) referencedByRole.add(ref);
+    }
+  }
+  const holdsGrant = (stmts: CfnStatement[] | undefined): boolean =>
+    (stmts ?? []).some(
+      (stmt) =>
+        stmt.Effect === "Allow" &&
+        actionsOf(stmt).some((a) => actionCovers(a, "sts:AssumeRole")) &&
+        mentionsIntRole(stmt.Resource),
+    );
+  const offenders: string[] = [];
+  for (const [id, r] of Object.entries(resources)) {
+    if (r.Type === "AWS::IAM::Policy") {
+      if (holdsGrant(r.Properties?.PolicyDocument?.Statement)) {
+        offenders.push(id);
+      }
+    } else if (r.Type === "AWS::IAM::ManagedPolicy") {
+      const attached =
+        (r.Properties?.Roles?.length ?? 0) > 0 || referencedByRole.has(id);
+      if (attached && holdsGrant(r.Properties?.PolicyDocument?.Statement)) {
+        offenders.push(id);
+      }
+    } else if (r.Type === "AWS::IAM::Role") {
+      if (
+        (r.Properties?.Policies ?? []).some((p) =>
+          holdsGrant(p.PolicyDocument?.Statement),
+        )
+      ) {
+        offenders.push(id);
+      }
+    }
+  }
+  return offenders;
 }
 
 describe("BackendStack — cross-account sts:AssumeRole requires ExternalId", () => {
@@ -115,24 +184,137 @@ describe("BackendStack — cross-account sts:AssumeRole requires ExternalId", ()
     });
   });
 
-  describe.each([
-    [
-      "IntegrationResolver",
-      "integration-resolver.handler",
-      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
-    ],
-    [
-      "DataStoreResolver",
-      "datastore-resolver.handler",
-      `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
-    ],
-  ])("%s prefixed in-account grant", (_name, handler, resource) => {
+  describe("DataStoreResolver prefixed in-account grant", () => {
     test("stays unconditioned (no ExternalId requirement)", () => {
-      const prefixed = assumeStatementsFor(handler).filter(
-        (s) => s.Resource === resource,
+      const prefixed = assumeStatementsFor("datastore-resolver.handler").filter(
+        (s) => s.Resource === `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
       );
       expect(prefixed).toHaveLength(1);
       expect(prefixed[0].Condition).toBeUndefined();
+    });
+  });
+
+  // CIT-643: no code mints a citadel-int-* role and the integration resolver
+  // never calls PolicyManager, so no function may hold an Allow for
+  // sts:AssumeRole on role/citadel-int-*.
+  describe("citadel-int-* assume grant", () => {
+    test("no function in the template holds an Allow for sts:AssumeRole on role/citadel-int-*", () => {
+      expect(findIntAssumeOffenders(resources)).toEqual([]);
+    });
+
+    test("the integration resolver holds no sts:AssumeRole statement on a citadel-int-* role", () => {
+      const onIntRole = assumeStatementsFor(
+        "integration-resolver.handler",
+      ).filter((s) => mentionsIntRole(s.Resource));
+      expect(onIntRole).toEqual([]);
+    });
+
+    test("the integration resolver still holds sts:GetCallerIdentity", () => {
+      const fn = Object.values(resources).find(
+        (r) =>
+          r.Type === "AWS::Lambda::Function" &&
+          r.Properties?.Handler === "integration-resolver.handler",
+      );
+      const roleLogicalId = fn!.Properties?.Role?.["Fn::GetAtt"]?.[0];
+      const actions = Object.values(resources)
+        .filter(
+          (r) =>
+            r.Type === "AWS::IAM::Policy" &&
+            r.Properties?.Roles?.some((role) => role.Ref === roleLogicalId),
+        )
+        .flatMap((r) => r.Properties?.PolicyDocument?.Statement ?? [])
+        .flatMap(actionsOf);
+      expect(actions).toContain("sts:GetCallerIdentity");
+    });
+  });
+
+  // The predicate must see the shapes a future grant could take, and must not
+  // flag the unattached agent boundary.
+  describe("citadel-int-* assume predicate (bite)", () => {
+    const INT_ROLE = "arn:aws:iam::123456789012:role/citadel-int-*";
+    const intStatement = (action: string) =>
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [action],
+        resources: [INT_ROLE],
+      });
+
+    function synth(
+      build: (stack: cdk.Stack, fn: lambda.Function) => void,
+    ): Record<string, CfnResource> {
+      const app = new cdk.App();
+      const stack = new cdk.Stack(app, "BiteStack", {
+        env: { account: ACCOUNT, region: "us-east-1" },
+      });
+      const fn = new lambda.Function(stack, "Fn", {
+        runtime: lambda.Runtime.NODEJS_22_X,
+        handler: "index.handler",
+        code: lambda.Code.fromInline("exports.handler = async () => ({});"),
+      });
+      build(stack, fn);
+      return Template.fromStack(stack).toJSON().Resources as Record<
+        string,
+        CfnResource
+      >;
+    }
+
+    test.each([
+      ["sts:AssumeRole"],
+      ["sts:Assume*"],
+      ["sts:*"],
+      ["*"],
+      ["STS:assumerole"],
+    ])(
+      "reports %s on role/citadel-int-* added to a function role",
+      (action) => {
+        const res = synth((_s, fn) => fn.addToRolePolicy(intStatement(action)));
+        expect(findIntAssumeOffenders(res)).not.toEqual([]);
+      },
+    );
+
+    test("reports a managed policy attached to a function role", () => {
+      const res = synth((stack, fn) => {
+        new iam.ManagedPolicy(stack, "X", {
+          roles: [fn.role!],
+          statements: [intStatement("sts:AssumeRole")],
+        });
+      });
+      expect(findIntAssumeOffenders(res)).not.toEqual([]);
+    });
+
+    test("reports an inline policy on an IAM role", () => {
+      const res = synth((stack) => {
+        new iam.Role(stack, "InlineRole", {
+          assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
+          inlinePolicies: {
+            p: new iam.PolicyDocument({
+              statements: [intStatement("sts:AssumeRole")],
+            }),
+          },
+        });
+      });
+      expect(findIntAssumeOffenders(res)).not.toEqual([]);
+    });
+
+    test("ignores an unattached managed policy with the same statement", () => {
+      const res = synth((stack) => {
+        new iam.ManagedPolicy(stack, "Boundary", {
+          statements: [intStatement("sts:AssumeRole")],
+        });
+      });
+      expect(findIntAssumeOffenders(res)).toEqual([]);
+    });
+
+    test("ignores sts:AssumeRole on a different role family", () => {
+      const res = synth((_s, fn) =>
+        fn.addToRolePolicy(
+          new iam.PolicyStatement({
+            actions: ["sts:AssumeRole"],
+            resources: [`arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`],
+          }),
+        ),
+      );
+      expect(findIntAssumeOffenders(res)).toEqual([]);
     });
   });
 });

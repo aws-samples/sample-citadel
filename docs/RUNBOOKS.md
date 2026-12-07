@@ -57,6 +57,7 @@ Telemetry
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
+- [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
 - [citadel-slo-\<subsystem\> (composite roll-ups)](#citadel-slo-subsystem-alarms)
 
 Procedures
@@ -64,6 +65,7 @@ Procedures
 - [Role gate: flip to strict, roll back and metrics](#role-gate-strict-flip)
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
+- [Worker-state ttl backfill](#worker-state-ttl-backfill)
 
 ## Shared Lambda error triage
 
@@ -216,7 +218,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Remediation.**
 
 1. Restore the grant or environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
-2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows expire after 7 days through the table TTL, so growth is bounded. Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is missing or still backfilling after the deploy, DynamoDB refuses the Query and the parked sweep is skipped with a warning (`skipping the parked sweep for this run`), without raising, so this alarm does not fire for it; the tracking-table sweep runs first and still fails stalled workflows, and the parked sweep resumes once the index is `ACTIVE`.
+2. The parked-orchestration sweep is a Query on the orchestration table's sparse, keys-only `status-index` (partition key `status`, sort key `instance`), followed by one `GetItem` per parked row, so its cost follows the number of parked orchestrations and not the table size. Only the tracking-table sweep is still a scan: if that scan times out, raise the function timeout. Tracking rows written since PR #822 expire after 7 days through the table TTL, so growth is bounded; rows written before it have no `ttl` until the [worker-state ttl backfill](#worker-state-ttl-backfill) has run in that environment. The Scan itself is a recorded, accepted deviation with a review date ([ADR 0004](adr/0004-watchdog-tracking-table-scan.md)). Orchestrations parked before the index was deployed are indexed by DynamoDB's GSI backfill, so no overlap period or fallback scan is needed; while the index is missing or still backfilling after the deploy, DynamoDB refuses the Query and the parked sweep is skipped with a warning (`skipping the parked sweep for this run`), without raising, so this alarm does not fire for it; the tracking-table sweep runs first and still fails stalled workflows, and the parked sweep resumes once the index is `ACTIVE`.
 3. For an orchestration failed without notification, resubmit on the caller's behalf or tell the caller; the failed row is the record.
 
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
@@ -224,7 +226,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 <a id="citadel-ledger-export-lag"></a>
 ## citadel-ledger-export-lag
 
-**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row (state `ALARM`), or the alarm went to `INSUFFICIENT_DATA` after it had been `OK` (the exporter stopped reporting). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket. Every run emits the metric: the time since the end of the newest completed export, or, until the first export completes, the time since the exporter's first run (the first run stores that time once, as `firstRunAt` in the state parameter, with a create-only write, and emits 0; `firstRunAt` stays null on an environment whose first export completed before CIT-638, where the watermark dates the lag). A first full export that never completes therefore makes the lag grow until the alarm fires. Ledger rows expire from the table after 365 days, so an export that stays down for months puts audit rows at risk of being lost.
+**Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row (state `ALARM`), or the alarm went to `INSUFFICIENT_DATA` after it had been `OK` (the exporter stopped reporting). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket. Every run emits the metric: the time since the end of the newest completed export, or, until the first export completes, the time since the exporter's first run (the first run stores that time once, as `firstRunAt` in the state parameter, with a create-only write, and emits 0; `firstRunAt` stays null on an environment whose first export completed before CIT-638, where the watermark dates the lag). A first full export that never completes therefore makes the lag grow until the alarm fires. Ledger rows expire from the table after the retention window (`LEDGER_RETENTION_DAYS`, 365 days by default and never less than 30), so an export that stays down for weeks puts audit rows at risk of being lost.
 
 **Alarm states.** The alarm treats missing data as missing, and the same notification topic is attached to its `ALARM` and `INSUFFICIENT_DATA` actions.
 
@@ -705,6 +707,29 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 
 **Escalation.** Record the role names and the IAM error. The platform on-call engineer owns the IAM grant and the resolver failure. A `citadel-ds-prov-*` role whose trust policy names a principal other than the datastore resolver role goes to the security owner.
 
+<a id="citadel-deploy-smoke-failed"></a>
+## citadel-deploy-smoke-failed
+
+**Symptom.** The maximum of `Citadel/Deploy SmokeFailed` (dimension `Environment`) was 1 in a 5 minute period. `deploy.sh` publishes that metric once after every post-deploy smoke that ran: 1 when the smoke step failed, 0 when it passed. The step fails when a check fails, the run exceeds `SMOKE_TIMEOUT_SECONDS`, a `citadel-backend-<env>` stack output is missing, or the smoke fixtures are not configured in an environment other than `dev` and `test`. In each case `deploy.sh` exited 1 and the stacks are deployed but not verified. Missing data does not breach: no deploy means no datapoint, and the alarm returns to OK once the period passes with no new failure. A smoke that did not run (`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without fixtures) and `--dry-run` publish nothing. The publish is best effort: if the deploying principal lacks `cloudwatch:PutMetricData` for the `Citadel/Deploy` namespace, `deploy.sh` prints a warning, the alarm sees nothing, and the exit code and the manifest are the only signals ([DEPLOYMENT.md, smoke result metric](DEPLOYMENT.md#smoke-result-metric)).
+
+**First checks.**
+
+1. Find the failed run: the person or pipeline that ran `deploy.sh` for this environment shortly before the alarm. Its output names each failed check (`failed check: <name>: <error>`), and `deployment-smoke-report.json` (a build artifact in `buildspec-deploy.yml` and the Deploy workflow) holds the full report. `deployment-manifest.json` records `smoke` as `failed` or `not_configured`.
+2. Read which check failed. The checks are Cognito auth, the project subscription authorizer (a negative probe), a chat round-trip, a tool run, the Echo Demo workflow and the blueprint catalog (`backend/scripts/smoke/README.md`).
+3. If the output says a stack output or fixture variable is missing, no check ran: see the likely causes below.
+4. Compare the failure with the other alarms of the same time window, for example [citadel-appsync-5xx](#citadel-appsync-5xx) and [citadel-workflow-node-failure](#citadel-workflow-node-failure). A real regression usually shows in them as well.
+
+**Likely causes.**
+
+- A defect in the release that was just deployed: a broken connect-time authorizer, chat path, tool run or workflow.
+- The smoke fixtures: the smoke user's password changed or expired, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` names a record that no longer exists, or the smoke echo tool record is `PENDING_APPROVAL` in an environment without registry auto-approval (see [Smoke fixture approval](DEPLOYMENT.md#smoke-fixture-approval)).
+- `not_configured`: `SMOKE_USERNAME`, `SMOKE_PASSWORD`, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` was not set for an environment other than `dev` or `test`. Nothing was probed.
+- A timeout: the environment was still settling after the deploy (cold starts, a slow model call). Re-run the smoke before concluding that the release is broken.
+
+**Remediation.** The stacks stay deployed: CloudFormation had already committed them. Fix forward with a new deploy, or redeploy the previous commit with the Rollback workflow (`.github/workflows/rollback.yml`). To re-check without deploying, run `npm run smoke --prefix backend` with the environment the smoke needs (`backend/scripts/smoke/README.md`); that run publishes no metric. Only a deploy that runs the smoke publishes `SmokeFailed` 0, and the alarm returns to OK by itself after one period with no new failure, so an OK alarm does not prove the release is verified. Check the manifest (`smoke: passed`) before closing the incident.
+
+**Escalation.** Record the failed check names, the commit and the environment. The platform on-call engineer owns the fix-forward or rollback decision. A failing authorizer probe (the negative subscription check) goes to the security owner before the environment is used again.
+
 <a id="citadel-governance-notifier-outcome-write-failure"></a>
 ## citadel-governance-notifier-outcome-write-failure
 
@@ -1053,7 +1078,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 1. Open the composite in the CloudWatch console. Its alarm rule lists the members; the ones in ALARM are the cause.
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
-   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper).
+   - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
    - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved).
 
@@ -1153,3 +1178,36 @@ The scan is read-only (`s3:ListAllMyBuckets`, `s3:GetBucketTagging`, `dynamodb:S
 | `tags-unreadable` | `GetBucketTagging` failed for a reason other than "no tags". | Fix the permission or region and run the scan again. |
 
 Escalation: any `platform-bucket-tagged` finding goes to the security owner at once.
+
+<a id="worker-state-ttl-backfill"></a>
+## Worker-state ttl backfill
+
+This is a one-time procedure, not an alarm. The supervisor watchdog scans `citadel-worker-state-<env>` every 5 minutes. The Scan is kept because the table is TTL-bounded ([ADR 0004](adr/0004-watchdog-tracking-table-scan.md)), but a tracking row written before PR #822 has no `ttl`, never expires and is read by every scan. `backend/scripts/backfill-worker-state-ttl.ts` gives each such row `ttl = now + 7 days`, the lifetime the supervisor gives a new row (`TRACKING_ROW_TTL_SECONDS` in `arbiter/supervisor/index.py`; a unit test keeps the two equal).
+
+**When.** Once per environment, by the owner, after the release that holds the script. Running it again is safe and finds nothing once every row has a `ttl`.
+
+**How.** From `backend/`, with credentials for the target account, dry run first:
+
+```bash
+npm run backfill:worker-state-ttl -- --environment <env> --region <region>
+# read the summary, then:
+npm run backfill:worker-state-ttl -- --environment <env> --region <region> --apply
+```
+
+The script refuses to run without `--environment` and without a region (`--region`, `AWS_REGION` or `AWS_DEFAULT_REGION`). The table is `citadel-worker-state-<env>`. The dry run reads only `requestId` and `ttl` and writes nothing.
+
+**Expected output.** A JSON summary and up to five sample request ids; no other row attribute is read or printed.
+
+| Field | Meaning |
+| --- | --- |
+| `scanned` | Rows read. |
+| `eligible` | Rows with no `ttl` attribute. After `--apply`, this is what the run tried to update. |
+| `updated` | Rows given a `ttl` (`--apply` only). |
+| `skipped` | Eligible rows that another writer stamped, or deleted, before the update. The write is conditional on the row existing and having no `ttl`, so the writer wins and nothing is recreated. |
+| `failed` | Updates that errored, or rows without a `requestId`. |
+
+Exit codes: 0 nothing left to do; 1 a failure (re-run, and read the `ERROR` lines); 3 a dry run found rows that `--apply` would update. After a successful `--apply`, a second dry run reports `eligible` 0 and exits 0.
+
+**What it does not do.** It never changes a row that has a `ttl`, and it does not skip open rows: a legacy open row has no `createdAt`, so the watchdog could never fail it, and a new row gets the same 7 days whether it is open, complete or parked. DynamoDB deletes a row some time after its `ttl` passes, so a row is not removed at the moment the ttl is set or reached.
+
+**Escalation.** A non-zero `failed` after a re-run goes to the platform on-call engineer. Record the environment, the counts and the first error line.

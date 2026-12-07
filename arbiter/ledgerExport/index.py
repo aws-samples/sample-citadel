@@ -1,12 +1,12 @@
 """Scheduled export of the governance ledger to an Object Lock bucket (CIT-569).
 
 The ledger table (``citadel-governance-ledger-<env>``) expires rows through its
-``ttl`` attribute after ``arbiter/governance/retention.py``'s
-``LEDGER_RETENTION_DAYS`` (365). A regulated tenant needs the audit trail for
-longer, so this Lambda, run on an EventBridge schedule, copies every inserted
-row to a KMS-encrypted, versioned, Object Lock S3 bucket using DynamoDB's own
-point-in-time export. An export reads the table's continuous backup, so it uses
-no read capacity and no table scan.
+``ttl`` attribute after the window ``arbiter/governance/retention.py`` sets
+(the ``LEDGER_RETENTION_DAYS`` setting, 365 by default). A regulated tenant
+needs the audit trail for longer, so this Lambda, run on an EventBridge
+schedule, copies every inserted row to a KMS-encrypted, versioned, Object Lock
+S3 bucket using DynamoDB's own point-in-time export. An export reads the table's
+continuous backup, so it uses no read capacity and no table scan.
 
 State machine, one SSM parameter (``LEDGER_EXPORT_STATE_PARAM``) holding JSON::
 

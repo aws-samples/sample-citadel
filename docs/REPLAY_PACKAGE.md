@@ -205,7 +205,7 @@ governance-findings table or the cost-ledger table. A future *global*
 would need two additive GSIs (governance-findings `runId` index; cost-ledger
 `runId` index, GSI5) — both explicitly deferred by the architect design
 (they only pay off once historical write-once rows without a runId have
-expired via the ledger's TTL (365 days since CIT-569, 90 before); see `docs/TRACING_RUNBOOK.md`'s
+expired via the ledger's TTL (`LEDGER_RETENTION_DAYS`, 365 days by default since CIT-569, 90 before); see `docs/TRACING_RUNBOOK.md`'s
 "Deferred" note for the full rationale). This pass's Scan-based join is
 correct and complete for the replay-package use case (a handful of runIds
 per conversation), just not the basis for a general-purpose runId index.

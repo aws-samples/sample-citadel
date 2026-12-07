@@ -42,7 +42,10 @@ import {
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { invalidateUserSubscriptions } from "../utils/appsync-publish";
 import { redactingLogger } from "../utils/redact-auth";
-import { normalizeAccountIds } from "../utils/trusted-accounts";
+import {
+  normalizeAccountIds,
+  normalizeRoleArns,
+} from "../utils/trusted-accounts";
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const dynamoClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -1024,6 +1027,7 @@ interface OrganisationRow {
   enforcementMode?: unknown;
   enforcementEffectiveAt?: unknown;
   trustedCrossAccountIds?: unknown;
+  trustedCrossAccountRoleArns?: unknown;
 }
 
 /**
@@ -1133,8 +1137,13 @@ async function listOrganizations(event: UserManagementResolverEvent) {
           callerIsAdmin && typeof item.enforcementEffectiveAt === "string"
             ? item.enforcementEffectiveAt
             : null,
-        // Cross-account target accounts exempt from the trust inspection
-        // (CIT-573): admin-only, like the other governance settings.
+        // Cross-account role ARNs exempt from the trust inspection (CIT-651):
+        // admin-only, like the other governance settings.
+        trustedCrossAccountRoleArns: callerIsAdmin
+          ? normalizeRoleArns(item.trustedCrossAccountRoleArns)
+          : null,
+        // Account ids stored by the earlier allowlist (CIT-573). They exempt
+        // nothing; admins see them so the roles can be registered instead.
         trustedCrossAccountIds: callerIsAdmin
           ? normalizeAccountIds(item.trustedCrossAccountIds)
           : null,

@@ -6,7 +6,7 @@
  * same camelCase-key-alias + snake_case-dataclass dual-write convention (so
  * governance-ui-resolver.ts::projectFinding reads it unmodified), same
  * write-once `attribute_not_exists(findingId)` dedupe, same rethrow-every-
- * OTHER-error discipline, same LEDGER_RETENTION_DAYS TTL. NO GovernanceFinding schema
+ * OTHER-error discipline, same LEDGER_RETENTION_DAYS TTL setting. NO GovernanceFinding schema
  * change is introduced (decision D7) — this reuses the existing row shape,
  * carrying the rollback specifics inside the free-form `rollback_evidence`
  * object exactly as eval-drift-finding-writer.ts attaches its own evidence.
@@ -30,7 +30,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import type { EnvironmentLiteral, PointerTransitionType } from "../../types";
 import type { RollbackMetricName } from "./rollback-policy";
-import { LEDGER_RETENTION_DAYS } from "../../utils/ledger-retention";
+import { ledgerRetentionDays } from "../../utils/ledger-retention";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -115,7 +115,7 @@ export async function writeAutoRollbackFinding(
   const findingId = findingIdFor(input);
   const workflowId = workflowIdFor(input);
   const timestamp = Date.now() / 1000;
-  const ttl = timestamp + LEDGER_RETENTION_DAYS * 86400;
+  const ttl = timestamp + ledgerRetentionDays() * 86400;
 
   const item: Record<string, unknown> = {
     // Unified camelCase convention (decision 2dd461f6, slice 1) — see

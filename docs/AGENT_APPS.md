@@ -161,7 +161,7 @@ How the UI handles it:
 - the record is not an app (an agent or tool id answers "App not found");
 - the caller is not an owner or admin;
 - the app is still published: its metadata status is `PUBLISHED`, an `apiId` is still attached, any API key row is not `REVOKED`, or `manifest.status` is `PUBLISHED`. If the metadata row or key rows cannot be read, the delete is refused as well (deleting the metadata row of a published app would lose the `apiId` and orphan the API Gateway endpoint). Unpublish first. The frontend does this in one dialog: unpublish, then delete.
-- the delete audit row (ledger scope `app-delete`, kept 365 days) cannot be written. The row is written before the first destructive step. It lists ids and counts only, never key hashes.
+- the delete audit row (ledger scope `app-delete`, kept 365 days at least) cannot be written. The row is written before the first destructive step. It lists ids and counts only, never key hashes.
 
 **Cascade, in order.** Revoke the app's authority unit (the revoked row is kept). Clear `appId` on the app's workflows (the workflows are kept, as org-level workflows). Delete the `REVOKED` API key rows. Delete the registry record, which is the point of no return. Then delete the app's agents-table projection row and its metadata row, and emit `app.deleted` with the cascade counts. A failure before the registry delete leaves the app in place and can be retried. A failure to remove the projection row after it is reported as a warning. Agents bound to the app are not deleted, because other apps and workflows can use them.
 

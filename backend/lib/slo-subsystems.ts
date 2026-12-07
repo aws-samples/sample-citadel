@@ -34,6 +34,7 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
       "citadel-appsync-5xx",
       "citadel-apps-meta-reconciler",
       "citadel-provisioner-role-sweeper",
+      "citadel-deploy-smoke-failed",
     ],
   },
   {

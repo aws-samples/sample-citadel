@@ -10,8 +10,11 @@ complete. All ids are generic placeholders.
 """
 from unittest.mock import MagicMock
 
-import model_config_loader
-from model_config_loader import load_model_id
+from model_config_loader import (
+    _CATALOG_MAX_PAGES,
+    load_model_id,
+    resolve_model_id_from_items,
+)
 
 _FALLBACK = 'fallback.p.model-x'
 _CFG_TABLE = 'citadel-model-config-test'
@@ -121,13 +124,13 @@ def test_three_page_catalogue_resolves_a_model_found_only_on_the_middle_page(mon
 
 def test_three_page_catalogue_passes_the_rows_of_every_page_to_the_resolver(monkeypatch):
     seen = {}
-    real = model_config_loader.resolve_model_id_from_items
+    real = resolve_model_id_from_items
 
     def spy(**kwargs):
         seen['keys'] = [row['modelKey'] for row in kwargs['catalog_items']]
         return real(**kwargs)
 
-    monkeypatch.setattr(model_config_loader, 'resolve_model_id_from_items', spy)
+    monkeypatch.setattr('model_config_loader.resolve_model_id_from_items', spy)
     resource, _ = _resource(scan_side_effect=[
         _page([_filler('a')], {'modelKey': 'a'}),
         _page([_filler('b')], {'modelKey': 'b'}),
@@ -187,7 +190,7 @@ def test_failure_on_page_two_returns_the_fallback_like_a_failure_on_page_one(mon
 
 
 def test_hitting_the_page_cap_returns_the_fallback_not_a_partial_catalogue(monkeypatch):
-    monkeypatch.setattr(model_config_loader, '_CATALOG_MAX_PAGES', 3)
+    monkeypatch.setattr('model_config_loader._CATALOG_MAX_PAGES', 3)
     # The usable model is on page 1 and the key never ends.
     resource, table = _resource(scan_return=_page([_row('mx')], {'modelKey': 'again'}))
 
@@ -196,7 +199,7 @@ def test_hitting_the_page_cap_returns_the_fallback_not_a_partial_catalogue(monke
 
 
 def test_page_cap_default_is_bounded_and_not_the_helper_default():
-    assert 0 < model_config_loader._CATALOG_MAX_PAGES <= 1000
+    assert 0 < _CATALOG_MAX_PAGES <= 1000
 
 
 def test_empty_catalogue_returns_the_fallback(monkeypatch):
