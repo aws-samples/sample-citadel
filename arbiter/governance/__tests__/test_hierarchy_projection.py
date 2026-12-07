@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import os
 import sys
+from dataclasses import replace
 
 from hypothesis import HealthCheck, event, given, settings, strategies as st
 
@@ -199,7 +200,10 @@ class TestEverythingElseIsUnchanged:
 
         projected = project_for_requesting_agent(state, AGENT)
 
-        assert projected.constitutional_layers == [_LAYER]
+        (layer,) = projected.constitutional_layers
+        assert (layer.layer_id, layer.layer_type, layer.rules, layer.parent_layer_id) == (
+            _LAYER.layer_id, _LAYER.layer_type, _LAYER.rules, _LAYER.parent_layer_id,
+        )
         assert projected.enforcement_mode == 'shadow'
         assert projected.effective_at == '2026-02-02T00:00:00Z'
         assert projected.loaded_at == 12.0
@@ -217,6 +221,40 @@ class TestEverythingElseIsUnchanged:
 
         assert projected is not state
         assert state == before
+
+
+class TestFieldsTheEngineNeverReadsAreBlanked:
+    """``applies_to``, ``scope_of_applicability`` and ``delegation_source`` are
+    read by the loader and the seed tools only, never by the engine or by the
+    child's gates, so the projection does not hand them to agent code."""
+
+    def test_delegation_source_is_blanked_on_kept_units(self):
+        unit = _unit('own', AGENT)
+        unit.delegation_source = 'grantor-in-another-application'
+        state = _state(authority_units=[unit])
+
+        projected = project_for_requesting_agent(state, AGENT)
+
+        assert [u.delegation_source for u in projected.authority_units] == [None]
+        assert unit.delegation_source == 'grantor-in-another-application'
+
+    def test_scope_of_applicability_is_blanked_on_kept_case_law(self):
+        entry = _case('generic', {})
+        entry.scope_of_applicability = {'org': 'org-b'}
+        state = _state(case_law=[entry])
+
+        projected = project_for_requesting_agent(state, AGENT)
+
+        assert [e.scope_of_applicability for e in projected.case_law] == [{}]
+        assert entry.scope_of_applicability == {'org': 'org-b'}
+
+    def test_applies_to_is_blanked_on_layers_and_the_rest_of_the_layer_is_kept(self):
+        projected = project_for_requesting_agent(_state(), AGENT)
+
+        (layer,) = projected.constitutional_layers
+        assert layer.applies_to == []
+        assert layer.rules == _LAYER.rules
+        assert _LAYER.applies_to == ['someone-else']
 
 
 # ---------------------------------------------------------------------------
@@ -426,3 +464,34 @@ def test_projection_leaks_no_row_pinned_to_another_agent(world, agent):
         e.pattern.get('requesting_agent_id', agent) == agent
         for e in projected.case_law
     )
+
+
+def _with_noise_in_the_blanked_fields(world):
+    """A copy of ``world`` whose three blanked fields hold values."""
+    return replace(
+        world,
+        authority_units=[
+            replace(u, delegation_source='noise-grantor') for u in world.authority_units
+        ],
+        case_law=[
+            replace(e, scope_of_applicability={'noise': 'yes'}) for e in world.case_law
+        ],
+        constitutional_layers=[
+            replace(layer, applies_to=['noise-agent', *_AGENTS])
+            for layer in world.constitutional_layers
+        ],
+    )
+
+
+@_SETTINGS
+@given(scenario=_scenarios())
+def test_blanked_fields_do_not_change_what_the_engine_decides(scenario):
+    world, request = scenario
+    noisy = _with_noise_in_the_blanked_fields(world)
+
+    projected = project_for_requesting_agent(noisy, request.requesting_agent_id)
+
+    assert _decided(projected, request) == _decided(noisy, request)
+    assert all(u.delegation_source is None for u in projected.authority_units)
+    assert all(e.scope_of_applicability == {} for e in projected.case_law)
+    assert all(layer.applies_to == [] for layer in projected.constitutional_layers)
