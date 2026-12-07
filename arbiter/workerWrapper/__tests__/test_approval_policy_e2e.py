@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -46,6 +45,7 @@ from constitution_gate import (  # noqa: E402
     remove_governance_snapshot,
     snapshot_sha256,
 )
+from governance.hierarchy import GovernanceState  # noqa: E402
 from governance_tool_hook import tool_call_key  # noqa: E402
 from test_tool_approval_resume import _E2E_MODULE, _run_main  # noqa: E402
 
@@ -76,9 +76,10 @@ class Harness:
         self.written = MagicMock()
 
     def dispatch(self, rows, *, mode='strict', approved=None, flag=True):
-        state = SimpleNamespace(enforcement_mode=mode, authority_units=[])
+        state = GovernanceState(enforcement_mode=mode)
         snapshot = prepare_governance_snapshot(
             execution_id='exec-1',
+            agent_id='agent-1',
             org_id='org-1',
             load_state_fn=lambda registry_id=None, org_id=None: state,
             execution_lookup_fn=lambda _e: {
@@ -274,9 +275,10 @@ class TestSkippedAndFailClosed:
         def boom(_org):
             raise RuntimeError('ddb down')
 
-        state = SimpleNamespace(enforcement_mode='strict', authority_units=[])
+        state = GovernanceState(enforcement_mode='strict')
         snapshot = prepare_governance_snapshot(
             execution_id='exec-1',
+            agent_id='agent-1',
             org_id='org-1',
             load_state_fn=lambda registry_id=None, org_id=None: state,
             execution_lookup_fn=lambda _e: None,

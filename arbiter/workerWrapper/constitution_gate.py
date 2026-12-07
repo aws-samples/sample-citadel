@@ -164,6 +164,7 @@ def _default_load_policies(org_id: str | None) -> list | None:
 def prepare_governance_snapshot(
     *,
     execution_id: str,
+    agent_id: str,
     registry_id: str | None = None,
     org_id: str | None = None,
     load_state_fn: Callable[..., Any] | None = None,
@@ -181,6 +182,12 @@ def prepare_governance_snapshot(
     never resolves either itself. An unresolved org (``None`` or empty) is
     loaded without an org and carries the deployment values.
 
+    ``agent_id`` is the agent the child runs as (``CITADEL_AGENT_ID``). The
+    state is projected onto that agent before it is written: another agent's
+    or application's units, contracts and case law, and the adjudicator
+    identities, never reach the child (CIT-642). The unit ids the outbox
+    accepts as scopes come from the same projection.
+
     ``load_policies_fn(org_id)`` supplies the organisation's approval policies
     (CIT-031): a list is stored under ``approval_policies``; ``None`` means no
     policy table is configured and the key is left out; an exception is
@@ -196,7 +203,9 @@ def prepare_governance_snapshot(
         state_kwargs: dict[str, Any] = {'registry_id': registry_id}
         if org_id:
             state_kwargs['org_id'] = org_id
-        state = load_state(**state_kwargs)
+        # The agent's own code can read this file, so it carries only the rows
+        # that agent's tool checks can reach (CIT-642).
+        state = _project_for_agent(load_state(**state_kwargs), agent_id)
         item = (execution_lookup_fn or _default_execution_lookup)(execution_id)
     except Exception:  # noqa: BLE001 — subprocess falls back to a live (fail-closed) read
         logger.error(
@@ -235,6 +244,11 @@ def prepare_governance_snapshot(
         scope_ids=_authority_unit_ids(state),
     )
     return path
+
+
+def _project_for_agent(state: Any, agent_id: str) -> Any:
+    from governance.hierarchy import project_for_requesting_agent
+    return project_for_requesting_agent(state, agent_id)
 
 
 @dataclass(frozen=True)
