@@ -257,6 +257,14 @@ const TARGETS: Target[] = [
       // the dispatch-time spec gate fails closed without it (CIT-578), so the
       // function must carry it.
       "DENIED_TOOLS", // optional deny list; '' default
+      // CIT-641: blocking approval-policy selectors for the supervisor path.
+      // Subprocess-injected per dispatch (build_subprocess_env, like
+      // DENIED_TOOLS and TOOL_BREAKER_TARGETS — never a CDK env var). It is
+      // read only where a GovernanceEvaluator/GovernedToolHandler is built
+      // without explicit selectors: in the agent_runner child, and in the
+      // Lambda process only on the compensation path, where unset means no
+      // selectors. A value on the function would apply to every dispatch.
+      "DENIED_TOOL_SELECTORS",
       "EVENT_BUS_NAME", // legacy alias; the worker emits on COMPLETION_BUS_NAME (which IS set)
       "WORKER_MAX_PROMPT_ADDITION_CHARS", // size cap tunable; has a default
       // tool-execution-ledger tunables — all have defaults (_int_env/_float_env):
