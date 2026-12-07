@@ -36,6 +36,8 @@
 #   - OIDC identity provider configured in AWS for GitHub Actions
 #   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
 #     API-key pepper parameter (deploy.sh creates it when absent)
+#   - cloudwatch:PutMetricData for the Citadel/Deploy namespace, listed in
+#     deploy.yml (the smoke result metric)
 #   - The read access deploy.sh's preflights need (mode parameters, CDK
 #     bootstrap parameters, iam:ListRoles/GetRole/GetPolicy), listed in deploy.yml
 #   - A Docker runtime on the runner (ubuntu-24.04-arm has one)

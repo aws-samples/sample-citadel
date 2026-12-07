@@ -1133,8 +1133,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // 11th (ProvisionerRoleSweeperAlarm, CIT-602) pages on an orphaned
     // provisioner role the sweeper could not delete, and the 12th
     // (LiveMembershipModeUnresolvedAlarm, N7) pages on an unreadable
-    // live-membership mode parameter, whose fallback is the weaker 'shadow'.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 12);
+    // live-membership mode parameter, whose fallback is the weaker 'shadow',
+    // and the 13th (DeploySmokeFailedAlarm, CIT-647) pages on a failed
+    // post-deploy smoke published by deploy.sh.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 13);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1539,8 +1541,8 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // 6 platform-health alarms (decision ab73ae1b) + 1 Phase 3 eval-drift
     // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
     // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm
-    // + 1 live-membership-mode alarm.
-    expect(Object.keys(alarms)).toHaveLength(12);
+    // + 1 live-membership-mode alarm + 1 deploy smoke failed alarm.
+    expect(Object.keys(alarms)).toHaveLength(13);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);

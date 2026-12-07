@@ -408,6 +408,28 @@ skip the smoke with a warning; every other environment fails the run, and
 defaults it to `smoke-echo-tool`, the id the seeder registers, so only the user
 and project fixtures are operator-supplied.
 
+<a id="smoke-result-metric"></a>**Smoke result metric and alarm.** After every
+smoke that ran, `deploy.sh` publishes one datapoint of `Citadel/Deploy`
+`SmokeFailed` (Count, dimension `Environment`): 1 when the smoke step failed
+(a failed check, a timeout, a missing stack output, or fixtures not configured
+outside `dev` and `test`), 0 when it passed. A smoke that did not run
+(`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without
+fixtures) and `--dry-run` publish nothing. The telemetry stack alarm
+`citadel-deploy-smoke-failed-<env>` notifies the alarm topic on a 1 (triage:
+[RUNBOOKS.md](RUNBOOKS.md#citadel-deploy-smoke-failed)), so a failed probe no
+longer reaches only the person who ran `deploy.sh`. Missing data does not
+breach, and the first datapoint appears on the next deploy that runs the
+smoke. The publish is best effort: a failure prints a warning and never
+changes the smoke result or the exit code.
+
+The principal that runs `deploy.sh` needs `cloudwatch:PutMetricData` with the
+condition `cloudwatch:namespace` equal to `Citadel/Deploy`. The action has no
+resource-level permissions, so the resource is `*`. This repository defines no
+deploy role (the Deploy and Rollback workflows assume the role in the
+`AWS_ROLE_ARN` secret, which is created outside it), so add the statement to
+that role, and to the credentials you use for a local run. Without it the
+publish warns and the alarm sees nothing.
+
 The smoke echo tool is seeded in every environment, `prod` included, as the
 registry record `smoke-echo-tool`.
 <a id="smoke-fixture-approval"></a>**Smoke fixture approval.** In an
@@ -501,8 +523,9 @@ parameters (the create-only seed migration) needs `allow_deletions`; read the
 snapshot in `deployment-mode-parameters.json` first. `deploy.sh` passes
 `--require-approval never` to `cdk deploy` because cdk's own broadening prompt
 cannot be answered in a pipeline; the approval and diff gates above replace it.
-The deploy role needs `ssm:PutParameter` for the API-key pepper, and the runner
-needs Docker. The preflights add read-only permissions: `ssm:GetParameter` on
+The deploy role needs `ssm:PutParameter` for the API-key pepper,
+`cloudwatch:PutMetricData` for the `Citadel/Deploy` namespace (the smoke result
+metric, [section 6](#6-post-deploy-smoke)), and the runner needs Docker. The preflights add read-only permissions: `ssm:GetParameter` on
 the four mode parameters and on `/cdk-bootstrap/*/version` in the home region and
 in us-east-1, and `iam:ListRoles`, `iam:GetRole` and `iam:GetPolicy`.
 

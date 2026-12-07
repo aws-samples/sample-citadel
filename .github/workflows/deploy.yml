@@ -48,6 +48,10 @@
 #   - OIDC identity provider configured in AWS for GitHub Actions
 #   - IAM role with CDK deploy permissions, plus ssm:PutParameter on the
 #     API-key pepper parameter (deploy.sh creates it when absent)
+#   - cloudwatch:PutMetricData (resource *, condition cloudwatch:namespace =
+#     Citadel/Deploy) for the post-deploy smoke result metric (docs/DEPLOYMENT.md,
+#     "Smoke result metric and alarm"); without it the publish only warns and
+#     the alarm sees nothing
 #   - Read access for deploy.sh's preflights: ssm:GetParameter on the four
 #     mode parameters (/citadel/governance/enforce/<env>,
 #     /citadel/governance/effective_at/<env>,
