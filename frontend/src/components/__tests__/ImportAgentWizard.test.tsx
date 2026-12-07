@@ -1148,3 +1148,89 @@ describe('ImportAgentWizard — Tier-3 AI-assisted proposal on the register-succ
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Protocol options: only the protocols the invocation dispatcher can invoke.
+// A2A, STEP_FUNCTIONS, SAGEMAKER_ENDPOINT and SQS_ASYNC resolve to
+// UnknownProtocolError at invoke time, so the wizard must not offer them.
+// ---------------------------------------------------------------------------
+describe('ImportAgentWizard — protocol options (dispatchable protocols only)', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  const SUPPORTED = [
+    'AGENTCORE_RUNTIME',
+    'BEDROCK_AGENT',
+    'LAMBDA_INVOKE',
+    'HTTP_ENDPOINT',
+    'MCP',
+  ];
+  const UNSUPPORTED = ['A2A', 'STEP_FUNCTIONS', 'SAGEMAKER_ENDPOINT', 'SQS_ASYNC'];
+
+  // The shadcn Select is flattened to a native <select> whose label is lost
+  // through the mock; the protocol select is the one carrying an
+  // AGENTCORE_RUNTIME option.
+  function protocolSelect(): HTMLSelectElement {
+    const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+    const found = selects.find((s) =>
+      Array.from(s.options).some((o) => o.value === 'AGENTCORE_RUNTIME'),
+    );
+    if (!found) throw new Error('protocol select not found');
+    return found;
+  }
+
+  it('offers exactly the five dispatchable protocols', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+
+    expect(Array.from(protocolSelect().options).map((o) => o.value)).toEqual(SUPPORTED);
+  });
+
+  it('does not offer a protocol the dispatcher cannot invoke', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    await gotoConfigure(user);
+
+    const values = Array.from(protocolSelect().options).map((o) => o.value);
+    for (const p of UNSUPPORTED) {
+      expect(values).not.toContain(p);
+    }
+  });
+
+  it('still displays a descriptor that names an unsupported protocol, as a disabled option that cannot be chosen', async () => {
+    const user = userEvent.setup();
+    svc.discoverAgents.mockResolvedValue([candidate]);
+    svc.describeAgentCandidate.mockResolvedValue({
+      ...descriptor,
+      invocation: { ...descriptor.invocation, protocol: 'A2A' },
+    });
+    renderWizard();
+    await gotoCandidates(user);
+    await screen.findByText('Orders Agent');
+    await user.click(screen.getByRole('button', { name: /orders agent/i }));
+    await user.click(nextBtn());
+    await screen.findByLabelText(/agent name/i);
+
+    // review step: the record's protocol is still shown
+    expect(screen.getByText(/A2A → https:\/\/api\.example\.com\/agent/)).toBeInTheDocument();
+
+    await user.click(
+      screen.getByLabelText(/confirm low-confidence field: description/i),
+    );
+    await user.click(nextBtn());
+    await screen.findByRole('button', { name: /test connection/i });
+
+    // configure step: the current value is shown, but it is not selectable,
+    // and the five supported protocols stay available
+    const select = protocolSelect();
+    expect(select.value).toBe('A2A');
+    const a2a = Array.from(select.options).find((o) => o.value === 'A2A');
+    expect(a2a).toBeDefined();
+    expect(a2a).toBeDisabled();
+    expect(
+      Array.from(select.options)
+        .filter((o) => !o.disabled)
+        .map((o) => o.value),
+    ).toEqual(SUPPORTED);
+  });
+});

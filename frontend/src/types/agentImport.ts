@@ -35,6 +35,20 @@ export type AgentInvocationProtocol =
   | 'SAGEMAKER_ENDPOINT'
   | 'SQS_ASYNC';
 
+/**
+ * Protocols the invocation dispatcher can invoke today. A record that names
+ * any other protocol resolves to UnknownProtocolError at invoke time, so the
+ * import wizard offers only these. Mirrors the adapters registered in
+ * backend/src/adapters/agent-source/registry-factory.ts.
+ */
+export const SUPPORTED_AGENT_INVOCATION_PROTOCOLS: readonly AgentInvocationProtocol[] = [
+  'AGENTCORE_RUNTIME',
+  'BEDROCK_AGENT',
+  'LAMBDA_INVOKE',
+  'HTTP_ENDPOINT',
+  'MCP',
+];
+
 /** Authentication mode used when reaching an invocation target. */
 export type AgentInvocationAuthMode =
   | 'SIGV4'
