@@ -1136,7 +1136,6 @@ if (app.node.tryGetContext("nag") !== "false") {
     [arbiterStack, "WorkerAgentWrapper", ["agent"]],
     [arbiterStack, "GovernanceUiResolverFn", ["agent", "ds", "int"]],
     [backendStack, "DataStoreResolverFunction", ["ds"]],
-    [backendStack, "IntegrationResolverFunction", ["int"]],
     [gatewayStack, "AppPublishHandler", ["agent"]],
     [servicesStack, "HealthMonitorFunction", ["ds"]],
   ];

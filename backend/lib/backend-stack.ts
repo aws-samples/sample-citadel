@@ -2009,14 +2009,8 @@ export class BackendStack extends cdk.Stack {
     // policy stays: PolicyManager's integration scope and
     // scripts/attach-permissions-boundaries.ts still name it.
 
-    // Grant STS permissions for PolicyManager (integration scope)
-    integrationResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: ["sts:AssumeRole"],
-        resources: [`arn:aws:iam::${this.account}:role/citadel-int-*`],
-      }),
-    );
+    // The resolver holds no sts:AssumeRole on citadel-int-* either (CIT-643):
+    // no code mints such a role and the resolver never calls PolicyManager.
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
