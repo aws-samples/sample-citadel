@@ -44,6 +44,7 @@ if _HERE not in sys.path:
 from tool_idempotency import args_hash  # noqa: E402
 from governed_tool_handler import (  # noqa: E402
     SCOPE_WORKER_TOOL_HANDLER,  # re-exported for symmetric reference
+    DeniedSelectors,
     LedgerWriteError,
     _approval_required_result,
     _approval_unavailable_result,
@@ -51,6 +52,7 @@ from governed_tool_handler import (  # noqa: E402
     _awaiting_approval_result,
     _node_parked_result,
     _parse_approval_required_tools_env,
+    _parse_denied_selectors_env,
     _parse_denied_tools_env,
     _policy_denied_result,
     _policy_eval_blocked_result,
@@ -201,6 +203,7 @@ class GovernanceEvaluator:
         constitution_gate: Any | None = None,
         approved_call_keys: set[str] | None = None,
         approval_policy_gate: Any | None = None,
+        denied_selectors: DeniedSelectors | None = None,
     ):
         self._agent_id = agent_id or 'unknown-agent'
         self._workflow_id = workflow_id or 'unknown-workflow'
@@ -208,6 +211,14 @@ class GovernanceEvaluator:
         # truth). An explicit (possibly empty) set overrides the env fallback.
         self._denied_tools = (
             denied_tools if denied_tools is not None else _parse_denied_tools_env()
+        )
+        # CIT-641: the supervisor path's blocking selectors, parsed ONCE here
+        # like ``denied_tools``.  Re-reading DENIED_TOOL_SELECTORS on every
+        # call would let tool code that writes ``os.environ`` lift them.
+        self._denied_selectors = (
+            denied_selectors
+            if denied_selectors is not None
+            else _parse_denied_selectors_env()
         )
         self._eval_run_id = eval_run_id
         # Approval-required tool gating (finding c947aa77). ``None`` → read the
@@ -312,6 +323,7 @@ class GovernanceEvaluator:
             agent_id=self._agent_id,
             workflow_id=self._workflow_id,
             denied_tools=self._denied_tools,
+            denied_selectors=self._denied_selectors,
             eval_run_id=self._eval_run_id,
             # Governance ledger SLICE 2: self._org_id defaults to "" (see
             # __init__) as a valid "disabled" sentinel for approval-scope
