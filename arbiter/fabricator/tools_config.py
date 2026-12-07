@@ -4,6 +4,7 @@ import os
 from typing import Any
 import boto3
 
+from common.dynamo_pagination import paginate_pages
 from common.spec_binding import (
     FabricationError,
     assert_spec_approved as _assert_spec_approved,
@@ -11,6 +12,10 @@ from common.spec_binding import (
 )
 
 CONFIG_TABLE = os.environ.get('TOOL_CONFIG_TABLE')
+
+# Page cap for the tools-table scan. Reaching it raises rather than returning
+# a possibly-incomplete catalogue (CIT-665).
+_TOOLS_MAX_PAGES = 1000
 
 # QB-013-1: lazy boto3 resource construction. The previous module-level
 # `dynamodb = boto3.resource('dynamodb')` triggered credential resolution at
@@ -82,8 +87,17 @@ def load_config_from_dynamodb(org_id: str = ""):
 
     print(f"Loading tools from table: {CONFIG_TABLE}")
     table = _get_dynamodb().Table(CONFIG_TABLE)
-    response = table.scan()
-    items = response['Items']
+    # Read EVERY page before filtering: the table is shared across
+    # organisations, so one scan page (at most 1 MB) can miss this
+    # organisation's tools once the table outgrows it (CIT-665). There is no
+    # organisation index on the table, so a bounded full scan is the only
+    # complete read. A failure on any page propagates; a partial catalogue is
+    # never returned.
+    items = []
+    for page in paginate_pages(
+        table.scan, max_pages=_TOOLS_MAX_PAGES, raise_on_cap=True
+    ):
+        items.extend(page.get('Items', []))
 
     # Org-scoped filtering (§2.2-C): only include items whose orgId matches
     # the caller's org. System records (orgId=='') are excluded here because
