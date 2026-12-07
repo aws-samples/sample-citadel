@@ -1,0 +1,951 @@
+{
+  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does; read+write for a shared gate with both kinds of caller. decision: keep, keep-and-audit (a cross-organisation read), or confine-pr4/5/6 (the PR that confines the write path to the caller's own organisation). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
+  "derivedAt": "origin/main 11117637, 2026-12-07",
+  "sites": [
+    {
+      "file": "backend/src/lambda/agent-code-resolver.ts",
+      "function": "assertAgentCodeAccess",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr4",
+      "planSite": 1,
+      "note": "closes through the write path of assertRowOrg"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "assertMayChangeAgent",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr4",
+      "planSite": 4,
+      "note": "closes through the write path of assertRowOrg"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "deleteAgentConfigRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "audit label only"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "getAgentConfigRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 2
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "handler",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 40,
+      "note": "case activateProjectAgents passes organisation undefined for an admin; added after ADR 0003 (CIT-666)"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "listAgentConfigsRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 3
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "listPendingApprovalsHandler",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "admin only"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "publishAgentManifestRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr4",
+      "planSite": 5,
+      "note": "closes through the write path of assertRowOrg"
+    },
+    {
+      "file": "backend/src/lambda/agent-config-resolver.ts",
+      "function": "searchAgentConfigsRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 6
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "acceptProposedManifestTier3",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 44,
+      "note": "listed under group (b) in ADR 0003; the same variable also skips the record organisation check"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "approveAdminPlatformTestTarget",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "gates the platform invoke identity"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "attestAgentImport",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 41,
+      "note": "listed under group (b) in ADR 0003; the same variable also skips the record organisation check"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "importAgent",
+      "marker": "isAdminFromEvent",
+      "count": 2,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "two calls: the role gate and the platform invoke identity"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "loadImportForGatewayOp",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 43,
+      "note": "listed under group (b) in ADR 0003; the same variable also skips the record organisation check"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "probeAgentCandidate",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "admin or architect gate"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "probeImportReachability",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 42,
+      "note": "listed under group (b) in ADR 0003; the same variable also skips the record organisation check"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "proposeAgentManifestTier3",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "admin or architect gate"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "requireAdminForPlatformIdentity",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read+write",
+      "decision": "keep",
+      "note": "same-account calls run under the platform identity"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "requireDiscoveryRole",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "admin or architect gate; organisation checked elsewhere"
+    },
+    {
+      "file": "backend/src/lambda/agent-import-resolver.ts",
+      "function": "testImportedAgent",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "admin or architect gate"
+    },
+    {
+      "file": "backend/src/lambda/agent-resolver.ts",
+      "function": "getAgentStatus",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 7
+    },
+    {
+      "file": "backend/src/lambda/agent-resolver.ts",
+      "function": "updateAgentStatus",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 8
+    },
+    {
+      "file": "backend/src/lambda/approval-policy-resolver.ts",
+      "function": "assertCanRead",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "admin or architect gate"
+    },
+    {
+      "file": "backend/src/lambda/approval-policy-resolver.ts",
+      "function": "assertCanWrite",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "admin gate"
+    },
+    {
+      "file": "backend/src/lambda/backend-subscription-authorizer.ts",
+      "function": "authorizeAppStatusChange",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 10,
+      "note": "subscription connect"
+    },
+    {
+      "file": "backend/src/lambda/backend-subscription-authorizer.ts",
+      "function": "authorizeWorkflowProgress",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 9,
+      "note": "subscription connect"
+    },
+    {
+      "file": "backend/src/lambda/chatter-subscription-authorizer.ts",
+      "function": "handler",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 11,
+      "note": "subscription connect; tenant content read (open question 2 of the plan)"
+    },
+    {
+      "file": "backend/src/lambda/cost-budget-handler.ts",
+      "function": "handlePutBudget",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "HTTP API; writes the admin's own claim organisation"
+    },
+    {
+      "file": "backend/src/lambda/datastore-resolver.ts",
+      "function": "requireEffectiveOrgId",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 12
+    },
+    {
+      "file": "backend/src/lambda/eval-comparison-resolver.ts",
+      "function": "getEvalComparisonHydrated",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 13,
+      "note": "only an admin with no organisation claim skips the row check"
+    },
+    {
+      "file": "backend/src/lambda/execution-resolver.ts",
+      "function": "assertAdminOrArchitect",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read+write",
+      "decision": "keep",
+      "note": "gate for pause, approve, deny and list of awaiting approvals"
+    },
+    {
+      "file": "backend/src/lambda/execution-resolver.ts",
+      "function": "listAwaitingApprovals",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 14,
+      "note": "approval oversight"
+    },
+    {
+      "file": "backend/src/lambda/fabricator-request-resolver.ts",
+      "function": "requireArchitectOrAdmin",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "role gate"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "assertAdmin",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read+write",
+      "decision": "keep",
+      "note": "gate for nine governance mutations and reads"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "callerCanSeeRow",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 16
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getAuthorityGraphSnapshot",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getConstitutionalRuleStats",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getD4RetrospectiveReport",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getEscalationMetricSeries",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getMismatchHeatmap",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getReconcilerStatus",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getRevokeImpact",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getRolloutReadiness",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "getTrustPath",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listAuthorityGraphSnapshots",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listAuthorityUnits",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listCaseLaw",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listCompositionContracts",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listConstitutionalLayers",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "listGovernanceFindings",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 15
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "markReadinessCheckVerified",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/governance-ui-resolver.ts",
+      "function": "setGovernanceMode",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/integration-resolver.ts",
+      "function": "createIntegration",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 18,
+      "note": "creates an integration for any input.orgId today"
+    },
+    {
+      "file": "backend/src/lambda/integration-resolver.ts",
+      "function": "requireEffectiveOrgId",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 17
+    },
+    {
+      "file": "backend/src/lambda/model-config-resolver.ts",
+      "function": "setModelCatalogEntryStatus",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/model-config-resolver.ts",
+      "function": "syncModelCatalog",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/model-config-resolver.ts",
+      "function": "updateModelConfig",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/organization-resolver.ts",
+      "function": "getTagPolicy",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 19
+    },
+    {
+      "file": "backend/src/lambda/platform-health-resolver.ts",
+      "function": "handler",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep"
+    },
+    {
+      "file": "backend/src/lambda/project-resolver.ts",
+      "function": "getProject",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 20
+    },
+    {
+      "file": "backend/src/lambda/project-resolver.ts",
+      "function": "listProjects",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 21
+    },
+    {
+      "file": "backend/src/lambda/registry-agent-record-resolver.ts",
+      "function": "callerMeetsManifestRole",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read+write",
+      "decision": "confine-pr6",
+      "planSite": 24,
+      "note": "write operations are confined; listAppApiKeys and getAppMetrics stay readable and audited"
+    },
+    {
+      "file": "backend/src/lambda/registry-agent-record-resolver.ts",
+      "function": "deleteApp",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "audit label only"
+    },
+    {
+      "file": "backend/src/lambda/registry-agent-record-resolver.ts",
+      "function": "getApp",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 22,
+      "note": "approval review needs the cross-organisation read"
+    },
+    {
+      "file": "backend/src/lambda/registry-agent-record-resolver.ts",
+      "function": "listApps",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 23
+    },
+    {
+      "file": "backend/src/lambda/registry-agent-record-resolver.ts",
+      "function": "preflight",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "approve and reject of an app is platform-only"
+    },
+    {
+      "file": "backend/src/lambda/task-runner-resolver.ts",
+      "function": "requireArchitectOrAdmin",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "role gate"
+    },
+    {
+      "file": "backend/src/lambda/tool-config-resolver.ts",
+      "function": "getToolConfigRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 26,
+      "note": "approval review needs the cross-organisation read"
+    },
+    {
+      "file": "backend/src/lambda/tool-config-resolver.ts",
+      "function": "listToolConfigsRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 25
+    },
+    {
+      "file": "backend/src/lambda/tool-config-resolver.ts",
+      "function": "listToolConfigs",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 28
+    },
+    {
+      "file": "backend/src/lambda/tool-config-resolver.ts",
+      "function": "searchToolConfigs",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 27
+    },
+    {
+      "file": "backend/src/lambda/tool-config-resolver.ts",
+      "function": "updateToolConfigRegistry",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "approve and reject of a tool is platform-only"
+    },
+    {
+      "file": "backend/src/lambda/tool-run-resolver.ts",
+      "function": "handler",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "write",
+      "decision": "keep",
+      "note": "the effective organisation is the caller's own on both branches"
+    },
+    {
+      "file": "backend/src/lambda/trace-query-handler.ts",
+      "function": "handleByConversation",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 47,
+      "note": "HTTP API; tenant content read (open question 2 of the plan)"
+    },
+    {
+      "file": "backend/src/lambda/trace-query-handler.ts",
+      "function": "handleByExecution",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 46,
+      "note": "HTTP API; tenant content read (open question 2 of the plan)"
+    },
+    {
+      "file": "backend/src/lambda/trace-query-handler.ts",
+      "function": "handleEntryKeyRoute",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "HTTP API; adds includeMetadata after the ownership check"
+    },
+    {
+      "file": "backend/src/lambda/trace-query-handler.ts",
+      "function": "handleRawTraceId",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "HTTP API; admin only because a raw trace id has no ownership lookup; returns any organisation's trace (open question 6 of the plan)"
+    },
+    {
+      "file": "backend/src/lambda/user-management-resolver.ts",
+      "function": "getUser",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "a",
+      "access": "read",
+      "decision": "keep",
+      "note": "a non-platform caller is confined to its own organisation"
+    },
+    {
+      "file": "backend/src/lambda/user-management-resolver.ts",
+      "function": "listOrganizations",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "a",
+      "access": "read",
+      "decision": "keep",
+      "note": "a non-platform caller is confined to its own organisation"
+    },
+    {
+      "file": "backend/src/lambda/user-management-resolver.ts",
+      "function": "listUsers",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "a",
+      "access": "read",
+      "decision": "keep",
+      "note": "a non-platform caller is confined to its own organisation"
+    },
+    {
+      "file": "backend/src/lambda/user-management-resolver.ts",
+      "function": "requireUserAdminScope",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "a",
+      "access": "write",
+      "decision": "keep",
+      "note": "resolves the platform branch for the five user mutations"
+    },
+    {
+      "file": "backend/src/lambda/utils/cost-http-shared.ts",
+      "function": "resolveScopedOrg",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 45,
+      "note": "HTTP API; ?orgId= is honoured for an admin"
+    },
+    {
+      "file": "backend/src/lambda/workflow-resolver.ts",
+      "function": "importBlueprint",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr4",
+      "planSite": 31,
+      "note": "the target-app check closes through the write path of assertRowOrg; importing a PUBLISHED blueprint of another organisation stays a read"
+    },
+    {
+      "file": "backend/src/lambda/workflow-resolver.ts",
+      "function": "listBlueprints",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 30
+    },
+    {
+      "file": "backend/src/lambda/workflow-resolver.ts",
+      "function": "listWorkflows",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 29
+    },
+    {
+      "file": "backend/src/utils/auth-event.ts",
+      "function": "assertRowOrg",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read+write",
+      "decision": "confine-pr4",
+      "planSite": 32,
+      "note": "gets a required access argument; write callers are confined, read callers keep and audit"
+    },
+    {
+      "file": "backend/src/utils/auth-event.ts",
+      "function": "canCallerSeeRow",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 34
+    },
+    {
+      "file": "backend/src/utils/auth-event.ts",
+      "function": "resolveScopedOrgFromEvent",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 33
+    },
+    {
+      "file": "backend/src/utils/auth.ts",
+      "function": "assertCallerMayAdministerOrg",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "a",
+      "access": "write",
+      "decision": "keep",
+      "note": "passes a platform admin; confines an org-admin"
+    },
+    {
+      "file": "backend/src/utils/project-access.ts",
+      "function": "assertProjectAccess",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read+write",
+      "decision": "confine-pr5",
+      "planSite": 35,
+      "note": "gets a required access argument; tenant content reads are open question 2 of the plan"
+    },
+    {
+      "file": "backend/src/utils/project-org-access.ts",
+      "function": "assertProjectOrgAccess",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read+write",
+      "decision": "confine-pr5",
+      "planSite": 36,
+      "note": "gets a required access argument; passes before the project is read"
+    },
+    {
+      "file": "backend/src/utils/record-visibility.ts",
+      "function": "viewerFromEvent",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read",
+      "decision": "keep-and-audit",
+      "planSite": 37
+    },
+    {
+      "file": "backend/src/utils/write-gate.ts",
+      "function": "assertAppOwner",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 39,
+      "note": "added after ADR 0003 (CIT-630)"
+    },
+    {
+      "file": "backend/src/utils/write-gate.ts",
+      "function": "evaluateWorkflow",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "write",
+      "decision": "confine-pr6",
+      "planSite": 38
+    }
+  ]
+}
