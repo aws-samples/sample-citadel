@@ -272,6 +272,12 @@ Each loader is handed a **bootstrap fallback** model id by its caller (a
 region-prefixed default constant defined at the call site) and returns that
 fallback on any failure, logging a warning — it never raises.
 
+The fabricator loader reads the catalog through the bounded shared paginator
+(`common.dynamo_pagination.paginate_pages`), so it sees every row however many
+1 MB scan pages the table spans. A failure on any page, or a scan that does not
+end within the page cap, returns the fallback; a partial catalog is never
+resolved against.
+
 **Per-agent binding override.** In addition to slot defaults, the Supervisor
 reads a per-binding `modelOverride` (a `String` on the agent binding — see
 `UpdateRegistryAgentBindingInput` in the schema, edited via
