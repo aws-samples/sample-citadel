@@ -183,7 +183,11 @@ a write to such a record demotes it or ends it. Any member of the organisation
 can still create a `DRAFT`, edit it and submit it for approval. The check reads
 the token's groups and is not staged by the role-gate mode. The legacy
 (non-Registry) update path is unchanged. `activateProjectAgents` and
-`createAgentConfig` stay organisation-gated only; an agent that submits for
+`createAgentConfig` stay organisation-gated only (no role check). The AppSync
+`activateProjectAgents` call also filters the project's agent records by the
+caller's organisation, so a record with no organisation, or another
+organisation's, is neither submitted nor named; a platform admin is not
+filtered, and a non-admin with no organisation claim is refused; an agent that submits for
 approval still needs an admin decision unless the registry was deployed with
 `registryAutoApproval=true`.
 

@@ -86,6 +86,7 @@ The two governance fields have a NONE data source resolver in `GovernanceStack` 
 | Primitive | Location | Purpose |
 |---|---|---|
 | `requireCallerOrg(event, resolverName)` | `backend/src/utils/auth-event.ts` | Extracts the caller's org and throws `OrgUnresolvedError` when absent. Used on list/create paths. Does NOT special-case admins. |
+| `activateProjectAgents(projectId, orgId)` | `backend/src/lambda/agent-config-resolver.ts` | With an `orgId` it drops cache rows whose `orgId` is absent or another organisation's (`All Organizations` is kept) before it reads or submits a record. The AppSync dispatch passes the caller's organisation after `assertProjectOrgAccess`; a platform admin passes none and sees every record under the project. A non-admin with no organisation claim is refused. |
 | `assertRowOrg(row, event)` | `backend/src/utils/auth-event.ts` | Verifies a fetched row's `orgId` matches the caller's org. Admin bypass. Throws `CrossOrgAccessError` on mismatch. |
 | `withSessionOrg(event, orgId)` | `backend/src/lambda/intake-orchestration-resolver.ts` | Patches an IAM-authenticated event with the session-derived org so downstream resolver calls see a `custom:organization` identity claim. |
 | `resolveProjectDocumentKey(projectId, orgId, ...)` | `backend/src/utils/document-key.ts` | Builds org-prefixed S3 document keys so documents are partitioned by tenant in the bucket namespace. |
