@@ -830,7 +830,14 @@ describe("updateAgentConfigRegistry — lazy IAM trust-path activation (US-IMP)"
     // gate (finding 1fcfd11e) reconciles the caller's org against that
     // EXISTING record's orgId before any mutation, so this identity must
     // match for these activation-gate tests to reach the code they exercise.
-    identity: { claims: { "custom:organization": "org-1" } },
+    // An architect: updating a non-DRAFT record needs admin or architect
+    // (CIT-640).
+    identity: {
+      claims: {
+        "custom:organization": "org-1",
+        "cognito:groups": ["architect"],
+      },
+    },
   });
 
   test("imported+pending+roleArn+clean → auto-attests (system:trust-path) and activation proceeds", async () => {
