@@ -47,6 +47,7 @@ import type {
   ImportTestResult,
   TestImportedAgentInput,
 } from '../types/agentImport';
+import { SUPPORTED_AGENT_INVOCATION_PROTOCOLS } from '../types/agentImport';
 
 interface ImportAgentWizardProps {
   onBack: () => void;
@@ -63,17 +64,7 @@ const STEPS: { id: Step; label: string }[] = [
   { id: 'register', label: 'Governance & Register' },
 ];
 
-const PROTOCOL_OPTIONS: AgentInvocationProtocol[] = [
-  'AGENTCORE_RUNTIME',
-  'BEDROCK_AGENT',
-  'LAMBDA_INVOKE',
-  'HTTP_ENDPOINT',
-  'MCP',
-  'A2A',
-  'STEP_FUNCTIONS',
-  'SAGEMAKER_ENDPOINT',
-  'SQS_ASYNC',
-];
+const PROTOCOL_OPTIONS = SUPPORTED_AGENT_INVOCATION_PROTOCOLS;
 
 const AUTH_MODE_OPTIONS: AgentInvocationAuthMode[] = [
   'NONE',
@@ -1037,6 +1028,13 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
                   {p}
                 </SelectItem>
               ))}
+              {/* A descriptor can name a protocol the dispatcher cannot invoke.
+                  Keep it visible so the value is not blank, but not choosable. */}
+              {!PROTOCOL_OPTIONS.includes(protocol) && (
+                <SelectItem key={protocol} value={protocol} disabled>
+                  {protocol} (not supported)
+                </SelectItem>
+              )}
             </SelectContent>
           </Select>
         </div>
