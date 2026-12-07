@@ -13,10 +13,12 @@
  *     resolves to SENTINEL_ORG)
  *   - an APPROVED agent registry record via createAgentConfig (AppSync
  *     createAgentConfig -> createAgentConfigRegistry ->
- *     RegistryService.createResource + updateResourceStatus("active")
- *     ->  RegistryRecordStatusValues.APPROVED, customDescriptorContent.orgId
- *     = the caller's org, exactly what cutAgentRelease's registry check
- *     reads)
+ *     RegistryService.createResource + submitForApproval,
+ *     customDescriptorContent.orgId = the caller's org, exactly what
+ *     cutAgentRelease's registry check reads). The registry assigns the
+ *     record's id; the harness finds the record by name (listAgentConfigs)
+ *     or creates it, and uses the id the registry returns. That recordId is
+ *     the agentTargetId everywhere below (see "AGENT IDENTITY").
  *   - an APPROVED ExecutionSpecification (createExecutionSpecification ->
  *     approveExecutionSpecification)
  *   - a DEDICATED THROWAWAY EvalSuite (createEvalSuite) + one EvalCase
@@ -57,6 +59,15 @@
  *     every constituent constant here caps the AgentReleasesTable
  *     footprint at exactly one row forever.
  *
+ * AGENT IDENTITY (CIT-639 binding rule, CIT-659): cutAgentRelease refuses a
+ * registry record whose recordId is not the release's agentTargetId, and an
+ * eval run whose agentTargetId is not the release's agentTargetId. The
+ * registry assigns the recordId (createAgentConfig's `agentId` input is only
+ * a hint), so it is NOT the sentinel agent name. arrange() therefore reads
+ * the recordId from the registry and returns it as BOTH `registryRecordId`
+ * and `agentTargetId`; the eval suite, the seeded EvalRun, the cut and the
+ * pointer promotion all use that id. The sentinel name only finds the record.
+ *
  * NAMESPACING (constraint: "everything must be obviously namespaced"):
  * every string this file creates or looks up carries the
  * `SMOKE-RELEASE-FIXTURE` marker and/or lives under SENTINEL_ORG, so a
@@ -67,6 +78,7 @@
 import { randomUUID } from "crypto";
 import { appsyncRequest } from "./appsync-client";
 import { REQUIRED_ENV, readRequiredEnv, cognitoAuth } from "./env";
+import { putEvalRunIfAbsent } from "./eval-runs-ddb";
 
 // ---------------------------------------------------------------------------
 // Sentinel constants
@@ -76,8 +88,10 @@ import { REQUIRED_ENV, readRequiredEnv, cognitoAuth } from "./env";
  * fixture harness. Distinguishable at a glance in any table scan. */
 export const SENTINEL_ORG = "SMOKE-RELEASE-FIXTURE-ORG";
 
-/** The (fictitious) agent this fixture cuts a release for. */
-export const SENTINEL_AGENT_TARGET_ID = "smoke-release-fixture-agent";
+/** The NAME of the (fictitious) agent this fixture cuts a release for. It
+ * finds the agent's registry record. It is not the agentTargetId: that is the
+ * registry-assigned recordId, which arrange() returns. */
+export const SENTINEL_AGENT_NAME = "smoke-release-fixture-agent";
 
 /** DeploymentEnvironment enum literal the pointer is promoted into.
  * DEV only — this harness never touches STAGING/PROD pointers. */
@@ -167,6 +181,15 @@ const CREATE_PROJECT = /* GraphQL */ `
       id
       name
       owner
+    }
+  }
+`;
+
+const LIST_AGENT_CONFIGS = /* GraphQL */ `
+  query ListAgentConfigs {
+    listAgentConfigs {
+      agentId
+      name
     }
   }
 `;
@@ -271,6 +294,7 @@ const GET_EVAL_RUN = /* GraphQL */ `
       suiteId
       suiteVersion
       orgId
+      agentTargetId
     }
   }
 `;
@@ -282,7 +306,11 @@ const GET_EVAL_RUN = /* GraphQL */ `
 export interface ArrangeResult {
   callerOrgId: string;
   projectId: string;
+  /** The registry-assigned id of the fixture agent's record. */
   registryRecordId: string;
+  /** The id the release is cut for. cutAgentRelease requires it to equal
+   * the registry record's recordId, so it is the same value. */
+  agentTargetId: string;
   execSpecId: string;
   execSpecVersion: number;
   evalSuiteId: string;
@@ -303,19 +331,10 @@ async function seedCompletedEvalRunIfAbsent(
   orgId: string,
   suiteId: string,
   suiteVersion: number,
+  agentTargetId: string,
 ): Promise<void> {
-  const {
-    DynamoDBClient,
-  } = require("@aws-sdk/client-dynamodb") as typeof import("@aws-sdk/client-dynamodb");
-  const {
-    DynamoDBDocumentClient,
-    PutCommand,
-  } = require("@aws-sdk/lib-dynamodb") as typeof import("@aws-sdk/lib-dynamodb");
-
   const tableName = readRequiredEnv("EVAL_RUNS_TABLE");
-  const doc = DynamoDBDocumentClient.from(
-    new DynamoDBClient({ region: readRequiredEnv("AWS_REGION") }),
-  );
+  const region = readRequiredEnv("AWS_REGION");
 
   const now = new Date().toISOString();
   const run = {
@@ -323,7 +342,7 @@ async function seedCompletedEvalRunIfAbsent(
     orgId,
     suiteId,
     suiteVersion,
-    agentTargetId: SENTINEL_AGENT_TARGET_ID,
+    agentTargetId,
     agentTargetVersion: SENTINEL_AGENT_TARGET_VERSION,
     status: "COMPLETED",
     caseCount: 1,
@@ -335,15 +354,7 @@ async function seedCompletedEvalRunIfAbsent(
   };
 
   try {
-    await doc.send(
-      new PutCommand({
-        TableName: tableName,
-        Item: run,
-        // create-if-absent — reruns converge on the same row rather than
-        // clobbering completedAt/startedAt on every invocation.
-        ConditionExpression: "attribute_not_exists(evalRunId)",
-      }),
-    );
+    await putEvalRunIfAbsent(tableName, region, run);
   } catch (err: unknown) {
     const isConditionalCheckFailed =
       !!err &&
@@ -394,25 +405,36 @@ export async function arrange(): Promise<ArrangeResult> {
 
   // ---- APPROVED agent registry record ----
   // createAgentConfig -> createAgentConfigRegistry derives orgId from the
-  // caller's own org claim (never trusts client input), and passing
-  // state: active drives RegistryService.updateResourceStatus straight to
-  // APPROVED (toRegistryStatus("active") === APPROVED) with no
-  // currentStatus supplied, so no lifecycle-transition gate blocks the
-  // DRAFT -> APPROVED jump on first create. Re-running targets the SAME
-  // agentId, so createResource's registry-side upsert-by-id keeps this a
-  // single record.
-  const registryRecordId = SENTINEL_AGENT_TARGET_ID;
-  await appsyncRequest(token, CREATE_AGENT_CONFIG, {
-    input: {
-      agentId: registryRecordId,
-      config: JSON.stringify({
-        name: registryRecordId,
-        marker: "SMOKE-RELEASE-FIXTURE-AGENT-CONFIG",
-      }),
-      state: "active",
-      categories: ["smoke-release-fixture"],
-    },
-  });
+  // caller's own org claim (never trusts client input) and, with state:
+  // active, submits the new record for approval (APPROVED when the registry
+  // auto-approves). The REGISTRY assigns the recordId: input.agentId is only
+  // a hint, and the AppSync result's `agentId` is the real recordId. That
+  // recordId is what cutAgentRelease must be given as agentTargetId (CIT-639
+  // binding rule). So look the record up by name first (listAgentConfigs is
+  // scoped to the caller's org) and create it only when it is absent.
+  const existingAgents = await appsyncRequest<{
+    listAgentConfigs: { agentId: string; name: string | null }[] | null;
+  }>(token, LIST_AGENT_CONFIGS);
+  let registryRecordId = (existingAgents.listAgentConfigs ?? []).find(
+    (a) => a.name === SENTINEL_AGENT_NAME,
+  )?.agentId;
+  if (!registryRecordId) {
+    const createdAgent = await appsyncRequest<{
+      createAgentConfig: { agentId: string };
+    }>(token, CREATE_AGENT_CONFIG, {
+      input: {
+        agentId: SENTINEL_AGENT_NAME,
+        config: JSON.stringify({
+          name: SENTINEL_AGENT_NAME,
+          marker: "SMOKE-RELEASE-FIXTURE-AGENT-CONFIG",
+        }),
+        state: "active",
+        categories: ["smoke-release-fixture"],
+      },
+    });
+    registryRecordId = createdAgent.createAgentConfig.agentId;
+  }
+  const agentTargetId = registryRecordId;
 
   // ---- APPROVED ExecutionSpecification ----
   const existingSpecs = await appsyncRequest<{
@@ -469,7 +491,7 @@ export async function arrange(): Promise<ArrangeResult> {
     }[];
   }>(token, LIST_EVAL_SUITES, {
     orgId: callerOrgId,
-    agentTargetId: SENTINEL_AGENT_TARGET_ID,
+    agentTargetId,
   });
   let suite = existingSuites.listEvalSuites.find(
     (s) => s.name === SENTINEL_SUITE_NAME,
@@ -480,7 +502,7 @@ export async function arrange(): Promise<ArrangeResult> {
     }>(token, CREATE_EVAL_SUITE, {
       input: {
         orgId: callerOrgId,
-        agentTargetId: SENTINEL_AGENT_TARGET_ID,
+        agentTargetId,
         name: SENTINEL_SUITE_NAME,
         description:
           "Throwaway eval suite owned by the release-path smoke fixture harness. Never a shipped/seed suite — safe to freeze permanently.",
@@ -529,12 +551,14 @@ export async function arrange(): Promise<ArrangeResult> {
     callerOrgId,
     suite.suiteId,
     suite.version,
+    agentTargetId,
   );
 
   return {
     callerOrgId,
     projectId,
     registryRecordId,
+    agentTargetId,
     execSpecId: execSpec.specId,
     execSpecVersion: execSpec.version,
     evalSuiteId: suite.suiteId,
@@ -562,6 +586,7 @@ export async function assertArrangeInvariants(
       suiteId: string;
       suiteVersion: number;
       orgId: string;
+      agentTargetId: string;
     } | null;
   }>(token, GET_EVAL_RUN, { evalRunId: result.evalRunId });
   const run = runCheck.getEvalRun;
@@ -586,11 +611,17 @@ export async function assertArrangeInvariants(
     );
   }
 
+  if (run.agentTargetId !== result.agentTargetId) {
+    throw new Error(
+      `arrange invariant failed: eval run agentTargetId (${run.agentTargetId}) does not match the fixture agent's registry recordId (${result.agentTargetId})`,
+    );
+  }
+
   const suitesCheck = await appsyncRequest<{
     listEvalSuites: { suiteId: string; status: string; version: number }[];
   }>(token, LIST_EVAL_SUITES, {
     orgId: result.callerOrgId,
-    agentTargetId: SENTINEL_AGENT_TARGET_ID,
+    agentTargetId: result.agentTargetId,
   });
   const suite = suitesCheck.listEvalSuites.find(
     (s) => s.suiteId === result.evalSuiteId,
@@ -602,7 +633,7 @@ export async function assertArrangeInvariants(
   }
 
   console.log(
-    "[fixtures] arrange invariants verified: suite FROZEN, run COMPLETED, suiteVersion match, org match.",
+    "[fixtures] arrange invariants verified: suite FROZEN, run COMPLETED, suiteVersion match, org match, run targets the registry recordId.",
   );
 }
 
