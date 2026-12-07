@@ -1,0 +1,5 @@
+# Tool installed by the scheduled Advisory Scan (.github/workflows/advisory-scan.yml)
+# to audit the arbiter requirements files. Pinned so the scan does not pick up a
+# newer release on its own. Version resolved from PyPI by pip (latest at the time),
+# not hand-written. Dependabot (pip, /arbiter) proposes updates.
+pip-audit==2.10.1

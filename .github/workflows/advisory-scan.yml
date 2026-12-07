@@ -14,7 +14,7 @@ permissions: {}
 
 env:
   NODE_VERSION: "26"
-  PYTHON_VERSION: "3.14"
+  PYTHON_VERSION: "3.15"
 
 jobs:
   # ── npm audit (root workspace) ──
@@ -35,7 +35,7 @@ jobs:
       - run: npm ci
 
       - name: Audit dependencies (blocking, with justified allowlist)
-        run: npx audit-ci --config .audit-ci.json
+        run: npx --no-install audit-ci --config .audit-ci.json
 
   # ── npm audit (frontend) ──
   npm-frontend:
@@ -58,7 +58,7 @@ jobs:
       - run: npm ci
 
       - name: Audit frontend dependencies (blocking, with justified allowlist)
-        run: npx audit-ci --config .audit-ci.json
+        run: npx --no-install audit-ci --config .audit-ci.json
 
   # ── pip-audit (arbiter Python packages) ──
   python:
@@ -74,7 +74,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install pip-audit
-        run: pip install pip-audit
+        run: pip install -r arbiter/requirements-audit.txt
 
       - name: Audit arbiter requirements files
         run: |
@@ -130,12 +130,12 @@ jobs:
 
       - name: Re-run audit-ci (root)
         id: reaudit-root
-        run: npx audit-ci --config .audit-ci.json
+        run: npx --no-install audit-ci --config .audit-ci.json
         continue-on-error: true
 
       - name: Re-run audit-ci (frontend)
         id: reaudit-frontend
-        run: npx audit-ci --config .audit-ci.json
+        run: npx --no-install audit-ci --config .audit-ci.json
         working-directory: frontend
         continue-on-error: true
 
