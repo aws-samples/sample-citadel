@@ -304,7 +304,7 @@ The `PolicyManager` creates dedicated IAM roles per resource:
 | Scope | Role Pattern | Created By |
 |-------|-------------|------------|
 | Datastore | `citadel-ds-{dataStoreId}` | Datastore resolver on connect/provision |
-| Integration | `citadel-int-{integrationId}` | Integration resolver on connect |
+| Integration | `citadel-int-{integrationId}` | No function today: the integration resolver mints no role and holds no `sts:AssumeRole` on `citadel-int-*` |
 | Agent | `citadel-agent-{agentId}` | Credential vender on agent execution |
 | App | `citadel-agent-{appId}` | App resolver on publish |
 

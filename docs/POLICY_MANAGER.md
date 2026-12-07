@@ -116,11 +116,11 @@ interface ScopedCredentials {
 | `backend/src/adapters/base.ts` | `PolicyStatement`, `RequiredPolicies`, `ConnectorAdapter` interface |
 | `backend/src/adapters/errors.ts` | `PermissionError` thrown by PolicyManager on IAM/STS failures |
 | `backend/src/lambda/datastore-resolver.ts` | Uses PolicyManager for datastore scope |
-| `backend/src/lambda/integration-resolver.ts` | Uses PolicyManager (indirectly via adapters) for integration scope |
+| `backend/src/lambda/integration-resolver.ts` | Does not use PolicyManager; its only `sts:AssumeRole` calls (`connection-tester.ts:480`, `:609`) target the caller-supplied `executionRoleArn` |
 | `backend/src/lambda/agent-credential-vender.ts` | Uses PolicyManager for agent scope |
 | `backend/src/adapters/integration/base-integration-adapter.ts` | Delegates to `computeIntegrationPolicies()` |
 | `backend/src/lambda/adapters/*.ts` | 20+ concrete adapters, each implementing `requiredPolicies()` |
-| `backend/lib/backend-stack.ts` | CDK grants for `citadel-ds-*` and `citadel-int-*` roles |
+| `backend/lib/backend-stack.ts` | CDK grants for `citadel-ds-*` roles (none for `citadel-int-*`) |
 | `backend/lib/arbiter-stack.ts` | CDK grants for `citadel-agent-*` roles |
 
 ---
@@ -388,7 +388,7 @@ Which function holds which family:
 | `arbiter-stack.ts` | agent credential vender, worker wrapper | `citadel-agent-*` |
 | `gateway-stack.ts` | app publish handler | `citadel-agent-*` |
 
-The functions that run PolicyManager (the three TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`). The integration resolver never calls `ensureRole`, so it holds no `citadel-int-*` minting grant and gets no `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`; the `citadel-int-*` boundary policy stays because PolicyManager's `integration` scope and `attach-permissions-boundaries.ts` still name it, so a future minter needs only the grant and the variable.
+The functions that run PolicyManager (the three TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`). The integration resolver never calls `ensureRole`, so it holds no `citadel-int-*` minting grant and gets no `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`; the `citadel-int-*` boundary policy stays because PolicyManager's `integration` scope and `attach-permissions-boundaries.ts` still name it, so a future minter needs only the grant and the variable. It holds no `sts:AssumeRole` on `citadel-int-*` either: the grant was removed with nothing to assume (CIT-643), and `backend/test/backend-stack-cross-account-assume-external-id.test.ts` fails if any function in the synthesised backend template gets an Allow for `sts:AssumeRole` on `role/citadel-int-*`.
 
 ### 2. STS Permissions
 
