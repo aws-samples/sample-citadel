@@ -402,3 +402,58 @@ describe("audit-cognito-custom-attributes.ts entrypoint", () => {
     expect(output).toContain("USER_POOL_ID env var required");
   });
 });
+
+describe("backfill-worker-state-ttl.ts entrypoint", () => {
+  it("via `npm run backfill:worker-state-ttl` refuses without --environment, before any AWS client exists", () => {
+    const result = spawnSync("npm", ["run", "backfill:worker-state-ttl"], {
+      cwd: BACKEND_ROOT,
+      env: strippedEnv(),
+      encoding: "utf8",
+      timeout: 20000,
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.status).not.toBeNull();
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    expect(output).toContain("--environment is required");
+    expect(output).not.toContain("Cannot find name");
+    expect(output).not.toContain("ERR_REQUIRE_ESM");
+  });
+
+  it("via `node scripts/backfill-worker-state-ttl.ts` (native TS execution) exits non-zero with the same clean error", () => {
+    const result = spawnSync(
+      process.execPath,
+      ["scripts/backfill-worker-state-ttl.ts"],
+      {
+        cwd: BACKEND_ROOT,
+        env: strippedEnv(),
+        encoding: "utf8",
+        timeout: 20000,
+      },
+    );
+
+    expect(result.status).not.toBe(0);
+    expect(result.status).not.toBeNull();
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    expect(output).toContain("--environment is required");
+    expect(output).not.toContain("ReferenceError: require is not defined");
+    expect(output).not.toContain("Cannot find name");
+  });
+
+  it("--apply arg parsing does not crash before the environment check", () => {
+    const result = spawnSync(
+      "npm",
+      ["run", "backfill:worker-state-ttl", "--", "--apply"],
+      {
+        cwd: BACKEND_ROOT,
+        env: strippedEnv(),
+        encoding: "utf8",
+        timeout: 20000,
+      },
+    );
+
+    expect(result.status).not.toBe(0);
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    expect(output).toContain("--environment is required");
+  });
+});
