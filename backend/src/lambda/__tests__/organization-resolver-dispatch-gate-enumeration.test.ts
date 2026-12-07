@@ -44,6 +44,7 @@ const ADMIN_GATED_OPS: Record<string, { fn: string }> = {
   deleteOrganization: { fn: "deleteOrganization" },
   setOrganizationEnforcementMode: { fn: "setOrganizationEnforcementMode" },
   setOrganizationTrustedAccounts: { fn: "setOrganizationTrustedAccounts" },
+  setOrganizationTrustedRoleArns: { fn: "setOrganizationTrustedRoleArns" },
   // Tenant-agnostic secret-adjacent read: admin-only (the id is written into
   // the customer's trust policy by an admin).
   organizationExternalId: { fn: "organizationExternalId" },

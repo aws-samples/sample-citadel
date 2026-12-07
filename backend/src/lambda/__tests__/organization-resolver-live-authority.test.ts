@@ -79,6 +79,10 @@ const ADMIN_OPS: ReadonlyArray<[string, Record<string, unknown>]> = [
     "setOrganizationTrustedAccounts",
     { orgId: ORG, accountIds: ["222222222222"] },
   ],
+  [
+    "setOrganizationTrustedRoleArns",
+    { orgId: ORG, roleArns: ["arn:aws:iam::222222222222:role/x"] },
+  ],
   ["organizationExternalId", { orgId: ORG }],
   ["organizationTrustPolicy", { orgId: ORG }],
   ["externalId", {}],

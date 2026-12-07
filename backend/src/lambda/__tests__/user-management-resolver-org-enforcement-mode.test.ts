@@ -149,6 +149,56 @@ describe("listOrganizations — enforcement mode projection", () => {
   });
 });
 
+describe("listOrganizations — trusted cross-account role ARNs projection (CIT-651)", () => {
+  const ARN_A = "arn:aws:iam::222222222222:role/citadel-access";
+  const ARN_B = "arn:aws:iam::444455556666:role/team/citadel-access";
+  const withRoles = [
+    {
+      ...items[0],
+      trustedCrossAccountRoleArns: [ARN_B, ARN_A, ARN_B],
+    },
+    {
+      ...items[1],
+      trustedCrossAccountRoleArns: [
+        "not-an-arn",
+        7,
+        "arn:aws:iam::222222222222:role/*",
+      ],
+    },
+  ];
+
+  test("admin sees the normalised role ARN list; junk and wildcards project as an empty list", async () => {
+    dynamoMock.on(ScanCommand).resolves({ Items: withRoles });
+    const result = (await handler(adminEvent())) as Array<
+      OrganizationResult & { trustedCrossAccountRoleArns?: string[] | null }
+    >;
+    expect(
+      result.find((o) => o.orgId === ORG_A)?.trustedCrossAccountRoleArns,
+    ).toEqual([ARN_A, ARN_B]);
+    expect(
+      result.find((o) => o.orgId === ORG_B)?.trustedCrossAccountRoleArns,
+    ).toEqual([]);
+  });
+
+  test("a non-admin caller gets null", async () => {
+    dynamoMock.on(ScanCommand).resolves({ Items: withRoles });
+    const result = (await handler(memberEvent())) as Array<
+      OrganizationResult & { trustedCrossAccountRoleArns?: string[] | null }
+    >;
+    expect(result[0].trustedCrossAccountRoleArns).toBeNull();
+  });
+
+  test("the stored account entries stay readable", async () => {
+    dynamoMock.on(ScanCommand).resolves({
+      Items: [{ ...items[0], trustedCrossAccountIds: ["222222222222"] }],
+    });
+    const result = (await handler(adminEvent())) as Array<
+      OrganizationResult & { trustedCrossAccountIds?: string[] | null }
+    >;
+    expect(result[0].trustedCrossAccountIds).toEqual(["222222222222"]);
+  });
+});
+
 describe("listOrganizations — trusted cross-account ids projection (CIT-573)", () => {
   const withTrusted = [
     { ...items[0], trustedCrossAccountIds: ["444455556666", "222222222222"] },

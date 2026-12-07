@@ -160,6 +160,10 @@ describe("platform-only operations still refuse an org-admin, with zero writes",
       "setOrganizationTrustedAccounts",
       { orgId: ORG_A_ID, accountIds: ["111111111111"] },
     ],
+    [
+      "setOrganizationTrustedRoleArns",
+      { orgId: ORG_A_ID, roleArns: ["arn:aws:iam::111111111111:role/x"] },
+    ],
     ["organizationExternalId", { orgId: ORG_A_ID }],
     ["organizationTrustPolicy", { orgId: ORG_A_ID }],
   ];

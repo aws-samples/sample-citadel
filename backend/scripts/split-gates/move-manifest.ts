@@ -1935,6 +1935,12 @@ export const EXPECTED_NEW_FIELDS: AllowlistEntry[] = [
       "AgenticAIApiSetOrganizationTrustedAccountsResolverC9E6EDD6.",
   },
   {
+    logicalId: "Mutation.setOrganizationTrustedRoleArns",
+    justification:
+      "CIT-651 (decision 46079079): see ADDITION_ALLOWLIST entry " +
+      "AgenticAIApiSetOrganizationTrustedRoleArnsResolver3116D99B.",
+  },
+  {
     logicalId: "Mutation.invalidateUserSubscriptions",
     justification:
       "CIT-463: IAM-only mutation that force-closes a user's open onChatter " +
@@ -2511,6 +2517,15 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "cross-account target accounts that skip the trust-policy inspection — " +
       "Mutation.setOrganizationTrustedAccounts resolver on the existing " +
       "OrganizationLambdaDataSource (organization-resolver.ts, admin-only).",
+  },
+  {
+    logicalId: "AgenticAIApiSetOrganizationTrustedRoleArnsResolver3116D99B",
+    justification:
+      "CIT-651 (decision 46079079): per-organisation allowlist of exact " +
+      "cross-account role ARNs that skip the trust-policy inspection — " +
+      "Mutation.setOrganizationTrustedRoleArns resolver on the existing " +
+      "OrganizationLambdaDataSource (organization-resolver.ts, admin-only). " +
+      "Replaces the account-level allowlist, which now rejects every call.",
   },
   // ═══════════════════════════════════════════════════════════════════════
   // CIT-557: one permissions-boundary managed policy per minted-role family

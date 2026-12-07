@@ -3536,13 +3536,25 @@ export class BackendStack extends cdk.Stack {
       },
     );
 
-    // Admin-only per-organisation allowlist of cross-account target accounts
-    // that skip the trust-policy inspection (CIT-573).
+    // Retired (CIT-651): rejects every call. The resolver stays so an existing
+    // client gets a refusal that names setOrganizationTrustedRoleArns.
     organizationLambdaDataSource.createResolver(
       "SetOrganizationTrustedAccountsResolver",
       {
         typeName: "Mutation",
         fieldName: "setOrganizationTrustedAccounts",
+        requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
+        responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
+      },
+    );
+
+    // Admin-only per-organisation allowlist of exact cross-account role ARNs
+    // that skip the trust-policy inspection (CIT-651).
+    organizationLambdaDataSource.createResolver(
+      "SetOrganizationTrustedRoleArnsResolver",
+      {
+        typeName: "Mutation",
+        fieldName: "setOrganizationTrustedRoleArns",
         requestMappingTemplate: appsync.MappingTemplate.lambdaRequest(),
         responseMappingTemplate: appsync.MappingTemplate.lambdaResult(),
       },

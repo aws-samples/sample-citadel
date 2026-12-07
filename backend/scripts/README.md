@@ -280,6 +280,17 @@ Output is one `[FINDING] integrationId=... type=... organisation=...` line per
 row and a count by type; credentials, configuration and secret ARNs are never
 printed. Exit code 1 when any row has an unknown type, else 0.
 
+## scan-trusted-account-entries
+
+Read-only scan (CIT-651). There is no `--apply`, and the script imports no write command. The per-organisation cross-account allowlist used to hold whole accounts (`trustedCrossAccountIds`) and now exempts exact role ARNs (`trustedCrossAccountRoleArns`); a stored account entry exempts nothing, so roles in a previously listed account are inspected again at deploy, and under strict an unsafe one is refused until it is fixed or registered by ARN. The scan lists, for each organisation that still stores account entries, those accounts and the cross-account role ARNs its data stores (`config.crossAccountRoleArn` only; the guard never decides on a data store's analysis role) and imported agents (`invocation.roleArn`, `invocation.analysisRoleArn`) use in them, so an administrator can register them in Team, Manage Organizations, Trusted Roles. Run it before the deploy that carries CIT-651, and keep its output: registering needs the new mutation or panel, which exist only after that deploy, and under strict a data store whose `crossAccountRoleArn` is in a previously listed account is refused from the deploy until it is registered (see `docs/DATASTORES_INTEGRATIONS.md`).
+
+```bash
+npm run organizations:scan-trusted-accounts -- --env <env> --registry-id <id> --region <region>
+npm run organizations:scan-trusted-accounts -- --organisations-table <t> --datastores-table <t> --registry-id <id> --region <region>
+```
+
+Flags: `--env` derives `citadel-organisations-<env>` and `citadel-datastores-<env>`, and an explicit `--organisations-table` or `--datastores-table` wins; `--registry-id` (required, the agent registry); `--delay-ms` (default 250, between registry reads); `--region` (see Region requirement). Permissions: `dynamodb:Scan` on the two tables and the registry read permissions of `scan-cross-org-agent-bindings`. Output is one `[ORG]` line per organisation with stored account entries, one `[ACCOUNT]` line per stored account, one `[REGISTER]` (or `[REGISTERED]`, when that ARN is already on the list) line per role ARN with the resources that use it, and `[NO-ROLE-IN-USE]` for an account in which nothing uses a role. It prints organisation names, account ids and role ARNs, which an administrator needs to re-enter them, and no credential, external id, secret ARN or other configuration. A discovery role is typed in at import time and is not stored, so the scan cannot list it. Exit code 1 only when a registry read failed; findings alone exit 0.
+
 ## scan-s3-datastore-tags
 
 Read-only scan (CIT-624). There is no `--apply`, and the script imports no write command. It lists the `citadel-*` buckets in the region, reads their tags and the S3 rows of the datastores table, and reports buckets whose `citadel:dataStoreId` / `citadel:orgId` tags do not match the datastore record, and platform buckets (CDK tags `Project=Citadel`, `ManagedBy=cdk`) that carry `citadel:dataStoreId`. Run it once per environment, us-east-1 first.
