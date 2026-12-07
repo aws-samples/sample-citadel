@@ -23,6 +23,8 @@ interface AgentConfigProps {
   onTagsChange?: (tags: Record<string, string>) => void;
   tagPolicy?: TagPolicy | null;
   tagErrors?: TagViolation[];
+  /** When false the Edit button is not offered. Defaults to true. */
+  canEdit?: boolean;
 }
 
 export const AgentConfigTab: React.FC<AgentConfigProps> = ({
@@ -39,6 +41,7 @@ export const AgentConfigTab: React.FC<AgentConfigProps> = ({
   onTagsChange,
   tagPolicy,
   tagErrors,
+  canEdit = true,
 }) => {
   const updateConfigField = (path: string[], value: any) => {
     const newConfig = JSON.parse(JSON.stringify(formData.config));
@@ -171,7 +174,7 @@ export const AgentConfigTab: React.FC<AgentConfigProps> = ({
           <h3 className="config-section-title">Configuration</h3>
           <div className="config-section-actions">
             {/* Hide edit button for fabricator agent */}
-            {!isCreating && !isEditing && !isFabricator && (
+            {!isCreating && !isEditing && !isFabricator && canEdit && (
               <Button
                 variant="outline"
                 onClick={onStartEdit}

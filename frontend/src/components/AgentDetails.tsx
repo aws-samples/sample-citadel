@@ -22,6 +22,7 @@ const AgentCodeTab = React.lazy(() =>
 );
 import { RequireReapprovalDialog } from './RequireReapprovalDialog';
 import { registryStatusLabel } from './registry-status-label';
+import { mayDeprecateAgent, mayEditAgent } from './agent-write-access';
 import { ApprovalHistory } from './ApprovalHistory';
 import { toast } from 'sonner';
 import './AgentDetails.css';
@@ -75,6 +76,10 @@ export const AgentDetails: React.FC<AgentDetailsProps> = ({
   // --- Tag state ---
   const { currentUser } = useOrganization();
   const callerOrg = currentUser?.organization ?? 'default';
+  // Mirrors the backend role gate (CIT-640): the page does not offer Deprecate
+  // or Edit to a role the backend will refuse. See agent-write-access.ts.
+  const canDeprecate = mayDeprecateAgent(currentUser?.role);
+  const canEditAgent = mayEditAgent(agent, currentUser?.role);
   const [tagPolicy, setTagPolicy] = useState<TagPolicy | null>(null);
   const [tags, setTags] = useState<Record<string, string>>({});
   const [tagErrors, setTagErrors] = useState<TagViolation[]>([]);
@@ -499,7 +504,7 @@ def handler(event, context):
             {!isCreating && (
               <>
                 {isRegistryBacked(agent!) && agent?.state === 'inactive' ? null : agent?.state === 'active' && isRegistryBacked(agent!) ? (
-                  <>
+                  canDeprecate && (<>
                     <Button
                       variant="outline"
                       onClick={() => setShowDeprecateConfirm(true)}
@@ -525,7 +530,7 @@ def handler(event, context):
                         </AlertDialogFooter>
                       </AlertDialogContent>
                     </AlertDialog>
-                  </>
+                  </>)
                 ) : (
                   <Button
                     variant="outline"
@@ -596,6 +601,7 @@ def handler(event, context):
             onTagsChange={setTags}
             tagPolicy={tagPolicy}
             tagErrors={tagErrors}
+            canEdit={canEditAgent}
           />
           </>
         )}
@@ -611,6 +617,7 @@ def handler(event, context):
               onStartEdit={() => setIsEditingCode(true)}
               onSave={handleSaveCodeClick}
               onCancel={handleCancelCodeEdit}
+              canEdit={canEditAgent}
             />
           </Suspense>
         )}
