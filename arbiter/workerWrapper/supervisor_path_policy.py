@@ -22,6 +22,17 @@ What it does
   matches are logged and counted as ``ApprovalPolicyWouldBlock``; no tool is
   denied and no finding is written.
 
+A glob, ``*`` or risk-class selector, or an exact name spelled differently
+from the tool's runtime name, cannot be turned into a tool list here: the
+runtime tool names belong to the agent's code.  The parent therefore also
+returns every blocking selector that applies to the agent (``selectors``).
+The caller delivers them to the child as ``DENIED_TOOL_SELECTORS`` and the
+child matches each tool call against them with ``selector_matches``
+(``governed_tool_handler.record_governance_decision``), after folding names on
+both sides.  In shadow / permissive mode no selector is delivered; each
+applicable policy that no declared tool already accounts for is counted as
+``ApprovalPolicyWouldBlock`` instead.
+
 Argument conditions cannot be evaluated here, because the arguments of a
 future call are unknown.  A selector with ``argMatch`` therefore matches as
 if its conditions held, and a ``deny`` or ``require_approval`` match wins
@@ -69,6 +80,9 @@ class SupervisorPolicyResult:
     enforcing: bool = False
     matches: tuple[PolicyMatch, ...] = ()
     denied_tools: tuple[str, ...] = ()
+    # Strict mode only: JSON-serialisable blocking selectors for the child,
+    # strongest first.  Keys: policyId, agentId, toolName, riskClass.
+    selectors: tuple[dict[str, str], ...] = ()
 
 
 def _default_load_policies(org_id: str | None) -> list | None:
@@ -114,6 +128,30 @@ def _candidate_tools(declared: Iterable[Any], policies: Iterable[Any]) -> list[s
     return list(seen)
 
 
+def _applicable_blocking(policies: list[Any], agent_id: str, org_id: str) -> list[Any]:
+    """Enabled ``deny`` / ``require_approval`` policies of this organisation
+    whose agent selector covers ``agent_id``, strongest first."""
+    from governance.approval_policy import specificity
+
+    found = [
+        policy
+        for policy in policies
+        if policy.enabled
+        and policy.action in _BLOCKING_ACTIONS
+        and not (org_id and policy.org_id and policy.org_id != org_id)
+        and policy.selector.agent_id in (WILDCARD, agent_id)
+    ]
+    return sorted(
+        found,
+        key=lambda p: (
+            tuple(-n for n in specificity(p.selector)),
+            p.priority,
+            0 if p.action == ACTION_DENY else 1,
+            p.policy_id,
+        ),
+    )
+
+
 def _strongest_blocking_match(
     policies: list[Any], agent_id: str, tool: str, org_id: str
 ) -> Any | None:
@@ -123,7 +161,6 @@ def _strongest_blocking_match(
         PolicyContext,
         resolve_risk_class,
         selector_matches,
-        specificity,
     )
 
     context = PolicyContext(
@@ -133,25 +170,23 @@ def _strongest_blocking_match(
         args=None,
         org_id=org_id,
     )
-    found: list[Any] = []
-    for policy in policies:
-        if not policy.enabled or policy.action not in _BLOCKING_ACTIONS:
-            continue
-        if org_id and policy.org_id and policy.org_id != org_id:
-            continue
+    for policy in _applicable_blocking(policies, agent_id, org_id):
         loosened = dataclasses.replace(policy.selector, arg_match=())
         if selector_matches(loosened, context):
-            found.append(policy)
-    if not found:
-        return None
-    return min(
-        found,
-        key=lambda p: (
-            tuple(-n for n in specificity(p.selector)),
-            p.priority,
-            0 if p.action == ACTION_DENY else 1,
-            p.policy_id,
-        ),
+            return policy
+    return None
+
+
+def _selector_entries(policies: list[Any]) -> tuple[dict[str, str], ...]:
+    """The wire form of each policy's selector, argument conditions dropped."""
+    return tuple(
+        {
+            'policyId': p.policy_id,
+            'agentId': p.selector.agent_id,
+            'toolName': p.selector.tool_name,
+            'riskClass': p.selector.risk_class,
+        }
+        for p in policies
     )
 
 
@@ -243,7 +278,13 @@ def evaluate_supervisor_path_policies(
                 PolicyMatch(tool, winner.policy_id, winner.version, winner.action)
             )
 
-    if not matches:
+    applicable = _applicable_blocking(policies, agent_id, org)
+    matched_ids = {m.policy_id for m in matches}
+    # Policies no declared or exactly named tool accounts for: they can only
+    # bite at call time, in the child.
+    unlisted = [p for p in applicable if p.policy_id not in matched_ids]
+
+    if not matches and not unlisted:
         return SupervisorPolicyResult(mode=mode, enforcing=enforcing)
 
     for match in matches:
@@ -264,9 +305,29 @@ def evaluate_supervisor_path_policies(
             )
         )
 
+    for policy in unlisted:
+        print(
+            json.dumps(
+                {
+                    'level': 'INFO' if enforcing else 'WARN',
+                    'component': 'WorkerWrapper',
+                    'action': 'supervisor_path_policy',
+                    'outcome': 'selector_passed' if enforcing else 'would_block',
+                    'agentId': agent_id,
+                    'tool': policy.selector.tool_name,
+                    'policyId': policy.policy_id,
+                    'policyAction': policy.action,
+                    'mode': mode,
+                    'workflowId': workflow_id,
+                }
+            )
+        )
+
     if not enforcing:
         try:
-            (emit_would_block_fn or _default_emit_would_block)(len(matches))
+            (emit_would_block_fn or _default_emit_would_block)(
+                len(matches) + len(unlisted)
+            )
         except Exception:  # noqa: BLE001 — telemetry must never change the outcome
             logger.warning('ApprovalPolicyWouldBlock metric emit failed', exc_info=True)
         return SupervisorPolicyResult(mode=mode, enforcing=False, matches=tuple(matches))
@@ -295,4 +356,5 @@ def evaluate_supervisor_path_policies(
         enforcing=True,
         matches=tuple(matches),
         denied_tools=tuple(sorted({m.tool for m in matches})),
+        selectors=_selector_entries(applicable),
     )

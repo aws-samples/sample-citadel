@@ -206,6 +206,7 @@ def build_subprocess_env(
     governance_snapshot_sha256: str | None = None,
     approved_tool_calls: list[str] | None = None,
     approval_policies_enabled: bool = False,
+    denied_tool_selectors: list[dict] | None = None,
 ) -> dict:
     """Build the subprocess environment with governance and config overrides.
 
@@ -294,6 +295,14 @@ def build_subprocess_env(
         cleaned = [str(t) for t in denied_tools if t]
         if cleaned:
             env['DENIED_TOOLS'] = ','.join(cleaned)
+    # CIT-641: blocking approval-policy selectors for the supervisor task path,
+    # a JSON list the child matches against every tool call (policy ids and
+    # selectors only; never arguments).  Server-assembled and delivered like
+    # DENIED_TOOLS and TOOL_BREAKER_TARGETS.  Absent when there is none.
+    if denied_tool_selectors:
+        env['DENIED_TOOL_SELECTORS'] = json.dumps(
+            list(denied_tool_selectors), sort_keys=True, separators=(',', ':')
+        )
 
     # CIT-102 Pass B: additive eval-run correlation id.
     if isinstance(eval_run_id, str) and eval_run_id:

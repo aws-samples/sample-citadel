@@ -61,6 +61,8 @@ Spec: arbiter-governance-engine/requirements.md Requirement 9.1–9.5.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import logging
 import os
 from typing import Any
@@ -72,6 +74,13 @@ from typing import Any
 # ``arbiter`` package exists in the deployed bundle or the layer). Under
 # pytest, ``arbiter/conftest.py`` puts the arbiter root on sys.path so
 # ``governance`` resolves there too.
+from governance.approval_policy import (  # noqa: E402
+    PolicyContext,
+    Selector,
+    fold_name,
+    resolve_risk_class,
+    selector_matches,
+)
 from governance.models import ArbitrationDecision, GovernanceFinding  # noqa: E402
 from governance.ledger import write_finding, LedgerWriteError  # noqa: E402
 from constitution_gate import deliver_finding  # noqa: E402
@@ -123,6 +132,87 @@ def _parse_denied_tools_env() -> set[str]:
     """
     raw = os.environ.get('DENIED_TOOLS', '')
     return {t.strip() for t in raw.split(',') if t.strip()}
+
+
+@dataclasses.dataclass(frozen=True)
+class DeniedSelectors:
+    """The supervisor path's blocking approval-policy selectors (CIT-641).
+
+    ``entries`` are ``(policy_id, Selector)`` pairs in the parent's order,
+    strongest first.  ``unreadable`` is set when the value could not be
+    parsed: the parent only sets the variable when policies exist, so every
+    tool call is refused (fail closed).
+    """
+
+    entries: tuple[tuple[str, Selector], ...] = ()
+    unreadable: bool = False
+
+
+def _parse_denied_selectors_env() -> DeniedSelectors:
+    """Parse the ``DENIED_TOOL_SELECTORS`` env var.
+
+    A JSON list of ``{policyId, agentId, toolName, riskClass}`` objects,
+    server-assembled in ``worker_governance.build_subprocess_env`` like
+    ``TOOL_BREAKER_TARGETS``.  Unset or empty means no selectors.  Anything
+    that is not exactly that shape is unreadable, and the whole value is
+    refused rather than partly honoured.
+    """
+    raw = os.environ.get('DENIED_TOOL_SELECTORS')
+    if raw is None or not raw.strip():
+        return DeniedSelectors()
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return DeniedSelectors(unreadable=True)
+    if not isinstance(data, list):
+        return DeniedSelectors(unreadable=True)
+    entries = []
+    for item in data:
+        if not isinstance(item, dict):
+            return DeniedSelectors(unreadable=True)
+        fields = [item.get(k) for k in ('policyId', 'agentId', 'toolName', 'riskClass')]
+        if not all(isinstance(f, str) and f for f in fields):
+            return DeniedSelectors(unreadable=True)
+        policy_id, agent_id, tool_name, risk_class = fields
+        entries.append(
+            (
+                policy_id,
+                Selector(
+                    agent_id=agent_id,
+                    tool_name=tool_name,
+                    risk_class=risk_class,
+                    arg_match=(),
+                ),
+            )
+        )
+    return DeniedSelectors(entries=tuple(entries))
+
+
+def _tool_is_denied(tool_name: str, denied_tools: set[str]) -> bool:
+    """Whether ``tool_name`` is on the deny list, ignoring case and the
+    hyphen / underscore difference on both sides (``fold_name``)."""
+    if tool_name in denied_tools:
+        return True
+    folded = fold_name(tool_name)
+    return bool(folded) and any(fold_name(t) == folded for t in denied_tools)
+
+
+def _selector_policy(
+    tool_name: str, agent_id: str, selectors: DeniedSelectors
+) -> str | None:
+    """The id of the first selector that covers this call, else ``None``."""
+    if not selectors.entries:
+        return None
+    context = PolicyContext(
+        agent_id=agent_id,
+        tool_name=tool_name,
+        risk_class=resolve_risk_class(tool_name),
+        args=None,
+    )
+    for policy_id, selector in selectors.entries:
+        if selector_matches(selector, context):
+            return policy_id
+    return None
 
 
 def _parse_approval_required_tools_env() -> set[str]:
@@ -345,6 +435,7 @@ def build_governance_finding(
     workflow_id: str,
     eval_run_id: str | None = None,
     org_id: str | None = None,
+    deny_reason: str | None = None,
 ) -> GovernanceFinding:
     """Build the worker-tool-handler-scope ``GovernanceFinding`` for one tool
     call. Shared by the legacy ``GovernedToolHandler.preprocess`` and the
@@ -362,7 +453,7 @@ def build_governance_finding(
         requesting_agent=agent_id,
         target_agent=f'tool:{tool_name}',
         reason=(
-            f'tool_denied:explicit_deny_list:{tool_name}'
+            f'tool_denied:{deny_reason or "explicit_deny_list"}:{tool_name}'
             if denied
             else f'tool_permitted:not_on_deny_list:{tool_name}'
         ),
@@ -382,6 +473,7 @@ def record_governance_decision(
     denied_tools: set[str],
     eval_run_id: str | None = None,
     org_id: str | None = None,
+    denied_selectors: DeniedSelectors | None = None,
 ) -> tuple[bool, dict | None]:
     """Evaluate the deny-list decision, write the audit finding, and return
     ``(denied_or_blocked, error_result_or_None)``.
@@ -417,11 +509,29 @@ def record_governance_decision(
     short-circuit is still independent of the write: a denial is never weakened
     by a ledger outage, and now an unauditable PERMIT is blocked too.
     """
-    denied = tool_name in denied_tools
+    # CIT-641: names are folded on both sides, and the supervisor path's
+    # approval-policy selectors (glob, ``*``, risk class) are matched against
+    # the runtime tool name.  ``None`` reads DENIED_TOOL_SELECTORS from env.
+    selectors = (
+        denied_selectors if denied_selectors is not None
+        else _parse_denied_selectors_env()
+    )
+    deny_reason: str | None = None
+    policy_id: str | None = None
+    if _tool_is_denied(tool_name, denied_tools):
+        denied = True
+    elif selectors.unreadable:
+        denied = True
+        deny_reason = 'denied_tool_selectors_unreadable'
+    else:
+        policy_id = _selector_policy(tool_name, agent_id, selectors)
+        denied = policy_id is not None
+        if denied:
+            deny_reason = f'approval_policy:{policy_id}'
     finding = build_governance_finding(
         tool_name, denied,
         agent_id=agent_id, workflow_id=workflow_id, eval_run_id=eval_run_id,
-        org_id=org_id,
+        org_id=org_id, deny_reason=deny_reason,
     )
     try:
         # Outbox in the worker subprocess (no ledger credentials there), the
@@ -438,6 +548,10 @@ def record_governance_decision(
         _record_audit_write_refusal(exc)
         return True, _audit_unavailable_result(tool_use_id, tool_name)
     if denied:
+        if policy_id is not None:
+            return True, _policy_denied_result(tool_use_id, tool_name, policy_id)
+        if selectors.unreadable and deny_reason is not None:
+            return True, _policy_unavailable_result(tool_use_id, tool_name)
         return True, _deny_error_result(tool_use_id, tool_name)
     return False, None
 
@@ -582,6 +696,7 @@ class GovernedToolHandler(AgentToolHandler):  # type: ignore[misc]
         denied_tools: set[str] | None = None,
         eval_run_id: str | None = None,
         org_id: str | None = None,
+        denied_selectors: DeniedSelectors | None = None,
     ):
         # Strands ``AgentToolHandler.__init__`` may require specific kwargs
         # and the signature has drifted across SDK releases. Fall back
@@ -604,6 +719,14 @@ class GovernedToolHandler(AgentToolHandler):  # type: ignore[misc]
         # callers disable the env-var fallback (e.g. in tests).
         self.denied_tools = (
             denied_tools if denied_tools is not None else _parse_denied_tools_env()
+        )
+        # CIT-641: parsed ONCE here, like ``denied_tools``.  Re-reading the
+        # variable on every call would let tool code that writes
+        # ``os.environ`` lift the selectors mid-run.
+        self._denied_selectors = (
+            denied_selectors
+            if denied_selectors is not None
+            else _parse_denied_selectors_env()
         )
         # CIT-102 Pass B: per-run eval-context correlation id, stamped on
         # every finding this handler writes (PERMIT and DENY alike) so a
@@ -651,6 +774,7 @@ class GovernedToolHandler(AgentToolHandler):  # type: ignore[misc]
             denied_tools=self.denied_tools,
             eval_run_id=self.eval_run_id,
             org_id=self.org_id,
+            denied_selectors=self._denied_selectors,
         )
         # error_result is the ToolResult-shaped deny dict on DENY, else None
         # (PERMIT → fall through to the default handler).

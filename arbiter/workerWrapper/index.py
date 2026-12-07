@@ -3578,6 +3578,8 @@ def process_event(event, context, message_attributes=None):
         agent_id=agent_name,
         workflow_id=orchestration_id,
         denied_tools=sorted(denied_tools_set) if denied_tools_set else None,
+        # CIT-641: strict-mode blocking selectors, matched in the child at call time.
+        denied_tool_selectors=list(policy_result.selectors),
         eval_run_id=eval_run_id,
         # Approval-required tool gating (finding c947aa77). Forward the OPT-IN
         # set on the supervisor path too: this path carries no workflow

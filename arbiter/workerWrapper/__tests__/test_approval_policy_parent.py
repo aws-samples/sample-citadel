@@ -421,8 +421,10 @@ _SUP_ENV = {
 }
 
 
-def _row(policy_id, tool, action, *, agent='*', arg_match=None, org='org-1'):
-    selector = {'agentId': agent, 'toolName': tool, 'riskClass': '*'}
+def _row(
+    policy_id, tool, action, *, agent='*', arg_match=None, org='org-1', risk='*'
+):
+    selector = {'agentId': agent, 'toolName': tool, 'riskClass': risk}
     if arg_match is not None:
         selector['argMatch'] = arg_match
     return {
@@ -677,3 +679,109 @@ class TestSupervisorPathPolicies:
             [_row('p-deny', 'shell', 'deny')], tools=('safe_tool', 'shell')
         )
         assert out['denied'] == {'shell'}
+
+
+# ---------------------------------------------------------------------------
+# CIT-641: policies the parent cannot enumerate reach the child as selectors
+# ---------------------------------------------------------------------------
+def _selectors(out):
+    """The selector list the child receives, from the env the parent built."""
+    extra_env = out['run'].call_args.args[2] or {}
+    raw = extra_env.get('DENIED_TOOL_SELECTORS')
+    return json.loads(raw) if raw else []
+
+
+class TestSupervisorPathSelectors:
+    def test_a_glob_policy_reaches_the_child_for_an_agent_with_no_tools(self):
+        out = _run_supervisor([_row('p-glob', 'delete_*', 'deny')], tools=())
+        assert out['error'] is None
+        assert [s['policyId'] for s in _selectors(out)] == ['p-glob']
+        assert _selectors(out)[0]['toolName'] == 'delete_*'
+
+    def test_a_wildcard_require_approval_org_default_reaches_the_child(self):
+        out = _run_supervisor([_row('p-org', '*', 'require_approval')], tools=())
+        assert [s['policyId'] for s in _selectors(out)] == ['p-org']
+
+    def test_a_risk_class_deny_reaches_the_child(self):
+        out = _run_supervisor([_row('p-risk', '*', 'deny', risk='high')], tools=())
+        assert _selectors(out)[0]['riskClass'] == 'high'
+
+    def test_an_exact_policy_reaches_the_child_in_its_authored_spelling(self):
+        out = _run_supervisor([_row('p-sp', 'Delete-Records', 'deny')], tools=())
+        assert _selectors(out)[0]['toolName'] == 'Delete-Records'
+
+    def test_the_denied_tool_list_still_carries_declared_tools(self):
+        out = _run_supervisor([_row('p-sh', 'shell', 'deny')])
+        assert 'shell' in out['denied']
+        assert [s['policyId'] for s in _selectors(out)] == ['p-sh']
+
+    def test_selectors_are_listed_most_specific_first(self):
+        out = _run_supervisor(
+            [_row('p-all', '*', 'deny'), _row('p-exact', 'shell', 'deny')], tools=()
+        )
+        assert [s['policyId'] for s in _selectors(out)] == ['p-exact', 'p-all']
+
+    def test_argument_conditions_are_dropped_so_the_selector_over_blocks(self):
+        row = _row(
+            'p-arg', 'shell', 'deny',
+            arg_match=[{'path': 'command', 'op': 'prefix', 'value': 'rm '}],
+        )
+        out = _run_supervisor([row], tools=())
+        assert [s['policyId'] for s in _selectors(out)] == ['p-arg']
+        assert 'argMatch' not in _selectors(out)[0]
+
+    def test_auto_approve_policies_are_not_passed(self):
+        out = _run_supervisor([_row('p-ok', '*', 'auto_approve')], tools=())
+        assert _selectors(out) == []
+
+    def test_disabled_policies_are_not_passed(self):
+        row = _row('p-off', '*', 'deny')
+        row['enabled'] = False
+        assert _selectors(_run_supervisor([row], tools=())) == []
+
+    def test_a_policy_for_another_agent_is_not_passed(self):
+        out = _run_supervisor([_row('p-b', '*', 'deny', agent='agent-B')], tools=())
+        assert _selectors(out) == []
+
+    def test_a_policy_for_another_org_is_not_passed(self):
+        out = _run_supervisor([_row('p-x', '*', 'deny', org='org-2')], tools=())
+        assert _selectors(out) == []
+
+    def test_no_policies_means_no_variable(self):
+        out = _run_supervisor([], tools=())
+        assert 'DENIED_TOOL_SELECTORS' not in (out['run'].call_args.args[2] or {})
+
+    def test_table_unset_passes_nothing(self):
+        out = _run_supervisor([_row('p', '*', 'deny')], tools=(), table=False)
+        assert _selectors(out) == []
+
+    @pytest.mark.parametrize('mode', ['shadow', 'permissive'])
+    def test_a_non_enforcing_mode_passes_no_selector(self, mode):
+        out = _run_supervisor([_row('p-glob', 'aws_*', 'deny')], tools=(), mode=mode)
+        assert _selectors(out) == []
+        assert out['written'] == []
+
+    @pytest.mark.parametrize('mode', ['shadow', 'permissive'])
+    def test_a_non_enforcing_mode_counts_a_glob_policy_as_would_block(self, mode):
+        out = _run_supervisor([_row('p-glob', 'aws_*', 'deny')], tools=(), mode=mode)
+        out['emit'].assert_called_once()
+        assert out['emit'].call_args.args == ('ApprovalPolicyWouldBlock', 1)
+
+    def test_shadow_counts_each_policy_once_when_it_also_matches_a_declared_tool(self):
+        out = _run_supervisor(
+            [_row('p-sh', 'shell', 'deny'), _row('p-all', '*', 'require_approval')],
+            tools=('shell',),
+            mode='shadow',
+        )
+        assert out['emit'].call_args.args == ('ApprovalPolicyWouldBlock', 2)
+
+    def test_shadow_with_no_blocking_policy_emits_nothing(self):
+        out = _run_supervisor([_row('p-ok', '*', 'auto_approve')], tools=(), mode='shadow')
+        out['emit'].assert_not_called()
+
+    def test_policy_unavailable_still_refuses_before_any_selector_is_built(self):
+        from credential_guard import CredentialRefusal
+
+        out = _run_supervisor(load_error=RuntimeError('ddb down'), tools=())
+        assert isinstance(out['error'], CredentialRefusal)
+        out['run'].assert_not_called()
