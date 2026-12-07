@@ -110,9 +110,26 @@ function FieldError({ id, message }: { id: string; message?: string }) {
   );
 }
 
-function FieldHelp({ children }: { children: React.ReactNode }) {
-  return <p className="text-muted-foreground text-xs mt-1">{children}</p>;
+function FieldHelp({
+  children,
+  id,
+  testId,
+}: {
+  children: React.ReactNode;
+  id?: string;
+  testId?: string;
+}) {
+  return (
+    <p id={id} data-testid={testId} className="text-muted-foreground text-xs mt-1">
+      {children}
+    </p>
+  );
 }
+
+// Tied to the argument-match controls with aria-describedby, so a screen reader
+// announces it with the group and with each control in it.
+const ARG_MATCH_HELP_ID = 'ap-argmatch-help';
+const ARG_MATCH_LABEL_ID = 'ap-argmatch-label';
 
 interface EditorDialogProps {
   state: EditorState | null;
@@ -338,13 +355,19 @@ function PolicyEditorDialog({ state, orgId, onClose, onSaved }: EditorDialogProp
             <Label htmlFor="ap-enabled">Enabled</Label>
           </div>
 
-          <div className="md:col-span-2">
+          <div
+            className="md:col-span-2"
+            role="group"
+            aria-labelledby={ARG_MATCH_LABEL_ID}
+            aria-describedby={ARG_MATCH_HELP_ID}
+          >
             <div className="flex items-center justify-between mb-1">
-              <Label>Argument matches</Label>
+              <Label id={ARG_MATCH_LABEL_ID}>Argument matches</Label>
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                aria-describedby={ARG_MATCH_HELP_ID}
                 data-testid="approval-policy-add-arg"
                 disabled={form.argMatch.length >= MAX_ARG_MATCHES}
                 onClick={() =>
@@ -354,8 +377,12 @@ function PolicyEditorDialog({ state, orgId, onClose, onSaved }: EditorDialogProp
                 Add match
               </Button>
             </div>
-            <FieldHelp>
-              All matches must hold. The path is dotted (options.region); the value is JSON.
+            <FieldHelp id={ARG_MATCH_HELP_ID} testId="approval-policy-argmatch-help">
+              All matches must hold. The path is dotted (options.region); the value is JSON. On a
+              supervisor task the arguments of a call are not known in advance, so a deny or
+              require-approval policy with argument matches blocks the tool for the whole task, and
+              a more specific auto-approve does not lift a deny there. So a deny on every tool with
+              auto-approve exceptions blocks every supervisor tool.
             </FieldHelp>
             <FieldError id="argMatch" message={errors.argMatch} />
             {form.argMatch.map((m, i) => (
@@ -367,6 +394,7 @@ function PolicyEditorDialog({ state, orgId, onClose, onSaved }: EditorDialogProp
                 <div className="col-span-4">
                   <Input
                     aria-label={`Argument path ${i + 1}`}
+                    aria-describedby={ARG_MATCH_HELP_ID}
                     data-testid={`approval-policy-arg-${i}-path`}
                     value={m.path}
                     placeholder="path"
@@ -395,6 +423,7 @@ function PolicyEditorDialog({ state, orgId, onClose, onSaved }: EditorDialogProp
                 <div className="col-span-4">
                   <Input
                     aria-label={`Argument value ${i + 1}`}
+                    aria-describedby={ARG_MATCH_HELP_ID}
                     data-testid={`approval-policy-arg-${i}-value`}
                     value={m.valueText}
                     placeholder='"prod"'

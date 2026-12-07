@@ -508,3 +508,174 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
         expected = full_gate.evaluate('echo', 'tu-1', {})
 
         assert (projected.refuse, projected.reason) == (expected.refuse, expected.reason)
+
+
+class TestSnapshotContentsArePinned:
+    """CIT-664: what the agent child can read, pinned.
+
+    The file is documented in docs/RISK_REGISTER.md (RR-13) and in
+    docs/GOVERNANCE_POLICY_MODEL.md section 6. A change to the keys of the
+    file, to the fields of a row, or to what the projection keeps must change
+    these tests, and with them the register entry and the doc.
+    """
+
+    ORG = 'org-a'
+    EXECUTION = {
+        'executionId': 'exec-1', 'status': 'running',
+        'nodeResults': {'node-1': {'status': 'running'}},
+        'approvalRequests': {'node-2': {'resumeToken': 'synthetic-token', 'decidedBy': 'user-1'}},
+    }
+    POLICIES = [{
+        'orgId': 'org-a', 'policyId': 'pol-1', 'version': 1, 'enabled': True,
+        'priority': 500, 'selector': {'agentId': '*', 'toolName': 'shell', 'riskClass': '*'},
+        'action': 'deny', 'cache': 'call', 'approverRole': 'architect',
+        'description': 'no shell',
+    }]
+
+    @staticmethod
+    def _deployment_state():
+        grantor = _unit_for('grantor', 'agent-b', registry_id='app-org-b')
+        unit = _unit_for('unit-a', 'agent-a', registry_id='app-org-a')
+        unit.delegation_source = grantor.unit_id
+        layer = ConstitutionalLayer(
+            layer_id='domain-layer', layer_type='domain', applies_to=['agent-b', 'agent-a'],
+            rules=[{'field': 'x', 'operator': 'exists'}],
+        )
+        case = CaseLawEntry(
+            case_id='case-generic', pattern={}, resolution=ArbitrationDecision.DENY,
+            encoded_at='2026-01-01T00:00:00Z', encoded_by='operator@org-b.example',
+            scope_of_applicability={'org': 'org-b'},
+        )
+        return _state(
+            authority_units=[_WILDCARD_UNIT, unit, grantor],
+            composition_contracts=[CompositionContract(
+                contract_id='contract-a-echo', party_a='agent-a', party_b='tool:echo',
+                authority_precedence='agent-a',
+            )],
+            case_law=[case],
+            constitutional_layers=[_GLOBAL_LAYER, layer],
+        )
+
+    def _prepare(self, tmp_path, *, policies='default', agent_id='agent-a'):
+        calls = {'policies': [], 'execution': []}
+
+        def load_policies(org):
+            calls['policies'].append(org)
+            if isinstance(policies, Exception):
+                raise policies
+            return self.POLICIES if policies == 'default' else policies
+
+        def lookup(execution_id):
+            calls['execution'].append(execution_id)
+            return self.EXECUTION
+
+        path = prepare_governance_snapshot(
+            execution_id='exec-1', registry_id=None, agent_id=agent_id, org_id=self.ORG,
+            load_state_fn=lambda **_kw: self._deployment_state(),
+            execution_lookup_fn=lookup, load_policies_fn=load_policies,
+            directory=str(tmp_path),
+        )
+        from constitution_gate import _load_snapshot
+        self.path = path
+        return _load_snapshot(path, snapshot_sha256(path)), calls
+
+    def test_file_holds_exactly_state_execution_org_and_the_policies(self, tmp_path):
+        data, _ = self._prepare(tmp_path)
+
+        assert set(data) == {'state', 'execution', 'org_id', 'approval_policies'}
+        assert data['org_id'] == self.ORG
+
+    def test_unreadable_policies_leave_a_flag_and_no_rows(self, tmp_path):
+        data, _ = self._prepare(tmp_path, policies=RuntimeError('boom'))
+
+        assert set(data) == {'state', 'execution', 'org_id', 'approval_policies_error'}
+
+    def test_no_policy_table_leaves_no_policy_key(self, tmp_path):
+        data, _ = self._prepare(tmp_path, policies=None)
+
+        assert set(data) == {'state', 'execution', 'org_id'}
+
+    def test_policies_are_read_for_the_requesting_organisation_only(self, tmp_path):
+        data, calls = self._prepare(tmp_path)
+
+        assert calls['policies'] == [self.ORG]
+        assert data['approval_policies'] == self.POLICIES
+        assert {p['orgId'] for p in data['approval_policies']} == {self.ORG}
+
+    def test_execution_is_the_record_of_the_dispatching_execution_only(self, tmp_path):
+        data, calls = self._prepare(tmp_path)
+
+        assert calls['execution'] == ['exec-1']
+        assert data['execution'] == self.EXECUTION
+
+    def test_execution_row_carries_resume_tokens_and_approver_ids(self, tmp_path):
+        data, _ = self._prepare(tmp_path)
+
+        request = data['execution']['approvalRequests']['node-2']
+        assert request['resumeToken'] == 'synthetic-token'
+        assert request['decidedBy'] == 'user-1'
+
+    def test_state_has_exactly_the_documented_fields(self, tmp_path):
+        import dataclasses
+
+        data, _ = self._prepare(tmp_path)
+
+        assert {f.name for f in dataclasses.fields(data['state'])} == {
+            'authority_units', 'composition_contracts', 'case_law',
+            'constitutional_layers', 'loaded_at', 'registry_id',
+            'enforcement_mode', 'effective_at',
+        }
+
+    def test_each_row_type_has_exactly_the_documented_fields(self):
+        import dataclasses
+
+        def names(cls):
+            return {f.name for f in dataclasses.fields(cls)}
+
+        assert names(AuthorityUnit) == {
+            'unit_id', 'agent_id', 'scope', 'delegation_source', 'can_redelegate',
+            'expiry_timestamp', 'revoked', 'risk_rating', 'registry_id',
+        }
+        assert names(CompositionContract) == {
+            'contract_id', 'party_a', 'party_b', 'authority_precedence', 'invariants',
+            'conflict_resolution', 'stop_rights', 'scope', 'escalation_path',
+        }
+        assert names(CaseLawEntry) == {
+            'case_id', 'pattern', 'resolution', 'encoded_at', 'encoded_by',
+            'scope_of_applicability', 'precedence', 'revoked',
+        }
+        assert names(ConstitutionalLayer) == {
+            'layer_id', 'layer_type', 'applies_to', 'rules', 'parent_layer_id',
+        }
+
+    def test_rows_hold_no_adjudicator_grantor_or_applicability_text(self, tmp_path):
+        data, _ = self._prepare(tmp_path)
+        state = data['state']
+
+        assert [e.encoded_by for e in state.case_law] == ['']
+        assert [e.scope_of_applicability for e in state.case_law] == [{}]
+        assert {u.delegation_source for u in state.authority_units} == {None}
+        assert [layer.applies_to for layer in state.constitutional_layers] == [[], []]
+
+    def test_kept_state_is_the_agents_rows_the_star_units_and_every_layer(self, tmp_path):
+        data, _ = self._prepare(tmp_path)
+        state = data['state']
+
+        assert {u.unit_id for u in state.authority_units} == {
+            _WILDCARD_UNIT.unit_id, 'unit-a',
+        }
+        assert [c.contract_id for c in state.composition_contracts] == ['contract-a-echo']
+        assert [e.case_id for e in state.case_law] == ['case-generic']
+        assert [layer.layer_id for layer in state.constitutional_layers] == [
+            'global-constitution', 'domain-layer',
+        ]
+        assert state.enforcement_mode == 'strict'
+
+    def test_file_bytes_name_nothing_of_another_organisation(self, tmp_path):
+        self._prepare(tmp_path)
+
+        with open(self.path, 'rb') as fh:
+            raw = fh.read()
+
+        for leaked in (b'app-org-b', b'agent-b', b'org-b', b'grantor', b'operator@'):
+            assert leaked not in raw
