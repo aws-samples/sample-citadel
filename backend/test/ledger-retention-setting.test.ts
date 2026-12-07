@@ -52,6 +52,7 @@ const NODE_WRITERS: Record<string, string[]> = {
     "user-management-resolver.handler",
     "organization-resolver.handler",
     "workflow-resolver.handler",
+    "datastore-resolver.handler",
   ],
   registry: ["registry-agent-record-resolver.handler"],
   gateway: ["app-publish-handler.handler"],
