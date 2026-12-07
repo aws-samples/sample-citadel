@@ -278,6 +278,13 @@ The fabricator loader reads the catalog through the bounded shared paginator
 end within the page cap, returns the fallback; a partial catalog is never
 resolved against.
 
+The intake runtime loaders (`load_intake_model_id`, `load_extraction_model_id`)
+follow every scan page with the same rule: identical scan arguments on each
+page, and a failure on any page or a hit page cap returns the fallback. The
+intake container image is built from `service/agent_intake_single/` alone, so
+`common.dynamo_pagination` is not in it and the loader carries its own short
+loop (`_scan_all_items` in `service/agent_intake_single/model_config_loader.py`).
+
 **Per-agent binding override.** In addition to slot defaults, the Supervisor
 reads a per-binding `modelOverride` (a `String` on the agent binding — see
 `UpdateRegistryAgentBindingInput` in the schema, edited via
@@ -378,8 +385,9 @@ seed file is the single sanctioned place a concrete model id appears.
   every arbiter slot keeps running on its caller-supplied bootstrap default.
   Nothing about model configuration is on the critical path for dispatch.
 - **Cold-start reads.** Each loader performs one config `GetItem` + one catalog
-  `Scan` per Lambda container; TTL caching can be layered on later without
-  changing the contract.
+  `Scan` per Lambda container (the fabricator and intake loaders follow every
+  scan page); TTL caching can be layered on later without changing the
+  contract.
 - **Least privilege.** The Supervisor (`arbiter-stack.ts`) and the intake
   runtime (`services-stack.ts`) receive **read-only** grants on both tables; only
   the resolver and the sync Lambda write.
