@@ -243,3 +243,168 @@ describe("buildOrganizationTrustPolicy", () => {
     }
   });
 });
+
+describe("buildOrganizationTrustPolicy: optional aws:PrincipalOrgID", () => {
+  const AWS_ORG = "o-a1b2c3d4e5";
+
+  function build(principalOrgId?: unknown) {
+    return buildOrganizationTrustPolicy({
+      orgId: "Operations",
+      externalId: EXTERNAL_ID,
+      hopRoleArns: allHops(),
+      ...(principalOrgId === undefined
+        ? {}
+        : { principalOrgId: principalOrgId as string }),
+    });
+  }
+
+  function condition(document: string): Record<string, unknown> {
+    return JSON.parse(document).Statement[0].Condition;
+  }
+
+  test("adds aws:PrincipalOrgID next to sts:ExternalId when an id is supplied", () => {
+    expect(condition(build(AWS_ORG).document)).toEqual({
+      StringEquals: {
+        "sts:ExternalId": EXTERNAL_ID,
+        "aws:PrincipalOrgID": AWS_ORG,
+      },
+    });
+  });
+
+  test("keeps the external id condition when an id is supplied (never instead of it)", () => {
+    const doc = condition(build(AWS_ORG).document) as {
+      StringEquals: Record<string, string>;
+    };
+    expect(doc.StringEquals["sts:ExternalId"]).toBe(EXTERNAL_ID);
+  });
+
+  test("keeps principals, action and effect unchanged when an id is supplied", () => {
+    const withId = JSON.parse(build(AWS_ORG).document).Statement[0];
+    const without = JSON.parse(build().document).Statement[0];
+    expect(withId.Principal).toEqual(without.Principal);
+    expect(withId.Action).toBe(without.Action);
+    expect(withId.Effect).toBe(without.Effect);
+  });
+
+  test("the document is the same as today's when no id is supplied", () => {
+    const expected = JSON.stringify(
+      {
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Principal: {
+              AWS: [
+                roleArn("AgentConfigResolverRole"),
+                roleArn("AgentImportResolverRole"),
+                roleArn("AgentMessageHandlerRole"),
+                roleArn("DataStoreResolverRole"),
+              ],
+            },
+            Action: "sts:AssumeRole",
+            Condition: { StringEquals: { "sts:ExternalId": EXTERNAL_ID } },
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    expect(build().document).toBe(expected);
+    expect(build().document).not.toContain("PrincipalOrgID");
+  });
+
+  test("the result keeps the same keys with and without an id", () => {
+    expect(Object.keys(build(AWS_ORG)).sort()).toEqual(
+      Object.keys(build()).sort(),
+    );
+  });
+
+  test.each([
+    ["the shortest valid id (10 characters)", "o-abcdefghij"],
+    ["the longest valid id (32 characters)", `o-${"a1".repeat(16)}`],
+    ["digits only", "o-0123456789"],
+  ])("accepts %s", (_label, id) => {
+    expect(
+      (
+        condition(build(id).document) as {
+          StringEquals: Record<string, string>;
+        }
+      ).StringEquals["aws:PrincipalOrgID"],
+    ).toBe(id);
+  });
+
+  test.each([
+    ["upper case", "o-A1B2C3D4E5"],
+    ["mixed case after the prefix", "o-a1b2C3d4e5"],
+    ["an upper-case prefix", "O-a1b2c3d4e5"],
+    ["the wrong prefix", "r-a1b2c3d4e5"],
+    ["an organisational-unit id", "ou-ab12-cd34ef56"],
+    ["no prefix", "a1b2c3d4e5"],
+    ["too short (9 characters)", "o-a1b2c3d4e"],
+    ["too long (33 characters)", `o-${"a".repeat(33)}`],
+    ["a wildcard", "o-*"],
+    ["a wildcard inside an id", "o-a1b2c3d4*5"],
+    ["a question mark", "o-a1b2c3d4e?"],
+    ["only a wildcard", "*"],
+    ["an ARN", "arn:aws:organizations::123456789012:organization/o-a1b2c3d4e5"],
+    ["an empty string", ""],
+    ["surrounding whitespace", " o-a1b2c3d4e5 "],
+    ["a trailing newline", "o-a1b2c3d4e5\n"],
+    ["an id with a path separator", "o-a1b2c3d4/5"],
+    ["null", null],
+    ["a number", 12345678901],
+  ])("refuses %s instead of dropping it", (_label, id) => {
+    expect(() =>
+      buildOrganizationTrustPolicy({
+        orgId: "o",
+        externalId: EXTERNAL_ID,
+        hopRoleArns: allHops(),
+        principalOrgId: id as string,
+      }),
+    ).toThrow(TrustPolicyError);
+  });
+
+  test("the refusal names the expected format and never repeats the id", () => {
+    const bad = "O-SECRETLOOKING";
+    try {
+      build(bad);
+      throw new Error("expected a throw");
+    } catch (error) {
+      const message = String((error as Error).message);
+      expect(message).toMatch(/aws:PrincipalOrgID/);
+      expect(message).toMatch(/o-/);
+      expect(message).not.toContain(bad);
+    }
+  });
+
+  test("the external id condition is present with and without an id", () => {
+    for (const id of [undefined, AWS_ORG]) {
+      const c = condition(build(id).document) as {
+        StringEquals: Record<string, string>;
+      };
+      expect(c.StringEquals["sts:ExternalId"]).toBe(EXTERNAL_ID);
+    }
+  });
+
+  test("a blank external id is still refused when an id is supplied", () => {
+    expect(() =>
+      buildOrganizationTrustPolicy({
+        orgId: "o",
+        externalId: "",
+        hopRoleArns: allHops(),
+        principalOrgId: AWS_ORG,
+      }),
+    ).toThrow(TrustPolicyError);
+  });
+
+  test("the generated document still passes the cross-account trust inspection", () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { evaluateTrustPolicy } = require("../cross-account-trust-guard");
+    expect(
+      evaluateTrustPolicy(build(AWS_ORG).document, {
+        platformAccountId: ACCOUNT,
+        externalId: EXTERNAL_ID,
+      }),
+    ).toEqual([]);
+  });
+});

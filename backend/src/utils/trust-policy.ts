@@ -11,6 +11,13 @@
  * a policy that trusts fewer roles than the platform actually uses (which
  * would break the missing hop) or an empty principal list.
  *
+ * An optional AWS Organizations id adds `aws:PrincipalOrgID` to the same
+ * condition block. It is only ever added to `sts:ExternalId`, never instead of
+ * it, and it holds only when the platform account is a member of the
+ * customer's AWS Organization: in every other case each assume fails. An id
+ * that is not in the AWS format is refused, never dropped, so a typo cannot
+ * silently produce a policy without the condition the caller asked for.
+ *
  * The external id is not a secret but is never put in an error message.
  */
 import { CROSS_ACCOUNT_HOPS, type CrossAccountHop } from "./cross-account-hops";
@@ -41,7 +48,18 @@ export interface BuildTrustPolicyInput {
   externalId: string;
   /** Hop name to execution role ARN. Names that are not hops are ignored. */
   hopRoleArns: Readonly<Record<string, string | undefined>>;
+  /**
+   * AWS Organizations id of the customer's organization (`o-` and 10 to 32
+   * lower-case letters or digits). When present the policy also requires
+   * `aws:PrincipalOrgID` to equal it. Absent (`undefined`): the document has
+   * only the `sts:ExternalId` condition. Any other value that is not a valid
+   * id, including `null` and an empty string, is refused.
+   */
+  principalOrgId?: string;
 }
+
+/** An AWS Organizations organization id. No wildcard, no ARN, no upper case. */
+const AWS_ORGANIZATION_ID = /^o-[a-z0-9]{10,32}$/;
 
 /** An IAM role ARN: no account root, no session ARN, no wildcard. */
 const ROLE_ARN = /^arn:aws(?:-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
@@ -52,6 +70,16 @@ export function buildOrganizationTrustPolicy(
   if (typeof input.externalId !== "string" || input.externalId.trim() === "") {
     throw new TrustPolicyError(
       "cannot build a trust policy: the organization external id is empty",
+    );
+  }
+
+  if (
+    input.principalOrgId !== undefined &&
+    (typeof input.principalOrgId !== "string" ||
+      !AWS_ORGANIZATION_ID.test(input.principalOrgId))
+  ) {
+    throw new TrustPolicyError(
+      "cannot build a trust policy: the aws:PrincipalOrgID value is not an AWS organization id (expected 'o-' followed by 10 to 32 lower-case letters or digits)",
     );
   }
 
@@ -89,7 +117,14 @@ export function buildOrganizationTrustPolicy(
           Effect: "Allow",
           Principal: { AWS: roleArns },
           Action: "sts:AssumeRole",
-          Condition: { StringEquals: { "sts:ExternalId": input.externalId } },
+          Condition: {
+            StringEquals: {
+              "sts:ExternalId": input.externalId,
+              ...(input.principalOrgId !== undefined
+                ? { "aws:PrincipalOrgID": input.principalOrgId }
+                : {}),
+            },
+          },
         },
       ],
     },

@@ -317,6 +317,137 @@ The datastore resolver's IAM role can assume only `citadel-ds-*` roles today (`b
 
 **Migration.** A data store created before org-minted ids keeps a stored `config.externalId`. **Citadel refuses such a data store by default**: connect and test fail and ask for re-attestation, and nothing is assumed. The refusal applies whenever `EXTERNAL_ID_LEGACY_CUTOFF` is unset, blank, unparseable or in the past. A cross-account data store therefore needs an organisation-minted id, which an admin issues for the organisation (the first admin read of `Query.organizationExternalId` mints it). To keep stored ids working for a limited time, opt into a grace period by setting `EXTERNAL_ID_LEGACY_CUTOFF` to a future ISO date in `backend/.env` or the shell when you run `./deploy.sh` (it reaches the synth as deploy context `externalIdLegacyCutoff`, and only when the variable is set). Until that date the stored id is used and each use emits the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). To migrate: add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then remove `externalId` from the data store's config so the next connect re-creates `citadel-ds-{id}` with the organisation's id.
 
+#### Optional aws:PrincipalOrgID condition
+
+The trust policy above can also require `aws:PrincipalOrgID`. It is optional and off by default.
+
+**When it applies.** Use it only when the Citadel platform account is a member of the customer's AWS Organization. `aws:PrincipalOrgID` is the organization of the account that makes the call, so if the platform account is not in that organization the condition is false on every call and each assume fails. In every other case leave it out. It adds to the external id and never replaces it:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<CITADEL_ACCOUNT_ID>:role/<DATASTORE_RESOLVER_ROLE>" },
+      "Action": "sts:AssumeRole",
+      "Condition": {
+        "StringEquals": {
+          "sts:ExternalId": "<ORGANISATION_EXTERNAL_ID>",
+          "aws:PrincipalOrgID": "<AWS_ORGANIZATION_ID>"
+        }
+      }
+    }
+  ]
+}
+```
+
+The id is the customer's AWS Organizations id: `o-` followed by 10 to 32 lower-case letters or digits. `buildOrganizationTrustPolicy` refuses any other value with an error and does not drop it. `Query.organizationTrustPolicy` does not pass an id today (no schema argument, and the organisation record stores none), so the panel's policy has only the external id condition and a customer in the case above adds the `aws:PrincipalOrgID` line by hand. The trust-policy inspection still passes a policy with the extra condition; see [Trust-policy inspection](AGENT_IMPORT.md#trust-policy-inspection-before-a-cross-account-assume) and [Optional aws:PrincipalOrgID condition](AGENT_IMPORT.md#optional-awsprincipalorgid-condition).
+
+#### Recommended customer-side organisation policies
+
+These policies are a second layer in the customer's own organization, for the role named in `crossAccountRoleArn` and the analysis role. They are recommendations, not something Citadel creates or checks.
+
+**Service control policy (SCP).** An SCP limits the principals of the member accounts it applies to, and it never grants anything. Neither an SCP nor a resource control policy applies to the organization's management account, so keep the roles Citadel assumes in member accounts. This one stops anyone except one administrator role from changing the matching roles or their trust policies, and bounds what a session of those roles can do. An SCP on the accounts that hold these roles does not evaluate the platform principal's `sts:AssumeRole` call, because an SCP limits only principals of the accounts it applies to. Only when the platform account is itself a member of your organization can an SCP that applies to it evaluate that call. That call is decided by the role's trust policy, and, where the customer uses resource control policies, by the policy below.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ProtectCitadelRoles",
+      "Effect": "Deny",
+      "Action": [
+        "iam:UpdateAssumeRolePolicy",
+        "iam:UpdateRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:DeleteRole",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:UpdateRoleDescription"
+      ],
+      "Resource": "arn:aws:iam::*:role/<CUSTOMER_ROLE_NAME_PREFIX>*",
+      "Condition": {
+        "ArnNotLike": { "aws:PrincipalArn": "arn:aws:iam::*:role/<IAM_ADMIN_ROLE_NAME>" }
+      }
+    },
+    {
+      "Sid": "BoundCitadelSessions",
+      "Effect": "Deny",
+      "Action": [
+        "iam:Accept*",
+        "iam:Add*",
+        "iam:Associate*",
+        "iam:Attach*",
+        "iam:Change*",
+        "iam:Create*",
+        "iam:Deactivate*",
+        "iam:Delete*",
+        "iam:Detach*",
+        "iam:Disable*",
+        "iam:Disassociate*",
+        "iam:Enable*",
+        "iam:Pass*",
+        "iam:Put*",
+        "iam:Reject*",
+        "iam:Remove*",
+        "iam:Reset*",
+        "iam:Resync*",
+        "iam:Send*",
+        "iam:Set*",
+        "iam:Tag*",
+        "iam:Untag*",
+        "iam:Update*",
+        "iam:Upload*",
+        "organizations:*",
+        "account:*"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "ArnLike": { "aws:PrincipalArn": "arn:aws:iam::*:role/<CUSTOMER_ROLE_NAME_PREFIX>*" }
+      }
+    }
+  ]
+}
+```
+
+- `ProtectCitadelRoles` denies changing, deleting or re-trusting a role that matches the prefix, for every principal except `<IAM_ADMIN_ROLE_NAME>`. It does not protect a customer managed policy attached to the role: that policy is changed with `iam:CreatePolicyVersion` and `iam:SetDefaultPolicyVersion` on the policy. Give these roles inline policies or AWS managed policies only.
+- `BoundCitadelSessions` denies every IAM action except reads, including `iam:PassRole` and `iam:PassWorkloadIdentityTemplate`, and every Organizations and Account action, to a session of a role that matches the prefix, whatever the role's own permission policy says. Its `iam:` entries cover the verb of every non-read IAM action in the IAM Service Authorization Reference as of December 2026; an IAM action added later under a new verb is not denied until you add it.
+- It leaves alone IAM reads (`iam:Get*`, `iam:List*`, `iam:Generate*`, `iam:Simulate*`), which the analysis role needs, `sts:AssumeRole`, which the second hop (the customer role's session assuming `citadel-ds-{id}`) needs, and every other service. It does not stop the platform principal from assuming the role.
+
+**Resource control policy (RCP).** Customers who use resource control policies can add a deny on the role itself. It is evaluated on the resource side, so it also applies to a caller from another account, which a service control policy does not. Check that your partition supports `sts:AssumeRole` in resource control policies before you attach it, and test it on one account first.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OnlyTheOrganizationAndCitadelMayAssumeCitadelRoles",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "sts:AssumeRole",
+      "Resource": "arn:aws:iam::*:role/<CUSTOMER_ROLE_NAME_PREFIX>*",
+      "Condition": {
+        "StringNotEquals": {
+          "aws:PrincipalOrgID": "<AWS_ORGANIZATION_ID>",
+          "aws:PrincipalAccount": "<CITADEL_ACCOUNT_ID>"
+        },
+        "BoolIfExists": { "aws:PrincipalIsAWSService": "false" }
+      }
+    }
+  ]
+}
+```
+
+It denies `sts:AssumeRole` on the matching roles to any caller outside the customer's organization that is not the Citadel platform account. It leaves alone calls by AWS services, other actions on the role and roles that do not match the prefix, and it does not replace the trust policy: a caller it lets through still needs the trust policy and the external id.
+
+**Role names.** Citadel does not fix the names of the roles you give it. `crossAccountRoleArn`, `analysisRoleArn`, `invocationRoleArn` and `discoveryRoleArn` accept any IAM role ARN in the customer account (the import wizard's placeholders are `<read-only-discovery-role>`, `<read-only-analysis-role>` and `<invoke-role>`), so the code has no name pattern for them. The policies above use `<CUSTOMER_ROLE_NAME_PREFIX>`: pick one prefix, name every role you give Citadel with it, and put it in both policies. The code does fix one name in your account. A cross-account invoke of an imported agent assumes the invoke role, then, from that role's session, `citadel-agent-<invoke role name>` in the agent's account (`invocation.account`, else the invoke role's account), and invokes the agent with that second role's credentials (`vendImportCredentials` in `backend/src/adapters/agent-source/invoke-support.ts`, `PolicyManager.assumeScopedRole` with the `agent` scope). The prefix pattern does not match that role. To cover it, add `arn:aws:iam::<ACCOUNT_ID>:role/citadel-agent-<INVOKE_ROLE_NAME>`, with the id of the account that holds it rather than `*`, to the `Resource` of `ProtectCitadelRoles`, the `aws:PrincipalArn` condition of `BoundCitadelSessions` and the `Resource` of the RCP. A role with an IAM path (`role/team/name`) matches only when the pattern includes the path. Choose a prefix that does not start with `citadel-`. When the platform account is a member of your organization, an SCP attached to the root or to the platform account's OU applies to the platform account too, and a `citadel-` prefix would then match Citadel's own roles, such as `citadel-ds-*` and `citadel-agent-*`, and deny the IAM calls that create and update them. In the AWS GovCloud (US) or China partitions, replace `arn:aws:` with `arn:aws-us-gov:` or `arn:aws-cn:` in every ARN of both policies; otherwise they match no role and deny nothing.
+
 ## Component Map
 
 ### Backend
