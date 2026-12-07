@@ -347,6 +347,17 @@ export async function cutAgentRelease(
   if (recordMeta.orgId !== callerOrgId) {
     refuseOpaque("registry record", "cross-org", input.registryRecordId);
   }
+  // CIT-639: the snapshotted record must be the released agent's own record.
+  // Without this a caller could snapshot another approved same-org agent's
+  // record for agent A, so the release, its diff and A's own approval check
+  // would be false. Runs after the org refusals so a foreign or unverifiable
+  // record stays opaque, and before the status check so the APPROVED rule
+  // applies to the agent being released. The error names no id (as CIT-301).
+  if (record.recordId !== input.agentTargetId) {
+    throw new Error(
+      "ValidationError: registry record belongs to a different agent than the release",
+    );
+  }
   if (record.status !== "APPROVED") {
     throw new Error(
       `ValidationError: registry record ${input.registryRecordId} must be APPROVED to cut a release (status: ${record.status})`,
@@ -422,7 +433,7 @@ export async function cutAgentRelease(
   const agentConfigContent = record.customDescriptorContent ?? "{}";
   const constituents: AgentReleaseConstituents = {
     agentConfig: {
-      sourceId: input.registryRecordId,
+      sourceId: record.recordId,
       content: agentConfigContent,
       digest: sha256(agentConfigContent),
     },
