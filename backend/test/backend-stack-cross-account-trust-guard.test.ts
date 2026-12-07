@@ -98,6 +98,26 @@ describe("BackendStack — cross-account trust guard wiring (CIT-573)", () => {
     }
   });
 
+  test("Mutation.setOrganizationTrustedRoleArns resolves through the organisation resolver", () => {
+    template.hasResourceProperties("AWS::AppSync::Resolver", {
+      TypeName: "Mutation",
+      FieldName: "setOrganizationTrustedRoleArns",
+      DataSourceName: Match.anyValue(),
+    });
+  });
+
+  test("the new resolver's logical id is the one the split-gates addition allowlist names", () => {
+    const resolvers = template.findResources("AWS::AppSync::Resolver", {
+      Properties: {
+        TypeName: "Mutation",
+        FieldName: "setOrganizationTrustedRoleArns",
+      },
+    });
+    expect(Object.keys(resolvers)).toEqual([
+      "AgenticAIApiSetOrganizationTrustedRoleArnsResolver3116D99B",
+    ]);
+  });
+
   test("Mutation.setOrganizationTrustedAccounts resolves through the organisation resolver", () => {
     template.hasResourceProperties("AWS::AppSync::Resolver", {
       TypeName: "Mutation",

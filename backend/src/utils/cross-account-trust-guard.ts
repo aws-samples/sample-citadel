@@ -35,12 +35,18 @@
  * {@link CrossAccountTrustError}; permissive and shadow log and count the
  * would-be refusal (`CrossAccountTrustWouldBlock`) and proceed.
  *
- * An organisation administrator can allowlist a target ACCOUNT for the
- * organisation (`setOrganizationTrustedAccounts`, stored on the organisation
- * row as `trustedCrossAccountIds`). An allowlisted account skips the
- * inspection and is counted (`CrossAccountTrustAllowlisted`). Registering an
- * account proves nothing about the trust policy, so it is an explicit,
- * audited exception, never the default.
+ * An organisation administrator can register an exact target ROLE ARN for the
+ * organisation (`setOrganizationTrustedRoleArns`, stored on the organisation
+ * row as `trustedCrossAccountRoleArns`). A registered role skips the
+ * inspection and is counted (`CrossAccountTrustAllowlisted`). Registering a
+ * role proves nothing about its trust policy, so it is an explicit, audited
+ * exception, never the default. It covers that one role only: another role in
+ * the same account is still inspected, including one created later.
+ *
+ * Account ids stored by the earlier account-level allowlist (CIT-573 slice 1,
+ * `trustedCrossAccountIds`) exempt nothing (CIT-651). Each evaluation for an
+ * organisation that still stores some logs one warning with the organisation
+ * and the count of ignored entries, never the ids.
  *
  * Not logged: the external id, credentials. Findings carry role ARNs only.
  */
@@ -67,13 +73,19 @@ import type {
 } from "./cross-account-hops";
 import {
   TRUSTED_ACCOUNTS_ATTRIBUTE,
+  TRUSTED_ROLE_ARNS_ATTRIBUTE,
   normalizeAccountIds,
+  normalizeRoleArns,
 } from "./trusted-accounts";
 
 export {
   MAX_TRUSTED_ACCOUNTS,
+  MAX_TRUSTED_ROLE_ARNS,
   TRUSTED_ACCOUNTS_ATTRIBUTE,
+  TRUSTED_ROLE_ARNS_ATTRIBUTE,
+  isRegistrableRoleArn,
   normalizeAccountIds,
+  normalizeRoleArns,
 } from "./trusted-accounts";
 
 export const TRUST_GUARD_METRIC_NAMESPACE = "Citadel/Authz";
@@ -111,14 +123,13 @@ export class CrossAccountTrustError extends Error {
 }
 
 function refusalMessage(targetRoleArn: string, findings: string[]): string {
-  const account = accountIdFromArn(targetRoleArn) ?? "the target account";
   return (
     `Cross-account role ${targetRoleArn} was refused (${findings.join("; ")}). ` +
     "Its trust policy must trust only the Citadel hop roles, with an " +
     "sts:ExternalId condition equal to the organization's external id " +
     "(see Query.organizationTrustPolicy), and Citadel must be able to read it " +
     "through a read-only analysis role in the same account. " +
-    `An administrator can instead allowlist account ${account} for this organization.`
+    `An administrator can instead register the role ARN ${targetRoleArn} for this organization.`
   );
 }
 
@@ -299,13 +310,23 @@ export function evaluateTrustPolicy(
 // Dependencies (injectable) and caches
 // ---------------------------------------------------------------------------
 
+/**
+ * What an organisation's row says about exemptions: the registered role ARNs,
+ * and how many account entries from the earlier allowlist are still stored
+ * (they exempt nothing).
+ */
+export interface TrustedRoleAllowlist {
+  roleArns: string[];
+  ignoredAccountEntries: number;
+}
+
 export interface TrustGuardDeps {
   /** Account the platform runs in. Default: STS GetCallerIdentity, once. */
   getPlatformAccountId?: () => Promise<string>;
   /** Enforcement mode for the organisation. Default: governance-flag. */
   getMode?: (org: string | undefined) => Promise<GovernanceEnforce>;
-  /** Allowlisted target account ids. Default: the organisation row. */
-  getTrustedAccounts?: (org: string) => Promise<string[]>;
+  /** Registered target role ARNs. Default: the organisation row. */
+  getTrustedRoles?: (org: string) => Promise<TrustedRoleAllowlist>;
   /** IAM client acting as the analysis role. Default: assume it via STS. */
   assumeAnalysisClient?: (
     analysisRoleArn: string,
@@ -361,7 +382,12 @@ async function getOrgRow(
   return out.Item as Record<string, unknown> | undefined;
 }
 
-async function defaultTrustedAccounts(org: string): Promise<string[]> {
+const NO_ALLOWLIST: TrustedRoleAllowlist = {
+  roleArns: [],
+  ignoredAccountEntries: 0,
+};
+
+async function defaultTrustedRoles(org: string): Promise<TrustedRoleAllowlist> {
   const reservation = await getOrgRow(`NAME#${org}`);
   const orgUuid = reservation?.reservedOrgId;
   if (
@@ -369,11 +395,16 @@ async function defaultTrustedAccounts(org: string): Promise<string[]> {
     typeof orgUuid !== "string" ||
     orgUuid === ""
   ) {
-    return [];
+    return NO_ALLOWLIST;
   }
   const row = await getOrgRow(orgUuid);
-  if (!row || row.itemType !== undefined) return [];
-  return normalizeAccountIds(row[TRUSTED_ACCOUNTS_ATTRIBUTE]);
+  if (!row || row.itemType !== undefined) return NO_ALLOWLIST;
+  return {
+    roleArns: normalizeRoleArns(row[TRUSTED_ROLE_ARNS_ATTRIBUTE]),
+    // Stored account entries are counted, never used.
+    ignoredAccountEntries: normalizeAccountIds(row[TRUSTED_ACCOUNTS_ATTRIBUTE])
+      .length,
+  };
 }
 
 interface Timed<T> {
@@ -381,7 +412,7 @@ interface Timed<T> {
   at: number;
 }
 const verdictCache = new Map<string, Timed<string[]>>();
-const allowlistCache = new Map<string, Timed<string[]>>();
+const allowlistCache = new Map<string, Timed<TrustedRoleAllowlist>>();
 
 /** Test hook: drop the verdict, allowlist and platform-account caches. */
 export function __resetTrustGuardForTests(): void {
@@ -506,7 +537,7 @@ function emitGuardMetric(
 /**
  * Core decision. `inspect` returns the findings for `targetRoleArn` (it may
  * itself perform the assume it protects, see {@link assumeInspectedCredentials}).
- * It is not called for a same-account target, an allowlisted account, or a
+ * It is not called for a same-account target, a registered role ARN, or a
  * verdict still in the cache.
  *
  * @returns true when `inspect` ran (its side effects happened).
@@ -536,30 +567,40 @@ async function decide(
   const now = (deps.now ?? Date.now)();
   const org = ctx.org;
 
-  if (org && targetAccount) {
-    let trusted: string[] = [];
+  if (org) {
+    let trusted: TrustedRoleAllowlist;
     const cachedList = allowlistCache.get(org);
     if (cachedList && now - cachedList.at < TRUST_GUARD_CACHE_TTL_MS) {
       trusted = cachedList.value;
     } else {
       try {
-        trusted = await (deps.getTrustedAccounts ?? defaultTrustedAccounts)(
-          org,
-        );
+        trusted = await (deps.getTrustedRoles ?? defaultTrustedRoles)(org);
       } catch (err) {
         // An unreadable allowlist grants no exemption.
         console.warn("cross-account-trust-guard: allowlist read failed", {
           org,
           error: (err as Error)?.message,
         });
-        trusted = [];
+        trusted = NO_ALLOWLIST;
       }
       allowlistCache.set(org, { value: trusted, at: now });
     }
-    if (trusted.includes(targetAccount)) {
+    if (trusted.ignoredAccountEntries > 0) {
+      // Account entries from the earlier allowlist exempt nothing. Counted,
+      // never listed: the ids stay out of the log.
+      console.warn(
+        "cross-account-trust-guard: stored account entries ignored",
+        {
+          org,
+          ignoredAccountEntries: trusted.ignoredAccountEntries,
+        },
+      );
+    }
+    if (trusted.roleArns.includes(targetRoleArn)) {
       emitGuardMetric(TRUST_GUARD_ALLOWLISTED_METRIC, ctx.hop, {
         org,
         targetAccount,
+        targetRoleArn,
       });
       return false;
     }

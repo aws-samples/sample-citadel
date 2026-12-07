@@ -1,12 +1,14 @@
 /**
  * CIT-573 slice 1: the cross-account trust guard refuses (strict) a target
  * role whose trust policy lacks an sts:ExternalId condition equal to the id
- * presented, or trusts the platform account root, unless the account is on the
- * organisation's allowlist.
+ * presented, or trusts the platform account root, unless the exact role ARN is
+ * on the organisation's allowlist (CIT-651: role ARNs, never whole accounts).
  */
 jest.mock("../emf", () => ({ emitMetrics: jest.fn() }));
 
 import { GetRoleCommand, type IAMClient } from "@aws-sdk/client-iam";
+import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { mockClient } from "aws-sdk-client-mock";
 import { emitMetrics } from "../emf";
 import {
   CrossAccountTrustError,
@@ -449,7 +451,7 @@ function deps(
     assumed,
     getPlatformAccountId: async () => PLATFORM,
     getMode: async () => "strict",
-    getTrustedAccounts: async () => [],
+    getTrustedRoles: async () => NO_ALLOWLIST,
     assumeAnalysisClient: async (arn) => {
       assumed.push(arn);
       return iam.client;
@@ -477,6 +479,14 @@ const ROOT_TRUST = policy({
   Action: "sts:AssumeRole",
   Condition: { StringEquals: { "sts:ExternalId": EXT } },
 });
+
+const NO_ALLOWLIST = { roleArns: [] as string[], ignoredAccountEntries: 0 };
+const allowing =
+  (...roleArns: string[]) =>
+  async () => ({
+    roleArns,
+    ignoredAccountEntries: 0,
+  });
 
 const metricNames = (): string[] =>
   (emitMetrics as jest.Mock).mock.calls.map(
@@ -516,7 +526,8 @@ describe("assertCrossAccountTrust (strict)", () => {
     expect(err.findings).toEqual([`no-externalid-condition: ${TARGET}`]);
     expect(err.message).toContain(TARGET);
     expect(err.message).toContain("sts:ExternalId");
-    expect(err.message).toContain("allowlist account 222222222222");
+    expect(err.message).toContain(`register the role ARN ${TARGET}`);
+    expect(err.message).not.toContain("allowlist account");
     expect(err.message).not.toContain(EXT);
     expect(metricNames()).toEqual([TRUST_GUARD_REFUSED_METRIC]);
   });
@@ -678,11 +689,100 @@ describe("assertCrossAccountTrust (strict)", () => {
     );
   });
 
-  it("skips the inspection for an allowlisted account and counts it", async () => {
-    const d = deps({}, { getTrustedAccounts: async () => [CUSTOMER] });
+  it("skips the inspection for a registered role ARN and counts it", async () => {
+    const d = deps({}, { getTrustedRoles: allowing(TARGET) });
     await assertCrossAccountTrust(CTX, TARGET, EXT, d);
     expect(d.assumed).toEqual([]);
     expect(metricNames()).toEqual([TRUST_GUARD_ALLOWLISTED_METRIC]);
+  });
+
+  it("records the exempted role ARN, not only the account, on the metric", async () => {
+    const d = deps({}, { getTrustedRoles: allowing(TARGET) });
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d);
+    const call = (emitMetrics as jest.Mock).mock.calls[0][0] as {
+      properties: Record<string, unknown>;
+    };
+    expect(call.properties).toMatchObject({
+      org: "Acme",
+      targetRoleArn: TARGET,
+    });
+  });
+
+  it("still refuses an unsafe role in an account whose other role is registered", async () => {
+    const OTHER = `arn:aws:iam::${CUSTOMER}:role/citadel-other`;
+    const d = deps(
+      {
+        "citadel-analysis": SAFE_ANALYSIS,
+        "citadel-access": roleDoc(NO_CONDITION),
+      },
+      { getTrustedRoles: allowing(OTHER) },
+    );
+    const err = await assertCrossAccountTrust(CTX, TARGET, EXT, d).catch(
+      (e) => e,
+    );
+    expect(err).toBeInstanceOf(CrossAccountTrustError);
+    expect(err.findings).toEqual([`no-externalid-condition: ${TARGET}`]);
+    expect(metricNames()).toEqual([TRUST_GUARD_REFUSED_METRIC]);
+  });
+
+  it("exempts the registered role while its sibling in the same account is refused", async () => {
+    const OTHER = `arn:aws:iam::${CUSTOMER}:role/citadel-other`;
+    const roles = {
+      "citadel-analysis": SAFE_ANALYSIS,
+      "citadel-access": roleDoc(NO_CONDITION),
+      "citadel-other": roleDoc(NO_CONDITION, OTHER),
+    };
+    const d = deps(roles, { getTrustedRoles: allowing(OTHER) });
+    await expect(
+      assertCrossAccountTrust(CTX, OTHER, EXT, d),
+    ).resolves.toBeUndefined();
+    expect(d.assumed).toEqual([]);
+    await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
+      CrossAccountTrustError,
+    );
+  });
+
+  it.each([
+    ["a longer name with the same prefix", `${TARGET}-2`],
+    [
+      "the same name under a path",
+      `arn:aws:iam::${CUSTOMER}:role/p/citadel-access`,
+    ],
+    [
+      "the same name in another account",
+      `arn:aws:iam::${PLATFORM}:role/citadel-access`,
+    ],
+    ["another case", `arn:aws:iam::${CUSTOMER}:role/Citadel-Access`],
+  ])("does not exempt a role registered as %s", async (_label, registered) => {
+    const d = deps(
+      {
+        "citadel-analysis": SAFE_ANALYSIS,
+        "citadel-access": roleDoc(NO_CONDITION),
+      },
+      { getTrustedRoles: allowing(registered) },
+    );
+    await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
+      CrossAccountTrustError,
+    );
+  });
+
+  it("does not treat a registered ARN as a wildcard or prefix", async () => {
+    const d = deps(
+      {
+        "citadel-analysis": SAFE_ANALYSIS,
+        "citadel-access": roleDoc(NO_CONDITION),
+      },
+      {
+        getTrustedRoles: allowing(
+          `arn:aws:iam::${CUSTOMER}:role/*`,
+          `arn:aws:iam::${CUSTOMER}:role/citadel-*`,
+          CUSTOMER,
+        ),
+      },
+    );
+    await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
+      CrossAccountTrustError,
+    );
   });
 
   it("does not let another organisation's allowlist apply", async () => {
@@ -692,7 +792,10 @@ describe("assertCrossAccountTrust (strict)", () => {
         "citadel-access": roleDoc(NO_CONDITION),
       },
       {
-        getTrustedAccounts: async (org) => (org === "Other" ? [CUSTOMER] : []),
+        getTrustedRoles: async (org) =>
+          org === "Other"
+            ? { roleArns: [TARGET], ignoredAccountEntries: 0 }
+            : NO_ALLOWLIST,
       },
     );
     await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
@@ -707,7 +810,7 @@ describe("assertCrossAccountTrust (strict)", () => {
         "citadel-access": roleDoc(NO_CONDITION),
       },
       {
-        getTrustedAccounts: async () => {
+        getTrustedRoles: async () => {
           throw new Error("ddb down");
         },
       },
@@ -718,18 +821,18 @@ describe("assertCrossAccountTrust (strict)", () => {
   });
 
   it("applies no allowlist when the organisation is unknown", async () => {
-    const getTrustedAccounts = jest.fn(async () => [CUSTOMER]);
+    const getTrustedRoles = jest.fn(allowing(TARGET));
     const d = deps(
       {
         "citadel-analysis": SAFE_ANALYSIS,
         "citadel-access": roleDoc(NO_CONDITION),
       },
-      { getTrustedAccounts },
+      { getTrustedRoles },
     );
     await expect(
       assertCrossAccountTrust({ ...CTX, org: undefined }, TARGET, EXT, d),
     ).rejects.toThrow(CrossAccountTrustError);
-    expect(getTrustedAccounts).not.toHaveBeenCalled();
+    expect(getTrustedRoles).not.toHaveBeenCalled();
   });
 
   it("treats an unreadable mode as strict", async () => {
@@ -813,6 +916,128 @@ describe.each(["permissive", "shadow"] as const)(
   },
 );
 
+describe("the stored allowlist (CIT-651)", () => {
+  const LEGACY_ACCOUNT = "444455556666";
+  const ORG_UUID = "11111111-1111-4111-8111-111111111111";
+  const ddb = mockClient(DynamoDBDocumentClient);
+  const env = process.env.ORGANIZATIONS_TABLE;
+
+  function storeRow(row: Record<string, unknown>) {
+    ddb.reset();
+    ddb.on(GetCommand, { Key: { orgId: "NAME#Acme" } }).resolves({
+      Item: {
+        orgId: "NAME#Acme",
+        itemType: "name_reservation",
+        reservedOrgId: ORG_UUID,
+      },
+    });
+    ddb
+      .on(GetCommand, { Key: { orgId: ORG_UUID } })
+      .resolves({ Item: { orgId: ORG_UUID, name: "Acme", ...row } });
+  }
+
+  const unsafeRoles = {
+    "citadel-analysis": SAFE_ANALYSIS,
+    "citadel-access": roleDoc(NO_CONDITION),
+  };
+  // The default reader is under test: no getTrustedRoles override.
+  const readerDeps = () => {
+    const d = deps(unsafeRoles);
+    delete d.getTrustedRoles;
+    return d;
+  };
+  const ignoredWarnings = () =>
+    (console.warn as jest.Mock).mock.calls.filter((c) =>
+      String(c[0]).includes("stored account entries ignored"),
+    );
+
+  beforeEach(() => {
+    process.env.ORGANIZATIONS_TABLE = "test-orgs";
+  });
+  afterEach(() => {
+    if (env === undefined) delete process.env.ORGANIZATIONS_TABLE;
+    else process.env.ORGANIZATIONS_TABLE = env;
+  });
+
+  it("exempts a role ARN stored under trustedCrossAccountRoleArns", async () => {
+    storeRow({ trustedCrossAccountRoleArns: [TARGET] });
+    const d = readerDeps();
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d);
+    expect(d.assumed).toEqual([]);
+    expect(metricNames()).toEqual([TRUST_GUARD_ALLOWLISTED_METRIC]);
+    expect(ignoredWarnings()).toHaveLength(0);
+  });
+
+  it("exempts nothing for a stored account entry, and warns with the count only", async () => {
+    storeRow({ trustedCrossAccountIds: [CUSTOMER, LEGACY_ACCOUNT] });
+    const d = readerDeps();
+    await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
+      CrossAccountTrustError,
+    );
+    expect(metricNames()).toEqual([TRUST_GUARD_REFUSED_METRIC]);
+    const warnings = ignoredWarnings();
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0][1]).toEqual({ org: "Acme", ignoredAccountEntries: 2 });
+    const logged = JSON.stringify(warnings);
+    expect(logged).not.toContain(CUSTOMER);
+    expect(logged).not.toContain(LEGACY_ACCOUNT);
+  });
+
+  it("warns once per evaluation, also when the allowlist read is cached", async () => {
+    storeRow({ trustedCrossAccountIds: [CUSTOMER] });
+    const d = readerDeps();
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d).catch(() => undefined);
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d).catch(() => undefined);
+    expect(ignoredWarnings()).toHaveLength(2);
+  });
+
+  it("warns, and still exempts the registered role, when both attributes are stored", async () => {
+    storeRow({
+      trustedCrossAccountIds: [CUSTOMER],
+      trustedCrossAccountRoleArns: [TARGET],
+    });
+    const d = readerDeps();
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d);
+    expect(metricNames()).toEqual([TRUST_GUARD_ALLOWLISTED_METRIC]);
+    expect(ignoredWarnings()[0][1]).toEqual({
+      org: "Acme",
+      ignoredAccountEntries: 1,
+    });
+  });
+
+  it("does not warn when no account entry is stored", async () => {
+    storeRow({});
+    const d = readerDeps();
+    await assertCrossAccountTrust(CTX, TARGET, EXT, d).catch(() => undefined);
+    expect(ignoredWarnings()).toHaveLength(0);
+  });
+
+  it("ignores a malformed stored role ARN (a wildcard grants nothing)", async () => {
+    storeRow({
+      trustedCrossAccountRoleArns: [
+        `arn:aws:iam::${CUSTOMER}:role/*`,
+        CUSTOMER,
+      ],
+    });
+    const d = readerDeps();
+    await expect(assertCrossAccountTrust(CTX, TARGET, EXT, d)).rejects.toThrow(
+      CrossAccountTrustError,
+    );
+  });
+
+  it("does not warn for a same-account target, which is never inspected", async () => {
+    storeRow({ trustedCrossAccountIds: [CUSTOMER] });
+    const d = readerDeps();
+    await assertCrossAccountTrust(
+      CTX,
+      `arn:aws:iam::${PLATFORM}:role/x`,
+      EXT,
+      d,
+    );
+    expect(ignoredWarnings()).toHaveLength(0);
+  });
+});
+
 describe("assumeInspectedCredentials", () => {
   const CREDS = {
     accessKeyId: "AKIA",
@@ -830,7 +1055,7 @@ describe("assumeInspectedCredentials", () => {
     const base: TrustGuardDeps = {
       getPlatformAccountId: async () => PLATFORM,
       getMode: async () => "strict",
-      getTrustedAccounts: async () => [],
+      getTrustedRoles: async () => NO_ALLOWLIST,
       ...extra,
     };
     return {
@@ -864,8 +1089,8 @@ describe("assumeInspectedCredentials", () => {
     await expect(r.call()).rejects.toThrow(/inspection-failed/);
   });
 
-  it("returns the credentials without inspecting an allowlisted account", async () => {
-    const r = run({}, { getTrustedAccounts: async () => [CUSTOMER] });
+  it("returns the credentials without inspecting a registered role ARN", async () => {
+    const r = run({}, { getTrustedRoles: allowing(ANALYSIS) });
     await expect(r.call()).resolves.toEqual(CREDS);
     expect(r.assume).toHaveBeenCalledTimes(1);
     expect(r.asked).toEqual([]);

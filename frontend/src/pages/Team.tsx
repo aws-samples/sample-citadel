@@ -433,17 +433,17 @@ export function Team() {
     toast.success(`Enforcement mode updated for ${updated.name}`);
   };
 
-  // The mutation selects only the identity fields and the list, so merge just
-  // the list and leave the row's enforcement fields as they are.
+  // The mutation selects only the identity fields and the role ARN list, so
+  // merge just the list and leave the row's enforcement fields as they are.
   const handleOrgTrustedAccountsChanged = (updated: Organization) => {
     setOrganizations((prev) =>
       prev.map((o) =>
         o.orgId === updated.orgId
-          ? { ...o, trustedCrossAccountIds: updated.trustedCrossAccountIds }
+          ? { ...o, trustedCrossAccountRoleArns: updated.trustedCrossAccountRoleArns }
           : o
       )
     );
-    toast.success(`Trusted accounts updated for ${updated.name}`);
+    toast.success(`Trusted roles updated for ${updated.name}`);
   };
 
   const handleChangeOrganization = async (user: User) => {

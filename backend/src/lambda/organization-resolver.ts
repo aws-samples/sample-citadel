@@ -46,9 +46,12 @@ import {
 } from "../utils/external-id";
 import { isCrossAccountHop } from "../utils/cross-account-hops";
 import {
-  MAX_TRUSTED_ACCOUNTS,
+  MAX_TRUSTED_ROLE_ARNS,
   TRUSTED_ACCOUNTS_ATTRIBUTE,
+  TRUSTED_ROLE_ARNS_ATTRIBUTE,
+  isRegistrableRoleArn,
   normalizeAccountIds,
+  normalizeRoleArns,
 } from "../utils/trusted-accounts";
 import {
   buildOrganizationTrustPolicy,
@@ -88,8 +91,14 @@ interface Organization {
   enforcementMode?: string | null;
   /** Set once, the first time the mode becomes shadow or strict. */
   enforcementEffectiveAt?: string | null;
-  /** Target AWS accounts exempt from the cross-account trust inspection. */
+  /**
+   * Account ids stored by the earlier account-level allowlist (CIT-573).
+   * They exempt nothing (CIT-651); kept readable so an administrator can
+   * re-enter the roles.
+   */
   trustedCrossAccountIds?: string[] | null;
+  /** Exact role ARNs exempt from the cross-account trust inspection. */
+  trustedCrossAccountRoleArns?: string[] | null;
 }
 
 interface UserManagementResponse {
@@ -291,13 +300,21 @@ export const handler = async (
         );
       }
       case "setOrganizationTrustedAccounts": {
-        // Same admin-only gate as setOrganizationEnforcementMode.
+        // Retired by CIT-651: same admin-only gate, then a refusal that names
+        // the replacement. It creates no exemption and writes nothing.
         const authContext = authContextFromEvent(event);
         requireAdmin(authContext, "set the organization trusted accounts");
         await assertLiveAuthority(event);
-        return await setOrganizationTrustedAccounts(
+        return await setOrganizationTrustedAccounts();
+      }
+      case "setOrganizationTrustedRoleArns": {
+        // Same admin-only gate as setOrganizationEnforcementMode.
+        const authContext = authContextFromEvent(event);
+        requireAdmin(authContext, "set the organization trusted role ARNs");
+        await assertLiveAuthority(event);
+        return await setOrganizationTrustedRoleArns(
           args.orgId,
-          args.accountIds,
+          args.roleArns,
           authContext.userId,
         );
       }
@@ -1138,51 +1155,69 @@ async function setOrganizationEnforcementMode(
   };
 }
 
-// ── Per-organisation allowlist of cross-account target accounts ──────────
+// ── Per-organisation allowlist of cross-account target role ARNs ─────────
 
 /**
- * Replace the organisation's allowlist of target AWS accounts that skip the
- * cross-account trust-policy inspection (CIT-573, utils/cross-account-trust-
- * guard.ts). Admin only (the gate runs in the dispatch case).
+ * Retired (CIT-651). The account-level allowlist exempted every role of a
+ * listed account, including roles added later, so it no longer exempts
+ * anything: the trust guard ignores stored account entries. The mutation stays
+ * in the schema so an existing client gets a clear refusal, and it rejects
+ * every call, with no read and no write. Replacement:
+ * {@link setOrganizationTrustedRoleArns}. Clearing stored account entries is
+ * not offered: they are inert, and the scan script
+ * (scripts/scan-trusted-account-entries.ts) lists them for re-entry.
+ */
+async function setOrganizationTrustedAccounts(): Promise<never> {
+  throw new Error(
+    "ValidationError: setOrganizationTrustedAccounts no longer registers " +
+      "exemptions; the cross-account allowlist holds exact role ARNs, not " +
+      "accounts. Use setOrganizationTrustedRoleArns(orgId, roleArns).",
+  );
+}
+
+/**
+ * Replace the organisation's allowlist of cross-account role ARNs that skip the
+ * trust-policy inspection (CIT-651, utils/cross-account-trust-guard.ts). Admin
+ * only (the gate runs in the dispatch case).
  *
- * An allowlisted account is an explicit exception: Citadel assumes the
- * organisation's roles in that account without reading their trust policy, so
- * only accounts the organisation is known to own belong here. An empty list
- * clears the allowlist. The write is a full replace, so a retry is idempotent.
+ * A registered role is an explicit exception: Citadel assumes that one role
+ * without reading its trust policy. Other roles in the same account are still
+ * inspected. An empty list clears the allowlist. The write is a full replace,
+ * so a retry is idempotent. Stored account entries are left as they are.
  *
  * Validation runs before any write: a list of at most
- * {@link MAX_TRUSTED_ACCOUNTS} 12-digit account ids (duplicates are dropped,
- * the stored list is sorted). The update is conditioned on an existing
+ * {@link MAX_TRUSTED_ROLE_ARNS} full IAM role ARNs, no wildcard (duplicates are
+ * dropped, the stored list is sorted). The update is conditioned on an existing
  * ORGANISATION row, as setOrganizationEnforcementMode is.
  *
- * Audit: one governance-ledger row (scope 'org-trusted-accounts'), keyed by
- * the organisation NAME, written after the update. FAIL-CLOSED like the other
- * ledger writers: a LedgerWriteError fails the mutation after the change has
- * been applied and logged, so a retry of the same call is idempotent.
+ * Audit: one governance-ledger row (scope 'org-trusted-accounts', the scope of
+ * the mutation this replaces), keyed by the organisation NAME, written after
+ * the update. FAIL-CLOSED like the other ledger writers: a LedgerWriteError
+ * fails the mutation after the change has been applied and logged, so a retry
+ * of the same call is idempotent.
  */
-async function setOrganizationTrustedAccounts(
+async function setOrganizationTrustedRoleArns(
   orgId: unknown,
-  accountIds: unknown,
+  roleArns: unknown,
   actor: string,
 ): Promise<Organization> {
   if (typeof orgId !== "string" || orgId === "") {
     throw new Error("ValidationError: orgId is required");
   }
-  if (!Array.isArray(accountIds)) {
-    throw new Error("ValidationError: accountIds must be a list");
+  if (!Array.isArray(roleArns)) {
+    throw new Error("ValidationError: roleArns must be a list");
   }
-  const invalid = accountIds.some(
-    (id) => typeof id !== "string" || !/^\d{12}$/.test(id),
-  );
-  if (invalid) {
+  if (!roleArns.every(isRegistrableRoleArn)) {
+    // The rejected value is not echoed back.
     throw new Error(
-      "ValidationError: every account id must be a 12-digit AWS account id",
+      "ValidationError: every entry must be a full IAM role ARN " +
+        "(arn:<partition>:iam::<12-digit account>:role/<name>) with no wildcard",
     );
   }
-  const ids = normalizeAccountIds(accountIds);
-  if (ids.length > MAX_TRUSTED_ACCOUNTS) {
+  const arns = normalizeRoleArns(roleArns);
+  if (arns.length > MAX_TRUSTED_ROLE_ARNS) {
     throw new Error(
-      `ValidationError: at most ${MAX_TRUSTED_ACCOUNTS} accounts may be trusted per organization`,
+      `ValidationError: at most ${MAX_TRUSTED_ROLE_ARNS} role ARNs may be registered per organization`,
     );
   }
 
@@ -1193,13 +1228,13 @@ async function setOrganizationTrustedAccounts(
         TableName: ORGANIZATIONS_TABLE,
         Key: { orgId },
         UpdateExpression:
-          ids.length === 0
-            ? `REMOVE ${TRUSTED_ACCOUNTS_ATTRIBUTE}`
-            : `SET ${TRUSTED_ACCOUNTS_ATTRIBUTE} = :ids`,
+          arns.length === 0
+            ? `REMOVE ${TRUSTED_ROLE_ARNS_ATTRIBUTE}`
+            : `SET ${TRUSTED_ROLE_ARNS_ATTRIBUTE} = :ids`,
         ConditionExpression:
           "attribute_exists(orgId) AND attribute_not_exists(itemType)",
-        ...(ids.length > 0
-          ? { ExpressionAttributeValues: { ":ids": ids } }
+        ...(arns.length > 0
+          ? { ExpressionAttributeValues: { ":ids": arns } }
           : {}),
         ReturnValues: "ALL_OLD",
       }),
@@ -1215,15 +1250,15 @@ async function setOrganizationTrustedAccounts(
     throw error;
   }
 
-  const before = normalizeAccountIds(oldAttrs?.[TRUSTED_ACCOUNTS_ATTRIBUTE]);
+  const before = normalizeRoleArns(oldAttrs?.[TRUSTED_ROLE_ARNS_ATTRIBUTE]);
   const orgName = oldAttrs?.name as string;
 
   console.info(
     JSON.stringify({
-      message: "organization-resolver: trusted_accounts_set",
+      message: "organization-resolver: trusted_role_arns_set",
       orgId,
       before,
-      after: ids,
+      after: arns,
       actor,
     }),
   );
@@ -1236,9 +1271,9 @@ async function setOrganizationTrustedAccounts(
     requestingAgent: "org-trusted-accounts",
     targetAgent: orgName,
     reason:
-      `org ${orgName} trusted cross-account ids ` +
+      `org ${orgName} trusted cross-account role ARNs ` +
       `${before.length > 0 ? before.join(",") : "none"} -> ` +
-      `${ids.length > 0 ? ids.join(",") : "none"}; set by ${actor}`,
+      `${arns.length > 0 ? arns.join(",") : "none"}; set by ${actor}`,
     orgId: orgName,
     decidedBy: actor,
     workflowId: `AUDIT#org-trusted-accounts#${orgId}`,
@@ -1249,6 +1284,10 @@ async function setOrganizationTrustedAccounts(
     name: orgName,
     description: oldAttrs?.description as string | undefined,
     createdAt: oldAttrs?.createdAt as string,
-    trustedCrossAccountIds: ids,
+    trustedCrossAccountRoleArns: arns,
+    // Stored account entries stay readable next to the list that replaces them.
+    trustedCrossAccountIds: normalizeAccountIds(
+      oldAttrs?.[TRUSTED_ACCOUNTS_ATTRIBUTE],
+    ),
   };
 }
