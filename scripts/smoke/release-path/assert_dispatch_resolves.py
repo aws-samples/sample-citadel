@@ -3,8 +3,9 @@
 for the release-path smoke fixture.
 
 Calls arbiter.governance.release_resolution.resolve_release(org_id,
-agent_target_id, environment) for the SENTINEL org/agent/environment this
-fixture set promoted a release for (via run-smoke.ts), and asserts:
+agent_target_id, environment) for the SENTINEL org/environment and the
+fixture agent this fixture set promoted a release for (via run-smoke.ts),
+and asserts:
 
   1. status == RESOLVED
   2. release['releaseId'] == the releaseId that was cut/promoted
@@ -58,7 +59,6 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 SENTINEL_ORG = "SMOKE-RELEASE-FIXTURE-ORG"
-SENTINEL_AGENT_TARGET_ID = "smoke-release-fixture-agent"
 SENTINEL_ENVIRONMENT = "DEV"
 
 REQUIRED_ENV_VARS = (
@@ -107,8 +107,13 @@ def main() -> int:
     )
     parser.add_argument(
         "--agent-target-id",
-        default=SENTINEL_AGENT_TARGET_ID,
-        help="Override the sentinel agent target id (default: %(default)s).",
+        required=True,
+        help=(
+            "The fixture agent's registry recordId, which is the agentTargetId "
+            "the release was cut for (printed by run-smoke.ts as "
+            "'agentTargetId=...' on success). The registry assigns it, so it "
+            "is not a fixed sentinel."
+        ),
     )
     parser.add_argument(
         "--environment",

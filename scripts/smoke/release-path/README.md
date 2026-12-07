@@ -16,11 +16,12 @@ explains what it does and why it is safe to run repeatedly.
 
 | File | Purpose |
 |---|---|
-| `fixtures.ts` | Sentinel constants + idempotent arrange (Project, APPROVED registry record, APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
+| `fixtures.ts` | Sentinel constants + idempotent arrange (Project, APPROVED registry record found by name or created, whose registry-assigned recordId is the agentTargetId, APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
+| `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
 | `env.ts` | Reads operator-provisioned identity/config from the environment. Never provisions anything itself. |
 | `appsync-client.ts` | Minimal `fetch`-based AppSync GraphQL client (no new SDK dependency). |
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
-| `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. |
+| `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. Needs `--release-id` and `--agent-target-id`, both printed by `run-smoke.ts`. |
 | `RUNBOOK.md` | One-time operator setup + how to run. |
 
 ## Why every field is what it is
@@ -43,8 +44,15 @@ directly (never guessed):
   builds exactly this shape and `assertArrangeInvariants()` re-checks every
   one of these predicates by reading the rows back through the API before
   `run-smoke.ts` ever calls `cutAgentRelease`.
-  The harness passes the agent name for both ids, not the registry recordId,
-  so `cutAgentRelease` refuses its cut until it passes the recordId.
+  The registry assigns that `recordId` (the `agentId` that `createAgentConfig`
+  is given is only a hint), so it is not the fixture agent's name. `arrange()`
+  finds the record by name (`listAgentConfigs`) or creates it, and returns the
+  id the registry reports as both `registryRecordId` and `agentTargetId`. The
+  eval suite, the seeded `EvalRun` (whose `agentTargetId` must also equal the
+  release's), the cut and the pointer promotion all use that id.
+  `backend/test/release-smoke-harness-record-id.test.ts` runs
+  this code against an in-memory fake of AppSync and the real
+  `cutAgentRelease`.
 - `promoteEnvironmentReleasePointer` needs `release:promote` permission
   (same `architect`/`admin` grantee set), a non-empty caller org, and a
   target release that exists and belongs to that org — `run-smoke.ts`
@@ -97,7 +105,7 @@ promotion increments its `version` by exactly 1 via the
 optimistic-lock `ConditionExpression`, and `run-smoke.ts` asserts that
 increment explicitly. Re-running this harness therefore converges to
 **exactly one pointer row** (keyed by
-`(SENTINEL_ORG, SENTINEL_AGENT_TARGET_ID#DEV)`) whose `version` grows by 1
+`(SENTINEL_ORG, <the agent's registry recordId>#DEV)`) whose `version` grows by 1
 per run — bounded, monotonic growth of a single row's counter, not
 row accumulation.
 

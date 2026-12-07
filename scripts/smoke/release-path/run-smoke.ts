@@ -37,7 +37,6 @@ import {
   arrange,
   assertArrangeInvariants,
   ArrangeResult,
-  SENTINEL_AGENT_TARGET_ID,
   SENTINEL_ENVIRONMENT,
   SENTINEL_GIT_SHA,
   SENTINEL_REGION,
@@ -112,6 +111,11 @@ interface PromotePointerResult {
  * ids — every Class B "caller-supplied" snapshot field is a constant
  * SENTINEL_* value so the release stays content-addressed to one row
  * across reruns (see module doc).
+ *
+ * agentTargetId and registryRecordId are both the fixture agent's
+ * registry-assigned recordId: cutAgentRelease refuses a registry record
+ * whose recordId is not the release's agentTargetId (CIT-639), and an eval
+ * run that targets another agent. The agent NAME is neither.
  */
 function buildCutInput(arranged: ArrangeResult) {
   return {
@@ -119,7 +123,7 @@ function buildCutInput(arranged: ArrangeResult) {
     // orgId from the caller's identity, never from this field) — supplied
     // here only because the schema marks it required.
     orgId: arranged.callerOrgId,
-    agentTargetId: SENTINEL_AGENT_TARGET_ID,
+    agentTargetId: arranged.agentTargetId,
     semver: SENTINEL_SEMVER,
     registryRecordId: arranged.registryRecordId,
     execSpecId: arranged.execSpecId,
@@ -198,7 +202,10 @@ async function cutReleaseTwiceAndAssertIdempotent(
   return firstReleaseId;
 }
 
-async function promoteAndAssert(releaseId: string): Promise<void> {
+async function promoteAndAssert(
+  agentTargetId: string,
+  releaseId: string,
+): Promise<void> {
   const token = await cognitoAuth();
 
   const before = await appsyncRequest<{
@@ -208,7 +215,7 @@ async function promoteAndAssert(releaseId: string): Promise<void> {
       version: number;
     } | null;
   }>(token, GET_CURRENT_POINTER, {
-    agentTargetId: SENTINEL_AGENT_TARGET_ID,
+    agentTargetId,
     environment: SENTINEL_ENVIRONMENT,
   });
   const versionBefore = before.getCurrentEnvironmentReleasePointer?.version ?? 0;
@@ -217,7 +224,7 @@ async function promoteAndAssert(releaseId: string): Promise<void> {
     promoteEnvironmentReleasePointer: PromotePointerResult;
   }>(token, PROMOTE_POINTER, {
     input: {
-      agentTargetId: SENTINEL_AGENT_TARGET_ID,
+      agentTargetId,
       environment: SENTINEL_ENVIRONMENT,
       releaseId,
     },
@@ -262,7 +269,7 @@ async function promoteAndAssert(releaseId: string): Promise<void> {
     promoteEnvironmentReleasePointer: PromotePointerResult;
   }>(token, PROMOTE_POINTER, {
     input: {
-      agentTargetId: SENTINEL_AGENT_TARGET_ID,
+      agentTargetId,
       environment: SENTINEL_ENVIRONMENT,
       releaseId,
     },
@@ -300,12 +307,13 @@ async function main(): Promise<void> {
   console.log(
     "[run-smoke] promoting environment release pointer via AppSync promoteEnvironmentReleasePointer...",
   );
-  await promoteAndAssert(releaseId);
+  await promoteAndAssert(arranged.agentTargetId, releaseId);
 
   console.log(
-    `[run-smoke] DONE. releaseId=${releaseId} agentTargetId=${SENTINEL_AGENT_TARGET_ID} ` +
+    `[run-smoke] DONE. releaseId=${releaseId} agentTargetId=${arranged.agentTargetId} ` +
       `environment=${SENTINEL_ENVIRONMENT} org=${arranged.callerOrgId}. ` +
-      `Next: run assert_dispatch_resolves.py to verify dispatch-side resolution.`,
+      `Next: run assert_dispatch_resolves.py --release-id ${releaseId} ` +
+      `--agent-target-id ${arranged.agentTargetId} to verify dispatch-side resolution.`,
   );
 }
 

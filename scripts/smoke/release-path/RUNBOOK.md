@@ -1,8 +1,9 @@
 # Release-Path Smoke Fixture — RUNBOOK
 
-Dev-only. Never run this against `PROD` or `STAGING`. Nothing in this
-directory is wired into CI (`npm test`, `npm run lint`, `pytest` never
-import or execute these files) — it is an opt-in, on-demand harness.
+Dev-only. Never run this against `PROD` or `STAGING`. CI never runs this
+harness against AWS: it is an opt-in, on-demand harness. The one CI test that
+loads its code, `backend/test/release-smoke-harness-record-id.test.ts`,
+replaces AppSync, Cognito and DynamoDB with in-memory fakes.
 
 ## One-time operator setup (you must do this manually)
 
@@ -69,9 +70,10 @@ aws cloudformation describe-stack-resources --stack-name BackendStack-dev \
 aws cloudformation describe-stack-resources --stack-name GovernanceStack-dev \
   --query "StackResources[?ResourceType=='AWS::DynamoDB::Table'].PhysicalResourceId"
 # -> find the EnvironmentReleasePointers table's physical name (needed
-#    only by assert_dispatch_resolves.py; AgentReleasesTable too if you
-#    want to sanity-check it directly, though the scripts never require
-#    that one by name)
+#    by run-smoke.ts and assert_dispatch_resolves.py)
+#    The AgentReleases table is named citadel-agent-releases-<env>
+#    (backend/lib/backend-stack.ts). Only assert_dispatch_resolves.py reads
+#    it, and that script needs both table names.
 ```
 
 The governance-transcripts S3 bucket name (needed for `narrativeS3Uri`,
@@ -92,6 +94,7 @@ export SMOKE_FIXTURE_USERNAME=smoke-release-fixture
 export SMOKE_FIXTURE_PASSWORD='<the password you set above>'
 export EVAL_RUNS_TABLE='citadel-eval-runs-dev-xxxxxxxx'
 export ENVIRONMENT_RELEASE_POINTERS_TABLE='citadel-environment-release-pointers-dev-xxxxxxxx'
+export AGENT_RELEASES_TABLE='citadel-agent-releases-dev'
 export SMOKE_GOVERNANCE_TRANSCRIPTS_BUCKET_NAME='citadel-governance-transcripts-dev-123456789012-us-east-1'
 ```
 
@@ -111,10 +114,12 @@ npm run typecheck # tsc --noEmit, zero-execution sanity check
 # Arrange + cut + promote (writes fixture rows + one release + one pointer
 # move to your DEV deployment):
 npx ts-node run-smoke.ts
-# prints: [run-smoke] DONE. releaseId=<sha256 hex> ...
+# prints: [run-smoke] DONE. releaseId=<sha256 hex> agentTargetId=<recordId> ...
+# agentTargetId is the fixture agent's registry-assigned recordId (the
+# registry picks it, so it differs from the agent name).
 
-# Read-only dispatch-side check (needs the releaseId printed above):
-.venv-check/bin/python3 assert_dispatch_resolves.py --release-id <the releaseId printed above>
+# Read-only dispatch-side check (needs both values printed above):
+../../../.venv-check/bin/python3 assert_dispatch_resolves.py --release-id <the releaseId printed above> --agent-target-id <the agentTargetId printed above>
 # prints PASS: dispatch resolution RESOLVED to the expected release ...
 ```
 
