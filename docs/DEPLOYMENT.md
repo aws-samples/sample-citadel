@@ -557,8 +557,14 @@ again after the first deploy to production:
 the export, waits for it, and checks the objects, the SSE-KMS key, decryption
 and Object Lock retention; see [Go-live verification in the runbooks](RUNBOOKS.md#ledger-export-go-live-verification)
 for what it proves and the permissions it needs. The export
-lag alarm (`citadel-ledger-export-lag`) treats missing data as a breach, so it
-also fires when the Lambda stops running.
+lag alarm (`citadel-ledger-export-lag`) treats missing data as missing and
+notifies on `ALARM` and on `INSUFFICIENT_DATA`. On a new environment it stays in
+`INSUFFICIENT_DATA` until the first scheduled run (up to 6 hours after the
+schedule rule is created). A dev test on 2026-12-06 saw no notification in that
+initial state over its 6-minute window; see
+[citadel-ledger-export-lag](RUNBOOKS.md#citadel-ledger-export-lag). Check that
+it is `OK` after that run. `INSUFFICIENT_DATA` after it has been `OK` means the
+Lambda stopped reporting.
 
 For the two operational stores (tool-execution ledger, tool-results bucket) the
 prior design deliberately chose DESTROY as "operational, not audit". RETAIN
