@@ -5,6 +5,12 @@ Each entry below corresponds to an advisory ID (or module name) added to the
 array after a justification is written here. Review and either remediate or
 renew the justification by the listed `revisitBy` date.
 
+audit-ci rejects any key it does not know (`Unknown argument: _comment`), so the
+`.audit-ci.json` files carry no comments. Write the reasoning here instead.
+
+`frontend/.audit-ci.json` is the frontend-scoped gate (finding 9c287884): the frontend
+lockfile is audited on its own, with its own allowlist, which is empty today.
+
 ## GHSA-mh99-v99m-4gvg — brace-expansion (HIGH DoS via unbounded expansion) — RESOLVED, entry removed
 
 **Resolved (2026-08-12):** the last remaining blocker — the `aws-cdk-lib` bundled copy
@@ -177,7 +183,9 @@ Same bundled aws-cdk-lib copy. See GHSA-6j4f-fj2g-mc7p justification above.
 
 **Exposure & Risk Acceptance:** Same as GHSA-6j4f-fj2g-mc7p — build-time-only, DoS-only, minimal risk.
 
-## GHSA-gcqx-w48m-w2h4 — deepmerge (LOW prototype poisoning via mergeObject)
+## GHSA-gcqx-w48m-w2h4 — deepmerge (LOW prototype poisoning via mergeObject) — RESOLVED, entry removed
+
+**Resolved (2026-11-17):** commit 639b2065 removed the entry from both `.audit-ci.json` and `frontend/.audit-ci.json`, and audit-ci no longer reports this advisory. The text below is historical.
 
 **Added: 2026-10-28** | **revisitBy: 2027-01-28**
 
