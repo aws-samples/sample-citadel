@@ -938,6 +938,162 @@ describe("cutAgentRelease — CIT-639 registry record bound to the released agen
   });
 });
 
+describe("cutAgentRelease — CIT-662 execution spec bound to the released agent's project", () => {
+  const MISMATCH =
+    "ValidationError: exec spec belongs to a different project than the agent";
+  const UNREADABLE = "ValidationError: registry record project is not readable";
+
+  /** The agent's descriptor names `sourceProjectId` (or omits it); the
+   * exec spec (project-1) is own-org and APPROVED either way. */
+  function wireAgentProject(sourceProjectId?: unknown): void {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord(
+        {},
+        sourceProjectId === undefined ? {} : { sourceProjectId },
+      ),
+    );
+  }
+
+  async function errorFor(
+    input = baseCutInput(),
+    org = "org-1",
+  ): Promise<Error> {
+    return cutAgentRelease(input, authContextFor("architect"), org).then(
+      () => new Error("should have thrown"),
+      (e: unknown) => e as Error,
+    );
+  }
+
+  test("refuses a spec from another project of the same org and writes nothing", async () => {
+    wireAgentProject("project-2");
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(MISMATCH);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+  });
+
+  test("the refusal names neither project nor the spec", async () => {
+    wireAgentProject("project-2");
+    const err = await errorFor();
+    expect(err.message).toBe(MISMATCH);
+    expect(err.message).not.toMatch(/project-1|project-2|spec-123/);
+  });
+
+  test("accepts a spec whose project is the agent's project", async () => {
+    wireAgentProject("project-1");
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.execSpecId).toBe("spec-123");
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+  });
+
+  test.each([
+    { label: "no sourceProjectId key", value: undefined },
+    { label: "sourceProjectId null", value: null },
+    { label: "sourceProjectId empty string", value: "" },
+  ])(
+    "no-project rule: an agent with $label has no project to bind and cuts against an own-org spec",
+    async ({ value }) => {
+      wireAgentProject(value);
+      const release = await cutAgentRelease(
+        baseCutInput(),
+        authContextFor("architect"),
+        "org-1",
+      );
+      expect(release.execSpecId).toBe("spec-123");
+    },
+  );
+
+  test.each([
+    { label: "a number", value: 42 },
+    { label: "an object", value: {} },
+  ])(
+    "a sourceProjectId that is $label is refused, never read as no project",
+    async ({ value }) => {
+      wireAgentProject(value);
+      const err = await errorFor();
+      expect(err.message).toBe(UNREADABLE);
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    },
+  );
+
+  test("a foreign-org spec in another project still gets the opaque not-found error, the same text as a missing spec", async () => {
+    wireAgentProject("project-2");
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+        return { Item: approvedExecSpec() };
+      }
+      if (input.TableName === process.env.PROJECTS_TABLE) {
+        return { Item: { id: "project-1", owner: OWNER_IN_ORG_OTHER } };
+      }
+      if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE) {
+        return membershipGet(input);
+      }
+      return {};
+    });
+    const foreign = await errorFor();
+    ddbMock
+      .on(GetCommand)
+      .callsFake((input) =>
+        input.TableName === process.env.EXECUTION_SPECS_TABLE ? {} : {},
+      );
+    const missing = await errorFor();
+    expect(foreign.name).toBe("OpaqueReleaseCutNotFoundError");
+    expect(foreign.message).toBe("ValidationError: exec spec not found");
+    expect(missing.message).toBe(foreign.message);
+  });
+
+  test("a spec whose project owner's org cannot be verified is opaque, not the project error", async () => {
+    wireAgentProject("project-2");
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+        return { Item: approvedExecSpec() };
+      }
+      if (input.TableName === process.env.PROJECTS_TABLE) {
+        return { Item: { id: "project-1", owner: OWNER_UNKNOWN } };
+      }
+      return {};
+    });
+    const err = await errorFor();
+    expect(err.message).toBe("ValidationError: exec spec not found");
+  });
+
+  test("a foreign-org record that names another project is opaque, not the project error", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord(
+        {},
+        { orgId: "org-OTHER", sourceProjectId: "project-2" },
+      ),
+    );
+    const err = await errorFor();
+    expect(err.message).toBe("ValidationError: registry record not found");
+  });
+
+  test("the project check runs before the spec status check", async () => {
+    wireAgentProject("project-2");
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+        return { Item: approvedExecSpec({ status: "DRAFT" }) };
+      }
+      if (input.TableName === process.env.PROJECTS_TABLE) {
+        return { Item: { id: "project-1", owner: OWNER_IN_ORG_1 } };
+      }
+      if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE) {
+        return membershipGet(input);
+      }
+      return {};
+    });
+    const err = await errorFor();
+    expect(err.message).toBe(MISMATCH);
+  });
+});
+
 describe("cutAgentRelease — release orgId is derived from callerOrgId, not trusted from input", () => {
   test("the stored release's orgId is the caller's org even when input.orgId claims a different org", async () => {
     mockHappyPath();

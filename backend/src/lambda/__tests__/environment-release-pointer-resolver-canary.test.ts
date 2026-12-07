@@ -34,6 +34,7 @@ process.env.EVAL_RUN_CASE_RESULTS_TABLE = "citadel-eval-run-case-results-test";
 process.env.GOVERNANCE_LEDGER_TABLE = "citadel-governance-ledger-test";
 process.env.PROMOTION_POLICY_CONFIG_TABLE =
   "citadel-promotion-policy-config-test";
+process.env.EXECUTION_SPECS_TABLE = "citadel-execution-specifications-test";
 process.env.ENVIRONMENT = "test";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -67,7 +68,7 @@ function release(overrides: Partial<AgentRelease> = {}): AgentRelease {
     orgId: "org-1",
     agentTargetId: "agent-1",
     semver: "2.0.0",
-    agentConfig: { sourceId: "rec-1", content: "{}", digest: "d" },
+    agentConfig: { sourceId: "agent-1", content: "{}", digest: "d" },
     promptVersions: {},
     execSpecId: "spec-1",
     execSpecVersion: 1,
@@ -173,6 +174,10 @@ beforeEach(() => {
   ddbMock
     .on(GetCommand, { TableName: POLICY_TABLE })
     .resolves({ Item: undefined });
+  // The candidate's exec spec is in the agent's (absent) project by default.
+  ddbMock
+    .on(GetCommand, { TableName: "citadel-execution-specifications-test" })
+    .resolves({ Item: { specId: "spec-1", projectId: "project-1" } });
   // Candidate release exists by default.
   ddbMock
     .on(GetCommand, { TableName: AGENT_RELEASES_TABLE })
@@ -511,5 +516,96 @@ describe("abortCanary", () => {
         "org-1",
       ),
     ).rejects.toThrow(CanaryStateError);
+  });
+});
+
+describe("canary paths — CIT-662 binding re-checked on the candidate release", () => {
+  const SPECS_TABLE = "citadel-execution-specifications-test";
+  const RECORD_MISMATCH =
+    "ValidationError: registry record belongs to a different agent than the release";
+  const PROJECT_MISMATCH =
+    "ValidationError: exec spec belongs to a different project than the agent";
+
+  function wireCandidate(
+    agentConfig: { sourceId: string; content: string },
+    specProjectId = "project-1",
+  ): void {
+    ddbMock.on(GetCommand, { TableName: AGENT_RELEASES_TABLE }).resolves({
+      Item: release({ agentConfig: { ...agentConfig, digest: "d" } }),
+    });
+    ddbMock
+      .on(GetCommand, { TableName: SPECS_TABLE })
+      .resolves({ Item: { specId: "spec-1", projectId: specProjectId } });
+  }
+
+  const startInput = {
+    agentTargetId: "agent-1",
+    environment: "DEV" as const,
+    candidateReleaseId: "release-candidate",
+    percentBasisPoints: 1000,
+    stickiness: "conversation" as const,
+  };
+
+  test("startCanary refuses a pre-fix candidate whose record is not the agent's, with zero writes", async () => {
+    stubCurrentPointer("DEV", pointer());
+    wireCandidate({ sourceId: "agent-B", content: "{}" });
+    await expect(
+      startCanary(startInput, authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(RECORD_MISMATCH);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("startCanary refuses a candidate whose spec project differs from the agent's", async () => {
+    stubCurrentPointer("DEV", pointer());
+    wireCandidate(
+      {
+        sourceId: "agent-1",
+        content: JSON.stringify({ sourceProjectId: "project-2" }),
+      },
+      "project-1",
+    );
+    await expect(
+      startCanary(startInput, authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(PROJECT_MISMATCH);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("startCanary accepts a compliant candidate", async () => {
+    stubCurrentPointer("DEV", pointer());
+    wireCandidate({
+      sourceId: "agent-1",
+      content: JSON.stringify({ sourceProjectId: "project-1" }),
+    });
+    const result = await startCanary(
+      startInput,
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(result.transitionType).toBe("CANARY_START");
+  });
+
+  test("promoteCanary refuses a candidate that no longer satisfies the binding, with zero writes", async () => {
+    stubCurrentPointer(
+      "DEV",
+      pointer({
+        canary: {
+          candidateReleaseId: "release-candidate",
+          percentBasisPoints: 1000,
+          stickiness: "conversation",
+          salt: "s",
+          startedAt: "2026-01-01T00:00:00.000Z",
+          startedBy: "user-architect",
+        },
+      }),
+    );
+    wireCandidate({ sourceId: "agent-B", content: "{}" });
+    await expect(
+      promoteCanary(
+        { agentTargetId: "agent-1", environment: "DEV" },
+        authContextFor("architect"),
+        "org-1",
+      ),
+    ).rejects.toThrow(RECORD_MISMATCH);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
   });
 });

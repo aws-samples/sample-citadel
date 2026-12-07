@@ -1708,6 +1708,10 @@ exports.handler = async (event) => {
           // failed and the gate reported an unreadable record.
           EVAL_SUITES_TABLE: props.evalSuitesTable.tableName,
           EVAL_RUN_CASE_RESULTS_TABLE: props.evalRunCaseResultsTable.tableName,
+          // CIT-662: promotion re-checks the release's binding, which reads
+          // the project of the exec spec the release pins (GetItem-only
+          // grant below).
+          EXECUTION_SPECS_TABLE: props.executionSpecificationsTable.tableName,
           // Governance-mode and grandfathering reads (utils/is-grandfathered.ts)
           // and utils/emf.ts take the environment from here.
           ENVIRONMENT: props.environment,
@@ -1751,6 +1755,17 @@ exports.handler = async (event) => {
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:GetItem"],
         resources: [props.evalRunsTable.tableArn],
+      }),
+    );
+
+    // CIT-662: assertReleaseBindingHolds reads the pinned exec spec's
+    // projectId (a single GetItem by primary key). GetItem-only, same
+    // narrow-statement convention as the grants above.
+    environmentReleasePointerResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.executionSpecificationsTable.tableArn],
       }),
     );
 

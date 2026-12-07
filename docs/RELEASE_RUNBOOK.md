@@ -54,6 +54,21 @@ organisation refusals and names no id. A name-keyed target (an
 `agentTargetId` that is an agent name, not a registry `recordId`) cannot be
 cut until it is keyed by `recordId`.
 
+The execution spec named by `execSpecId` must belong to the agent's project
+when the agent has one: the spec's `projectId` must equal `sourceProjectId` in
+the agent's descriptor (CIT-662). An agent whose descriptor names no project
+is not bound to one. An agent fabricated through intake carries the intake
+session id as `sourceProjectId`. When that session is linked to a project with
+a different id, a cut against that project's spec is refused; mapping the
+session to its linked project is an open follow-up. An agent fabricated by the
+Supervisor inside an orchestration carries the orchestration id, a new uuid
+that names no project, so every cut of it is refused; the same follow-up covers
+it. The refusal comes after the
+organisation refusals and names no id. Promotion, `startCanary` and `promoteCanary` run the same record
+and project checks again on the release they make live, so a release cut
+before these rules existed cannot be promoted unless it satisfies them. See
+[AGENT_RECORDS.md](AGENT_RECORDS.md#release-cuts-and-promotion-cit-639-cit-662).
+
 ## 4. Promotion ladder (G1 — adjacency)
 
 Promotion is **strictly adjacent**: DEV → STAGING → PROD, one hop at a

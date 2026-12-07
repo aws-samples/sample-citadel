@@ -32,6 +32,7 @@ process.env.EVAL_RUN_CASE_RESULTS_TABLE = "citadel-eval-run-case-results-test";
 process.env.GOVERNANCE_LEDGER_TABLE = "citadel-governance-ledger-test";
 process.env.PROMOTION_POLICY_CONFIG_TABLE =
   "citadel-promotion-policy-config-test";
+process.env.EXECUTION_SPECS_TABLE = "citadel-execution-specifications-test";
 process.env.ENVIRONMENT = "test";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
@@ -80,7 +81,7 @@ function release(overrides: Partial<AgentRelease> = {}): AgentRelease {
     orgId: "org-1",
     agentTargetId: "agent-1",
     semver: "1.0.0",
-    agentConfig: { sourceId: "rec-1", content: "{}", digest: "d" },
+    agentConfig: { sourceId: "agent-1", content: "{}", digest: "d" },
     promptVersions: {},
     execSpecId: "spec-1",
     execSpecVersion: 1,
@@ -196,6 +197,11 @@ beforeEach(() => {
   ddbMock
     .on(GetCommand, { TableName: "citadel-promotion-policy-config-test" })
     .resolves({ Item: undefined });
+  // The release's exec spec resolves by default (CIT-662 re-check at
+  // promotion); the default release names no project, so any project agrees.
+  ddbMock
+    .on(GetCommand, { TableName: "citadel-execution-specifications-test" })
+    .resolves({ Item: { specId: "spec-1", projectId: "project-1" } });
 });
 
 /** Convenience: stub the evidence resolver to return a fixed
@@ -857,6 +863,157 @@ describe("promoteEnvironmentReleasePointer — release existence + org validatio
     expect(result.releaseId).toBe("release-1");
     expect(result.previousReleaseId).toBeNull();
     expect(result.version).toBe(1);
+  });
+});
+
+describe("promoteEnvironmentReleasePointer — CIT-662 binding re-checked at promotion", () => {
+  const architect = authContextFor("architect");
+  const SPECS_TABLE = "citadel-execution-specifications-test";
+  const RECORD_MISMATCH =
+    "ValidationError: registry record belongs to a different agent than the release";
+  const PROJECT_MISMATCH =
+    "ValidationError: exec spec belongs to a different project than the agent";
+
+  function wire(opts: {
+    release: Partial<AgentRelease>;
+    specProjectId?: string | null;
+  }): void {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-agent-releases-test" })
+      .resolves({ Item: release({ orgId: "org-1", ...opts.release }) });
+    ddbMock.on(GetCommand, { TableName: SPECS_TABLE }).resolves(
+      opts.specProjectId === null
+        ? { Item: undefined }
+        : {
+            Item: {
+              specId: "spec-1",
+              projectId: opts.specProjectId ?? "project-1",
+            },
+          },
+    );
+    stubNoPointers();
+    stubLadderSatisfied();
+    ddbMock.on(TransactWriteCommand).resolves({});
+  }
+
+  function promote() {
+    return promoteEnvironmentReleasePointer(
+      { agentTargetId: "agent-1", environment: "DEV", releaseId: "release-1" },
+      architect,
+      "org-1",
+    );
+  }
+
+  test("refuses a pre-fix release whose registry record is not the released agent's, with zero writes", async () => {
+    wire({
+      release: {
+        agentConfig: { sourceId: "agent-B", content: "{}", digest: "d" },
+      },
+    });
+    await expect(promote()).rejects.toThrow(RECORD_MISMATCH);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("the record refusal names neither agent id", async () => {
+    wire({
+      release: {
+        agentConfig: { sourceId: "agent-B", content: "{}", digest: "d" },
+      },
+    });
+    const err = await promote().then(
+      () => new Error("should have thrown"),
+      (e: unknown) => e as Error,
+    );
+    expect(err.message).toBe(RECORD_MISMATCH);
+  });
+
+  test("refuses a release whose spec project differs from the agent's project, with zero writes", async () => {
+    wire({
+      release: {
+        agentConfig: {
+          sourceId: "agent-1",
+          content: JSON.stringify({
+            orgId: "org-1",
+            sourceProjectId: "project-2",
+          }),
+          digest: "d",
+        },
+      },
+      specProjectId: "project-1",
+    });
+    await expect(promote()).rejects.toThrow(PROJECT_MISMATCH);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("promotes a compliant release (record is the agent's, projects agree)", async () => {
+    wire({
+      release: {
+        agentConfig: {
+          sourceId: "agent-1",
+          content: JSON.stringify({
+            orgId: "org-1",
+            sourceProjectId: "project-1",
+          }),
+          digest: "d",
+        },
+      },
+      specProjectId: "project-1",
+    });
+    const moved = await promote();
+    expect(moved.releaseId).toBe("release-1");
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(1);
+  });
+
+  test("no-project rule: a release whose agent names no project promotes against an own-org spec", async () => {
+    wire({
+      release: {
+        agentConfig: {
+          sourceId: "agent-1",
+          content: JSON.stringify({ orgId: "org-1" }),
+          digest: "d",
+        },
+      },
+      specProjectId: "project-1",
+    });
+    const moved = await promote();
+    expect(moved.releaseId).toBe("release-1");
+  });
+
+  test("refuses when the release's exec spec can no longer be read, with zero writes", async () => {
+    wire({
+      release: {
+        agentConfig: { sourceId: "agent-1", content: "{}", digest: "d" },
+      },
+      specProjectId: null,
+    });
+    await expect(promote()).rejects.toThrow(
+      "ValidationError: exec spec not found",
+    );
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("refuses when the snapshotted agent config is not readable JSON", async () => {
+    wire({
+      release: {
+        agentConfig: { sourceId: "agent-1", content: "not json", digest: "d" },
+      },
+    });
+    await expect(promote()).rejects.toThrow(/ValidationError/);
+    expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+
+  test("the binding is refused before any gate evidence is read", async () => {
+    const evidence = jest.spyOn(
+      releaseGateEvidence,
+      "resolveReleaseGateEvidence",
+    );
+    wire({
+      release: {
+        agentConfig: { sourceId: "agent-B", content: "{}", digest: "d" },
+      },
+    });
+    await expect(promote()).rejects.toThrow(RECORD_MISMATCH);
+    expect(evidence).not.toHaveBeenCalled();
   });
 });
 
