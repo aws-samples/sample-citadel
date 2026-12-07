@@ -506,6 +506,13 @@ describe("agent-config-resolver", () => {
       }),
     });
 
+    // The dispatch filters records by the caller's organisation (CIT-666),
+    // so the caller carries the organisation the GSI rows below are stamped with.
+    const makeActivateEvent = (projectId: string) => ({
+      ...makeEvent("activateProjectAgents", { projectId }),
+      identity: { claims: { "custom:organization": "org-a" } },
+    });
+
     /** Build a GSI cache row for a given registry record. */
     const gsiRow = (
       recordId: string,
@@ -536,9 +543,7 @@ describe("agent-config-resolver", () => {
         );
       mockSubmitForApproval.mockResolvedValue({});
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       // MUST NOT call listResourcesChecked
       expect(mockListResourcesChecked).not.toHaveBeenCalled();
@@ -570,9 +575,7 @@ describe("agent-config-resolver", () => {
         .mockRejectedValueOnce(new Error("boom"))
         .mockResolvedValueOnce({});
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       expect(result.activated).toEqual(["Agent Two"]);
       expect(result.failed).toEqual(["Agent One"]);
@@ -583,9 +586,9 @@ describe("agent-config-resolver", () => {
       // GSI returns empty for proj-1
       dynamoMock.on(QueryCommand).resolves({ Items: [] });
 
-      await expect(
-        handler(makeEvent("activateProjectAgents", { projectId: "proj-1" })),
-      ).rejects.toThrow("ValidationError: No agents found for project proj-1");
+      await expect(handler(makeActivateEvent("proj-1"))).rejects.toThrow(
+        "ValidationError: No agents found for project proj-1",
+      );
 
       expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
     });
@@ -595,9 +598,9 @@ describe("agent-config-resolver", () => {
       // returns whatever the GSI has. This test verifies the zero-records error.
       dynamoMock.on(QueryCommand).resolves({ Items: [] });
 
-      await expect(
-        handler(makeEvent("activateProjectAgents", { projectId: "proj-1" })),
-      ).rejects.toThrow("ValidationError: No agents found for project proj-1");
+      await expect(handler(makeActivateEvent("proj-1"))).rejects.toThrow(
+        "ValidationError: No agents found for project proj-1",
+      );
 
       expect(mockSubmitForApproval).not.toHaveBeenCalled();
     });
@@ -615,9 +618,7 @@ describe("agent-config-resolver", () => {
       });
       mockSubmitForApproval.mockRejectedValueOnce(throttleErr);
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       expect(result.failed).toEqual(["Agent One"]);
       expect(result.failureDetails).toEqual([
@@ -641,9 +642,7 @@ describe("agent-config-resolver", () => {
         status: "PENDING_APPROVAL",
       });
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       expect(result.submitted).toBeDefined();
       expect(result.submitted).toContain("Agent One");
@@ -663,9 +662,7 @@ describe("agent-config-resolver", () => {
         status: "APPROVED",
       });
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       expect(result.activated).toContain("Agent One");
       expect(result.submitted ?? []).not.toContain("Agent One");
@@ -697,9 +694,7 @@ describe("agent-config-resolver", () => {
           status: "PENDING_APPROVAL",
         });
 
-      const result = await handler(
-        makeEvent("activateProjectAgents", { projectId: "proj-1" }),
-      );
+      const result = await handler(makeActivateEvent("proj-1"));
 
       expect(result.activated).toContain("Auto Agent");
       expect(result.submitted).toContain("Manual Agent");

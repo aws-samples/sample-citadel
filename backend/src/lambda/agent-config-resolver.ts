@@ -28,6 +28,7 @@ import {
   isAdminFromEvent,
   hasRoleFromEvent,
   assertRowOrg,
+  requireCallerOrg,
 } from "../utils/auth-event";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
@@ -465,7 +466,14 @@ export const handler = async (
       case "activateProjectAgents": {
         const projectId = event.arguments.projectId as string;
         await assertProjectOrgAccess(projectId, event);
-        return await activateProjectAgents(projectId);
+        // Filter the project's agent records by the caller's organisation, so
+        // a legacy row with no orgId or another organisation's linked row is
+        // neither submitted nor named (CIT-666). A platform admin is not
+        // filtered. A non-admin with no organisation claim is refused.
+        const callerOrg = isAdminFromEvent(event)
+          ? undefined
+          : await requireCallerOrg(event, "AgentConfigResolver");
+        return await activateProjectAgents(projectId, callerOrg);
       }
 
       default:

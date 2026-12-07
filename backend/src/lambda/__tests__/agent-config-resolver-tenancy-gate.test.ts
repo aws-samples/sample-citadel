@@ -38,8 +38,14 @@ import {
 
 // ── DDB mock for the GSI query path used by findProjectAgentRecords ───────
 import { DynamoDBDocumentClient, QueryCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  CloudWatchClient,
+  PutMetricDataCommand,
+} from "@aws-sdk/client-cloudwatch";
 import { mockClient } from "aws-sdk-client-mock";
 const dynamoMock = mockClient(DynamoDBDocumentClient);
+// requireCallerOrg emits an OrgUnresolved metric; keep it off the real account.
+const cwMock = mockClient(CloudWatchClient);
 
 // ── Mock RegistryService ────────────────────────────────────────────────
 const mockGetResource = jest.fn();
@@ -244,6 +250,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
     _resetRegistryService();
     jest.clearAllMocks();
     dynamoMock.reset();
+    cwMock.reset();
     // Default: GSI query returns empty (tests that need records override this)
     dynamoMock.on(QueryCommand).resolves({ Items: [] });
   });
@@ -636,7 +643,200 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
           ),
         ),
       ).rejects.toThrow();
-      expect(mockListResourcesChecked).not.toHaveBeenCalled();
+      expect(dynamoMock.commandCalls(QueryCommand)).toHaveLength(0);
+      expect(mockGetResource).not.toHaveBeenCalled();
+      expect(mockSubmitForApproval).not.toHaveBeenCalled();
+    });
+
+    const draftRecord = (id: string, name: string, orgId?: string) => ({
+      recordId: id,
+      name,
+      status: "DRAFT",
+      customDescriptorContent: JSON.stringify({
+        categories: [],
+        state: "inactive",
+        manifest: {},
+        ...(orgId === undefined ? {} : { orgId }),
+      }),
+    });
+
+    test("non-admin: only the caller's organisation's and shared records are submitted or named (mixed-organisation rows)", async () => {
+      mockAssertProjectOrgAccess.mockResolvedValue(undefined);
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [
+          {
+            agentId: "c-a",
+            registryRecordId: "r-a",
+            sourceProjectId: "proj-1",
+            orgId: "test-org-a",
+          },
+          {
+            agentId: "c-b",
+            registryRecordId: "r-b",
+            sourceProjectId: "proj-1",
+            orgId: "test-org-b",
+          },
+          {
+            agentId: "c-none",
+            registryRecordId: "r-none",
+            sourceProjectId: "proj-1",
+          },
+          {
+            agentId: "c-all",
+            registryRecordId: "r-all",
+            sourceProjectId: "proj-1",
+            orgId: "All Organizations",
+          },
+        ],
+      });
+      const byId: Record<string, unknown> = {
+        "r-a": draftRecord("r-a", "Org A Agent", "test-org-a"),
+        "r-b": draftRecord("r-b", "Org B Agent", "test-org-b"),
+        "r-none": draftRecord("r-none", "Unowned Agent"),
+        "r-all": {
+          ...draftRecord("r-all", "Shared Agent", "All Organizations"),
+          status: "APPROVED",
+        },
+      };
+      mockGetResource.mockImplementation(
+        async (_k: string, id: string) => byId[id],
+      );
+      mockSubmitForApproval.mockResolvedValue(undefined);
+
+      const result = await handler(
+        makeEvent(
+          "activateProjectAgents",
+          { projectId: "proj-1" },
+          { claims: { "custom:organization": "test-org-a" } },
+        ),
+      );
+
+      expect(mockGetResource.mock.calls.map((c) => c[1]).sort()).toEqual([
+        "r-a",
+        "r-all",
+      ]);
+      expect(mockSubmitForApproval.mock.calls).toEqual([["r-a"]]);
+      expect(JSON.stringify(result)).not.toContain("Org B Agent");
+      expect(JSON.stringify(result)).not.toContain("Unowned Agent");
+      expect(result.alreadyActive).toEqual(["Shared Agent"]);
+    });
+
+    test("non-admin with no organisation claim is refused before any lookup or submission", async () => {
+      mockAssertProjectOrgAccess.mockResolvedValue(undefined);
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [
+          {
+            agentId: "c-1",
+            registryRecordId: "r-1",
+            sourceProjectId: "proj-1",
+          },
+        ],
+      });
+      mockGetResource.mockResolvedValue(draftRecord("r-1", "Legacy Agent"));
+
+      await expect(
+        handler(
+          makeEvent(
+            "activateProjectAgents",
+            { projectId: "proj-1" },
+            { claims: {} },
+          ),
+        ),
+      ).rejects.toThrow(
+        "Organisation could not be determined for this account",
+      );
+      expect(dynamoMock.commandCalls(QueryCommand)).toHaveLength(0);
+      expect(mockGetResource).not.toHaveBeenCalled();
+      expect(mockSubmitForApproval).not.toHaveBeenCalled();
+      const metrics = cwMock.commandCalls(PutMetricDataCommand);
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].args[0].input.MetricData?.[0]?.Dimensions).toEqual([
+        { Name: "resolver", Value: "AgentConfigResolver" },
+      ]);
+    });
+
+    test("non-admin whose project rows are all filtered out gets 'No agents found' and nothing is fetched or submitted", async () => {
+      mockAssertProjectOrgAccess.mockResolvedValue(undefined);
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [
+          {
+            agentId: "c-none",
+            registryRecordId: "r-none",
+            sourceProjectId: "proj-1",
+          },
+          {
+            agentId: "c-b",
+            registryRecordId: "r-b",
+            sourceProjectId: "proj-1",
+            orgId: "test-org-b",
+          },
+        ],
+      });
+
+      await expect(
+        handler(
+          makeEvent(
+            "activateProjectAgents",
+            { projectId: "proj-1" },
+            { claims: { "custom:organization": "test-org-a" } },
+          ),
+        ),
+      ).rejects.toThrow("ValidationError: No agents found for project proj-1");
+      expect(mockGetResource).not.toHaveBeenCalled();
+      expect(mockSubmitForApproval).not.toHaveBeenCalled();
+    });
+
+    test("PINNING: a platform admin is not organisation-filtered (sees every record under the project, even with no claim org match)", async () => {
+      mockAssertProjectOrgAccess.mockResolvedValue(undefined);
+      dynamoMock.on(QueryCommand).resolves({
+        Items: [
+          {
+            agentId: "c-a",
+            registryRecordId: "r-a",
+            sourceProjectId: "proj-1",
+            orgId: "test-org-a",
+          },
+          {
+            agentId: "c-b",
+            registryRecordId: "r-b",
+            sourceProjectId: "proj-1",
+            orgId: "test-org-b",
+          },
+          {
+            agentId: "c-none",
+            registryRecordId: "r-none",
+            sourceProjectId: "proj-1",
+          },
+        ],
+      });
+      const byId: Record<string, unknown> = {
+        "r-a": draftRecord("r-a", "Org A Agent", "test-org-a"),
+        "r-b": draftRecord("r-b", "Org B Agent", "test-org-b"),
+        "r-none": draftRecord("r-none", "Unowned Agent"),
+      };
+      mockGetResource.mockImplementation(
+        async (_k: string, id: string) => byId[id],
+      );
+      mockSubmitForApproval.mockResolvedValue(undefined);
+
+      await handler(
+        makeEvent(
+          "activateProjectAgents",
+          { projectId: "proj-1" },
+          {
+            claims: {
+              "custom:organization": "admin-home-org",
+              "cognito:groups": ["admin"],
+            },
+          },
+        ),
+      );
+
+      expect(mockSubmitForApproval.mock.calls.map((c) => c[0]).sort()).toEqual([
+        "r-a",
+        "r-b",
+        "r-none",
+      ]);
     });
 
     test("PINNING: activateProjectAgents(projectId) itself remains callable with NO event (intake-orchestration-resolver.ts's internal call site)", async () => {
@@ -671,9 +871,10 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       // One already-active agent; the internal core returns without error.
       expect(result.alreadyActive).toEqual(["Agent One"]);
       expect(result.failed).toEqual([]);
-      // The internal core must never require assertProjectOrgAccess itself —
-      // only the dispatch wrapper does. No event was passed here, and no org
-      // gate was invoked, exactly like the pre-fix behaviour intake relies on.
+      // The core takes no event and never calls assertProjectOrgAccess; only
+      // the dispatch wrapper does, and it passes the caller's organisation.
+      // Omitting the organisation here skips the row filter (see the
+      // dispatch tests above); intake passes its own organisation.
       expect(mockAssertProjectOrgAccess).not.toHaveBeenCalled();
     });
   });
