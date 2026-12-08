@@ -106,7 +106,7 @@ def _make_state(enforcement_mode="shadow", effective_at=None):
 
 
 _AGENTS_CONFIG = {"agents": [{"name": "agent-a", "domain": "billing", "registryStatus": "APPROVED"}]}
-_ORCH = {"orchestrationId": "orch-123"}
+_ORCH = {"orchestrationId": "orch-123", "orgId": "org-a"}
 
 
 def _common_patches(mode, finding, resolve_return):
@@ -264,13 +264,10 @@ class TestStrictReleaseGate:
     def test_no_pointer_and_not_grandfathered_refuses(self, monkeypatch):
         monkeypatch.setattr(supervisor_mod, "_GOVERNANCE_AVAILABLE", True)
         monkeypatch.setenv("RELEASE_DISPATCH_ENVIRONMENT", "PROD")
-        # effective_at set (cutoff has been flipped) + no per-agent
-        # created_at signal available -> is_grandfathered_pure(None,
-        # effective_at) is actually True (conservative bypass on missing
-        # created_at) per the ported rule. To exercise the "refuses"
-        # branch we must simulate a resolvable created_at signal that is
-        # AFTER the cutoff, which the gate reads via
-        # _resolve_agent_created_at (patched here).
+        # effective_at set (cutoff has been flipped) and the agent was
+        # created AFTER it, which the gate reads via _resolve_agent_created_at
+        # (patched here; test_release_gate_record_id_and_org.py drives the
+        # real reader from the stored agent row).
         finding = _make_finding(ArbitrationDecision.PERMIT)
         resolve_return = ReleaseResolution(status=ReleaseResolutionStatus.NO_POINTER)
 
@@ -291,10 +288,8 @@ class TestStrictReleaseGate:
         assert result["reason"] == "no_release_resolvable"
 
     def test_no_pointer_and_grandfathered_proceeds(self, monkeypatch):
-        """No created_at signal available (the honest default for this
-        codebase today — see release_resolution.py's module docstring) ->
-        is_grandfathered_pure(None, effective_at) is True -> proceeds even
-        in strict mode with no release resolvable."""
+        """The agent's stored createdAt predates the cutoff -> grandfathered ->
+        proceeds even in strict mode with no release resolvable."""
         monkeypatch.setattr(supervisor_mod, "_GOVERNANCE_AVAILABLE", True)
         monkeypatch.setenv("RELEASE_DISPATCH_ENVIRONMENT", "PROD")
         finding = _make_finding(ArbitrationDecision.PERMIT)
@@ -302,7 +297,9 @@ class TestStrictReleaseGate:
 
         patches = _common_patches("strict", finding, resolve_return)
         with patches[0] as mock_load, patches[1] as MockEngine, patches[2], patches[3], \
-             patches[4] as mock_dispatch:
+             patches[4] as mock_dispatch, \
+             patch.object(supervisor_mod, "_resolve_agent_created_at",
+                          return_value="2026-01-01T00:00:00Z"):
             mock_load.return_value = _make_state("strict", effective_at="2026-05-15T00:00:00Z")
             MockEngine.return_value.evaluate.return_value = finding
 

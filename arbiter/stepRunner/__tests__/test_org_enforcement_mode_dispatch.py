@@ -98,22 +98,19 @@ class TestApprovalGate:
 
 
 class TestReleaseGate:
-    def test_org_tightened_to_strict_refuses_when_the_release_org_is_unconfigured(self):
+    def test_strict_refuses_when_the_execution_has_no_org_to_read_pointers_for(self):
         import executor
-        loader = _org_aware_loader()
+        loader = _org_aware_loader(deployment='strict')
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
 
         with patch.object(executor, 'load_governance_state', loader), \
              patch.object(executor, 'resolve_release') as resolve, \
              patch.object(executor, '_emit_release_dispatch_metric') as metric:
-            refused, reason = executor._check_release_gate(
-                'agent-A', 'wf-1', 'exec-1', org_id='acme',
-            )
+            refused, reason = executor._check_release_gate('agent-A', 'wf-1', 'exec-1')
 
         assert (refused, reason) == (True, 'release_org_unconfigured')
         assert metric.call_args.kwargs['mode'] == 'strict'
         resolve.assert_not_called()
-        loader.assert_called_once_with(org_id='acme')
 
     def test_unresolved_org_uses_the_deployment_mode(self):
         import executor
@@ -129,7 +126,7 @@ class TestReleaseGate:
         assert metric.call_args.kwargs['mode'] == 'shadow'
         loader.assert_called_once_with()
 
-    def test_the_pointer_lookup_still_uses_the_default_release_org(self):
+    def test_the_pointer_lookup_uses_the_execution_org_not_the_default_release_org(self):
         import executor
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
         os.environ['RELEASE_DEFAULT_ORG_ID'] = 'Default'
@@ -143,7 +140,7 @@ class TestReleaseGate:
             except Exception:  # noqa: BLE001 - only the lookup arguments matter here
                 pass
 
-        assert resolve.call_args.kwargs['org_id'] == 'Default'
+        assert resolve.call_args.kwargs['org_id'] == 'acme'
 
 
 class TestInvokeNodeThreadsTheOrg:
