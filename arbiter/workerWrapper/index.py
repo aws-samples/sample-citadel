@@ -1822,8 +1822,8 @@ def _governance_snapshot_sha256(path: str | None) -> str | None:
 def _governance_verdict_table(path: str | None):
     """The parent's constitution verdict table for this snapshot, or None.
 
-    Shadow evidence only (CIT-664): any failure yields None and the drain
-    compares nothing.
+    The drain writes the constitution findings from it (CIT-664). Any failure
+    yields None, and the drain then writes only the rows that need no table.
     """
     if not path:
         return None
@@ -1834,6 +1834,25 @@ def _governance_verdict_table(path: str | None):
         print(json.dumps({
             'level': 'WARN', 'component': 'WorkerWrapper',
             'action': 'governance_verdict_table_unavailable',
+        }))
+        return None
+
+
+def _governance_constitution_mode(path: str | None) -> str | None:
+    """The enforcement mode the parent loaded for this snapshot, or None.
+
+    The child follows it when the table cannot be trusted (CIT-664); None
+    leaves it unset and the child treats that as strict.
+    """
+    if not path:
+        return None
+    try:
+        from constitution_gate import snapshot_enforcement_mode
+        return snapshot_enforcement_mode(path)
+    except Exception:  # noqa: BLE001 — an unset mode means strict
+        print(json.dumps({
+            'level': 'WARN', 'component': 'WorkerWrapper',
+            'action': 'governance_constitution_mode_unavailable',
         }))
         return None
 
@@ -3171,6 +3190,9 @@ def _process_workflow_node(event, message_attributes=None):
                     governance_snapshot_path=governance_snapshot_path,
                     governance_findings_outbox_path=governance_outbox_path,
                     governance_snapshot_sha256=_governance_snapshot_sha256(
+                        governance_snapshot_path,
+                    ),
+                    constitution_mode=_governance_constitution_mode(
                         governance_snapshot_path,
                     ),
                     # Tool-call idempotency (PR1) context. orgId is resolved

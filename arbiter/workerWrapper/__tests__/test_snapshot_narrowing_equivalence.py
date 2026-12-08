@@ -192,6 +192,7 @@ def _snapshot(scenario, directory):
         execution_lookup_fn=lambda _e: scenario['execution'],
         load_policies_fn=lambda _o: scenario['policies'],
         node_id=scenario['node'], directory=directory,
+        declared_tools=_TOOLS, run_id='run-1', trace_id_fn=lambda: 'trace-1',
     )
     assert path is not None
     return path
@@ -242,7 +243,9 @@ def _constitution_view(gate, scenario):
     tool = scenario['call'][0]
     context = gate.build_context(tool)
     verdict = gate.evaluate(tool, 'tu-1', scenario['call'][1])
-    return context, (verdict.refuse, verdict.reason.split(':')[0], verdict.would_block)
+    # The child decides from the parent's table and holds no reason text, so
+    # the decision is what both sides share.
+    return context, (verdict.refuse, verdict.decision, verdict.would_block)
 
 
 @_SETTINGS
@@ -269,9 +272,10 @@ def test_constitution_gate_decides_the_same_on_the_narrowed_file(scenario):
         mp.setenv('CITADEL_RUN_ID', 'run-1')
         mp.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
         mp.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
+        mp.setenv('CITADEL_GOVERNANCE_FINDINGS_OUTBOX', os.path.join(directory, 'outbox.jsonl'))
+        open(os.path.join(directory, 'outbox.jsonl'), 'w').close()
         try:
             child = build_constitution_gate_from_env(scenario['agent'])
-            child._write_finding_fn = MagicMock()
             child._trace_id_fn = lambda: 'trace-1'
             actual = _constitution_view(child, scenario)
         finally:
