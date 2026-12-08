@@ -25,6 +25,9 @@ import {
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 
+// The real PolicyManager reads the STS client's region. CI has no AWS profile
+// to supply one, so without this the vend fails with "Region is missing".
+process.env.AWS_REGION = "us-east-1";
 process.env.AGENT_CONFIG_TABLE = "agent-config-table";
 process.env.DATASTORES_TABLE = "datastores-table";
 process.env.INTEGRATIONS_TABLE = "integrations-table";
