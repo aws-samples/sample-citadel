@@ -35,6 +35,8 @@ const mockExtractOrg =
   jest.fn<(...args: unknown[]) => Promise<string | null>>();
 const mockRequireCallerOrg = jest.fn<(...args: unknown[]) => Promise<string>>();
 jest.mock("../../utils/auth-event", () => ({
+  // Real role readers: the action role rules (CIT-720) read the groups claim.
+  ...jest.requireActual<Record<string, unknown>>("../../utils/auth-event"),
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrg(...args),
   requireCallerOrg: (...args: unknown[]) => mockRequireCallerOrg(...args),
   OrgUnresolvedError: class OrgUnresolvedError extends Error {
@@ -81,7 +83,14 @@ function makeEvent(
   }
   return {
     arguments: args,
-    identity: { claims: { sub: "user-1", "custom:organization": org ?? "" } },
+    identity: {
+      sub: "user-1",
+      claims: {
+        sub: "user-1",
+        "cognito:groups": ["architect"],
+        "custom:organization": org ?? "",
+      },
+    },
     info: { fieldName: "recordIntakeConsent" },
   } as unknown as AppSyncResolverEvent<Record<string, unknown>>;
 }

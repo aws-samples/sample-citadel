@@ -243,7 +243,7 @@ export async function getAgentDesignAssessment(
   );
   const row = (res.Item as AgentDesignAssessment | undefined) ?? null;
   if (row && event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "read");
   }
   return row;
 }

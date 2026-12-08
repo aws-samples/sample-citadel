@@ -91,6 +91,7 @@ import {
   extractOrgFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { publishAppStatusEvent as publishAppStatusSubscription } from "../utils/appsync-publish";
 import {
   RegistryService,
@@ -1764,6 +1765,12 @@ async function getApp(
       return null;
     }
   }
+  auditCrossOrg(
+    event,
+    "registry-agent-record-resolver#getApp",
+    "read",
+    projected.orgId,
+  );
 
   // Merge publish-time fields from the AppsTable (DDB is authoritative for
   // status, endpointUrl, apiId after publishApp runs).
@@ -1839,10 +1846,15 @@ async function listApps(
   // Registry. The GSI carries a complete projection so no Registry call is
   // needed for the list view. The Registry remains the source of truth; the
   // reconciler (Step 4) catches drift between the two.
-  if (isAllOrgsRequest) {
-    return await scanAllAppsViaMeta();
-  }
-  return await queryAppsViaOrgIndex(effectiveOrgId);
+  const listed = isAllOrgsRequest
+    ? await scanAllAppsViaMeta()
+    : await queryAppsViaOrgIndex(effectiveOrgId);
+  auditCrossOrg(event, "registry-agent-record-resolver#listApps", "read", () =>
+    isAllOrgsRequest
+      ? listed.items.map((i) => (i as { orgId?: unknown }).orgId)
+      : effectiveOrgId,
+  );
+  return listed;
 }
 
 /**
@@ -3797,6 +3809,13 @@ async function callerMeetsManifestRole(
   requiredRole: "viewer" | "editor" | "owner",
 ): Promise<boolean> {
   if (isAdminFromEvent(event)) {
+    // A viewer-role check guards a read; editor and owner guard a write.
+    auditCrossOrg(
+      event,
+      "registry-agent-record-resolver#callerMeetsManifestRole",
+      requiredRole === "viewer" ? "read" : "write",
+      () => readManifest(record).orgId,
+    );
     return true;
   }
 

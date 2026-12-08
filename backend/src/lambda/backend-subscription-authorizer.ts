@@ -2,6 +2,7 @@ import { AppSyncResolverEvent } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { assertRowOrg, isAdminFromEvent } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { checkLiveAuthority } from "../utils/live-authz-read";
 
 /**
@@ -44,6 +45,28 @@ interface SubscriptionArgs {
 }
 
 type SubscriptionAuthEvent = AppSyncResolverEvent<SubscriptionArgs>;
+
+/**
+ * Platform-admin audit (CIT-657). An admin skips the row lookup below, so the
+ * organisation of the row they subscribe to is not known there: read the row
+ * for the audit only. Never changes the decision and never throws.
+ */
+async function auditAdminSubscription(
+  event: SubscriptionAuthEvent,
+  site: string,
+  tableName: string | undefined,
+  key: Record<string, string>,
+): Promise<void> {
+  if (!tableName) return;
+  try {
+    const result = await docClient.send(
+      new GetCommand({ TableName: tableName, Key: key }),
+    );
+    auditCrossOrg(event, site, "read", result.Item?.orgId);
+  } catch (err) {
+    console.error("subscription admin audit: row lookup failed", err);
+  }
+}
 
 async function authorizeWorkflowProgress(
   event: SubscriptionAuthEvent,
@@ -89,6 +112,13 @@ async function authorizeWorkflowProgress(
       });
       throw new BackendSubscriptionError();
     }
+  } else {
+    await auditAdminSubscription(
+      event,
+      "backend-subscription-authorizer#authorizeWorkflowProgress",
+      process.env.EXECUTIONS_TABLE,
+      { executionId },
+    );
   }
 
   const liveDecision = await checkLiveAuthority(event);
@@ -144,6 +174,13 @@ async function authorizeAppStatusChange(
       console.warn("onAppStatusChange subscription refused", { appId });
       throw new BackendSubscriptionError();
     }
+  } else {
+    await auditAdminSubscription(
+      event,
+      "backend-subscription-authorizer#authorizeAppStatusChange",
+      process.env.APPS_TABLE,
+      { appId },
+    );
   }
 
   const liveDecision = await checkLiveAuthority(event);

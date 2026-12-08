@@ -17,6 +17,10 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
 import { projectAccessAllowed } from "./project-access-policy";
+import {
+  auditCrossOrg,
+  type PlatformAdminAccess,
+} from "./platform-admin-audit";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -52,11 +56,16 @@ export class ProjectAccessDeniedError extends Error {
  * Throws {@link ProjectAccessDeniedError} on denial. Callers MUST call this
  * BEFORE constructing any S3 key, presigning any URL, reading conversation
  * history, or dispatching any agent message.
+ *
+ * `access` says what the caller does with the project, for the platform-admin
+ * audit (CIT-657): an admin on another organisation's project is reported, as
+ * a write unless the caller says it only reads. PR 5 makes it required.
  */
 export async function assertProjectAccess(
   projectId: string,
   userId: string,
   event: unknown,
+  access: PlatformAdminAccess = "write",
 ): Promise<void> {
   if (!projectId) {
     throw new ProjectAccessDeniedError("Access denied");
@@ -92,6 +101,12 @@ export async function assertProjectAccess(
 
   // Admin bypass: cross-org access to EXISTING projects is permitted.
   if (isAdminFromEvent(event)) {
+    auditCrossOrg(
+      event,
+      "project-access#assertProjectAccess",
+      access,
+      project.organization,
+    );
     return;
   }
 

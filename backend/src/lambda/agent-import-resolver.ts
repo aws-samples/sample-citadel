@@ -47,6 +47,7 @@ import {
   isAdminFromEvent,
   hasRoleFromEvent,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { probeReachability } from "../utils/reachability-probe";
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventTypes } from "../utils/events";
@@ -1878,6 +1879,12 @@ export async function attestAgentImport(
       throw new Error(`Agent not found: ${agentId}`);
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-import-resolver#attestAgentImport",
+    "write",
+    meta.orgId,
+  );
 
   // 5. Only imported agents carry a governanceAttestation block. Absent ⇒ this
   //    is not an imported record, so there is nothing to attest.
@@ -2003,6 +2010,12 @@ export async function probeImportReachability(
       throw new Error(`Agent not found: ${importId}`);
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-import-resolver#probeImportReachability",
+    "write",
+    meta.orgId,
+  );
 
   // 4. Probe the resolved endpoint. probeReachability NEVER throws: a network
   //    error/timeout → 'unreachable'; a missing/invalid endpoint → 'no_endpoint';
@@ -2157,6 +2170,12 @@ async function loadImportForGatewayOp(
       throw new Error(`Agent not found: ${importId}`);
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-import-resolver#loadImportForGatewayOp",
+    "write",
+    meta.orgId,
+  );
   return { record, meta };
 }
 
@@ -3189,6 +3208,12 @@ export async function acceptProposedManifestTier3(
       throw new Error(`Agent not found: ${importId}`);
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-import-resolver#acceptProposedManifestTier3",
+    "write",
+    meta.orgId,
+  );
 
   // 4. Require a parked proposal. reviewState='accepted' + reviewedBy/reviewedAt
   //    are first-class on ProposedManifestMetadata, so no local widening is needed.

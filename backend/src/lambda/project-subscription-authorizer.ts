@@ -63,7 +63,7 @@ export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
   const userId = getUserId(event.identity);
 
   try {
-    await assertProjectAccess(requestedProjectId, userId, event);
+    await assertProjectAccess(requestedProjectId, userId, event, "read");
   } catch {
     console.warn("Subscription refused: cross-project or unresolved access", {
       fieldName,

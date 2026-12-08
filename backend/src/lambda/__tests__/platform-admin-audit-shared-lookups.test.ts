@@ -1,0 +1,262 @@
+/**
+ * CIT-657 (PR 2 of 6), review 1: a lookup that both a reader and a writer use
+ * must report the caller's real access. A platform admin of org-a who changes
+ * a standalone org-b workflow or execution must raise Access=write (the alarm
+ * metric), and reading the same row must raise Access=read.
+ *
+ *   workflow-resolver   getWorkflow (read) vs updateWorkflow (write)
+ *   execution-resolver  getExecution (read) vs approveExecution (write)
+ *   document-upload     listProjectDocuments, getDocumentIngestionStatus (read)
+ */
+process.env.WORKFLOWS_TABLE = "citadel-workflows-test";
+process.env.EXECUTIONS_TABLE = "citadel-executions-test";
+process.env.APPS_TABLE = "citadel-apps-test";
+process.env.AGENT_CONFIG_TABLE = "citadel-agents-test";
+process.env.PROJECTS_TABLE = "test-projects";
+process.env.EVENT_BUS_NAME = "citadel-bus-test";
+process.env.USER_POOL_ID = "us-east-1_test";
+
+import {
+  DynamoDBDocumentClient,
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  UpdateCommand,
+} from "@aws-sdk/lib-dynamodb";
+import { EventBridgeClient } from "@aws-sdk/client-eventbridge";
+import { S3Client } from "@aws-sdk/client-s3";
+import { SSMClient } from "@aws-sdk/client-ssm";
+import { BedrockAgentClient } from "@aws-sdk/client-bedrock-agent";
+import { mockClient } from "aws-sdk-client-mock";
+
+const ddbMock = mockClient(DynamoDBDocumentClient);
+const ebMock = mockClient(EventBridgeClient);
+mockClient(S3Client);
+mockClient(SSMClient);
+mockClient(BedrockAgentClient);
+
+jest.mock("../../utils/write-gate", () => ({
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+  assertAppOwner: jest.fn().mockResolvedValue(undefined),
+}));
+jest.mock("../../utils/appsync", () => ({
+  getUserId: jest.fn().mockReturnValue("admin-1"),
+}));
+jest.mock("../../utils/live-authz-core", () => ({
+  checkLiveAuthority: jest.fn().mockResolvedValue({ allowed: true }),
+}));
+jest.mock("../../utils/governance-ledger-writer", () => ({
+  ...jest.requireActual("../../utils/governance-ledger-writer"),
+  writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+}));
+
+import { handler as workflowResolver } from "../workflow-resolver";
+import { handler as executionResolver } from "../execution-resolver";
+import { handler as documentResolver } from "../document-upload-resolver";
+
+type AnyEvent = Record<string, unknown>;
+const call = (h: unknown, event: AnyEvent): Promise<unknown> =>
+  (h as (e: AnyEvent) => Promise<unknown>)(event);
+
+function appsync(
+  fieldName: string,
+  args: Record<string, unknown>,
+  who: { groups?: string[]; org?: string },
+): AnyEvent {
+  return {
+    info: { fieldName },
+    arguments: args,
+    identity: {
+      sub: "admin-1",
+      ...(who.org ? { "custom:organization": who.org } : {}),
+      ...(who.groups ? { "cognito:groups": who.groups } : {}),
+    },
+  };
+}
+const adminA = { groups: ["admin"], org: "org-a" };
+const adminB = { groups: ["admin"], org: "org-b" };
+
+let logSpy: jest.SpyInstance;
+
+beforeEach(() => {
+  ddbMock.reset();
+  ebMock.reset();
+  logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+  jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  jest.spyOn(console, "error").mockImplementation(() => undefined);
+  jest.spyOn(console, "info").mockImplementation(() => undefined);
+  ddbMock.on(UpdateCommand).resolves({ Attributes: {} });
+  ddbMock.on(PutCommand).resolves({});
+  ddbMock.on(QueryCommand).resolves({ Items: [] });
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+function metrics(): { Site: string; Access: string }[] {
+  return logSpy.mock.calls
+    .map((c) => String(c[0]))
+    .filter(
+      (l) => l.startsWith("{") && l.includes("PlatformAdminCrossOrgAccess"),
+    )
+    .map((l) => JSON.parse(l) as { Site: string; Access: string });
+}
+
+/** Run a call whose later steps are not under test; only the audit matters. */
+async function run(h: unknown, event: AnyEvent): Promise<void> {
+  await call(h, event).catch(() => undefined);
+}
+
+const WORKFLOW = {
+  workflowId: "wf-1",
+  orgId: "org-b",
+  name: "wf",
+  status: "DRAFT",
+  version: 1,
+  definition: JSON.stringify({
+    nodes: [{ id: "n1", agentId: "agent-1", type: "agent" }],
+    edges: [],
+  }),
+};
+const EXECUTION = {
+  executionId: "ex-1",
+  workflowId: "wf-1",
+  orgId: "org-b",
+  status: "awaiting_approval",
+};
+
+function seedRows(): void {
+  ddbMock.on(GetCommand).callsFake((i: { TableName?: string }) => {
+    if (i.TableName === "citadel-workflows-test") return { Item: WORKFLOW };
+    if (i.TableName === "citadel-executions-test") return { Item: EXECUTION };
+    if (i.TableName === "test-projects") {
+      return { Item: { id: "proj-1", organization: "org-b" } };
+    }
+    return {};
+  });
+}
+
+describe("workflow-resolver: the shared getWorkflow lookup reports the caller's access", () => {
+  beforeEach(seedRows);
+
+  test.each([
+    ["getWorkflow", { workflowId: "wf-1" }, "read"],
+    ["exportWorkflow", { workflowId: "wf-1" }, "read"],
+    ["getWorkflowVersion", { workflowId: "wf-1", version: 1 }, "read"],
+    ["updateWorkflow", { input: { workflowId: "wf-1", name: "x" } }, "write"],
+    ["deleteWorkflow", { workflowId: "wf-1" }, "write"],
+    ["publishWorkflow", { workflowId: "wf-1" }, "write"],
+    ["unpublishWorkflow", { workflowId: "wf-1" }, "write"],
+    [
+      "updateWorkflowConfiguration",
+      { workflowId: "wf-1", configuration: "{}" },
+      "write",
+    ],
+  ])(
+    "an org-a admin on a standalone org-b workflow via %s (%j) emits one %s metric",
+    async (fieldName, args, access) => {
+      await run(workflowResolver, appsync(fieldName, args, adminA));
+      const seen = metrics().filter((m) => m.Site.includes("assertRowOrg"));
+      expect(seen).toHaveLength(1);
+      expect(seen[0].Access).toBe(access);
+    },
+  );
+
+  test("an org-b admin on the org-b workflow via updateWorkflow emits nothing", async () => {
+    await run(
+      workflowResolver,
+      appsync(
+        "updateWorkflow",
+        { input: { workflowId: "wf-1", name: "x" } },
+        adminB,
+      ),
+    );
+    expect(metrics()).toHaveLength(0);
+  });
+});
+
+describe("execution-resolver: the shared getExecution lookup reports the caller's access", () => {
+  beforeEach(() => {
+    seedRows();
+    ddbMock.on(GetCommand).callsFake((i: { TableName?: string }) => {
+      if (i.TableName === "citadel-executions-test") return { Item: EXECUTION };
+      if (i.TableName === "citadel-workflows-test") return { Item: WORKFLOW };
+      return {};
+    });
+  });
+
+  test.each([
+    ["getExecution", { executionId: "ex-1" }, "read"],
+    ["cancelExecution", { executionId: "ex-1" }, "write"],
+    ["resumeExecution", { executionId: "ex-1" }, "write"],
+    [
+      "pauseExecution",
+      { executionId: "ex-1", nodeId: "n1", reason: "r" },
+      "write",
+    ],
+    ["approveExecution", { executionId: "ex-1", nodeId: "n1" }, "write"],
+    [
+      "denyExecution",
+      { executionId: "ex-1", nodeId: "n1", reason: "r" },
+      "write",
+    ],
+  ])(
+    "an org-a admin on an org-b execution via %s (%j) emits one %s metric",
+    async (fieldName, args, access) => {
+      await run(executionResolver, appsync(fieldName, args, adminA));
+      const seen = metrics().filter((m) => m.Site.includes("assertRowOrg"));
+      expect(seen).toHaveLength(1);
+      expect(seen[0].Access).toBe(access);
+    },
+  );
+
+  test("an org-b admin on the org-b execution via approveExecution emits nothing", async () => {
+    await run(
+      executionResolver,
+      appsync(
+        "approveExecution",
+        { executionId: "ex-1", nodeId: "n1" },
+        adminB,
+      ),
+    );
+    expect(metrics()).toHaveLength(0);
+  });
+});
+
+describe("document-upload-resolver: listing and status are reads", () => {
+  beforeEach(seedRows);
+
+  test.each([
+    ["listProjectDocuments", { projectId: "proj-1" }],
+    ["getDocumentIngestionStatus", { projectId: "proj-1", documentKey: "k" }],
+  ])(
+    "an org-a admin on an org-b project via %s (%j) emits one read metric",
+    async (fieldName, args) => {
+      await run(documentResolver, appsync(fieldName, args, adminA));
+      const seen = metrics();
+      expect(seen).toHaveLength(1);
+      expect(seen[0].Access).toBe("read");
+    },
+  );
+
+  test("an org-a admin uploading to an org-b project (generateDocumentUploadUrl) emits one write metric", async () => {
+    await run(
+      documentResolver,
+      appsync(
+        "generateDocumentUploadUrl",
+        {
+          input: {
+            projectId: "proj-1",
+            fileName: "a.pdf",
+            contentType: "application/pdf",
+          },
+        },
+        adminA,
+      ),
+    );
+    const seen = metrics();
+    expect(seen).toHaveLength(1);
+    expect(seen[0].Access).toBe("write");
+  });
+});

@@ -24,6 +24,7 @@ import {
   assertRowOrg,
   canCallerSeeRow,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { getUserId } from "../utils/appsync";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { surfaceUnlessNotFound } from "../utils/sdk-error";
@@ -909,6 +910,12 @@ export async function listToolConfigsRegistry(
       emitDecisionFallbackMetric(legacyOnly.length);
 
       const result = [...projectionConfigs, ...enrichedLegacy];
+      auditCrossOrg(
+        event,
+        "tool-config-resolver#listToolConfigsRegistry",
+        "read",
+        () => result.map((t) => t.orgId),
+      );
       emitToolListSourceMetric("projection", result.length);
       return result;
     }
@@ -961,6 +968,12 @@ export async function listToolConfigsRegistry(
   const mergedResult = await Promise.all(
     [...registryConfigs, ...legacyOnly].map(enrichWithDecision),
   );
+  auditCrossOrg(
+    event,
+    "tool-config-resolver#listToolConfigsRegistry",
+    "read",
+    () => mergedResult.map((t) => t.orgId),
+  );
   emitToolListSourceMetric("registry", mergedResult.length);
   return mergedResult;
 }
@@ -995,6 +1008,12 @@ export async function getToolConfigRegistry(
     if (!admin && (!mapped.orgId || mapped.orgId !== callerOrgId)) {
       return null;
     }
+    auditCrossOrg(
+      event,
+      "tool-config-resolver#getToolConfigRegistry",
+      "read",
+      mapped.orgId,
+    );
     return enrichWithDecision(mapped);
   }
   // Fallback to DynamoDB for legacy records
@@ -1003,6 +1022,12 @@ export async function getToolConfigRegistry(
   if (!admin && (!legacy.orgId || legacy.orgId !== callerOrgId)) {
     return null;
   }
+  auditCrossOrg(
+    event,
+    "tool-config-resolver#getToolConfigRegistry",
+    "read",
+    legacy.orgId,
+  );
   return legacy;
 }
 
@@ -1675,13 +1700,17 @@ async function searchToolConfigs(
   const viewer = await viewerFromEvent(event);
 
   if (isAdminFromEvent(event)) {
-    return mapped.filter((t) =>
+    const visible = mapped.filter((t) =>
       isRecordVisible(viewer, {
         status: t.registryStatus ?? undefined,
         orgId: t.orgId,
         createdBy: t.createdBy,
       }),
     );
+    auditCrossOrg(event, "tool-config-resolver#searchToolConfigs", "read", () =>
+      visible.map((t) => t.orgId),
+    );
+    return visible;
   }
 
   const callerOrgId = await extractOrgFromEvent(event);
@@ -1765,7 +1794,12 @@ async function listToolConfigs(event?: OrgScopedEvent): Promise<ToolConfig[]> {
   if (event === undefined) return items;
 
   const admin = isAdminFromEvent(event);
-  if (admin) return items;
+  if (admin) {
+    auditCrossOrg(event, "tool-config-resolver#listToolConfigs", "read", () =>
+      items.map((t) => t.orgId),
+    );
+    return items;
+  }
 
   const callerOrgId = await extractOrgFromEvent(event);
   if (!callerOrgId) return [];

@@ -26,6 +26,11 @@
  * utils/org-membership.ts and reads the UserOrgMembership table.
  */
 
+import {
+  auditCrossOrg,
+  type PlatformAdminAccess,
+} from "./platform-admin-audit";
+
 /**
  * Thrown by {@link assertRowOrg} when a loaded row's org does not match the
  * caller's server-derived org. Callers should let this propagate (fail
@@ -77,6 +82,16 @@ function readClaim(event: unknown, name: string): string | undefined {
 export async function extractOrgFromEvent(
   event: unknown,
 ): Promise<string | null> {
+  return callerOrgClaim(event);
+}
+
+/**
+ * Synchronous reader of the `custom:organization` claim behind
+ * {@link extractOrgFromEvent}, for callers that cannot await (the
+ * platform-admin audit, utils/platform-admin-audit.ts). Same rule: the claim
+ * and nothing else; null when absent or empty.
+ */
+export function callerOrgClaim(event: unknown): string | null {
   const claimOrg = readClaim(event, "custom:organization");
   return claimOrg ? claimOrg : null;
 }
@@ -194,6 +209,23 @@ export function hasRoleFromEvent(event: unknown, role: string): boolean {
 }
 
 /**
+ * True for an admin or an architect (group claim only, as above). This is the
+ * predicate of `requireArchitectOrAdmin` in fabricator-request-resolver.ts
+ * (decision 2763e85f), shared so the intake consent gate (CIT-720) judges the
+ * fabrication actions by the same rule as `requestAgentCreation`. `org-admin`
+ * does not qualify, as in that twin.
+ */
+export function isArchitectOrAdminFromEvent(event: unknown): boolean {
+  // Same groups as `isAdminFromEvent(event) || hasRoleFromEvent(event,
+  // "architect")`, written with hasRoleFromEvent so the CIT-657 platform-admin
+  // site scan does not count a new site; the intake-consent catalogue parity
+  // test pins the two together.
+  return (
+    hasRoleFromEvent(event, "admin") || hasRoleFromEvent(event, "architect")
+  );
+}
+
+/**
  * Thrown by {@link requireCallerOrg} when a non-admin caller's JWT carries
  * no resolvable `custom:organization` claim. This is a HARD DENY — callers
  * must not catch and fall back to a default org. The message is
@@ -291,12 +323,21 @@ export async function requireCallerOrg(
  * with no resolvable org, is denied rather than silently allowed.
  *
  * Throws {@link CrossOrgAccessError} on denial.
+ *
+ * `access` says what the caller does with the row, for the platform-admin
+ * audit (CIT-657): an admin on another organisation's row is reported, as a
+ * write unless the caller says it only reads. PR 4 makes the argument
+ * required, so the compiler lists every caller.
  */
 export async function assertRowOrg(
   row: { orgId?: unknown } | null | undefined,
   event: unknown,
+  access: PlatformAdminAccess = "write",
 ): Promise<void> {
-  if (isAdminFromEvent(event)) return;
+  if (isAdminFromEvent(event)) {
+    auditCrossOrg(event, "auth-event#assertRowOrg", access, row?.orgId);
+    return;
+  }
 
   const rowOrgId = typeof row?.orgId === "string" ? row.orgId : undefined;
   const callerOrgId = await extractOrgFromEvent(event);
@@ -333,7 +374,15 @@ export async function resolveScopedOrgFromEvent(
   requestedOrgId?: string,
 ): Promise<{ orgId: string } | null> {
   if (isAdminFromEvent(event)) {
-    if (requestedOrgId) return { orgId: requestedOrgId };
+    if (requestedOrgId) {
+      auditCrossOrg(
+        event,
+        "auth-event#resolveScopedOrgFromEvent",
+        "read",
+        requestedOrgId,
+      );
+      return { orgId: requestedOrgId };
+    }
     const ownOrgId = await extractOrgFromEvent(event);
     return ownOrgId ? { orgId: ownOrgId } : null;
   }
@@ -357,7 +406,10 @@ export async function canCallerSeeRow(
   row: { orgId?: unknown } | null | undefined,
   event: unknown,
 ): Promise<boolean> {
-  if (isAdminFromEvent(event)) return true;
+  if (isAdminFromEvent(event)) {
+    auditCrossOrg(event, "auth-event#canCallerSeeRow", "read", row?.orgId);
+    return true;
+  }
 
   const rowOrgId = typeof row?.orgId === "string" ? row.orgId : undefined;
   if (!rowOrgId) return false;

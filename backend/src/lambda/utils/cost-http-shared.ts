@@ -14,6 +14,7 @@ import {
   extractOrgFromHttpEvent,
   isAdminFromHttpEvent,
 } from "./auth-http-event";
+import { auditCrossOrgHttp } from "../../utils/platform-admin-audit";
 
 export interface HttpResponse {
   statusCode: number;
@@ -62,6 +63,12 @@ export function resolveScopedOrg(
   }
 
   if (isAdmin) {
+    auditCrossOrgHttp(
+      event,
+      "cost-http-shared#resolveScopedOrg",
+      "read",
+      requestedOrgId,
+    );
     return { ok: true, orgId: requestedOrgId };
   }
 

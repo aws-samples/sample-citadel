@@ -26,6 +26,10 @@ import {
   extractOrgFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import {
+  auditCrossOrg,
+  type PlatformAdminAccess,
+} from "../utils/platform-admin-audit";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { mintRunId, buildDispatchContext } from "../utils/run-id";
 import {
@@ -315,7 +319,12 @@ export const handler: AppSyncResolverHandler<
   try {
     switch (fieldName) {
       case "getExecution": {
-        const exec = await getExecution(args.executionId, userId, event);
+        const exec = await getExecution(
+          args.executionId,
+          userId,
+          event,
+          "read",
+        );
         return exec ? toApiExecution(exec) : null;
       }
       case "listExecutions":
@@ -368,6 +377,9 @@ async function getExecution(
   executionId: string,
   userId: string,
   event: ExecutionResolverEvent,
+  // Required, so a caller cannot report a write as a read: the access is what
+  // the platform-admin audit (and its write alarm) records.
+  access: PlatformAdminAccess,
 ): Promise<ExecutionRecord | null> {
   const result = await docClient.send(
     new GetCommand({
@@ -385,7 +397,7 @@ async function getExecution(
   // getWorkflow/listExecutions: admins may read any org's execution;
   // non-admins are reconciled against their server-derived org and denied
   // (fail-closed) when that org is unresolvable.
-  await assertRowOrg(result.Item as { orgId?: unknown }, event);
+  await assertRowOrg(result.Item as { orgId?: unknown }, event, access);
 
   const item = result.Item as ExecutionRecord;
   return item;
@@ -423,7 +435,7 @@ async function listExecutions(
   // executions; non-admins are reconciled against their server-derived org
   // and denied (fail-closed) when that org is unresolvable, matching this
   // function's existing fail-closed contract for an org-less caller.
-  await assertRowOrg(workflow as { orgId?: unknown }, event);
+  await assertRowOrg(workflow as { orgId?: unknown }, event, "read");
 
   const result = await docClient.send(
     new QueryCommand({
@@ -602,7 +614,7 @@ async function cancelExecution(
   event: ExecutionResolverEvent,
 ): Promise<unknown> {
   // 1. Get execution, verify org access
-  const existing = await getExecution(executionId, userId, event);
+  const existing = await getExecution(executionId, userId, event, "write");
   if (!existing) {
     throw new Error("Execution not found");
   }
@@ -675,7 +687,7 @@ async function resumeExecution(
   //    startExecution/cancelExecution: same default Cognito auth surface
   //    (resume re-drives real dispatch, so it is write-equivalent and must
   //    not be reachable by a read-only principal).
-  const existing = await getExecution(executionId, userId, event);
+  const existing = await getExecution(executionId, userId, event, "write");
   if (!existing) {
     throw new Error("Execution not found");
   }
@@ -802,7 +814,7 @@ async function pauseExecution(
 ): Promise<Record<string, unknown>> {
   assertAdminOrArchitect(event);
 
-  const existing = await getExecution(executionId, userId, event);
+  const existing = await getExecution(executionId, userId, event, "write");
   if (!existing) {
     throw new Error("Execution not found");
   }
@@ -860,7 +872,7 @@ async function approveExecution(
     return decideOrchestration("approved", executionId, userId, event);
   }
 
-  const existing = await getExecution(executionId, userId, event);
+  const existing = await getExecution(executionId, userId, event, "write");
   if (!existing) {
     throw new Error("Execution not found");
   }
@@ -985,7 +997,7 @@ async function denyExecution(
     return decideOrchestration("denied", executionId, userId, event, reason);
   }
 
-  const existing = await getExecution(executionId, userId, event);
+  const existing = await getExecution(executionId, userId, event, "write");
   if (!existing) {
     throw new Error("Execution not found");
   }
@@ -1298,6 +1310,9 @@ async function listAwaitingApprovals(
     }
   }
 
+  auditCrossOrg(event, "execution-resolver#listAwaitingApprovals", "read", () =>
+    items.map((i) => i.orgId),
+  );
   return { items, nextToken: encodeAwaitingToken(cursors) };
 }
 

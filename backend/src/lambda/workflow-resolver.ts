@@ -26,6 +26,10 @@ import {
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
+import {
+  auditCrossOrg,
+  type PlatformAdminAccess,
+} from "../utils/platform-admin-audit";
 import { assertAppOwner, assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
@@ -167,7 +171,7 @@ export const handler: AppSyncResolverHandler<
     await gateWorkflowWrite(fieldName, args, event);
     switch (fieldName) {
       case "getWorkflow":
-        return await getWorkflow(args.workflowId, userId, event);
+        return await getWorkflow(args.workflowId, userId, event, "read");
       case "listWorkflows":
         return await listWorkflows(args.orgId, args.status, userId, event);
       case "listBlueprints":
@@ -310,6 +314,9 @@ async function getWorkflow(
   workflowId: string,
   userId: string,
   event: unknown,
+  // Required, so a caller cannot report a write as a read: the access is what
+  // the platform-admin audit (and its write alarm) records.
+  access: PlatformAdminAccess,
 ): Promise<WorkflowRecord | null> {
   const result = await docClient.send(
     new GetCommand({
@@ -328,7 +335,7 @@ async function getWorkflow(
   // (fail-closed) when that org is unresolvable, matching assertRowOrg's
   // own contract rather than this function's previous fail-open behavior
   // for an org-less caller.
-  await assertRowOrg(result.Item as { orgId?: unknown }, event);
+  await assertRowOrg(result.Item as { orgId?: unknown }, event, access);
 
   return result.Item as WorkflowRecord;
 }
@@ -351,6 +358,12 @@ async function listWorkflows(
     // absent (schema is now optional).
     if (orgId) {
       queryOrgId = orgId;
+      auditCrossOrg(
+        event,
+        "workflow-resolver#listWorkflows",
+        "read",
+        queryOrgId,
+      );
     } else {
       queryOrgId = await requireCallerOrg(event, "WorkflowResolver");
     }
@@ -437,6 +450,10 @@ async function listBlueprints(
       const rowOrg = typeof item.orgId === "string" ? item.orgId : undefined;
       return rowOrg === callerOrg || rowOrg === "system";
     });
+  } else {
+    auditCrossOrg(event, "workflow-resolver#listBlueprints", "read", () =>
+      items.map((item) => item.orgId),
+    );
   }
 
   if (category) {
@@ -557,7 +574,7 @@ async function updateWorkflow(
   event: WorkflowResolverEvent,
 ): Promise<unknown> {
   // Verify org access first
-  const existing = await getWorkflow(input.workflowId, userId, event);
+  const existing = await getWorkflow(input.workflowId, userId, event, "write");
   if (!existing) {
     throw new Error("Workflow not found");
   }
@@ -713,7 +730,7 @@ async function deleteWorkflow(
   userId: string,
   event: WorkflowResolverEvent,
 ): Promise<unknown> {
-  const workflow = await getWorkflow(workflowId, userId, event);
+  const workflow = await getWorkflow(workflowId, userId, event, "write");
   if (!workflow) {
     throw new Error("Workflow not found");
   }
@@ -1111,7 +1128,7 @@ export async function publishWorkflow(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const workflow = await getWorkflow(workflowId, userId, event);
+  const workflow = await getWorkflow(workflowId, userId, event, "write");
   if (!workflow) {
     throw new Error("Workflow not found");
   }
@@ -1299,7 +1316,7 @@ async function unpublishWorkflow(
   userId: string,
   event: unknown,
 ): Promise<unknown> {
-  const workflow = await getWorkflow(workflowId, userId, event);
+  const workflow = await getWorkflow(workflowId, userId, event, "write");
   if (!workflow) {
     throw new Error("Workflow not found");
   }
@@ -1372,7 +1389,7 @@ async function updateWorkflowConfiguration(
   userId: string,
   event: WorkflowResolverEvent,
 ): Promise<unknown> {
-  const existing = await getWorkflow(workflowId, userId, event);
+  const existing = await getWorkflow(workflowId, userId, event, "write");
   if (!existing) {
     throw new Error("Workflow not found");
   }
@@ -1493,6 +1510,10 @@ export async function importBlueprint(
   // against their server-derived org and denied (fail-closed) when that
   // org is unresolvable.
   await assertRowOrg(app as { orgId?: unknown }, event);
+  auditCrossOrg(event, "workflow-resolver#importBlueprint", "write", [
+    blueprint.orgId,
+    app.orgId,
+  ]);
 
   // CIT-630: the workflow set of a PUBLISHED app is frozen. The binding
   // service refuses too, but only after the workflow row below is written, so
@@ -1675,7 +1696,7 @@ async function exportWorkflow(
   userId: string,
   event: WorkflowResolverEvent,
 ): Promise<unknown> {
-  const workflow = await getWorkflow(workflowId, userId, event);
+  const workflow = await getWorkflow(workflowId, userId, event, "read");
   if (!workflow) {
     throw new Error("Workflow not found");
   }
@@ -1697,7 +1718,7 @@ async function getWorkflowVersion(
   userId: string,
   event: WorkflowResolverEvent,
 ): Promise<unknown> {
-  const workflow = await getWorkflow(workflowId, userId, event);
+  const workflow = await getWorkflow(workflowId, userId, event, "read");
   if (!workflow) {
     throw new Error("Workflow not found");
   }
@@ -1744,7 +1765,7 @@ async function listAppWorkflows(
   // may list any org's app workflows; non-admins are reconciled against
   // their server-derived org and denied (fail-closed) when that org is
   // unresolvable.
-  await assertRowOrg(app as { orgId?: unknown }, event);
+  await assertRowOrg(app as { orgId?: unknown }, event, "read");
 
   const workflowIds: string[] = app.workflowIds || [];
   if (workflowIds.length === 0) {

@@ -55,6 +55,7 @@ import {
   getGovernanceEffectiveAt,
 } from "../utils/governance-flag";
 import { isAdminFromEvent, extractOrgFromEvent } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { emitGovernanceEvent } from "../utils/notifier-base";
 import { sdkErrorName, surfaceUnlessNotFound } from "../utils/sdk-error";
 import {
@@ -650,6 +651,12 @@ async function listGovernanceFindings(
     cursorKey = result.LastEvaluatedKey;
   }
 
+  auditCrossOrg(
+    event,
+    "governance-ui-resolver#listGovernanceFindings",
+    "read",
+    () => (result.Items ?? []).map((r) => readLedgerAttr(r, "orgId", "org_id")),
+  );
   const items = (result.Items ?? []).map(projectFinding);
   return { items, nextCursor: encodeCursor(cursorKey) };
 }
@@ -683,7 +690,12 @@ async function callerCanSeeRow(
   row: DdbRow,
   event: AppSyncResolverEvent<unknown>,
 ): Promise<boolean> {
-  if (isAdminFromEvent(event)) return true;
+  if (isAdminFromEvent(event)) {
+    auditCrossOrg(event, "governance-ui-resolver#callerCanSeeRow", "read", () =>
+      readLedgerAttr(row, "orgId", "org_id"),
+    );
+    return true;
+  }
 
   const rowOrgId = readLedgerAttr(row, "orgId", "org_id");
   if (!rowOrgId) return false;
