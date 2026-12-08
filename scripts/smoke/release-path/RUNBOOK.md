@@ -113,7 +113,7 @@ npm run typecheck # tsc --noEmit, zero-execution sanity check
 
 # Arrange + cut + promote (writes fixture rows + one release + one pointer
 # move to your DEV deployment):
-npx ts-node run-smoke.ts
+npm run smoke     # tsc into dist/, then node dist/run-smoke.js
 # prints: [run-smoke] DONE. releaseId=<sha256 hex> agentTargetId=<recordId> ...
 # agentTargetId is the fixture agent's registry-assigned recordId (the
 # registry picks it, so it differs from the agent name).

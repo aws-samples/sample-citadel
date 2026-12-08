@@ -148,7 +148,7 @@ every row this harness ever writes from real tenant data at a glance.
 `package.json` in this directory pins exact, package-manager-resolved
 versions of `@aws-sdk/client-cognito-identity-provider`,
 `@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`, `typescript`,
-`ts-node`, and `@types/node` — resolved via `npm install` against the
+and `@types/node` — resolved via `npm install` against the
 same `^`-ranges `backend/package.json` already depends on, then pinned
 to the exact versions npm actually installed (never hand-typed from
 memory). `dependency_check` reported zero known advisories for every one
