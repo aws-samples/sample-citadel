@@ -170,6 +170,7 @@ def prepare_governance_snapshot(
     load_state_fn: Callable[..., Any] | None = None,
     execution_lookup_fn: Callable[[str], dict | None] | None = None,
     load_policies_fn: Callable[[str | None], list | None] | None = None,
+    node_id: str | None = None,
     directory: str | None = None,
 ) -> str | None:
     """Parent side: load the gate's read-only evidence with the worker's own
@@ -188,8 +189,14 @@ def prepare_governance_snapshot(
     identities, never reach the child (CIT-642). The unit ids the outbox
     accepts as scopes come from the same projection.
 
+    ``node_id`` is the dispatching node. The execution record is cut down to
+    its ``status`` and that node's ``nodeResults`` status, the only parts the
+    child's gates read, so no resume token, approver id or node output reaches
+    the file (CIT-679). Without it every node's status is kept.
+
     ``load_policies_fn(org_id)`` supplies the organisation's approval policies
-    (CIT-031): a list is stored under ``approval_policies``; ``None`` means no
+    (CIT-031): the rows that can cover ``agent_id``, without their free text, are
+    stored under ``approval_policies``; ``None`` means no
     policy table is configured and the key is left out; an exception is
     recorded as ``approval_policies_error`` so the child can tell "unreadable"
     from "not configured", and does not fail the snapshot (the constitution
@@ -206,7 +213,9 @@ def prepare_governance_snapshot(
         # The agent's own code can read this file, so it carries only the rows
         # that agent's tool checks can reach (CIT-642).
         state = _project_for_agent(load_state(**state_kwargs), agent_id)
-        item = (execution_lookup_fn or _default_execution_lookup)(execution_id)
+        item = narrow_execution_for_gates(
+            (execution_lookup_fn or _default_execution_lookup)(execution_id), node_id,
+        )
     except Exception:  # noqa: BLE001 — subprocess falls back to a live (fail-closed) read
         logger.error(
             'governance snapshot unavailable for execution=%s; the subprocess '
@@ -223,7 +232,9 @@ def prepare_governance_snapshot(
         try:
             policies = (load_policies_fn or _default_load_policies)(org_id or None)
             if policies is not None:
-                snapshot['approval_policies'] = policies
+                snapshot['approval_policies'] = _narrow_policies(
+                    policies, agent_id, org_id,
+                )
         except Exception:  # noqa: BLE001 — recorded for the child, never fails the snapshot
             logger.error(
                 'approval policies unavailable for execution=%s org=%s', execution_id, org_id,
@@ -244,6 +255,70 @@ def prepare_governance_snapshot(
         scope_ids=_authority_unit_ids(state),
     )
     return path
+
+
+# A truthy value that is not a mapping: ``.get`` on it raises, as it does on
+# the stored value it stands in for.
+_NOT_A_MAPPING = True
+
+
+def _status_stand_in(value: Any) -> Any:
+    """``value`` when a gate can compare it, else a neutral value of the same kind.
+
+    The gate asks ``status in {'awaiting_approval'}``. A string or None is
+    kept. Any other hashable value is never equal to that string; an unhashable
+    value makes the test raise. Both outcomes are kept without keeping the
+    value.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    try:
+        hash(value)
+    except TypeError:
+        return []
+    return 0
+
+
+def narrow_execution_for_gates(item: Any, node_id: str | None) -> dict | None:
+    """The execution row cut down to what the in-child gates read (CIT-679).
+
+    ``ConstitutionGate`` reads that the row exists, its ``status`` and
+    ``nodeResults.<node>.status`` of the dispatching node (``_unconfirmed_state``,
+    ``build_context``). Everything else in the row (approval resume tokens,
+    approvers' ids, every node's output) is absent, not blanked. ``node_id``
+    None means the node is unknown, so every node's status stays. A stored shape
+    the gate reads in a particular way (a non-mapping, a missing status) is kept
+    in a form that reads the same.
+    """
+    if not isinstance(item, dict):
+        return None
+    out: dict[str, Any] = {}
+    if 'status' in item:
+        out['status'] = _status_stand_in(item['status'])
+    results = item.get('nodeResults')
+    if not results:
+        return out
+    if not isinstance(results, dict):
+        out['nodeResults'] = _NOT_A_MAPPING
+        return out
+    keep = list(results) if node_id is None else [node_id]
+    kept: dict[str, Any] = {}
+    for key in keep:
+        entry = results.get(key)
+        if not entry:
+            continue
+        if not isinstance(entry, dict):
+            kept[key] = _NOT_A_MAPPING
+        elif 'status' in entry:
+            kept[key] = {'status': _status_stand_in(entry['status'])}
+    if kept:
+        out['nodeResults'] = kept
+    return out
+
+
+def _narrow_policies(rows: Any, agent_id: str, org_id: str | None) -> Any:
+    from governance.approval_policy import narrow_rows_for_agent
+    return narrow_rows_for_agent(rows, agent_id or 'unknown-agent', org_id or None)
 
 
 def _project_for_agent(state: Any, agent_id: str) -> Any:

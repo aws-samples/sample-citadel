@@ -455,6 +455,41 @@ def policy_to_dict(policy: ApprovalPolicy) -> dict:
     return out
 
 
+def narrow_rows_for_agent(
+    rows: Any, agent_id: str, org_id: str | None
+) -> Any:
+    """The stored rows an agent's own gate can match, in the form the gate reads.
+
+    The agent's own code can read the governance snapshot, so it must not hold
+    another agent's policies or free text it never reads (CIT-679).  A row
+    stays when ``evaluate_approval_policy`` could pick it for a call by
+    ``agent_id``: its selector names that agent or ``*`` and its organisation is
+    empty or the caller's (when the caller has one).  The tool, risk class and
+    arguments belong to a future call, so they never exclude a row.  A row that
+    ``parse_policy`` rejects is dropped: the gate rejects it too and it can
+    neither deny nor require approval.  Kept rows are rewritten with
+    :func:`policy_to_dict` minus ``description``, which no decision reads.
+
+    Anything that is not a list is returned unchanged, because the gate treats
+    that as "unreadable" and that must not change.
+    """
+    if not isinstance(rows, list):
+        return rows
+    kept: list[dict] = []
+    for raw in rows:
+        policy = parse_policy(raw)
+        if policy is None:
+            continue
+        if policy.selector.agent_id not in (WILDCARD, agent_id):
+            continue
+        if org_id and policy.org_id and policy.org_id != org_id:
+            continue
+        row = policy_to_dict(policy)
+        del row['description']
+        kept.append(row)
+    return kept
+
+
 # ---------------------------------------------------------------------------
 # Matching and resolution
 # ---------------------------------------------------------------------------

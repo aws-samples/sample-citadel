@@ -510,6 +510,16 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
         assert (projected.refuse, projected.reason) == (expected.refuse, expected.reason)
 
 
+def _policy_row(policy_id, agent, description, org='org-a'):
+    return {
+        'orgId': org, 'policyId': policy_id, 'version': 1, 'enabled': True,
+        'priority': 500,
+        'selector': {'agentId': agent, 'toolName': 'shell', 'riskClass': '*'},
+        'action': 'deny', 'cache': 'call', 'approverRole': 'architect',
+        'description': description,
+    }
+
+
 class TestSnapshotContentsArePinned:
     """CIT-664: what the agent child can read, pinned.
 
@@ -520,17 +530,32 @@ class TestSnapshotContentsArePinned:
     """
 
     ORG = 'org-a'
+    NODE = 'node-1'
     EXECUTION = {
         'executionId': 'exec-1', 'status': 'running',
-        'nodeResults': {'node-1': {'status': 'running'}},
-        'approvalRequests': {'node-2': {'resumeToken': 'synthetic-token', 'decidedBy': 'user-1'}},
+        'nodeResults': {
+            'node-1': {'status': 'running', 'output': 'synthetic-output-of-node-1'},
+            'node-2': {'status': 'awaiting_approval', 'output': 'synthetic-output-of-node-2'},
+        },
+        'approvalRequests': {
+            'node-2': {'resumeToken': 'synthetic-token', 'decidedBy': 'user-1'},
+        },
     }
-    POLICIES = [{
-        'orgId': 'org-a', 'policyId': 'pol-1', 'version': 1, 'enabled': True,
-        'priority': 500, 'selector': {'agentId': '*', 'toolName': 'shell', 'riskClass': '*'},
-        'action': 'deny', 'cache': 'call', 'approverRole': 'architect',
-        'description': 'no shell',
-    }]
+
+    POLICIES = [
+        _policy_row('pol-own', 'agent-a', 'text-of-the-own-policy'),
+        _policy_row('pol-all', '*', 'text-of-the-wildcard-policy'),
+        _policy_row('pol-other', 'agent-z', 'text-of-another-agents-policy'),
+        _policy_row('pol-foreign-org', 'agent-a', 'text-of-a-foreign-org-row', org='org-x'),
+    ]
+    KEPT_POLICIES = [
+        {k: v for k, v in row.items() if k != 'description'}
+        for row in POLICIES[:2]
+    ]
+    NARROWED_EXECUTION = {
+        'status': 'running',
+        'nodeResults': {'node-1': {'status': 'running'}},
+    }
 
     @staticmethod
     def _deployment_state():
@@ -573,7 +598,7 @@ class TestSnapshotContentsArePinned:
             execution_id='exec-1', registry_id=None, agent_id=agent_id, org_id=self.ORG,
             load_state_fn=lambda **_kw: self._deployment_state(),
             execution_lookup_fn=lookup, load_policies_fn=load_policies,
-            directory=str(tmp_path),
+            node_id=self.NODE, directory=str(tmp_path),
         )
         from constitution_gate import _load_snapshot
         self.path = path
@@ -596,24 +621,50 @@ class TestSnapshotContentsArePinned:
         assert set(data) == {'state', 'execution', 'org_id'}
 
     def test_policies_are_read_for_the_requesting_organisation_only(self, tmp_path):
-        data, calls = self._prepare(tmp_path)
+        _, calls = self._prepare(tmp_path)
 
         assert calls['policies'] == [self.ORG]
-        assert data['approval_policies'] == self.POLICIES
-        assert {p['orgId'] for p in data['approval_policies']} == {self.ORG}
 
-    def test_execution_is_the_record_of_the_dispatching_execution_only(self, tmp_path):
-        data, calls = self._prepare(tmp_path)
-
-        assert calls['execution'] == ['exec-1']
-        assert data['execution'] == self.EXECUTION
-
-    def test_execution_row_carries_resume_tokens_and_approver_ids(self, tmp_path):
+    def test_policies_kept_are_the_agents_and_the_wildcard_rows_without_description(
+        self, tmp_path,
+    ):
         data, _ = self._prepare(tmp_path)
 
-        request = data['execution']['approvalRequests']['node-2']
-        assert request['resumeToken'] == 'synthetic-token'
-        assert request['decidedBy'] == 'user-1'
+        assert data['approval_policies'] == self.KEPT_POLICIES
+        assert all(set(row) == {
+            'orgId', 'policyId', 'version', 'enabled', 'priority', 'selector',
+            'action', 'cache', 'approverRole',
+        } for row in data['approval_policies'])
+
+    def test_execution_is_the_record_of_the_dispatching_execution_only(self, tmp_path):
+        _, calls = self._prepare(tmp_path)
+
+        assert calls['execution'] == ['exec-1']
+
+    def test_execution_holds_only_its_status_and_the_status_of_the_dispatching_node(
+        self, tmp_path,
+    ):
+        data, _ = self._prepare(tmp_path)
+
+        assert data['execution'] == self.NARROWED_EXECUTION
+
+    def test_file_bytes_hold_no_resume_token_approver_id_node_output_policy_or_description(
+        self, tmp_path,
+    ):
+        self._prepare(tmp_path)
+
+        with open(self.path, 'rb') as fh:
+            raw = fh.read()
+
+        for leaked in (
+            b'synthetic-token', b'resumeToken', b'user-1', b'decidedBy',
+            b'approvalRequests', b'synthetic-output-of-node-1',
+            b'synthetic-output-of-node-2', b'node-2', b'pol-other', b'agent-z',
+            b'pol-foreign-org', b'org-x', b'text-of-the-own-policy',
+            b'text-of-the-wildcard-policy', b'text-of-another-agents-policy',
+            b'text-of-a-foreign-org-row',
+        ):
+            assert leaked not in raw, leaked
 
     def test_state_has_exactly_the_documented_fields(self, tmp_path):
         import dataclasses
@@ -679,3 +730,28 @@ class TestSnapshotContentsArePinned:
 
         for leaked in (b'app-org-b', b'agent-b', b'org-b', b'grantor', b'operator@'):
             assert leaked not in raw
+
+    def test_without_a_node_id_every_nodes_status_stays_and_no_output(self):
+        from constitution_gate import narrow_execution_for_gates
+
+        assert narrow_execution_for_gates(self.EXECUTION, None) == {
+            'status': 'running',
+            'nodeResults': {
+                'node-1': {'status': 'running'},
+                'node-2': {'status': 'awaiting_approval'},
+            },
+        }
+
+    def test_a_row_the_gate_would_reject_is_not_written(self):
+        from governance.approval_policy import narrow_rows_for_agent
+
+        bad = {**_policy_row('pol-bad', 'agent-a', 'x'), 'action': 'maybe'}
+
+        assert narrow_rows_for_agent([bad], 'agent-a', 'org-a') == []
+
+    def test_a_policy_set_that_is_not_a_list_is_passed_through_unchanged(self):
+        from governance.approval_policy import narrow_rows_for_agent
+
+        rows = tuple(self.POLICIES)
+
+        assert narrow_rows_for_agent(rows, 'agent-a', 'org-a') is rows
