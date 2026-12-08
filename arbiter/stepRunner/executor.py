@@ -161,6 +161,7 @@ try:
     ReleaseResolutionStatus = _gov_pkg.release_resolution.ReleaseResolutionStatus
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
     decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
+    decide_release_grandfathered = _gov_pkg.grandfathering.decide_release_grandfathered
     # Record-approval dispatch gate (this story). Same single-try/except
     # load as every other governance symbol above — a packaging
     # regression that drops record_approval.py surfaces as the SAME
@@ -379,31 +380,50 @@ def _emit_metric(metric_name: str, value: float, unit: str, *, workflow_id: str 
 # ---------------------------------------------------------------------------
 
 
+def _is_usable_created_at(value) -> bool:
+    return isinstance(value, str) and value != ''
+
+
+def _read_agent_row(agent_id: str) -> dict | None:
+    """GetItem on the agents table by ``agentId``. None when the row is absent;
+    raises on a failed read (the caller decides what that means)."""
+    table = _dynamodb.Table(AGENT_CONFIG_TABLE)
+    return table.get_item(Key={'agentId': agent_id}).get('Item')
+
+
 def _resolve_agent_created_at(agent_id: str) -> str | None:
-    """Best-effort per-agent creation timestamp for the grandfathering
-    check. Mirrors supervisor/index.py's identical helper: returns None
-    when no signal is available, which is the honest default in this
-    codebase today (see release_resolution.py's module docstring) — the
-    Step Runner's workflow node dict carries no createdAt either, and the
-    AgentCore Registry lookup that DOES expose one requires
-    REGISTRY_ENABLED + a resolvable recordId, neither of which is
-    guaranteed. A None return routes through grandfathering.py's
-    conservative-bypass branch, not a special case here.
+    """Creation time of the agent for the grandfathering check, from the
+    agent's own stored row.
+
+    The row is keyed by ``agentId``, the same key the record-approval gate
+    reads. A canonical row carries ``createdAt`` itself. A thin name-keyed
+    pointer row (the seeded agents, for example) carries only
+    ``_canonicalRecordId``, so its creation time is read from the canonical row
+    under that record id.
+
+    Returns None when no row, no non-empty string ``createdAt`` or a failed
+    read is all there is. The caller must not read None as "old": under strict,
+    ``decide_release_grandfathered`` refuses to grandfather it.
+
+    Before CIT-713 this asked the AgentCore Registry for a record whose id was
+    the node's agentId, and only when REGISTRY_ENABLED was set, so it returned
+    None and every agent was grandfathered.
     """
-    if os.environ.get('REGISTRY_ENABLED') != 'true':
-        return None
-    registry_id = os.environ.get('REGISTRY_ID')
-    if not registry_id or not agent_id:
+    if not agent_id:
         return None
     try:
-        from catalog.registry_client import get_agent_record
-        record = get_agent_record(registry_id, agent_id)
-    except Exception:
+        row = _read_agent_row(agent_id)
+        if row is not None and not _is_usable_created_at(row.get('createdAt')):
+            canonical_id = row.get('_canonicalRecordId')
+            if isinstance(canonical_id, str) and canonical_id and canonical_id != agent_id:
+                row = _read_agent_row(canonical_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable row is "unknown", never "old"
+        _logger.warning(
+            'agent createdAt read failed for target_agent=%s: %s', agent_id, type(exc).__name__,
+        )
         return None
-    if record is None:
-        return None
-    created_at = record.get('createdAt')
-    return created_at if isinstance(created_at, str) and created_at else None
+    created_at = (row or {}).get('createdAt')
+    return created_at if _is_usable_created_at(created_at) else None
 
 
 def _emit_release_dispatch_metric(
@@ -482,8 +502,12 @@ def _check_release_gate(
     ``org_id`` is the execution's organisation NAME. It decides only which
     enforcement mode and grandfathering cutoff apply (the stricter of the
     deployment values and that organisation's override, CIT-217 slice 2); an
-    unresolved org uses the deployment values. The pointer lookup below still
-    resolves releases for the single deployment org (``RELEASE_DEFAULT_ORG_ID``).
+    unresolved org uses the deployment values. It is also the organisation whose
+    release pointers are read: pointers are keyed (orgId, agentTargetId,
+    environment), so a pointer written for one organisation never resolves for
+    another. An execution with no organisation does no lookup at all: strict
+    refuses it (``release_org_unconfigured``) and shadow records a would-block.
+    ``RELEASE_DEFAULT_ORG_ID`` is not read here and is never substituted for it.
 
     Returns ``(refused, refusal_reason)``. ``refused`` is always False
     when ``RELEASE_DISPATCH_ENVIRONMENT`` is unset (the gate's own feature
@@ -515,11 +539,12 @@ def _check_release_gate(
     state = load_governance_state(org_id=org_id) if org_id else load_governance_state()
     enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
 
-    release_org_id = os.environ.get('RELEASE_DEFAULT_ORG_ID') or ''
+    release_org_id = org_id or ''
     if not release_org_id:
-        # Org id is unconfigured — refuse in strict, would_block in shadow,
-        # without calling DynamoDB (no meaningful lookup can happen with an
-        # empty partition key).
+        # The execution carries no organisation — refuse in strict,
+        # would_block in shadow, without calling DynamoDB (pointers are keyed
+        # by organisation, so no meaningful lookup can happen with an empty
+        # partition key, and the deployment default is not a stand-in).
         outcome = 'refused' if enforcement_mode == 'strict' else 'proceed'
         would_block = enforcement_mode != 'strict'
         _emit_release_dispatch_metric(
@@ -528,16 +553,16 @@ def _check_release_gate(
         )
         if enforcement_mode == 'strict':
             _logger.error(
-                "release dispatch refused: RELEASE_DEFAULT_ORG_ID is not "
-                "configured; set the RELEASE_DEFAULT_ORG_ID environment "
-                "variable; workflow_id=%s target_agent=%s",
+                "release dispatch refused: the execution carries no "
+                "organisation, so no release pointer can be read; "
+                "workflow_id=%s target_agent=%s",
                 workflow_id, agent_id,
             )
             return True, 'release_org_unconfigured'
         _logger.warning(
-            "release dispatch would_block: RELEASE_DEFAULT_ORG_ID is not "
-            "configured; set the RELEASE_DEFAULT_ORG_ID environment "
-            "variable; workflow_id=%s target_agent=%s",
+            "release dispatch would_block: the execution carries no "
+            "organisation, so no release pointer can be read; "
+            "workflow_id=%s target_agent=%s",
             workflow_id, agent_id,
         )
         return False, None
@@ -566,10 +591,13 @@ def _check_release_gate(
     else:
         # NO_POINTER — clean backward-compat state. Strict refuses unless
         # grandfathered via the ported pure rule.
+        # The creation time comes from the agent's own stored row. A row that
+        # carries none is NOT read as "old": under strict it grandfathers
+        # nobody (reason created_at_unresolved).
         created_at = _resolve_agent_created_at(agent_id)
         # Mode-aware: under shadow/strict a missing cutoff grandfathers
         # nobody (reason cutoff_missing); permissive is unchanged.
-        grandfather = decide_grandfathered(
+        grandfather = decide_release_grandfathered(
             created_at, getattr(state, 'effective_at', None), enforcement_mode,
         )
         grandfathered = grandfather.grandfathered

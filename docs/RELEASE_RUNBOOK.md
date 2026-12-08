@@ -195,17 +195,38 @@ governance graph snapshot, dashboards. See
 
 Each environment's Supervisor and Step Runner Lambdas read
 `RELEASE_DISPATCH_ENVIRONMENT` (the feature switch, uppercased —
-`DEV`/`STAGING`/`PROD`) and `RELEASE_DEFAULT_ORG_ID` (the named org seam),
-set per-env stack via CDK (`arbiter-stack.ts`). `resolve_release`
-(Python, unchanged) resolves that env's own pointer set at dispatch time,
-returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure is
-**not** the same as no pointer). Grandfathering and the fail-closed mode fallback (last-known-good, else
-`strict`) are inherited from the governance path. When the env vars are unset the gate
-is a forward-compatible no-op (every lookup → `NO_POINTER`).
+`DEV`/`STAGING`/`PROD`), set per-env stack via CDK (`arbiter-stack.ts`).
+`resolve_release` (Python) resolves that env's own pointer set at dispatch
+time, returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure
+is **not** the same as no pointer). The fail-closed mode fallback (last-known-good, else
+`strict`) is inherited from the governance path. When the switch is unset the
+gate is a forward-compatible no-op.
 
-> **Known constraint (follow-up, not this story):** the arbiter resolves
-> for a single `RELEASE_DEFAULT_ORG_ID` per deployment. True multi-tenant
-> per-env dispatch needs the org from the dispatch/orchestration context.
+The pointer is read for the **dispatch organisation** and the agent's
+**registry record id** (CIT-713):
+
+- Supervisor: the orchestration row's `orgId` and the agent row's `agentId`
+  (the agent name only when the row has no `agentId`). Step runner: the
+  execution row's `orgId` and the node's `agentId`. A pointer written for
+  organisation A does not resolve for a dispatch of organisation B.
+- A dispatch with no organisation does no lookup. Under `strict` it is refused
+  (`release_lookup_failed` on the supervisor, `release_org_unconfigured` on the
+  step runner); under `shadow` it records a would-block and proceeds.
+  `RELEASE_DEFAULT_ORG_ID` is no longer read by either gate.
+- With no pointer, `strict` refuses unless the agent is grandfathered. The
+  creation time is the agent row's `createdAt`. A row with no readable
+  `createdAt` is not grandfathered under `strict` (reason
+  `created_at_unresolved`). An agent created at or after the cutoff and
+  without a pointer for its organisation and environment is refused.
+
+**Before raising an environment to `strict`**, count (read-only) the agents that
+would be refused: those whose row `createdAt` is at or after the
+`/citadel/governance/effective_at/{ENVIRONMENT}` cutoff, or missing, and that
+have no pointer for the organisation and environment in
+`EnvironmentReleasePointersTable`. Promote a release for each, or accept the
+refusal. Under `shadow` every dispatch without a pointer counts as
+`would_block` in the release-dispatch metric, grandfathered or not, so rely on
+the count above, not on that metric, to size the effect.
 
 ## 12. Bootstrapping a new environment's first pointer
 

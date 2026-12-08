@@ -118,8 +118,7 @@ def test_release_gate_resolved_release_emits_canary_metric_through_gate():
          patch.object(executor, 'load_governance_state', return_value=state), \
          patch.object(executor, 'resolve_release', return_value=resolution):
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
-        os.environ['RELEASE_DEFAULT_ORG_ID'] = 'Default'
-        executor._check_release_gate('agent-A', 'wf-1', 'exec-1')
+        executor._check_release_gate('agent-A', 'wf-1', 'exec-1', org_id='acme')
 
     names = [
         datum['MetricName']
