@@ -145,9 +145,11 @@ class CircuitBreaker:
 
                 if attempt < self.max_retries:
                     delay = self._backoff_delay(attempt)
+                    # The Bedrock error text can quote request content, so log the
+                    # class and the first 200 characters only (CIT-717).
                     print(
                         f"Retryable error (attempt {attempt + 1}/{self.max_retries + 1}): "
-                        f"{e}. Retrying in {delay:.2f}s..."
+                        f"{type(e).__name__}: {str(e)[:200]}. Retrying in {delay:.2f}s..."
                     )
                     time.sleep(delay)
 
