@@ -802,13 +802,15 @@ if (app.node.tryGetContext("nag") !== "false") {
   );
 
   // COG8 — Cognito threat protection needs FeaturePlan.PLUS, which adds a
-  // per-MAU cost. Not enabled; the decision and its review date are recorded
-  // in docs/DEPLOYMENT.md ("Edge hardening decisions"). Tracked: AAF-NAG-COG8-plus.
+  // per-MAU cost. Owner decision 2026-12-08: both pools stay on ESSENTIALS.
+  // The decision, the cost of Plus and how to switch are recorded in
+  // docs/DEPLOYMENT.md ("Edge hardening decisions", "Cognito Plus (not
+  // enabled)"). Tracked: AAF-NAG-COG8-plus.
   const cog8Suppression = [
     {
       id: "AwsSolutions-COG8",
       reason:
-        "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
+        "Owner decision 2026-12-08: both pools stay on the Essentials feature plan (FeaturePlan.ESSENTIALS) because threat protection needs FeaturePlan.PLUS (per-MAU cost). The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions, Cognito Plus (not enabled)). Review before self sign-up opens. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
     },
   ];
   NagSuppressions.addResourceSuppressionsByPath(
