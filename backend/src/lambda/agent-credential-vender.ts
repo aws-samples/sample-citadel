@@ -11,6 +11,11 @@
  * Output:
  *   { credentials: { accessKeyId, secretAccessKey, sessionToken } | null, error?: string }
  *
+ * CIT-723: the role assumed for a vend is bound to that vend's computed
+ * permissions through an AssumeRole session policy, so concurrent runs of one
+ * agent (which share the role's single inline policy) cannot use each other's
+ * grants. A document STS cannot take (over 2,048 characters) is refused.
+ *
  * Wave 2b (branch fix/vender-org-scoping): `org` is REQUIRED and never
  * defaulted — fail closed with a clear error when absent. Before computing
  * any policy or creating/assuming any role, every declared dataStore/
@@ -34,6 +39,7 @@ import {
   AgentPermissions,
 } from "../utils/policy-helpers";
 import { computeModelResources } from "../utils/model-permission-resources";
+import { sessionPolicyRefusal } from "../utils/session-policy";
 
 const policyManager = new PolicyManager();
 const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -319,6 +325,28 @@ export async function handler(
       region,
     );
 
+    // CIT-723: bind this session to the permissions computed for THIS vend.
+    // The role keeps one inline policy per agent, so a concurrent vend can
+    // overwrite it; the session policy makes the session `role ∩ session`,
+    // which never exceeds this request. Refuse (fail closed) when STS cannot
+    // take the document, before the role policy is rewritten, and never assume
+    // the role without a session policy.
+    const sessionPolicy = JSON.stringify(
+      PolicyManager.buildPolicyDocument(policies),
+    );
+    const sessionPolicyRefused = sessionPolicyRefusal(sessionPolicy);
+    if (sessionPolicyRefused) {
+      console.error(
+        "Failed to vend agent credentials: session policy refusal",
+        {
+          agentId,
+          org,
+          sessionPolicyLength: sessionPolicy.length,
+        },
+      );
+      return { credentials: null, error: sessionPolicyRefused };
+    }
+
     // Fetch agent record to propagate tags to the IAM role
     const agentRecord = await getAgentRecord(agentId);
     const roleTagInput: RoleTagInput = {
@@ -341,6 +369,10 @@ export async function handler(
       agentId,
       accountId,
       "agent",
+      undefined,
+      undefined,
+      undefined,
+      sessionPolicy,
     );
 
     return {

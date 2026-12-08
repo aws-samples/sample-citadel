@@ -179,7 +179,7 @@ export async function processHealthChecks(
             try {
               const policyManager = new PolicyManager(undefined, stsClient);
               const { accountId } = await policyManager.getAccountContext();
-              // assumeScopedRole accepts no session policy, so the probe session gets the full scoped-role permissions.
+              // No session policy is passed here, so the probe session gets the full scoped-role permissions.
               scopedCreds = await policyManager.assumeScopedRole(
                 store.dataStoreId,
                 accountId,

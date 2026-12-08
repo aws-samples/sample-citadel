@@ -29,6 +29,7 @@ import {
 } from "./arn-safety";
 import { markScopedCredentials } from "../lambda/adapters/credential-guard";
 import { assertCrossAccountExternalId } from "./trust-path";
+import { sessionPolicyRefusal } from "./session-policy";
 import type { CrossAccountTrustContext } from "./cross-account-hops";
 import {
   boundaryFamilyForScope,
@@ -536,6 +537,15 @@ export class PolicyManager {
     }
   }
 
+  /**
+   * Assumes the scoped role for `resourceId`.
+   *
+   * `sessionPolicy` (CIT-723) is an inline IAM policy document, already
+   * serialised, passed as the `Policy` of the FINAL AssumeRole only; the
+   * cross-account first hop never carries it. A document over the STS limit of
+   * 2,048 characters is refused with a PermissionError before any STS call.
+   * Callers that pass none get the call they always got.
+   */
   async assumeScopedRole(
     resourceId: string,
     accountId: string,
@@ -543,7 +553,17 @@ export class PolicyManager {
     crossAccountRoleArn?: string,
     externalId?: string,
     trust?: AssumeTrustContext,
+    sessionPolicy?: string,
   ): Promise<ScopedCredentials> {
+    // CIT-723: refuse an over-size session policy before any STS call, so the
+    // role is never assumed without the policy the caller asked for.
+    if (sessionPolicy !== undefined) {
+      const refusal = sessionPolicyRefusal(sessionPolicy);
+      if (refusal) {
+        throw new PermissionError(refusal);
+      }
+    }
+
     // Backward compat: if 3rd arg looks like an ARN, treat it as crossAccountRoleArn
     let scope: PolicyScope = "datastore";
     let crossArn = crossAccountRoleArn;
@@ -628,6 +648,9 @@ export class PolicyManager {
             RoleArn: roleArn,
             RoleSessionName: `citadel-${scope}-${resourceId}`,
             ...(externalId ? { ExternalId: externalId } : {}),
+            // CIT-723: final hop only. Bounds the session to `role ∩ policy`,
+            // whatever the role's inline policy holds when the session is used.
+            ...(sessionPolicy !== undefined ? { Policy: sessionPolicy } : {}),
           }),
         );
         return result.Credentials!;
