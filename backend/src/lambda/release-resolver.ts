@@ -33,6 +33,12 @@
  * knows a foreign id learns nothing about it; the real cause is logged
  * server-side. Only an own-org row in the wrong status gets the status text.
  *
+ * Bindings (utils/release-binding.ts, shared with the promotion paths): after
+ * the organisation checks, the registry record must be the released agent's
+ * own (CIT-639) and the execution spec's projectId must equal the agent's
+ * sourceProjectId (CIT-662; an agent that names no project has none to bind).
+ * environment-release-pointer-resolver.ts re-runs both on promotion.
+ *
  * Org-check scope: RegistryRecord (via customDescriptorContent.orgId),
  * EvalRun (via its own orgId field), and EvalSuite (via its own orgId
  * field) all carry an orgId in this codebase and are checked against the
@@ -95,6 +101,11 @@ import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
 import { lookupOwnerOrganization } from "../utils/org-membership";
 import { putRelease } from "./release-store";
+import {
+  agentProjectIdFromMeta,
+  assertRecordBoundToAgent,
+  assertSpecProjectBoundToAgent,
+} from "./utils/release-binding";
 import { RegistryService } from "../services/registry-service";
 import type {
   AgentRelease,
@@ -333,8 +344,11 @@ export async function cutAgentRelease(
     refuseOpaque("registry record", "not-found", input.registryRecordId);
   }
   const recordMeta = record.customDescriptorContent
-    ? (JSON.parse(record.customDescriptorContent) as { orgId?: string })
-    : {};
+    ? (JSON.parse(record.customDescriptorContent) as {
+        orgId?: string;
+        sourceProjectId?: unknown;
+      })
+    : ({} as { orgId?: string; sourceProjectId?: unknown });
   // Org check immediately after the load, before any status check, so a
   // foreign row never reveals its status. Fail CLOSED: a descriptor that
   // lacks an orgId is refused, not treated as an all-org bypass. A missing
@@ -353,11 +367,7 @@ export async function cutAgentRelease(
   // would be false. Runs after the org refusals so a foreign or unverifiable
   // record stays opaque, and before the status check so the APPROVED rule
   // applies to the agent being released. The error names no id (as CIT-301).
-  if (record.recordId !== input.agentTargetId) {
-    throw new Error(
-      "ValidationError: registry record belongs to a different agent than the release",
-    );
-  }
+  assertRecordBoundToAgent(record.recordId, input.agentTargetId);
   if (record.status !== "APPROVED") {
     throw new Error(
       `ValidationError: registry record ${input.registryRecordId} must be APPROVED to cut a release (status: ${record.status})`,
@@ -384,6 +394,15 @@ export async function cutAgentRelease(
   if (execSpecOrgId !== callerOrgId) {
     refuseOpaque("exec spec", "cross-org", input.execSpecId);
   }
+  // CIT-662: the spec must belong to the agent's project. Own-org rows only
+  // reach here (both org checks above are opaque), so the error leaks nothing
+  // across tenants. An agent that names no project has none to bind (see
+  // utils/release-binding.ts). Before the status check, like the record
+  // binding above.
+  assertSpecProjectBoundToAgent(
+    agentProjectIdFromMeta(recordMeta),
+    execSpec.projectId,
+  );
   if (execSpec.status !== "APPROVED") {
     throw new Error(
       `ValidationError: exec spec ${input.execSpecId} must be APPROVED to cut a release (status: ${execSpec.status})`,

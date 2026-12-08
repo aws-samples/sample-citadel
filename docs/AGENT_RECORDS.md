@@ -531,6 +531,51 @@ registry record: it must first resolve `sourceProjectId`, then query the
 project-keyed table. See the `_projectIdFromRegistryRecord` /
 `get_source_project_id` helpers in both language bindings.
 
+### Release cuts and promotion (CIT-639, CIT-662)
+
+`cutAgentRelease` (`backend/src/lambda/release-resolver.ts`) snapshots an
+approved registry record, pins an approved `ExecutionSpecification` and an
+eval run, and stores an immutable release. Two bindings tie those inputs to
+the agent being released. Both are defined once in
+`backend/src/lambda/utils/release-binding.ts`.
+
+- **Record binding.** The loaded record's `recordId` must equal the release's
+  `agentTargetId`.
+- **Project binding.** The agent's project is `sourceProjectId` in the
+  record's `customDescriptorContent`. The execution spec's project is
+  `ExecutionSpecification.projectId`. When the agent names a project, the two
+  must be equal.
+
+An agent whose descriptor names no project (`sourceProjectId` absent, null or
+empty) has no project to bind, so the project binding does not apply to it
+and the organisation checks are its only boundary. Agents created directly
+through `createAgentConfig`, imported agents and platform agents carry no
+`sourceProjectId`, so they can still be released. A `sourceProjectId` that is
+present but not a string is refused; it is never read as "no project".
+
+An agent fabricated through intake carries the intake session id as `sourceProjectId`. When that session is linked to a project with a different id, a cut against that project's spec is refused; mapping the session to its linked project is an open follow-up.
+
+An agent fabricated by the Supervisor inside an orchestration carries the orchestration id as `sourceProjectId`. `create_orchestration` (`arbiter/supervisor/index.py`) mints that id as a new uuid, so it names no project, and every cut of such an agent is refused until the follow-up maps it to a real project.
+
+Order at the cut: permission, record organisation, record binding, record
+status, spec organisation, project binding, spec status. Organisation
+refusals are opaque ("not found", no id, no status), so a caller learns
+nothing about another tenant's rows; the binding refusals name no id and are
+only reachable for rows of the caller's own organisation.
+
+`promoteEnvironmentReleasePointer`, `startCanary` and `promoteCanary`
+(`backend/src/lambda/environment-release-pointer-resolver.ts`) re-run both
+bindings on the release they are about to make live, with the same check
+functions. A release cut before a binding existed is refused at promotion
+unless it satisfies it. Promotion reads the agent's record id and descriptor
+from the release's own `agentConfig` snapshot and the project of the release's
+`execSpecId` from `ExecutionSpecificationsTable`.
+
+Accepted residual: the prompt, model, tool and policy snapshots are supplied
+by the caller and are not checked against the agent. They feed the release
+record and its diff and never dispatch. See RR-14 in
+[RISK_REGISTER.md](RISK_REGISTER.md).
+
 ### Registry vs AppsTable — Complementary model
 
 The retrofit retires `AgentApp`-as-agent-catalog, not `AppsTable` itself.

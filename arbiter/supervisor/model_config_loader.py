@@ -13,16 +13,22 @@ item, a malformed catalog item, or any other exception — returns the
 caller-supplied fallback and logs a warning. It never raises and never crashes
 module import.
 
-The read is a cold-start read (one config get + one catalog scan per Lambda
-container). TTL caching can be layered on later without changing the contract.
+The read is a cold-start read (one config get + one catalog scan that follows
+every page, per Lambda container). TTL caching can be layered on later without
+changing the contract.
 """
 import logging
 import os
 
+from common.dynamo_pagination import paginate_pages
 from common.model_mapping import resolve_model_id_from_items, resolve_model_key_to_id
 from common.model_types import LocalityMode, Modality, SlotRequirements
 
 logger = logging.getLogger(__name__)
+
+# Hard cap on catalogue scan pages. The catalogue is a few hundred rows, so a
+# real table ends far below this; hitting it means the scan is not ending.
+_CATALOG_MAX_PAGES = 1000
 
 _SLOT = 'supervisor'
 _REQUIREMENTS = SlotRequirements(
@@ -30,6 +36,24 @@ _REQUIREMENTS = SlotRequirements(
     modality=Modality.TEXT,
     requires_converse=True,
 )
+
+
+def _scan_catalog(resource, catalog_table):
+    """Return every row of the model catalogue, following every scan page.
+
+    One scan page (at most 1 MB) drops later catalogue rows without an error
+    once the table outgrows it (CIT-718). A failure on any page, or a hit page
+    cap, raises to the caller's handler, which returns its fallback: a partial
+    catalogue is never used as if it were complete.
+    """
+    catalog_items = []
+    for page in paginate_pages(
+        resource.Table(catalog_table).scan,
+        max_pages=_CATALOG_MAX_PAGES,
+        raise_on_cap=True,
+    ):
+        catalog_items.extend(page.get('Items', []))
+    return catalog_items
 
 
 def load_model_id(*, region, fallback_model_id, dynamodb_resource=None):
@@ -48,7 +72,7 @@ def load_model_id(*, region, fallback_model_id, dynamodb_resource=None):
         import boto3
         resource = dynamodb_resource or boto3.resource('dynamodb')
         config_item = resource.Table(config_table).get_item(Key={'scope': 'platform'}).get('Item')
-        catalog_items = resource.Table(catalog_table).scan().get('Items', [])
+        catalog_items = _scan_catalog(resource, catalog_table)
         return resolve_model_id_from_items(
             slot=_SLOT,
             requirements=_REQUIREMENTS,
@@ -88,7 +112,7 @@ def resolve_agent_override(model_key, region, dynamodb_resource=None):
                 Key={'scope': 'platform'}
             ).get('Item') or {}
             locality = config_item.get('localityMode') or 'off'
-        catalog_items = resource.Table(catalog_table).scan().get('Items', [])
+        catalog_items = _scan_catalog(resource, catalog_table)
         return resolve_model_key_to_id(
             model_key,
             catalog_items,

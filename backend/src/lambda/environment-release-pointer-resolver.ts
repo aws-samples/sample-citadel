@@ -110,6 +110,11 @@ import {
 import { writeReleaseGateFinding } from "./utils/release-gate-finding-writer";
 import { writeReleasePromotionApprovalFinding } from "./utils/release-promotion-approval-writer";
 import { releaseDiff } from "./release-diff-resolver";
+import {
+  agentProjectIdFromDescriptorContent,
+  assertRecordBoundToAgent,
+  assertSpecProjectBoundToAgent,
+} from "./utils/release-binding";
 import { publishEvent, createReleaseEvent, EventTypes } from "../utils/events";
 import {
   getEnvironmentReleasePointer,
@@ -135,6 +140,10 @@ import type {
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
+
+function executionSpecsTable(): string {
+  return process.env.EXECUTION_SPECS_TABLE!;
+}
 
 function agentReleasesTable(): string {
   return process.env.AGENT_RELEASES_TABLE!;
@@ -791,6 +800,41 @@ function assertReleaseBelongsToAgent(
 }
 
 /**
+ * Re-checks, at the moment a release becomes live, the two bindings the cut
+ * enforces (CIT-639 record, CIT-662 project), using the cut's own check
+ * functions (utils/release-binding.ts). A release cut before a rule existed
+ * is therefore held to it when promoted. Reads only what the release already
+ * pins: the agent's record id and descriptor from its own immutable
+ * `agentConfig` snapshot, and the project of its `execSpecId`. The release is
+ * already known to be the caller's org's, so the refusals name no id.
+ */
+async function assertReleaseBindingHolds(release: AgentRelease): Promise<void> {
+  assertRecordBoundToAgent(release.agentConfig.sourceId, release.agentTargetId);
+  const agentProjectId = agentProjectIdFromDescriptorContent(
+    release.agentConfig.content,
+  );
+  const res = await docClient.send(
+    new GetCommand({
+      TableName: executionSpecsTable(),
+      Key: { specId: release.execSpecId },
+      ProjectionExpression: "projectId",
+    }),
+  );
+  const specProjectId = (res.Item as { projectId?: unknown } | undefined)
+    ?.projectId;
+  if (typeof specProjectId !== "string") {
+    console.error(
+      "environment-release-pointer-resolver: exec spec unreadable",
+      {
+        releaseId: release.releaseId,
+      },
+    );
+    throw new Error("ValidationError: exec spec not found");
+  }
+  assertSpecProjectBoundToAgent(agentProjectId, specProjectId);
+}
+
+/**
  * promoteEnvironmentReleasePointer — validates the target release EXISTS
  * and belongs to the caller's org, runs the quality gate
  * (validateReleaseGate), then moves the (org, agentTargetId,
@@ -827,6 +871,7 @@ export async function promoteEnvironmentReleasePointer(
     );
   }
   assertReleaseBelongsToAgent(targetRelease, input.agentTargetId);
+  await assertReleaseBindingHolds(targetRelease);
 
   // Read the current pointer BEFORE adjacency, the quality gate and the
   // approval check, and derive expectedVersion from this read. The gate
@@ -956,6 +1001,7 @@ export async function startCanary(
     );
   }
   assertReleaseBelongsToAgent(candidate, input.agentTargetId);
+  await assertReleaseBindingHolds(candidate);
 
   // The env must already have a current STABLE pointer to canary against
   // — a canary splits traffic between the running stable release and the
@@ -1118,6 +1164,7 @@ export async function promoteCanary(
     );
   }
   assertReleaseBelongsToAgent(candidate, input.agentTargetId);
+  await assertReleaseBindingHolds(candidate);
 
   // D4 — re-run the full promotion gate at the moment of full cutover.
   await assertLadderAdjacency(
