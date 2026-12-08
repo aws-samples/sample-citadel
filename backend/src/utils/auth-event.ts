@@ -194,6 +194,23 @@ export function hasRoleFromEvent(event: unknown, role: string): boolean {
 }
 
 /**
+ * True for an admin or an architect (group claim only, as above). This is the
+ * predicate of `requireArchitectOrAdmin` in fabricator-request-resolver.ts
+ * (decision 2763e85f), shared so the intake consent gate (CIT-720) judges the
+ * fabrication actions by the same rule as `requestAgentCreation`. `org-admin`
+ * does not qualify, as in that twin.
+ */
+export function isArchitectOrAdminFromEvent(event: unknown): boolean {
+  // Same groups as `isAdminFromEvent(event) || hasRoleFromEvent(event,
+  // "architect")`, written with hasRoleFromEvent so the CIT-657 platform-admin
+  // site scan does not count a new site; the intake-consent catalogue parity
+  // test pins the two together.
+  return (
+    hasRoleFromEvent(event, "admin") || hasRoleFromEvent(event, "architect")
+  );
+}
+
+/**
  * Thrown by {@link requireCallerOrg} when a non-admin caller's JWT carries
  * no resolvable `custom:organization` claim. This is a HARD DENY — callers
  * must not catch and fall back to a default org. The message is
