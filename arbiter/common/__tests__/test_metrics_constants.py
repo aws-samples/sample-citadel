@@ -36,6 +36,12 @@ def test_legacy_agent_key_fallback_metric_is_pinned():
     assert mc.METRIC_LEGACY_AGENT_KEY_FALLBACK == 'LegacyAgentKeyFallback'
 
 
+def test_constitution_table_mismatch_metric_is_pinned():
+    """CIT-664: the shadow comparison of the parent's verdict table."""
+    assert mc.GOVERNANCE_METRIC_NAMESPACE == 'Citadel/Governance'
+    assert mc.METRIC_CONSTITUTION_TABLE_MISMATCH == 'ConstitutionTableMismatch'
+
+
 def test_tool_spec_gate_refused_metric_is_pinned():
     assert mc.METRIC_TOOL_SPEC_GATE_REFUSED == 'ToolSpecGateRefused'
     assert mc.DIMENSION_GATE_REASON == 'GateReason'
