@@ -148,6 +148,20 @@ def _eval_single_condition(item, expr, names, values):
     the inequality gate for worker first-write-wins. True => write allowed.
     """
     expr = expr.strip()
+    if expr.startswith('(') and expr.endswith(')'):
+        # CIT-701 skip writes append one ``(a OR b OR c)`` group.
+        return any(
+            _eval_single_condition(item, part, names, values)
+            for part in expr[1:-1].split(' OR ')
+        )
+    if expr.startswith('attribute_not_exists(') and expr.endswith(')'):
+        target = item
+        for seg in (s.strip() for s in expr[len('attribute_not_exists('):-1].split('.')):
+            seg = names[seg] if seg.startswith('#') else seg
+            if not (isinstance(target, dict) and seg in target):
+                return True
+            target = target[seg]
+        return False
     op = '<>' if '<>' in expr else '='
     lhs, rhs = expr.split(op, 1)
     segments = [seg.strip() for seg in lhs.strip().split('.')]
