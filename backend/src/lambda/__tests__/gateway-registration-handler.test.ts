@@ -126,10 +126,11 @@ function makeEvent(
     | "integration.disconnect.requested"
     | "unrelated.detail-type",
   detail: ConnectDetail,
+  id: string = `evt-${detail.integrationId}`,
 ): EventBridgeEvent<string, ConnectDetail> {
   return {
     version: "0",
-    id: `evt-${detail.integrationId}`,
+    id,
     "detail-type": detailType,
     source: "citadel.backend",
     account: "123456789012",
@@ -1408,7 +1409,7 @@ describe("gateway-registration-handler — disconnect vs delete idempotency keys
     );
   });
 
-  test("connect keeps its integration-scoped key", async () => {
+  test("connect is keyed on the event id", async () => {
     const keys = useStatefulGuard();
 
     await handler(
@@ -1419,6 +1420,190 @@ describe("gateway-registration-handler — disconnect vs delete idempotency keys
       }),
     );
 
-    expect(keys).toEqual(["integration.connect.requested:conf-del"]);
+    expect(keys).toEqual(["integration.connect.requested:evt-conf-del"]);
+  });
+});
+
+// ===========================================================================
+// CIT-724. The claim used to be `<detailType>[:<operation>]:<integrationId>`,
+// which no second user request could change, and the guard keeps a claim after
+// success. A repeat connect or a second disconnect inside the claim's life was
+// dropped. The claim is now keyed on the EventBridge event id: a redelivery of
+// one event shares its id and still dedupes; two user requests have two ids.
+// ===========================================================================
+describe("gateway-registration-handler — idempotency claim keyed on the event id (CIT-724)", () => {
+  const disconnectDetail = (gatewayTargetId: string) => ({
+    integrationId: "mcp-1",
+    integrationType: "MCP_SERVER",
+    orgId: "org-1",
+    gatewayTargetId,
+    keepResources: true,
+  });
+
+  // Real IdempotencyGuard over an in-memory table: the conditional put the
+  // guard sends is evaluated against a Map instead of DynamoDB.
+  function useRealGuardOverMemoryTable(): Map<string, unknown> {
+    const table = new Map<string, unknown>();
+    const { IdempotencyGuard: RealGuard } = jest.requireActual(
+      "../../utils/idempotency",
+    );
+    const guard = new RealGuard("test-idempotency-table");
+    mockWithIdempotency.mockImplementation(
+      (key: string, fn: () => Promise<unknown>) =>
+        guard.withIdempotency(key, fn),
+    );
+    ddbMock.on(PutCommand).callsFake((input: { Item: { eventId: string } }) => {
+      if (table.has(input.Item.eventId)) {
+        const err = new Error("The conditional request failed");
+        err.name = "ConditionalCheckFailedException";
+        throw err;
+      }
+      table.set(input.Item.eventId, input.Item);
+      return {};
+    });
+    ddbMock
+      .on(DeleteCommand)
+      .callsFake((input: { Key: { eventId: string } }) => {
+        table.delete(input.Key.eventId);
+        return {};
+      });
+    return table;
+  }
+
+  function recordKeys(): string[] {
+    const keys: string[] = [];
+    mockWithIdempotency.mockImplementation(
+      async (key: string, fn: () => Promise<unknown>) => {
+        keys.push(key);
+        await fn();
+        return { executed: true };
+      },
+    );
+    return keys;
+  }
+
+  beforeEach(() => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [integrationItem({ integrationId: "mcp-1" })],
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+    ddbMock.on(DeleteCommand).resolves({});
+    bedrockMock.on(DeleteGatewayTargetCommand).resolves({});
+  });
+
+  test("two disconnects of one integration with different event ids get different keys", async () => {
+    const keys = recordKeys();
+
+    await handler(
+      makeEvent(
+        "integration.disconnect.requested",
+        disconnectDetail("tgt-1"),
+        "evt-A",
+      ),
+    );
+    await handler(
+      makeEvent(
+        "integration.disconnect.requested",
+        disconnectDetail("tgt-2"),
+        "evt-B",
+      ),
+    );
+
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).not.toBe(keys[1]);
+  });
+
+  test("a second disconnect after a reconnect deletes the new gateway target", async () => {
+    useRealGuardOverMemoryTable();
+
+    await handler(
+      makeEvent(
+        "integration.disconnect.requested",
+        disconnectDetail("tgt-1"),
+        "evt-A",
+      ),
+    );
+    await handler(
+      makeEvent(
+        "integration.disconnect.requested",
+        disconnectDetail("tgt-2"),
+        "evt-B",
+      ),
+    );
+
+    const deleted = bedrockMock
+      .commandCalls(DeleteGatewayTargetCommand)
+      .map((c) => c.args[0].input.targetId);
+    expect(deleted).toEqual(["tgt-1", "tgt-2"]);
+  });
+
+  test("a redelivery of the same event id still runs the handler once", async () => {
+    useRealGuardOverMemoryTable();
+
+    const event = makeEvent(
+      "integration.disconnect.requested",
+      disconnectDetail("tgt-1"),
+      "evt-A",
+    );
+    await handler(event);
+    await handler(event);
+
+    expect(bedrockMock.commandCalls(DeleteGatewayTargetCommand)).toHaveLength(
+      1,
+    );
+  });
+
+  test("a repeat connect with a new event id runs and reconciles to CONNECTED", async () => {
+    useRealGuardOverMemoryTable();
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "conf-123",
+          gatewayTargetId: "tgt-conf-existing",
+        }),
+      ],
+    });
+    bedrockMock
+      .on(CreateGatewayTargetCommand)
+      .resolvesOnce({ targetId: "tgt-conf-existing" })
+      .rejects(
+        Object.assign(new Error("Target already exists"), {
+          name: "ConflictException",
+        }),
+      );
+    const detail = {
+      integrationId: "conf-123",
+      integrationType: "CONFLUENCE",
+      orgId: "org-1",
+      credentialProviderArn: REAL_PROVIDER_ARN,
+    };
+
+    await handler(makeEvent("integration.connect.requested", detail, "evt-A"));
+    await handler(makeEvent("integration.connect.requested", detail, "evt-B"));
+
+    expect(bedrockMock.commandCalls(CreateGatewayTargetCommand)).toHaveLength(
+      2,
+    );
+    const statuses = ddbMock
+      .commandCalls(UpdateCommand)
+      .map((c) => c.args[0].input.ExpressionAttributeValues![":status"]);
+    expect(statuses).toEqual(["CONNECTED", "CONNECTED"]);
+  });
+
+  test("disconnect and delete events keep different keys even with one event id", async () => {
+    const keys = recordKeys();
+    const detail = (keepResources: boolean) => ({
+      ...disconnectDetail("tgt-1"),
+      keepResources,
+    });
+
+    await handler(
+      makeEvent("integration.disconnect.requested", detail(true), "evt-X"),
+    );
+    await handler(
+      makeEvent("integration.disconnect.requested", detail(false), "evt-X"),
+    );
+
+    expect(keys[0]).not.toBe(keys[1]);
   });
 });
