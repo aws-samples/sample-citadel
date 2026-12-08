@@ -436,7 +436,11 @@ export async function reopenADR(
       TableName: ADR_REOPEN_ATTEMPTS_TABLE,
       Key: { attemptId },
       UpdateExpression: "SET authResult = :ar",
-      ExpressionAttributeValues: { ":ar": authResult },
+      // CIT-688: the outcome is written once. A row that already left
+      // PENDING (or does not exist) fails with ConditionalCheckFailedException,
+      // which propagates before any event or ADR write.
+      ConditionExpression: "authResult = :pending",
+      ExpressionAttributeValues: { ":ar": authResult, ":pending": "PENDING" },
     }),
   );
 
@@ -474,7 +478,11 @@ export async function reopenADR(
         TableName: ADR_REOPEN_ATTEMPTS_TABLE,
         Key: { attemptId },
         UpdateExpression: "SET transitionError = :te",
-        ExpressionAttributeValues: { ":te": msg },
+        // CIT-688: only an existing ALLOWED attempt gets a transitionError,
+        // and only once, so a past attempt cannot be rewritten.
+        ConditionExpression:
+          "attribute_exists(attemptId) AND authResult = :allowed AND attribute_not_exists(transitionError)",
+        ExpressionAttributeValues: { ":te": msg, ":allowed": "ALLOWED" },
       }),
     );
     throw err;

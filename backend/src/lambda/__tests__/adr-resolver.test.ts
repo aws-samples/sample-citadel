@@ -1133,6 +1133,143 @@ describe("adr-resolver", () => {
         expect(allowed.has(key)).toBe(true);
       }
     });
+
+    // ── CIT-688: the audit table is append-only for this resolver ────────
+    //
+    // The resolver may only (a) put a new attempt row that does not exist
+    // yet, (b) set authResult once, while it is still PENDING, and (c) set
+    // transitionError once, on an ALLOWED row. The IAM grant in
+    // governance-stack.ts allows exactly PutItem and UpdateItem limited to
+    // these attributes; these tests pin the request shapes that grant fits.
+
+    function ccf(): Error {
+      const e = new Error("The conditional request failed");
+      e.name = "ConditionalCheckFailedException";
+      return e;
+    }
+
+    test("CIT-688a. the authResult update only applies while authResult is PENDING", async () => {
+      ddbMock.on(GetCommand).resolves({ Item: lockedAdr() });
+      ddbMock.on(PutCommand).resolves({});
+      ddbMock
+        .on(UpdateCommand, { TableName: AUDIT_TABLE })
+        .resolves({})
+        .on(UpdateCommand, { TableName: ADRS_TABLE })
+        .resolves({ Attributes: { ...lockedAdr(), status: "REOPENED" } });
+
+      await reopenADR(
+        "adr-1",
+        "p",
+        true,
+        "r",
+        auditAuthContextFor("architect"),
+      );
+
+      const { puts, updates } = auditCommands();
+      const attemptId = (puts[0].args[0].input.Item as { attemptId: string })
+        .attemptId;
+      const input = updates[0].args[0].input;
+      expect(input.Key).toEqual({ attemptId });
+      expect(input.UpdateExpression).toBe("SET authResult = :ar");
+      expect(input.ConditionExpression).toBe("authResult = :pending");
+      expect(input.ExpressionAttributeValues).toEqual({
+        ":ar": "ALLOWED",
+        ":pending": "PENDING",
+      });
+    });
+
+    test("CIT-688b. a second authResult update on the same attempt is refused and nothing else runs", async () => {
+      ddbMock.on(GetCommand).resolves({ Item: lockedAdr() });
+      ddbMock.on(PutCommand).resolves({});
+      // The row already left PENDING, so the conditional update fails.
+      ddbMock.on(UpdateCommand, { TableName: AUDIT_TABLE }).rejects(ccf());
+
+      await expect(
+        reopenADR("adr-1", "p", true, "r", auditAuthContextFor("architect")),
+      ).rejects.toThrow(/conditional/i);
+
+      // No governance event and no ADR write follow a refused update.
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+      const adrUpdates = ddbMock
+        .commandCalls(UpdateCommand)
+        .filter((c) => c.args[0].input.TableName === ADRS_TABLE);
+      expect(adrUpdates).toHaveLength(0);
+    });
+
+    test("CIT-688c. the transitionError update only applies once, on an existing ALLOWED attempt", async () => {
+      ddbMock
+        .on(GetCommand)
+        .resolves({ Item: lockedAdr({ status: "PROPOSED" }) });
+      ddbMock.on(PutCommand).resolves({});
+      ddbMock.on(UpdateCommand).resolves({});
+
+      await expect(
+        reopenADR("adr-1", "p", true, "r", auditAuthContextFor("architect")),
+      ).rejects.toThrow(/Invalid status transition/);
+
+      const { updates } = auditCommands();
+      const input = updates[1].args[0].input;
+      expect(input.UpdateExpression).toBe("SET transitionError = :te");
+      expect(input.ConditionExpression).toBe(
+        "attribute_exists(attemptId) AND authResult = :allowed AND attribute_not_exists(transitionError)",
+      );
+      expect(input.ExpressionAttributeValues![":allowed"]).toBe("ALLOWED");
+    });
+
+    test("CIT-688d. a second transitionError update on the same attempt is refused", async () => {
+      ddbMock
+        .on(GetCommand)
+        .resolves({ Item: lockedAdr({ status: "PROPOSED" }) });
+      ddbMock.on(PutCommand).resolves({});
+      ddbMock
+        .on(UpdateCommand, { TableName: AUDIT_TABLE })
+        .resolvesOnce({})
+        .rejects(ccf());
+
+      // The refusal surfaces; the earlier error text is not silently kept.
+      await expect(
+        reopenADR("adr-1", "p", true, "r", auditAuthContextFor("architect")),
+      ).rejects.toThrow(/conditional/i);
+    });
+
+    test("CIT-688e. the resolver only puts and updates the audit table, and only authResult and transitionError", async () => {
+      // One run per outcome: allowed, denied, lifecycle-rejected.
+      const runs: Array<[string, "architect" | "developer"]> = [
+        ["LOCKED", "architect"],
+        ["LOCKED", "developer"],
+        ["PROPOSED", "architect"],
+      ];
+      const seen = new Set<string>();
+      const names = new Set<string>();
+      for (const [status, role] of runs) {
+        ddbMock.reset();
+        ddbMock.on(GetCommand).resolves({ Item: lockedAdr({ status }) });
+        ddbMock.on(PutCommand).resolves({});
+        ddbMock.on(UpdateCommand).resolves({});
+        await reopenADR(
+          "adr-1",
+          "p",
+          true,
+          "r",
+          auditAuthContextFor(role),
+        ).catch(() => undefined);
+        for (const call of ddbMock.calls()) {
+          const input = call.args[0].input as {
+            TableName?: string;
+            UpdateExpression?: string;
+          };
+          if (input.TableName !== AUDIT_TABLE) continue;
+          seen.add(call.args[0].constructor.name);
+          for (const m of (input.UpdateExpression ?? "").matchAll(
+            /(\w+) = :/g,
+          )) {
+            names.add(m[1]);
+          }
+        }
+      }
+      expect([...seen].sort()).toEqual(["PutCommand", "UpdateCommand"]);
+      expect([...names].sort()).toEqual(["authResult", "transitionError"]);
+    });
   });
 
   // ── reopenADR dispatch via handler ────────────────────────────────────
