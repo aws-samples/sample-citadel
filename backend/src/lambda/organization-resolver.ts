@@ -5,6 +5,7 @@ import {
   isAdminFromEvent,
   extractOrgFromEvent,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   orgNameReservationKey as nameReservationKey,
   type NameReservationItem,
@@ -919,6 +920,7 @@ async function getTagPolicy(
 
   // Unknown organisation (admin only reaches here): nothing to read.
   if (!orgName) return null;
+  auditCrossOrg(event, "organization-resolver#getTagPolicy", "read", orgName);
 
   const { policy } = await readTagPolicyRow(orgId, orgName);
   return policy ?? null;

@@ -35,14 +35,23 @@
  *    left the project's organization is denied
  *
  * Admin bypass is preserved via `isAdminFromEvent`, matching the sibling
- * helpers' convention exactly (short-circuits BEFORE the DynamoDB read, so
- * an admin's request never even needs the row to exist).
+ * helpers' convention: an admin passes the organisation comparison. Since
+ * CIT-657 PR 2 the admin path reads the project first, like
+ * assertProjectAccess, for two reasons: a project that does not exist now
+ * fails for an admin exactly as it does for a member, and the project's
+ * organisation is known, so an admin's use of another organisation's project
+ * is reported (utils/platform-admin-audit.ts). The organisation of the
+ * project is returned for the callers that audit their own site.
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { getUserId } from "./appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
 import { projectAccessAllowed } from "./project-access-policy";
+import {
+  auditCrossOrg,
+  type PlatformAdminAccess,
+} from "./platform-admin-audit";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -72,14 +81,18 @@ interface ProjectOrgRow {
  * success. Must be called BEFORE any write or before returning any data
  * derived from the project's governance sub-resources (ADRs, exec specs,
  * rounds, assessments).
+ *
+ * `access` says what the caller does with the project, for the platform-admin
+ * audit: an admin on another organisation's project is reported, as a write
+ * unless the caller says it only reads. Returns the project's organisation
+ * (undefined for a legacy org-less project).
  */
 export async function assertProjectOrgAccess(
   projectId: string,
   event: unknown,
-): Promise<void> {
-  if (isAdminFromEvent(event)) {
-    return;
-  }
+  access: PlatformAdminAccess = "write",
+): Promise<string | undefined> {
+  const admin = isAdminFromEvent(event);
 
   if (typeof projectId !== "string" || projectId.length === 0) {
     throw new ProjectOrgAccessError();
@@ -88,7 +101,7 @@ export async function assertProjectOrgAccess(
   const callerId = getUserId(
     (event as { identity?: Parameters<typeof getUserId>[0] })?.identity,
   );
-  if (!callerId || callerId === "anonymous") {
+  if (!admin && (!callerId || callerId === "anonymous")) {
     throw new ProjectOrgAccessError();
   }
 
@@ -110,6 +123,20 @@ export async function assertProjectOrgAccess(
   if (!project) {
     throw new ProjectOrgAccessError();
   }
+  const projectOrg =
+    typeof project.organization === "string" && project.organization.length > 0
+      ? project.organization
+      : undefined;
+
+  if (admin) {
+    auditCrossOrg(
+      event,
+      "project-org-access#assertProjectOrgAccess",
+      access,
+      projectOrg,
+    );
+    return projectOrg;
+  }
 
   // A legacy org-less project is decided by ownership alone; skip the org
   // lookup (and its failure modes) in that case.
@@ -120,4 +147,5 @@ export async function assertProjectOrgAccess(
   if (!projectAccessAllowed(project, callerId, callerOrg)) {
     throw new ProjectOrgAccessError();
   }
+  return projectOrg;
 }

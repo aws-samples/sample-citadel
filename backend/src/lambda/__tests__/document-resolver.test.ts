@@ -87,6 +87,7 @@ describe("document-resolver", () => {
         "victim-proj",
         "user-123",
         expect.anything(),
+        "read",
       );
       expect(s3Mock.commandCalls(GetObjectCommand)).toHaveLength(0);
     });
@@ -160,6 +161,7 @@ describe("document-resolver", () => {
         "my-proj",
         "user-123",
         expect.anything(),
+        "read",
       );
       expect(s3Mock.commandCalls(GetObjectCommand)).toHaveLength(1);
     });

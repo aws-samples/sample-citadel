@@ -430,10 +430,10 @@ export const handler: AppSyncResolverHandler<
         });
         return await generateUploadUrl(args.input, userId);
       case "listProjectDocuments":
-        await assertProjectAccess(args.projectId, userId, event);
+        await assertProjectAccess(args.projectId, userId, event, "read");
         return await listProjectDocuments(args.projectId);
       case "getDocumentIngestionStatus":
-        await assertProjectAccess(args.projectId, userId, event);
+        await assertProjectAccess(args.projectId, userId, event, "read");
         return await getDocumentIngestionStatus(
           resolveProjectDocumentKey(args.projectId, args.documentKey),
         );

@@ -37,9 +37,9 @@ describe("assertProjectOrgAccess", () => {
       Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
     });
     const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-    await expect(
-      assertProjectOrgAccess("proj-1", event),
-    ).resolves.toBeUndefined();
+    await expect(assertProjectOrgAccess("proj-1", event)).resolves.toBe(
+      "org-a",
+    );
   });
 
   test("throws when the project owner's current org differs from the project's org", async () => {
@@ -125,26 +125,53 @@ describe("assertProjectOrgAccess", () => {
         "cognito:groups": ["admin"],
       },
     };
-    await expect(
-      assertProjectOrgAccess("proj-1", event),
-    ).resolves.toBeUndefined();
+    await expect(assertProjectOrgAccess("proj-1", event)).resolves.toBe(
+      "org-a",
+    );
   });
 
-  test("admin bypass does not require a DynamoDB read of the project at all", async () => {
-    // Sanity: the admin bypass short-circuits before the fetch, matching
-    // assertRowOrg's isAdminFromEvent(event) early-return convention.
-    ddbMock.on(GetCommand).rejects(new Error("should not be called"));
+  test("admin reads the project once (CIT-657), so the organisation is known to the audit", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
+    });
     const event = {
-      identity: {
-        sub: "admin-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
+      identity: { sub: "admin-1", "cognito:groups": ["admin"] },
     };
-    await expect(
-      assertProjectOrgAccess("proj-1", event),
-    ).resolves.toBeUndefined();
-    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    await assertProjectOrgAccess("proj-1", event);
+    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(1);
+  });
+
+  test("a project that does not exist fails for an admin exactly as it does for a member", async () => {
+    ddbMock.on(GetCommand).resolves({});
+    const admin = { identity: { sub: "admin-1", "cognito:groups": ["admin"] } };
+    const member = {
+      identity: { sub: "u1", "custom:organization": "org-a" },
+    };
+    const adminError = await assertProjectOrgAccess("proj-x", admin).catch(
+      (e: unknown) => e,
+    );
+    const memberError = await assertProjectOrgAccess("proj-x", member).catch(
+      (e: unknown) => e,
+    );
+    expect(adminError).toBeInstanceOf(ProjectOrgAccessError);
+    expect(memberError).toBeInstanceOf(ProjectOrgAccessError);
+    expect((adminError as Error).message).toBe((memberError as Error).message);
+  });
+
+  test("an admin is refused when the project table is not configured or the id is empty, like a member", async () => {
+    const admin = { identity: { sub: "admin-1", "cognito:groups": ["admin"] } };
+    await expect(assertProjectOrgAccess("", admin)).rejects.toThrow(
+      ProjectOrgAccessError,
+    );
+    const saved = process.env.PROJECTS_TABLE;
+    delete process.env.PROJECTS_TABLE;
+    try {
+      await expect(assertProjectOrgAccess("proj-1", admin)).rejects.toThrow(
+        ProjectOrgAccessError,
+      );
+    } finally {
+      process.env.PROJECTS_TABLE = saved;
+    }
   });
 
   test("ProjectOrgAccessError carries an Access denied message", async () => {

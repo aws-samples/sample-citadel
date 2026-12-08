@@ -46,7 +46,7 @@ export const handler = async (event: GenerateReportUrlEvent) => {
     // presign, reusing the same gate document-upload-resolver.ts uses.
     // Fail closed on any identity/lookup failure.
     const userId = getUserId(event.identity);
-    await assertProjectAccess(projectId, userId, event);
+    await assertProjectAccess(projectId, userId, event, "read");
 
     // Get project name from DynamoDB
     const projectResult = await docClient.send(

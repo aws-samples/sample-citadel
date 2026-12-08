@@ -230,7 +230,7 @@ export async function getInterrogationRound(
   );
   const round = (res.Item as InterrogationRound | undefined) ?? null;
   if (round && event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "read");
   }
   return round;
 }
@@ -240,7 +240,7 @@ export async function listInterrogationRounds(
   event?: unknown,
 ): Promise<InterrogationRound[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "read");
   }
   const res = await docClient.send(
     new QueryCommand({

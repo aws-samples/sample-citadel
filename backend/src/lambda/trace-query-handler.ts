@@ -54,6 +54,7 @@ import {
   type HttpResponse,
   type OwnershipResult,
 } from "./utils/trace-http-shared";
+import { auditCrossOrgHttp } from "../utils/platform-admin-audit";
 import { buildCorrelationFilter, buildRunIdFilter } from "./utils/xray-filter";
 import { shapeTraces, type XRayTraceLike } from "./utils/xray-waterfall";
 import {
@@ -398,6 +399,12 @@ async function handleByExecution(
     // 403 BEFORE any X-Ray call — no fetchTracesByCorrelationId reached.
     return forbidden();
   }
+  auditCrossOrgHttp(
+    event,
+    "trace-query-handler#handleByExecution",
+    "read",
+    ownership.orgId,
+  );
 
   const executionRecord = ownership.entryTimestamp;
   return handleEntryKeyRoute(
@@ -425,6 +432,12 @@ async function handleByConversation(
   if (ownership.orgId !== claimOrg && !isAdmin) {
     return forbidden();
   }
+  auditCrossOrgHttp(
+    event,
+    "trace-query-handler#handleByConversation",
+    "read",
+    ownership.orgId,
+  );
 
   return handleEntryKeyRoute(
     event,

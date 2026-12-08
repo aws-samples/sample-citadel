@@ -44,6 +44,7 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-eval-drift",
     "citadel-role-gate-mode-unresolved",
     "citadel-live-membership-mode-unresolved",
+    "citadel-platform-admin-cross-org-write",
   ],
 };
 

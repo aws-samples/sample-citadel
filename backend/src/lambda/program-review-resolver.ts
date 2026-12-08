@@ -690,7 +690,7 @@ export async function getProgramReview(
   );
   const review = (res.Item as ProgramReview | undefined) ?? null;
   if (review && event !== undefined) {
-    await assertProjectOrgAccess(review.projectId, event);
+    await assertProjectOrgAccess(review.projectId, event, "read");
   }
   return review;
 }
@@ -700,7 +700,7 @@ export async function listProgramReviewsForProject(
   event?: unknown,
 ): Promise<ProgramReview[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "read");
   }
   const res = await docClient.send(
     new QueryCommand({

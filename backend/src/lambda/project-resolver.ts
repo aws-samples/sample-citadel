@@ -21,6 +21,7 @@ import {
   isAdminFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { LifecycleManager, PROJECT_TRANSITIONS } from "../adapters/lifecycle";
 import { projectAccessAllowed } from "../utils/project-access-policy";
@@ -229,6 +230,12 @@ async function getProject(
   // admin bypass (full scan, no org filter). Without this, admins could see
   // cross-org projects in listProjects but not open them individually.
   if (isAdminFromEvent(event)) {
+    auditCrossOrg(
+      event,
+      "project-resolver#getProject",
+      "read",
+      project.organization,
+    );
     return normaliseArchetype(project) as Project;
   }
 
@@ -267,6 +274,9 @@ async function listProjects(
 
     let items = (result.Items || []) as Project[];
     items = applyProjectFilters(items, filter);
+    auditCrossOrg(event, "project-resolver#listProjects", "read", () =>
+      items.map((p) => p.organization),
+    );
 
     return {
       items: items.map((p) => normaliseArchetype(p)!),
