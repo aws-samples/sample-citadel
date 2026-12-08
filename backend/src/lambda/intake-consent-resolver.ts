@@ -13,6 +13,10 @@
  *    against the Cognito caller's org via the same project→org derivation
  *    the intake-orchestration-resolver uses, so a user cannot write consent
  *    records for another org's session.
+ *  - Each action needs the role its twin resolver needs (CONSENT_ACTION_RULES):
+ *    fabrication actions need an architect or admin, as requestAgentCreation
+ *    does; blueprint generation needs the workflow write permission; the rest
+ *    stay open to every platform role. The row records who consented.
  *  - The consent record has a 10-minute TTL. The Python tool verifies the
  *    TTL explicitly (DynamoDB TTL has eventual deletion) and deletes the
  *    record on consumption (single-use).
@@ -25,7 +29,13 @@ import {
   PutCommand,
   ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
-import { requireCallerOrg, OrgUnresolvedError } from "../utils/auth-event";
+import {
+  requireCallerOrg,
+  OrgUnresolvedError,
+  isArchitectOrAdminFromEvent,
+} from "../utils/auth-event";
+import { createAuthContext } from "../utils/auth";
+import { selectMembershipRole } from "../utils/membership-role";
 import { lookupOwnerOrganization } from "../utils/org-membership";
 import { assertWriteAllowed } from "../utils/write-gate";
 
@@ -53,6 +63,42 @@ export const VALID_ACTIONS = new Set([
   "confirm_fabrication_plan",
   "retry_failed_fabrication",
 ]);
+
+/**
+ * Who may record consent for an action (CIT-720). Each rule matches the check
+ * of the resolver that does the same work directly, so the intake path never
+ * grants more than the direct path:
+ *  - "any_platform_role": the conversation gate alone (staged by the role-gate
+ *    mode). activate_agents and create_agent_app: their Cognito twins
+ *    (activateProjectAgents, createApp) are organisation-gated by design.
+ *    import_blueprint_to_app: the consent row has no app id, so the app ACL
+ *    cannot be checked here.
+ *  - "architect_or_admin": hard check, not staged, the same predicate as
+ *    requireArchitectOrAdmin in fabricator-request-resolver.ts.
+ *  - "workflow_write": the staged workflow write gate that dispatches
+ *    createWorkflow and publishWorkflow (workflow-resolver.ts).
+ */
+export type ConsentRule =
+  "any_platform_role" | "architect_or_admin" | "workflow_write";
+
+export const CONSENT_ACTION_RULES: Readonly<Record<string, ConsentRule>> =
+  Object.freeze({
+    activate_agents: "any_platform_role",
+    create_agent_app: "any_platform_role",
+    generate_process_blueprint: "workflow_write",
+    import_blueprint_to_app: "any_platform_role",
+    plan_fabrication: "architect_or_admin",
+    confirm_fabrication_plan: "architect_or_admin",
+    retry_failed_fabrication: "architect_or_admin",
+  });
+
+/** Fail closed: an action with no entry in the table has no rule to follow. */
+export function consentRuleFor(action: string): ConsentRule {
+  if (!Object.prototype.hasOwnProperty.call(CONSENT_ACTION_RULES, action)) {
+    throw new Error(`no role rule for consent action '${action}'`);
+  }
+  return CONSENT_ACTION_RULES[action];
+}
 
 interface ConsentArgs {
   projectId?: unknown;
@@ -190,6 +236,34 @@ export const handler = async (event: ConsentEvent): Promise<unknown> => {
     projectId: resolvedProjectId,
   });
 
+  // Action role rule (CIT-720), after the org check and the conversation gate.
+  const rule = consentRuleFor(action);
+  if (rule === "architect_or_admin") {
+    if (!isArchitectOrAdminFromEvent(event)) {
+      log({
+        action,
+        projectId,
+        denied: true,
+        reason: "architect_or_admin_required",
+      });
+      throw new Error(
+        `Access denied: requires architect or admin role to record consent for ${action}`,
+      );
+    }
+  } else if (rule === "workflow_write") {
+    // The twins createWorkflow and publishWorkflow of workflow-resolver.ts;
+    // the blueprint is created, then published.
+    await assertWriteAllowed("workflow", event, {
+      action: "create",
+      appId: null,
+    });
+    await assertWriteAllowed("workflow", event, {
+      action: "publish",
+      appId: null,
+    });
+  }
+
+  const grantor = createAuthContext(event);
   const now = Math.floor(Date.now() / 1000);
   const ttl = now + CONSENT_TTL_SECONDS;
   const expiresAt = new Date(ttl * 1000).toISOString();
@@ -201,12 +275,14 @@ export const handler = async (event: ConsentEvent): Promise<unknown> => {
         p_key: projectId,
         s_key: `consent#${action}`,
         grantedAt: new Date(now * 1000).toISOString(),
+        grantedBy: grantor.userId,
+        grantedRole: selectMembershipRole(grantor.roles ?? []) ?? "none",
         ttl,
       },
     }),
   );
 
-  log({ action, projectId, expiresAt });
+  log({ action, projectId, expiresAt, grantedBy: grantor.userId });
 
   return {
     ok: true,
