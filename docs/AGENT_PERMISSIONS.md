@@ -143,6 +143,14 @@ It explicitly denies `iam:*`, `organizations:*` and `account:*`, and every `sts`
 
 The functions that create agent roles (the credential vender and the app publish handler) hold `iam:CreateRole` and `iam:PutRolePolicy` only on the condition that the role carries this boundary, and they cannot change or remove a role's boundary. See [POLICY_MANAGER.md](POLICY_MANAGER.md#permissions-boundaries) for the boundary documents, the rollout order and the attach script for roles that existed before the boundary.
 
+## Session policy
+
+A role carries one inline policy per agent, and each vend rewrites it, so two runs of the same agent at the same time share whatever the last vend wrote. To keep each run to its own request, the credential vender passes the policy document it computed for that vend as the `Policy` of the `sts:AssumeRole` call (an inline session policy). The session can then do only what both the role and that document allow, so a run narrowed by step constraints, tool restrictions or a model override cannot use the datastores, integrations or models of a broader run, whatever the role holds when the narrower run uses it.
+
+- STS limits an inline session policy to 2,048 characters. When the computed document is longer, the vender returns `credentials: null` with an error that gives the length and the limit. It does this before it rewrites the role policy, and it never assumes the role without a session policy. In practice about 20 role ARNs with UUID-style ids fit, so an agent with more is refused.
+- The session policy is passed on the final `AssumeRole` only. Datastore and integration roles and the cross-account first hop of an import are assumed as before.
+- Not covered: the role policy is still last-writer-wins, so a narrower vend can remove a grant that a broader run in progress still needs, and that run then fails with `AccessDenied`. The worker also sends `appId`, which the vender does not read; the role is `citadel-agent-{agentId}`.
+
 ## CDK Infrastructure
 
 The arbiter stack (`backend/lib/arbiter-stack.ts`) provisions:
