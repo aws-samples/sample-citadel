@@ -255,11 +255,14 @@ async function authoriseOrgAdminTarget(
 async function revokeTargetSessions(
   userId: string,
   sub: string,
-  revokedBefore: number,
 ): Promise<void> {
   let watermarkError: unknown;
   try {
-    await writeRevocationWatermark(sub, revokedBefore);
+    // CIT-726: the watermark is taken HERE, after the last group change or
+    // password reset, not before it. A token the target refreshes while the
+    // change runs carries the old claims; if the watermark were fixed
+    // earlier, that token's `iat` could be at or above it and stay valid.
+    await writeRevocationWatermark(sub, nextRevocationWatermark());
   } catch (err) {
     console.error("user-management: revocation watermark write failed", err);
     watermarkError = err;
@@ -866,7 +869,7 @@ async function assignUserRole(
   if (state.cognitoGroupsChanged) {
     invalidateGroupCache(userId);
     try {
-      await revokeTargetSessions(userId, targetSub, revokedBefore);
+      await revokeTargetSessions(userId, targetSub);
       done.push("revoke-sessions");
     } catch (error) {
       console.error(
@@ -946,7 +949,6 @@ async function removeUserRole(
   // Resolve the target BEFORE the change (CIT-463): its sub keys the
   // revocation watermark.
   const { sub: targetSub } = await requireTarget(userId);
-  const revokedBefore = nextRevocationWatermark();
 
   await cognitoClient.send(
     new AdminRemoveUserFromGroupCommand({
@@ -982,7 +984,7 @@ async function removeUserRole(
   // updated group membership, and raise the watermark so the unexpired
   // tokens are refused meanwhile. Also invalidate the target's group cache.
   invalidateGroupCache(userId);
-  await revokeTargetSessions(userId, targetSub, revokedBefore);
+  await revokeTargetSessions(userId, targetSub);
   if (roleStampError) throw roleStampError;
 
   return {
@@ -1181,7 +1183,6 @@ async function adminResetUserPassword(
     // Resolve the target before the reset (CIT-463): its sub keys the
     // revocation watermark.
     const { sub: targetSub } = await requireTarget(userId);
-    const revokedBefore = nextRevocationWatermark();
 
     // Generate a temporary password (user will be forced to change it on next login)
     const tempPassword = generateTemporaryPassword();
@@ -1199,7 +1200,7 @@ async function adminResetUserPassword(
     // reused after the admin reset (finding a — session revocation). The
     // watermark refuses the unexpired tokens that sign-out alone leaves
     // working (CIT-463).
-    await revokeTargetSessions(userId, targetSub, revokedBefore);
+    await revokeTargetSessions(userId, targetSub);
 
     return {
       success: true,
