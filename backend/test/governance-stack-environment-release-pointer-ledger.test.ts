@@ -386,6 +386,48 @@ describe("GovernanceStack + BackendStack — fail-closed governance ledger recor
     });
   });
 
+  test("CIT-662: EnvironmentReleasePointerResolverFunction's env carries EXECUTION_SPECS_TABLE", () => {
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "environment-release-pointer-resolver.handler",
+      Environment: {
+        Variables: Match.objectLike({
+          EXECUTION_SPECS_TABLE: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  test("CIT-662: the pointer writer role can GetItem (and only GetItem) on ExecutionSpecificationsTable", () => {
+    const policies = Object.values(
+      backendTemplate.findResources("AWS::IAM::Policy"),
+    ).filter((p) =>
+      JSON.stringify(p.Properties?.Roles ?? []).includes(
+        "EnvironmentReleasePointerWriterRole",
+      ),
+    );
+    const specStatements = policies
+      .flatMap(
+        (p) =>
+          p.Properties.PolicyDocument.Statement as Array<{
+            Action?: string | string[];
+            Resource?: unknown;
+          }>,
+      )
+      .filter((stmt) => {
+        const resources = Array.isArray(stmt.Resource)
+          ? stmt.Resource
+          : [stmt.Resource];
+        return resources.some((r) =>
+          JSON.stringify(r).includes("ExecutionSpecifications"),
+        );
+      });
+    expect(specStatements.length).toBeGreaterThan(0);
+    for (const stmt of specStatements) {
+      const actions = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
+      expect(actions).toEqual(["dynamodb:GetItem"]);
+    }
+  });
+
   test("no statement targeting the governance ledger table also grants UpdateItem/DeleteItem/BatchWriteItem (PutItem-only, never grantWriteData)", () => {
     const policies = policiesTargetingLedgerTable();
     expect(policies.length).toBeGreaterThan(0);

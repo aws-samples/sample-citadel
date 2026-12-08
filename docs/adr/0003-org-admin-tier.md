@@ -152,3 +152,34 @@ The admin skips an organisation comparison, filter or role check. Each needs its
 | `backend/src/utils/project-org-access.ts` | `assertProjectOrgAccess` |
 | `backend/src/utils/record-visibility.ts` | `viewerFromEvent` |
 | `backend/src/utils/write-gate.ts` | `evaluateWorkflow` |
+
+## Addendum 2026-12-07 (CIT-657): the count, the owner's decision and the PR sequence
+
+This addendum corrects the count above and records the decision for slice 3. The group tables above are left as written.
+
+**The count is 47, not 38.** A walk of `backend/src` at `origin/main` finds 89 call sites of `isAdminFromEvent` and 6 of `isAdminFromHttpEvent`, 95 in all. Group (c), the cross-organisation bypasses, has 47 sites:
+
+- the 38 sites listed above, all still present;
+- 2 added after this ADR: `assertAppOwner` (`write-gate.ts`, CIT-630) and the `activateProjectAgents` case of `handler` (`agent-config-resolver.ts`, CIT-666), which passes an organisation of `undefined` for an admin;
+- 4 sites in `agent-import-resolver.ts` listed above under group (b) (`attestAgentImport`, `probeImportReachability`, `loadImportForGatewayOp`, `acceptProposedManifestTier3`): the `isAdmin` variable also skips the record's organisation check, so by the group (c) rule they are bypasses;
+- 3 sites of `isAdminFromHttpEvent` that the first walk did not count: `resolveScopedOrg` (`cost-http-shared.ts`), `handleByExecution` and `handleByConversation` (`trace-query-handler.ts`).
+
+Group (a) now has 5 sites and group (b) has 43. `handleRawTraceId` (`trace-query-handler.ts`) is a group (b) gate that returns any organisation's trace; whether it stays is an open question of the plan.
+
+**Decision (owner, 2026-12-07): Option 3, "read across, write home".** The platform admin keeps cross-organisation reads (oversight, approval review, incident triage), which are to be audited. Its writes are to be confined to its own organisation. Option 1 (an ordinary member of its organisation on all 47 sites) stays reachable site by site. The cross-organisation reads that remain are the permanent residual of RR-08.
+
+**Classification.** `backend/test/fixtures/platform-admin-sites.json` classifies every call site by file, enclosing function and marker (not by line): group, access (read, write, or read+write for a shared gate) and decision (`keep`; `keep-and-audit` for a cross-organisation read; `confine-pr4`, `confine-pr5` or `confine-pr6` for the PR that confines the write path). `backend/test/platform-admin-sites.guard.test.ts` fails, naming file and function, when a call site exists that the fixture does not list, when the fixture lists one that no longer exists, or when a function's number of calls differs. It also fails on an aliased import of either marker and on a reference that is not a call, because the scan could not count those.
+
+**PR sequence** (CIT-657, one PR each). PR 1 is the change that adds this addendum. PRs 2 to 6 are planned and not yet built:
+
+| PR | Content |
+| --- | --- |
+| 1 | The guard and fixture above, and the counts in this ADR, RR-08 and TENANCY. No resolver changes. |
+| 2 | An audit helper wired into all 47 sites (metric and log line per cross-organisation use), a write alarm, and `assertProjectOrgAccess` reading the project to learn its organisation. |
+| 3 | A membership row for the seeded admin, and the UI shows other organisations' rows read-only. |
+| 4 | `assertRowOrg(row, event, access)` with a required access argument, and its callers; write callers are confined. Closes sites 1, 4, 5 and the target-app check of 31. |
+| 5 | The same split for `assertProjectAccess` and `assertProjectOrgAccess`. |
+| 6 | The resolver-local writes: `updateAgentStatus`, `createIntegration`, the write operations of app access (`callerMeetsManifestRole`), `evaluateWorkflow`, `assertAppOwner`, the `activateProjectAgents` case, and the four agent-import sites. RR-08's residual is rewritten then. |
+
+RR-08 keeps its status and its review date (2027-02-28) until PR 6.
+
