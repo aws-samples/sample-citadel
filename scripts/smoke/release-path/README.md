@@ -9,7 +9,7 @@ Proves three real code paths run end to end in a dev deployment:
 It arranges the *prerequisites* these two mutations only ever READ, then
 exercises the mutations themselves for real through AppSync, then asserts
 dispatch resolution sees the promoted release, in a **non-blocking**
-governance mode. See `../../../RUNBOOK.md` for how to run it; this file
+governance mode. See [`RUNBOOK.md`](RUNBOOK.md) in this directory for how to run it; this file
 explains what it does and why it is safe to run repeatedly.
 
 ## Files
@@ -23,6 +23,26 @@ explains what it does and why it is safe to run repeatedly.
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
 | `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. Needs `--release-id` and `--agent-target-id`, both printed by `run-smoke.ts`. |
 | `RUNBOOK.md` | One-time operator setup + how to run. |
+
+## Fixture identity and deployed names
+
+`run-smoke.ts` signs in as one dedicated Cognito user that an operator creates
+by hand; no script here creates it. The user pool signs in by e-mail, so the
+username is an e-mail address (the placeholder in RUNBOOK.md is on the reserved
+`example.invalid` domain). The harness does not store the password: it reads
+`SMOKE_FIXTURE_PASSWORD` from the environment and never writes or logs it. An
+operator who has lost it resets it with `aws cognito-idp
+admin-set-user-password --permanent` (RUNBOOK.md, setup step 1).
+
+The stacks are `citadel-<stack>-<env>`. The three tables the harness touches
+(`citadel-eval-runs-<env>`, `citadel-environment-release-pointers-<env>`,
+`citadel-agent-releases-<env>`) are all in `citadel-backend-<env>` and have
+fixed names. The harness reads no stack name, so there is nothing to configure
+for that; only the table names and `AWS_REGION` come from the environment.
+
+`SENTINEL_REGION` in `fixtures.ts` is the fixed `region` label in the
+`cutAgentRelease` input. It is not used to choose where calls go (that is
+`AWS_REGION`), so it does not have to match the deployment's region.
 
 ## Why every field is what it is
 
