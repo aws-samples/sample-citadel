@@ -16,6 +16,8 @@ import { summarizeFabricationQueue } from '../components/fabricationGrouping';
 import { FabricationTray } from '../components/FabricationTray';
 import { useFabricatorQueue } from '../hooks/useFabricatorQueue';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { useOtherOrgReadOnly, useRowOrgIds } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice } from '../components/ReadOnlyNote';
 import { PageContainer } from '../components/PageContainer';
 
 type WizardMode = 'none' | 'describe' | 'datastore' | 'integration' | 'pipeline';
@@ -90,6 +92,9 @@ export function Tools() {
   const [error, setError] = useState<string | null>(null);
   const [isFabricationTrayOpen, setIsFabricationTrayOpen] = useState(false);
   const [submitSuccessToolIds, setSubmitSuccessToolIds] = useState<Set<string>>(new Set());
+  // A platform admin may not change another organisation's tool (CIT-657).
+  const { reasonFor } = useOtherOrgReadOnly();
+  const toolOrgIds = useRowOrgIds(toolConfigService.listToolOrgIds, tools);
   
   const { queueItems, reload: reloadQueue, addPendingItem } = useFabricatorQueue({
     onFabricationComplete: () => { loadTools(); },
@@ -210,6 +215,7 @@ export function Tools() {
 
   return (
     <PageContainer className="flex flex-col gap-6">
+      <NoMembershipNotice />
       <div className="flex items-center justify-between px-2">
         <div>
           <h1 className="text-2xl font-semibold text-foreground">Tools</h1>
@@ -287,6 +293,7 @@ export function Tools() {
             <ToolCard key={tool.toolId} tool={tool} onToggleState={handleToggleState}
               onConfigure={handleConfigureTool} onSubmitForReview={handleSubmitForReview}
               userRole={currentUser?.role}
+              readOnlyReason={reasonFor(toolOrgIds[tool.toolId])}
               submitSuccess={submitSuccessToolIds.has(tool.toolId)}
               configureDisabled={true} />
           ))}

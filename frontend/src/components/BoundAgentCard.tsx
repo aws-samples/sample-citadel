@@ -35,6 +35,8 @@ interface BoundAgentCardProps {
   onEdit: (binding: BoundAgentBinding) => void;
   /** Removes the binding from the app. Called with the bound agent id. */
   onUnbind: (agentId: string) => void;
+  /** Disables Edit and Remove (props from readOnlyControlProps). */
+  lock?: { disabled?: true; "aria-describedby"?: string };
 }
 
 /**
@@ -130,6 +132,7 @@ export function BoundAgentCard({
   statusClassName,
   onEdit,
   onUnbind,
+  lock,
 }: BoundAgentCardProps) {
   const [copied, setCopied] = useState(false);
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -274,6 +277,7 @@ export function BoundAgentCard({
             variant="ghost"
             size="sm"
             className="text-muted-foreground hover:text-foreground h-7 px-2 text-xs"
+            {...lock}
             onClick={() => onEdit(binding)}
           >
             <Pencil className="mr-1 size-3" /> Edit
@@ -295,6 +299,7 @@ export function BoundAgentCard({
           size="sm"
           className="text-destructive hover:text-destructive h-7 px-2 text-xs"
           data-testid={`unbind-agent-${binding.agentId}`}
+          {...lock}
           onClick={() => onUnbind(binding.agentId)}
         >
           <Trash2 className="mr-1 size-3" /> {isMissing ? "Unbind" : "Remove"}

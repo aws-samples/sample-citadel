@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { Hub } from 'aws-amplify/utils';
+import { fetchAuthSession } from 'aws-amplify/auth';
 import { userManagementService, User } from '../services/userManagementService';
 import { claimStorageForUser, clearSignedOutUserStorage } from '../utils/userScopedStorage';
 import { ORG_ADMIN_ROLE, PLATFORM_ADMIN_ROLE } from '../utils/adminTier';
@@ -18,6 +19,14 @@ interface OrganizationContextType {
    */
   isOrgAdmin: boolean;
   canApproveExecutions: boolean;
+  /**
+   * The `custom:organization` claim of the signed-in platform admin's ID token:
+   * the organisation the server confines it to. null means the token has none
+   * (no membership row; the profile's `organization` is only the Cognito
+   * attribute). undefined means not read: not an admin, still loading, or the
+   * session could not be read. Read for the platform admin only.
+   */
+  organizationClaim: string | null | undefined;
   /**
    * The caller's own organisation's STS external id. Admin only: the server
    * refuses everyone else, so this stays null for them (and while it loads or
@@ -41,6 +50,23 @@ async function fetchOrganizationExternalId(organization: string): Promise<string
   }
 }
 
+// null when the ID token has no organisation claim; undefined when the session
+// cannot be read (the caller then falls back to the profile's organisation).
+async function fetchOrganizationClaim(): Promise<string | null | undefined> {
+  try {
+    const idToken = (await fetchAuthSession()).tokens?.idToken;
+    if (!idToken) return undefined;
+    const claim = idToken.payload['custom:organization'];
+    return typeof claim === 'string' && claim.length > 0 ? claim : null;
+  } catch (error) {
+    console.error(
+      'OrganizationContext: Failed to read the organization claim:',
+      error instanceof Error ? error.message : 'unknown error'
+    );
+    return undefined;
+  }
+}
+
 export const OrganizationContext = createContext<OrganizationContextType | undefined>(undefined);
 
 export function OrganizationProvider({ children }: { children: ReactNode }) {
@@ -48,6 +74,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
   const [organizations, setOrganizations] = useState<string[]>([]);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [organizationExternalId, setOrganizationExternalId] = useState<string | null>(null);
+  const [organizationClaim, setOrganizationClaim] = useState<string | null | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -66,6 +93,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         setOrganizations([]);
         setSelectedOrganization(null);
         setOrganizationExternalId(null);
+        setOrganizationClaim(undefined);
       } else if (payload.event === 'signedIn') {
         void loadUserAndOrganizations();
       }
@@ -98,6 +126,8 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
 
       const isUserAdmin = userProfile.role === PLATFORM_ADMIN_ROLE;
       console.log('OrganizationContext: Is admin?', isUserAdmin);
+
+      setOrganizationClaim(isUserAdmin ? await fetchOrganizationClaim() : undefined);
 
       if (isUserAdmin && userProfile.organization) {
         // Not awaited: the id is display-only and must not delay the app load.
@@ -158,6 +188,7 @@ export function OrganizationProvider({ children }: { children: ReactNode }) {
         isAdmin,
         isOrgAdmin,
         canApproveExecutions: !!canApproveExecutions,
+        organizationClaim,
         organizationExternalId,
         loading,
       }}
