@@ -404,7 +404,6 @@ const TARGETS: Target[] = [
     knownGaps: {
       AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
       APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
-      RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
     },
   },
