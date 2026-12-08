@@ -496,8 +496,10 @@ PR 1 renames the model field and the loader signature
 (`load_governance_state(registry_id=None)`) plus the seed data
 (`AuthorityUnit.registryId='*GLOBAL*'` for US-ARB-011). PR 3 migrates the
 resolver write path from `createApp`/`deleteApp` hooks to the registry
-create/delete resolvers. PR 4 migrates the Python activator and the
-`case_law_admin` CLI (US-ARB-013).
+create/delete resolvers. PR 4 migrates the
+`case_law_admin` CLI (US-ARB-013). The Python activator was retired
+instead of migrated (CIT-686); activation goes through the GraphQL
+mutations only.
 
 ### Workload-identity gate (Decision #6, engine position 3)
 

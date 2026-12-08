@@ -474,7 +474,7 @@ describe("ensureAgentConfigRows — incomplete agent configs", () => {
     expect(item).not.toHaveProperty("configStatus");
   });
 
-  it("keeps the plain creation-only Put the activator relies on", async () => {
+  it("keeps the plain creation-only Put", async () => {
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     mockBatchGetExisting([]);
     mockRegistry({ "rec-cfg": recordWithConfig("rec-cfg", {}) });

@@ -3,7 +3,7 @@
  * deployed as the Lambda consumer of `governance.eval.case.judge.requested`
  * (FROZEN TS -> Py contract, EVENTBRIDGE_CATALOG.md), mirroring the existing
  * EventBridge-rule -> Lambda-target pattern used by the other arbiter
- * consumers (ActivatorAgent/AgentActivateRule): function-level DLQ on the
+ * consumers (for example the Fabricator and Supervisor rules): function-level DLQ on the
  * shared arbiterAsyncDlq, retryAttempts 2, the ArbiterCatalogLayer,
  * PYTHON_3_15 runtime, least-privilege IAM, and existing DLQ alarm
  * coverage (DlqNotEmptySharedAlarm in telemetry-stack.ts already alarms on

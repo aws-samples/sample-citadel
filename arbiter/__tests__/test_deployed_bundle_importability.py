@@ -29,15 +29,13 @@ Bundles covered (enumerated from arbiter-stack.ts ``layers: [catalogLayer]``)
 * ``supervisor``       — entry: ``ARBITER_ROOT`` (widened), index:
   ``supervisor/index.py``. Bundle root therefore contains ``supervisor/``,
   ``governance/``, and ``common/`` as siblings (assetExcludes strips
-  fabricator/stepRunner/workerWrapper/activator/seedConfig/catalog), so the
+  fabricator/stepRunner/workerWrapper/seedConfig/catalog), so the
   handler module path inside the bundle is ``supervisor/index.py``, not a
   bundle-root-level ``index.py``.
 * ``fabricator``        — entry: ``arbiter/fabricator``, handler module
   ``index.py`` at the bundle root.
 * ``seedConfig``        — entry: ``arbiter/seedConfig`` (``lambda.Code.fromAsset``,
   not ``PythonFunction``), handler module ``index.py`` at the bundle root.
-* ``activator``         — entry: ``arbiter/activator``, handler module
-  ``index.py`` at the bundle root.
 * ``eval_judge``        — entry: ``arbiter/eval_judge``, handler module
   ``index.py`` at the bundle root.
 * ``stepRunner`` (executor) — entry: ``arbiter/stepRunner`` (``lambda.Code.fromAsset``),
@@ -93,7 +91,7 @@ def _copy_bundle_dir(src_dir, bundle_root, *, subdir=None):
     """Copy every top-level .py sibling (and listed subpackage dirs) from
     *src_dir* into *bundle_root*, mirroring what ``entry`` stages for a
     bundle whose asset root IS that directory (fabricator/seedConfig/
-    activator/eval_judge/stepRunner/workerWrapper — everything except the
+    eval_judge/stepRunner/workerWrapper — everything except the
     widened supervisor entry)."""
     dest = os.path.join(bundle_root, subdir) if subdir else bundle_root
     os.makedirs(dest, exist_ok=True)
@@ -143,7 +141,7 @@ def _stage_supervisor_bundle(tmp_path):
     """supervisor's entry is the WIDENED ``ARBITER_ROOT`` with index
     ``supervisor/index.py`` — the bundle root therefore contains
     ``supervisor/``, ``governance/``, and ``common/`` as real subdirectories
-    (assetExcludes strips fabricator/stepRunner/workerWrapper/activator/
+    (assetExcludes strips fabricator/stepRunner/workerWrapper/
     seedConfig/catalog from the asset, but governance/common stay IN THE
     BUNDLE as well as being layered — PythonFunction bundles whatever
     ``entry`` contains after excludes, independent of what the layer
@@ -197,8 +195,7 @@ def _run_import(bundle_root, layer_python, import_body, *, cwd=None):
 # handler module exactly the way the Lambda runtime does (top-level module
 # import by the dotted path CDK's ``handler``/``index`` props resolve to),
 # plus, where the handler lazily imports a layer package inside a function
-# body (seedConfig -> catalog.registry_client, activator ->
-# common.tenant_guard), an explicit import of that lazy target too — a bare
+# body (seedConfig -> catalog.registry_client), an explicit import of that lazy target too — a bare
 # ``import index`` would NOT exercise a deferred import and would miss
 # exactly the class of regression this test exists to catch.
 # ---------------------------------------------------------------------------
@@ -228,13 +225,6 @@ _CASES = [
         # Lazy import inside index.py (catalog layer may be unavailable at
         # runtime, but the import ITSELF must resolve from the layer here).
         "import catalog.registry_client\n",
-    ),
-    (
-        "activator",
-        lambda tmp_path: _stage_simple_bundle(tmp_path, "activator"),
-        "import index\n"
-        # Lazy import inside index.py's org-scoping path.
-        "import common.tenant_guard\n",
     ),
     (
         "eval_judge",

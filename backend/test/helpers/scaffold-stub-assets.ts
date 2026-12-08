@@ -41,7 +41,6 @@ const ARBITER_MODULES = [
   "fabricator",
   "seedConfig",
   "stepRunner",
-  "activator",
 ];
 const DOCKER_SERVICE_DIRS = ["hld_pdf_generator", "agent_intake_single"];
 const INDEX_PY_STUB =

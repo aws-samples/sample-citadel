@@ -84,7 +84,6 @@ updates:
   - package-ecosystem: pip
     directories:
       - /arbiter
-      - /arbiter/activator
       - /arbiter/eval_judge
       - /arbiter/fabricator
       - /arbiter/layers/common
