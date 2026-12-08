@@ -175,6 +175,9 @@ export class AuroraAdapter implements ConnectorAdapter {
         new CreateDBClusterCommand({
           DBClusterIdentifier: identifier,
           Engine: engineName,
+          // Encrypt storage, backups and snapshots. KmsKeyId stays unset so
+          // the service uses the account's managed key.
+          StorageEncrypted: true,
           MasterUsername: masterUsername,
           MasterUserPassword: masterPassword,
         }),

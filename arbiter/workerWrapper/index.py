@@ -1777,7 +1777,8 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
 
 def _prepare_governance_snapshot(
     execution_id: str, org_id: str | None = None, *, agent_id: str,
-    node_id: str | None = None,
+    node_id: str | None = None, declared_tools: list | None = None,
+    run_id: str | None = None,
 ) -> str | None:
     """Load the constitution gate's read-only evidence with the worker's role.
 
@@ -1790,6 +1791,10 @@ def _prepare_governance_snapshot(
     dispatching node: the execution record keeps only its status and that
     node's status (CIT-679).
 
+    ``declared_tools`` and ``run_id`` are the two inputs the child's constitution
+    gate takes from its environment; with them the parent computes the per-tool
+    verdict table it compares the child's findings with (CIT-664, shadow).
+
     None (logged) leaves the subprocess to read live, which fails closed.
     """
     try:
@@ -1797,6 +1802,7 @@ def _prepare_governance_snapshot(
         return prepare_governance_snapshot(
             execution_id=execution_id, org_id=org_id or None, agent_id=agent_id,
             node_id=node_id, directory=_begin_invocation_dir(),
+            declared_tools=declared_tools, run_id=run_id,
         )
     except Exception:  # noqa: BLE001 — subprocess falls back to a fail-closed live read
         print(json.dumps({
@@ -1811,6 +1817,25 @@ def _governance_snapshot_sha256(path: str | None) -> str | None:
         return None
     from constitution_gate import snapshot_sha256
     return snapshot_sha256(path)
+
+
+def _governance_verdict_table(path: str | None):
+    """The parent's constitution verdict table for this snapshot, or None.
+
+    Shadow evidence only (CIT-664): any failure yields None and the drain
+    compares nothing.
+    """
+    if not path:
+        return None
+    try:
+        from constitution_gate import snapshot_verdict_table
+        return snapshot_verdict_table(path)
+    except Exception:  # noqa: BLE001 — shadow must never break the drain
+        print(json.dumps({
+            'level': 'WARN', 'component': 'WorkerWrapper',
+            'action': 'governance_verdict_table_unavailable',
+        }))
+        return None
 
 
 def _outbox_identity(msg, org_id: str, snapshot_path: str | None):
@@ -1863,7 +1888,7 @@ def _prepare_governance_outbox() -> str | None:
 
 
 def _drain_governance_outbox(
-    path: str | None, execution_id: str, identity=None,
+    path: str | None, execution_id: str, identity=None, verdict_table=None,
 ):
     """Write the subprocess's queued findings with the worker's own role and
     remove the file. Never raises.
@@ -1886,6 +1911,7 @@ def _drain_governance_outbox(
     try:
         result = drain_findings_outbox(
             path, expected_workflow_id=execution_id, identity=identity,
+            verdict_table=verdict_table,
         )
     except Exception:  # noqa: BLE001 — drain must never mask the dispatch outcome
         print(json.dumps({
@@ -3133,6 +3159,8 @@ def _process_workflow_node(event, message_attributes=None):
                 governance_snapshot_path = _prepare_governance_snapshot(
                     msg.execution_id, node_org_id, agent_id=msg.agent_id,
                     node_id=msg.node_id,
+                    declared_tools=list(config.get('tools') or []),
+                    run_id=getattr(msg, 'run_id', None),
                 )
                 governance_outbox_path = _prepare_governance_outbox()
                 extra_env = build_subprocess_env(
@@ -3198,13 +3226,14 @@ def _process_workflow_node(event, message_attributes=None):
                 outbox_identity = _outbox_identity(
                     msg, node_org_id, governance_snapshot_path,
                 )
+                verdict_table = _governance_verdict_table(governance_snapshot_path)
                 _remove_governance_snapshot(governance_snapshot_path)
                 # The subprocess queued its constitution findings (it has no
                 # ledger access); write them with the worker's role whether it
                 # succeeded or failed.
                 outbox_error = _drain_governance_outbox(
                     governance_outbox_path, msg.execution_id,
-                    identity=outbox_identity,
+                    identity=outbox_identity, verdict_table=verdict_table,
                 )
                 _end_invocation_dir()
             if outbox_error is not None:

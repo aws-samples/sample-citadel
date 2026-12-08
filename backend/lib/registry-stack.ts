@@ -98,6 +98,10 @@ import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { REGISTRY_GENERATION } from "./registry-generation";
+import {
+  grantLiveRoleRead,
+  liveMembershipParameterName,
+} from "./live-membership";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 
@@ -1269,6 +1273,19 @@ $util.toJson($ctx.result)`;
           // publishAppStatusEvent (drives onAppStatusChange); unset, it
           // logs a warning and skips the push.
           APPSYNC_ENDPOINT: props.appSyncApi.graphqlUrl,
+          // Role gate (utils/write-gate.ts, "workflow" kind), used by
+          // bindWorkflowToApp (CIT-721): binding an org-level workflow needs
+          // registry:update, staged by this parameter. Owned by BackendStack
+          // and referenced here by deterministic name. Unset, the mode
+          // resolves to strict and the bind is refused for every
+          // non-architect, non-admin caller whatever the stage.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          // Live role (CIT-551): the mode parameter, owned by BackendStack
+          // and referenced by deterministic name.
+          LIVE_MEMBERSHIP_PARAMETER: liveMembershipParameterName(
+            props.environment,
+          ),
+          USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
         },
         timeout: cdk.Duration.seconds(30),
         // 128MB default was a contributing factor in the retry-storm
@@ -1386,6 +1403,24 @@ $util.toJson($ctx.result)`;
         resources: [`arn:aws:kms:${this.region}:${this.account}:alias/aws/ssm`],
       }),
     );
+    // Role gate (CIT-721): read the enforcement-mode parameter only.
+    registryAgentRecordResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
+    // Live role (CIT-551): the live-membership mode parameter and the
+    // caller's own membership row (GetItem by sub, no Scan or Query).
+    grantLiveRoleRead(registryAgentRecordResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+      membershipTableArn: props.userOrgMembershipTable.tableArn,
+    });
     // Governance enforcement mode (publish/attach approval gate reads the
     // rollout flag via getGovernanceEnforce). Mirrors the governance-flag
     // ssm:GetParameter grant pattern in backend-stack.ts (~lines 1160-1170)

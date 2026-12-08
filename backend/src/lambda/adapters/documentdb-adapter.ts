@@ -157,6 +157,9 @@ export class DocumentDBAdapter implements ConnectorAdapter {
         new CreateDBClusterCommand({
           DBClusterIdentifier: identifier,
           Engine: "docdb",
+          // Encrypt storage, backups and snapshots. KmsKeyId stays unset so
+          // the service uses the account's managed key.
+          StorageEncrypted: true,
           MasterUsername: masterUsername,
           MasterUserPassword: masterPassword,
         }),

@@ -273,6 +273,10 @@ class TestStrayProcessSweep:
         assert emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK == (
             mc.METRIC_LEGACY_AGENT_KEY_FALLBACK
         )
+        assert emf_metrics.GOVERNANCE_METRIC_NAMESPACE == mc.GOVERNANCE_METRIC_NAMESPACE
+        assert emf_metrics.METRIC_CONSTITUTION_TABLE_MISMATCH == (
+            mc.METRIC_CONSTITUTION_TABLE_MISMATCH
+        )
 
 
 class TestPerInvocationDirectory:

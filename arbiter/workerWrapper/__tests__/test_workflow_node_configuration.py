@@ -215,7 +215,7 @@ class TestSnapshotOrganisationOrder:
     """CIT-217 slice 2: the parent resolves the org BEFORE the snapshot, so the
     snapshot carries the org's effective enforcement mode."""
 
-    def _run(self, execution_org):
+    def _run(self, execution_org, run_id=None):
         calls = []
         mock_events = MagicMock()
         mock_events.put_events.return_value = {'FailedEntryCount': 0}
@@ -224,10 +224,13 @@ class TestSnapshotOrganisationOrder:
             calls.append(('resolve_org', execution_id))
             return execution_org
 
-        def _snapshot(execution_id, org_id=None, *, agent_id, node_id=None):
+        def _snapshot(execution_id, org_id=None, *, agent_id, node_id=None,
+                      declared_tools=None, run_id=None):
             calls.append(('snapshot', execution_id, org_id))
             calls.append(('snapshot_agent', agent_id))
             calls.append(('snapshot_node', node_id))
+            calls.append(('snapshot_declared', declared_tools))
+            calls.append(('snapshot_run', run_id))
             return None
 
         with patch.dict('os.environ', _NODE_ENV):
@@ -240,7 +243,10 @@ class TestSnapshotOrganisationOrder:
                      patch.object(index, '_resolve_execution_org_id', side_effect=_resolve), \
                      patch.object(index, '_prepare_governance_snapshot', side_effect=_snapshot), \
                      patch.object(index, 'run_agent_in_subprocess', return_value='done'):
-                    index.process_event(_msg({}), {})
+                    message = _msg({})
+                    if run_id:
+                        message['runId'] = run_id
+                    index.process_event(message, {})
         return calls
 
     def test_org_is_resolved_before_the_snapshot_and_passed_to_it(self):
@@ -259,6 +265,16 @@ class TestSnapshotOrganisationOrder:
         calls = self._run('acme')
 
         assert ('snapshot_node', 'n0') in calls
+
+    def test_the_declared_tools_reach_the_snapshot_for_the_verdict_table(self):
+        calls = self._run('acme')
+
+        assert ('snapshot_declared', []) in calls
+
+    def test_the_run_id_reaches_the_snapshot_for_the_verdict_table(self):
+        calls = self._run('acme', run_id='run-1')
+
+        assert ('snapshot_run', 'run-1') in calls
 
     def test_unresolved_org_reaches_the_snapshot_as_empty(self):
         calls = self._run('')

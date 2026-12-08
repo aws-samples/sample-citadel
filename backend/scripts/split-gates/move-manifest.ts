@@ -2935,6 +2935,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // statement, so this covers the pre-existing app-api-key-pepper
     // ssm:GetParameter resource alongside the two new governance ones —
     // confirmed via the actual rail 6 satellite-synth diff, not hand-typed.
+    // CIT-721: bindWorkflowToApp runs the role gate (utils/write-gate.ts,
+    // "workflow" kind), so the same merged statement also lists the role-gate
+    // and live-membership mode parameters (read-only, one parameter each,
+    // owned by BackendStack). Confirmed via `bash scripts/split-gates.sh dev`.
     // 000000000000 is rail 6's normalized sandbox account (see
     // normalizeArnAccount in template-utils.ts); region us-west-2 matches
     // every other account-scoped ARN in this file.
@@ -2942,6 +2946,8 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev",
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/dev/app-api-key-pepper",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
@@ -3003,10 +3009,16 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // dynamodb:GetItem only (no Query/Scan/write, no index ARN) on the
     // BackendStack-owned projects table, passed in as props.projectsTable.
     // Resource form is the normalized cross-stack GetAtt rail 6 reported.
+    // CIT-721: the live role read (backend/lib/live-membership.ts) adds one
+    // keyed GetItem on the UserOrgMembership table (by `sub`, no Scan or
+    // Query); CDK merges it into this statement, so both ARNs are listed.
     {
       effect: "Allow",
       actions: ["dynamodb:GetItem"],
-      resources: ["GETATT:ProjectsTableAA0A2089:Arn"],
+      resources: [
+        "GETATT:ProjectsTableAA0A2089:Arn",
+        "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
+      ],
       conditionKeys: [],
     },
     // deleteApp (CIT-536) warns when executions of the app's workflows are
