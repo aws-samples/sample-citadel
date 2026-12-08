@@ -743,7 +743,10 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 | Invalid usage value | GraphQL enum rejects at API layer; resolver validates as defense in depth |
 | Legacy item without usage | Returns `BOTH` (uppercase) as default |
 | Update version conflict | `ConditionalCheckFailedException` → client retries with optimistic locking |
-| Adapter error during create | `persistErrorState` deletes the failed record, re-throws the error |
+| Adapter error during create | The record is kept with `status: ERROR` and a redacted, 300-character `errorMessage`. The create rolls back what it made: the `citadel-ds-{id}` role, the stored secret, and a resource it provisioned (`deprovision`). A resource that was only connected is not touched. If the `deprovision` or the secret delete fails, the record also keeps that `resourceArn` or `secretArn`, so `deleteDataStore` can retry the cleanup (DynamoDB and RDS deprovision need the recorded ARN). The error is re-thrown. Delete the record with `deleteDataStore`. A retry with the same `clientRequestToken` makes a new record; it does not return the `ERROR` one |
+| Adapter error during connect | The existing record is kept and set to `status: ERROR` with the same kind of `errorMessage`. The role rolls back as before. The secret stays. The error is re-thrown |
+| Error during update (for example a DynamoDB throttle) | The record is left unchanged. The error is re-thrown |
+| Deleting a record | Only `deleteDataStore` deletes a data store record |
 
 ### Tool Config Resolver
 
