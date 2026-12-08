@@ -128,6 +128,14 @@ describe("datastore-resolver rds:CreateDBInstance sizing conditions", () => {
     }
   });
 
+  it("requires rds:StorageEncrypted to be true", () => {
+    expect(createStatements.length).toBeGreaterThan(0);
+    for (const stmt of createStatements) {
+      const bool = (stmt.Condition?.Bool ?? {}) as Record<string, unknown>;
+      expect(bool["rds:StorageEncrypted"]).toBe("true");
+    }
+  });
+
   it("keeps the region and request-tag conditions", () => {
     for (const stmt of createStatements) {
       const serialized = JSON.stringify(stmt.Condition);
