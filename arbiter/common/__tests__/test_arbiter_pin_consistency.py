@@ -31,7 +31,7 @@ def _collect_pins() -> dict[str, dict[str, list[str]]]:
     for child in sorted(ARBITER.iterdir()):
         if not child.is_dir():
             continue
-        # Direct sub-dirs (activator/, fabricator/, …)
+        # Direct sub-dirs (fabricator/, …)
         req = child / "requirements.txt"
         if req.exists():
             req_files.append(req)

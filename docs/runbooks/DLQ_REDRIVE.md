@@ -110,7 +110,7 @@ consumer:
 
 | DLQ | Consumers (event source ⇒ handler) |
 |---|---|
-| `citadel-arbiter-async-dlq-${ENV}` | `task.request` / `task.completion` ⇒ **supervisor** (§3.2); `agent.activate` ⇒ activator; `execution.start.requested`, `workflow.node.completed/failed`, cancel/resume ⇒ stepRunner; 5m schedule ⇒ workflow-timeout watchdog and orchestration watchdog (`arbiter/supervisorWatchdog`, CIT-563); 6h schedule ⇒ ledger export (`arbiter/ledgerExport`, CIT-569); daily cron ⇒ governance-graph-snapshot; governance mode transition ⇒ governance-mode-refresher; `governance.eval.case.judge.requested` ⇒ eval-judge |
+| `citadel-arbiter-async-dlq-${ENV}` | `task.request` / `task.completion` ⇒ **supervisor** (§3.2); `execution.start.requested`, `workflow.node.completed/failed`, cancel/resume ⇒ stepRunner; 5m schedule ⇒ workflow-timeout watchdog and orchestration watchdog (`arbiter/supervisorWatchdog`, CIT-563); 6h schedule ⇒ ledger export (`arbiter/ledgerExport`, CIT-569); daily cron ⇒ governance-graph-snapshot; governance mode transition ⇒ governance-mode-refresher; `governance.eval.case.judge.requested` ⇒ eval-judge |
 | `citadel-backend-async-dlq-${ENV}` | 6h schedule ⇒ reconcile-apps-meta; catalog sync (24h + on-demand) ⇒ model-catalog-sync; `integration.connect/disconnect` ⇒ **gateway-registration-handler** (§3.2); `agent.fabricated`/`tool.fabricated` ⇒ app-component-registration; `message.sent_to_agent` ⇒ **agent-message-handler** (§3.2); `app.invoke.requested` ⇒ app-invoke-handler; `workflow.*` ⇒ workflow-progress-fanout |
 | `citadel-telemetry-async-dlq-${ENV}` | `task.completion` / `intake.usage.captured` / `workflow.node.completed` / `eval.usage.captured` ⇒ cost-ledger-writer; hourly ⇒ cost-ledger-reconciler, cost-budget-evaluator, eval-drift-detector, provisioner-role-sweeper; eval case/sample/run events ⇒ eval-case-scorer, eval-sample-scorer, eval-run-aggregator, eval-sampling-selector, eval-drift-finding-writer |
 | `citadel-governance-async-dlq-${ENV}` | 1m schedule ⇒ agent-release-rollback-evaluator; `workflow.completed/failed` + 5m sweep ⇒ eval-runner |
@@ -288,7 +288,7 @@ Appends conversation rows and dispatches live agent invocations
 #### Default reconcile-first (idempotency not yet proven)
 
 `app-component-registration-handler`, `fabrication-event-handler`,
-`agent-import-manifest-result-handler`, `activator`,
+`agent-import-manifest-result-handler`,
 `governance-mode-refresher` — payload-derived writes with no verified
 dedupe/version guard. Treat as reconcile-first: inspect the target rows the
 event would write, redrive only if absent. Proving each idempotent (they

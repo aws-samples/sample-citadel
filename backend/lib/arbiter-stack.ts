@@ -690,7 +690,6 @@ export class ArbiterStack extends cdk.Stack {
           "fabricator",
           "stepRunner",
           "workerWrapper",
-          "activator",
           "seedConfig",
           "catalog",
           ...PYTHON_ASSET_EXCLUDES,
@@ -2194,48 +2193,6 @@ export class ArbiterStack extends cdk.Stack {
     // Ensure the Custom Resource runs after the table and queue are created
     seedAgentConfigResource.node.addDependency(props.agentConfigTable);
     seedAgentConfigResource.node.addDependency(fabricatorQueue);
-
-    // ============================================================
-    // Activator Lambda + agent.activate EventBridge rule
-    // ============================================================
-    //
-    // Consumes EventBridge events with source='agent.activate' and
-    // flips the agent's lifecycle state on the AgentConfigTable:
-    //   action='activate' → state='active'  (+ activatedAt / activatedBy)
-    //   action='suspend'  → state='suspended' (+ suspendedAt / suspendedBy)
-    //
-    // The ConditionExpression `attribute_exists(agentId)` prevents the
-    // lambda from creating a phantom record when an unknown agentId
-    // arrives; a ConditionalCheckFailed turns into statusCode 404 in the
-    // handler. Duplicate events are idempotent by construction since
-    // UpdateItem overwrites with the same attribute value.
-    const activatorLambda = makePythonFunction(this, "ActivatorAgent", {
-      runtime: PYTHON_RUNTIME,
-      architecture: LAMBDA_ARCHITECTURE,
-      entry: path.join(ARBITER_ROOT, "activator"),
-      handler: "handler",
-      layers: [catalogLayer],
-      bundling: pythonBundlingOverrides({
-        assetHashType: cdk.AssetHashType.SOURCE,
-        commandHooks: stripLayerPackagesHook,
-        assetExcludes: [...PYTHON_ASSET_EXCLUDES],
-      }),
-      timeout: cdk.Duration.seconds(30),
-      memorySize: 512,
-      environment: {
-        AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
-      },
-      deadLetterQueueEnabled: true,
-      deadLetterQueue: arbiterAsyncDlq,
-    });
-
-    props.agentConfigTable.grantReadWriteData(activatorLambda);
-
-    const agentActivateRule = new events.Rule(this, "AgentActivateRule", {
-      eventBus: props.agentEventBus,
-      eventPattern: { source: ["agent.activate"] },
-    });
-    agentActivateRule.addTarget(new targets.LambdaFunction(activatorLambda));
 
     // ============================================================
     // eval_judge Lambda + governance.eval.case.judge.requested rule
