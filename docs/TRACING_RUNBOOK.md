@@ -496,6 +496,18 @@ call is issued** — mirroring the cost API's `resolveScopedOrg` /
 so `/traces/{traceId}` is admin-only, matching the governance
 counterfactual/decision-trace precedent for account-wide reads.
 
+### Query window
+
+The two ownership-gated routes accept an optional `?from=<timestamp>&to=<timestamp>`
+window. With neither (or only one of them) the handler uses the last 6 hours.
+With both, each must parse as a date, `from` must be before `to`, and the
+window may not be wider than 24 hours; any other value answers `400` before a
+backend call is made. The check runs after the ownership gate, so a request for
+another organisation's execution still answers `403`. The cap bounds the data
+the `spans` backend scans in the shared `aws/spans` log group per request.
+`GET /traces/{traceId}` ignores `from` and `to` and always uses the 6 hour
+default. The constant is `MAX_WINDOW_MS` in `backend/src/lambda/trace-query-handler.ts`.
+
 ### RESIDUAL-RISK STATEMENT
 
 Even after the entry key is org-checked, the trace **data** returned by
