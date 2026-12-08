@@ -202,8 +202,7 @@ export async function ensureAgentConfigRows(
       // A row the supervisor cannot build a tool from must not be active:
       // the approval status says "approved", but dispatch would skip it.
       // Project it inactive and flag it so the gap is visible and the row
-      // can be repaired; the activator only flips rows that exist, so it
-      // stays unchanged. The rule is shared with registry-sync.
+      // can be repaired. The rule is shared with registry-sync.
       item = demoteIncompleteAgentConfig(item, {
         source: "ensureAgentConfigRows",
         agentId,

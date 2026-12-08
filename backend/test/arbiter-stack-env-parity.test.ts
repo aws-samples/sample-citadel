@@ -312,15 +312,6 @@ const TARGETS: Target[] = [
     ]),
   },
   {
-    name: "ActivatorAgent",
-    logicalIdPrefix: "ActivatorAgent",
-    // activator/index.py only. admin_cli.py is the operator CLI (run from a
-    // shell, never deployed as the handler); its CLI_ACTOR and EVENT_BUS_NAME
-    // reads are local tooling and are excluded by not scanning that file.
-    sources: ["activator/index.py"],
-    optional: new Set<string>([]),
-  },
-  {
     name: "EvalJudge",
     logicalIdPrefix: "EvalJudge",
     sources: ["eval_judge"],

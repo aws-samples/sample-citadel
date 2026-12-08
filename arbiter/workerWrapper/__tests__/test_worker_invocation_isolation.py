@@ -353,7 +353,7 @@ class TestSnapshotDigest:
     def test_matching_digest_loads(self, tmp_path):
         path = _snapshot(tmp_path)
 
-        assert _load_snapshot(path, snapshot_sha256(path))['execution']['executionId'] == 'exec-1'
+        assert _load_snapshot(path, snapshot_sha256(path))['execution']['status'] == 'running'
 
     def test_swapped_file_is_refused_before_unpickling(self, tmp_path):
         path = _snapshot(tmp_path)

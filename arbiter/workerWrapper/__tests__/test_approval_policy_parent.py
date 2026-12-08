@@ -53,6 +53,8 @@ ROWS = [
         'action': 'deny',
     }
 ]
+# What the parent writes for ROWS: the defaults filled in, no description (CIT-679).
+WRITTEN_ROWS = [{**ROWS[0], 'cache': 'call', 'approverRole': 'architect'}]
 
 
 def _snapshot(tmp_path, **kw):
@@ -79,7 +81,7 @@ def _payload(path):
 class TestSnapshotCarriesPolicies:
     def test_rows_are_written_next_to_the_state(self, tmp_path):
         data = _payload(_snapshot(tmp_path, load_policies_fn=lambda org: ROWS))
-        assert data['approval_policies'] == ROWS
+        assert data['approval_policies'] == WRITTEN_ROWS
         assert 'approval_policies_error' not in data
 
     def test_the_loader_receives_the_execution_org(self, tmp_path):
@@ -123,7 +125,7 @@ class TestSnapshotCarriesPolicies:
         import governance.approval_policy_store as store
 
         monkeypatch.setattr(store, 'load_org_policies', lambda org, **kw: ROWS)
-        assert _payload(_snapshot(tmp_path))['approval_policies'] == ROWS
+        assert _payload(_snapshot(tmp_path))['approval_policies'] == WRITTEN_ROWS
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,6 @@
 -r fabricator/requirements.txt
 -r workerWrapper/requirements.txt
 -r stepRunner/requirements.txt
--r activator/requirements.txt
 -r eval_judge/requirements.txt
 -r layers/common/requirements.txt
 -r requirements-dev.txt

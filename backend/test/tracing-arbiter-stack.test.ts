@@ -1,8 +1,8 @@
 /**
  * Tracing foundation — arbiter stack assertions (architect task
- * 5459301e-1e7b-4bfd-bccb-b106aba2748c, design §7 test list): the 4
+ * 5459301e-1e7b-4bfd-bccb-b106aba2748c, design §7 test list): the 3
  * PythonFunction Lambdas (SupervisorAgent, WorkerAgentWrapper,
- * FabricatorAgent, ActivatorAgent) plus every other application Lambda in
+ * FabricatorAgent) plus every other application Lambda in
  * citadel-arbiter-<env> must carry TracingConfig Mode=Active and the
  * AWSXRayDaemonWriteAccess managed policy, same as the TS side.
  */
@@ -21,12 +21,12 @@ const TEMPLATE_PATH = path.resolve(
 
 const templateExists = fs.existsSync(TEMPLATE_PATH);
 
-// The 4 PythonFunction Lambdas explicitly named by the design (§0/§1(b)).
+// The PythonFunction Lambdas explicitly named by the design (§0/§1(b)).
+// ActivatorAgent was one of four until CIT-686 retired it.
 const EXPECTED_PYTHON_FUNCTION_MARKERS = [
   "SupervisorAgent",
   "WorkerAgentWrapper",
   "FabricatorAgent",
-  "ActivatorAgent",
 ];
 
 describe("tracing foundation — citadel-arbiter-<env> stack", () => {
@@ -44,7 +44,7 @@ describe("tracing foundation — citadel-arbiter-<env> stack", () => {
     ([, r]: [string, any]) => r.Type === "AWS::Lambda::Function",
   ) as Array<[string, any]>;
 
-  test("all 4 PythonFunction agents (Supervisor/Worker/Fabricator/Activator) are present in the fixture", () => {
+  test("all 3 PythonFunction agents (Supervisor/Worker/Fabricator) are present in the fixture", () => {
     for (const marker of EXPECTED_PYTHON_FUNCTION_MARKERS) {
       const found = lambdaEntries.some(([id]) => id.includes(marker));
       expect(found).toBe(true);

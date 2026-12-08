@@ -909,7 +909,39 @@ exports.handler = async (event) => {
     );
 
     props.adrsTable.grantReadWriteData(adrResolverFunction);
-    props.adrReopenAttemptsTable.grantReadWriteData(adrResolverFunction);
+    // CIT-688: the reopen-attempts table is an append-only audit log. The
+    // resolver only puts an attempt row and then sets authResult and
+    // transitionError on it (adr-resolver.ts reopenADR); it never reads
+    // the table. So it gets PutItem and a restricted UpdateItem, on the table
+    // ARN only (no adr-index, no Scan/Query/Delete/Batch*). IAM cannot make
+    // PutItem insert-only; the resolver's attribute_not_exists(attemptId)
+    // condition does that.
+    adrResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [props.adrReopenAttemptsTable.tableArn],
+      }),
+    );
+    adrResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:UpdateItem"],
+        resources: [props.adrReopenAttemptsTable.tableArn],
+        conditions: {
+          // The key plus the two attributes the resolver sets.
+          "ForAllValues:StringEquals": {
+            "dynamodb:Attributes": [
+              "attemptId",
+              "authResult",
+              "transitionError",
+            ],
+          },
+          // The resolver sends no ReturnValues; refuse any that echo the row.
+          StringEqualsIfExists: { "dynamodb:ReturnValues": "NONE" },
+        },
+      }),
+    );
     props.agentEventBus.grantPutEventsTo(adrResolverFunction);
     // finding 677c1a6c: read-only grant for the project-org reconciliation
     // gate (assertProjectOrgAccess). Least privilege — no write access.

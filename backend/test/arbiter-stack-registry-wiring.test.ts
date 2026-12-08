@@ -8,14 +8,13 @@
  * collapsed into one.
  *
  * Coverage axes:
- *   A. Bundling commandHooks — proxy: the 4 expected PythonFunction
+ *   A. Bundling commandHooks — proxy: the 3 expected PythonFunction
  *      logical-ID patterns synthesise. Precise `bundling.commandHooks`
  *      assertion is not practical via the CDK `Template` helper.
  *   B. Registry IAM policy on Supervisor/Worker/Fabricator pins Resource to
  *      the SSM-resolved registry arn (+ /*).
  *   C. REGISTRY_ID (SSM Ref) / REGISTRY_ENABLED / REGISTRY_GENERATION env
  *      on Supervisor/Worker/Fabricator.
- *   D. Activator is untouched — forward-compatible scope guard.
  *   E. The template must NOT import the backend's registry exports
  *      (Fn::ImportValue) — SSM is the only sharing channel.
  */
@@ -48,7 +47,6 @@ const PREFIXES = {
   Supervisor: "SupervisorAgent",
   Worker: "WorkerAgentWrapper",
   Fabricator: "FabricatorAgent",
-  Activator: "ActivatorAgent",
 } as const;
 
 type Resources = TemplateJson["Resources"];
@@ -179,10 +177,6 @@ const positive: ReadonlyArray<readonly [string, string]> = [
   ["Worker", PREFIXES.Worker],
   ["Fabricator", PREFIXES.Fabricator],
 ];
-const allFour: ReadonlyArray<readonly [string, string]> = [
-  ...positive,
-  ["Activator", PREFIXES.Activator],
-];
 
 describe("ArbiterStack — Registry wiring across arbiter PythonFunctions (SSM-resolved)", () => {
   let template: TemplateJson;
@@ -196,8 +190,8 @@ describe("ArbiterStack — Registry wiring across arbiter PythonFunctions (SSM-r
     ({ idParam, arnParam } = registrySsmParamLogicalIds(template, "test"));
   });
 
-  describe("A. Bundling surface — 4 PythonFunction logical IDs present", () => {
-    test.each(allFour)(
+  describe("A. Bundling surface — 3 PythonFunction logical IDs present", () => {
+    test.each(positive)(
       "%s Lambda (prefix %s) synthesises as python3.15",
       (_label, prefix) => {
         expect(
@@ -294,30 +288,6 @@ describe("ArbiterStack — Registry wiring across arbiter PythonFunctions (SSM-r
     );
     test("every function with REGISTRY_ID also carries REGISTRY_GENERATION", () => {
       expectRegistryGenerationBesideRegistryId(template);
-    });
-  });
-
-  describe("D. Activator is NOT wired to Registry (scope guard)", () => {
-    test("Activator role has zero agent-registry:* actions", () => {
-      const agentcore = collectActions(
-        getPoliciesForLambda(
-          resources,
-          findLambdaLogicalId(resources, PREFIXES.Activator),
-        ),
-      ).filter((a) => a.startsWith("agent-registry:"));
-      expect(agentcore).toEqual([]);
-    });
-    test("Activator env has no REGISTRY_ID", () => {
-      expect(
-        lambdaEnv(resources, findLambdaLogicalId(resources, PREFIXES.Activator))
-          .REGISTRY_ID,
-      ).toBeUndefined();
-    });
-    test("Activator env has no REGISTRY_ENABLED", () => {
-      expect(
-        lambdaEnv(resources, findLambdaLogicalId(resources, PREFIXES.Activator))
-          .REGISTRY_ENABLED,
-      ).toBeUndefined();
     });
   });
 

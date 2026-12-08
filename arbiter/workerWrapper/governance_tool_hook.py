@@ -433,13 +433,21 @@ class GovernanceEvaluator:
             event.selected_tool = _GovernanceDeniedTool(selected, result)
             return True
 
-        with self._consume_lock:
-            approved = (
-                call_key in self._approved_call_keys
-                and call_key not in self._consumed_call_keys
-            )
-            if approved and not latched:
-                self._consumed_call_keys.add(call_key)
+        if self._approval_policy_gate is not None:
+            # CIT-719: the policy gate is the only place an approved call key is
+            # spent when one is configured.  It already spent (or refused to
+            # spend) this key in _evaluate_policy, and 'park' here means it holds
+            # the call.  A second consumed-key set here would resume the same
+            # approval again on the next identical call.
+            approved = False
+        else:
+            with self._consume_lock:
+                approved = (
+                    call_key in self._approved_call_keys
+                    and call_key not in self._consumed_call_keys
+                )
+                if approved and not latched:
+                    self._consumed_call_keys.add(call_key)
         if approved:
             if latched:
                 return self._refuse_parked(event, selected, tool_use_id, tool_name)

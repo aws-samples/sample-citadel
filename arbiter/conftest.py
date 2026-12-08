@@ -3,7 +3,7 @@
 Problem this file solves
 ------------------------
 
-Several arbiter subdirectories (``activator/``, ``fabricator/``,
+Several arbiter subdirectories (``fabricator/``,
 ``seedConfig/``, ``stepRunner/``, ``supervisor/``, ``workerWrapper/``)
 each ship an ``index.py``. The ``workerWrapper/governance.py`` module
 shares a name with the ``arbiter/governance/`` package. Tests in those
@@ -78,7 +78,6 @@ _MODULE_DIRS = [
     "workerWrapper",
     "seedConfig",
     "stepRunner",
-    "activator",
 ]
 
 # Seed sys.path once at conftest import so any bare ``from X import Y``

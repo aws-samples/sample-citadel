@@ -3,6 +3,7 @@ if __name__ == "__main__":
     load_dotenv()
 
 import hmac
+import traceback
 import json
 import logging
 import sys
@@ -1619,8 +1620,17 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
                 str(e),
             )
 
-    print(f"Sending payload to {action_type} queue: {target}")
-    print(f"Payload: {json.dumps(payload, default=str)}")
+    # Never log the payload: it carries the model's tool input.
+    print(json.dumps({
+        'level': 'INFO',
+        'component': 'Supervisor',
+        'action': 'dispatch',
+        'orchestrationId': orchestration.get('orchestrationId'),
+        'agent': agent_name,
+        'actionType': action_type,
+        'target': target,
+        'payloadChars': len(json.dumps(payload, default=str)),
+    }))
 
     # Publish to EventBridge for chatter visibility
     if EVENT_BUS_NAME:
@@ -1653,7 +1663,7 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
             QueueUrl=target,
             MessageBody=json.dumps(payload)
         )
-        print(f"SQS send_message response: {json.dumps(response, default=str)}")
+        print(f"SQS send_message MessageId: {response.get('MessageId')}")
         return response
 
 
@@ -1793,8 +1803,9 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
     output_message = orchestration["conversation"][-1]
     text_response = None
 
-    print(f'Invoking agents from message: {json.dumps(output_message, default=str)}')
-    print(f'Message content: {output_message.get("content", [])}')
+    # Counts only: the model message carries tool input and text.
+    print(f'Invoking agents from a model message with '
+          f'{len(output_message.get("content", []))} content blocks')
 
     # CIT-632: bound the fan-out of one round BEFORE anything is dispatched, so
     # a refused round sends nothing.
@@ -1813,10 +1824,10 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
         )
 
     for content in output_message.get('content', []):
-        print(f'Processing content item: {json.dumps(content, default=str)}')
         if 'toolUse' in content:
             tool_use = content['toolUse']
-            print(f'Found toolUse: {json.dumps(tool_use, default=str)}')
+            print(f"Found toolUse: name={_log_name(tool_use.get('name'))} "
+                  f"id={_log_name(tool_use.get('toolUseId'))}")
             # The tool name sent to Bedrock may be a sanitised agent name.
             agent_name = resolve_agent_name(agents_config, tool_use['name'])
             result = governed_process_agent_call(
@@ -1828,8 +1839,9 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
                 app_id=app_id if app_id is not None else orchestration.get('app_id'),
                 supervisor_usage=supervisor_usage,
             )
-            print(f'Agent call result: {result}')
             denial = _denial_from_result(result, agent_name, tool_use['toolUseId'])
+            print(f"Agent call finished: agent={_log_name(agent_name)} "
+                  f"denied={denial is not None}")
             if denial is not None:
                 # A denied agent is never dispatched, so it must not be
                 # tracked: the resume waits for every tracked node to complete.
@@ -1841,7 +1853,7 @@ def invoke_agents_from_conversation(orchestration, agents_config, app_id=None, s
                 agent_ids.append(agent_name)
         elif 'text' in content:
             text_response = content['text']
-            print(f"Text response from model: {text_response}")
+            print(f"Text response from model: {len(text_response)} chars")
 
     print(f'Total agents invoked: {len(agent_ids)}')
     print(f'Agent IDs: {agent_ids}')
@@ -1997,7 +2009,13 @@ def orchestrate(initial_message=None, orchestration=None, callback=None, app_id=
         _report_orchestration_failure(orchestration, exc)
     except Exception as exc:
         _report_orchestration_failure(orchestration, exc)
-        raise
+        # Re-raise so the invocation still counts as an error, but with a
+        # bounded exception: the Lambda runtime writes an unhandled exception
+        # to the log group in full, and a Bedrock error can quote the request
+        # (CIT-717). ``from None`` keeps the original text out of the chain.
+        raise RuntimeError(
+            f"{type(exc).__name__}: {str(exc)[:FAILURE_MESSAGE_MAX_CHARS]}"
+        ) from None
 
 
 # Loop bounds (CIT-632). Every task.completion re-runs Converse on the growing
@@ -2087,6 +2105,61 @@ def _emit_supervisor_rounds(orchestration):
 FAILURE_MESSAGE_MAX_CHARS = 500
 
 
+LOG_NAME_MAX_CHARS = 64
+LOG_TOOL_NAMES_MAX = 20
+
+
+def _log_name(value):
+    """A short identifier for a log line: tool, agent or event name, never text.
+
+    The model chooses tool names, so the value is cut to ``LOG_NAME_MAX_CHARS``
+    and control characters are dropped.
+    """
+    if not isinstance(value, str):
+        return ''
+    return ''.join(ch for ch in value[:LOG_NAME_MAX_CHARS] if ch.isprintable())
+
+
+def _tool_names_in(messages):
+    names = []
+    for message in messages:
+        for block in message.get('content') or []:
+            tool_use = block.get('toolUse') if isinstance(block, dict) else None
+            if isinstance(tool_use, dict):
+                name = _log_name(tool_use.get('name'))
+                if name and name not in names:
+                    names.append(name)
+    return sorted(names)[:LOG_TOOL_NAMES_MAX]
+
+
+def _conversation_stats(conversation):
+    """Metadata of a conversation for the log: counts, roles and tool names.
+
+    Never returns message text, tool input or tool output (CIT-717).
+    """
+    roles = {}
+    for message in conversation:
+        role = _log_name(message.get('role')) or 'unknown'
+        roles[role] = roles.get(role, 0) + 1
+    return {
+        'messageCount': len(conversation),
+        'totalChars': len(json.dumps(conversation, default=str)),
+        'roles': roles,
+        'toolNames': _tool_names_in(conversation),
+    }
+
+
+def _message_stats(message):
+    """Metadata of one model message for the log: block counts and text length."""
+    content = message.get('content') or []
+    texts = [b['text'] for b in content if isinstance(b, dict) and isinstance(b.get('text'), str)]
+    return {
+        'textBlocks': len(texts),
+        'textChars': sum(len(t) for t in texts),
+        'toolNames': _tool_names_in([message]),
+    }
+
+
 def _report_orchestration_failure(orchestration, exc):
     """Tell the caller an orchestration failed and record it on the row.
 
@@ -2111,7 +2184,13 @@ def _report_orchestration_failure(orchestration, exc):
         "orchestration %s failed: %s: %s",
         orchestration.get('orchestrationId', 'unknown'),
         error['type'], error['message'],
-        exc_info=exc,
+    )
+    # The traceback frames only: ``exc_info=exc`` would also write the full,
+    # untruncated exception text, which a model-facing error can echo input into.
+    logger.error(
+        "orchestration %s failed at:\n%s",
+        orchestration.get('orchestrationId', 'unknown'),
+        ''.join(traceback.format_tb(exc.__traceback__)),
     )
 
     orchestration['status'] = 'failed'
@@ -2150,7 +2229,7 @@ def _run_orchestration(orchestration, app_id=None):
         agent_configs = load_config_from_dynamodb(
             org_id=orchestration.get('orgId') if orchestration else None,
         )
-    print(f"Agent configs loaded: {json.dumps(agent_configs, default=str)}")
+    print(f"Agent configs loaded: {len(agent_configs.get('agents') or [])} agents")
 
     # Check if there are any active agents
     if not agent_configs.get('agents') or len(agent_configs['agents']) == 0:
@@ -2162,7 +2241,7 @@ def _run_orchestration(orchestration, app_id=None):
     
     skipped_specs = []
     agent_specs = create_agent_specs(agent_configs, skipped=skipped_specs)
-    print(f"Agent specs created: {json.dumps(agent_specs, default=str)}")
+    print(f"Agent specs created: {len(agent_specs)} specs")
     if not agent_specs:
         # Every active agent failed tool-spec validation (each already logged
         # as a WARN). Converse rejects an empty toolConfig, so do not call it.
@@ -2192,7 +2271,16 @@ def _run_orchestration(orchestration, app_id=None):
         )
     orchestration['roundCount'] = rounds_used + 1
 
-    print(f"Calling Bedrock with conversation: {json.dumps(orchestration['conversation'], default=str)}")
+    # CIT-717: metadata only. The conversation holds user text, tool output and
+    # model output, so none of it is written to the log.
+    print(json.dumps({
+        'level': 'INFO',
+        'component': 'Supervisor',
+        'action': 'bedrock_call',
+        'orchestrationId': orchestration.get('orchestrationId'),
+        'round': orchestration['roundCount'],
+        **_conversation_stats(orchestration['conversation']),
+    }))
 
     _converse_start = time.perf_counter()
     response = bedrock_circuit_breaker.call(
@@ -2211,8 +2299,16 @@ def _run_orchestration(orchestration, app_id=None):
     )
     _converse_latency_ms = int((time.perf_counter() - _converse_start) * 1000)
 
-    print(f"Bedrock response: {json.dumps(response, default=str)}")
-    print(f"Response output message: {json.dumps(response['output']['message'], default=str)}")
+    print(json.dumps({
+        'level': 'INFO',
+        'component': 'Supervisor',
+        'action': 'bedrock_response',
+        'orchestrationId': orchestration.get('orchestrationId'),
+        'round': orchestration['roundCount'],
+        'latencyMs': _converse_latency_ms,
+        'stopReason': _log_name(response.get('stopReason')),
+        **_message_stats(response['output']['message']),
+    }))
 
     orchestration["conversation"].append(response['output']['message'])
 
@@ -2278,10 +2374,10 @@ def send_response(message, callback=None, org_id=None, *, status=None, error=Non
     if not isinstance(org_id, str) or not org_id:
         logger.error(
             "send_response refused: no orgId on this response — refusing "
-            "to publish task.response without tenancy. message=%r "
-            "callback=%r.",
-            message[:200] if isinstance(message, str) else message,
-            callback,
+            "to publish task.response without tenancy. messageChars=%d "
+            "callbackType=%r.",
+            len(message) if isinstance(message, (str, list, dict)) else 0,
+            callback.get('type') if isinstance(callback, dict) else None,
         )
         return
 
@@ -2320,7 +2416,7 @@ def send_response(message, callback=None, org_id=None, *, status=None, error=Non
                     }
                 ]
             )
-            print(f"Published task response to EventBridge: {message}")
+            print("Published task response to EventBridge")
         except Exception as e:
             print(f"Error publishing task response to EventBridge: {e}")
         return
@@ -2350,7 +2446,7 @@ def send_response(message, callback=None, org_id=None, *, status=None, error=Non
                     }
                 ]
             )
-            print(f"Published task response to EventBridge {EVENT_BUS_NAME}: {message}")
+            print(f"Published task response to EventBridge {EVENT_BUS_NAME}")
         except Exception as e:
             print(f"Error publishing to EventBridge callback: {e}")
     
@@ -2440,11 +2536,11 @@ def _bounded_text(value, limit):
     return value[:limit] if isinstance(value, str) else ''
 
 
-def _refuse_resume(orchestration_id, reason, detail=''):
+def _refuse_resume(orchestration_id, reason, note=''):
     """Log and count a decision that was refused. Never logs the resume token."""
     logger.error(
         "escalation decision refused: reason=%s orchestrationId=%r %s",
-        reason, orchestration_id, detail,
+        reason, orchestration_id, note,
     )
     _emit_supervisor_approval_metric(
         METRIC_SUPERVISOR_APPROVAL_RESUME_FAILED,
@@ -2976,7 +3072,9 @@ def _claim_event_id(event_id: str, consumer: str = "supervisor") -> bool:
 
 
 def handler(event, lambda_context):
-    print(f"Received event: {json.dumps(event)}")
+    # The event detail holds the task text, so log its envelope only.
+    print(f"Received event: id={event.get('id')} source={_log_name(event.get('source'))} "
+          f"detail-type={_log_name(event.get('detail-type'))}")
 
     # CIT-125 slice B: dedupe on the EventBridge envelope id before any
     # side-effecting work. At-least-once EB delivery and a DLQ redrive both
@@ -3124,8 +3222,8 @@ def handler(event, lambda_context):
             logger.error(
                 "task.request refused: no orgId from orchestration row "
                 "or event detail — no tenancy on this dispatch. "
-                "task=%r appId=%r runId=%r.",
-                task_details[:200] if isinstance(task_details, str) else task_details,
+                "taskChars=%d appId=%r runId=%r.",
+                len(task_details) if isinstance(task_details, str) else 0,
                 app_id,
                 run_id,
             )
@@ -3141,7 +3239,8 @@ def handler(event, lambda_context):
         forbidden_tools = event['detail'].get('forbiddenTools')
 
         if callback:
-            print(f"Task request includes callback: {json.dumps(callback, default=str)}")
+            print(f"Task request includes a callback of type "
+                  f"{_log_name(callback.get('type') if isinstance(callback, dict) else None)}")
         
         if task_details:
             orchestrate(

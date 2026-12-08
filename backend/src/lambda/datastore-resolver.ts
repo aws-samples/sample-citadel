@@ -41,6 +41,8 @@ import { computeTrustPath } from "../utils/trust-path";
 import { rejectClientExternalId } from "../utils/external-id";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
+import { redactSecrets } from "../utils/secret-patterns";
+import { redactPII } from "../utils/redact-pii";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { provisionerRoleTags } from "../utils/provisioner-role";
 import { enforceTagPolicy } from "./tag-policy-check";
@@ -407,20 +409,72 @@ export async function handler(event: AppSyncEvent) {
 
 // --- Helpers ---
 
+/** Longest errorMessage written to a data store row. */
+const ERROR_MESSAGE_MAX_LENGTH = 300;
+
+/**
+ * Message stored on a row whose create or connect failed. Adapter and SDK
+ * errors can carry secrets, account ids and e-mail addresses, and the row is
+ * read by the UI, so the text is redacted, flattened to one line and bounded.
+ */
+function sanitizedErrorMessage(prefix: string, error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const text = redactPII(redactSecrets(raw)).replace(/\s+/g, " ").trim();
+  const message = text ? `${prefix}: ${text}` : prefix;
+  return message.length > ERROR_MESSAGE_MAX_LENGTH
+    ? `${message.slice(0, ERROR_MESSAGE_MAX_LENGTH - 1)}…`
+    : message;
+}
+
+/**
+ * CIT-700: record a failed create or connect on the row as status ERROR with
+ * a sanitised errorMessage. This never deletes the row: only deleteDataStore
+ * does, so a throttle or a bad reconnect cannot erase an existing store's
+ * record and strand its secret and role. The write is conditional on the row
+ * existing, so it never creates one. A failed write is logged and never masks
+ * the error the caller is about to rethrow.
+ *
+ * `recorded` holds ARNs a failed create could not clean up. They are written
+ * to the row so deleteDataStore can retry: it needs resourceArn to deprovision
+ * a DynamoDB table or an RDS instance, and secretArn to delete the secret.
+ */
 async function persistErrorState(
   dataStoreId: string,
-  _error: unknown,
+  error: unknown,
+  prefix: string,
+  recorded: { resourceArn?: string; secretArn?: string } = {},
 ): Promise<void> {
+  const assignments = [
+    "#status = :status",
+    "errorMessage = :errorMessage",
+    "updatedAt = :now",
+  ];
+  const values: Record<string, unknown> = {
+    ":status": "ERROR",
+    ":errorMessage": sanitizedErrorMessage(prefix, error),
+    ":now": new Date().toISOString(),
+  };
+  if (recorded.resourceArn !== undefined) {
+    assignments.push("resourceArn = :resourceArn");
+    values[":resourceArn"] = recorded.resourceArn;
+  }
+  if (recorded.secretArn !== undefined) {
+    assignments.push("secretArn = :secretArn");
+    values[":secretArn"] = recorded.secretArn;
+  }
   try {
-    // Clean up the failed entry so stale records don't accumulate in the UI
     await dynamodb.send(
-      new DeleteCommand({
+      new UpdateCommand({
         TableName: DATASTORES_TABLE,
         Key: { dataStoreId },
+        UpdateExpression: `SET ${assignments.join(", ")}`,
+        ConditionExpression: "attribute_exists(dataStoreId)",
+        ExpressionAttributeNames: { "#status": "status" },
+        ExpressionAttributeValues: values,
       }),
     );
   } catch (persistError) {
-    console.error("Failed to clean up failed data store entry:", persistError);
+    console.error("Failed to record data store ERROR state:", persistError);
   }
 }
 
@@ -800,8 +854,13 @@ async function createDataStore(
       }),
     );
 
-    if (existingResult.Items && existingResult.Items.length > 0) {
-      return existingResult.Items[0];
+    // A row left in ERROR by a failed create is not a result to replay: the
+    // caller retrying with the same token needs a fresh attempt.
+    const replayable = existingResult.Items?.find(
+      (item) => item.status !== "ERROR",
+    );
+    if (replayable) {
+      return replayable;
     }
   }
 
@@ -883,9 +942,12 @@ async function createDataStore(
   }
 
   let roleCreated = false;
+  // What this create made, so a failure can undo it (CIT-700). The row itself
+  // is kept and marked ERROR; it is never deleted here.
+  let secretArn: string | undefined;
+  let provisionedResourceArn: string | undefined;
   try {
     // Store credentials in Secrets Manager
-    let secretArn: string | undefined;
     if (credentials) {
       const secretName = `/citadel/datastores/${callerOrgId}/${input.type.toLowerCase()}-${dataStoreId}`;
       const createSecretResponse = await secretsManager.send(
@@ -1013,6 +1075,7 @@ async function createDataStore(
             )
           : await adapter.provision!(config, undefined);
         resourceArn = provisionResult.resourceArn;
+        provisionedResourceArn = provisionResult.resourceArn;
         size = provisionResult.size;
         records = provisionResult.records;
       } finally {
@@ -1204,7 +1267,51 @@ async function createDataStore(
         );
       }
     }
-    await persistErrorState(dataStoreId, error);
+    // CIT-700: undo what this create made. A resource this create provisioned
+    // is deprovisioned the way deleteDataStore does it (platform path, record
+    // values override the tenant-editable config), and the secret it stored is
+    // deleted; the row has no resourceArn or secretArn until the final update,
+    // so nothing else points at either. A resource that was only connected,
+    // never provisioned here, is left alone. When a rollback step fails, its
+    // ARN is written to the ERROR row so deleteDataStore can retry it:
+    // DynamoDB and RDS refuse to deprovision without the recorded ARN.
+    const unrecovered: { resourceArn?: string; secretArn?: string } = {};
+    if (provisionedResourceArn !== undefined && adapter.deprovision) {
+      try {
+        await adapter.deprovision(
+          {
+            ...config,
+            dataStoreId,
+            orgId: callerOrgId,
+            recordedResourceArn: provisionedResourceArn,
+          },
+          undefined,
+        );
+      } catch (rollbackErr) {
+        unrecovered.resourceArn = provisionedResourceArn;
+        console.error(
+          "createDataStore: failed to roll back provisioned resource (best-effort)",
+          { dataStoreId, rollbackErr },
+        );
+      }
+    }
+    if (secretArn) {
+      try {
+        await secretsManager.send(
+          new DeleteSecretCommand({
+            SecretId: secretArn,
+            ForceDeleteWithoutRecovery: true,
+          }),
+        );
+      } catch (rollbackErr) {
+        unrecovered.secretArn = secretArn;
+        console.error(
+          "createDataStore: failed to roll back secret (best-effort)",
+          { dataStoreId, rollbackErr },
+        );
+      }
+    }
+    await persistErrorState(dataStoreId, error, "Create failed", unrecovered);
     throw error;
   }
 }
@@ -1332,7 +1439,8 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         "Version conflict: data store was modified concurrently",
       );
     }
-    await persistErrorState(dataStoreId, error);
+    // CIT-700: a failed update (a throttle, a service error) changes nothing
+    // about the store, so the row stays exactly as it was.
     throw error;
   }
 }
@@ -1625,7 +1733,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
           );
         }
       }
-      await persistErrorState(dataStoreId, error);
+      await persistErrorState(dataStoreId, error, "Connect failed");
       throw error;
     }
 

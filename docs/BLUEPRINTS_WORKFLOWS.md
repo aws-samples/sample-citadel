@@ -549,7 +549,7 @@ Opening the execution in the execution detail sheet shows:
 | Retryable error within policy | Node reset to `pending` with `retryNotBefore` set, `workflow.node.retrying` event published with the computed backoff, node re-dispatched with the backoff as the queue message delay |
 | Retries exhausted, or `maxRetries` above the platform cap (5) reached | Node marked as `failed`, execution marked as `failed` |
 | Convergence node — upstream failed | Convergence node marked as `failed` |
-| All conditional edges evaluate false | Downstream subgraph marked as `skipped` |
+| All conditional edges evaluate false | Downstream subgraph marked as `skipped` (target) or `unreachable` (its descendants). Each write is conditional: it is refused when the execution is `completed`, `failed` or `cancelled`, or when the node's own status is anything but absent, `pending` or the value being written. A refused write is a no-op that logs `skip_write_dropped` and does not start unreachable propagation from that node |
 | Lambda timeout mid-execution | Execution remains in `running` with accurate `nodeResults`; manual retry resumes from last incomplete node |
 | Duplicate event delivery | Idempotent — checks DynamoDB state before acting |
 

@@ -1,8 +1,8 @@
 """Read-only AgentCore Registry lookup for arbiter Python Lambdas.
 
 PR 1 of the AgentCore Registry governance retrofit. Ships the client; PR 4
-wires the fabricator design-assessment gate, supervisor load_config, and
-activator to use it in place of direct AppsTable reads.
+wires the fabricator design-assessment gate and supervisor load_config
+to use it in place of direct AppsTable reads.
 
 Contract
 --------

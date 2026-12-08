@@ -224,9 +224,10 @@ class TestSnapshotOrganisationOrder:
             calls.append(('resolve_org', execution_id))
             return execution_org
 
-        def _snapshot(execution_id, org_id=None, *, agent_id):
+        def _snapshot(execution_id, org_id=None, *, agent_id, node_id=None):
             calls.append(('snapshot', execution_id, org_id))
             calls.append(('snapshot_agent', agent_id))
+            calls.append(('snapshot_node', node_id))
             return None
 
         with patch.dict('os.environ', _NODE_ENV):
@@ -254,6 +255,11 @@ class TestSnapshotOrganisationOrder:
 
         assert ('snapshot_agent', 'agent-A') in calls
 
+    def test_the_dispatching_node_id_reaches_the_snapshot(self):
+        calls = self._run('acme')
+
+        assert ('snapshot_node', 'n0') in calls
+
     def test_unresolved_org_reaches_the_snapshot_as_empty(self):
         calls = self._run('')
 
@@ -275,13 +281,14 @@ class TestPrepareGovernanceSnapshotForwardsOrg:
                 with patch.object(constitution_gate, 'prepare_governance_snapshot', _prepare), \
                      patch.object(index, '_begin_invocation_dir', return_value=str(tmp_path)):
                     path = index._prepare_governance_snapshot(
-                        'exec-1', 'acme', agent_id='agent-A',
+                        'exec-1', 'acme', agent_id='agent-A', node_id='n0',
                     )
 
         assert path == '/tmp/x.pkl'
         assert seen['execution_id'] == 'exec-1'
         assert seen['org_id'] == 'acme'
         assert seen['agent_id'] == 'agent-A'
+        assert seen['node_id'] == 'n0'
 
 
 class TestEmptyAndUnknownConfiguration:

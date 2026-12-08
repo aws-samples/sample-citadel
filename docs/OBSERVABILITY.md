@@ -141,6 +141,38 @@ This means `aws_cost_api_url` is a slight misnomer now that it also serves
 tracing — a documented tradeoff, with an optional future rename to
 `aws_telemetry_api_url` tracked as tech debt, not addressed in this change.
 
+## Supervisor log content (CIT-717)
+
+The supervisor Lambda's log carries metadata about an orchestration and never
+its conversation. Message text, tool input, tool output, model output, the
+task text and the dispatch payload are not written to stdout or `logging`.
+
+Before each Converse call it writes one JSON line with `action: "bedrock_call"`
+and these fields: `orchestrationId`, `round`, `messageCount`, `totalChars`,
+`roles` (a count per role) and `toolNames` (de-duplicated, each cut to 64
+characters, at most 20). After the call it writes `action: "bedrock_response"`
+with `orchestrationId`, `round`, `latencyMs`, `stopReason`, `textBlocks`,
+`textChars` and `toolNames`. A failed orchestration logs the error class, the
+error message cut to 500 characters, and the traceback frames without the
+exception text. `orchestrate()` then re-raises a `RuntimeError` of the form
+`<original class>: <first 500 characters>` (raised `from None`), so the Lambda
+runtime's own log of an unhandled exception holds the same cut text and no
+more. The first 500 characters of a Bedrock error can still quote the request.
+The retry line in the circuit breaker cuts the Bedrock error text to 200
+characters. The approval-resume paths `_dispatch_approved_calls` and `_apply_denial` still
+re-raise the original infrastructure exception (DynamoDB, SQS, approval gate);
+they never call Converse, so they carry no conversation text.
+
+`arbiter/supervisor/__tests__/test_supervisor_log_hygiene.py` runs the loop
+with a marker string in a user message, a tool result and the model reply and
+fails if the marker reaches the log. Its AST guard fails when a `print` or
+`logger` call in `arbiter/supervisor` passes a conversation-bearing variable.
+The guard is name-based: it checks a fixed list of variable names, so a new
+variable that holds conversation text needs its name added to that list.
+
+This covers the supervisor only. Log events written before this change stay in
+CloudWatch until their log group's retention removes them.
+
 ## Decision <-> runtime trace linking
 
 Two one-click links between a governance decision and the runtime trace it

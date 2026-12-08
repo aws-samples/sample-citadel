@@ -524,3 +524,108 @@ class TestApprovedCallIsSingleUseInProcess:
 
         assert ev.evaluate(_event(tool_use_id='tu-1')) is False
         assert ev.evaluate(_event(tool_use_id='tu-2', tool_input={'table': 'u'})) is False
+
+
+# ---------------------------------------------------------------------------
+# CIT-719 (Continuum 2026-12-08): the policy gate is the only place an approved
+# call key is spent when a gate is configured.  Before, the gate and the
+# evaluator each kept a consumed-key set over the SAME approved keys, so one
+# approval ran two identical calls and the ledger said the second was held.
+# ---------------------------------------------------------------------------
+_GATE_ARGS = {'table': 'prod_users'}
+
+
+class _FindingSink:
+    def __init__(self):
+        self.items = []
+
+    def __call__(self, finding):
+        self.items.append(finding)
+
+
+def _policy_row(cache='call'):
+    return {
+        'orgId': 'org-1', 'policyId': 'p1', 'version': 1, 'enabled': True,
+        'priority': 500,
+        'selector': {'agentId': '*', 'toolName': 'write_db', 'riskClass': '*'},
+        'action': 'require_approval', 'cache': cache,
+    }
+
+
+def _gated_evaluator(*, cache='call', approved=None):
+    """Evaluator + policy gate handed ONE approved-key set, as agent_runner does."""
+    import approval_policy_gate as gate_mod
+
+    approved = {tool_call_key('write_db', _GATE_ARGS)} if approved is None else approved
+    sink = _FindingSink()
+    gate = gate_mod.ApprovalPolicyGate(
+        agent_id='agent-1', workflow_id='wf-1', execution_id='exec-1',
+        node_id='node-1', org_id='org-1', write_finding_fn=sink,
+        load_fn=lambda: gate_mod.PolicySource(mode='strict', rows=[_policy_row(cache)]),
+        approved_call_keys=approved,
+    )
+    ev = GovernanceEvaluator(
+        agent_id='agent-1', workflow_id='wf-1', denied_tools=set(),
+        approval_required_tools=set(), execution_id='exec-1', node_id='node-1',
+        approved_call_keys=approved, approval_policy_gate=gate,
+    )
+    return ev, sink
+
+
+def _gated_event(tool_use_id, tool_input=None):
+    return _event(
+        tool_use_id=tool_use_id,
+        tool_input=dict(_GATE_ARGS) if tool_input is None else tool_input,
+    )
+
+
+class TestPolicyGateIsTheOnlyPlaceAnApprovedKeySpends:
+    def test_one_approval_runs_exactly_one_identical_call(self):
+        ev, _ = _gated_evaluator()
+        refused = [ev.evaluate(_gated_event(f'tu-{i}')) for i in (1, 2, 3)]
+        assert refused == [False, True, True]
+
+    def test_only_the_calls_after_the_first_park(self):
+        ev, _ = _gated_evaluator()
+        for i in (1, 2, 3):
+            ev.evaluate(_gated_event(f'tu-{i}'))
+        assert [s['toolUseId'] for s in drain_awaiting_approval()] == ['tu-2']
+
+    def test_second_call_does_not_run_through_the_composed_breaker_path(self):
+        ev, _ = _gated_evaluator()
+        hook = ComposedToolHook(
+            governance=ev, idempotency=None, breaker=_Breaker(),
+        )
+        swapped = []
+        for i in (1, 2, 3):
+            event = _gated_event(f'tu-{i}')
+            original = event.selected_tool
+            hook._on_before_tool_call(event)
+            swapped.append(event.selected_tool is not original)
+        assert swapped == [False, True, True]
+
+    def test_ledger_and_behaviour_agree_on_the_second_call(self):
+        ev, sink = _gated_evaluator()
+        for i in (1, 2):
+            ev.evaluate(_gated_event(f'tu-{i}'))
+        assert [f.reason for f in sink.items] == [
+            'policy_approved:p1:write_db',
+            'policy_require_approval:p1:write_db',
+        ]
+
+    def test_a_different_argument_set_parks(self):
+        ev, _ = _gated_evaluator()
+        assert ev.evaluate(_gated_event('tu-1', {'table': 'other'})) is True
+
+    def test_execution_scope_approval_stays_reusable(self):
+        from common.approval_requests import tool_scope_key
+
+        ev, _ = _gated_evaluator(cache='execution', approved={tool_scope_key('write_db')})
+        refused = [ev.evaluate(_gated_event(f'tu-{i}')) for i in (1, 2, 3)]
+        assert refused == [False, False, False]
+
+    def test_decision_callback_without_a_gate_still_resumes_exactly_once(self):
+        key = tool_call_key('write_db', _GATE_ARGS)
+        ev = _evaluator(approved=[key])
+        results = [ev.evaluate(_gated_event(f'tu-{i}')) for i in (1, 2)]
+        assert results == [False, True]
