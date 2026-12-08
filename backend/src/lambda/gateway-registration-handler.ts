@@ -135,26 +135,32 @@ interface IntegrationEvent {
 }
 
 /**
- * Idempotency key of one gateway-registration event (D-03: keyed by integration,
- * not by event id, so a retried or re-delivered event for the same operation is
- * skipped).
+ * Idempotency key of one gateway-registration event: the detail-type, the
+ * operation where the detail-type does not fix it, and the EventBridge event id.
+ *
+ * The id is the same on every retry and redelivery of one event, so those are
+ * still skipped. Two user requests are two events with two ids, so a reconnect
+ * or a second disconnect runs. A key built from the integration id alone never
+ * changed between two requests, and the guard keeps a claim after success, so a
+ * later request for the same integration was dropped (CIT-724). Both handlers
+ * tolerate a repeat run: create treats `ConflictException` as "exists,
+ * reconcile" and delete treats `ResourceNotFoundException` as success.
  *
  * `disconnectIntegration` (keepResources=true: target only) and
  * `deleteIntegration` (full teardown) both emit `integration.disconnect.requested`,
- * so the detail-type alone cannot tell them apart. A delete after a disconnect
- * must still run (CIT-587), or the credential provider, secret and record would
- * outlive an integration the user deleted. The two operations therefore get
- * distinct keys.
+ * so the detail-type alone cannot tell them apart. The operation stays in the
+ * key (CIT-587) so the two never share a claim, even for one event id.
  */
 function idempotencyKeyFor(
   detailType: string,
   detail: IntegrationEvent,
+  eventId: string,
 ): string {
   if (detailType === "integration.disconnect.requested") {
     const operation = detail.keepResources ? "disconnect" : "delete";
-    return `${detailType}:${operation}:${detail.integrationId}`;
+    return `${detailType}:${operation}:${eventId}`;
   }
-  return `${detailType}:${detail.integrationId}`;
+  return `${detailType}:${eventId}`;
 }
 
 export async function handler(
@@ -178,8 +184,9 @@ export async function handler(
     }),
   );
 
-  // D-03: Use integrationId as idempotency key (not event.id) to handle race conditions
-  const idempotencyKey = idempotencyKeyFor(detailType, detail);
+  // CIT-724: the claim is per event (event.id), not per integration, so a
+  // repeat connect or disconnect of one integration is a new event and runs.
+  const idempotencyKey = idempotencyKeyFor(detailType, detail, event.id);
   const { executed } = await idempotencyGuard.withIdempotency(
     idempotencyKey,
     async () => {
@@ -200,6 +207,8 @@ export async function handler(
     console.log(
       "Skipping duplicate gateway registration event for integration:",
       detail.integrationId,
+      "event id:",
+      event.id,
     );
   }
 }
