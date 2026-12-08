@@ -1538,6 +1538,12 @@ def _route_escalation(finding) -> None:
         )
 
 
+_FABRICATOR_AGENT_NAME = 'fabricator'
+_FABRICATOR_UNTRUSTED_INPUT_KEYS = frozenset({
+    'projectId', 'project_id', 'agentId', 'recordId', 'agent_id', 'grandfathered',
+})
+
+
 def process_agent_call(agents_config, orchestration, agent_name, agent_input, agent_use_id, *, supervisor_usage=None):
     agent_config = next(
         (agent for agent in agents_config['agents'] if agent['name'] == agent_name), None)
@@ -1564,6 +1570,15 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
             agent_name,
         )
         return
+
+    # CIT-681: the fabricator reads a Project id (and ``grandfathered``) from
+    # agent_input. The model writes this input, so for the fabricator it must
+    # not be able to supply them: a Supervisor fabrication carries no Project.
+    if agent_name == _FABRICATOR_AGENT_NAME and isinstance(agent_input, dict):
+        agent_input = {
+            k: v for k, v in agent_input.items()
+            if k not in _FABRICATOR_UNTRUSTED_INPUT_KEYS
+        }
 
     action = agent_config["action"]
     action_type = action["type"]

@@ -42,6 +42,8 @@ import { ArbiterStack } from "../lib/arbiter-stack";
  *     CitadelArbiter     fabricator/index.py (STALE_PENDING_METRIC_NAMESPACE)
  *     Citadel/Arbiter    common/tenant_guard.py (filter_by_org, imported by
  *                        fabricator/tools_config.py)
+ *     Citadel/Workflows  governance/hierarchy.py (GovernanceModeUnresolved,
+ *                        read by the design-assessment gate)
  *   StepRunnerFunction
  *     Citadel/Workflows  stepRunner/executor.py (common/metrics_constants.py)
  *   WorkflowTimeoutWatchdogFunction
@@ -65,7 +67,12 @@ const EXPECTED_NAMESPACES: Array<{ prefix: string; namespaces: string[] }> = [
   },
   {
     prefix: "FabricatorAgent",
-    namespaces: ["Citadel/Arbiter", "Citadel/Fabricator", "CitadelArbiter"],
+    namespaces: [
+      "Citadel/Arbiter",
+      "Citadel/Fabricator",
+      "Citadel/Workflows",
+      "CitadelArbiter",
+    ],
   },
   { prefix: "StepRunnerFunction", namespaces: ["Citadel/Workflows"] },
   {

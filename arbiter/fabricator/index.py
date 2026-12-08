@@ -19,7 +19,11 @@ from tools_config import (
     validate_code_tool_binding,
     assert_spec_approved,
 )
-from design_assessment_gate import check_design_assessment, DesignAssessmentMissingError
+from design_assessment_gate import (
+    check_design_assessment,
+    DesignAssessmentMissingError,
+    ProjectIdRequiredError,
+)
 from manifest_proposal import (
     propose_agent_manifest,
     sanitize_text,
@@ -3090,12 +3094,25 @@ def process_event(event, context, request_type=None):
                 )
     grandfathered = bool(request.get('grandfathered', False))
     try:
-        check_design_assessment(project_id, grandfathered=grandfathered)
+        check_design_assessment(
+            project_id,
+            grandfathered=grandfathered,
+            org_id=org_id,
+            workflow_id=orchestration_id,
+            agent_name=agent_use_id,
+        )
     except DesignAssessmentMissingError as exc:
         # Surface as an explicit error back to the caller. SQS events with
         # no ack will naturally retry -- caller must either supply a valid
         # projectId + completed assessment or set grandfathered=True.
         print(f"fabrication refused: {exc}")
+        if isinstance(exc, ProjectIdRequiredError):
+            # A request with no Project id can never pass on a retry. Say so
+            # on the job row instead of leaving it PENDING.
+            _write_fabrication_status(
+                orchestration_id, agent_use_id, "FAILED",
+                error_message=str(exc), agent_name=agent_use_id, org_id=org_id,
+            )
         raise
 
     # Deadline-aware execution (kill→poison→kill fix, live 2026-07-23): wrap

@@ -199,6 +199,33 @@ Who writes `role`: `assignUserRole` (the whole-row `Put` when an organisation is
 
 Before moving the parameter to `strict`: run the role backfill until it exits 0, then check that `LiveRoleDivergence` is 0 over a window with gated writes (Kind and Field show which resolvers).
 
+### 5.6 Fabrication needs a Project id (CIT-681, CIT-714)
+
+The fabricator runs one gate before it builds an agent or a tool: `check_design_assessment` (`arbiter/fabricator/index.py:3097`, `arbiter/fabricator/design_assessment_gate.py:175`). It reads the Project id from `agent_input.projectId`, and when that is absent it tries the `sourceProjectId` of the registry record named in the request.
+
+Which requests carry a Project id:
+
+- **Intake.** `_send_to_fabricator` sends the intake session id as `agent_input.projectId` (`service/agent_intake_single/tools/fabricate.py:694`), on the first send and on a retry. The session id is the Project id: `agent-message-handler.ts` passes the `projectId` as the AgentCore session id.
+- **`requestAgentCreation` and `requestToolCreation`.** The resolver sends the `sourceProjectId` of the app named in the request, when there is one (`backend/src/lambda/fabricator-request-resolver.ts`). A request with no app carries none.
+- **Supervisor fabrications.** The orchestration carries no Project id, and none is invented. `process_agent_call` drops `projectId`, `project_id`, `agentId`, `recordId`, `agent_id` and `grandfathered` from the model's tool input before it dispatches to the fabricator (`arbiter/supervisor/index.py`), so the Supervisor's model cannot supply a Project id or a bypass. The record such a fabrication builds gets the orchestration id as its `sourceProjectId` (`arbiter/fabricator/index.py:3294`), which is not a Project.
+
+What the gate does:
+
+| Request                                 | `permissive`                 | `shadow`                               | `strict` or unreadable mode    |
+| --------------------------------------- | ---------------------------- | -------------------------------------- | ------------------------------ |
+| Has a Project id                        | Checks the design assessment | Checks the design assessment           | Checks the design assessment   |
+| No Project id (`grandfathered` ignored) | Proceeds, no finding         | Writes a would-block finding, proceeds | Writes a deny finding, refuses |
+| `grandfathered` set, Project id present | Skips the gate               | Skips the gate                         | Skips the gate                 |
+
+- **`grandfathered`** only lets a request that has a Project id skip the assessment check. On a request with no Project id it is ignored.
+- **With a Project id** the gate is unchanged and does not read the mode. It refuses when no `AgentDesignAssessment` row exists for the Project or the row has no `completedAt` (`DesignAssessmentMissingError`), in every mode. The table is `AGENT_DESIGN_ASSESSMENTS_TABLE`; when it is unset the gate skips the check. Rows come from `startAgentDesignAssessment` and `submitAgentDesignAssessment` (`backend/src/lambda/agent-design-assessment-resolver.ts`). No code under `frontend/` or `service/` calls those mutations, so an intake fabrication now needs an assessment that someone submitted through the API.
+- **Without a Project id** the gate reads the mode for the request's organisation: the stricter of the deployment mode and the organisation's override (`resolve_enforcement_mode_for_org`, `arbiter/governance/hierarchy.py:1245`). It reads the mode only on this path. A mode that cannot be read, or that is not one of the three, counts as `strict` (`arbiter/fabricator/design_assessment_gate.py:109-122`).
+- **The refusal** is `ProjectIdRequiredError`, a subclass of `DesignAssessmentMissingError`. Its message says the request carries no Project id and the mode is strict. `process_event` then sets the job row to `FAILED` with that message, and raises, so the message follows the queue's normal retry and dead-letter path. A request with no Project id cannot pass on a retry.
+- **The finding** is a write-once ledger row: `decision` `deny`, `requesting_agent` `fabricator`, `target_agent` the agent name, `workflowId` the orchestration id of the request, `orgId` the request's organisation, and `reason` `fabrication_project_id_missing` under `strict` or `would_deny:fabrication_project_id_missing` under `shadow`.
+- **A finding that cannot be written refuses the request**, in `shadow` as well as `strict`, as the ledger contract in section 6 requires. The fabricator needs `GOVERNANCE_LEDGER_TABLE` and `dynamodb:PutItem` on it; `ArbiterStack` grants both, together with `ssm:GetParameter` on the `enforce` parameter and the organisation read of section 5.3.
+
+Under `strict` this refuses every request that has no Project id: Supervisor fabrications, `requestToolCreation` requests, and `requestAgentCreation` requests with no app that has a source Project.
+
 ## 6. Ledger evidence contract
 
 The worker constitution gate runs the same engine and state loader as the supervisor, on each tool dispatch (`arbiter/workerWrapper/constitution_gate.py:1-8`). It builds a request with `action_type='invoke_tool'` and target `tool:<name>` (`arbiter/workerWrapper/constitution_gate.py:510-519`). It supplies two evidence fields (`arbiter/workerWrapper/constitution_gate.py:464-471`):

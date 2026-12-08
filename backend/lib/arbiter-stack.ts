@@ -1882,6 +1882,26 @@ export class ArbiterStack extends cdk.Stack {
       props.agentDesignAssessmentsTable.grantReadData(fabricatorLambda);
     }
 
+    // CIT-681 / CIT-714: a request without a Project id is judged by the
+    // enforcement mode (arbiter/fabricator/design_assessment_gate.py): strict
+    // refuses and writes a ledger finding, shadow writes a would-block finding
+    // and proceeds. The gate takes the mode from
+    // governance/hierarchy.py resolve_enforcement_mode_for_org, which reads the
+    // `enforce` parameter (ENVIRONMENT is set above) and the organisation's
+    // override. It reads no grandfathering cutoff, so there is no `effective_at`
+    // grant. Without these grants the mode is unreadable and counts as strict.
+    // The ledger env var and PutItem are added where the ledger table exists.
+    grantOrgEnforcementRead(fabricatorLambda);
+    fabricatorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+        ],
+      }),
+    );
+
     // Grant Fabricator permission to call Registry APIs
     if (registryArn) {
       fabricatorLambda.addToRolePolicy(
@@ -1901,15 +1921,17 @@ export class ArbiterStack extends cdk.Stack {
       );
     }
 
-    // The fabricator emits best-effort metrics into three namespaces:
+    // The fabricator emits best-effort metrics into four namespaces:
     //   - CitadelArbiter: FabricatorStalePendingClaim
     //     (fabricator/index.py, STALE_PENDING_METRIC_NAMESPACE).
     //   - Citadel/Fabricator: SparseConfigSkipped, LegacyToolKeyFallback
     //     (fabricator/index.py, fabricator/tools_config.py).
     //   - Citadel/Arbiter: tenant-guard metrics, common/tenant_guard.py
     //     (filter_by_org, called from fabricator/tools_config.py).
+    //   - Citadel/Workflows: GovernanceModeUnresolved
+    //     (governance/hierarchy.py, read by the design-assessment gate).
     // PutMetricData has no resource-level scoping, so Resource must be "*";
-    // the cloudwatch:namespace condition narrows the grant to these three.
+    // the cloudwatch:namespace condition narrows the grant to these four.
     fabricatorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -1921,6 +1943,7 @@ export class ArbiterStack extends cdk.Stack {
               "Citadel/Fabricator",
               "CitadelArbiter",
               "Citadel/Arbiter",
+              "Citadel/Workflows",
             ],
           },
         },
@@ -1935,8 +1958,8 @@ export class ArbiterStack extends cdk.Stack {
             "cloudwatch:PutMetricData has no resource-level scoping, so " +
             "Resource must be *; the statement is narrowed by a " +
             "cloudwatch:namespace StringEquals condition to CitadelArbiter, " +
-            "Citadel/Fabricator and Citadel/Arbiter, the only namespaces " +
-            "the fabricator writes.",
+            "Citadel/Fabricator, Citadel/Arbiter and Citadel/Workflows, the " +
+            "only namespaces the fabricator writes.",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -3937,6 +3960,26 @@ export class ArbiterStack extends cdk.Stack {
       supervisorLambda.addEnvironment(name, value);
     }
     supervisorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [governanceLedgerTable.tableArn],
+      }),
+    );
+    // CIT-681 / CIT-714: the fabricator's design-assessment gate writes a
+    // finding when a request carries no Project id (a deny under strict, a
+    // would-block record under shadow). Same shape as the supervisor's grant:
+    // the env var, the retention setting and PutItem on the single ledger
+    // table ARN, nothing else. A fabricator without them cannot write the
+    // finding, and the gate then refuses the request (fail closed).
+    fabricatorLambda.addEnvironment(
+      "GOVERNANCE_LEDGER_TABLE",
+      governanceLedgerTable.tableName,
+    );
+    for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+      fabricatorLambda.addEnvironment(name, value);
+    }
+    fabricatorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:PutItem"],

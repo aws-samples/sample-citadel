@@ -1242,6 +1242,21 @@ def _resolve_enforcement_mode(
     return effective_enforcement_mode(deployment, override)
 
 
+def resolve_enforcement_mode_for_org(org_id: Any) -> str:
+    """The enforcement mode for one organisation NAME, without loading state.
+
+    The stricter of the deployment mode and the organisation's override, the
+    same value ``load_governance_state(org_id=...)`` carries as
+    ``enforcement_mode``, but without scanning the policy tables. For a gate
+    that needs only the mode (the fabricator's design-assessment gate). An
+    unreadable deployment mode is ``strict``; an unresolved org or an
+    unreadable org row uses the deployment mode (see ``_get_org_override``).
+    """
+    return effective_enforcement_mode(
+        _resolve_enforcement_mode(), _get_org_override(org_id).mode
+    )
+
+
 def __reset_mode_cache_for_test() -> None:
     """Clear the process-local enforcement-mode cache. Test-only helper."""
     global _env_unset_warned, _org_table_unset_warned  # noqa: PLW0603
