@@ -64,6 +64,15 @@ jest.mock("../../utils/appsync-publish", () => ({
   publishAppStatusEvent: jest.fn().mockResolvedValue(undefined),
 }));
 
+// CIT-721: bindWorkflowToApp now asks the workflow write gate for registry:update
+// when the workflow has no app. The gate is covered by
+// registry-agent-record-resolver-workflow-binding-write-gate.test.ts; this
+// suite is about the binding itself, so the gate allows here.
+jest.mock("../../utils/write-gate", () => ({
+  ...jest.requireActual("../../utils/write-gate"),
+  assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
+}));
+
 import { handler } from "../registry-agent-record-resolver";
 
 type HandlerEvent = Parameters<typeof handler>[0];
