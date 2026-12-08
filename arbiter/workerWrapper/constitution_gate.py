@@ -37,6 +37,15 @@ the subprocess exits the parent writes every line with its own role
 (``drain_findings_outbox``). Without the variable the gate writes directly and
 fails closed.
 
+Verdict table (CIT-664, shadow): before the spawn the parent also runs the same
+engine on the same inputs for every tool the agent may call and keeps the result
+in memory (``build_verdict_table``, stored with the snapshot's parent-side
+metadata, never in the file). When the parent drains the outbox it compares each
+constitution finding with that table and reports a difference as one
+``ConstitutionTableMismatch`` metric and one log line. The in-child decision
+still governs; the table enforces nothing and a failure to build it changes
+nothing.
+
 Enforcement mirrors the supervisor: ``strict`` refuses any non-PERMIT
 decision, ``shadow``/``permissive`` log the would-block and proceed. A state
 or engine failure, or a finding-write failure, refuses in every mode.
@@ -58,7 +67,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from governance.models import (  # noqa: E402
     ArbitrationDecision,
@@ -149,6 +158,399 @@ def _tool_in_declared_scope(tool_name: str, declared: frozenset[str] | None) -> 
     return tool_name in declared or any(_fold_tool_name(d) == folded for d in declared)
 
 
+TOOL_TARGET_PREFIX = 'tool:'
+
+
+def _governance_bypass() -> bool:
+    return os.environ.get('ARBITER_GOVERNANCE_BYPASS', 'false').lower() == 'true'
+
+
+def _execution_unconfirmed(item: dict | None, node_id: str) -> bool:
+    """True when the execution or the dispatching node is parked for approval."""
+    if item is None:
+        return False
+    try:
+        if item.get('status') in _UNCONFIRMED_STATUSES:
+            return True
+        node = (item.get('nodeResults') or {}).get(node_id) or {}
+        return node.get('status') in _UNCONFIRMED_STATUSES
+    except Exception:  # noqa: BLE001 — unreadable status is not confirmed
+        logger.debug('status lookup for tool dispatch failed', exc_info=True)
+        return True
+
+
+def _dispatch_context(
+    *,
+    expansion: bool,
+    item: dict | None,
+    execution_id: str,
+    run_id: str,
+    trace_id: str | None,
+) -> dict:
+    """The context the engine reads, for one tool dispatch.
+
+    One builder for the in-child gate and the parent's verdict table, so the
+    two cannot disagree on what the engine is shown.
+    """
+    produced = item is not None
+    context: dict[str, Any] = {
+        'audit.record_produced': produced,
+        'scope.expansion_under_unconfirmed_state': bool(expansion),
+    }
+    if produced:
+        context['audit_record_type'] = 'execution'
+        context['audit_record_id'] = execution_id
+    if run_id:
+        context['run_id'] = run_id
+    if trace_id:
+        context['trace_id'] = trace_id
+    return context
+
+
+def _dispatch_request(
+    *,
+    agent_id: str,
+    tool_name: str,
+    domain: str,
+    workflow_id: str,
+    tool_use_id: str,
+    context: dict,
+    tool_input: Any,
+) -> DispatchRequest:
+    return DispatchRequest(
+        requesting_agent_id=agent_id,
+        target_agent_id=f'{TOOL_TARGET_PREFIX}{tool_name}',
+        action_type='invoke_tool',
+        domain=domain,
+        workflow_id=workflow_id,
+        agent_use_id=tool_use_id,
+        context=context,
+        agent_input=tool_input if isinstance(tool_input, dict) else {'raw': tool_input},
+    )
+
+
+def _refuses(
+    decision: ArbitrationDecision, enforcement_mode: str, bypass: bool,
+) -> bool:
+    """Whether the hook refuses a call the engine decided as ``decision``.
+
+    ``strict`` (and any unknown mode) refuses every non-PERMIT decision;
+    ``shadow`` and ``permissive`` log the would-block and let the call proceed.
+    """
+    if decision == ArbitrationDecision.PERMIT:
+        return False
+    return not (bypass or enforcement_mode in ('permissive', 'shadow'))
+
+
+# --- Parent-computed verdict table (CIT-664, shadow) -------------------------
+
+# Only used to say which of two non-PERMIT decisions is stricter (when a
+# toolUseId-pinned entry makes the table take the stricter of two evaluations,
+# and to label the direction of a mismatch). The refuse bit comes first.
+_DECISION_STRICTNESS = {
+    ArbitrationDecision.PERMIT: 0,
+    ArbitrationDecision.REQUIRE_APPROVAL: 1,
+    ArbitrationDecision.ESCALATE: 2,
+    ArbitrationDecision.HALT: 3,
+    ArbitrationDecision.DENY: 4,
+}
+
+_PROBE_TOOL = '__verdict_table_unnamed_tool__'
+_UNPINNED_USE_ID = '__verdict_table_unpinned_use_id__'
+_MAX_PINNED_USE_IDS = 64
+
+# The scopes the agent child's other gates write. Every other scope on a
+# finding is the constitution gate's: the default dispatch scope, or the id of
+# the authority unit the engine matched.
+_NON_CONSTITUTION_SCOPES = KNOWN_CHILD_SCOPES - {SCOPE_WORKER_TOOL_DISPATCH}
+
+_KNOWN_ENFORCEMENT_MODES = frozenset({'strict', 'shadow', 'permissive'})
+
+DIRECTION_TABLE_STRICTER = 'table_stricter'
+DIRECTION_CHILD_STRICTER = 'child_stricter'
+
+
+@dataclass(frozen=True)
+class VerdictEntry:
+    """What the constitution decides for one tool.
+
+    ``refuse`` is what the hook would enforce (mode and bypass applied).
+    ``reason`` stays in the parent: the comparison never logs or emits it.
+    """
+
+    decision: ArbitrationDecision
+    refuse: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class ConstitutionVerdictTable:
+    """Per-tool constitution verdicts, computed by the parent before the spawn.
+
+    ``entries`` holds every tool the state names plus every declared identifier,
+    keyed by the exact name the child reports. Any other tool decides like the
+    default for its scope flag: the engine reads the tool name only through
+    exact-id lookups, so an unnamed tool differs from another only by whether it
+    is in the declared scope (or the run is parked).
+
+    ``use_id_pinned`` is True when case law pins a ``toolUseId``. Such an entry
+    is evaluated both ways and the stricter verdict is kept, so the table can be
+    stricter than the child for a call whose id is not the pinned one.
+    """
+
+    mode: str
+    bypass: bool
+    declared_tools: frozenset | None
+    unconfirmed: bool
+    entries: Mapping[str, VerdictEntry]
+    defaults: Mapping[bool, VerdictEntry]
+    use_id_pinned: bool = False
+
+    def entry_for(self, tool_name: str) -> VerdictEntry:
+        entry = self.entries.get(tool_name)
+        if entry is not None:
+            return entry
+        expansion = (
+            not _tool_in_declared_scope(tool_name, self.declared_tools)
+        ) or self.unconfirmed
+        return self.defaults[bool(expansion)]
+
+
+def _named_tools(state: Any) -> set[str]:
+    """Tool names the state mentions, as the engine can reach them.
+
+    A tool name reaches a decision only by being equal to a ``tool:<name>``
+    target: a unit bound to it, a contract party, or a case-law value.
+    """
+    names: set[str] = set()
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value.startswith(TOOL_TARGET_PREFIX):
+            names.add(value[len(TOOL_TARGET_PREFIX):])
+
+    for unit in state.authority_units:
+        add(unit.agent_id)
+    for contract in state.composition_contracts:
+        add(contract.party_a)
+        add(contract.party_b)
+    for entry in state.case_law:
+        for value in entry.pattern.values():
+            add(value)
+    return names
+
+
+def _pinned_use_ids(state: Any) -> list[Any]:
+    pins: list[Any] = []
+    for entry in state.case_law:
+        if 'agent_use_id' in entry.pattern:
+            value = entry.pattern['agent_use_id']
+            if value not in pins:
+                pins.append(value)
+    if len(pins) > _MAX_PINNED_USE_IDS:
+        raise ValueError(f'{len(pins)} pinned toolUseIds exceed {_MAX_PINNED_USE_IDS}')
+    return pins
+
+
+def _is_stricter(a: VerdictEntry, b: VerdictEntry) -> bool:
+    return (a.refuse, _DECISION_STRICTNESS[a.decision]) > (
+        b.refuse, _DECISION_STRICTNESS[b.decision]
+    )
+
+
+def build_verdict_table(
+    *,
+    state: Any,
+    agent_id: str,
+    workflow_id: str,
+    execution_id: str,
+    node_id: str = '',
+    run_id: str = '',
+    domain: str = '*',
+    declared_tools: frozenset | None,
+    execution_item: dict | None,
+    trace_id: str | None = None,
+    bypass: bool = False,
+) -> ConstitutionVerdictTable:
+    """Run the engine the child runs, on the child's inputs, for every tool.
+
+    Raises on any engine or input failure; the caller decides what that means
+    (``prepare_governance_snapshot`` logs it and keeps no table).
+    """
+    from governance.engine import GovernanceEngine
+
+    mode = getattr(state, 'enforcement_mode', 'strict')
+    engine = GovernanceEngine(
+        authority_units=state.authority_units,
+        composition_contracts=state.composition_contracts,
+        case_law=state.case_law,
+        constitutional_layers=state.constitutional_layers,
+    )
+    unconfirmed = _execution_unconfirmed(execution_item, node_id)
+    pins = _pinned_use_ids(state)
+    use_ids: list[Any] = [_UNPINNED_USE_ID, *pins]
+
+    def verdict(tool_name: str, expansion: bool) -> VerdictEntry:
+        best: VerdictEntry | None = None
+        for use_id in use_ids:
+            finding = engine.evaluate(_dispatch_request(
+                agent_id=agent_id, tool_name=tool_name, domain=domain,
+                workflow_id=workflow_id, tool_use_id=use_id, tool_input={},
+                context=_dispatch_context(
+                    expansion=expansion, item=execution_item,
+                    execution_id=execution_id, run_id=run_id, trace_id=trace_id,
+                ),
+            ))
+            entry = VerdictEntry(
+                decision=finding.decision,
+                refuse=_refuses(finding.decision, mode, bypass),
+                reason=finding.reason,
+            )
+            if best is None or _is_stricter(entry, best):
+                best = entry
+        assert best is not None
+        return best
+
+    candidates = _named_tools(state) | set(declared_tools or ())
+    entries = {
+        name: verdict(
+            name,
+            (not _tool_in_declared_scope(name, declared_tools)) or unconfirmed,
+        )
+        for name in candidates
+    }
+    probe = _PROBE_TOOL
+    while probe in candidates:
+        probe += '_'
+    defaults = {flag: verdict(probe, flag) for flag in (False, True)}
+    return ConstitutionVerdictTable(
+        mode=mode if isinstance(mode, str) else 'unknown',
+        bypass=bypass,
+        declared_tools=declared_tools,
+        unconfirmed=unconfirmed,
+        entries=entries,
+        defaults=defaults,
+        use_id_pinned=bool(pins),
+    )
+
+
+def _parse_declared_tools(raw: str | None) -> frozenset[str] | None:
+    """The child's reading of ``CITADEL_DECLARED_TOOLS`` (None means unset)."""
+    if raw is None:
+        return None
+    return frozenset(t.strip() for t in raw.split(',') if t.strip())
+
+
+def _declared_scope_for_child(tools: Any) -> frozenset[str] | None:
+    """The declared set the child will derive from the agent's ``tools`` list.
+
+    The worker joins the identifiers with commas into the child's environment;
+    this takes the same round trip so the parent and the child read one set.
+    """
+    if tools is None:
+        return None
+    from worker_governance import declared_tool_identifiers
+    return _parse_declared_tools(','.join(declared_tool_identifiers(tools)))
+
+
+def _shadow_verdict_table(
+    *,
+    state: Any,
+    item: dict | None,
+    agent_id: str,
+    execution_id: str,
+    node_id: str | None,
+    run_id: str | None,
+    declared_tools: Any,
+    trace_id_fn: Callable[[], str | None] | None,
+) -> ConstitutionVerdictTable | None:
+    """The verdict table for this dispatch, or None. Never raises.
+
+    The table is shadow evidence only: a failure here is logged and leaves the
+    in-child gate to decide exactly as before.
+    """
+    try:
+        return build_verdict_table(
+            state=state,
+            agent_id=agent_id or 'unknown-agent',
+            workflow_id=execution_id or 'unknown-workflow',
+            execution_id=execution_id or '',
+            node_id=node_id or '',
+            run_id=run_id or '',
+            domain=os.environ.get('CITADEL_AGENT_DOMAIN') or '*',
+            declared_tools=_declared_scope_for_child(declared_tools),
+            execution_item=item,
+            trace_id=(trace_id_fn or _default_trace_id)(),
+            bypass=_governance_bypass(),
+        )
+    except Exception:  # noqa: BLE001 — shadow must never block the dispatch
+        logger.error(
+            'constitution verdict table unavailable for execution=%s; the '
+            'in-child gate decides alone', execution_id, exc_info=True,
+        )
+        return None
+
+
+def _emit_table_mismatch(direction: str, mode: str) -> None:
+    try:
+        from emf_metrics import (
+            GOVERNANCE_METRIC_NAMESPACE,
+            METRIC_CONSTITUTION_TABLE_MISMATCH,
+            emit_count,
+        )
+        emit_count(
+            METRIC_CONSTITUTION_TABLE_MISMATCH, 1,
+            dimensions={'Mode': mode, 'Direction': direction},
+            namespace=GOVERNANCE_METRIC_NAMESPACE,
+        )
+    except Exception:  # noqa: BLE001 — telemetry never alters the drain outcome
+        logger.warning('ConstitutionTableMismatch metric emit failed', exc_info=True)
+
+
+def compare_with_verdict_table(
+    table: ConstitutionVerdictTable, finding: GovernanceFinding,
+) -> bool:
+    """Compare one drained child finding with the parent's table (shadow).
+
+    Returns True when the child's constitution decision differs from the
+    table's. A difference emits one ``ConstitutionTableMismatch`` metric and
+    writes one log line with the tool name and the two decisions; neither
+    carries rule text, a reason or an argument. Findings from the child's other
+    gates, and findings that do not target a tool, are not compared. Never
+    raises and never changes the finding.
+    """
+    try:
+        if finding.scope_evaluated in _NON_CONSTITUTION_SCOPES:
+            return False
+        target = finding.target_agent
+        if not isinstance(target, str) or not target.startswith(TOOL_TARGET_PREFIX):
+            return False
+        tool_name = target[len(TOOL_TARGET_PREFIX):]
+        entry = table.entry_for(tool_name)
+        if finding.decision == entry.decision:
+            return False
+        child = VerdictEntry(
+            decision=finding.decision,
+            refuse=_refuses(finding.decision, table.mode, table.bypass),
+            reason='',
+        )
+        direction = (
+            DIRECTION_TABLE_STRICTER if _is_stricter(entry, child)
+            else DIRECTION_CHILD_STRICTER
+        )
+        mode = table.mode if table.mode in _KNOWN_ENFORCEMENT_MODES else 'unknown'
+        logger.warning(
+            'constitution verdict table mismatch tool=%r table=%s child=%s '
+            'direction=%s mode=%s use_id_pinned=%s',
+            tool_name[:200], entry.decision.value, finding.decision.value,
+            direction, mode, table.use_id_pinned,
+        )
+        _emit_table_mismatch(direction, mode)
+        return True
+    except Exception:  # noqa: BLE001 — shadow must never alter the drain
+        logger.warning('constitution verdict table comparison failed', exc_info=True)
+        return False
+
+
 def _default_load_policies(org_id: str | None) -> list | None:
     """The organisation's approval policies, or None when no table is set.
 
@@ -172,6 +574,9 @@ def prepare_governance_snapshot(
     load_policies_fn: Callable[[str | None], list | None] | None = None,
     node_id: str | None = None,
     directory: str | None = None,
+    declared_tools: Any = None,
+    run_id: str | None = None,
+    trace_id_fn: Callable[[], str | None] | None = None,
 ) -> str | None:
     """Parent side: load the gate's read-only evidence with the worker's own
     credentials and write it to a private (0600) file for the subprocess.
@@ -201,6 +606,13 @@ def prepare_governance_snapshot(
     recorded as ``approval_policies_error`` so the child can tell "unreadable"
     from "not configured", and does not fail the snapshot (the constitution
     gate needs its evidence regardless).
+
+    ``declared_tools`` (the agent's ``config['tools']``) and ``run_id`` are the
+    two inputs of the child's gate that the snapshot does not carry. With them
+    the parent also computes the per-tool verdict table (CIT-664, shadow) and
+    keeps it in memory beside the file's digest (``snapshot_verdict_table``). The
+    table is not written to the file, and a failure to build it is logged and
+    changes nothing else.
 
     Returns the file path, or None when any read fails (logged). None leaves
     the subprocess to read live, which fails closed if it lacks access.
@@ -253,6 +665,11 @@ def prepare_governance_snapshot(
     _SNAPSHOT_META[path] = _SnapshotMeta(
         sha256=hashlib.sha256(payload).hexdigest(),
         scope_ids=_authority_unit_ids(state),
+        verdict_table=_shadow_verdict_table(
+            state=state, item=item, agent_id=agent_id, execution_id=execution_id,
+            node_id=node_id, run_id=run_id, declared_tools=declared_tools,
+            trace_id_fn=trace_id_fn,
+        ),
     )
     return path
 
@@ -330,6 +747,7 @@ def _project_for_agent(state: Any, agent_id: str) -> Any:
 class _SnapshotMeta:
     sha256: str
     scope_ids: frozenset
+    verdict_table: ConstitutionVerdictTable | None = None
 
 
 # Parent-process only: path -> what the parent knew when it wrote the file.
@@ -357,6 +775,12 @@ def snapshot_scope_ids(path: str | None) -> frozenset:
     """Authority unit ids the parent saw when it wrote the snapshot."""
     meta = _SNAPSHOT_META.get(path or '')
     return meta.scope_ids if meta else frozenset()
+
+
+def snapshot_verdict_table(path: str | None) -> ConstitutionVerdictTable | None:
+    """The verdict table the parent computed for this snapshot (None if none)."""
+    meta = _SNAPSHOT_META.get(path or '')
+    return meta.verdict_table if meta else None
 
 
 def remove_governance_snapshot(path: str | None) -> None:
@@ -521,6 +945,7 @@ def drain_findings_outbox(
     expected_workflow_id: str | None = None,
     write_finding_fn: Callable[[Any], None] | None = None,
     identity: OutboxIdentity | None = None,
+    verdict_table: ConstitutionVerdictTable | None = None,
 ) -> OutboxDrainResult:
     """Parent side: write every finding in the outbox to the ledger with the
     worker's own credentials. Never raises; failures are counted and logged.
@@ -534,6 +959,10 @@ def drain_findings_outbox(
     copied from the file, a line whose identity fields disagree is dropped
     and counted (``GovernanceOutboxRejected``), and scopes outside the known
     set are refused.
+
+    With ``verdict_table`` (CIT-664, shadow) each constitution finding that
+    passed those checks is also compared with the parent's table; a difference
+    is reported by ``compare_with_verdict_table`` and changes nothing here.
     """
     result = OutboxDrainResult()
     if not path:
@@ -581,6 +1010,8 @@ def drain_findings_outbox(
             result.failed += 1
             result.permit_failures.append('<unreadable>')
             continue
+        if verdict_table is not None:
+            compare_with_verdict_table(verdict_table, finding)
         try:
             writer(finding)
             result.written += 1
@@ -781,34 +1212,18 @@ class ConstitutionGate:
         return self._execution_item
 
     def _unconfirmed_state(self, item: dict | None) -> bool:
-        if item is None:
-            return False
-        try:
-            if item.get('status') in _UNCONFIRMED_STATUSES:
-                return True
-            node = (item.get('nodeResults') or {}).get(self._node_id) or {}
-            return node.get('status') in _UNCONFIRMED_STATUSES
-        except Exception:  # noqa: BLE001 — unreadable status is not confirmed
-            logger.debug('status lookup for tool dispatch failed', exc_info=True)
-            return True
+        return _execution_unconfirmed(item, self._node_id)
 
     def build_context(self, tool_name: str) -> dict:
         item = self._execution_record()
-        produced = item is not None
-        context: dict[str, Any] = {'audit.record_produced': produced}
         in_scope = _tool_in_declared_scope(tool_name, self._declared_tools)
-        context['scope.expansion_under_unconfirmed_state'] = bool(
-            (not in_scope) or self._unconfirmed_state(item)
+        return _dispatch_context(
+            expansion=(not in_scope) or self._unconfirmed_state(item),
+            item=item,
+            execution_id=self._execution_id,
+            run_id=self._run_id,
+            trace_id=self._trace_id_fn(),
         )
-        if produced:
-            context['audit_record_type'] = 'execution'
-            context['audit_record_id'] = self._execution_id
-        if self._run_id:
-            context['run_id'] = self._run_id
-        trace_id = self._trace_id_fn()
-        if trace_id:
-            context['trace_id'] = trace_id
-        return context
 
     # -- decision ---------------------------------------------------------
 
@@ -838,15 +1253,14 @@ class ConstitutionGate:
             )
             return self._failure('constitution_state_unavailable')
 
-        request = DispatchRequest(
-            requesting_agent_id=self._agent_id,
-            target_agent_id=f'tool:{tool_name}',
-            action_type='invoke_tool',
+        request = _dispatch_request(
+            agent_id=self._agent_id,
+            tool_name=tool_name,
             domain=self._domain,
             workflow_id=self._workflow_id,
-            agent_use_id=tool_use_id,
+            tool_use_id=tool_use_id,
             context=self.build_context(tool_name),
-            agent_input=tool_input if isinstance(tool_input, dict) else {'raw': tool_input},
+            tool_input=tool_input,
         )
         try:
             finding = engine.evaluate(request)
@@ -901,7 +1315,7 @@ class ConstitutionGate:
             )
 
         permitted = finding.decision == ArbitrationDecision.PERMIT
-        bypass = os.environ.get('ARBITER_GOVERNANCE_BYPASS', 'false').lower() == 'true'
+        bypass = _governance_bypass()
         if permitted:
             return ConstitutionVerdict(
                 refuse=False, decision=finding.decision, reason=finding.reason,
@@ -925,10 +1339,7 @@ class ConstitutionGate:
 
 
 def _declared_tools_from_env() -> frozenset[str] | None:
-    raw = os.environ.get('CITADEL_DECLARED_TOOLS')
-    if raw is None:
-        return None
-    return frozenset(t.strip() for t in raw.split(',') if t.strip())
+    return _parse_declared_tools(os.environ.get('CITADEL_DECLARED_TOOLS'))
 
 
 def build_constitution_gate_from_env(agent_id: str) -> ConstitutionGate | None:

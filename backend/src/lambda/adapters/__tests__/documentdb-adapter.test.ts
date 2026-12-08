@@ -95,6 +95,15 @@ describe("DocumentDBAdapter", () => {
       );
     });
 
+    it("creates the cluster with storage encryption and the managed key", async () => {
+      mockSend.mockResolvedValueOnce({ DBCluster: {} });
+      await adapter.provision(config, creds);
+      const input = (CreateDBClusterCommand as unknown as jest.Mock).mock
+        .calls[0][0];
+      expect(input.StorageEncrypted).toBe(true);
+      expect(input.KmsKeyId).toBeUndefined();
+    });
+
     it("generates identifier with citadel-docdb prefix when not provided", async () => {
       mockSend.mockResolvedValueOnce({ DBCluster: {} });
       await adapter.provision({}, creds);

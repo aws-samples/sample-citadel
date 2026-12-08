@@ -1456,3 +1456,140 @@ describe("TRACE_BACKEND=spans — defensive filter rejects, failed-status mappin
     });
   });
 });
+
+describe("?from/&to window validation and 24 h cap (CIT-725)", () => {
+  const HOUR_MS = 60 * 60 * 1000;
+  const ROUTE = "GET /traces/by-execution/{executionId}";
+
+  function ownedExecution(orgId = "org-1"): void {
+    ddbMock.on(GetCommand).resolves({
+      Item: { executionId: "exec-win", orgId, completedAt: recentIso(5) },
+    });
+    xrayMock.on(GetTraceSummariesCommand).resolves({ TraceSummaries: [] });
+    logsMock.on(StartQueryCommand).resolves({ queryId: "q-win" });
+    logsMock
+      .on(GetQueryResultsCommand)
+      .resolves({ status: "Complete", results: [] });
+  }
+
+  function call(query: Record<string, string>) {
+    return handler(
+      makeEvent(
+        ROUTE,
+        { executionId: "exec-win" },
+        { "custom:organization": "org-1" },
+        query,
+      ),
+    );
+  }
+
+  function iso(ms: number): string {
+    return new Date(ms).toISOString();
+  }
+
+  test("spans: epoch-to-now window -> 400 and zero StartQuery calls", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ownedExecution();
+    const res = await call({
+      from: "1970-01-01T00:00:00.000Z",
+      to: iso(Date.now()),
+    });
+    expect(res.statusCode).toBe(400);
+    expect(logsMock.commandCalls(StartQueryCommand)).toHaveLength(0);
+  });
+
+  test("spans: window of 24 h + 1 s -> 400, no StartQuery", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ownedExecution();
+    const to = Date.now();
+    const res = await call({
+      from: iso(to - 24 * HOUR_MS - 1000),
+      to: iso(to),
+    });
+    expect(res.statusCode).toBe(400);
+    expect(logsMock.commandCalls(StartQueryCommand)).toHaveLength(0);
+  });
+
+  test("spans: window of exactly 24 h -> 200 and StartQuery gets that start and end", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ownedExecution();
+    const to = Date.parse("2026-12-08T00:00:00.000Z");
+    const from = to - 24 * HOUR_MS;
+    const res = await call({ from: iso(from), to: iso(to) });
+    expect(res.statusCode).toBe(200);
+    const calls = logsMock.commandCalls(StartQueryCommand);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args[0].input.startTime).toBe(Math.floor(from / 1000));
+    expect(calls[0].args[0].input.endTime).toBe(Math.floor(to / 1000));
+  });
+
+  test.each([
+    [
+      "from after to",
+      { from: "2026-12-08T06:00:00Z", to: "2026-12-08T05:00:00Z" },
+    ],
+    [
+      "from equal to to",
+      { from: "2026-12-08T05:00:00Z", to: "2026-12-08T05:00:00Z" },
+    ],
+    ["non-date strings", { from: "nope", to: "nada" }],
+    ["only from is garbage", { from: "nope", to: "2026-12-08T05:00:00Z" }],
+    ["only to is garbage", { from: "2026-12-08T05:00:00Z", to: "nada" }],
+  ])("spans and xray: %s -> 400 and no backend call", async (_name, query) => {
+    for (const backend of ["spans", "xray"]) {
+      ddbMock.reset();
+      xrayMock.reset();
+      logsMock.reset();
+      process.env.TRACE_BACKEND = backend;
+      ownedExecution();
+      const res = await call(query);
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.body!).error).toMatch(/from and to/);
+      expect(logsMock.calls()).toHaveLength(0);
+      expect(xrayMock.calls()).toHaveLength(0);
+    }
+  });
+
+  test("xray: window over 24 h -> 400 and zero X-Ray calls", async () => {
+    ownedExecution();
+    const to = Date.now();
+    const res = await call({ from: iso(to - 25 * HOUR_MS), to: iso(to) });
+    expect(res.statusCode).toBe(400);
+    expect(xrayMock.calls()).toHaveLength(0);
+  });
+
+  test("cross-org execution with an invalid window -> 403, not 400 (ownership runs first)", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ownedExecution("org-OTHER");
+    const res = await call({ from: "nope", to: "nada" });
+    expect(res.statusCode).toBe(403);
+    expect(logsMock.calls()).toHaveLength(0);
+  });
+
+  test("conversation route applies the same cap", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ddbMock.on(GetCommand).resolves({
+      Item: { id: "proj-win", orgId: "org-1", updatedAt: recentIso(5) },
+    });
+    logsMock.on(StartQueryCommand).resolves({ queryId: "q-conv" });
+    const res = await handler(
+      makeEvent(
+        "GET /traces/by-conversation/{conversationId}",
+        { conversationId: "proj-win" },
+        { "custom:organization": "org-1" },
+        { from: "1970-01-01T00:00:00.000Z", to: iso(Date.now()) },
+      ),
+    );
+    expect(res.statusCode).toBe(400);
+    expect(logsMock.commandCalls(StartQueryCommand)).toHaveLength(0);
+  });
+
+  test("a lone from or lone to is ignored and the 6 h default applies", async () => {
+    process.env.TRACE_BACKEND = "spans";
+    ownedExecution();
+    const res = await call({ from: "1970-01-01T00:00:00.000Z" });
+    expect(res.statusCode).toBe(200);
+    const input = logsMock.commandCalls(StartQueryCommand)[0].args[0].input;
+    expect((input.endTime! - input.startTime!) * 1000).toBe(6 * HOUR_MS);
+  });
+});

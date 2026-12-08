@@ -380,6 +380,16 @@ const EXCLUDED: Classified[] = [
 // ---------------------------------------------------------------------------
 const UNREACHED_SECURITY: Classified[] = [
   ...classify(
+    "gateway",
+    "app-publish-handler",
+    [
+      "ROLE_GATE_PARAMETER",
+      "LIVE_MEMBERSHIP_PARAMETER",
+      "USER_ORG_MEMBERSHIP_TABLE",
+    ],
+    "Reached via registry-agent-record-resolver -> write-gate, but assertWriteAllowed runs only in that module's bindWorkflowToApp (CIT-721), which is not exported; the publish handler imports only assertAgentBindableToApp, assertManifestAccess and getLegacyAgentRow. The live-role read sits behind the same call.",
+  ),
+  ...classify(
     "services",
     "intake-orchestration-resolver",
     ["ROLE_GATE_PARAMETER", "LIVE_MEMBERSHIP_PARAMETER"],

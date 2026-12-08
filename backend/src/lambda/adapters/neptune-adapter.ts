@@ -150,6 +150,9 @@ export class NeptuneAdapter implements ConnectorAdapter {
         new CreateDBClusterCommand({
           DBClusterIdentifier: identifier,
           Engine: "neptune",
+          // Encrypt storage, backups and snapshots. KmsKeyId stays unset so
+          // the service uses the account's managed key.
+          StorageEncrypted: true,
         }),
       );
 

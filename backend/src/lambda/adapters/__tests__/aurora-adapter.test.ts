@@ -105,6 +105,21 @@ describe("AuroraAdapter", () => {
       );
     });
 
+    it.each([
+      ["postgres", () => postgresAdapter],
+      ["mysql", () => mysqlAdapter],
+    ] as const)(
+      "creates the %s cluster with storage encryption and the managed key",
+      async (_name, getAdapter) => {
+        mockSend.mockResolvedValueOnce({ DBCluster: {} });
+        await getAdapter().provision(config, creds);
+        const input = (CreateDBClusterCommand as unknown as jest.Mock).mock
+          .calls[0][0];
+        expect(input.StorageEncrypted).toBe(true);
+        expect(input.KmsKeyId).toBeUndefined();
+      },
+    );
+
     it("throws CredentialMissingError when scoped credentials are missing", async () => {
       const { CredentialMissingError } =
         await import("../../../adapters/errors");

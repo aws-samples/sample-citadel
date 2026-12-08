@@ -4021,6 +4021,9 @@ export class BackendStack extends cdk.Stack {
           NumericLessThanEquals: {
             "rds:StorageSize": String(RDS_MAX_ALLOCATED_STORAGE_GIB),
           },
+          // An unencrypted create is refused by IAM even if the adapter
+          // stops sending StorageEncrypted. Existing instances are unchanged.
+          Bool: { "rds:StorageEncrypted": "true" },
           Null: { "aws:RequestTag/citadel:dataStoreId": "false" },
         },
       }),

@@ -64,6 +64,17 @@ describe("RdsAdapter", () => {
       },
     );
 
+    it.each(["postgres", "mysql"] as const)(
+      "creates the %s instance with storage encryption and the managed key",
+      async (engine) => {
+        await new RdsAdapter(engine).provision(base, creds);
+        const input = rdsMock.commandCalls(CreateDBInstanceCommand)[0].args[0]
+          .input;
+        expect(input.StorageEncrypted).toBe(true);
+        expect(input.KmsKeyId).toBeUndefined();
+      },
+    );
+
     it("accepts the defaults", async () => {
       await adapter.provision(base, creds);
       const input = rdsMock.commandCalls(CreateDBInstanceCommand)[0].args[0]
