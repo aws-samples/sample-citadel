@@ -17,7 +17,9 @@ import time
 
 try:
     from common.metrics_constants import (  # noqa: E402
+        GOVERNANCE_METRIC_NAMESPACE,
         METRIC_APPROVAL_POLICY_WOULD_BLOCK,
+        METRIC_CONSTITUTION_TABLE_MISMATCH,
         METRIC_GOVERNANCE_OUTBOX_REJECTED,
         METRIC_LEGACY_AGENT_KEY_FALLBACK,
         DIMENSION_GATE_REASON,
@@ -32,6 +34,8 @@ except ImportError:  # pragma: no cover — Lambda bundle path before common is 
     METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'  # type: ignore[assignment]
     METRIC_LEGACY_AGENT_KEY_FALLBACK = 'LegacyAgentKeyFallback'  # type: ignore[assignment]
     METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'  # type: ignore[assignment]
+    GOVERNANCE_METRIC_NAMESPACE = 'Citadel/Governance'  # type: ignore[assignment]
+    METRIC_CONSTITUTION_TABLE_MISMATCH = 'ConstitutionTableMismatch'  # type: ignore[assignment]
     METRIC_TOOL_SPEC_GATE_REFUSED = 'ToolSpecGateRefused'  # type: ignore[assignment]
     DIMENSION_GATE_REASON = 'GateReason'  # type: ignore[assignment]
     UNIT_COUNT = 'Count'  # type: ignore[assignment]
@@ -42,13 +46,15 @@ def emit_count(
     value: int | float,
     *,
     dimensions: dict | None = None,
+    namespace: str | None = None,
     print_fn=print,
 ) -> None:
     """Emit one Count metric as an EMF log line. Never raises.
 
     ``dimensions`` is an optional ``{key: value}`` map of LOW-cardinality
     dimensions (never an execution or node id); without it the metric is
-    dimensionless, exactly as before.
+    dimensionless, exactly as before. ``namespace`` defaults to the workflow
+    metric namespace; the governance metrics pass ``Citadel/Governance``.
     """
     try:
         dims = dict(dimensions or {})
@@ -56,7 +62,7 @@ def emit_count(
             '_aws': {
                 'Timestamp': int(time.time() * 1000),
                 'CloudWatchMetrics': [{
-                    'Namespace': METRIC_NAMESPACE,
+                    'Namespace': namespace or METRIC_NAMESPACE,
                     'Dimensions': [sorted(dims)],
                     'Metrics': [{'Name': name, 'Unit': UNIT_COUNT}],
                 }],

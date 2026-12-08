@@ -84,6 +84,17 @@ METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'
 # permissive. Counted by the worker when it drains the findings outbox.
 METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'
 
+# Constitution verdict table (CIT-664, Count): the parent computes a per-tool
+# verdict table before it spawns the agent child and, when it drains the
+# findings outbox, compares each constitution finding with it. One count per
+# finding whose decision differs from the table's. Shadow only: the child's
+# decision still governs. Emitted in the governance namespace (the one the
+# backend's governance metrics use), not in ``METRIC_NAMESPACE``. Dimensions are
+# low-cardinality: ``Mode`` (strict | shadow | permissive | unknown) and
+# ``Direction`` (table_stricter | child_stricter); never a tool or agent id.
+GOVERNANCE_METRIC_NAMESPACE = 'Citadel/Governance'
+METRIC_CONSTITUTION_TABLE_MISMATCH = 'ConstitutionTableMismatch'
+
 # Dispatch-time tool ExecutionSpecification gate (CIT-578, finding ef2332be):
 # Count emitted by the worker when the gate refuses a dispatch because it could
 # not run or could not trust its inputs, i.e. the failures that previously let
