@@ -77,6 +77,7 @@ import { v4 as uuidv4 } from "uuid";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
 import { getUserId } from "../utils/appsync";
+import { assertWriteAllowed } from "../utils/write-gate";
 import {
   assertProjectAccess,
   ProjectAccessDeniedError,
@@ -3015,13 +3016,85 @@ async function bindWorkflowToApp(
   userId: string,
   event?: unknown,
 ): Promise<unknown> {
-  const record = await runWorkflowBindingUnderLock(appId, event, (deps, lock) =>
-    bindingServiceBind(deps, appId, workflowId, { userId }, { heldLock: lock }),
+  const record = await runWorkflowBindingUnderLock(
+    appId,
+    event,
+    async (deps, lock) => {
+      if (event !== undefined) {
+        await assertCanCaptureWorkflow(deps, appId, workflowId, event);
+      }
+      await bindingServiceBind(
+        deps,
+        appId,
+        workflowId,
+        { userId },
+        { heldLock: lock },
+      );
+    },
   );
 
   // Re-fetch the record to return the up-to-date projection.
   const updated = await getRegistryService().getResource("agent", appId);
   return await projectAgentAppNormalized(updated ?? record);
+}
+
+/**
+ * CIT-721 (decision 8c1964d5): binding sets workflow.appId, after which the
+ * workflow write gate judges the workflow by the app ACL (editor on the app)
+ * instead of `registry:update`. The editor check on the app therefore cannot
+ * stand in for write permission on the workflow. A caller may move a workflow
+ * under an ACL only if they could already write it under its current one, so
+ * a workflow that has no app yet needs the same staged `registry:update`
+ * check that updateWorkflow applies to it (strict refuses; shadow logs
+ * `role_gate_denied` and proceeds).
+ *
+ * The organisation test uses the app's organisation from the apps table, the
+ * same value the binding service compares the workflow with, and not the
+ * caller's org claim: the two can differ by case alone (utils/org-identity.ts),
+ * and a claim comparison would skip this check for such a caller.
+ *
+ * Not gated here, because the binding service decides them: a workflow that
+ * is missing or in another organisation than the app (its refusal is the same
+ * either way, so the role error never tells a caller that such a workflow
+ * exists), an app row without an organisation, and a
+ * workflow already bound to this app (idempotent) or to another app (1:1).
+ * A failed read throws, so the bind is not attempted.
+ */
+async function assertCanCaptureWorkflow(
+  deps: BindingServiceDeps,
+  appId: string,
+  workflowId: string,
+  event: unknown,
+): Promise<void> {
+  const result = await deps.docClient.send(
+    new GetCommand({
+      TableName: deps.workflowsTable,
+      Key: { workflowId },
+    }),
+  );
+  const row = result.Item;
+  if (!row) return;
+  const appResult = await deps.docClient.send(
+    new GetCommand({
+      TableName: deps.appsTable,
+      Key: { appId },
+    }),
+  );
+  const appOrgId = appResult.Item?.orgId;
+  if (typeof appOrgId !== "string" || appOrgId === "") return;
+  if (row.orgId !== appOrgId) return;
+  const boundAppId = row.appId;
+  if (
+    typeof boundAppId === "string" &&
+    boundAppId !== "" &&
+    boundAppId !== "undefined"
+  ) {
+    return;
+  }
+  await assertWriteAllowed("workflow", event, {
+    action: "update",
+    appId: null,
+  });
 }
 
 /**

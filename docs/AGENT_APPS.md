@@ -84,6 +84,12 @@ tab for managing the workflows bound to the app:
 - Bind and unbind workflows to the app. While the app is `PUBLISHED` this
   is refused for everyone, the owner included; see
   [The workflow set is frozen while an app is PUBLISHED](#the-workflow-set-is-frozen-while-an-app-is-published).
+- Binding a workflow that belongs to no app yet also needs the
+  `registry:update` permission (platform roles `architect` and `admin`), on top
+  of the editor role on the app, because the app's access list decides who may
+  write the workflow once it is bound. The check follows the role gate's
+  stage: refused under `strict`, logged and allowed under `shadow` and
+  `permissive` (see `docs/GOVERNANCE_POLICY_MODEL.md`, section 5.4).
 - Each workflow card carries per-card actions:
   - **Run** — gated on the workflow being `PUBLISHED`.
   - **Publish** — shown for `DRAFT` workflows; server-side validation
