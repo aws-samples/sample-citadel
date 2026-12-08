@@ -1742,6 +1742,55 @@ def handle_node_completion(
     schedule_frontier(execution_view, workflow, default_input=output)
 
 
+def _persist_skip_status(execution_id: str, node_id: str, status: str) -> bool:
+    """Write a 'skipped' or 'unreachable' node status, guarded (CIT-701).
+
+    The write carries two conditions, so the table enforces what the earlier
+    read only suggested:
+
+    * the execution is not terminal (``_status_guard``), so a skip evaluated
+      after a cancel, a failure or a finalize cannot touch the row; and
+    * the node's own status is absent, ``pending``, or already ``status`` (the
+      last keeps a re-run of edge evaluation idempotent), so a skip cannot
+      overwrite a node another path already dispatched, completed or failed.
+
+    Returns True when the row holds ``status`` for the node afterwards. A
+    refused write is a logged no-op (``skip_write_dropped``) and returns False;
+    any other error propagates, as before.
+    """
+    _not_terminal, _not_terminal_values = _status_guard()
+    node_status = 'nodeResults.#nid.#status'
+    # ``_not_terminal`` is a flat AND chain; the OR group needs its parentheses.
+    condition = (
+        f'{_not_terminal} AND '
+        f'(attribute_not_exists({node_status}) OR {node_status} = :pending OR {node_status} = :status)'
+    )
+    try:
+        _executions_table.update_item(
+            Key={'executionId': execution_id},
+            UpdateExpression=f'SET {node_status} = :status',
+            ConditionExpression=condition,
+            ExpressionAttributeNames={'#nid': node_id, '#status': 'status'},
+            ExpressionAttributeValues={
+                ':status': status,
+                ':pending': 'pending',
+                **_not_terminal_values,
+            },
+        )
+    except ClientError as exc:
+        if _is_conditional_check_failed(exc):
+            _log_event(
+                'skip_write_dropped',
+                executionId=execution_id,
+                nodeId=node_id,
+                status=status,
+                reason='execution_terminal_or_node_not_pending',
+            )
+            return False
+        raise
+    return True
+
+
 def _evaluate_and_persist_skips(execution_id, node_id, output, edges, node_results, nodes=None):
     """Evaluate a completed node's outgoing conditional edges and mark every
     false-branch target 'skipped' (both in the passed local ``node_results``
@@ -1754,6 +1803,10 @@ def _evaluate_and_persist_skips(execution_id, node_id, output, edges, node_resul
     are still 'pending' — the §6 edge-case where a lost signal stranded a
     false branch. Idempotent: re-marking a 'skipped'/'unreachable' node writes
     the identical value (both are terminal, never re-dispatched).
+
+    Every status write goes through ``_persist_skip_status`` (CIT-701): it is
+    refused on a terminal execution and on a node that is no longer pending, and
+    a refused write changes neither the table nor the local ``node_results``.
     """
     direct_skips: set[str] = set()
     for edge in [e for e in edges if e.get('source') == node_id]:
@@ -1780,13 +1833,12 @@ def _evaluate_and_persist_skips(execution_id, node_id, output, edges, node_resul
             )
             if not matched:
                 target_id = edge['target']
+                if not _persist_skip_status(execution_id, target_id, 'skipped'):
+                    # Refused (terminal execution, or the target already moved
+                    # on): leave the local view as it was and do not propagate
+                    # from a skip that did not happen.
+                    continue
                 node_results[target_id] = {**node_results.get(target_id, {}), 'status': 'skipped'}
-                _executions_table.update_item(
-                    Key={'executionId': execution_id},
-                    UpdateExpression='SET nodeResults.#nid.#status = :status',
-                    ExpressionAttributeNames={'#nid': target_id, '#status': 'status'},
-                    ExpressionAttributeValues={':status': 'skipped'},
-                )
                 direct_skips.add(target_id)
 
     # CIT-259 H4: propagate to transitively unreachable nodes.
@@ -1799,13 +1851,9 @@ def _evaluate_and_persist_skips(execution_id, node_id, output, edges, node_resul
         all_dead |= direct_skips
         newly_unreachable = propagate_skips(all_dead, nodes, edges)
         for nid_u in newly_unreachable:
+            if not _persist_skip_status(execution_id, nid_u, 'unreachable'):
+                continue
             node_results[nid_u] = {**node_results.get(nid_u, {}), 'status': 'unreachable'}
-            _executions_table.update_item(
-                Key={'executionId': execution_id},
-                UpdateExpression='SET nodeResults.#nid.#status = :status',
-                ExpressionAttributeNames={'#nid': nid_u, '#status': 'status'},
-                ExpressionAttributeValues={':status': 'unreachable'},
-            )
         _log_event(
             'skip_propagated',
             executionId=execution_id,
