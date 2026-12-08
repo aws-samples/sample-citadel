@@ -217,10 +217,10 @@ beforeEach(() => {
   mockPolicyManager.deleteRole.mockResolvedValue(undefined);
 });
 
-// Feature: datastore-adapter-pattern, Property 13: Resolver cleans up failed entry on mutation failure
-// Validates: Requirements 10.5
-describe("Property 13: Resolver cleans up failed entry on mutation failure", () => {
-  it("for any adapter error during createDataStore, the resolver deletes the failed record before re-throwing", () => {
+// Feature: datastore-adapter-pattern, Property 13: Resolver records a failed create as ERROR
+// Validates: Requirements 10.5; CIT-700 (a failed create keeps its row as ERROR, never deletes it)
+describe("Property 13: Resolver records a failed create as ERROR and never deletes the row", () => {
+  it("for any adapter error during createDataStore, the resolver marks the record ERROR and re-throws", () => {
     return fc.assert(
       fc.asyncProperty(
         nameArb,
@@ -233,8 +233,9 @@ describe("Property 13: Resolver cleans up failed entry on mutation failure", () 
           // Reset mocks for each run
           mockDynamoSend.mockReset();
 
-          // Track DeleteCommand calls to verify cleanup
+          // Track DeleteCommand calls (there must be none) and the ERROR write
           const deleteInputs: FakeCommand["input"][] = [];
+          const errorWrites: FakeCommand["input"][] = [];
 
           mockDynamoSend.mockImplementation((cmd: FakeCommand) => {
             if (cmd._type === "Query") {
@@ -244,6 +245,8 @@ describe("Property 13: Resolver cleans up failed entry on mutation failure", () 
               return Promise.resolve({});
             }
             if (cmd._type === "Update") {
+              if (cmd.input?.ExpressionAttributeValues?.[":status"] === "ERROR")
+                errorWrites.push(cmd.input);
               return Promise.resolve({ Attributes: {} });
             }
             if (cmd._type === "Delete") {
@@ -279,12 +282,10 @@ describe("Property 13: Resolver cleans up failed entry on mutation failure", () 
 
           await expect(handler(event)).rejects.toThrow(errorMsg);
 
-          // Verify that a DeleteCommand was sent to clean up the failed entry
-          expect(deleteInputs.length).toBeGreaterThanOrEqual(1);
-          const cleanupDelete = deleteInputs.find(
-            (d) => d?.Key?.dataStoreId !== undefined,
-          );
-          expect(cleanupDelete).toBeDefined();
+          // The failed record is kept and marked ERROR; nothing deletes it.
+          expect(deleteInputs).toHaveLength(0);
+          expect(errorWrites).toHaveLength(1);
+          expect(errorWrites[0]?.Key?.dataStoreId).toBeDefined();
         },
       ),
       { numRuns: 20 },

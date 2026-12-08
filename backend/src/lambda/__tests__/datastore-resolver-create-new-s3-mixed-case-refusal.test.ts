@@ -181,13 +181,20 @@ describe("createDataStore - mixed-case spelling of an existing foreign bucket (C
     expect(head.input.Bucket).toBe(REAL_BUCKET);
   });
 
-  test("leaves no datastore row behind: the CREATED row is deleted and never marked CONNECTED", async () => {
+  test("keeps the row as ERROR (CIT-700): it is never deleted and never marked CONNECTED", async () => {
     await expect(
       handler(makeCreateEvent({ bucketName: REAL_BUCKET.toUpperCase() })),
     ).rejects.toThrow();
 
     const sent = mockDynamoSend.mock.calls.map((c) => c[0]);
-    expect(sent.some((c) => c._type === "Delete")).toBe(true);
+    expect(sent.some((c) => c._type === "Delete")).toBe(false);
+    expect(
+      sent.some(
+        (c) =>
+          c._type === "Update" &&
+          c.input?.ExpressionAttributeValues?.[":status"] === "ERROR",
+      ),
+    ).toBe(true);
     expect(
       sent.some(
         (c) =>
