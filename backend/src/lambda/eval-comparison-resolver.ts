@@ -81,6 +81,7 @@ import {
   isAdminFromEvent,
   resolveScopedOrgFromEvent,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { emitGovernanceEvent } from "../utils/notifier-base";
 import { resolveReplayBucketName } from "./utils/eval-artifact-store";
 import { scoreCase, type DimensionScore } from "./utils/eval-scoring";
@@ -1206,6 +1207,13 @@ export async function getEvalComparisonHydrated(
     }
     if (expectedOrgId) {
       assertRowOrg(EVAL_COMPARISONS_TABLE, row, expectedOrgId);
+    } else {
+      auditCrossOrg(
+        event,
+        "eval-comparison-resolver#getEvalComparisonHydrated",
+        "read",
+        row.orgId,
+      );
     }
   }
   if (row.caseDetailRef && !row.caseDetail) {

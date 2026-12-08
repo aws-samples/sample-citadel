@@ -176,3 +176,14 @@ export const METRIC_PROVISIONER_SWEEP_ERRORS = "ProvisionerRoleSweepErrors";
 // deploy.sh and here differ.
 export const METRIC_NAMESPACE_DEPLOY = "Citadel/Deploy";
 export const METRIC_DEPLOY_SMOKE_FAILED = "SmokeFailed";
+
+// ── Platform-admin cross-organisation audit (CIT-657) ────────────────────
+// Emitted by utils/platform-admin-audit.ts (Count) with dimension sets
+// [Site, Access] and [Access]. The citadel-platform-admin-cross-org-write
+// alarm in lib/telemetry-stack.ts reads the Access-only set with
+// Access=write. Import these at both the emission and the alarm site.
+export const METRIC_NAMESPACE_AUTHZ = "Citadel/Authz";
+export const METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS =
+  "PlatformAdminCrossOrgAccess";
+export const DIMENSION_ACCESS = "Access";
+export const DIMENSION_SITE = "Site";

@@ -895,6 +895,26 @@
       "note": "passes a platform admin; confines an org-admin"
     },
     {
+      "file": "backend/src/utils/platform-admin-audit.ts",
+      "function": "auditCrossOrgHttp",
+      "marker": "isAdminFromHttpEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "audit only; decides nothing (CIT-657 PR 2)"
+    },
+    {
+      "file": "backend/src/utils/platform-admin-audit.ts",
+      "function": "auditCrossOrg",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "b",
+      "access": "read",
+      "decision": "keep",
+      "note": "audit only; decides nothing (CIT-657 PR 2)"
+    },
+    {
       "file": "backend/src/utils/project-access.ts",
       "function": "assertProjectAccess",
       "marker": "isAdminFromEvent",

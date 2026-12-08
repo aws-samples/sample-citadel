@@ -55,6 +55,7 @@ Telemetry
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
+- [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
@@ -1046,6 +1047,29 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the reason, how long the reader fell back, and the mode the parameter held before. The platform on-call engineer restores the parameter; the security owner decides whether writes accepted while a `strict` flip was not applying need review.
 
+<a id="citadel-platform-admin-cross-org-write"></a>
+## citadel-platform-admin-cross-org-write
+
+**Symptom.** The sum of `Citadel/Authz PlatformAdminCrossOrgAccess` with dimension `Access` = `write` was 1 or more in a 5 minute period. A platform admin (Cognito group `admin`) changed, or started a change to, a row or project of an organisation other than its own. The platform admin tier may do this today (ADR 0003, group (c); `docs/RISK_REGISTER.md` RR-08), and the alarm is the audit signal that makes each use visible. Reads use the same metric with `Access` = `read` and do not alarm. Missing data does not breach: a platform where no admin writes across organisations emits nothing.
+
+**First checks.**
+
+1. Find the log lines. Filter the log groups of the resolvers (or Logs Insights over `/aws/lambda/*`) for `platform_admin_cross_org_access` with `access` = `write`. Each line carries `site`, `access`, `callerOrg`, `targetOrgs` and `targetOrgCount`, never row content. `site` is the file name and function, for example `integration-resolver#createIntegration`; the row of `backend/test/fixtures/platform-admin-sites.json` with that file and function names the operation.
+2. Compare `callerOrg` and `targetOrgs`. A `callerOrg` of `null` is an admin whose token carries no organisation claim (the seeded admin has no membership row), so every organisation it touches is another one.
+3. Match the time to a person and a reason: the AppSync request id in the same log stream gives the caller's identity in the resolver logs, and an incident or a support ticket usually explains an intended use.
+4. Check the `Site` series (`Citadel/Authz PlatformAdminCrossOrgAccess`, dimensions `Site` and `Access`) for a burst on one site, which points at a script or a UI loop and not at one operator.
+
+**Likely causes.**
+
+- An intended platform action: an incident response, a support fix, a seeded admin completing a tenant's setup.
+- A platform admin using the UI under the "All Organizations" view and saving a row it can see.
+- A script or integration test running with the admin token against a real tenant.
+- A stolen or misused admin token. This is the case the alarm exists for.
+
+**Remediation.** There is nothing to roll back: the alarm records a use that the code allowed. If the use was not intended, treat the admin token as exposed: disable the user (`aws cognito-idp admin-disable-user`), revoke its sessions (`admin-user-global-sign-out`), and review what the site changed from the resolver logs and from CloudTrail for the AWS calls it made. The alarm returns to OK after the next 5 minute period with no datapoint.
+
+**Escalation.** Record the site, the two organisations and the reason. The security owner decides whether the target organisation is told. Confinement of these writes to the admin's own organisation is staged in later pull requests of CIT-657, which this alarm helps schedule.
+
 <a id="citadel-apps-meta-reconciler"></a>
 ## citadel-apps-meta-reconciler
 
@@ -1080,7 +1104,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 

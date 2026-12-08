@@ -12,6 +12,7 @@ import {
 } from "@aws-sdk/client-eventbridge";
 import { getUserId } from "../utils/appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { assertWriteAllowed } from "../utils/write-gate";
 
 const dynamoClient = new DynamoDBClient({});
@@ -132,6 +133,12 @@ async function getAgentStatus(
       throw new Error("Access denied");
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-resolver#getAgentStatus",
+    "read",
+    projectResult.Item.organization,
+  );
 
   const command = new GetCommand({
     TableName: AGENT_STATUS_TABLE,
@@ -202,6 +209,12 @@ async function updateAgentStatus(
       throw new Error("Access denied");
     }
   }
+  auditCrossOrg(
+    event,
+    "agent-resolver#updateAgentStatus",
+    "write",
+    projectResult.Item.organization,
+  );
 
   const now = new Date().toISOString();
 

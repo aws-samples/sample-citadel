@@ -61,6 +61,7 @@ import {
   type TrustPathResult,
 } from "../utils/trust-path";
 import { emitMetrics } from "../utils/emf";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { assumeInspectedAnalysisClient } from "../utils/cross-account-trust-guard";
 import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
 import {
@@ -465,7 +466,13 @@ export const handler = async (
 
       case "activateProjectAgents": {
         const projectId = event.arguments.projectId as string;
-        await assertProjectOrgAccess(projectId, event);
+        const projectOrg = await assertProjectOrgAccess(projectId, event);
+        auditCrossOrg(
+          event,
+          "agent-config-resolver#handler",
+          "write",
+          projectOrg,
+        );
         // Filter the project's agent records by the caller's organisation, so
         // a legacy row with no orgId or another organisation's linked row is
         // neither submitted nor named (CIT-666). A platform admin is not
@@ -568,6 +575,12 @@ export async function getAgentConfigRegistry(
       ) {
         return null;
       }
+      auditCrossOrg(
+        event,
+        "agent-config-resolver#getAgentConfigRegistry",
+        "read",
+        mapped.orgId,
+      );
       return mapped;
     }
   } catch (err) {
@@ -589,6 +602,12 @@ export async function getAgentConfigRegistry(
   ) {
     return null;
   }
+  auditCrossOrg(
+    event,
+    "agent-config-resolver#getAgentConfigRegistry",
+    "read",
+    legacy.orgId,
+  );
   return legacy;
 }
 
@@ -828,6 +847,12 @@ export async function listAgentConfigsRegistry(
       });
 
       const result = [...projectionConfigs, ...legacyOnly];
+      auditCrossOrg(
+        event,
+        "agent-config-resolver#listAgentConfigsRegistry",
+        "read",
+        () => result.map((c) => c.orgId),
+      );
       emitListSourceMetric("projection", result.length);
       return result;
     }
@@ -918,6 +943,12 @@ export async function listAgentConfigsRegistry(
 
   // 5. Return merged list
   const merged = [...registryConfigs, ...legacyOnly];
+  auditCrossOrg(
+    event,
+    "agent-config-resolver#listAgentConfigsRegistry",
+    "read",
+    () => merged.map((c) => c.orgId),
+  );
   emitListSourceMetric("registry", merged.length);
   return merged;
 }
@@ -2066,7 +2097,7 @@ export async function searchAgentConfigsRegistry(
   const configs = records.map((record) =>
     registryService.mapToAgentConfig(record),
   );
-  return configs.filter((a) => {
+  const visible = configs.filter((a) => {
     if (!admin && !callerMayConsiderOrg(a.orgId, a.orgUnknown, callerOrgId))
       return false;
     return isRecordVisible(viewer, {
@@ -2075,6 +2106,13 @@ export async function searchAgentConfigsRegistry(
       createdBy: a.createdBy,
     });
   });
+  auditCrossOrg(
+    event,
+    "agent-config-resolver#searchAgentConfigsRegistry",
+    "read",
+    () => visible.map((c) => c.orgId),
+  );
+  return visible;
 }
 
 /** Per-agent error class for the activation result. */

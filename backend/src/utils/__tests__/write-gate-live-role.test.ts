@@ -352,8 +352,10 @@ describe("strict live-membership mode", () => {
           appId: "app-1",
         }),
       ).resolves.toBeUndefined();
-      expect(getResourceMock).not.toHaveBeenCalled();
+      // The record is read for the platform-admin audit only; it decides nothing.
+      expect(getResourceMock).toHaveBeenCalledTimes(1);
 
+      getResourceMock.mockClear();
       getResourceMock.mockResolvedValue(null);
       readRoleMock.mockResolvedValue(live("developer"));
       await expect(

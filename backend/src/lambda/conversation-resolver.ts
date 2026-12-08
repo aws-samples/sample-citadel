@@ -462,7 +462,7 @@ async function getConversationHistory(event: AppSyncEvent) {
   // and drives the DynamoDB query — reconcile it against the caller BEFORE
   // any read (cross-tenant conversation disclosure otherwise). Reuses the
   // same gate as sendMessage.
-  await assertProjectAccess(projectId, userId, event);
+  await assertProjectAccess(projectId, userId, event, "read");
 
   console.log("Getting conversation history for project:", projectId);
 
