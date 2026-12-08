@@ -1162,11 +1162,41 @@ What the cdk-nag suppressions for the edge hide, what was done, and what remains
 | CFR4: default certificate pins TLSv1 | Open, review by 2027-03-31 | Needs an ACM certificate and a custom domain (CIT-327). `minimumProtocolVersion` is already `TLSv1.2_2021`, so a custom certificate takes effect when attached. |
 | SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. The operator tombstones the spent value after first sign-in (see [Retrieve Admin Password](#2-retrieve-admin-password)). |
 | SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. The Confluence path that reads it is Disabled (stack output `ConfluenceIntegrationStatus`). Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. |
-| COG8: Cognito threat protection | Open, review by 2027-03-31 | Needs `FeaturePlan.PLUS` (per-MAU cost); the pools stay on `ESSENTIALS`. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. Revisit before enabling external sign-up. |
+| COG8: Cognito threat protection | Owner decision 2026-12-08; review by 2027-03-31 | Both user pools stay on the Essentials feature plan (`FeaturePlan.ESSENTIALS`). Review by 2027-03-31, or before self sign-up is opened, whichever comes first. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. What Plus would add, what it costs and how to switch: [Cognito Plus (not enabled)](#cognito-plus-not-enabled). |
 | IAM5 `Resource::*` (account-scoped actions) | Open, review by 2027-03-31 | Actions such as `sts:GetCallerIdentity` have no resource-level support. Each path was reviewed individually. |
 | IAM5 KMS wildcards on the escalation topic | Open, review by 2027-03-31 | `Topic.grantPublish()` on a KMS-encrypted topic attaches `kms:GenerateDataKey*` and `kms:ReEncrypt*`; the resource is the topic key only. |
 
-The COG8 and CFR1 entries record the current position and are not an owner sign-off. An owner who wants threat protection on, or a geo allow-list, changes the code and deletes the suppression.
+The CFR1 entry records the current position and is not an owner sign-off. An owner who wants a geo allow-list changes the code and deletes the suppression. The COG8 entry is an owner decision (2026-12-08): stay on Essentials and document Plus.
+
+#### Cognito Plus (not enabled)
+
+Citadel's two user pools use the Essentials feature plan. The plan decides which Cognito threat-protection features exist; Plus is not enabled on either pool.
+
+**What Plus adds, and what Citadel lacks without it.** Plus adds threat protection: adaptive authentication (Cognito blocks a risky sign-in or asks for MFA), compromised-credentials detection, and exportable user activity logs. Without Plus, Citadel has no risk-based blocking, no check of sign-ins against known-leaked passwords, and no sign-in risk log. What protects sign-in today: self sign-up is off (admins create users), Cognito's built-in throttling, and optional MFA. MFA is optional, so a leaked password alone is enough to sign in to an account that has not enrolled MFA. Plus also lengthens point-in-time recovery and raises the SLA; see the AWS feature-plan page.
+
+**Cost.** Plus is charged per monthly active user (MAU) and has no free tier. Prices below are the AWS list prices for direct sign-in as of 2026-12-08 and change over time; check [https://aws.amazon.com/cognito/pricing/](https://aws.amazon.com/cognito/pricing/) for your region and for SMS and email charges, which are extra.
+
+| Feature plan | Price per MAU | 100 MAU | 1,000 MAU | 10,000 MAU |
+|--------------|---------------|---------|-----------|------------|
+| Essentials (current) | $0.015, first 10,000 MAU free | $0 | $0 | $0 |
+| Plus | $0.020, no free tier | $2 per month | $20 per month | $200 per month |
+
+**When to switch.** Move the main pool to Plus when any of these holds:
+
+- Self sign-up is about to open (bots and credential stuffing become possible).
+- A customer requires sign-in risk logs.
+- Many tenants sign in with passwords and MFA is still optional for them.
+
+Cost is not the obstacle at the sizes above.
+
+**How to switch in this repo.** The property names come from the type definitions in `aws-cdk-lib/aws-cognito` (`user-pool.d.ts`, `FeaturePlan`, `StandardThreatProtectionMode`, `CustomThreatProtectionMode`):
+
+1. In `backend/lib/backend-stack.ts`, on the `UserPool` (the user-facing pool), change `featurePlan: cognito.FeaturePlan.ESSENTIALS` to `cognito.FeaturePlan.PLUS`.
+2. In the same props, add `standardThreatProtectionMode: cognito.StandardThreatProtectionMode.FULL_FUNCTION` (`AUDIT_ONLY` records risk without acting, a safe first step). The plan alone enables no threat protection; the default mode is `NO_ENFORCEMENT`. Set `customThreatProtectionMode` (`FULL_FUNCTION` or `AUDIT_ONLY`) only if the pool uses custom authentication flows. Do not also set the deprecated `advancedSecurityMode`; the construct rejects both together.
+3. Delete the `AwsSolutions-COG8` suppression for `/${backendStack.stackName}/UserPool/Resource` in `backend/bin/app.ts` and its mirror in `backend/test/cog2-suppression.test.ts`. The rule passes once the pool's plan is Plus. Leave the `GatewayUserPool` suppression: that pool is machine-to-machine and stays on Essentials.
+4. Update this section and the COG8 row, then run `npx cdk diff citadel-backend-<env>` from `backend/`. The `UserPool` must show an in-place update (`[~]`) that changes only the plan and the threat-protection add-on. If it shows a replacement (`[-]` and `[+]`, or `replace`), stop: a replaced user pool deletes its users.
+
+This switch was not tested. Whether Cognito changes the plan in place is unconfirmed; read the `cdk diff` before deploying.
 
 ## Support
 
