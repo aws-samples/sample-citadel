@@ -75,7 +75,12 @@ process.env.SESSION_MEMORY_TABLE = "test-session-memory";
 process.env.PROJECTS_TABLE = "test-projects";
 process.env.CONVERSATIONS_TABLE = "test-conversations";
 
-import { handler } from "../intake-consent-resolver";
+import {
+  handler,
+  VALID_ACTIONS,
+  CONSENT_ACTION_RULES,
+  consentRuleFor,
+} from "../intake-consent-resolver";
 import { __resetRoleGateModeForTest } from "../../utils/role-gate-mode";
 import { __resetWriteGateForTest } from "../../utils/write-gate";
 import type { AppSyncResolverEvent } from "aws-lambda";
@@ -85,9 +90,10 @@ const PARAM = "/citadel/authz/role-gate/test";
 function makeEvent(
   groups: string[],
   projectId = "proj-1",
+  action = "activate_agents",
 ): AppSyncResolverEvent<Record<string, unknown>> {
   return {
-    arguments: { projectId, action: "activate_agents" },
+    arguments: { projectId, action },
     identity: {
       sub: "user-1",
       claims: { "cognito:groups": groups, "custom:organization": "org-1" },
@@ -240,6 +246,195 @@ describe("intake-consent-resolver role gate", () => {
       await handler(makeEvent(["architect"]));
       expect(deniedLogs(warn)).toEqual([]);
       expect(emitMetricsMock).not.toHaveBeenCalled();
+    });
+  });
+
+  // CIT-720: consent is action-specific. Each action needs the role its twin
+  // resolver needs, so recording consent never grants more than the direct path.
+  const FABRICATION_ACTIONS = [
+    "plan_fabrication",
+    "confirm_fabrication_plan",
+    "retry_failed_fabrication",
+  ];
+  const OPEN_ACTIONS = ["activate_agents", "create_agent_app"];
+  const BLUEPRINT_ACTIONS = ["generate_process_blueprint"];
+
+  describe("action-specific roles (strict)", () => {
+    beforeEach(() => setMode("strict"));
+
+    test.each(
+      FABRICATION_ACTIONS.flatMap((a) =>
+        [
+          ["developer", false],
+          ["project_manager", false],
+          ["org-admin", false],
+          ["architect", true],
+          ["admin", true],
+        ].map(([g, ok]) => [a, g, ok]),
+      ),
+    )("%s: %s allowed=%s", async (action, group, allowed) => {
+      const run = handler(
+        makeEvent([group as string], "proj-1", action as string),
+      );
+      if (allowed) {
+        await expect(run).resolves.toMatchObject({ ok: true, action });
+        expect(putCalls()).toHaveLength(1);
+      } else {
+        await expect(run).rejects.toThrow(
+          `Access denied: requires architect or admin role to record consent for ${action}`,
+        );
+        expect(putCalls()).toHaveLength(0);
+      }
+    });
+
+    test.each(
+      BLUEPRINT_ACTIONS.flatMap((a) =>
+        [
+          ["developer", false],
+          ["project_manager", false],
+          ["architect", true],
+          ["admin", true],
+        ].map(([g, ok]) => [a, g, ok]),
+      ),
+    )("%s: %s allowed=%s", async (action, group, allowed) => {
+      const run = handler(
+        makeEvent([group as string], "proj-1", action as string),
+      );
+      if (allowed) {
+        await expect(run).resolves.toMatchObject({ ok: true, action });
+        expect(putCalls()).toHaveLength(1);
+      } else {
+        await expect(run).rejects.toThrow("UnauthorizedError: registry:");
+        expect(putCalls()).toHaveLength(0);
+      }
+    });
+
+    test.each(
+      OPEN_ACTIONS.flatMap((a) =>
+        ["developer", "project_manager", "architect", "admin"].map((g) => [
+          a,
+          g,
+        ]),
+      ),
+    )("%s stays open to %s", async (action, group) => {
+      await expect(
+        handler(makeEvent([group], "proj-1", action)),
+      ).resolves.toMatchObject({ ok: true, action });
+      expect(putCalls()).toHaveLength(1);
+    });
+
+    test("import_blueprint_to_app stays open to every platform role", async () => {
+      for (const g of ["developer", "project_manager", "architect", "admin"]) {
+        mockSend.mockClear();
+        await expect(
+          handler(makeEvent([g], "proj-1", "import_blueprint_to_app")),
+        ).resolves.toMatchObject({ ok: true });
+      }
+    });
+
+    test("a caller with no platform role is still refused for an open action", async () => {
+      await expect(
+        handler(makeEvent(["viewer"], "proj-1", "activate_agents")),
+      ).rejects.toThrow("UnauthorizedError: a platform role is required");
+      expect(putCalls()).toHaveLength(0);
+    });
+
+    test("a cross-org architect is refused with the org message for a fabrication action", async () => {
+      mockRequireCallerOrg.mockResolvedValue("org-2");
+      await expect(
+        handler(makeEvent(["architect"], "proj-1", "confirm_fabrication_plan")),
+      ).rejects.toThrow(
+        "Access denied: session belongs to a different organization",
+      );
+      expect(putCalls()).toHaveLength(0);
+    });
+  });
+
+  describe("action-specific roles (shadow)", () => {
+    beforeEach(() => setMode("shadow"));
+
+    test.each(FABRICATION_ACTIONS)(
+      "%s is refused for a developer even in shadow (hard check, not staged)",
+      async (action) => {
+        await expect(
+          handler(makeEvent(["developer"], "proj-1", action)),
+        ).rejects.toThrow(
+          `Access denied: requires architect or admin role to record consent for ${action}`,
+        );
+        expect(putCalls()).toHaveLength(0);
+      },
+    );
+
+    test("generate_process_blueprint for a developer is logged as a workflow denial and recorded", async () => {
+      await expect(
+        handler(
+          makeEvent(["developer"], "proj-1", "generate_process_blueprint"),
+        ),
+      ).resolves.toMatchObject({ ok: true });
+      expect(putCalls()).toHaveLength(1);
+      expect(deniedLogs(warn)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "workflow",
+            field: "recordIntakeConsent",
+            reason: "missing_permission:registry:create",
+            mode: "shadow",
+          }),
+        ]),
+      );
+    });
+
+    test("an architect's blueprint consent logs nothing", async () => {
+      await handler(
+        makeEvent(["architect"], "proj-1", "generate_process_blueprint"),
+      );
+      expect(deniedLogs(warn)).toEqual([]);
+    });
+  });
+
+  describe("attribution", () => {
+    beforeEach(() => setMode("strict"));
+
+    test.each([
+      [["architect"], "architect"],
+      [["admin"], "admin"],
+      [["developer"], "developer"],
+    ])(
+      "the consent row records who consented and as which role (%j)",
+      async (groups, role) => {
+        await handler(makeEvent(groups, "proj-1", "activate_agents"));
+        const item = (putCalls()[0][0] as { Item: Record<string, unknown> })
+          .Item;
+        expect(item.grantedBy).toBe("user-1");
+        expect(item.grantedRole).toBe(role);
+        expect(Object.keys(item).sort()).toEqual(
+          [
+            "grantedAt",
+            "grantedBy",
+            "grantedRole",
+            "p_key",
+            "s_key",
+            "ttl",
+          ].sort(),
+        );
+      },
+    );
+  });
+
+  describe("fail closed", () => {
+    test("every VALID_ACTIONS member has a role rule and the table has nothing else", () => {
+      expect(new Set(Object.keys(CONSENT_ACTION_RULES))).toEqual(VALID_ACTIONS);
+    });
+
+    test("a rule lookup for an action with no entry throws instead of defaulting open", () => {
+      expect(() => consentRuleFor("some_future_action")).toThrow(
+        "no role rule for consent action 'some_future_action'",
+      );
+    });
+
+    test("an inherited property name is not a rule", () => {
+      expect(() => consentRuleFor("constructor")).toThrow("no role rule");
+      expect(() => consentRuleFor("__proto__")).toThrow("no role rule");
     });
   });
 });

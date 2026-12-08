@@ -588,12 +588,12 @@ describe("CIT-657 the fixture is well formed and follows Option 3", () => {
     ).toBe("confine-pr5");
   });
 
-  test("the classification totals are 95 sites: 5 in (a), 43 in (b), 47 in (c)", () => {
+  test("the classification totals are 97 sites: 5 in (a), 45 in (b), 47 in (c)", () => {
     const total = (group: string): number =>
       fixture.sites
         .filter((r) => r.group === group)
         .reduce((n, r) => n + r.count, 0);
-    expect([total("a"), total("b"), total("c")]).toEqual([5, 43, 47]);
+    expect([total("a"), total("b"), total("c")]).toEqual([5, 45, 47]);
   });
 
   test("the 47 cross-organisation sites carry plan site numbers 1 to 47", () => {
@@ -611,14 +611,14 @@ describe("CIT-657 every platform-admin call site in backend/src is classified", 
     expect(problems).toEqual([]);
   });
 
-  test("the scan sees the call sites the plan counted", () => {
+  test("the scan sees the call sites the plan counted (89 and 6, plus the two audit helpers of PR 2)", () => {
     const scan = scanRepository();
     const calls = (marker: Marker): number =>
       scan.sites
         .filter((s) => s.marker === marker)
         .reduce((n, s) => n + s.count, 0);
     expect([calls("isAdminFromEvent"), calls("isAdminFromHttpEvent")]).toEqual([
-      89, 6,
+      90, 7,
     ]);
   });
 });

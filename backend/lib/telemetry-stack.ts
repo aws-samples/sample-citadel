@@ -22,6 +22,7 @@ import {
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_REFUSED,
   METRIC_DEPLOY_SMOKE_FAILED,
+  METRIC_NAMESPACE_AUTHZ,
   METRIC_NAMESPACE_DEPLOY,
   METRIC_NAMESPACE_RECONCILER,
   METRIC_NAMESPACE,
@@ -29,7 +30,9 @@ import {
   METRIC_NODE_DURATION_MS,
   METRIC_NODE_FAILURE,
   METRIC_NODE_QUEUE_WAIT_MS,
+  METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
   METRIC_PROVISIONER_SWEEP_ERRORS,
+  DIMENSION_ACCESS,
   DIMENSION_WORKFLOW_ID,
   DIMENSION_AGENT_ID,
 } from "../src/utils/metrics-constants";
@@ -2792,6 +2795,44 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-657 (PR 2): a platform admin used another organisation's data for a
+    // WRITE. utils/platform-admin-audit.ts emits one Citadel/Authz
+    // PlatformAdminCrossOrgAccess (Count) per use under the dimension sets
+    // [Site, Access] and [Access]; this alarm reads the Access-only set with
+    // Access=write, so one alarm sums every site (an alarm cannot SEARCH).
+    // Reads are audited in the metric and the log and do not page. Sum >= 1 in
+    // one 5 minute period; missing data is NOT breaching (a platform where no
+    // admin writes across organisations emits nothing).
+    const platformAdminCrossOrgWriteAlarm = new cloudwatch.Alarm(
+      this,
+      "PlatformAdminCrossOrgWriteAlarm",
+      {
+        alarmName: `citadel-platform-admin-cross-org-write-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_AUTHZ,
+          metricName: METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
+          dimensionsMap: { [DIMENSION_ACCESS]: "write" },
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "A platform admin changed data of another organisation. Find the " +
+            "Site, the caller's and the target's organisation in the " +
+            "platform_admin_cross_org_access log lines, then follow the " +
+            "runbook.",
+          "citadel-platform-admin-cross-org-write",
+        ),
+      },
+    );
+    platformAdminCrossOrgWriteAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2814,6 +2855,7 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-role-gate-mode-unresolved": roleGateModeUnresolvedAlarm,
       "citadel-live-membership-mode-unresolved":
         liveMembershipModeUnresolvedAlarm,
+      "citadel-platform-admin-cross-org-write": platformAdminCrossOrgWriteAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {
       const members = subsystem.alarms.map((name) => {

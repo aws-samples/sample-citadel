@@ -54,6 +54,7 @@ import {
   type HttpResponse,
   type OwnershipResult,
 } from "./utils/trace-http-shared";
+import { auditCrossOrgHttp } from "../utils/platform-admin-audit";
 import { buildCorrelationFilter, buildRunIdFilter } from "./utils/xray-filter";
 import { shapeTraces, type XRayTraceLike } from "./utils/xray-waterfall";
 import {
@@ -104,6 +105,12 @@ const SPANS_LOG_GROUP = "aws/spans";
 const FRESHNESS_WINDOW_MS = 90_000;
 /** Default lookback window when the caller supplies no ?from/&to. */
 const DEFAULT_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Widest ?from/&to window a caller may ask for (CIT-725). The spans backend
+ * runs a Logs Insights query over the shared aws/spans log group, so the
+ * scan cost and the query slot held grow with the window. */
+const MAX_WINDOW_MS = 24 * 60 * 60 * 1000;
+const INVALID_WINDOW_MESSAGE =
+  "from and to must be ISO 8601 timestamps, from before to, at most 24 hours apart";
 /** BatchGetTraces accepts at most 5 trace ids per call. */
 const BATCH_GET_TRACES_MAX_IDS = 5;
 /** Row cap per Logs Insights query — mirrors the `truncated` semantics
@@ -117,16 +124,29 @@ function qsp(
   return event.queryStringParameters ?? {};
 }
 
-function resolveWindow(params: Record<string, string | undefined>): {
-  fromIso: string;
-  toIso: string;
-} {
+function resolveWindow(
+  params: Record<string, string | undefined>,
+): { ok: true; fromIso: string; toIso: string } | { ok: false } {
   if (params.from && params.to) {
-    return { fromIso: params.from, toIso: params.to };
+    const fromMs = Date.parse(params.from);
+    const toMs = Date.parse(params.to);
+    if (
+      !Number.isFinite(fromMs) ||
+      !Number.isFinite(toMs) ||
+      fromMs >= toMs ||
+      toMs - fromMs > MAX_WINDOW_MS
+    ) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      fromIso: new Date(fromMs).toISOString(),
+      toIso: new Date(toMs).toISOString(),
+    };
   }
   const to = new Date();
   const from = new Date(to.getTime() - DEFAULT_WINDOW_MS);
-  return { fromIso: from.toISOString(), toIso: to.toISOString() };
+  return { ok: true, fromIso: from.toISOString(), toIso: to.toISOString() };
 }
 
 /**
@@ -295,7 +315,9 @@ async function handleEntryKeyRoute(
   }
 
   const params = qsp(event);
-  const { fromIso, toIso } = resolveWindow(params);
+  const win = resolveWindow(params);
+  if (!win.ok) return badRequest(INVALID_WINDOW_MESSAGE);
+  const { fromIso, toIso } = win;
   const isAdmin = isAdminFromHttpEvent(event);
   const includeMetadata = isAdmin && params.includeMetadata === "1";
 
@@ -398,6 +420,12 @@ async function handleByExecution(
     // 403 BEFORE any X-Ray call — no fetchTracesByCorrelationId reached.
     return forbidden();
   }
+  auditCrossOrgHttp(
+    event,
+    "trace-query-handler#handleByExecution",
+    "read",
+    ownership.orgId,
+  );
 
   const executionRecord = ownership.entryTimestamp;
   return handleEntryKeyRoute(
@@ -425,6 +453,12 @@ async function handleByConversation(
   if (ownership.orgId !== claimOrg && !isAdmin) {
     return forbidden();
   }
+  auditCrossOrgHttp(
+    event,
+    "trace-query-handler#handleByConversation",
+    "read",
+    ownership.orgId,
+  );
 
   return handleEntryKeyRoute(
     event,

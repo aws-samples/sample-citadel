@@ -124,7 +124,7 @@ async function assertAgentCodeAccess(
   }
 
   const mapped = getRegistryService().mapToAgentConfig(record);
-  await assertRowOrg(mapped, event);
+  await assertRowOrg(mapped, event, requiredWriteRole ? "write" : "read");
 
   if (requiredWriteRole) {
     if (

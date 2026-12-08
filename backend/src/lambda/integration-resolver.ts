@@ -46,6 +46,7 @@ import {
   assertRowOrg,
   deriveRoles,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { hasPermission } from "../utils/auth";
 import { redactAuth } from "../utils/redact-auth";
 import { parseProvisioningTags } from "../utils/tag-policy";
@@ -402,6 +403,12 @@ function sanitizeIntegrationForResponse(
  */
 async function requireEffectiveOrgId(event: AppSyncEvent): Promise<string> {
   if (isAdminFromEvent(event)) {
+    auditCrossOrg(
+      event,
+      "integration-resolver#requireEffectiveOrgId",
+      "read",
+      event.arguments.orgId,
+    );
     return event.arguments.orgId;
   }
   const callerOrgId = await extractOrgFromEvent(event);
@@ -505,7 +512,7 @@ export async function handler(event: AppSyncEvent) {
         // sanitization below limits readback exposure but was never a
         // substitute for the tenant gate itself.
         const integration = await getIntegration(event.arguments.integrationId);
-        await assertRowOrg(integration, event);
+        await assertRowOrg(integration, event, "read");
         return sanitizeIntegrationForResponse(integration);
       }
       default:
@@ -556,6 +563,12 @@ async function createIntegration(
       );
     }
   }
+  auditCrossOrg(
+    event,
+    "integration-resolver#createIntegration",
+    "write",
+    input.orgId,
+  );
 
   const integrationId = uuidv4();
   const timestamp = new Date().toISOString();

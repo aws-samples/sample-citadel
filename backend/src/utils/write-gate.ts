@@ -53,6 +53,7 @@ import { emitMetrics } from "./emf";
 import { readLiveMembershipRole, type LiveRoleLookup } from "./live-authz-read";
 import { getLiveMembershipMode } from "./live-membership-mode";
 import { selectMembershipRole } from "./membership-role";
+import { auditCrossOrg } from "./platform-admin-audit";
 import { assertProjectAccess } from "./project-access";
 import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
@@ -159,6 +160,26 @@ async function evaluateProject(
   return null;
 }
 
+/**
+ * Platform-admin audit for an app the admin writes to (CIT-657). The admin
+ * branch skips the app's ACL, so the app's organisation is not known there:
+ * read the record for the audit only. Never changes the decision, never throws.
+ */
+async function auditAdminAppWrite(
+  event: unknown,
+  site: string,
+  appId: string,
+): Promise<void> {
+  try {
+    const record = await getRegistryService().getResource("agent", appId);
+    auditCrossOrg(event, site, "write", () =>
+      record ? readAppManifest(record).orgId : undefined,
+    );
+  } catch (err) {
+    console.error("write-gate: admin audit app lookup failed", { appId, err });
+  }
+}
+
 async function evaluateWorkflow(
   event: unknown,
   row: WriteGateRow,
@@ -169,7 +190,10 @@ async function evaluateWorkflow(
       : "registry:update";
     return checkPermission(event, permission, `${row.action} a workflow`);
   }
-  if (isAdminFromEvent(event)) return null;
+  if (isAdminFromEvent(event)) {
+    await auditAdminAppWrite(event, "write-gate#evaluateWorkflow", row.appId);
+    return null;
+  }
 
   const appId = row.appId;
   const denyApp = (reason: string): Denial => ({
@@ -208,7 +232,10 @@ export async function assertAppOwner(
   appId: string,
   event: unknown,
 ): Promise<void> {
-  if (isAdminFromEvent(event)) return;
+  if (isAdminFromEvent(event)) {
+    await auditAdminAppWrite(event, "write-gate#assertAppOwner", appId);
+    return;
+  }
   const denied = new Error(
     `Access denied: requires owner role for app ${appId}`,
   );

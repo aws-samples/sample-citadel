@@ -126,14 +126,26 @@ describe("onWorkflowProgress", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  it("admin bypass — returns null without DDB lookup, but live check still runs", async () => {
+  it("admin bypass — returns null, the live check still runs, and the row is read for the audit only", async () => {
     mockIsAdmin.mockReturnValue(true);
+    mockSend.mockResolvedValue({ Item: { executionId: "exec-any" } });
 
     await expect(
       handler(makeEvent("onWorkflowProgress", { executionId: "exec-any" })),
     ).resolves.toBeNull();
-    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockAssertRowOrg).not.toHaveBeenCalled();
     expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
+  });
+
+  it("admin bypass — a failed audit lookup does not refuse the subscription", async () => {
+    mockIsAdmin.mockReturnValue(true);
+    mockSend.mockRejectedValue(new Error("ddb down"));
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await expect(
+      handler(makeEvent("onWorkflowProgress", { executionId: "exec-any" })),
+    ).resolves.toBeNull();
   });
 
   it("refuses a demoted admin whose stale token still carries the admin group", async () => {
@@ -200,13 +212,15 @@ describe("onAppStatusChange", () => {
     expect(mockSend).not.toHaveBeenCalled();
   });
 
-  it("admin bypass — returns null without DDB lookup, but live check still runs", async () => {
+  it("admin bypass — returns null, the live check still runs, and the row is read for the audit only", async () => {
     mockIsAdmin.mockReturnValue(true);
+    mockSend.mockResolvedValue({ Item: { appId: "app-any" } });
 
     await expect(
       handler(makeEvent("onAppStatusChange", { appId: "app-any" })),
     ).resolves.toBeNull();
-    expect(mockSend).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockAssertRowOrg).not.toHaveBeenCalled();
     expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
   });
 

@@ -81,6 +81,7 @@ describe("design-progress-subscription-authorizer", () => {
       "my-proj",
       "user-123",
       expect.anything(),
+      "read",
     );
   });
 

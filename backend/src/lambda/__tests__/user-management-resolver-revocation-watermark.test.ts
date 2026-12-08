@@ -275,6 +275,103 @@ describe("adminResetUserPassword", () => {
   });
 });
 
+// CIT-726: the watermark is the next whole second after the LAST change. A
+// token the target refreshes between an early watermark second and the end of
+// the group change or password reset carries the old claims with an iat at or
+// above that early value, so the value must be taken after the change.
+describe("watermark is taken after the last change (CIT-726)", () => {
+  let clock: number;
+  // Each Cognito change takes 1.5 s of wall clock, so it crosses a second.
+  const SLOW_MS = 1500;
+  const watermarkValues = () =>
+    watermarkCalls().map(
+      (c) =>
+        (c.args[0].input.ExpressionAttributeValues as Record<string, number>)[
+          ":rb"
+        ],
+    );
+  const safeAfter = () => Math.floor(clock / 1000) + 1;
+
+  beforeEach(() => {
+    clock = NOW_MS;
+    jest.spyOn(Date, "now").mockImplementation(() => clock);
+    cognitoMock.on(AdminRemoveUserFromGroupCommand).callsFake(() => {
+      clock += SLOW_MS;
+      order.push("remove-group");
+      return {};
+    });
+    cognitoMock.on(AdminAddUserToGroupCommand).callsFake(() => {
+      clock += SLOW_MS;
+      order.push("add-group");
+      return {};
+    });
+    cognitoMock.on(AdminSetUserPasswordCommand).callsFake(() => {
+      clock += SLOW_MS;
+      return {};
+    });
+  });
+
+  test("assignUserRole: the stored watermark is not before the end of the group change", async () => {
+    withTarget({ previousOrg: "Acme" });
+    await handler(
+      buildEvent("assignUserRole", {
+        input: { userId: "target-user", role: "developer" },
+      }),
+    );
+    expect(watermarkValues()).toHaveLength(1);
+    expect(watermarkValues()[0]).toBeGreaterThanOrEqual(safeAfter());
+  });
+
+  test("removeUserRole: the stored watermark is not before the end of the removal", async () => {
+    withTarget();
+    await handler(
+      buildEvent("removeUserRole", { userId: "target-user", role: "viewer" }),
+    );
+    expect(watermarkValues()).toHaveLength(1);
+    expect(watermarkValues()[0]).toBeGreaterThanOrEqual(safeAfter());
+  });
+
+  test("adminResetUserPassword: the stored watermark is not before the end of the reset", async () => {
+    withTarget();
+    await handler(
+      buildEvent("adminResetUserPassword", { userId: "target-user" }),
+    );
+    expect(watermarkValues()).toHaveLength(1);
+    expect(watermarkValues()[0]).toBeGreaterThanOrEqual(safeAfter());
+  });
+
+  test("organisation change: the membership row keeps the early watermark and the later write is not lower", async () => {
+    withTarget({ previousOrg: "Old Org" });
+    await handler(
+      buildEvent("assignUserRole", {
+        input: {
+          userId: "target-user",
+          role: "developer",
+          organization: "New Org",
+        },
+      }),
+    );
+    const puts = dynamoMock.commandCalls(PutCommand);
+    expect(puts).toHaveLength(1);
+    const early = puts[0].args[0].input.Item?.revokedBefore as number;
+    expect(early).toBe(WATERMARK);
+    expect(watermarkValues()).toHaveLength(1);
+    expect(watermarkValues()[0]).toBeGreaterThanOrEqual(early);
+    expect(watermarkValues()[0]).toBeGreaterThanOrEqual(safeAfter());
+  });
+
+  test("the watermark is still written before the sign-out", async () => {
+    withTarget();
+    await handler(
+      buildEvent("removeUserRole", { userId: "target-user", role: "viewer" }),
+    );
+    expect(order.indexOf("watermark")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("watermark")).toBeLessThan(
+      order.indexOf("global-signout"),
+    );
+  });
+});
+
 describe("assertLiveAuthority on the caller", () => {
   test.each([
     ["assignUserRole", { input: { userId: "target-user", role: "developer" } }],

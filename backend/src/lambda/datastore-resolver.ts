@@ -29,6 +29,7 @@ import {
   isAdminFromEvent,
   assertRowOrg,
 } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   ConflictError,
   PermissionError,
@@ -289,6 +290,12 @@ function rejectSecretsInConfig(
  */
 async function requireEffectiveOrgId(event: AppSyncEvent): Promise<string> {
   if (isAdminFromEvent(event)) {
+    auditCrossOrg(
+      event,
+      "datastore-resolver#requireEffectiveOrgId",
+      "read",
+      event.arguments.orgId,
+    );
     return event.arguments.orgId;
   }
   const callerOrgId = await extractOrgFromEvent(event);
@@ -660,7 +667,7 @@ async function getDataStoreGuarded(
   event: unknown,
 ): Promise<DataStoreRecord> {
   const item = await getDataStore(dataStoreId);
-  await assertRowOrg(item, event);
+  await assertRowOrg(item, event, "read");
   return item;
 }
 

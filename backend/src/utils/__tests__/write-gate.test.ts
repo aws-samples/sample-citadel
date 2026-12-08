@@ -197,14 +197,16 @@ describe("assertWriteAllowed", () => {
       ).rejects.toThrow("requires editor role for app app-1");
     });
 
-    test("app-bound: admin bypasses without a registry read", async () => {
+    test("app-bound: admin bypasses the app ACL; the record is read for the audit only and a failed read does not deny", async () => {
+      jest.spyOn(console, "error").mockImplementation(() => undefined);
+      getResourceMock.mockRejectedValue(new Error("registry down"));
       await expect(
         assertWriteAllowed("workflow", ev(["admin"]), {
           action: "update",
           appId: "app-1",
         }),
       ).resolves.toBeUndefined();
-      expect(getResourceMock).not.toHaveBeenCalled();
+      expect(getResourceMock).toHaveBeenCalledTimes(1);
     });
 
     test("app-bound: a registry lookup failure is a denial", async () => {
@@ -807,10 +809,12 @@ describe("assertAppOwner", () => {
     );
   });
 
-  test("lets an admin through without a registry read", async () => {
+  test("lets an admin through; the record is read for the audit only and a failed read does not deny", async () => {
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    getResourceMock.mockRejectedValue(new Error("registry down"));
     await expect(
       assertAppOwner("app-1", ev(["admin"])),
     ).resolves.toBeUndefined();
-    expect(getResourceMock).not.toHaveBeenCalled();
+    expect(getResourceMock).toHaveBeenCalledTimes(1);
   });
 });

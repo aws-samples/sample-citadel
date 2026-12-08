@@ -17,7 +17,12 @@ export const handler = async (event: {
   // sessionId is the project id and is client-supplied. Reconcile it against
   // the caller (admin, owner, or same organisation) BEFORE reading any
   // session-memory row, so one tenant cannot read another's progress.
-  await assertProjectAccess(sessionId, getUserId(event.identity), event);
+  await assertProjectAccess(
+    sessionId,
+    getUserId(event.identity),
+    event,
+    "read",
+  );
   const dimensions = ["technical", "business", "commercial", "governance"];
 
   console.log("Fetching assessment progress for sessionId:", sessionId);

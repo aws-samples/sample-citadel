@@ -1,5 +1,6 @@
 import { AppSyncResolverEvent } from "aws-lambda";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { checkLiveAuthority } from "../utils/live-authz-core";
 
 /**
@@ -71,6 +72,13 @@ export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
       });
       throw new CrossOrgSubscriptionError();
     }
+  } else {
+    auditCrossOrg(
+      event,
+      "chatter-subscription-authorizer#handler",
+      "read",
+      requestedOrgId,
+    );
   }
 
   const liveDecision = await checkLiveAuthority(event);
