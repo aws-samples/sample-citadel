@@ -132,8 +132,13 @@ Mode comes from SSM `/citadel/governance/enforce/{env}`:
 - **strict** — evaluate, record, **block** on a FAIL verdict.
 
 Modes progress permissive → shadow → strict, per environment, mirroring
-the governance rollout runbook. Mode-lookup failure falls back to
-**shadow** (matches the Python dispatch path).
+the governance rollout runbook. When the mode cannot be read, the reader
+uses the last known good value and otherwise **strict** (fail closed;
+`backend/src/utils/governance-flag.ts`, the same rule as the Python reader
+`arbiter/governance/hierarchy.py`).
+
+This mode governs the **promotion** gate. The arbiter's **dispatch** gate has
+its own mode parameter, described in [section 11](#release-gate-mode).
 
 ## 7. Interim human approval (strict)
 
@@ -198,9 +203,50 @@ Each environment's Supervisor and Step Runner Lambdas read
 `DEV`/`STAGING`/`PROD`), set per-env stack via CDK (`arbiter-stack.ts`).
 `resolve_release` (Python) resolves that env's own pointer set at dispatch
 time, returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure
-is **not** the same as no pointer). The fail-closed mode fallback (last-known-good, else
-`strict`) is inherited from the governance path. When the switch is unset the
-gate is a forward-compatible no-op.
+is **not** the same as no pointer). When the switch is unset the gate is a
+forward-compatible no-op.
+
+<a id="release-gate-mode"></a>
+**The dispatch gate has its own mode (CIT-734).** Both gates decide in the mode
+of SSM parameter `/citadel/governance/release-gate/{env}`, not in the shared
+`/citadel/governance/enforce/{env}`. Moving the shared mode to `strict` therefore
+no longer refuses agents that have no release pointer yet; the two are flipped
+separately. Every other governance gate keeps the shared mode.
+
+- **Seed.** The parameter is a create-only seed in the governance stack
+  (`ReleaseGateModeSeed`, `backend/lib/release-gate-mode.ts`): a deploy never
+  rewrites a value an operator set.
+  A new environment starts at `strict` when its name starts with `prod`, and at
+  `shadow` otherwise (`dev`, `test`, `staging`, ...). Production therefore
+  refuses an agent that has no pointer from its first deploy, and dev records
+  what it would refuse until an operator flips it.
+- **Allowed values and reads.** `permissive`, `shadow` or `strict`. The reader
+  (`arbiter/governance/release_gate_mode.py`) caches a good read for 300
+  seconds. A failed read serves the last known good value, else `strict`, and
+  retries after 30 seconds. A missing parameter, an invalid value or an unset
+  `RELEASE_GATE_MODE_PARAMETER` reads `strict` and counts in
+  `GovernanceModeUnresolved` (`citadel-governance-mode-unresolved`).
+- **Organisation override.** The effective mode is the stricter of the
+  parameter and the dispatching organisation's `enforcementMode`. An
+  organisation can tighten the gate and cannot loosen it.
+- **`shadow`.** The gate runs, the dispatch proceeds, and every dispatch with no
+  pointer emits `ReleaseDispatchWouldBlock` (grandfathered or not). The
+  `citadel-release-dispatch-would-block` alarm fires on it
+  ([RUNBOOKS.md](RUNBOOKS.md#citadel-release-dispatch-would-block)). To read it,
+  graph `Citadel/Workflows ReleaseDispatchWouldBlock` by `WorkflowId`
+  (dimensions `ReleaseDispatchMode`, `WorkflowId`) and compare with
+  `ReleaseDispatchEvaluated`.
+- **Flip to `strict`**, once the would-block count is explained (pointers cut
+  and promoted, or the refusal accepted):
+
+  ```bash
+  aws ssm put-parameter --name /citadel/governance/release-gate/<env> \
+    --value strict --overwrite
+  ```
+
+  A warm container sees it within 5 minutes. Roll back with `--value shadow`.
+  Unlike `setGovernanceMode`, this write has no transition check and no audit
+  event beyond the SSM parameter history and CloudTrail.
 
 The pointer is read for the **dispatch organisation** and the agent's
 **registry record id** (CIT-713):
@@ -219,7 +265,7 @@ The pointer is read for the **dispatch organisation** and the agent's
   `created_at_unresolved`). An agent created at or after the cutoff and
   without a pointer for its organisation and environment is refused.
 
-**Before raising an environment to `strict`**, count (read-only) the agents that
+**Before raising an environment's release gate to `strict`**, count (read-only) the agents that
 would be refused: those whose row `createdAt` is at or after the
 `/citadel/governance/effective_at/{ENVIRONMENT}` cutoff, or missing, and that
 have no pointer for the organisation and environment in
@@ -227,6 +273,9 @@ have no pointer for the organisation and environment in
 refusal. Under `shadow` every dispatch without a pointer counts as
 `would_block` in the release-dispatch metric, grandfathered or not, so rely on
 the count above, not on that metric, to size the effect.
+
+The same count sizes the flip of `/citadel/governance/release-gate/{env}` to
+`strict`.
 
 ## 12. Bootstrapping a new environment's first pointer
 

@@ -50,6 +50,7 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
       "citadel-role-gate-mode-unresolved",
       "citadel-live-membership-mode-unresolved",
       "citadel-platform-admin-cross-org-write",
+      "citadel-release-dispatch-would-block",
     ],
   },
 ]);

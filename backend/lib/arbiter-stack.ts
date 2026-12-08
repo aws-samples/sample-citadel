@@ -53,6 +53,7 @@ import {
   defaultApprovalGateEnabled,
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
+import { releaseGateParameterName } from "./release-gate-mode";
 import { describeAlarm } from "./runbook-links";
 import { orchestrationTableName } from "./orchestration-table-name";
 import {
@@ -663,6 +664,30 @@ export class ArbiterStack extends cdk.Stack {
       );
     };
 
+    // CIT-734: the release gate (the Supervisor's step 5b and the Step Runner's
+    // _check_release_gate) runs in its own staged mode, not the shared
+    // /citadel/governance/enforce/{env}. Moving the shared mode to strict used to
+    // switch the gate on for every agent before any agent had a release
+    // pointer. The parameter is operator-owned and seeded create-only by
+    // GovernanceStack (lib/release-gate-mode.ts: strict when the environment
+    // name starts with `prod`, shadow otherwise); this stack only names it and
+    // grants the two roles that run the gate GetParameter on it.
+    // arbiter/governance/release_gate_mode.py reads it, and reads an unreadable
+    // one as strict.
+    const releaseGateParameter = releaseGateParameterName(props.environment);
+    // GetParameter on that one parameter, for the two roles that run the gate.
+    const grantReleaseGateModeRead = (fn: lambda.Function): void => {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${releaseGateParameter}`,
+          ],
+        }),
+      );
+    };
+
     const supervisorLambda = makePythonFunction(this, "SupervisorAgent", {
       runtime: PYTHON_RUNTIME,
       architecture: LAMBDA_ARCHITECTURE,
@@ -708,6 +733,9 @@ export class ArbiterStack extends cdk.Stack {
         // /citadel/governance/enforce/{ENVIRONMENT}. Without it the mode
         // silently defaults to 'shadow' and all governance gates are inert.
         ENVIRONMENT: props.environment,
+        // CIT-734: where the release gate reads its own mode
+        // (arbiter/governance/release_gate_mode.py).
+        RELEASE_GATE_MODE_PARAMETER: releaseGateParameter,
         // Configurable model selection: the supervisor resolves its model
         // from these two tables via the shared pure resolver, falling back to
         // its previous default on any miss.
@@ -1976,6 +2004,8 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    grantReleaseGateModeRead(supervisorLambda);
+
     // The supervisor emits best-effort metrics with no grant behind them, so
     // every put_metric_data call failed with AccessDenied inside its catch:
     //   - Citadel/Workflows: release-dispatch, canary-assignment and
@@ -2383,6 +2413,9 @@ export class ArbiterStack extends cdk.Stack {
           // /citadel/governance/enforce/{ENVIRONMENT}. Without it the mode
           // silently defaults to 'shadow' and all governance gates are inert.
           ENVIRONMENT: props.environment,
+          // CIT-734: where the release gate reads its own mode
+          // (arbiter/governance/release_gate_mode.py).
+          RELEASE_GATE_MODE_PARAMETER: releaseGateParameter,
           // URL of the worker agent queue. The Step Runner dispatches a
           // workflow node to the worker by sending a discriminated message to
           // this SQS queue; the worker runs the agent and emits the node
@@ -2486,6 +2519,8 @@ export class ArbiterStack extends cdk.Stack {
           ],
         }),
       );
+
+      grantReleaseGateModeRead(stepRunnerFunction);
 
       // EventBridge rules targeting StepRunner
       const stepRunnerStartRule = new events.Rule(this, "StepRunnerStartRule", {

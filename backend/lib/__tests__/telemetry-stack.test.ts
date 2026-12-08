@@ -1137,8 +1137,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // and the 13th (DeploySmokeFailedAlarm, CIT-647) pages on a failed
     // post-deploy smoke published by deploy.sh, and the 14th
     // (PlatformAdminCrossOrgWriteAlarm, CIT-657) pages on a platform admin's
-    // write on another organisation's data.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 14);
+    // write on another organisation's data, and the 15th
+    // (ReleaseDispatchWouldBlockAlarm, CIT-734) pages when the release gate,
+    // in shadow, dispatched an agent that strict would have refused.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 15);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1356,6 +1358,81 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     });
   });
 
+  describe("release-dispatch-would-block (CIT-734)", () => {
+    const ALARM_NAME = "citadel-release-dispatch-would-block-test";
+
+    test("name, Sum >= 1 in one 15 minute period, treatMissingData notBreaching, summed modes", () => {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: ALARM_NAME,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        DatapointsToAlarm: 1,
+        TreatMissingData: "notBreaching",
+        Metrics: Match.arrayWith([
+          Match.objectLike({
+            Expression: "FILL(shadow, 0) + FILL(permissive, 0)",
+            ReturnData: true,
+          }),
+        ]),
+      });
+    });
+
+    test.each(["shadow", "permissive"])(
+      "reads the mode-only series of Citadel/Workflows ReleaseDispatchWouldBlock, mode %s, Sum over 15 minutes",
+      (mode) => {
+        const { template } = buildStack();
+        template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+          AlarmName: ALARM_NAME,
+          Metrics: Match.arrayWith([
+            Match.objectLike({
+              MetricStat: Match.objectLike({
+                Metric: Match.objectLike({
+                  Namespace: "Citadel/Workflows",
+                  MetricName: "ReleaseDispatchWouldBlock",
+                  Dimensions: [{ Name: "ReleaseDispatchMode", Value: mode }],
+                }),
+                Period: 900,
+                Stat: "Sum",
+              }),
+              ReturnData: false,
+            }),
+          ]),
+        });
+      },
+    );
+
+    test("reads no series that the arbiter does not emit: shadow and permissive only", () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      const modes = (
+        alarm!.Properties?.Metrics as Array<{
+          MetricStat?: { Metric?: { Dimensions?: Array<{ Value: string }> } };
+        }>
+      )
+        .flatMap((m) => m.MetricStat?.Metric?.Dimensions ?? [])
+        .map((d) => d.Value)
+        .sort();
+      expect(modes).toEqual(["permissive", "shadow"]);
+    });
+
+    test("action is the shared alarm topic and the description links the runbook section", () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      expect((alarm!.Properties?.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(String(alarm!.Properties?.AlarmDescription)).toContain(
+        "docs/RUNBOOKS.md#citadel-release-dispatch-would-block",
+      );
+    });
+  });
+
   describe("live-membership-mode-unresolved", () => {
     const ALARM_NAME = "citadel-live-membership-mode-unresolved-test";
     const REASONS = ["invalid_value", "not_configured", "ssm_error"];
@@ -1544,8 +1621,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
     // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm
     // + 1 live-membership-mode alarm + 1 deploy smoke failed alarm
-    // + 1 platform-admin cross-organisation write alarm.
-    expect(Object.keys(alarms)).toHaveLength(14);
+    // + 1 platform-admin cross-organisation write alarm
+    // + 1 release-dispatch-would-block alarm.
+    expect(Object.keys(alarms)).toHaveLength(15);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1556,7 +1634,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9 and live-membership-mode-unresolved are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9, live-membership-mode-unresolved and release-dispatch-would-block are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1578,6 +1656,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
       "notBreaching",
     );
     expect(byName["citadel-apps-meta-reconciler-test"]).toBe("notBreaching");
+    expect(byName["citadel-release-dispatch-would-block-test"]).toBe(
+      "notBreaching",
+    );
   });
 
   test("metric strings for A1/A2 equal the imported pinned constants (pinned-contract guard)", () => {

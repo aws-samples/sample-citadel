@@ -1787,7 +1787,7 @@ fi
 ########################################
 # N7: go-live mode reminder, read-only, production-like environments only
 ########################################
-# warn_if_modes_still_shadow reads the three go-live mode parameters and warns
+# warn_if_modes_still_shadow reads the four go-live mode parameters and warns
 # once per parameter that is still shadow or permissive. Fake aws keyed on the
 # parameter NAME: FAKE_MS_VALUES holds "name=value" pairs separated by spaces
 # (a name with no pair answers "strict"); FAKE_MS_DENIED / FAKE_MS_ABSENT hold
@@ -1843,9 +1843,10 @@ run_modes_check() {
 MS_ENFORCE="/citadel/governance/enforce/prod"
 MS_ROLE_GATE="/citadel/authz/role-gate/prod"
 MS_LIVE="/citadel/authz/live-membership/prod"
+MS_RELEASE_GATE="/citadel/governance/release-gate/prod"
 MS_ANCHOR="docs/GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters"
 
-section "go-live modes: all three strict in prod -> no warning, three read-only reads, no write"
+section "go-live modes: all four strict in prod -> no warning, four read-only reads, no write"
 make_modes_fake_aws
 unset FAKE_MS_VALUES FAKE_MS_DENIED FAKE_MS_ABSENT
 set +e
@@ -1857,11 +1858,11 @@ else
   fail "expected rc=0 and no warning; rc=$ms_rc output=$ms_out"
 fi
 ms_missing_read=""
-for ms_name in "$MS_ENFORCE" "$MS_ROLE_GATE" "$MS_LIVE"; do
+for ms_name in "$MS_ENFORCE" "$MS_ROLE_GATE" "$MS_LIVE" "$MS_RELEASE_GATE"; do
   grep -q "ssm get-parameter --name $ms_name " "$TMP_DIR/aws-call-log" || ms_missing_read="$ms_missing_read $ms_name"
 done
-if [ -z "$ms_missing_read" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
-  pass "exactly three get-parameter reads: enforce, role gate, live membership"
+if [ -z "$ms_missing_read" ] && [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 4 ]; then
+  pass "exactly four get-parameter reads: enforce, role gate, live membership, release gate"
 else
   fail "wrong reads (missing:$ms_missing_read); calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
 fi
@@ -1887,7 +1888,7 @@ if echo "$ms_out" | grep -q "$MS_ROLE_GATE" && echo "$ms_out" | grep -q "still '
 else
   fail "warning incomplete: $ms_out"
 fi
-if [ "$(echo "$ms_out" | grep -c "still '")" -eq 1 ] && ! echo "$ms_out" | grep "still '" | grep -q "$MS_ENFORCE\|$MS_LIVE"; then
+if [ "$(echo "$ms_out" | grep -c "still '")" -eq 1 ] && ! echo "$ms_out" | grep "still '" | grep -q "$MS_ENFORCE\|$MS_LIVE\|$MS_RELEASE_GATE"; then
   pass "only the shadow parameter is warned about"
 else
   fail "other parameters were warned about: $ms_out"
@@ -1898,16 +1899,28 @@ else
   fail "put-parameter was called by the check"
 fi
 
-section "go-live modes: permissive is warned about like shadow; all three can warn"
+section "go-live modes: permissive is warned about like shadow; all four can warn"
 make_modes_fake_aws
-export FAKE_MS_VALUES="$MS_ENFORCE=permissive $MS_ROLE_GATE=shadow $MS_LIVE=shadow"
+export FAKE_MS_VALUES="$MS_ENFORCE=permissive $MS_ROLE_GATE=shadow $MS_LIVE=shadow $MS_RELEASE_GATE=shadow"
 set +e
 ms_out=$(run_modes_check prod); ms_rc=$?
 set -e 2>/dev/null || true
-if [ $ms_rc -eq 0 ] && [ "$(echo "$ms_out" | grep -c "still '")" -eq 3 ] && echo "$ms_out" | grep -q "$MS_ENFORCE.*still 'permissive'"; then
-  pass "three warnings, and the permissive value is reported as permissive"
+if [ $ms_rc -eq 0 ] && [ "$(echo "$ms_out" | grep -c "still '")" -eq 4 ] && echo "$ms_out" | grep -q "$MS_ENFORCE.*still 'permissive'"; then
+  pass "four warnings, and the permissive value is reported as permissive"
 else
-  fail "expected three warnings; rc=$ms_rc output=$ms_out"
+  fail "expected four warnings; rc=$ms_rc output=$ms_out"
+fi
+
+section "go-live modes: a release gate left in shadow -> a warning that names the release gate parameter"
+make_modes_fake_aws
+export FAKE_MS_VALUES="$MS_RELEASE_GATE=shadow"
+set +e
+ms_out=$(run_modes_check prod); ms_rc=$?
+set -e 2>/dev/null || true
+if [ $ms_rc -eq 0 ] && echo "$ms_out" | grep -q "release gate mode at $MS_RELEASE_GATE is still 'shadow'" && [ "$(echo "$ms_out" | grep -c "still '")" -eq 1 ]; then
+  pass "release gate in shadow: one warning naming /citadel/governance/release-gate/<env>"
+else
+  fail "expected one release gate warning; rc=$ms_rc output=$ms_out"
 fi
 
 section "go-live modes: the environment-class rule decides whether it runs (mirror of environment-class.ts)"
@@ -1918,8 +1931,8 @@ for ms_prod_env in prod PROD " prod " prd staging stage preprod pre-prod product
   set +e
   ms_out=$(run_modes_check "$ms_prod_env"); ms_rc=$?
   set -e 2>/dev/null || true
-  if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
-    pass "'$ms_prod_env' is production-like: three reads"
+  if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 4 ]; then
+    pass "'$ms_prod_env' is production-like: four reads"
   else
     fail "'$ms_prod_env' should be production-like; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
   fi
@@ -1959,7 +1972,7 @@ ms_out=$(run_modes_check customer-a ENVIRONMENT_CLASS=production); ms_rc=$?
 set -e 2>/dev/null || true
 # run_modes_check unsets ENVIRONMENT_CLASS before applying the extra vars, so
 # the override reaches the function.
-if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 3 ]; then
+if [ "$(grep -c . "$TMP_DIR/aws-call-log")" -eq 4 ]; then
   pass "ENVIRONMENT_CLASS=production makes a neutral name production-like"
 else
   fail "override to production ignored; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
@@ -2017,8 +2030,8 @@ export FAKE_MS_VALUES="$MS_ENFORCE=shadow"
 set +e
 ms_out=$(run_modes_check prod AWS_PROFILE=citadel-test); ms_rc=$?
 set -e 2>/dev/null || true
-if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 3 ] && [ "$(grep -c -- "--region us-east-1" "$TMP_DIR/aws-call-log")" -eq 3 ]; then
-  pass "profile and region used for all three reads"
+if [ "$(grep -c -- "--profile citadel-test" "$TMP_DIR/aws-call-log")" -eq 4 ] && [ "$(grep -c -- "--region us-east-1" "$TMP_DIR/aws-call-log")" -eq 4 ]; then
+  pass "profile and region used for all four reads"
 else
   fail "profile/region not carried; calls: $(cat "$TMP_DIR/aws-call-log" 2>/dev/null)"
 fi

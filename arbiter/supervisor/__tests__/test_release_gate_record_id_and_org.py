@@ -105,6 +105,8 @@ def _dispatch(mode, agents, orch, resolve_return=None, resolve_impl=None):
     )
     with patch.object(
         supervisor_mod, "load_governance_state", return_value=_state(mode)
+    ), patch.object(
+        supervisor_mod, "resolve_release_gate_mode", return_value=mode
     ), patch.object(supervisor_mod, "GovernanceEngine") as engine, patch.object(
         supervisor_mod, "write_finding"
     ), patch.object(

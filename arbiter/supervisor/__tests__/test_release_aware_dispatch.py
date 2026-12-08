@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -109,12 +110,28 @@ _AGENTS_CONFIG = {"agents": [{"name": "agent-a", "domain": "billing", "registryS
 _ORCH = {"orchestrationId": "orch-123", "orgId": "org-a"}
 
 
+@contextmanager
+def _shared_state_and_release_mode(mode):
+    """Patch the shared governance state and the release gate's own mode.
+
+    The release gate reads ``resolve_release_gate_mode`` (CIT-734), every other
+    gate reads ``state.enforcement_mode``. These tests drive the release gate,
+    so both carry ``mode``; ``test_release_gate_mode_dispatch.py`` pins the two
+    apart.
+    """
+    with patch.object(supervisor_mod, "load_governance_state",
+                      return_value=_make_state(mode)) as mock_load, \
+         patch.object(supervisor_mod, "resolve_release_gate_mode",
+                      return_value=mode):
+        yield mock_load
+
+
 def _common_patches(mode, finding, resolve_return):
     """Returns a context-manager-friendly tuple of patches shared by every
     test below: load_governance_state, GovernanceEngine.evaluate,
     write_finding, resolve_release, process_agent_call."""
     return (
-        patch.object(supervisor_mod, "load_governance_state", return_value=_make_state(mode)),
+        _shared_state_and_release_mode(mode),
         patch.object(supervisor_mod, "GovernanceEngine"),
         patch.object(supervisor_mod, "write_finding"),
         patch.object(supervisor_mod, "resolve_release", return_value=resolve_return),

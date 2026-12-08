@@ -39,6 +39,7 @@ const OPERATOR_OWNED_PREFIXES = [
   "/citadel/authz/live-membership/",
   "/citadel/governance/enforce/",
   "/citadel/governance/effective_at/",
+  "/citadel/governance/release-gate/",
 ];
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
