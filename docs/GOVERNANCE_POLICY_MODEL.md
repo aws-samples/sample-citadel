@@ -383,7 +383,7 @@ A parked call is reported to the parent in the subprocess result. The parent san
 
 Approving the request stores what was approved, in the same fenced write that flips the node back to pending:
 
-- `cache: call`: the call key (a hash of the tool name and the canonical arguments) under `nodeResults.<node>.toolApprovals`. Only that exact call resumes.
+- `cache: call`: the call key (a hash of the tool name and the canonical arguments) under `nodeResults.<node>.toolApprovals`. Only that exact call resumes, and only once per turn: the policy gate spends the key on the first matching call, and a second identical call parks again. When a policy gate is configured it is the only place an approved call key is spent.
 - `cache: execution`: also the tool's scope key under `toolApprovalsExecution` on the execution row (`arbiter/stepRunner/executor.py:2058-2080`, `arbiter/common/approval_requests.py:71-79`). Any later call to that tool in the execution resumes, with any arguments, in any node. The approval belongs to the tool, not to the policy: a different agent's call to the same tool under another `execution` policy also resumes.
 
 At the next dispatch the parent reads both maps with a strongly consistent read and passes the keys to the child (`arbiter/workerWrapper/index.py:2297-2349`). A call whose key is present is not parked again, and the finding says `policy_approved:...`. A tool scope key counts only for a call whose current policy has `cache: execution`. An approval never overrides a `deny`, and it does not apply in an eval run.
