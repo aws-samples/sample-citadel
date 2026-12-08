@@ -43,8 +43,10 @@
 #                                four are operator-supplied; SMOKE_TOOL_ID is
 #                                optional and defaults to smoke-echo-tool, the
 #                                id the seeder registers. Missing in dev/test:
-#                                the smoke is skipped with a warning. Missing
-#                                elsewhere: the run fails unless --no-verify.
+#                                the smoke is skipped with a warning and
+#                                Citadel/Deploy SmokeSkipped=1 is published.
+#                                Missing elsewhere: the run fails unless
+#                                --no-verify.
 #                                SMOKE_TIMEOUT_SECONDS caps the smoke
 #                                (default 600).
 
@@ -1635,7 +1637,7 @@ PY
   return 1
 }
 
-# --- Smoke result metric (CIT-647) ---
+# --- Smoke result metrics (CIT-647, CIT-729) ---
 # Publishes one datapoint of Citadel/Deploy SmokeFailed (Count, dimension
 # Environment): 1 for a failed smoke, 0 for a passed one. The telemetry
 # stack's citadel-deploy-smoke-failed-<env> alarm reads it, so a failed probe
@@ -1675,11 +1677,52 @@ publish_smoke_result() {
   return 0
 }
 
+# CIT-729: one datapoint of Citadel/Deploy SmokeSkipped (Count, dimension
+# Environment): 1 when the smoke was skipped for missing configuration (dev and
+# test), 0 when the smoke ran. No alarm reads it; it lets an operator tell "no
+# failure" from "no smoke", because a skipped smoke publishes no SmokeFailed.
+# Same rules as publish_smoke_result: best effort (a failed publish warns and
+# returns 0, so the smoke result and the exit code never change) and no publish
+# in dry-run mode. It is kept as its own function, not a shared helper, because
+# backend/test/telemetry-stack-deploy-smoke-alarm.test.ts pins the literal
+# `--metric-name SmokeFailed` in publish_smoke_result.
+publish_smoke_skipped() {
+  local value="$1" put_err first_line
+  if [ "${DRY_RUN:-false}" = true ]; then
+    return 0
+  fi
+  put_err=$(mktemp "${TMPDIR:-/tmp}/deploy-smoke-metric.XXXXXX" 2>/dev/null) || put_err=""
+  if [ -z "$put_err" ]; then
+    warn "Could not publish the SmokeSkipped metric (no temp file); Citadel/Deploy will not show whether this run skipped the smoke"
+    return 0
+  fi
+  if aws cloudwatch put-metric-data \
+      --namespace Citadel/Deploy \
+      --metric-name SmokeSkipped \
+      --dimensions "Environment=$ENVIRONMENT" \
+      --value "$value" \
+      --unit Count \
+      --region "$CDK_DEFAULT_REGION" \
+      --cli-connect-timeout 10 --cli-read-timeout 20 \
+      ${AWS_PROFILE:+--profile "$AWS_PROFILE"} \
+      >/dev/null 2> "$put_err"; then
+    log "Published smoke skipped metric (Citadel/Deploy SmokeSkipped=$value, Environment=$ENVIRONMENT)"
+  else
+    first_line=$(head -n 1 "$put_err" 2>/dev/null || true)
+    warn "Could not publish the SmokeSkipped metric (needs cloudwatch:PutMetricData on namespace Citadel/Deploy): ${first_line:-no error output}. The smoke result and exit code are unchanged."
+  fi
+  rm -f "$put_err"
+  return 0
+}
+
 # Runs the post-deploy smoke (execute_deployed_smoke) and publishes its
-# result: 0 when it passed, 1 when it returned non-zero (a failed check, a
-# timeout, missing stack outputs, or fixtures not configured outside dev/test:
-# in each the stacks are deployed but not verified). A smoke that did not run
-# (skipped in dev/test) publishes nothing. Returns the smoke's own status.
+# result. SmokeFailed: 0 when it passed, 1 when it returned non-zero (a failed
+# check, a timeout, missing stack outputs, or fixtures not configured outside
+# dev/test: in each the stacks are deployed but not verified); a smoke skipped
+# in dev/test publishes no SmokeFailed. SmokeSkipped (CIT-729): 1 when the
+# smoke was skipped, 0 when it passed or failed; fixtures not configured
+# outside dev/test publish none (the run is refused, not skipped). Returns the
+# smoke's own status.
 run_post_deploy_smoke() {
   local smoke_rc=0
   execute_deployed_smoke || smoke_rc=$?
@@ -1688,6 +1731,10 @@ run_post_deploy_smoke() {
   elif [ "$SMOKE_STATUS" = "passed" ]; then
     publish_smoke_result 0
   fi
+  case "$SMOKE_STATUS" in
+    skipped)       publish_smoke_skipped 1 ;;
+    passed|failed) publish_smoke_skipped 0 ;;
+  esac
   return $smoke_rc
 }
 

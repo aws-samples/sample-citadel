@@ -2456,22 +2456,24 @@ unset FAKE_SMOKE_OUTPUTS
 # One datapoint of Citadel/Deploy SmokeFailed (dimension Environment) after
 # every smoke that ran: 1 failed, 0 passed. The publish is best effort. The
 # telemetry stack's citadel-deploy-smoke-failed-<env> alarm reads it.
-put_metric_calls() { local n; n=$(grep -c "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null || true); echo "${n:-0}"; }
-put_metric_line() { grep "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null | head -1 || true; }
+# Optional argument: a metric name (SmokeFailed or SmokeSkipped) to count or show
+# only that metric's calls. No argument: every put-metric-data call.
+put_metric_calls() { local n; n=$(grep "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null | grep -c -- "--metric-name ${1:-}" || true); echo "${n:-0}"; }
+put_metric_line() { grep "^aws cloudwatch put-metric-data" "$FAKE_AWS_LOG" 2>/dev/null | grep -- "--metric-name ${1:-}" | head -1 || true; }
 
 section "smoke metric: a failed smoke publishes SmokeFailed=1 with the Environment dimension"
 make_smoke_fakes
 export FAKE_NPM_RC=1
 run_smoke_case staging
-pm_line=$(put_metric_line)
-if [ "$(put_metric_calls)" = "1" ] \
+pm_line=$(put_metric_line SmokeFailed)
+if [ "$(put_metric_calls SmokeFailed)" = "1" ] \
   && echo "$pm_line" | grep -q -- "--namespace Citadel/Deploy " \
   && echo "$pm_line" | grep -q -- "--metric-name SmokeFailed " \
   && echo "$pm_line" | grep -q -- "--dimensions Environment=staging " \
   && echo "$pm_line" | grep -q -- "--value 1 "; then
   pass "one datapoint: Citadel/Deploy SmokeFailed, Environment=staging, value 1"
 else
-  fail "expected one put-metric-data with value 1; calls=$(put_metric_calls) line=$pm_line"
+  fail "expected one put-metric-data with value 1; calls=$(put_metric_calls SmokeFailed) line=$pm_line"
 fi
 if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ]; then
   pass "the failed smoke still returns 1 with status failed"
@@ -2484,14 +2486,14 @@ section "smoke metric: a passed smoke publishes SmokeFailed=0"
 make_smoke_fakes
 export FAKE_NPM_RC=0
 run_smoke_case staging
-pm_line=$(put_metric_line)
-if [ "$(put_metric_calls)" = "1" ] \
+pm_line=$(put_metric_line SmokeFailed)
+if [ "$(put_metric_calls SmokeFailed)" = "1" ] \
   && echo "$pm_line" | grep -q -- "--metric-name SmokeFailed " \
   && echo "$pm_line" | grep -q -- "--dimensions Environment=staging " \
   && echo "$pm_line" | grep -q -- "--value 0 "; then
   pass "one datapoint: SmokeFailed value 0"
 else
-  fail "expected one put-metric-data with value 0; calls=$(put_metric_calls) line=$pm_line"
+  fail "expected one put-metric-data with value 0; calls=$(put_metric_calls SmokeFailed) line=$pm_line"
 fi
 if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ]; then
   pass "the passed smoke still returns 0 with status passed"
@@ -2572,21 +2574,133 @@ else
   fail "expected rc=1 and value 1 for prod; rc=$smoke_rc line=$pm_line"
 fi
 
-section "smoke metric: a skipped smoke (dev, fixtures missing) publishes nothing"
+section "smoke metric: a skipped smoke (dev, fixtures missing) publishes SmokeSkipped=1 and no SmokeFailed"
+make_smoke_fakes
+run_skipped_case() {
+  local env_name="$1"
+  set +e
+  smoke_out=$(
+    cd "$SMOKE_DIR" || exit 1
+    export ENVIRONMENT="$env_name" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+    export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+    PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
+    rc=$?
+    echo "SMOKE_STATUS_RESULT=$SMOKE_STATUS"
+    exit $rc
+  )
+  smoke_rc=$?
+  set -e 2>/dev/null || true
+  smoke_status=$(echo "$smoke_out" | sed -n 's/^SMOKE_STATUS_RESULT=//p')
+  smoke_plain=$(echo "$smoke_out" | strip_ansi)
+}
+run_skipped_case dev
+pm_line=$(put_metric_line SmokeSkipped)
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "skipped" ] && [ "$(put_metric_calls)" = "1" ] \
+  && [ "$(put_metric_calls SmokeSkipped)" = "1" ] \
+  && echo "$pm_line" | grep -q -- "--namespace Citadel/Deploy " \
+  && echo "$pm_line" | grep -q -- "--dimensions Environment=dev " \
+  && echo "$pm_line" | grep -q -- "--value 1 " \
+  && echo "$pm_line" | grep -q -- "--unit Count "; then
+  pass "dev skip: one datapoint Citadel/Deploy SmokeSkipped=1, Environment=dev, and no SmokeFailed"
+else
+  fail "expected rc=0 skipped and one SmokeSkipped=1; rc=$smoke_rc status=$smoke_status calls=$(put_metric_calls) line=$pm_line"
+fi
+make_smoke_fakes
+run_skipped_case test
+pm_line=$(put_metric_line SmokeSkipped)
+if [ $smoke_rc -eq 0 ] && echo "$pm_line" | grep -q -- "--dimensions Environment=test " && echo "$pm_line" | grep -q -- "--value 1 "; then
+  pass "test skip: SmokeSkipped=1, Environment=test"
+else
+  fail "expected SmokeSkipped=1 for test; rc=$smoke_rc line=$pm_line"
+fi
+
+section "smoke metric: a smoke that ran publishes SmokeSkipped=0 after SmokeFailed"
+make_smoke_fakes
+export FAKE_NPM_RC=0
+run_smoke_case staging
+pm_line=$(put_metric_line SmokeSkipped)
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ] \
+  && [ "$(put_metric_calls SmokeSkipped)" = "1" ] \
+  && echo "$pm_line" | grep -q -- "--namespace Citadel/Deploy " \
+  && echo "$pm_line" | grep -q -- "--dimensions Environment=staging " \
+  && echo "$pm_line" | grep -q -- "--value 0 " \
+  && echo "$pm_line" | grep -q -- "--unit Count "; then
+  pass "passed smoke: SmokeSkipped=0, Environment=staging"
+else
+  fail "expected one SmokeSkipped=0; rc=$smoke_rc status=$smoke_status line=$pm_line"
+fi
+make_smoke_fakes
+export FAKE_NPM_RC=1
+run_smoke_case staging
+pm_line=$(put_metric_line SmokeSkipped)
+if [ $smoke_rc -eq 1 ] && [ "$smoke_status" = "failed" ] && [ "$(put_metric_calls SmokeSkipped)" = "1" ] \
+  && echo "$pm_line" | grep -q -- "--value 0 " \
+  && [ "$(put_metric_calls SmokeFailed)" = "1" ]; then
+  pass "failed smoke: SmokeSkipped=0 beside SmokeFailed=1"
+else
+  fail "expected SmokeSkipped=0 and one SmokeFailed on a failed smoke; rc=$smoke_rc line=$pm_line"
+fi
+export FAKE_NPM_RC=0
 make_smoke_fakes
 set +e
 smoke_out=$(
   cd "$SMOKE_DIR" || exit 1
-  export ENVIRONMENT="dev" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
-  export SMOKE_USERNAME="u" SMOKE_PASSWORD="p" SMOKE_PROJECT_ID="" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
+  export ENVIRONMENT="prod" CDK_DEFAULT_REGION="us-east-1" CDK_DEFAULT_ACCOUNT="123456789012"
+  export SMOKE_USERNAME="" SMOKE_PASSWORD="" SMOKE_PROJECT_ID="p" SMOKE_ECHO_WORKFLOW_ID="w" SMOKE_TOOL_ID="t"
   PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" run_post_deploy_smoke 2>&1
 )
 smoke_rc=$?
 set -e 2>/dev/null || true
-if [ $smoke_rc -eq 0 ] && [ "$(put_metric_calls)" = "0" ]; then
-  pass "no smoke ran, so no datapoint"
+if [ $smoke_rc -eq 1 ] && [ "$(put_metric_calls SmokeSkipped)" = "0" ] && [ "$(put_metric_calls SmokeFailed)" = "1" ]; then
+  pass "not_configured outside dev and test: SmokeFailed=1 only, no SmokeSkipped (refused, not skipped)"
 else
-  fail "expected rc=0 and no put-metric-data; rc=$smoke_rc calls=$(put_metric_calls)"
+  fail "expected only SmokeFailed for prod not_configured; rc=$smoke_rc calls=$(put_metric_calls)"
+fi
+
+section "smoke metric: a failed SmokeSkipped publish warns and changes nothing"
+make_smoke_fakes
+export FAKE_PUT_METRIC_RC=254
+run_skipped_case dev
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "skipped" ] \
+  && echo "$smoke_plain" | grep -q "Could not publish" && echo "$smoke_plain" | grep -q "AccessDenied" \
+  && echo "$smoke_plain" | grep -q "SmokeSkipped"; then
+  pass "skipped smoke + failed publish: rc=0, status skipped, warning names SmokeSkipped"
+else
+  fail "expected rc=0 status=skipped with a SmokeSkipped warning; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+make_smoke_fakes
+export FAKE_PUT_METRIC_RC=127
+run_skipped_case dev
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "skipped" ]; then
+  pass "skipped smoke + publish exit 127: rc=0, status skipped"
+else
+  fail "expected rc=0 status=skipped; rc=$smoke_rc status=$smoke_status"
+fi
+make_smoke_fakes
+export FAKE_NPM_RC=0 FAKE_PUT_METRIC_RC=254
+run_smoke_case staging
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "passed" ] && echo "$smoke_plain" | grep -q "SmokeSkipped"; then
+  pass "passed smoke + failed SmokeSkipped publish: rc=0, status passed, warning names SmokeSkipped"
+else
+  fail "expected rc=0 status=passed with a SmokeSkipped warning; rc=$smoke_rc status=$smoke_status out=$smoke_plain"
+fi
+unset FAKE_PUT_METRIC_RC
+
+section "smoke metric: --dry-run publishes no SmokeSkipped either"
+make_smoke_fakes
+DRY_RUN=true run_skipped_case dev
+if [ $smoke_rc -eq 0 ] && [ "$smoke_status" = "skipped" ] && [ "$(put_metric_calls)" = "0" ]; then
+  pass "DRY_RUN=true with a skipped smoke: no put-metric-data call"
+else
+  fail "dry run published for a skipped smoke: rc=$smoke_rc calls=$(put_metric_calls) line=$(put_metric_line SmokeSkipped)"
+fi
+make_smoke_fakes
+export FAKE_NPM_RC=0
+DRY_RUN=true run_smoke_case staging
+if [ "$(put_metric_calls)" = "0" ]; then
+  pass "DRY_RUN=true with a passed smoke: no put-metric-data call"
+else
+  fail "dry run published for a passed smoke: $(put_metric_line SmokeSkipped)"
 fi
 
 section "smoke metric: --dry-run publishes nothing"
@@ -2613,8 +2727,8 @@ fi
 export FAKE_NPM_RC=0
 
 section "smoke metric: --no-verify and non-backend modes publish nothing (smoke never runs)"
-if sed -n '/^if \[ "\$DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]; then$/,/^write_manifest$/p' "$DEPLOY_SH" | grep -q 'publish_smoke_result'; then
-  fail "main flow calls publish_smoke_result directly; it must only run inside run_post_deploy_smoke"
+if sed -n '/^if \[ "\$DEPLOY_MODE" = "all" \] || \[ "\$DEPLOY_MODE" = "backend" \]; then$/,/^write_manifest$/p' "$DEPLOY_SH" | grep -Eq 'publish_smoke_(result|skipped)'; then
+  fail "main flow calls publish_smoke_result or publish_smoke_skipped directly; they must only run inside run_post_deploy_smoke"
 else
   pass "publishing happens only inside run_post_deploy_smoke, which --no-verify and frontend/stack modes never reach"
 fi
