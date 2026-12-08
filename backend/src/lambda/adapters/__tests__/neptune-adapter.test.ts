@@ -92,6 +92,15 @@ describe("NeptuneAdapter", () => {
       );
     });
 
+    it("creates the cluster with storage encryption and the managed key", async () => {
+      mockSend.mockResolvedValueOnce({ DBCluster: {} });
+      await adapter.provision(config, MOCK_SCOPED_CREDENTIALS);
+      const input = (CreateDBClusterCommand as unknown as jest.Mock).mock
+        .calls[0][0];
+      expect(input.StorageEncrypted).toBe(true);
+      expect(input.KmsKeyId).toBeUndefined();
+    });
+
     it("handles DBClusterAlreadyExistsFault as idempotent success", async () => {
       const sdkError = new Error("Already exists");
       sdkError.name = "DBClusterAlreadyExistsFault";

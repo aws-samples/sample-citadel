@@ -259,6 +259,10 @@ export class RdsAdapter implements ConnectorAdapter {
           Engine: engineName,
           DBInstanceClass: instanceClass,
           AllocatedStorage: allocatedStorage,
+          // Encrypt storage, backups and snapshots. KmsKeyId stays unset so
+          // RDS uses the account's aws/rds managed key. The rds:CreateDBInstance
+          // grant also requires rds:StorageEncrypted (backend-stack.ts).
+          StorageEncrypted: true,
           MasterUsername: masterUsername,
           MasterUserPassword: masterPassword,
           Tags: [
