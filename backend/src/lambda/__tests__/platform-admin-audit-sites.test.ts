@@ -5,7 +5,7 @@
  *   read, resolver-local    agent-resolver getAgentStatus
  *   write, resolver-local   agent-resolver updateAgentStatus
  *   list                    project-resolver listProjects
- *   helper, read and write  utils/auth-event assertRowOrg
+ *   helper, read and write  utils/row-org-access assertRowOrg
  *   project helper          utils/project-access assertProjectAccess
  *   HTTP API                lambda/utils/cost-http-shared resolveScopedOrg
  *   subscription connect    chatter-subscription-authorizer
@@ -39,6 +39,11 @@ jest.mock("../../utils/appsync", () => ({
 jest.mock("../../utils/write-gate", () => ({
   assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
 }));
+// A write through assertRowOrg is staged by the role-gate mode (CIT-657 PR 4):
+// shadow lets the cross-organisation write through so the audit is what is tested.
+jest.mock("../../utils/role-gate-mode", () => ({
+  getRoleGateMode: jest.fn().mockResolvedValue("shadow"),
+}));
 jest.mock("../../utils/live-authz-core", () => ({
   checkLiveAuthority: jest.fn().mockResolvedValue({ allowed: true }),
 }));
@@ -46,7 +51,7 @@ jest.mock("../../utils/live-authz-core", () => ({
 import { handler as agentResolver } from "../agent-resolver";
 import { handler as projectResolver } from "../project-resolver";
 import { handler as chatterAuthorizer } from "../chatter-subscription-authorizer";
-import { assertRowOrg } from "../../utils/auth-event";
+import { assertRowOrg } from "../../utils/row-org-access";
 import { assertProjectAccess } from "../../utils/project-access";
 import { resolveScopedOrg } from "../utils/cost-http-shared";
 
@@ -232,40 +237,40 @@ describe("list: project-resolver listProjects", () => {
   });
 });
 
-describe("helper, read and write: auth-event assertRowOrg", () => {
+describe("helper, read and write: row-org-access assertRowOrg", () => {
   const row = { orgId: "org-b" };
 
   test("the caller's access decides the metric's Access", async () => {
     await assertRowOrg(row, appsync("x", {}, adminA), "read");
-    await assertRowOrg(row, appsync("x", {}, adminA));
+    await assertRowOrg(row, appsync("x", {}, adminA), "write");
     expect(metrics()).toEqual([
       expect.objectContaining({
-        Site: "auth-event#assertRowOrg",
+        Site: "row-org-access#assertRowOrg",
         Access: "read",
       }),
       expect.objectContaining({
-        Site: "auth-event#assertRowOrg",
+        Site: "row-org-access#assertRowOrg",
         Access: "write",
       }),
     ]);
   });
 
   test("an own-organisation admin emits nothing", async () => {
-    await assertRowOrg({ orgId: "org-a" }, appsync("x", {}, adminA));
+    await assertRowOrg({ orgId: "org-a" }, appsync("x", {}, adminA), "write");
     expect(metrics()).toHaveLength(0);
   });
 
   test("a non-admin of another organisation is refused and emits nothing", async () => {
-    await expect(assertRowOrg(row, appsync("x", {}, memberA))).rejects.toThrow(
-      "Access denied",
-    );
+    await expect(
+      assertRowOrg(row, appsync("x", {}, memberA), "write"),
+    ).rejects.toThrow("Access denied");
     expect(metrics()).toHaveLength(0);
   });
 
   test("a failure to emit does not fail the call", async () => {
     failAuditEmission();
     await expect(
-      assertRowOrg(row, appsync("x", {}, adminA)),
+      assertRowOrg(row, appsync("x", {}, adminA), "write"),
     ).resolves.toBeUndefined();
   });
 });

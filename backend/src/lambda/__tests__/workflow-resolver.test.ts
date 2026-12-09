@@ -38,6 +38,14 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 import { LedgerWriteError } from "../../utils/governance-ledger-writer";
 
 // Governance-ledger audit row (scope 'workflow-publish-approval'): mocked so
@@ -133,6 +141,7 @@ describe("workflow-resolver", () => {
   });
 
   beforeEach(() => {
+    mockRoleGateMode.mockResolvedValue("shadow");
     ddbMock.reset();
     ebMock.reset();
     cognitoMock.reset();
@@ -1801,7 +1810,7 @@ describe("workflow-resolver", () => {
 
     // Finding b7ef1a41: importBlueprint's inline org compare had no admin
     // bypass. Converted to the shared assertRowOrg gate.
-    test("admin caller may import a blueprint into an app belonging to a different org", async () => {
+    test("admin caller may import a blueprint into an app belonging to a different org while the role gate is shadow", async () => {
       ddbMock
         .on(GetCommand)
         .resolvesOnce({
@@ -1843,6 +1852,56 @@ describe("workflow-resolver", () => {
       const result = await invoke(adminEvent);
       expect(result.appId).toBe("app-1");
       expect(result.orgId).toBe("org-other");
+    });
+
+    test("strict refuses an admin importing a blueprint into another org's app: no write (CIT-657 PR 4)", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      ddbMock
+        .on(GetCommand)
+        .resolvesOnce({
+          Item: {
+            workflowId: "bp-1",
+            orgId: "org-1",
+            name: "Blueprint",
+            status: "PUBLISHED",
+            isBlueprint: "true",
+            definition: blueprintDef,
+            version: 2,
+          },
+        })
+        .resolvesOnce({
+          Item: {
+            appId: "app-1",
+            orgId: "org-other",
+            name: "Other App",
+            workflowIds: [],
+            version: 1,
+          },
+        })
+        .resolves({
+          Item: { workflowIds: [], orgId: "org-1", status: "DRAFT" },
+        });
+      ddbMock.on(PutCommand).resolves({});
+      ddbMock.on(UpdateCommand).resolves({});
+
+      const adminEvent = {
+        info: { fieldName: "importBlueprint" },
+        arguments: { blueprintId: "bp-1", appId: "app-1" },
+        identity: {
+          sub: "admin-1",
+          "custom:organization": "org-admin",
+          claims: {
+            sub: "admin-1",
+            "custom:organization": "org-admin",
+            "cognito:groups": ["admin"],
+          },
+        },
+      } as unknown as HandlerEvent;
+
+      await expect(invoke(adminEvent)).rejects.toThrow("Access denied");
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+      expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
     });
 
     test("org-less (unresolvable) caller is denied", async () => {
@@ -2524,7 +2583,7 @@ describe("workflow-resolver", () => {
       expect(result.status).toBe("DRAFT");
     });
 
-    test("admin can import a foreign-org blueprint (admin bypass)", async () => {
+    test("admin can import a foreign-org blueprint into a foreign-org app while the role gate is shadow", async () => {
       ddbMock
         .on(GetCommand)
         .resolvesOnce({

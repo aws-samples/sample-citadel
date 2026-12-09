@@ -54,6 +54,14 @@ jest.mock("../../services/registry-service", () => ({
   RegistryThrottledError: class RegistryThrottledError extends Error {},
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 const mockRecordDeleteAudit = jest.fn();
 jest.mock("../../utils/governance-ledger-writer", () => ({
   ...jest.requireActual("../../utils/governance-ledger-writer"),
@@ -116,6 +124,7 @@ describe("deleteAgentConfigRegistry hardening", () => {
     };
     _resetRegistryService();
     jest.clearAllMocks();
+    mockRoleGateMode.mockResolvedValue("shadow");
     dynamoMock.reset();
     dynamoMock.on(DeleteCommand).resolves({});
     mockGetResource.mockResolvedValue(agentRecord());
@@ -158,6 +167,17 @@ describe("deleteAgentConfigRegistry hardening", () => {
           actor: { sub: "user-admin", role: "admin" },
         }),
       );
+    });
+
+    test("strict refuses an admin deleting another org's agent: no audit row, no delete (CIT-657 PR 4)", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockGetResource.mockResolvedValue(agentRecord({}, "org-b"));
+
+      const result = await deleteAgentConfigRegistry("agent-1", adminEvent);
+
+      expect(result.success).toBe(false);
+      expect(mockRecordDeleteAudit).not.toHaveBeenCalled();
+      expect(mockDeleteResource).not.toHaveBeenCalled();
     });
 
     test("falls back to the caller's org when the record has none", async () => {
@@ -372,6 +392,7 @@ describe("legacy deleteAgentConfig gate (REGISTRY_ENABLED off)", () => {
     };
     _resetRegistryService();
     jest.clearAllMocks();
+    mockRoleGateMode.mockResolvedValue("shadow");
     dynamoMock.reset();
     dynamoMock.on(QueryCommand).resolves({ Items: [] });
     dynamoMock.on(DeleteCommand).resolves({});
@@ -391,10 +412,19 @@ describe("legacy deleteAgentConfig gate (REGISTRY_ENABLED off)", () => {
     expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
   });
 
-  test("an admin in another org deletes it", async () => {
+  test("an admin in another org deletes it while the role gate is shadow", async () => {
     const result = await handler(makeEvent(adminEvent.identity));
 
     expect(result.success).toBe(true);
+  });
+
+  test("strict refuses an admin in another org and nothing is deleted (CIT-657 PR 4)", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+
+    const result = await handler(makeEvent(adminEvent.identity));
+
+    expect(result.success).toBe(false);
+    expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
   });
 
   test("a caller from another org is refused and nothing is deleted", async () => {

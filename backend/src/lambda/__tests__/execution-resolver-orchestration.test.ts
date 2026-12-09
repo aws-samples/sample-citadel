@@ -36,6 +36,14 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 process.env.EXECUTIONS_TABLE = "citadel-executions-test";
 process.env.WORKFLOWS_TABLE = "citadel-workflows-test";
 process.env.ORCHESTRATION_TABLE = "citadel-agent-orchestration-test";
@@ -124,6 +132,7 @@ function resumeEvents() {
 
 describe("execution-resolver: supervisor orchestration approvals (CIT-032)", () => {
   beforeEach(() => {
+    mockRoleGateMode.mockResolvedValue("shadow");
     ddbMock.reset();
     ebMock.reset();
     cwMock.reset();
@@ -238,7 +247,7 @@ describe("execution-resolver: supervisor orchestration approvals (CIT-032)", () 
       expect(resumeEvents()).toEqual([]);
     });
 
-    test("an admin of another org may decide, and the event names the row's org", async () => {
+    test("an admin of another org may decide while the role gate is shadow, and the event names the row's org", async () => {
       cognitoMock.on(AdminGetUserCommand).resolves({
         UserAttributes: [
           { Name: "sub", Value: "admin-1" },
@@ -255,6 +264,26 @@ describe("execution-resolver: supervisor orchestration approvals (CIT-032)", () 
       const detail = JSON.parse(resumeEvents()[0].Detail!);
       expect(detail.orgId).toBe("org-1");
       expect(detail.approval_decision.org_id).toBe("org-1");
+    });
+
+    test("strict refuses an admin of another org: no resume event (CIT-657 PR 4)", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      cognitoMock.on(AdminGetUserCommand).resolves({
+        UserAttributes: [
+          { Name: "sub", Value: "admin-1" },
+          { Name: "custom:organization", Value: "org-admin" },
+        ],
+      });
+      await expect(
+        invoke(
+          makeEvent(
+            "approveExecution",
+            { executionId: "orch-1", nodeId: SENTINEL },
+            { groups: ["admin"], org: "org-admin", sub: "admin-1" },
+          ),
+        ),
+      ).rejects.toThrow("Access denied");
+      expect(resumeEvents()).toEqual([]);
     });
 
     test("an unknown orchestration is not found", async () => {

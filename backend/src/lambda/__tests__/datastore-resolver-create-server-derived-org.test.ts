@@ -103,6 +103,9 @@ jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("test-uuid") }));
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn(),
   isAdminFromEvent: jest.fn(),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
   assertRowOrg: jest.fn(),
 }));
 

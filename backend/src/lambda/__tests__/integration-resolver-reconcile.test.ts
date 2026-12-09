@@ -65,6 +65,14 @@ jest.mock("@aws-sdk/client-ssm", () => ({
     .mockImplementation((input) => ({ _type: "DeleteParameter", input })),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 const mockEventBridgeSend = jest.fn();
 jest.mock("@aws-sdk/client-eventbridge", () => ({
   EventBridgeClient: jest
@@ -208,6 +216,7 @@ const awsCalls = () =>
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockRoleGateMode.mockResolvedValue("shadow");
   process.env.GATEWAY_ID_PARAM = "/citadel/gateway-id-test";
   delete process.env.AGENTCORE_GATEWAY_ID;
   currentRow = { ...MCP_ROW, config: { ...MCP_ROW.config } };
@@ -414,10 +423,20 @@ describe("reconcileIntegration authorization", () => {
     await expect(handler(reconcile("int-2", ARCHITECT))).resolves.toBeDefined();
   });
 
-  test("allows an admin from another organisation", async () => {
+  test("allows an admin from another organisation while the role gate is shadow", async () => {
     await expect(
       handler(reconcile("int-2", ADMIN_OTHER_ORG)),
     ).resolves.toBeDefined();
+  });
+
+  test("refuses an admin from another organisation under strict, before any write (CIT-657 PR 4)", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    await expect(handler(reconcile("int-2", ADMIN_OTHER_ORG))).rejects.toThrow(
+      /Access denied/,
+    );
+    expect(putCalls()).toHaveLength(0);
+    expect(provisionCredentialProvider).not.toHaveBeenCalled();
+    expect(updateGatewayTarget).not.toHaveBeenCalled();
   });
 });
 

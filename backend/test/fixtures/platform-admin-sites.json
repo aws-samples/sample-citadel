@@ -9,9 +9,9 @@
       "count": 1,
       "group": "c",
       "access": "write",
-      "decision": "confine-pr4",
+      "decision": "confined",
       "planSite": 1,
-      "note": "closes through the write path of assertRowOrg"
+      "note": "closes through the write path of assertRowOrg (confined in PR 4)"
     },
     {
       "file": "backend/src/lambda/agent-config-resolver.ts",
@@ -20,9 +20,9 @@
       "count": 1,
       "group": "c",
       "access": "write",
-      "decision": "confine-pr4",
+      "decision": "confined",
       "planSite": 4,
-      "note": "closes through the write path of assertRowOrg"
+      "note": "closes through the write path of assertRowOrg (confined in PR 4)"
     },
     {
       "file": "backend/src/lambda/agent-config-resolver.ts",
@@ -82,9 +82,9 @@
       "count": 1,
       "group": "c",
       "access": "write",
-      "decision": "confine-pr4",
+      "decision": "confined",
       "planSite": 5,
-      "note": "closes through the write path of assertRowOrg"
+      "note": "closes through the write path of assertRowOrg (confined in PR 4)"
     },
     {
       "file": "backend/src/lambda/agent-config-resolver.ts",
@@ -829,9 +829,9 @@
       "count": 1,
       "group": "c",
       "access": "write",
-      "decision": "confine-pr4",
+      "decision": "confined",
       "planSite": 31,
-      "note": "the target-app check closes through the write path of assertRowOrg; importing a PUBLISHED blueprint of another organisation stays a read"
+      "note": "the target-app check closes through the write path of assertRowOrg; importing a PUBLISHED blueprint of another organisation stays a read (confined in PR 4)"
     },
     {
       "file": "backend/src/lambda/workflow-resolver.ts",
@@ -852,17 +852,6 @@
       "access": "read",
       "decision": "keep-and-audit",
       "planSite": 29
-    },
-    {
-      "file": "backend/src/utils/auth-event.ts",
-      "function": "assertRowOrg",
-      "marker": "isAdminFromEvent",
-      "count": 1,
-      "group": "c",
-      "access": "read+write",
-      "decision": "confine-pr4",
-      "planSite": 32,
-      "note": "gets a required access argument; write callers are confined, read callers keep and audit"
     },
     {
       "file": "backend/src/utils/auth-event.ts",
@@ -945,6 +934,17 @@
       "access": "read",
       "decision": "keep-and-audit",
       "planSite": 37
+    },
+    {
+      "file": "backend/src/utils/row-org-access.ts",
+      "function": "assertRowOrg",
+      "marker": "isAdminFromEvent",
+      "count": 1,
+      "group": "c",
+      "access": "read+write",
+      "decision": "confined",
+      "planSite": 32,
+      "note": "a required access argument; a platform-admin write on another organisation's row is refused under strict and recorded as would-block under shadow and permissive, a read passes and is audited (PR 4)"
     },
     {
       "file": "backend/src/utils/write-gate.ts",

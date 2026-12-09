@@ -20,11 +20,8 @@ import { AuthenticationMethod, type ConnectorAdapter } from "../adapters/base";
 import { PolicyManager, type ScopedCredentials } from "../utils/policy-manager";
 import type { RoleTagInput } from "../utils/policy-manager";
 import { getDataStoreOperations } from "../utils/operations-registry";
-import {
-  extractOrgFromEvent,
-  isAdminFromEvent,
-  assertRowOrg,
-} from "../utils/auth-event";
+import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   ConflictError,
@@ -1409,7 +1406,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
   // Org scoping (finding ca76d041): reconcile BEFORE the optimistic-lock
   // check or any write — a cross-org caller must never learn version info
   // via a ConflictError side channel either.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   // Optimistic locking
   if (existing.version !== input.version) {
@@ -1551,7 +1548,7 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
   // worst-case operation (it deprovisions infrastructure, force-deletes the
   // secret, and deletes the citadel-ds IAM role), so the gate must run before
   // any of that, not just before the final DynamoDB delete.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =
@@ -1692,7 +1689,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
 
     // Org scoping (finding ca76d041): reconcile BEFORE assuming any scoped
     // role, retrieving credentials, or calling adapter.connect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1865,7 +1862,7 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
     const existing = await getDataStore(dataStoreId);
 
     // Org scoping (finding ca76d041): reconcile BEFORE adapter.disconnect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1941,7 +1938,7 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE retrieving credentials
   // from Secrets Manager or calling adapter.testConnection.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =

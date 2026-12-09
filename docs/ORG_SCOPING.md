@@ -107,8 +107,8 @@ The model is now:
   claim". Any pre-existing suppress list is merged, never replaced.
 - **Readers see the claim or nothing.** `extractOrgFromEvent` returns the
   `custom:organization` claim, or `null`. Every row-access gate in
-  `auth-event.ts` (`assertRowOrg`, `canCallerSeeRow`,
-  `resolveScopedOrgFromEvent`) treats `null` as "deny". A token minted while a
+  `auth-event.ts` (`canCallerSeeRow`, `resolveScopedOrgFromEvent`) and
+  `row-org-access.ts` (`assertRowOrg`) treats `null` as "deny". A token minted while a
   user has no membership row therefore cannot reach any org-scoped data.
 - **Deleting an organisation sweeps its rows.** `deleteOrganization`
   (`organization-resolver.ts`) queries `orgName-index` and batch-deletes the
