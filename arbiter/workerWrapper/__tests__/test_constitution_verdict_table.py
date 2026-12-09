@@ -572,7 +572,8 @@ def _prepared(tmp_path, state=None, *, declared=('echo',)):
 
 def _read_file(path):
     import pickle
-    return pickle.loads(open(path, 'rb').read())
+    with open(path, 'rb') as fh:
+        return pickle.loads(fh.read())
 
 
 class TestTableInTheFile:
@@ -716,7 +717,9 @@ def _enforcing(monkeypatch, tmp_path, path, *, mode='strict', outbox=True, diges
 
 
 def _outbox_lines(path):
-    return [json.loads(line) for line in open(path).read().splitlines() if line.strip()]
+    with open(path) as fh:
+        text = fh.read()
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
 class TestChildDecidesFromTheTable:
@@ -1199,7 +1202,8 @@ class TestModeWiring:
         assert CONSTITUTION_MODE_ENV not in env
 
     def test_the_parent_hands_the_mode_to_the_node_dispatch(self):
-        source = open(os.path.join(_WORKER_DIR, 'index.py')).read()
+        with open(os.path.join(_WORKER_DIR, 'index.py')) as fh:
+            source = fh.read()
 
         assert 'constitution_mode=_governance_constitution_mode(' in source
 
