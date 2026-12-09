@@ -11,6 +11,11 @@ import { appApiService } from '../../services/appApiService';
 
 // ---- Mock UI components ----
 
+// The page reads the caller to disable key actions on another organisation's app.
+jest.mock('@/contexts/OrganizationContext', () => ({
+  useOrganization: () => ({ isAdmin: false, currentUser: { role: 'developer' } }),
+}));
+
 jest.mock('@/components/ui/badge', () => ({
   Badge: ({ children, className }: any) =>
     React.createElement('span', { className, 'data-testid': 'badge' }, children),

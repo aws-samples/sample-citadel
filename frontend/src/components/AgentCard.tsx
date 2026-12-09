@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Pause, Play, Settings, Bot, AlertTriangle, Trash2 } from 'lucide-react';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
@@ -16,6 +16,8 @@ import {
 import { AgentConfig } from '../services/agentConfigService';
 import { registryStatusLabel } from './registry-status-label';
 import { mayDeprecateAgent, mayEditAgent } from './agent-write-access';
+import { ReadOnlyNote } from './ReadOnlyNote';
+import { readOnlyControlProps } from '../utils/otherOrgReadOnly';
 
 interface AgentCardProps {
   agent: AgentConfig;
@@ -30,6 +32,12 @@ interface AgentCardProps {
   /** Deletes the record. The Delete action is not rendered without it. */
   onDelete?: (agent: AgentConfig) => void;
   userRole?: string;
+  /**
+   * Set when the record may not be changed by this caller (a platform admin
+   * looking at another organisation's agent). Every write is disabled and the
+   * text is shown. The page decides; see useOtherOrgReadOnly.
+   */
+  readOnlyReason?: string | null;
 }
 
 /**
@@ -47,7 +55,9 @@ function isRegistryBacked(agent: AgentConfig): boolean {
   return agent.registryStatus !== undefined && agent.registryStatus !== null;
 }
 
-export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDelete, userRole }: AgentCardProps) {
+export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDelete, userRole, readOnlyReason }: AgentCardProps) {
+  const noteId = useId();
+  const lock = readOnlyControlProps(readOnlyReason, noteId);
   const [showDeprecateConfirm, setShowDeprecateConfirm] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
@@ -207,6 +217,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
                 variant="outline"
                 size="sm"
                 className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+                {...lock}
                 onClick={() => setShowDeprecateConfirm(true)}
               >
                 <AlertTriangle className="size-4 mr-1" />
@@ -219,6 +230,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
                 variant="outline"
                 size="sm"
                 className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+                {...lock}
                 onClick={() => setShowDeprecateConfirm(true)}
               >
                 <AlertTriangle className="size-4 mr-1" />
@@ -230,6 +242,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
               variant="outline"
               size="sm"
               className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+              {...lock}
               onClick={() => onToggleState(agent)}
             >
               <Pause className="size-4 mr-1" />
@@ -240,6 +253,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
               variant="outline"
               size="sm"
               className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+              {...lock}
               onClick={() => onToggleState(agent)}
             >
               <Play className="size-4 mr-1" />
@@ -253,6 +267,7 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
               aria-label="Configure"
               title="Configure"
               className="bg-transparent border-border text-foreground hover:bg-accent"
+              {...lock}
               onClick={() => onConfigure(agent.agentId)}
             >
               <Settings className="size-4" />
@@ -265,12 +280,14 @@ export function AgentCard({ agent, onToggleState, onConfigure, onDeprecate, onDe
               aria-label="Delete"
               title="Delete"
               className="bg-transparent border-destructive text-destructive hover:bg-destructive/10"
+              {...lock}
               onClick={() => setShowDeleteConfirm(true)}
             >
               <Trash2 className="size-4" />
             </Button>
           )}
         </div>
+        {readOnlyReason && <ReadOnlyNote id={noteId} reason={readOnlyReason} />}
 
         <AlertDialog open={showDeprecateConfirm} onOpenChange={setShowDeprecateConfirm}>
           <AlertDialogContent>

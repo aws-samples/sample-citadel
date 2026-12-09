@@ -13,6 +13,8 @@ import { toast } from 'sonner';
 import { DeleteAppDialog, type DeleteAppTarget } from '../components/DeleteAppDialog';
 import { canDeleteApp } from '../utils/appDeletePermission';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { useOtherOrgReadOnly } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice, ReadOnlyNote } from '../components/ReadOnlyNote';
 import { appApiService } from '../services/appApiService';
 import { filterAppsBySearch, filterAppsByStatus } from '../utils/appFilters';
 import { cn } from '../components/ui/utils';
@@ -46,6 +48,8 @@ const STATUS_COLORS: Record<string, { bg: string; text: string }> = {
 
 export function AgentApps({ onNavigate }: AgentAppsProps) {
   const { selectedOrganization, isAdmin, currentUser } = useOrganization();
+  // A platform admin may not change another organisation's app (CIT-657).
+  const { reasonFor } = useOtherOrgReadOnly();
   const [apps, setApps] = useState<RegistryAgentRecordSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -109,6 +113,8 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
               Create App
             </Button>
           </div>
+
+          <NoMembershipNotice />
 
           {/* Search */}
           <div className="flex gap-4">
@@ -196,6 +202,7 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
                 const colors = STATUS_COLORS[app.status] || STATUS_COLORS.DRAFT;
                 const agentCount = app.agentBindings?.length ?? 0;
                 const workflowCount = app.workflowIds?.length ?? 0;
+                const readOnlyReason = reasonFor(app.orgId);
 
                 return (
                   <Card
@@ -245,6 +252,8 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
                             >
                               <DropdownMenuItem
                                 className="text-destructive focus:text-destructive gap-2"
+                                disabled={!!readOnlyReason}
+                                aria-describedby={readOnlyReason ? `readonly-${app.appId}` : undefined}
                                 onSelect={() =>
                                   setDeleteTarget({
                                     appId: app.appId,
@@ -313,6 +322,14 @@ export function AgentApps({ onNavigate }: AgentAppsProps) {
                       )}
                       <span className="ml-auto">{formatDate(app.updatedAt)}</span>
                     </div>
+                    {readOnlyReason && (
+                      // Outside the menu item: Radix skips a disabled item when
+                      // arrowing, so the reason must be focusable on its own.
+                      // The card opens the app on Enter and Space; the note must not.
+                      <div className="mt-2" onKeyDown={(e) => e.stopPropagation()}>
+                        <ReadOnlyNote id={`readonly-${app.appId}`} reason={readOnlyReason} />
+                      </div>
+                    )}
                   </Card>
                 );
               })}

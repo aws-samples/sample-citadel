@@ -72,6 +72,19 @@ const listAgentConfigsQuery = `
   }
 `;
 
+// The organisation of each agent, apart from the list. `orgId` is non-null in
+// the schema, but the resolver leaves it out on an unstamped (legacy) record,
+// and selecting it in the list query would null that row for the admin. Here
+// such a row comes back null and is skipped, so it is only left unnamed.
+const listAgentOrgIdsQuery = `
+  query ListAgentOrgIds {
+    listAgentConfigs {
+      agentId
+      orgId
+    }
+  }
+`;
+
 const getAgentConfigQuery = `
   query GetAgentConfig($agentId: String!) {
     getAgentConfig(agentId: $agentId) {
@@ -224,6 +237,18 @@ export const agentConfigService = {
         throw error;
       }
     });
+  },
+
+  /** agentId -> organisation, for the agents that have one. */
+  async listAgentOrgIds(): Promise<Record<string, string>> {
+    const response = await serverService.query<{
+      listAgentConfigs: ({ agentId: string; orgId: string } | null)[] | null;
+    }>(listAgentOrgIdsQuery);
+    const orgIds: Record<string, string> = {};
+    for (const row of response.listAgentConfigs ?? []) {
+      if (row?.agentId && row.orgId) orgIds[row.agentId] = row.orgId;
+    }
+    return orgIds;
   },
 
   async getAgentConfig(agentId: string): Promise<AgentConfig | null> {
