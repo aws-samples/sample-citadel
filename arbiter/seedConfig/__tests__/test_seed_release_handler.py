@@ -24,7 +24,6 @@ os.environ.setdefault('WORKER_QUEUE_URL', 'https://sqs.fake/worker')
 os.environ.setdefault('FABRICATOR_QUEUE_URL', 'https://sqs.fake/fabricator')
 
 import index  # noqa: E402
-from index import handler  # noqa: E402
 
 AGENTS = 'agents-moto'
 RELEASES = 'releases-moto'
@@ -111,7 +110,7 @@ def _run(res, *, smoke=False, worker_url='https://sqs.fake/worker',
                 os.environ.pop(key, None)
         mock_boto3.resource.return_value = res
         mock_boto3.client.return_value = MagicMock()
-        handler(event, type('Ctx', (), {'log_stream_name': 's'})())
+        index.handler(event, type('Ctx', (), {'log_stream_name': 's'})())
     return send
 
 
