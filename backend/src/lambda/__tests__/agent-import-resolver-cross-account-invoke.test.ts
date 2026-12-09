@@ -540,14 +540,19 @@ describe("cross-account external id is minted by the platform", () => {
     mockHasRoleFromEvent.mockReturnValue(false);
   });
 
-  it("testImportedAgent: a client-supplied invocationExternalId is rejected before any assume", async () => {
+  it("testImportedAgent: a stray invocationExternalId (the schema refuses the field) never reaches the assume; the caller org's id does", async () => {
+    mockVend.mockResolvedValue(vendedOk());
+    mockInvoke.mockResolvedValue({ output: '{"ok":true}' });
     const result = (await testImportedAgent(
       crossInput({ invocationExternalId: "tenant-chosen" }),
       adminEvent,
-    )) as { ok: boolean; error?: string };
-    expect(result.ok).toBe(false);
-    expect(result.error).toMatch(/external id is minted by the platform/);
-    expect(mockVend).not.toHaveBeenCalled();
+    )) as { ok: boolean };
+    expect(result.ok).toBe(true);
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      externalId: "ORG-ID",
+    });
+    expect(JSON.stringify(mockVend.mock.calls)).not.toContain("tenant-chosen");
   });
 
   it("testImportedAgent: a cross-account role needs no id from the request; the caller org's id is used", async () => {
@@ -581,14 +586,18 @@ describe("cross-account external id is minted by the platform", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
   });
 
-  it("probeAgentCandidate: a client-supplied invocationExternalId is rejected", async () => {
-    await expect(
-      probeAgentCandidate(
-        crossInput({ invocationExternalId: "tenant-chosen" }),
-        adminEvent,
-      ),
-    ).rejects.toThrow(/external id is minted by the platform/);
-    expect(mockVend).not.toHaveBeenCalled();
+  it("probeAgentCandidate: a stray invocationExternalId (the schema refuses the field) never reaches the assume; the caller org's id does", async () => {
+    mockVend.mockResolvedValue(vendedOk());
+    mockInvoke.mockResolvedValue({ output: '{"answer":"42"}' });
+    await probeAgentCandidate(
+      crossInput({ invocationExternalId: "tenant-chosen" }),
+      adminEvent,
+    );
+    expect(mockVend.mock.calls[0][0]).toMatchObject({
+      roleArn: CROSS_ROLE,
+      externalId: "ORG-ID",
+    });
+    expect(JSON.stringify(mockVend.mock.calls)).not.toContain("tenant-chosen");
   });
 
   it("same-account roleArn never consults the organisation's id", async () => {

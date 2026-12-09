@@ -109,7 +109,11 @@ export interface AgentCandidate {
   discoveredAt: string;
 }
 
-/** Normalized invocation descriptor (mirrors the backend registry shape). */
+/**
+ * Normalized invocation descriptor (mirrors the backend registry shape). It
+ * has no external id: the platform mints one per organisation and presents it
+ * at every cross-account hop (docs/AGENT_IMPORT.md, "Organisation external id").
+ */
 export interface AgentInvocationBlock {
   protocol: AgentInvocationProtocol;
   target: string;
@@ -121,7 +125,6 @@ export interface AgentInvocationBlock {
   region?: string;
   account?: string;
   roleArn?: string;
-  externalId?: string;
 }
 
 /** Provenance of an imported agent. `ownership` is always 'external'. */

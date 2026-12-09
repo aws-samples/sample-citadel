@@ -4,7 +4,6 @@
  * fake — no live network.
  */
 import { HttpEndpointAdapter } from "../http-endpoint-adapter";
-import type { AgentInvocationBlock } from "../base";
 import type {
   SafeResponse,
   SafeFetchTransport,
@@ -191,18 +190,5 @@ describe("HttpEndpointAdapter.healthCheck (US-IMP-011)", () => {
     const res = await adapter.healthCheck(URL_);
     expect(res.reachable).toBe(false);
     expect(res.detail).toContain("ECONNREFUSED");
-  });
-});
-
-describe("HttpEndpointAdapter.vendCredentials", () => {
-  it("returns minimal credentials (no roleArn ⇒ no assume) instead of throwing", async () => {
-    const adapter = new HttpEndpointAdapter();
-    const invocation: AgentInvocationBlock = {
-      protocol: "HTTP_ENDPOINT",
-      target: URL_,
-      auth: { mode: "NONE" },
-      mode: "sync",
-    };
-    await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
   });
 });

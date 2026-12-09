@@ -4,7 +4,7 @@
  * EC2-specific (they enumerate running INSTANCES and resolve the AGENT's HTTP
  * endpoint), but the resulting candidate's INVOCATION protocol is HTTP_ENDPOINT
  * — invoke/test flow through the existing HTTP adapter, so this adapter's
- * invoke()/vendCredentials() are NotImplemented stubs. The EC2 + ELBv2 clients
+ * invoke() is a NotImplemented stub. The EC2 + ELBv2 clients
  * and global fetch are injected as fakes — there are NO live AWS calls and NO
  * live network.
  *
@@ -496,23 +496,16 @@ describe("Ec2SourceAdapter.healthCheck (US-IMP-020)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// invoke / vendCredentials — NotImplemented (EC2 invokes via HTTP_ENDPOINT)
+// invoke — NotImplemented (EC2 invokes via HTTP_ENDPOINT)
 // ---------------------------------------------------------------------------
 
-describe("Ec2SourceAdapter invoke/vendCredentials are NotImplemented stubs", () => {
+describe("Ec2SourceAdapter invoke is a NotImplemented stub", () => {
   const invocation: AgentInvocationBlock = {
     protocol: "HTTP_ENDPOINT",
     target: "https://agent.example.com",
     auth: { mode: "NONE" },
     mode: "sync",
   };
-
-  it("vendCredentials throws NotImplementedError (no AWS invoke role for EC2)", async () => {
-    const adapter = new Ec2SourceAdapter({});
-    await expect(adapter.vendCredentials(invocation)).rejects.toBeInstanceOf(
-      NotImplementedError,
-    );
-  });
 
   it("invoke throws NotImplementedError (invoke flows through the HTTP adapter)", async () => {
     const adapter = new Ec2SourceAdapter({});

@@ -6,9 +6,9 @@
  * (its load balancer's DNS, a `citadel:endpoint` resource tag, or — failing
  * both — left empty for the operator to supply at import). The produced
  * candidate's INVOCATION protocol is HTTP_ENDPOINT, so invoke()/test flow
- * through the existing HttpEndpointAdapter — this adapter's invoke() and
- * vendCredentials() are {@link NotImplementedError} stubs (there is no AWS
- * "invoke" action for an ECS service; reaching it is plain HTTP).
+ * through the existing HttpEndpointAdapter — this adapter's invoke() is a
+ * {@link NotImplementedError} stub (there is no AWS "invoke" action for an ECS
+ * service; reaching it is plain HTTP).
  *
  * Reachability of PRIVATE endpoints (VPC-internal ALBs) is a separate concern
  * (US-IMP-017) — healthCheck here only does a best-effort public HTTP probe.
@@ -54,7 +54,6 @@ import type {
   HealthCheckResult,
   InvokeRequest,
   InvokeResponse,
-  VendedCredentials,
 } from "./base";
 import type {
   AdapterCredentialProvider,
@@ -266,19 +265,6 @@ export class EcsSourceAdapter implements AgentSourceAdapter {
     } catch (err) {
       return { reachable: false, detail: errMessage(err) };
     }
-  }
-
-  /**
-   * Not applicable: ECS candidates invoke over HTTP_ENDPOINT, which needs no
-   * AWS invoke role to vend. {@link buildImportInvokePolicy} likewise returns no
-   * IAM invoke policy for HTTP_ENDPOINT/MCP.
-   */
-  async vendCredentials(
-    _invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    throw new NotImplementedError(
-      "EcsSourceAdapter.vendCredentials: ECS candidates invoke via HTTP_ENDPOINT — no AWS invoke role",
-    );
   }
 
   /**
