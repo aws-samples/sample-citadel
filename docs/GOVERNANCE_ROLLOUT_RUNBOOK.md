@@ -240,6 +240,12 @@ aws cloudwatch get-metric-statistics \
 Repeat the last command for `ApprovalPolicyWouldBlock`,
 `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock`.
 
+Gate C3 holds a Project until its design assessment is completed. List those
+Projects with `npm run report:projects-without-assessment -- --env <env> --region <region>`
+(read-only); an architect, project manager or admin completes each on the
+Project page, and it cannot be changed afterwards (see
+[AGENT_RECORDS.md](AGENT_RECORDS.md#completing-the-assessment-in-the-ui)).
+
 ### Step 2 — Flip to `shadow`
 
 Run `setGovernanceMode` with target `shadow` from the Rollout page (or the

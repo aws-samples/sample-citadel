@@ -1,7 +1,7 @@
 /**
  * DesignAssessmentForm (CIT-735, PR 2 of 3): collects and submits a Project's
- * AgentDesignAssessment. It is not mounted in any page yet; PR 3 wires it into
- * ProjectWorkspace and adds the role check.
+ * AgentDesignAssessment. DesignAssessmentPanel mounts it on the Project page
+ * and checks the caller's role first.
  *
  * Flow: get the row, start one only when get returns null, reuse a PENDING row,
  * and show a completed row read-only. The unsent input is kept per user and
@@ -206,6 +206,7 @@ function Summary({ assessment }: { assessment: DesignAssessment }) {
         <span className="font-medium">Completed: </span>
         <span>{assessment.completedAt && new Date(assessment.completedAt).toLocaleString()}</span>
       </p>
+      {assessment.completedBy && <p>{`Submitted by ${assessment.completedBy}`}</p>}
       <ol className="list-decimal pl-5">
         {ranked.map((d) => (
           <li key={d.dimension} className="mb-1">
