@@ -179,6 +179,23 @@ class TestModeMatrix:
         v = gate.evaluate('write_db', 'tu-1', {})
         assert (v.outcome, v.would_block) == ('proceed', True)
 
+    def test_bypass_set_after_the_gate_is_built_does_not_lift_enforcement(
+        self, monkeypatch
+    ):
+        gate, _ = make_gate([prow(action='deny')], mode='strict')
+        monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'true')
+        v = gate.evaluate('write_db', 'tu-1', {})
+        assert (v.outcome, v.would_block) == ('refuse', False)
+
+    def test_bypass_cleared_after_the_gate_is_built_keeps_the_bypass(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'true')
+        gate, _ = make_gate([prow(action='deny')], mode='strict')
+        monkeypatch.delenv('ARBITER_GOVERNANCE_BYPASS')
+        v = gate.evaluate('write_db', 'tu-1', {})
+        assert (v.outcome, v.would_block) == ('proceed', True)
+
     def test_mode_changes_enforcement_never_the_evaluation(self):
         decisions = []
         for mode in ('strict', 'shadow', 'permissive'):

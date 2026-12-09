@@ -1193,6 +1193,10 @@ class ConstitutionGate:
         # Per-process cache of the execution record (success only).
         self._execution_item: dict | None = None
         self._execution_cached = False
+        # Read once, here, before the agent module is imported: agent or tool
+        # code in this process can write ``os.environ`` afterwards (CIT-755;
+        # same reasoning as the deny selectors in governance_tool_hook.py).
+        self._bypass = _governance_bypass()
 
     # -- evidence ---------------------------------------------------------
 
@@ -1315,7 +1319,7 @@ class ConstitutionGate:
             )
 
         permitted = finding.decision == ArbitrationDecision.PERMIT
-        bypass = _governance_bypass()
+        bypass = self._bypass
         if permitted:
             return ConstitutionVerdict(
                 refuse=False, decision=finding.decision, reason=finding.reason,
