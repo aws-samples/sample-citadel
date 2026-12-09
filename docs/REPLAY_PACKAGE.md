@@ -35,7 +35,15 @@ Every string in the assembled bundle — at every nesting depth, including
 JSON-encoded-string fields — is redacted for PII (`redact-pii.ts`) and
 secrets (`secret-patterns.ts`, the single shared pattern module covering
 private keys, JWTs, GitHub/Slack/Stripe/Google tokens, DB connection URIs,
-and generic key/secret/password/token assignments). After redaction, the
+and generic key/secret/password/token assignments). A string field that holds a
+JSON object or array is unwrapped, redacted and encoded again, also when it is
+encoded more than once (up to 8 layers, shared helper
+`backend/src/utils/redact-json-string.ts`). If the unwrapped content still
+contains a secret pattern that needs its key (`{"password":"..."}`), or the
+field is wrapped deeper than 8 layers, the whole field becomes
+`[REDACTED:json-string]`; a value nested deeper than 64 levels in the bundle
+becomes that marker too. Object keys are not touched and
+the set of secret patterns is unchanged. After redaction, the
 **entire serialized bundle is re-scanned** by `assertBundleSecretFree`
 (`replay-sanitize.ts`). Any hit throws `ReplaySecretLeakError` — the handler
 never writes to S3 and never returns a URL on that path. Publication is
