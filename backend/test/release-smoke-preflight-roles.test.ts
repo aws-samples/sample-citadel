@@ -1,13 +1,16 @@
 /**
- * release-smoke-preflight-roles.test.ts (CIT-749)
+ * release-smoke-preflight-roles.test.ts (CIT-749, CIT-728)
  *
- * The harness's arrange() needs project:create (project_manager or admin) and
- * the governance permissions spec:approve, eval:author, eval:approve (architect
- * or admin); the cut and promote steps need release:cut and release:promote
- * (architect or admin). A fixture user in the architect group alone passed
- * sign-in and the organisation check, then failed at createProject (2026-12-09
- * dev run). cognitoAuth must now refuse a token whose groups do not cover every
- * step, naming the missing role, before any AppSync call.
+ * The harness's arrange() needs the governance permissions spec:approve,
+ * eval:author and eval:approve (architect or admin); the cut and promote steps
+ * need release:cut and release:promote (architect or admin). cognitoAuth
+ * refuses a token whose groups do not cover every step, naming the missing
+ * role, before any AppSync call.
+ *
+ * CIT-728: the harness no longer calls createProject (an operator creates the
+ * fixture project once), so project:create and the project_manager group are
+ * not required. A fixture user in the architect group alone is enough; it
+ * failed at createProject in the 2026-12-09 dev run before this change.
  *
  * Nothing here reaches AWS: the Cognito client is replaced by a stub.
  */
@@ -80,23 +83,42 @@ describe("release-path smoke preflight: the token's roles must cover every step 
         [
           "eval:approve",
           "eval:author",
-          "project:create",
           "release:cut",
           "release:promote",
           "spec:approve",
         ],
       );
     });
+
+    it("does not require project:create, and the architect group does not hold it", () => {
+      // The harness never creates a project, so it must not ask for the
+      // permission; and the architect group, the one the fixture user keeps,
+      // really lacks it (the reason an operator creates the project once).
+      expect(
+        FIXTURE_ROLE_REQUIREMENTS.some(
+          (r) => r.permission === "project:create",
+        ),
+      ).toBe(false);
+      expect(
+        FIXTURE_ROLE_REQUIREMENTS.some((r) =>
+          r.operations.includes("createProject"),
+        ),
+      ).toBe(false);
+      expect(
+        hasPermission(
+          { userId: "u", groups: ["architect"], roles: ["architect"] } as never,
+          "project:create",
+        ),
+      ).toBe(false);
+    });
   });
 
   describe("assertTokenRolesCoverFixture", () => {
     it.each([
       ["admin alone", ["admin"]],
+      ["architect alone", ["architect"]],
       ["architect and project_manager", ["architect", "project_manager"]],
-      [
-        "project_manager, architect and an unrelated group",
-        ["project_manager", "architect", "other"],
-      ],
+      ["architect and an unrelated group", ["architect", "other"]],
     ])("accepts a token in %s", (_n, groups) => {
       expect(() =>
         assertTokenRolesCoverFixture(
@@ -108,25 +130,9 @@ describe("release-path smoke preflight: the token's roles must cover every step 
     it("accepts the comma-separated shape of the groups claim", () => {
       expect(() =>
         assertTokenRolesCoverFixture(
-          fakeJwt({ ...ORG, "cognito:groups": "architect, project_manager" }),
+          fakeJwt({ ...ORG, "cognito:groups": "architect, other" }),
         ),
       ).not.toThrow();
-    });
-
-    it("refuses architect alone, names project_manager and project:create, and points at RUNBOOK.md", () => {
-      let message = "";
-      try {
-        assertTokenRolesCoverFixture(
-          fakeJwt({ ...ORG, "cognito:groups": ["architect"] }),
-        );
-      } catch (e) {
-        message = String(e);
-      }
-      expect(message).toMatch(/missing role: project_manager/i);
-      expect(message).toContain("project:create");
-      expect(message).toContain("createProject");
-      expect(message).toMatch(/RUNBOOK\.md/);
-      expect(message).not.toMatch(/missing role:[^.]*architect/i);
     });
 
     it("refuses project_manager alone and names architect with the permissions it grants", () => {
@@ -142,7 +148,8 @@ describe("release-path smoke preflight: the token's roles must cover every step 
       expect(message).toContain("release:cut");
       expect(message).toContain("release:promote");
       expect(message).toContain("spec:approve");
-      expect(message).not.toMatch(/missing role:[^.]*project_manager/i);
+      expect(message).not.toContain("project:create");
+      expect(message).toMatch(/RUNBOOK\.md/);
     });
 
     it.each([
@@ -150,14 +157,15 @@ describe("release-path smoke preflight: the token's roles must cover every step 
       ["an empty groups array", { "cognito:groups": [] }],
       ["developer only", { "cognito:groups": ["developer"] }],
       ["org-admin only", { "cognito:groups": ["org-admin"] }],
-    ])("refuses a token with %s and names both missing roles", (_n, extra) => {
+    ])("refuses a token with %s and names architect only", (_n, extra) => {
       let message = "";
       try {
         assertTokenRolesCoverFixture(fakeJwt({ ...ORG, ...extra }));
       } catch (e) {
         message = String(e);
       }
-      expect(message).toMatch(/missing role: project_manager, architect/i);
+      expect(message).toMatch(/missing role: architect\./i);
+      expect(message).not.toMatch(/project_manager/);
     });
 
     it("ignores the custom:role claim: it is not read for authorisation", () => {
@@ -166,10 +174,10 @@ describe("release-path smoke preflight: the token's roles must cover every step 
           fakeJwt({
             ...ORG,
             "custom:role": "admin",
-            "cognito:groups": ["architect"],
+            "cognito:groups": ["developer"],
           }),
         ),
-      ).toThrow(/missing role: project_manager/i);
+      ).toThrow(/missing role: architect/i);
     });
 
     it("refuses a value that is not a JWT, without echoing it", () => {
@@ -200,20 +208,28 @@ describe("release-path smoke preflight: the token's roles must cover every step 
     it("fails before returning a token whose groups do not cover the steps", async () => {
       mockSend.mockResolvedValue({
         AuthenticationResult: {
+          IdToken: fakeJwt({ ...ORG, "cognito:groups": ["developer"] }),
+          ExpiresIn: 3600,
+        },
+      });
+      await expect(cognitoAuth()).rejects.toThrow(/missing role: architect/i);
+    });
+
+    it("returns the token of a fixture user in the architect group alone", async () => {
+      mockSend.mockResolvedValue({
+        AuthenticationResult: {
           IdToken: fakeJwt({ ...ORG, "cognito:groups": ["architect"] }),
           ExpiresIn: 3600,
         },
       });
-      await expect(cognitoAuth()).rejects.toThrow(
-        /missing role: project_manager/i,
-      );
+      await expect(cognitoAuth()).resolves.toEqual(expect.any(String));
     });
 
     it("does not cache the refused token: the next sign-in is tried again", async () => {
       mockSend
         .mockResolvedValueOnce({
           AuthenticationResult: {
-            IdToken: fakeJwt({ ...ORG, "cognito:groups": ["architect"] }),
+            IdToken: fakeJwt({ ...ORG, "cognito:groups": ["developer"] }),
             ExpiresIn: 3600,
           },
         })
@@ -221,7 +237,7 @@ describe("release-path smoke preflight: the token's roles must cover every step 
           AuthenticationResult: {
             IdToken: fakeJwt({
               ...ORG,
-              "cognito:groups": ["architect", "project_manager"],
+              "cognito:groups": ["architect"],
             }),
             ExpiresIn: 3600,
           },

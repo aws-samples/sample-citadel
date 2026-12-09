@@ -6,7 +6,9 @@ Proves three real code paths run end to end in a dev deployment:
 2. `promoteEnvironmentReleasePointer` (backend/src/lambda/environment-release-pointer-resolver.ts)
 3. `resolve_release` (arbiter/governance/release_resolution.py) — the dispatch-side read
 
-It arranges the *prerequisites* these two mutations only ever READ, then
+It arranges the *prerequisites* these two mutations only ever READ (all but
+two, its project and its agent's registry record, which an operator creates once
+and the harness only reads), then
 exercises the mutations themselves for real through AppSync, then asserts
 dispatch resolution sees the promoted release, in a **non-blocking**
 governance mode. See [`RUNBOOK.md`](RUNBOOK.md) in this directory for how to run it; this file
@@ -16,9 +18,9 @@ explains what it does and why it is safe to run repeatedly.
 
 | File | Purpose |
 |---|---|
-| `fixtures.ts` | Sentinel constants + idempotent arrange (Project, registry record found by name or created, whose registry-assigned recordId is the agentTargetId and which must be APPROVED before the cut (RUNBOOK.md, step 1d), APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
+| `fixtures.ts` | Sentinel constants + idempotent arrange. It READS the operator-created Project and registry record (found by name; the record must be APPROVED, and its registry-assigned recordId is the agentTargetId; RUNBOOK.md, step 1d) and stops before any write when either is missing or unapproved. It creates the APPROVED exec spec, the throwaway FROZEN eval suite + case and the COMPLETED eval run, then runs post-arrange invariant assertions. |
 | `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
-| `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim or whose groups do not cover the roles the steps need (`project_manager` and `architect`, or `admin`). Never provisions anything itself. |
+| `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim or whose groups do not cover the roles the steps need (`architect`, or `admin`). Never provisions anything itself. |
 | `appsync-client.ts` | Minimal `fetch`-based AppSync GraphQL client (no new SDK dependency). |
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
 | `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. Needs `--release-id` and `--agent-target-id`, both printed by `run-smoke.ts`. |
@@ -45,20 +47,27 @@ first AppSync call fails with `Organisation could not be determined for this
 account`, and `env.ts` stops the run earlier than that: `cognitoAuth` refuses
 an ID token that has no `custom:organization` claim.
 
-The `architect` group is not enough. `arrange()` calls `createProject`, which
-needs `project:create`, held only by `project_manager` and `admin`; the spec,
-eval and release steps need `architect` or `admin` (`spec:approve`,
-`eval:author`, `eval:approve`, `release:cut`, `release:promote`). The user
-therefore needs both groups: after `assignUserRole`, an admin adds
-`project_manager` with `admin-add-user-to-group` (RUNBOOK.md, step 1b has the
-permission table and the command). `cognitoAuth` checks the token's groups
-against that table and stops with `Missing role: <group>` before any AppSync
-call.
+The `architect` group is enough for everything the harness writes: the spec,
+eval, release and promotion steps need `spec:approve`, `eval:author`,
+`eval:approve`, `release:cut` and `release:promote`, all held by `architect`
+and `admin`. The harness does not call `createProject` (`project:create`, held
+only by `project_manager` and `admin`) or `createAgentConfig`, so the fixture
+user does not need `project_manager` and keeps no privilege beyond `architect`.
+`cognitoAuth` checks the token's groups against that table and stops with
+`Missing role: <group>` before any AppSync call.
 
-One step is not a role: the fixture agent's registry record must be `APPROVED`
-for `cutAgentRelease`. A registry deployed without `registryAutoApproval=true`
-leaves it `PENDING_APPROVAL` until an admin approves it, and the harness never
-does (RUNBOOK.md, step 1d).
+Two rows are created once by an operator (RUNBOOK.md, step 1d) and only read by
+the harness (CIT-728): the project `SMOKE-RELEASE-FIXTURE-PROJECT` in the
+fixture organisation, and the registry record of the agent
+`smoke-release-fixture-agent`. The record must be `APPROVED` for
+`cutAgentRelease`. A registry deployed without `registryAutoApproval=true`
+leaves a new record `PENDING_APPROVAL` until an admin approves it, and the
+harness never does. `arrange()` reads the project (`listProjects`) and the
+record with its `registryStatus` (`listAgentConfigs`) first; when either is
+missing or the record is not `APPROVED`, it stops before it writes anything,
+names the row and points at step 1d. The cost is that `createProject` and
+`createAgentConfig` are not smoked; the cut, the promotion and the dispatch
+read still go through the real resolvers.
 
 The stacks are `citadel-<stack>-<env>`. The three tables the harness touches
 (`citadel-eval-runs-<env>`, `citadel-environment-release-pointers-<env>`,
@@ -87,12 +96,13 @@ directly (never guessed):
   the caller's org, and a **COMPLETED** `EvalRun` whose `orgId` matches and
   whose `suiteVersion` matches its suite's current `version` — and that
   suite must also belong to the caller's org. `fixtures.ts`'s `arrange()`
-  builds exactly this shape and `assertArrangeInvariants()` re-checks every
+  builds exactly this shape (requiring the operator-created project and
+  approved record instead of creating them) and `assertArrangeInvariants()` re-checks every
   one of these predicates by reading the rows back through the API before
   `run-smoke.ts` ever calls `cutAgentRelease`.
   The registry assigns that `recordId` (the `agentId` that `createAgentConfig`
   is given is only a hint), so it is not the fixture agent's name. `arrange()`
-  finds the record by name (`listAgentConfigs`) or creates it, and returns the
+  finds the operator-created record by name (`listAgentConfigs`) and returns the
   id the registry reports as both `registryRecordId` and `agentTargetId`. The
   eval suite, the seeded `EvalRun` (whose `agentTargetId` must also equal the
   release's), the cut and the pointer promotion all use that id.
@@ -131,8 +141,8 @@ the release's constituents **only** (excluding volatile fields like
 `createdAt`), then does a create-only conditional `Put` on
 `attribute_not_exists(releaseId)`. `run-smoke.ts` supplies every
 constituent — `agentConfig` (derived from the registry record's own
-`customDescriptorContent`, which `fixtures.ts` always creates with the same
-literal marker payload), `promptVersions`, `modelConfigSnapshots`,
+`customDescriptorContent`, which the operator creates with the same
+literal marker payload, RUNBOOK.md step 1d), `promptVersions`, `modelConfigSnapshots`,
 `toolConfigs`, `policySnapshot`, `execSpecId`/`execSpecVersion` (pinned to
 the one APPROVED spec `arrange()` finds-or-creates), and `evalEvidence`
 (pinned to the one COMPLETED run `arrange()` seeds deterministically) — as
@@ -155,9 +165,8 @@ increment explicitly. Re-running this harness therefore converges to
 per run — bounded, monotonic growth of a single row's counter, not
 row accumulation.
 
-`EvalSuitesTable`/`EvalCasesTable`/`ExecutionSpecificationsTable`/
-`ProjectsTable` rows are found-by-sentinel-name-if-present, so those stay
-at one row each too (see `fixtures.ts`'s module doc for why these ids
+`EvalSuitesTable`/`EvalCasesTable`/`ExecutionSpecificationsTable` rows are
+found-by-sentinel-name-if-present, so those stay at one row each too (see `fixtures.ts`'s module doc for why these ids
 can't be pinned deterministically the way the release/eval-run ids can,
 and how "create-if-absent" is implemented as "list, match by sentinel
 name, create only if absent" instead).

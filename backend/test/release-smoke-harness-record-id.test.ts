@@ -7,6 +7,12 @@
  * agentTargetId (CIT-639), and the eval run it pins must target the same
  * agentTargetId. The harness used to pass the agent NAME as both ids.
  *
+ * CIT-728: the harness no longer creates its project or its agent record. An
+ * operator creates both once (RUNBOOK.md, step 1d) and the harness only reads
+ * them. The fake therefore has no CreateProject and no CreateAgentConfig
+ * operation: a call to either throws, so the tests prove the harness issues
+ * neither.
+ *
  * Nothing here reaches AWS. The harness's AppSync client and Cognito auth
  * are replaced by an in-memory fake whose registry assigns its own recordId
  * (as the real registry does: input.agentId is only a hint), and the real
@@ -15,6 +21,8 @@
  * (fixtures.ts arrange, run-smoke.ts buildCutInput and main) is the real
  * code.
  */
+import * as fs from "fs";
+import * as path from "path";
 import {
   DynamoDBDocumentClient,
   GetCommand,
@@ -51,6 +59,7 @@ interface FakeRecord {
   recordId: string;
   name: string;
   orgId: string;
+  status: string;
 }
 const fakeRegistry: FakeRecord[] = [];
 const mockGetResource = jest.fn(async (_type: string, id: string) => {
@@ -59,7 +68,7 @@ const mockGetResource = jest.fn(async (_type: string, id: string) => {
   return {
     recordId: rec.recordId,
     name: rec.name,
-    status: "APPROVED",
+    status: rec.status,
     customDescriptorContent: JSON.stringify({ orgId: rec.orgId }),
   };
 });
@@ -127,7 +136,8 @@ interface FakeState {
   evalRuns: Record<string, Record<string, unknown>>;
   releases: Record<string, { agentTargetId: string }>;
   pointers: Record<string, { releaseId: string; version: number }>;
-  createAgentConfigCalls: number;
+  /** Every GraphQL operation name the harness sent, in order. */
+  operations: string[];
   cutInputs: Record<string, unknown>[];
   promoteInputs: Record<string, unknown>[];
 }
@@ -143,10 +153,27 @@ function freshState(): FakeState {
     evalRuns: {},
     releases: {},
     pointers: {},
-    createAgentConfigCalls: 0,
+    operations: [],
     cutInputs: [],
     promoteInputs: [],
   };
+}
+
+/** What an operator creates once, before the first run (RUNBOOK.md, step 1d):
+ * the fixture project in the fixture organisation, and the fixture agent's
+ * registry record, which an admin has approved. */
+function seedOperatorPrerequisites(): void {
+  state.projects.push({
+    id: "project-1",
+    name: "SMOKE-RELEASE-FIXTURE-PROJECT",
+    owner: OWNER_SUB,
+  });
+  fakeRegistry.push({
+    recordId: REGISTRY_RECORD_ID,
+    name: FIXTURE_AGENT_NAME,
+    orgId: SENTINEL_ORG,
+    status: "APPROVED",
+  });
 }
 
 /** AWSJSON arrives parsed at the resolver; the harness sends JSON strings. */
@@ -170,18 +197,10 @@ async function fakeAppsync(
   variables: Record<string, any> = {},
 ): Promise<unknown> {
   const op = /(?:query|mutation)\s+(\w+)/.exec(query)?.[1];
+  state.operations.push(String(op));
   switch (op) {
     case "ListProjects":
       return { listProjects: { items: state.projects } };
-    case "CreateProject": {
-      const p = {
-        id: `project-${state.projects.length + 1}`,
-        name: variables.input.name,
-        owner: OWNER_SUB,
-      };
-      state.projects.push(p);
-      return { createProject: p };
-    }
     case "ListAgentConfigs":
       return {
         listAgentConfigs: fakeRegistry.map((r) => ({
@@ -189,26 +208,9 @@ async function fakeAppsync(
           name: r.name,
           orgId: r.orgId,
           state: "active",
-          registryStatus: "APPROVED",
+          registryStatus: r.status,
         })),
       };
-    case "CreateAgentConfig": {
-      state.createAgentConfigCalls += 1;
-      // The registry assigns the recordId; input.agentId is only a hint.
-      const rec = {
-        recordId: REGISTRY_RECORD_ID,
-        name: JSON.parse(variables.input.config).name as string,
-        orgId: SENTINEL_ORG,
-      };
-      fakeRegistry.push(rec);
-      return {
-        createAgentConfig: {
-          agentId: rec.recordId,
-          orgId: rec.orgId,
-          state: "active",
-        },
-      };
-    }
     case "ListExecutionSpecifications":
       return {
         listExecutionSpecifications: state.specs.filter(
@@ -350,6 +352,7 @@ beforeEach(() => {
   mockAppsync.mockImplementation(fakeAppsync);
   fakeRegistry.length = 0;
   state = freshState();
+  seedOperatorPrerequisites();
   wireDynamo();
   jest.spyOn(console, "log").mockImplementation(() => undefined);
   // The resolver logs each opaque refusal; the refusals are the point here.
@@ -442,7 +445,6 @@ describe("release-path smoke harness cuts with the registry record id (CIT-659)"
   test("a rerun finds the registered agent and keeps the same ids", async () => {
     const first = await arrange();
     const second = await arrange();
-    expect(state.createAgentConfigCalls).toBe(1);
     expect(second.registryRecordId).toBe(first.registryRecordId);
     expect(second.evalRunId).toBe(first.evalRunId);
     expect(state.suites).toHaveLength(1);
@@ -459,5 +461,136 @@ describe("release-path smoke harness cuts with the registry record id (CIT-659)"
     for (const sent of state.promoteInputs) {
       expect(sent.agentTargetId).toBe(REGISTRY_RECORD_ID);
     }
+  });
+});
+
+describe("release-path smoke harness reads its project and agent record, never creates them (CIT-728)", () => {
+  const FIX_PROJECT = "SMOKE-RELEASE-FIXTURE-PROJECT";
+
+  test("arrange uses the operator-created project and sends no createProject or createAgentConfig", async () => {
+    const arranged = await arrange();
+    expect(arranged.projectId).toBe("project-1");
+    expect(state.operations).toContain("ListProjects");
+    expect(state.operations).toContain("ListAgentConfigs");
+    expect(state.operations).not.toContain("CreateProject");
+    expect(state.operations).not.toContain("CreateAgentConfig");
+    expect(state.projects).toHaveLength(1);
+    expect(fakeRegistry).toHaveLength(1);
+  });
+
+  test("a whole run sends no createProject or createAgentConfig", async () => {
+    await runSmoke();
+    expect(state.operations).not.toContain("CreateProject");
+    expect(state.operations).not.toContain("CreateAgentConfig");
+    expect(state.operations).toContain("CutAgentRelease");
+    expect(state.operations).toContain("PromotePointer");
+  });
+
+  test("a missing project stops the run, names the project and RUNBOOK.md, and writes nothing", async () => {
+    state.projects.length = 0;
+    const err = await arrange().then(
+      () => "",
+      (e: unknown) => String(e),
+    );
+    expect(err).toContain(FIX_PROJECT);
+    expect(err).toMatch(/RUNBOOK\.md/);
+    expect(err).toMatch(/step 1d/);
+    expect(state.operations).not.toContain("CreateProject");
+    expect(state.specs).toHaveLength(0);
+    expect(state.suites).toHaveLength(0);
+    expect(Object.keys(state.evalRuns)).toHaveLength(0);
+  });
+
+  test("a project under another name is not taken for the fixture project", async () => {
+    state.projects[0].name = "some-other-project";
+    await expect(arrange()).rejects.toThrow(FIX_PROJECT);
+  });
+
+  test("a missing agent record stops the run, names the agent and RUNBOOK.md, and writes nothing", async () => {
+    fakeRegistry.length = 0;
+    const err = await arrange().then(
+      () => "",
+      (e: unknown) => String(e),
+    );
+    expect(err).toContain(FIXTURE_AGENT_NAME);
+    expect(err).toMatch(/RUNBOOK\.md/);
+    expect(err).toMatch(/step 1d/);
+    expect(state.operations).not.toContain("CreateAgentConfig");
+    expect(state.specs).toHaveLength(0);
+    expect(state.suites).toHaveLength(0);
+    expect(Object.keys(state.evalRuns)).toHaveLength(0);
+  });
+
+  test.each([["PENDING_APPROVAL"], ["DRAFT"], ["REJECTED"], ["DEPRECATED"]])(
+    "a %s agent record stops the run before any write and says an admin must approve it",
+    async (status) => {
+      fakeRegistry[0].status = status;
+      const err = await arrange().then(
+        () => "",
+        (e: unknown) => String(e),
+      );
+      expect(err).toContain(FIXTURE_AGENT_NAME);
+      expect(err).toContain(status);
+      expect(err).toMatch(/APPROVED/);
+      expect(err).toMatch(/RUNBOOK\.md/);
+      expect(state.specs).toHaveLength(0);
+      expect(state.suites).toHaveLength(0);
+      expect(Object.keys(state.evalRuns)).toHaveLength(0);
+    },
+  );
+
+  test("a record with no registry status (a legacy row) is not taken as approved", async () => {
+    // `registryStatus` is null on a legacy row that no registry record backs.
+    fakeRegistry[0].status = null as unknown as string;
+    await expect(arrange()).rejects.toThrow(/APPROVED/);
+    expect(state.suites).toHaveLength(0);
+  });
+
+  test("an approved record, once the operator has made it, lets the run through to the cut", async () => {
+    fakeRegistry[0].status = "PENDING_APPROVAL";
+    await expect(runSmoke()).rejects.toThrow(/PENDING_APPROVAL/);
+    expect(state.cutInputs).toHaveLength(0);
+    fakeRegistry[0].status = "APPROVED"; // an admin decided it
+    await runSmoke();
+    expect(state.cutInputs).toHaveLength(2);
+  });
+
+  test("the harness's TypeScript sources hold no createProject or createAgentConfig document", () => {
+    const dir = path.resolve(__dirname, "../../scripts/smoke/release-path");
+    for (const f of fs.readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
+      const text = fs.readFileSync(path.join(dir, f), "utf8");
+      // A GraphQL operation: `mutation CreateProject(...)` or a call field.
+      expect([f, /mutation\s+CreateProject\b/.test(text)]).toEqual([f, false]);
+      expect([f, /mutation\s+CreateAgentConfig\b/.test(text)]).toEqual([
+        f,
+        false,
+      ]);
+      expect([f, /\bcreateProject\s*\(\s*input/.test(text)]).toEqual([
+        f,
+        false,
+      ]);
+      expect([f, /\bcreateAgentConfig\s*\(\s*input/.test(text)]).toEqual([
+        f,
+        false,
+      ]);
+    }
+  });
+
+  test("the eval run is the harness's only direct DynamoDB write", () => {
+    const dir = path.resolve(__dirname, "../../scripts/smoke/release-path");
+    const writers = fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".ts"))
+      .filter((f) => {
+        // Comments may name a command; only code counts.
+        const code = fs
+          .readFileSync(path.join(dir, f), "utf8")
+          .replace(/\/\*[\s\S]*?\*\//g, "")
+          .replace(/^\s*\/\/.*$/gm, "");
+        return /\b(PutCommand|UpdateCommand|DeleteCommand|BatchWriteCommand|TransactWriteCommand|PutItemCommand|UpdateItemCommand|DeleteItemCommand)\b/.test(
+          code,
+        );
+      });
+    expect(writers).toEqual(["eval-runs-ddb.ts"]);
   });
 });
