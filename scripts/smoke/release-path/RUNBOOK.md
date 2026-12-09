@@ -23,12 +23,14 @@ here — it will not attempt to provision anything on your behalf.
 
 ### 1. Create the dedicated fixture Cognito user (once per dev pool)
 
-This step has three parts: create the user and set its password (1a), give it
-an organisation and the `architect` group through an admin step (1b), and
-check the result (1c). Part 1b is required. Without it the harness stops at its
-first AppSync call with `Organisation could not be determined for this
-account` (2026-12-09 run), and `release:cut` and `release:promote` would be
-denied even with an organisation.
+This step has four parts: create the user and set its password (1a), give it
+an organisation and the `architect` and `project_manager` groups through admin
+steps (1b), check the result (1c), and get the fixture agent's registry record
+approved (1d). Part 1b is required. Without an organisation the harness stops
+at its first AppSync call with `Organisation could not be determined for this
+account` (2026-12-09 run). With only the `architect` group it stops at its
+first write, `createProject`, with `project:create permission required`
+(2026-12-09 run, second attempt): no single role covers every step.
 
 Use an account that already has Cognito admin access to your dev user
 pool. The commands below read `USER_POOL_ID` and `USER_POOL_CLIENT_ID`, which
@@ -100,19 +102,36 @@ from standard input (`--cli-input-json file:///dev/stdin` and
 `--password` puts the value in argv, so the request goes through that
 file. The last line deletes the file even when the `aws` call fails.
 
-#### 1b. Give the user an organisation and the architect group (admin step)
+#### 1b. Give the user an organisation and the roles every step needs (admin step)
 
-The `architect` group is the SAME grantee tier `release:cut` and
-`release:promote` already require in `backend/src/utils/auth.ts` (the
-`architect` group also holds `spec:approve`, `eval:author`, `eval:approve` and
-`registry:create`, which `arrange()` needs). This is not a new role, it reuses
-the existing one. The role is the user's Cognito **group**, and the organisation
-is a `UserOrgMembership` row. The pre-token-generation trigger
+The harness's steps need permissions that no single tenant role holds. The
+backend checks them in `backend/src/utils/auth.ts` (`hasPermission`) against the
+token's `cognito:groups` claim only; the `admin` group holds all of them, and a
+user in two groups holds the union of both.
+
+| Harness step (file)                                             | Permission        | Groups that hold it        |
+| --------------------------------------------------------------- | ----------------- | -------------------------- |
+| `createProject` (`fixtures.ts`)                                 | `project:create`  | `project_manager`, `admin` |
+| `createExecutionSpecification`, `approveExecutionSpecification` | `spec:approve`    | `architect`, `admin`       |
+| `createEvalSuite`, `addEvalCase`                                | `eval:author`     | `architect`, `admin`       |
+| `freezeEvalSuite`                                               | `eval:approve`    | `architect`, `admin`       |
+| `cutAgentRelease` (`run-smoke.ts`)                              | `release:cut`     | `architect`, `admin`       |
+| `promoteEnvironmentReleasePointer` (`run-smoke.ts`)             | `release:promote` | `architect`, `admin`       |
+
+The list and read calls, `createAgentConfig` and `getEvalRun` need only an
+organisation claim. The seeded `EvalRun` is written with the caller's AWS
+credentials, not a Cognito role. `architect` does not hold `project:create`,
+and `project_manager` holds none of the other five, so the fixture user needs
+**both** `architect` and `project_manager` (or `admin`, which a smoke user
+should not have). `env.ts` checks this after sign-in and, before any AppSync
+call, stops with `Missing role: <group>` naming each group it lacks.
+
+The organisation is a `UserOrgMembership` row. The pre-token-generation trigger
 (`backend/src/lambda/pre-token-generation.ts`) mints the token's
-`custom:organization` claim only from that row, and the role gate reads only
-`cognito:groups`.
+`custom:organization` claim only from that row. Two admin calls give the user
+everything.
 
-The documented operator step is the `assignUserRole` mutation (see
+First, the `assignUserRole` mutation (see
 [`docs/TENANCY.md`](../../../docs/TENANCY.md), "Operator step: give the
 platform admin a membership", route 2). One call writes the membership row,
 puts the user in the `architect` group (and out of any other group), writes the
@@ -147,8 +166,35 @@ creates it once with `createOrganization(input: { name:
 "SMOKE-RELEASE-FIXTURE-ORG" })` (the console's Team > Organisations dialog
 calls it). A deleted organisation's name can never be reused.
 
+Second, add the `project_manager` group. `assignUserRole` keeps one group per
+user, so this must come **after** it, and again after any later `assignUserRole`
+call for this user, which removes the extra group:
+
+```bash
+aws cognito-idp admin-add-user-to-group \
+  --user-pool-id "$USER_POOL_ID" --username "$SMOKE_FIXTURE_USERNAME" \
+  --group-name project_manager
+```
+
+Undo it with `admin-remove-user-from-group` and the same arguments. The
+membership row keeps `role: "architect"`. That matters in one case: when the
+SSM parameter `/citadel/authz/live-membership/<env>` is `strict`, the write gate
+on `createProject` judges the row's role instead of the token's groups, so the
+`project_manager` group alone would not pass it. Check the parameter before the
+run. If it is `strict`, the harness can only pass when
+`SMOKE-RELEASE-FIXTURE-PROJECT` already exists **in the fixture organisation**:
+it must be created by a user whose membership is in `SMOKE-RELEASE-FIXTURE-ORG`
+and who holds `project_manager` or `admin`. The harness finds a project by name
+among the projects of the fixture user's organisation (`listProjects`) and does
+not call `createProject` when it exists. A project an admin created in another
+organisation is invisible to `listProjects`, so `createProject` would run again
+and be denied again, and `cutAgentRelease` takes the spec's organisation from
+the project owner's membership, so it would refuse that project too. If no such
+user is available, the run cannot pass until the owner moves live-membership to
+`shadow`.
+
 The harness signs in fresh on every run, so no further sign-in step is needed
-after the call.
+after these calls.
 
 #### 1c. Check the result (read-only)
 
@@ -156,7 +202,7 @@ after the call.
 aws cognito-idp admin-list-groups-for-user \
   --user-pool-id "$USER_POOL_ID" --username "$SMOKE_FIXTURE_USERNAME" \
   --query "Groups[].GroupName"
-# expect ["architect"]
+# expect both "architect" and "project_manager"
 
 SUB="$(aws cognito-idp admin-get-user --user-pool-id "$USER_POOL_ID" \
   --username "$SMOKE_FIXTURE_USERNAME" \
@@ -167,8 +213,10 @@ aws dynamodb get-item --table-name citadel-user-org-membership-dev \
 ```
 
 The harness also checks this itself: after it signs in, it refuses an ID token
-that has no `custom:organization` claim and exits with a message pointing back
-here, before any AppSync call.
+that has no `custom:organization` claim, or whose groups do not cover the table
+in 1b, and exits with a message pointing back here, before any AppSync call. It
+reads the groups from the token, not from Cognito, so a group added a moment ago
+shows only in a fresh sign-in (every run signs in fresh).
 
 The deployed app client (`citadel-client-<env>`) already enables
 `USER_PASSWORD_AUTH` (`authFlows.userPassword` in
@@ -191,6 +239,24 @@ aws cognito-idp update-user-pool-client \
   --client-id "$USER_POOL_CLIENT_ID" \
   --explicit-auth-flows ALLOW_USER_PASSWORD_AUTH ALLOW_REFRESH_TOKEN_AUTH
 ```
+
+#### 1d. Approve the fixture agent's registry record (admin step, once)
+
+`cutAgentRelease` refuses a registry record that is not `APPROVED` (`registry
+record ... must be APPROVED to cut a release`). `arrange()` creates the fixture
+agent's record through `createAgentConfig`, which submits it for approval. The
+record becomes `APPROVED` at once only when the registry was deployed with
+`registryAutoApproval=true`; the dev registry on 2026-12-09 was not, so the
+record lands in `PENDING_APPROVAL` until an admin decides it
+([`docs/AGENT_RECORDS.md`](../../../docs/AGENT_RECORDS.md), "Approvals"). The
+harness never approves it: the decision is admin-only and `decidedBy` comes from
+the caller's own token.
+
+So on a registry without auto-approval, the first run creates the record and then
+stops at `cutAgentRelease` with that message. An admin approves
+`smoke-release-fixture-agent` on the console's `/approvals` page, and the next
+run converges (re-runs find the record by name and reuse it). The first run's
+other fixture rows stay in place and are reused.
 
 ### 2. Discover the remaining configuration values
 
@@ -250,6 +316,10 @@ immediately with a message naming exactly which variable is missing and
 pointing back to this file — it never falls back to a guess.
 
 ## Running (only once the above is done)
+
+Run these from `scripts/smoke/release-path`. `backend/package.json` also has an
+`npm run smoke`, which is a different script (`backend/scripts/smoke/deployed-smoke.mjs`,
+the post-deploy smoke) and does not run this harness.
 
 ```bash
 cd scripts/smoke/release-path
