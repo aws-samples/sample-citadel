@@ -36,10 +36,6 @@ os.environ.setdefault("WORKER_QUEUE_URL", "https://sqs.fake/queue")
 
 import design_assessment_gate  # noqa: E402
 import index  # noqa: E402
-from design_assessment_gate import (  # noqa: E402
-    DesignAssessmentMissingError,
-    check_design_assessment,
-)
 
 # Several arbiter directories ship an ``index.py`` (see arbiter/conftest.py). This
 # file calls ``process_event(..., request_type=...)``, which only the fabricator's
@@ -102,7 +98,7 @@ def _call(project_id: Any = None, **kw: Any) -> None:
     kw.setdefault("org_id", "org-a")
     kw.setdefault("workflow_id", "orch-1")
     kw.setdefault("agent_name", "AgentX")
-    check_design_assessment(project_id, **kw)
+    design_assessment_gate.check_design_assessment(project_id, **kw)
 
 
 def _error_class() -> type:
@@ -117,7 +113,7 @@ def _error_class() -> type:
 @pytest.mark.parametrize("missing", [None, ""])
 def test_strict_refuses_a_request_without_a_project_id(h: Harness, missing: Any) -> None:
     h.mode = "strict"
-    with pytest.raises(DesignAssessmentMissingError) as excinfo:
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError) as excinfo:
         _call(missing)
     assert isinstance(excinfo.value, _error_class())
     message = str(excinfo.value)
@@ -127,7 +123,7 @@ def test_strict_refuses_a_request_without_a_project_id(h: Harness, missing: Any)
 
 def test_strict_refusal_writes_one_deny_finding(h: Harness) -> None:
     h.mode = "strict"
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         _call(None)
     assert len(h.findings) == 1
     finding = h.findings[0]
@@ -141,13 +137,13 @@ def test_strict_refusal_writes_one_deny_finding(h: Harness) -> None:
 def test_strict_refusal_does_not_read_the_design_assessments_table(h: Harness) -> None:
     table = FakeTable()
     with patch.object(design_assessment_gate, "_get_table", return_value=table):
-        with pytest.raises(DesignAssessmentMissingError):
+        with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
             _call(None)
     assert table.calls == []
 
 
 def test_the_mode_is_read_for_the_requests_organisation(h: Harness) -> None:
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         _call(None, org_id="org-zeta")
     assert h.mode_calls == ["org-zeta"]
 
@@ -188,7 +184,7 @@ def test_permissive_proceeds_without_a_finding(h: Harness, missing: Any) -> None
 
 def test_a_mode_read_that_raises_counts_as_strict(h: Harness) -> None:
     h.mode_error = RuntimeError("ssm down")
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         _call(None)
     assert len(h.findings) == 1
     assert h.findings[0].reason == REASON_STRICT
@@ -197,7 +193,7 @@ def test_a_mode_read_that_raises_counts_as_strict(h: Harness) -> None:
 @pytest.mark.parametrize("junk", [None, "", "banana", "STRICT", 3, {"mode": "shadow"}])
 def test_a_mode_outside_the_known_set_counts_as_strict(h: Harness, junk: Any) -> None:
     h.mode = junk
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         _call(None)
 
 
@@ -211,7 +207,7 @@ def test_grandfathered_is_ignored_when_the_project_id_is_missing_under_strict(
     h: Harness, missing: Any
 ) -> None:
     h.mode = "strict"
-    with pytest.raises(DesignAssessmentMissingError) as excinfo:
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError) as excinfo:
         _call(missing, grandfathered=True)
     assert isinstance(excinfo.value, _error_class())
     assert [f.reason for f in h.findings] == [REASON_STRICT]
@@ -267,7 +263,7 @@ def test_with_a_project_id_and_no_assessment_the_failure_is_todays_failure(
 ) -> None:
     h.mode = mode
     with patch.object(design_assessment_gate, "_get_table", return_value=FakeTable()):
-        with pytest.raises(DesignAssessmentMissingError) as excinfo:
+        with pytest.raises(design_assessment_gate.DesignAssessmentMissingError) as excinfo:
             _call("proj-missing")
     assert not isinstance(excinfo.value, _error_class())
     assert "No AgentDesignAssessment row found" in str(excinfo.value)
@@ -291,7 +287,7 @@ def test_a_failed_ledger_write_refuses_the_request(h: Harness, mode: str) -> Non
 
     h.mode = mode
     h.write_error = LedgerWriteError("table not configured")
-    with pytest.raises(DesignAssessmentMissingError) as excinfo:
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError) as excinfo:
         _call(None)
     assert isinstance(excinfo.value, _error_class())
     assert "ledger" in str(excinfo.value).lower()
@@ -330,7 +326,7 @@ def test_a_real_mode_read_that_raises_refuses_through_the_gate(
     with patch.object(
         hierarchy, "resolve_enforcement_mode_for_org", side_effect=RuntimeError("boom")
     ):
-        with pytest.raises(DesignAssessmentMissingError):
+        with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
             _call(None)
     assert [f.reason for f in written] == [REASON_STRICT]
 
@@ -384,7 +380,7 @@ def test_process_event_strict_without_a_project_id_refuses_and_builds_nothing(
     h: Harness, fab: MagicMock
 ) -> None:
     h.mode = "strict"
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         index.process_event(_event(), {}, request_type="agent-creation")
     fab.create.assert_not_called()
     statuses = [c.args[2] for c in fab.status.call_args_list]
@@ -402,7 +398,7 @@ def test_process_event_strict_ignores_grandfathered_when_there_is_no_project_id(
     h.mode = "strict"
     event = _event()
     event["agent_input"]["grandfathered"] = True
-    with pytest.raises(DesignAssessmentMissingError):
+    with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
         index.process_event(event, {}, request_type=None)
     fab.create.assert_not_called()
     assert [f.reason for f in h.findings] == [REASON_STRICT]
@@ -445,7 +441,7 @@ def test_process_event_with_a_project_id_and_no_assessment_fails_as_before(
 ) -> None:
     h.mode = "permissive"
     with patch.object(design_assessment_gate, "_get_table", return_value=FakeTable()):
-        with pytest.raises(DesignAssessmentMissingError):
+        with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
             index.process_event(_event("proj-1"), {}, request_type="agent-creation")
     fab.create.assert_not_called()
     assert fab.status.call_args_list == []
@@ -458,6 +454,6 @@ def test_process_event_strict_refuses_a_tool_creation_without_a_project_id_too(
     with patch.object(index, "create_tool_fabricator") as mk, patch.object(
         index, "_write_fabrication_status"
     ):
-        with pytest.raises(DesignAssessmentMissingError):
+        with pytest.raises(design_assessment_gate.DesignAssessmentMissingError):
             index.process_event(_event(), {}, request_type="tool-creation")
     mk.assert_not_called()
