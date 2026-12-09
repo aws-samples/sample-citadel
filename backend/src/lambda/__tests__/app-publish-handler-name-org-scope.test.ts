@@ -117,10 +117,15 @@ import {
 } from "./fixtures/registry-service-mock";
 import { publishApp, AppMetadata } from "../app-publish-handler";
 import { RecordNotApprovedError } from "../record-approval-check";
-import { _resetRegistryService } from "../../services/registry-service";
 import { PolicyManager } from "../../utils/policy-manager";
 import * as apiKeyHash from "../../utils/api-key-hash";
 import { ALL_ORGS } from "../../utils/org-constants";
+
+// The real module has no `_resetRegistryService`; the `jest.mock` factory above
+// supplies it, so read it from the mocked module (typed) instead of importing it.
+const { _resetRegistryService } = jest.requireMock(
+  "../../services/registry-service",
+) as { _resetRegistryService: () => void };
 
 const OWNER_ID = "user-1";
 const APP_ORG = "org-1";
