@@ -414,7 +414,12 @@ smoke that ran, `deploy.sh` publishes one datapoint of `Citadel/Deploy`
 (a failed check, a timeout, a missing stack output, or fixtures not configured
 outside `dev` and `test`), 0 when it passed. A smoke that did not run
 (`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without
-fixtures) and `--dry-run` publish nothing. The telemetry stack alarm
+fixtures) and `--dry-run` publish no `SmokeFailed`. A smoke that was skipped or
+that ran also publishes `Citadel/Deploy` `SmokeSkipped`: 1 when `dev` or `test`
+skipped the smoke for missing fixtures, 0 when the smoke ran (passed or failed).
+Fixtures missing in any other environment publish `SmokeFailed` 1 and no
+`SmokeSkipped`. No alarm
+reads `SmokeSkipped` ([RUNBOOKS.md](RUNBOOKS.md#a-skipped-smoke-citadel-deploy-smokeskipped)). The telemetry stack alarm
 `citadel-deploy-smoke-failed-<env>` notifies the alarm topic on a 1 (triage:
 [RUNBOOKS.md](RUNBOOKS.md#citadel-deploy-smoke-failed)), so a failed probe no
 longer reaches only the person who ran `deploy.sh`. Missing data does not
