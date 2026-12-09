@@ -109,6 +109,20 @@ def test_unset_parameter_name_reads_strict_without_an_ssm_read(
     client.get_parameter.assert_not_called()
 
 
+def test_unset_parameter_name_warns_and_emits_once_across_two_reads(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("RELEASE_GATE_MODE_PARAMETER")
+    emitted: list[str] = []
+    monkeypatch.setattr(hierarchy, "_emit_unresolved_metric", emitted.append)
+    with caplog.at_level("WARNING", logger=release_gate_mode.logger.name):
+        assert resolve_release_gate_mode() == "strict"
+        assert resolve_release_gate_mode() == "strict"
+    warnings = [r for r in caplog.records if "not set" in r.getMessage()]
+    assert len(warnings) == 1
+    assert emitted == ["environment_unset"]
+
+
 def test_unresolved_read_emits_governance_mode_unresolved(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
