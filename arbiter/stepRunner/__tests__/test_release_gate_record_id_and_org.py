@@ -61,6 +61,7 @@ def _gate(rows, mode='strict', agent_id=RECORD_ID, org_id='org-a', cutoff=CUTOFF
     )
     state = MagicMock(enforcement_mode=mode, effective_at=cutoff)
     with patch.object(executor, 'load_governance_state', return_value=state), \
+         patch.object(executor, 'resolve_release_gate_mode', return_value=mode), \
          patch.object(executor, 'resolve_release', return_value=resolution) as resolve, \
          patch.object(executor, 'AGENT_CONFIG_TABLE', 'fake-agents'), \
          patch.object(executor, '_dynamodb', _agents_table(rows)), \
@@ -131,6 +132,7 @@ class TestCreatedAtComesFromTheStoredAgentRow:
         state = MagicMock(enforcement_mode='strict', effective_at=CUTOFF)
         resolution = MagicMock(status=executor.ReleaseResolutionStatus.NO_POINTER, error=None)
         with patch.object(executor, 'load_governance_state', return_value=state), \
+             patch.object(executor, 'resolve_release_gate_mode', return_value='strict'), \
              patch.object(executor, 'resolve_release', return_value=resolution), \
              patch.object(executor, 'AGENT_CONFIG_TABLE', 'fake-agents'), \
              patch.object(executor, '_dynamodb', broken), \
@@ -188,6 +190,7 @@ def _gate_with_real_resolver(org_id, rows=None, mode='strict'):
     import executor
     state = MagicMock(enforcement_mode=mode, effective_at=CUTOFF)
     with patch.object(executor, 'load_governance_state', return_value=state), \
+         patch.object(executor, 'resolve_release_gate_mode', return_value=mode), \
          patch.object(executor, 'AGENT_CONFIG_TABLE', 'fake-agents'), \
          patch.object(executor, '_dynamodb', _agents_table(rows or [_row(AFTER_CUTOFF)])), \
          patch.object(executor, '_emit_release_dispatch_metric'):

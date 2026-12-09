@@ -922,10 +922,12 @@ is_production_like_environment() {
 # --- Warn when a go-live mode parameter still reads shadow or permissive ---
 # N7. A production-like environment is seeded `shadow` for three parameters:
 # /citadel/governance/enforce/<env>, /citadel/authz/role-gate/<env> and
-# /citadel/authz/live-membership/<env>. Nothing else tells an operator that a
+# /citadel/authz/live-membership/<env>, and for a fourth, the release gate
+# /citadel/governance/release-gate/<env> (CIT-734), unless its name starts
+# with `prod` (seeded `strict`). Nothing else tells an operator that a
 # go-live left one of them in shadow, so this prints one warning per parameter
 # whose value is `shadow` or `permissive` and names the checklist
-# (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md, "The three mode parameters"). A
+# (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md, "The four mode parameters"). A
 # deliberate shadow still warns: the warning is a reminder to record the
 # decision, not a verdict. Skips (no AWS call) outside production-like
 # environments. Read-only (ssm get-parameter): it NEVER writes a parameter and
@@ -937,13 +939,14 @@ warn_if_modes_still_shadow() {
   [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
   local checklist="docs/GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters"
 
-  log "Checking go-live mode parameters (governance enforce, role gate, live membership)..."
+  log "Checking go-live mode parameters (governance enforce, role gate, live membership, release gate)..."
 
   # name|label
   local specs=(
     "/citadel/governance/enforce/${ENVIRONMENT}|governance enforce"
     "/citadel/authz/role-gate/${ENVIRONMENT}|role gate"
     "/citadel/authz/live-membership/${ENVIRONMENT}|live membership"
+    "/citadel/governance/release-gate/${ENVIRONMENT}|release gate"
   )
   local spec param_name label value stderr_file stderr_output rc
   for spec in ${specs[@]+"${specs[@]}"}; do

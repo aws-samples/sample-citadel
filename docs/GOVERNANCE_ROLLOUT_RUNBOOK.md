@@ -237,7 +237,7 @@ aws cloudwatch get-metric-statistics \
   --period 3600 --statistics Sum
 ```
 
-Repeat the last command for `ReleaseDispatchWouldBlock`, `ApprovalPolicyWouldBlock`,
+Repeat the last command for `ApprovalPolicyWouldBlock`,
 `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock`.
 
 ### Step 2 — Flip to `shadow`
@@ -266,7 +266,7 @@ after any fix that changes what would be blocked.
 
 Re-run the readiness checks, then run `setGovernanceMode` with target `strict`.
 A warm container sees the new value within 5 minutes. Then watch
-`ApprovalDispatchRefused` and `ReleaseDispatchRefused`, the refusals now taking
+`ApprovalDispatchRefused`, the refusal now taking
 effect, and the error rate of the callers you identified during the soak.
 
 ### Step 5 — Post-flip soak
@@ -285,8 +285,8 @@ not trusted.
 
 Any of the following triggers a rollback:
 
-- Refusals attributable to the governance gate (`ApprovalDispatchRefused`,
-  `ReleaseDispatchRefused`) above the threshold written in the change ticket
+- Refusals attributable to the governance gate (`ApprovalDispatchRefused`)
+  above the threshold written in the change ticket
   within the first hour of the `strict` flip.
 - A SEV-1 or SEV-2 incident that implicates governance-gate behaviour.
 - `GovernanceModeUnresolved` or `GovernancePolicyInvalid` firing after the flip:
@@ -299,7 +299,7 @@ Any of the following triggers a rollback:
    /citadel/governance/enforce/<env> --type String --value permissive --overwrite`)
    and note the [CLI caveat](#where-the-mode-lives-and-how-it-changes).
 2. **Confirm the refusals stop.** Allow up to 5 minutes for warm containers, then
-   check that `ApprovalDispatchRefused` and `ReleaseDispatchRefused` are flat.
+   check that `ApprovalDispatchRefused` is flat. The release gate does not follow this parameter: if `ReleaseDispatchRefused` is the refusal, write `shadow` to `/citadel/governance/release-gate/<env>` instead.
    If they are not, the parameter did not land: read it back and escalate.
 3. **Capture an incident record** with a timeline, a root-cause hypothesis and a
    link to the change ticket.
@@ -312,13 +312,14 @@ All metrics below are in the `Citadel/Workflows` namespace unless noted
 (`arbiter/common/metrics_constants.py`, `backend/src/utils/metrics-constants.ts`).
 
 - **Would-block counters (the soak signal):** `ApprovalDispatchWouldBlock`,
-  `ReleaseDispatchWouldBlock` (when the release gate is wired),
   `ApprovalPolicyWouldBlock`, `TagPolicyWouldBlock`, `ProjectPhaseGateWouldBlock`
   (project phase gates C3/C7/C10; dimensions `Gate`, `Mode`).
-- **Evaluation counters (is the gate reached):** `ApprovalDispatchEvaluated`,
-  `ReleaseDispatchEvaluated`.
-- **Refusal counters (the `strict` signal):** `ApprovalDispatchRefused`,
-  `ReleaseDispatchRefused`.
+- **Evaluation counters (is the gate reached):** `ApprovalDispatchEvaluated`.
+- **Refusal counters (the `strict` signal):** `ApprovalDispatchRefused`.
+- **Release gate (its own parameter, `/citadel/governance/release-gate/<env>`):**
+  `ReleaseDispatchEvaluated`, `ReleaseDispatchWouldBlock` (the soak signal; the
+  `citadel-release-dispatch-would-block` alarm sums it) and
+  `ReleaseDispatchRefused`. They follow that parameter, not `enforce`.
 - **Fail-closed signals:** `GovernanceModeUnresolved` (dimension `Reason`),
   `GovernancePolicyInvalid` (dimensions `Kind`, `Reason`, and a dimension-free
   total).
@@ -408,20 +409,22 @@ A production-like environment is one the shared classifier (`backend/lib/environ
 **Not turned on by this change.** `RELEASE_DISPATCH_ENVIRONMENT` is not set by any CDK code, so the release dispatch gate stays a no-op, and `APPROVAL_REQUIRED_TOOLS` is empty, so no tool requires approval until a policy says so. Both are outside what a fresh deployment gets. A parked supervisor orchestration (an `ESCALATE` decision with the gate on) waits for an admin or architect to approve or deny it in Governance, Escalations (CIT-032); the supervisor watchdog (`arbiter/supervisorWatchdog/index.py`, CIT-563) fails one whose approval request has expired, so an undecided wait ends closed.
 
 <a id="go-live-mode-parameters"></a>
-### The three mode parameters
+### The four mode parameters
 
-A production-like environment has three SSM parameters that hold an enforcement mode, each seeded `shadow` and each moved to `strict` by an operator. Go-live is not done until all three are decided, so the checklist below covers every row of this table. `deploy.sh` prints one warning per parameter that still reads `shadow` or `permissive` after an `all` or `backend` deploy of a production-like environment; it only reads, and it cannot tell a deliberate `shadow` from a forgotten one, so record the decision in the change ticket.
+A production-like environment has four SSM parameters that hold an enforcement mode, each moved to `strict` by an operator. Three are seeded `shadow`; the release gate is seeded `strict` when the environment name starts with `prod` and `shadow` otherwise. Go-live is not done until all four are decided, so the checklist below covers every row of this table. `deploy.sh` prints one warning per parameter that still reads `shadow` or `permissive` after an `all` or `backend` deploy of a production-like environment; it only reads, and it cannot tell a deliberate `shadow` from a forgotten one, so record the decision in the change ticket.
 
 | Parameter | Seeded value | How to flip to `strict` | Soak evidence to require (in `shadow`) | Alarm that pages | Strict-flip step |
 | --- | --- | --- | --- | --- | --- |
-| Governance enforce `/citadel/governance/enforce/<env>` | `shadow` | The `setGovernanceMode` mutation with `targetMode: "strict"` and the acknowledgement text (Governance UI, Rollout page). It stamps `effective_at` when that is still `__EMPTY__`. | At least 7 days in `shadow`. The would-block counters `ApprovalDispatchWouldBlock`, `ReleaseDispatchWouldBlock` (when wired), `ApprovalPolicyWouldBlock`, `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock` explained, `GovernanceModeUnresolved` and `GovernancePolicyInvalid` at 0, `effective_at` an ISO timestamp. | `citadel-governance-mode-unresolved` | Checklist steps 5 to 7 below. Rollback is `strict` to `permissive`. |
+| Governance enforce `/citadel/governance/enforce/<env>` | `shadow` | The `setGovernanceMode` mutation with `targetMode: "strict"` and the acknowledgement text (Governance UI, Rollout page). It stamps `effective_at` when that is still `__EMPTY__`. | At least 7 days in `shadow`. The would-block counters `ApprovalDispatchWouldBlock`, `ApprovalPolicyWouldBlock`, `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock` explained, `GovernanceModeUnresolved` and `GovernancePolicyInvalid` at 0, `effective_at` an ISO timestamp. | `citadel-governance-mode-unresolved` | Checklist steps 5 to 7 below. Rollback is `strict` to `permissive`. |
 | Role gate `/citadel/authz/role-gate/<env>` | `shadow` | `aws ssm put-parameter --name /citadel/authz/role-gate/<env> --type String --value strict --overwrite --region <region>` | `RoleGateDenied` explained for every `Kind` and `Field` over a window with real write traffic (zero in a quiet window proves nothing), and `RoleGateModeUnresolved` at 0. | `citadel-role-gate-mode-unresolved` | [RUNBOOKS.md, Role gate](RUNBOOKS.md#role-gate-strict-flip). A warm container sees it within 5 minutes. Roll back with `--value shadow`. |
 | Live membership `/citadel/authz/live-membership/<env>` | `shadow` | `aws ssm put-parameter --name /citadel/authz/live-membership/<env> --type String --value strict --overwrite --region <region>` | `npm run backfill:membership-roles` exits 0 ([runbook](runbooks/membership-role-backfill.md)), `LiveRoleDivergence` is 0 and `LiveAuthzDenied` is explained, both over a window with gated writes, and `LiveMembershipModeUnresolved` is 0. | `citadel-live-membership-mode-unresolved` | [RUNBOOKS.md, Role gate, Live role](RUNBOOKS.md#role-gate-strict-flip). Roll back with `--value shadow`. |
+| Release gate `/citadel/governance/release-gate/<env>` | `strict` when the environment name starts with `prod`, `shadow` otherwise | `aws ssm put-parameter --name /citadel/governance/release-gate/<env> --type String --value strict --overwrite --region <region>` | `ReleaseDispatchWouldBlock` by `WorkflowId` explained over a window with real dispatch traffic: every agent that dispatches has a release pointer for its organisation and environment, or the refusal is accepted ([RELEASE_RUNBOOK.md, section 11](RELEASE_RUNBOOK.md#release-gate-mode)); `GovernanceModeUnresolved` at 0. | `citadel-release-dispatch-would-block` (pages while it is not `strict` and a dispatch would have been refused), and `citadel-governance-mode-unresolved` for an unreadable parameter | [RUNBOOKS.md, citadel-release-dispatch-would-block](RUNBOOKS.md#citadel-release-dispatch-would-block). A warm container sees it within 5 minutes. Roll back with `--value shadow`; `strict` to `shadow` is allowed here because the write bypasses `setGovernanceMode`. |
 
 Notes on the table:
 
+- The release gate parameter is independent of `enforce`: the Supervisor and Step Runner release decisions read it and no other gate does, so moving `enforce` to `strict` no longer refuses an agent that has no release pointer. The effective mode is the stricter of the parameter and the dispatching organisation's override. It is not written by `setGovernanceMode` and has no `effective_at` stamp: the cutoff the gate uses is still the shared `effective_at`.
 - The two `authz` parameters are independent of each other and of `enforce`. The live-membership parameter chooses which role the role gate judges (the token claim or the membership row); the role-gate parameter decides whether a denial is enforced. A live-membership `strict` therefore only refuses a write once the role gate is `strict` too ([GOVERNANCE_POLICY_MODEL.md section 5.5](GOVERNANCE_POLICY_MODEL.md#55-live-role-for-the-role-gate-membership-row)).
-- An unreadable parameter does not read the same everywhere. `enforce` and the role gate read `strict` (fail closed). Live membership reads `shadow`, so a broken parameter cannot lock every writer out, and the alarm is the only signal that its `strict` stopped applying.
+- An unreadable parameter does not read the same everywhere. `enforce`, the role gate and the release gate read `strict` (fail closed). Live membership reads `shadow`, so a broken parameter cannot lock every writer out, and the alarm is the only signal that its `strict` stopped applying.
 - Writing `enforce` with `aws ssm put-parameter` skips the transition checks and the `effective_at` stamp ([the CLI caveat](#where-the-mode-lives-and-how-it-changes)). Use the mutation.
 
 ### Checklist
@@ -435,12 +438,12 @@ Notes on the table:
    ```
 
    `__EMPTY__` means nothing is grandfathered in `shadow` or `strict` (`GovernanceModeUnresolved` fires with `Reason=cutoff_missing`, see [RUNBOOKS.md](RUNBOOKS.md#governance-cutoff-missing)): `strict` would block every project and every agent without a release. Under `shadow` the Python gates (release gate, record-approval) and the TypeScript project phase gates C3, C7 and C10 (`backend/src/lambda/project-resolver.ts`, `runPhaseGate`) record would-block only (`ProjectPhaseGateWouldBlock` for the TypeScript gates), which buries the soak signal. Under `strict` the TypeScript gates reject every project that lacks the artefact. Stamp `effective_at` BEFORE moving `enforce` to `strict`. Find out why the trigger did not run, and stamp the cutoff, before going further.
-3. **Confirm the gate is evaluating.** `ApprovalDispatchEvaluated` and, when the release gate is wired, `ReleaseDispatchEvaluated` must be non-zero within the first day of real traffic. Zero means the gate is not being reached.
+3. **Confirm the gate is evaluating.** `ApprovalDispatchEvaluated` and, when the release gate is wired, `ReleaseDispatchEvaluated` (which follows the release gate parameter) must be non-zero within the first day of real traffic. Zero means the gate is not being reached.
 4. **Confirm nothing is unresolved.** `GovernanceModeUnresolved` and `GovernancePolicyInvalid` stay at zero. A non-zero `GovernancePolicyInvalid` means a policy row is unusable and `strict` would refuse or drop it; fix it first ([citadel-governance-policy-invalid](RUNBOOKS.md#citadel-governance-policy-invalid)).
-5. **Soak.** Run at least 7 days in `shadow` (longer needs no sign-off, shorter needs a tech-lead sign-off in the change ticket). Read the would-block counters every day: `ApprovalDispatchWouldBlock`, `ReleaseDispatchWouldBlock` (when wired), `ApprovalPolicyWouldBlock`, `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock`. Each non-zero day is a request `strict` would have refused. Find the caller, then fix the data or the policy, or accept the refusal. The soak restarts after any fix that changes what would be blocked.
-6. **Flip to strict.** For the governance `enforce` parameter, run the `setGovernanceMode` mutation (Governance UI, Rollout page) with target `strict` and the acknowledgement text, or follow [Flipping an environment to strict, and rolling back](#flipping-an-environment-to-strict-and-rolling-back). A warm Lambda container sees the new value within 5 minutes. Then take the role gate and live-membership rows of [the table](#go-live-mode-parameters) through their own soak and flip; they are not covered by this mutation.
-7. **Watch for a day.** `ApprovalDispatchRefused` and `ReleaseDispatchRefused` are the refusals now taking effect. The rollback is `strict` to `permissive` (`strict` to `shadow` is not allowed); see [Rollback Procedure](#rollback-procedure).
-8. **Close out all three modes.** Every row of [the table](#go-live-mode-parameters) is either `strict` or has a written decision to stay in `shadow` in the change ticket. `deploy.sh` keeps printing a warning for each one still in `shadow` or `permissive` after every deploy of a production-like environment, by design.
+5. **Soak.** Run at least 7 days in `shadow` (longer needs no sign-off, shorter needs a tech-lead sign-off in the change ticket). Read the would-block counters every day: `ApprovalDispatchWouldBlock`, `ApprovalPolicyWouldBlock`, `TagPolicyWouldBlock` and `ProjectPhaseGateWouldBlock`. Each non-zero day is a request `strict` would have refused. Find the caller, then fix the data or the policy, or accept the refusal. The soak restarts after any fix that changes what would be blocked.
+6. **Flip to strict.** For the governance `enforce` parameter, run the `setGovernanceMode` mutation (Governance UI, Rollout page) with target `strict` and the acknowledgement text, or follow [Flipping an environment to strict, and rolling back](#flipping-an-environment-to-strict-and-rolling-back). A warm Lambda container sees the new value within 5 minutes. Then take the role gate and live-membership rows of [the table](#go-live-mode-parameters) through their own soak and flip; they are not covered by this mutation. The same goes for the release gate row: it has its own soak (`ReleaseDispatchWouldBlock`) and its own flip.
+7. **Watch for a day.** `ApprovalDispatchRefused` is the refusal now taking effect (`ReleaseDispatchRefused` follows the release gate parameter instead). The rollback is `strict` to `permissive` (`strict` to `shadow` is not allowed); see [Rollback Procedure](#rollback-procedure).
+8. **Close out all four modes.** Every row of [the table](#go-live-mode-parameters) is either `strict` or has a written decision to stay in `shadow` in the change ticket. `deploy.sh` keeps printing a warning for each one still in `shadow` or `permissive` after every deploy of a production-like environment, by design.
 
 The TypeScript promotion gate (`environment-release-pointer-resolver.ts`) records its finding in every mode. In `permissive` the write is best-effort and a ledger outage is logged, not raised; in `shadow` and `strict` a failed write stops the promotion.
 

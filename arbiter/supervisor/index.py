@@ -179,7 +179,7 @@ def _load_governance_package():
     # Explicitly load the submodules the supervisor needs. They use relative
     # imports (``from .models import ...``) which need the parent package
     # (``_citadel_governance``) to already be registered — done above.
-    for submod in ('models', 'hierarchy', 'engine', 'ledger', 'release_resolution', 'grandfathering', 'record_approval'):
+    for submod in ('models', 'hierarchy', 'engine', 'ledger', 'release_resolution', 'grandfathering', 'record_approval', 'release_gate_mode'):
         sub_file = os.path.join(pkg_dir, f'{submod}.py')
         if not os.path.isfile(sub_file):
             continue
@@ -219,6 +219,12 @@ try:
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
     decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
     decide_release_grandfathered = _gov_pkg.grandfathering.decide_release_grandfathered
+    # The release gate's own staged mode (CIT-734): the stricter of
+    # /citadel/governance/release-gate/{env} and the dispatching
+    # organisation's override. Loaded in the same single try/except, so a
+    # packaging regression that drops release_gate_mode.py is the same
+    # fail-closed governance_package_unavailable refusal.
+    resolve_release_gate_mode = _gov_pkg.release_gate_mode.resolve_release_gate_mode
     # Record-approval dispatch gate (step 5c, this story). Same
     # single-try/except load as every other governance symbol above — a
     # packaging regression that drops record_approval.py surfaces as the
@@ -787,6 +793,18 @@ def _emit_release_dispatch_metric(
                 'Unit': UNIT_COUNT,
                 'Dimensions': dimensions,
             })
+            if workflow_id:
+                # CIT-734: a CloudWatch alarm cannot SEARCH, and a metric only
+                # matches on its exact dimension set, so the per-workflow
+                # series above cannot be alarmed on as a whole. One more
+                # datapoint per would-block carries the mode alone; the
+                # ReleaseDispatchWouldBlock alarm (telemetry-stack.ts) sums it.
+                metric_data.append({
+                    'MetricName': METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+                    'Value': 1.0,
+                    'Unit': UNIT_COUNT,
+                    'Dimensions': [{'Name': DIMENSION_RELEASE_MODE, 'Value': mode}],
+                })
         if outcome == 'refused':
             metric_data.append({
                 'MetricName': METRIC_RELEASE_DISPATCH_REFUSED,
@@ -1147,6 +1165,11 @@ def governed_process_agent_call(
         orchestration.pop('resolvedReleaseId', None)
         canary_stickiness_key = orchestration.get('orchestrationId') or ''
         grandfather_reason = None
+        # CIT-734: this gate runs in its own staged mode, not the shared
+        # enforcement mode (every other gate keeps ``enforcement_mode``).
+        # The stricter of the release-gate parameter and the dispatching
+        # organisation's override; an unreadable parameter reads strict.
+        release_gate_mode = resolve_release_gate_mode(dispatch_org_id)
         # Pointers are keyed by the agent's registry record id (agent_cfg's
         # agentId), not its name; the name is only a fallback for a row that
         # carries no agentId. They are read for the dispatch organisation and
@@ -1194,8 +1217,8 @@ def governed_process_agent_call(
             # as "this agent predates the gate", so bypassing it on
             # grandfathering grounds would defeat the whole point of
             # distinguishing LOOKUP_FAILED from NO_POINTER.
-            release_gate_outcome = 'refused' if enforcement_mode == 'strict' else 'proceed'
-            release_would_block = enforcement_mode != 'strict'
+            release_gate_outcome = 'refused' if release_gate_mode == 'strict' else 'proceed'
+            release_would_block = release_gate_mode != 'strict'
         else:
             # NO_POINTER — the clean, expected backward-compat state. In
             # strict mode this refuses UNLESS the (org, agent, environment)
@@ -1208,18 +1231,18 @@ def governed_process_agent_call(
             # Mode-aware: under shadow/strict a missing cutoff grandfathers
             # nobody (reason cutoff_missing); permissive is unchanged.
             grandfather = decide_release_grandfathered(
-                created_at, state.effective_at, enforcement_mode,
+                created_at, state.effective_at, release_gate_mode,
             )
             grandfather_reason = grandfather.reason
             grandfathered = grandfather.grandfathered
-            if enforcement_mode == 'strict' and not grandfathered:
+            if release_gate_mode == 'strict' and not grandfathered:
                 release_gate_outcome = 'refused'
             else:
                 release_gate_outcome = 'proceed'
-            release_would_block = enforcement_mode != 'strict'
+            release_would_block = release_gate_mode != 'strict'
 
         _emit_release_dispatch_metric(
-            mode=enforcement_mode,
+            mode=release_gate_mode,
             outcome=release_gate_outcome,
             would_block=release_would_block,
             workflow_id=workflow_id,

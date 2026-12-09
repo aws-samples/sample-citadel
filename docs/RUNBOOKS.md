@@ -56,6 +56,7 @@ Telemetry
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
+- [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
@@ -1077,6 +1078,30 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the site, the two organisations and the reason. The security owner decides whether the target organisation is told. Confinement of these writes to the admin's own organisation is staged in later pull requests of CIT-657, which this alarm helps schedule.
 
+<a id="citadel-release-dispatch-would-block"></a>
+## citadel-release-dispatch-would-block
+
+**Symptom.** The sum of `Citadel/Workflows ReleaseDispatchWouldBlock` on the mode-only series (dimension `ReleaseDispatchMode` = `shadow` or `permissive`) was 1 or more in a 15 minute period. The release gate (Supervisor step 5b and Step Runner `_check_release_gate`) runs in its own mode, the SSM parameter `/citadel/governance/release-gate/<ENVIRONMENT>`, and that mode is not `strict`. A dispatch went ahead that `strict` would have refused: the agent has no release pointer for the dispatching organisation and environment, or the pointer lookup failed. Nothing was refused. The alarm says that flipping the parameter to `strict` now would refuse live traffic. Missing data does not breach: a gate in `strict` emits `ReleaseDispatchRefused` instead, and a platform with no dispatches emits nothing.
+
+The counter also counts agents that predate the cutoff. In `shadow` every dispatch with no pointer emits it, grandfathered or not, because the gate does not apply the cutoff to the metric. In an environment whose agents have no pointers the alarm therefore stays in ALARM, which is the expected state until pointers exist or the operator decides to stay in `shadow`. It is not a fault.
+
+**First checks.**
+
+1. Read the mode: `aws ssm get-parameter --name /citadel/governance/release-gate/<ENVIRONMENT> --query Parameter.Value --output text`. `shadow` is the seed outside production; production seeds `strict` and does not raise this alarm.
+2. Find which workflows: in CloudWatch namespace `Citadel/Workflows`, graph `ReleaseDispatchWouldBlock` by `WorkflowId` (dimensions `ReleaseDispatchMode`, `WorkflowId`). `ReleaseDispatchEvaluated` with `ReleaseDispatchOutcome` = `proceed` is the total the gate saw.
+3. Find which agents: the metric has no agent dimension, so take the agents those workflows dispatch and count the ones created at or after `/citadel/governance/effective_at/<ENVIRONMENT>` (or with no `createdAt`) that have no row in `EnvironmentReleasePointersTable` for the organisation and environment ([RELEASE_RUNBOOK.md, section 11](RELEASE_RUNBOOK.md#11-arbiter-env-scoped-dispatch-g3)). Those are the agents `strict` would refuse.
+4. Check `GovernanceModeUnresolved` is 0. An unreadable release-gate parameter reads `strict` and is counted there (`Reason` = `ssm_error` or `invalid_value`), so a gate that unexpectedly refuses is a different case: see [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved).
+
+**Likely causes.**
+
+- The environment is new or the gate is newly deployed and no agent has a release pointer yet.
+- A new agent was created after the cutoff and has not been cut and promoted.
+- A seeded agent (`fabricator`, `demo-echo-agent`, `demo-router-agent`) that no organisation can cut a release for.
+
+**Remediation.** Cut and promote a release for each agent that must keep running ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)), or decide in the change ticket to stay in `shadow`. When the counter is explained, flip the gate: `aws ssm put-parameter --name /citadel/governance/release-gate/<ENVIRONMENT> --type String --value strict --overwrite --region <region>`. A warm container sees it within 5 minutes (300 second cache). To roll back, write `shadow` with the same command. The alarm returns to OK after the next 15 minute period with no would-block datapoint.
+
+**Escalation.** Record the workflows and agents that would be refused. The platform on-call engineer decides between cutting releases and staying in `shadow`; the owner of the environment signs off the flip to `strict`.
+
 <a id="citadel-apps-meta-reconciler"></a>
 ## citadel-apps-meta-reconciler
 
@@ -1111,7 +1136,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 
@@ -1185,6 +1210,8 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 4. If `effective_at` was recorded as a timestamp and the mode is `shadow` or `strict`, confirm the timestamp is back before the first dispatch: without it nothing is grandfathered under `shadow` or `strict` (`cutoff_missing`), and every project is under `permissive`.
 
 **Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
+
+**Release gate parameter (CIT-734).** `/citadel/governance/release-gate/<ENVIRONMENT>` is a fifth operator-flipped mode, a create-only seed in the governance stack (`ReleaseGateModeSeed`, `backend/lib/release-gate-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs the release gate only; every other gate keeps `/citadel/governance/enforce/<ENVIRONMENT>`. A missing or invalid value reads `strict` (fail closed) and counts in `GovernanceModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block) and [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#6-enforcement-modes-per-environment).
 
 **Stack deletion.** The seeds have no delete call, so deleting the backend or governance stack leaves the parameters in place. Delete them by hand if the environment is being retired.
 

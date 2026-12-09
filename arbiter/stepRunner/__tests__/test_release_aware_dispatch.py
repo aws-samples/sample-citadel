@@ -86,6 +86,8 @@ def test_no_release_resolvable_still_dispatches_in_permissive_and_shadow(mode):
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, '_emit_release_dispatch_metric') as mock_metric:
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -110,6 +112,8 @@ def test_strict_no_release_and_not_grandfathered_refuses_dispatch():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, '_resolve_agent_created_at', return_value='2026-06-01T00:00:00Z'), \
          patch.object(executor, 'handle_node_failure') as mock_fail:
@@ -139,6 +143,8 @@ def test_strict_no_release_but_grandfathered_dispatches():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, '_dynamodb', fake_dynamodb):
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -159,6 +165,8 @@ def test_strict_no_release_without_usable_cutoff_refuses_dispatch(cutoff, caplog
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, 'handle_node_failure') as mock_fail, \
          caplog.at_level('ERROR'):
@@ -189,6 +197,8 @@ def test_strict_resolved_release_dispatches():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, '_dynamodb', fake_dynamodb):
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -211,6 +221,8 @@ def test_strict_lookup_failed_always_refuses_even_pre_flip():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, 'handle_node_failure') as mock_fail:
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -232,6 +244,8 @@ def test_strict_lookup_failed_in_shadow_mode_still_dispatches_with_would_block()
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution), \
          patch.object(executor, '_emit_release_dispatch_metric') as mock_metric:
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -259,6 +273,8 @@ def test_no_agent_id_on_node_resolves_release_with_empty_target_id():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release', return_value=fake_resolution) as mock_resolve:
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
         try:
@@ -308,6 +324,8 @@ def test_strict_empty_org_refuses_and_marks_node_failed():
          patch.object(executor, '_executions_table', fake_exec_table), \
          patch.object(executor, '_workflows_table', fake_wf_table), \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release') as mock_resolve, \
          patch.object(executor, '_emit_release_dispatch_metric') as mock_metric:
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
@@ -343,6 +361,8 @@ def test_shadow_empty_org_proceeds_unchanged():
 
     with ctx[0], ctx[1], ctx[2], \
          patch.object(executor, 'load_governance_state', return_value=fake_state), \
+         patch.object(executor, 'resolve_release_gate_mode',
+                      return_value=fake_state.enforcement_mode), \
          patch.object(executor, 'resolve_release') as mock_resolve, \
          patch.object(executor, '_dynamodb', fake_dynamodb), \
          patch.object(executor, '_emit_release_dispatch_metric') as mock_metric:
