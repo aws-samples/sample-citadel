@@ -30,7 +30,6 @@ import type {
   InvokeRequest,
   InvokeResponse,
   JsonSchema,
-  VendedCredentials,
 } from "./base";
 import type { RegistryService } from "../../services/registry-service";
 import type { CommandSender } from "./invoke-support";
@@ -38,7 +37,6 @@ import {
   NO_RESPONSE_TEXT,
   extractTextOutput,
   isAsyncIterable,
-  vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
 import { authorizeAgentCoreRuntimeInvoke } from "../../utils/agentcore-runtime-identity";
@@ -284,12 +282,6 @@ export class AgentCoreRuntimeAdapter implements AgentSourceAdapter {
       }
       throw err;
     }
-  }
-
-  async vendCredentials(
-    invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return vendImportCredentials(invocation);
   }
 
   /** Resolve the control-plane sender, building a real client when none injected. */

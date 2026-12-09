@@ -11,17 +11,13 @@
  * (the single source of truth) and re-exported for convenience — they are not
  * redefined here.
  */
-import type {
-  AgentInvocationProtocol,
-  AgentInvocationBlock,
-} from "../../services/registry-service";
+import type { AgentInvocationProtocol } from "../../services/registry-service";
 import type {
   AgentCandidate,
   AgentCapabilityDescriptor,
   HealthCheckResult,
   InvokeRequest,
   InvokeResponse,
-  VendedCredentials,
 } from "./types";
 
 // Single import surface: re-export the normalized types and the descriptor
@@ -43,7 +39,7 @@ export type {
 } from "../../services/registry-service";
 
 /**
- * A reference to an agent for describe/healthCheck/vendCredentials/invoke:
+ * A reference to an agent for describe/healthCheck/invoke:
  * either a discovered candidate or a bare adapter-specific string handle.
  */
 export type AgentRef = AgentCandidate | string;
@@ -64,14 +60,6 @@ export interface AgentSourceAdapter {
 
   /** Confirm the target is reachable without invoking it. */
   healthCheck(ref: AgentRef): Promise<HealthCheckResult>;
-
-  /**
-   * Vend short-lived, least-privilege credentials for invoking the target,
-   * derived from its invocation block (cross-account role + optional
-   * ExternalId). Unused by the dispatch paths today — wired in a later
-   * increment.
-   */
-  vendCredentials(invocation: AgentInvocationBlock): Promise<VendedCredentials>;
 
   /** Invoke the agent with a normalized request and return a normalized response. */
   invoke(

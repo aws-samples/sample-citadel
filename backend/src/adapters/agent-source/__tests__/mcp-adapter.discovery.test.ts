@@ -4,7 +4,7 @@
  * tools/list. Global fetch is injected as a fake — no live network.
  */
 import { McpAdapter } from "../mcp-adapter";
-import type { AgentCapabilityDescriptor, AgentInvocationBlock } from "../base";
+import type { AgentCapabilityDescriptor } from "../base";
 import { UrlRejectedError } from "../../../utils/url-safety";
 
 const URL_ = "https://mcp.example.com/rpc";
@@ -183,19 +183,6 @@ describe("McpAdapter.healthCheck (US-IMP-011)", () => {
     const res = await adapter.healthCheck(URL_);
     expect(res.reachable).toBe(false);
     expect(res.detail).toContain("ETIMEDOUT");
-  });
-});
-
-describe("McpAdapter.vendCredentials", () => {
-  it("returns minimal credentials (no roleArn ⇒ no assume) instead of throwing", async () => {
-    const adapter = new McpAdapter();
-    const invocation: AgentInvocationBlock = {
-      protocol: "MCP",
-      target: URL_,
-      auth: { mode: "NONE" },
-      mode: "sync",
-    };
-    await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
   });
 });
 

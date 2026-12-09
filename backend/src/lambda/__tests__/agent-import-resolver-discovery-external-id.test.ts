@@ -6,13 +6,13 @@
  * role. They used to forward a tenant-chosen `discoveryExternalId`, which left
  * the confused-deputy guard CIT-406 put on invoke / attest / test open on
  * these hops. Each hop now resolves the caller organisation's id through
- * `resolveHopExternalId` and rejects the client field the way
- * `rejectClientExternalId` does.
+ * `resolveHopExternalId`. The `discoveryExternalId` arguments are gone from the
+ * GraphQL schema (CIT-504), so AppSync refuses a client that sends one; the
+ * resolver does not read the value, and these tests pin that a stray one is
+ * never forwarded.
  *
  * Mocking: `resolveHopExternalId` is stubbed (the real one is covered in
- * utils/__tests__/external-id.test.ts); the real `rejectClientExternalId` and
- * `assumeRoleCredentials`-adjacent pure helpers are kept so the guard under
- * test is the production one.
+ * utils/__tests__/external-id.test.ts).
  */
 
 // ── Mock RegistryService (nothing is persisted by a discovery hop) ────────
@@ -139,7 +139,6 @@ const REF = `arn:aws:lambda:us-east-1:${TARGET_ACCOUNT}:function:imported`;
 const QUEUE_URL =
   "https://sqs.us-east-1.amazonaws.com/111122223333/citadel-fabricator-queue-dev";
 const TENANT_ID = "tenant-chosen-id";
-const MINTED_MESSAGE = /external id is minted by the platform/;
 
 const identity = { sub: "user-1" };
 
@@ -225,13 +224,15 @@ describe("discoverAgents SCAN presents the organisation's external id", () => {
     });
   });
 
-  it("rejects a client-supplied discoveryExternalId before any lookup or assume", async () => {
-    await expect(
-      handler(scanEvent({ discoveryExternalId: TENANT_ID })),
-    ).rejects.toThrow(MINTED_MESSAGE);
+  it("ignores a stray discoveryExternalId: the organisation's id is the one handed to the scan", async () => {
+    await handler(scanEvent({ discoveryExternalId: TENANT_ID }));
 
-    expect(mockResolveHop).not.toHaveBeenCalled();
-    expect(mockTagScanDiscover).not.toHaveBeenCalled();
+    expect(mockTagScanDiscover.mock.calls[0][0].discoveryExternalId).toBe(
+      ORG_ID,
+    );
+    expect(JSON.stringify(mockTagScanDiscover.mock.calls)).not.toContain(
+      TENANT_ID,
+    );
   });
 
   it("fails closed when the organisation's id cannot be resolved", async () => {
@@ -263,15 +264,16 @@ describe("discoverAgents SCAN presents the organisation's external id", () => {
     );
   });
 
-  it("rejects a client id even when no role is supplied (the field is never accepted)", async () => {
-    await expect(
-      handler(
-        event("discoverAgents", {
-          input: { source: "SCAN", discoveryExternalId: TENANT_ID },
-        }),
-      ),
-    ).rejects.toThrow(MINTED_MESSAGE);
-    expect(mockTagScanDiscover).not.toHaveBeenCalled();
+  it("a stray client id is not forwarded even when no role is supplied", async () => {
+    await handler(
+      event("discoverAgents", {
+        input: { source: "SCAN", discoveryExternalId: TENANT_ID },
+      }),
+    );
+    expect(mockResolveHop).not.toHaveBeenCalled();
+    expect(mockTagScanDiscover.mock.calls[0][0].discoveryExternalId).toBe(
+      undefined,
+    );
   });
 });
 
@@ -298,14 +300,14 @@ describe("describeAgentCandidate presents the organisation's external id", () =>
     expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe(ORG_ID);
   });
 
-  it("rejects a client-supplied discoveryExternalId before any lookup or assume", async () => {
-    await expect(
-      handler(describeEvent({ discoveryExternalId: TENANT_ID })),
-    ).rejects.toThrow(MINTED_MESSAGE);
+  it("ignores a stray discoveryExternalId: the discovery role is assumed with the organisation's id", async () => {
+    await handler(describeEvent({ discoveryExternalId: TENANT_ID }));
 
-    expect(mockResolveHop).not.toHaveBeenCalled();
-    expect(mockAssumeRoleCredentials).not.toHaveBeenCalled();
-    expect(mockDescribe).not.toHaveBeenCalled();
+    expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
+    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe(ORG_ID);
+    expect(JSON.stringify(mockAssumeRoleCredentials.mock.calls)).not.toContain(
+      TENANT_ID,
+    );
   });
 
   it("fails closed (no assume, no describe) when the organisation's id cannot be resolved", async () => {
@@ -350,14 +352,15 @@ describe("proposeAgentManifestTier3 presents the organisation's external id", ()
     expect(mockSqsSend).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects a client-supplied discoveryExternalId before any lookup, assume or enqueue", async () => {
-    await expect(
-      handler(proposeEvent({ discoveryExternalId: TENANT_ID })),
-    ).rejects.toThrow(MINTED_MESSAGE);
+  it("ignores a stray discoveryExternalId: the discovery role is assumed with the organisation's id", async () => {
+    await handler(proposeEvent({ discoveryExternalId: TENANT_ID }));
 
-    expect(mockResolveHop).not.toHaveBeenCalled();
-    expect(mockAssumeRoleCredentials).not.toHaveBeenCalled();
-    expect(mockSqsSend).not.toHaveBeenCalled();
+    expect(mockAssumeRoleCredentials).toHaveBeenCalledTimes(1);
+    expect(mockAssumeRoleCredentials.mock.calls[0][1]).toBe(ORG_ID);
+    expect(JSON.stringify(mockAssumeRoleCredentials.mock.calls)).not.toContain(
+      TENANT_ID,
+    );
+    expect(JSON.stringify(mockSqsSend.mock.calls)).not.toContain(TENANT_ID);
   });
 
   it("fails closed (nothing assumed or enqueued) when the organisation's id cannot be resolved", async () => {

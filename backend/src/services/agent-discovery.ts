@@ -257,7 +257,11 @@ export interface TagScanScope {
    * must trust Citadel and the external id.
    */
   discoveryRoleArn?: string;
-  /** STS ExternalId forwarded when assuming {@link discoveryRoleArn}. */
+  /**
+   * STS ExternalId forwarded when assuming {@link discoveryRoleArn}: the
+   * caller organisation's minted id, set by the import resolver. It is not a
+   * client input (CIT-504).
+   */
   discoveryExternalId?: string;
   /**
    * Organisation NAME of the caller (CIT-573): selects the trust-guard mode and

@@ -3,7 +3,6 @@
  * (US-IMP-010). The LambdaClient is injected as a fake — no AWS calls.
  */
 import { LambdaInvokeAdapter } from "../lambda-invoke-adapter";
-import type { AgentInvocationBlock } from "../base";
 
 interface SentCommand {
   constructor: { name: string };
@@ -236,20 +235,5 @@ describe("LambdaInvokeAdapter.healthCheck (US-IMP-010)", () => {
       reachable: false,
       detail: "Function not found",
     });
-  });
-});
-
-describe("LambdaInvokeAdapter.vendCredentials", () => {
-  it("returns minimal credentials (no roleArn ⇒ no assume) instead of throwing", async () => {
-    const adapter = new LambdaInvokeAdapter(undefined, {
-      controlSender: { send: jest.fn() },
-    });
-    const invocation: AgentInvocationBlock = {
-      protocol: "LAMBDA_INVOKE",
-      target: FN_ARN,
-      auth: { mode: "NONE" },
-      mode: "sync",
-    };
-    await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
   });
 });

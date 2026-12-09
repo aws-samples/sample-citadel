@@ -3,8 +3,8 @@
  * implemented.
  *
  * The invocation-dispatcher story implements ONLY `invoke()` on each adapter;
- * discover / describe / healthCheck / vendCredentials are filled in by later
- * import stories and throw this until then.
+ * discover / describe / healthCheck are filled in by later import stories and
+ * throw this until then.
  */
 export class NotImplementedError extends Error {
   constructor(message = "implemented in a later story") {

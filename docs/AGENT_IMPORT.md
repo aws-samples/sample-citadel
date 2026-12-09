@@ -160,7 +160,6 @@ DIAGRAM 2 — Agent Source Adapter pattern (as-built)
                          │   discover()                     │
                          │   describe(ref)                  │
                          │   healthCheck(ref)               │
-                         │   vendCredentials()              │
                          │   invoke(req)                    │
                          └─────────────────┬────────────────┘
                                            │ implemented by
@@ -173,14 +172,13 @@ DIAGRAM 2 — Agent Source Adapter pattern (as-built)
 └──────────────┘└─────────────┘└────────────┘└──────────┘└──────────────┘└──────────────┘
 ```
 
-Each adapter carries five responsibilities:
+Each adapter carries four responsibilities:
 
 | Method | Responsibility | Analogous `ConnectorAdapter` method |
 |--------|----------------|-------------------------------------|
 | `discover()` | Enumerate candidate agents in an account/region/scope | (new — no datastore analogue) |
 | `describe(ref)` | Produce a normalized Agent Capability Descriptor | `spec` + `validate` |
 | `healthCheck(ref)` | Confirm reachability and liveness | `testConnection` |
-| `vendCredentials()` | Obtain scoped, short-lived creds via PolicyManager | `requiredPolicies` |
 | `invoke(req)` | Normalized request to normalized response | `connect` / runtime call |
 
 The as-built interface (`backend/src/adapters/agent-source/base.ts` + `types.ts`):
@@ -203,7 +201,6 @@ export interface AgentSourceAdapter {
   discover(scope: unknown): Promise<AgentCandidate[]>;          // enumerate candidates
   describe(ref: AgentRef): Promise<AgentCapabilityDescriptor>;  // normalize one candidate
   healthCheck(ref: AgentRef): Promise<HealthCheckResult>;       // reachability without invoking
-  vendCredentials(invocation: AgentInvocationBlock): Promise<VendedCredentials>; // scoped creds
   invoke(
     req: InvokeRequest,
     descriptor: AgentCapabilityDescriptor,
@@ -219,9 +216,9 @@ export class AgentSourceAdapterRegistry {
 }
 ```
 
-Two as-built corrections to the original design: the adapter keys on the **`protocol`** discriminator (`AgentInvocationProtocol`, the single source of truth in `registry-service.ts`), not a `substrate` enum; and inferred-field confidence is the three-value `Confidence` union (`'high' | 'medium' | 'low'`), surfaced on the descriptor as `fieldConfidence?: Record<string, Confidence>` — not a `0..1` float. `buildDefaultAgentSourceRegistry()` (`registry-factory.ts`) registers the five dispatchable protocol adapters; `discover`/`describe`/`healthCheck`/`vendCredentials` are implemented per the import stories (the invocation-dispatcher increment shipped `invoke()` first, with `NotImplementedError` as the placeholder for the rest on adapters that have not yet filled them in).
+Two as-built corrections to the original design: the adapter keys on the **`protocol`** discriminator (`AgentInvocationProtocol`, the single source of truth in `registry-service.ts`), not a `substrate` enum; and inferred-field confidence is the three-value `Confidence` union (`'high' | 'medium' | 'low'`), surfaced on the descriptor as `fieldConfidence?: Record<string, Confidence>` — not a `0..1` float. `buildDefaultAgentSourceRegistry()` (`registry-factory.ts`) registers the five dispatchable protocol adapters; `discover`/`describe`/`healthCheck` are implemented per the import stories (the invocation-dispatcher increment shipped `invoke()` first, with `NotImplementedError` as the placeholder for the rest on adapters that have not yet filled them in).
 
-How it mirrors `ConnectorAdapter`: the connector pattern exposes `category`, `spec`, `requiredPolicies`, `testConnection`, `connect`, `disconnect`, and optional `provision`/`deprovision`/`getMetrics`/`validate`. The Agent Source Adapter keeps the same shape — a typed discriminator (`protocol` vs `category`), a capability/spec description, a policy declaration, a reachability test, and a runtime call — and adds `discover()` because foreign agents must be found before they can be described. `vendCredentials()` plays the role `requiredPolicies()` plays for connectors: it is the single choke point where short-lived, least-privilege credentials are obtained (via PolicyManager scoped-role assume for a cross-account invoke). ECS/EKS/EC2 are **discovery substrates**: their candidates invoke over `HTTP_ENDPOINT`, but discover/describe are substrate-specific (resolving the service's HTTP endpoint), so they ship as dedicated `Ecs/Eks/Ec2SourceAdapter`s dispatched by `getDiscoveryAdapterForSubstrate()` (`agent-discovery.ts`) rather than through the protocol-keyed registry.
+How it mirrors `ConnectorAdapter`: the connector pattern exposes `category`, `spec`, `requiredPolicies`, `testConnection`, `connect`, `disconnect`, and optional `provision`/`deprovision`/`getMetrics`/`validate`. The Agent Source Adapter keeps the same shape — a typed discriminator (`protocol` vs `category`), a capability/spec description, a policy declaration, a reachability test, and a runtime call — and adds `discover()` because foreign agents must be found before they can be described. The interface has no credential method. The credentials for a cross-account invoke come from one shared helper, `vendImportCredentials` (`backend/src/adapters/agent-source/invoke-support.ts`), which the import resolver and the agent message handler call before they build an adapter; it does the PolicyManager scoped-role assume and hands ready credentials to the adapter (see [Stage 3: Interfacing](#stage-3-interfacing)). An earlier `vendCredentials()` adapter method had no caller and was removed (CIT-716). ECS/EKS/EC2 are **discovery substrates**: their candidates invoke over `HTTP_ENDPOINT`, but discover/describe are substrate-specific (resolving the service's HTTP endpoint), so they ship as dedicated `Ecs/Eks/Ec2SourceAdapter`s dispatched by `getDiscoveryAdapterForSubstrate()` (`agent-discovery.ts`) rather than through the protocol-keyed registry.
 
 ## Architecture
 
@@ -263,7 +260,7 @@ Component responsibilities:
 |-----------|--------|----------------|
 | Import Wizard (`ImportAgentWizard.tsx`) | As-built | 5-step UI: source, candidates, descriptor review, invocation+test, governance+register (+ Tier-3 panel) |
 | `agent-import-resolver` | As-built | AppSync resolver driving discovery, import, attest, test, probe, Tier-3, reachability, and gateway publish |
-| AgentSourceAdapter registry | As-built | Routes `discover/describe/healthCheck/vendCredentials/invoke` to the protocol/substrate adapter |
+| AgentSourceAdapter registry | As-built | Routes `discover/describe/healthCheck/invoke` to the protocol/substrate adapter |
 | `RegistryService` | Today | Persists the CUSTOM descriptor record; reused for the import sub-blocks |
 | `agent-message-handler` | As-built (generalized) | Protocol dispatcher keyed on `invocation.protocol`, `IMPORT_ENABLED`-gated, with the unchanged legacy AgentCore fallback |
 | PolicyManager | Today | Vends the cross-account scoped invoke role (`vendImportCredentials`) |
@@ -337,7 +334,7 @@ Tier 3 is the bridge for opaque EC2/ECS agents where no contract is published. I
 
 ### Stage 3: Interfacing
 
-Interfacing wires a normalized invocation path. The substrate adapter's `vendCredentials()` obtains a scoped invoke role from PolicyManager, restricted to exactly the one target ARN. `invoke(req)` maps a normalized request to the substrate's protocol and normalizes the response. The protocol dispatch table:
+Interfacing wires a normalized invocation path. `vendImportCredentials` obtains a scoped invoke role from PolicyManager, restricted to exactly the one target ARN, before the substrate adapter is built. `invoke(req)` maps a normalized request to the substrate's protocol and normalizes the response. The protocol dispatch table:
 
 | Protocol | API / mechanism | Auth |
 |----------|-----------------|------|
@@ -652,11 +649,11 @@ The same value goes on every role of that organisation (invoke, analysis, discov
 |---|---|
 | Invoke (`agent-message-handler`, `vendImportCredentials`) | the record's organisation; legacy rule below |
 | Activation analysis role (`assumeAnalysisRoleClient`) | the record's organisation; legacy rule below |
-| `testImportedAgent` / `probeAgentCandidate` with a cross-account `invocationRoleArn` | the caller's organisation; a supplied `invocationExternalId` is rejected |
+| `testImportedAgent` / `probeAgentCandidate` with a cross-account `invocationRoleArn` | the caller's organisation; the input has no external id field |
 | `importAgent` with a cross-account `invocationRoleArn` | must resolve (fail closed) before the record is written; a supplied id is rejected |
-| `discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3` with a `discoveryRoleArn` | the caller's organisation (`Hop` = `import-discover`, `import-describe`, `import-propose`); a supplied `discoveryExternalId` is rejected, with or without a role |
+| `discoverAgents` SCAN, `describeAgentCandidate`, `proposeAgentManifestTier3` with a `discoveryRoleArn` | the caller's organisation (`Hop` = `import-discover`, `import-describe`, `import-propose`); the operations have no external id argument |
 
-The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` field was removed from `DiscoverAgentsInput` because it could never carry a usable value. The `discoveryExternalId` arguments of `describeAgentCandidate` and `proposeAgentManifestTier3` are still in the GraphQL schema, and any non-empty value there fails with `external id is minted by the platform`. The import wizard sends none of these. Add the organisation's trust policy (Team > Organisations) to the discovery role before using it.
+The discovery hops run before any record exists, so there is no stored id and no legacy path: they always present the organisation's id. The `discoveryExternalId` field was removed from `DiscoverAgentsInput`, and the `discoveryExternalId` arguments of `describeAgentCandidate` and `proposeAgentManifestTier3` were removed from the GraphQL schema (CIT-504), because they could never carry a usable value. A client that still sends one now gets a GraphQL validation error. The import wizard sends none of these. Add the organisation's trust policy (Team > Organisations) to the discovery role before using it.
 
 **Fail closed.** If the organisation does not exist (or its name was deleted), or no id has been issued, the hop throws and nothing is assumed. The lookup is cached for 60 seconds.
 
@@ -906,7 +903,7 @@ Identity and credentials:
 - Discovery role: read-only describe/list, the minimum to enumerate and introspect. Never write, never invoke.
 - Per-agent invoke role: vended by PolicyManager, scoped to exactly one target ARN. Imported agents do not share an invoke role.
 - Cross-account: `AssumeRole` plus an external ID to defeat the confused-deputy problem. `PolicyManager.assumeScopedRole` refuses any hop whose target role is in a different account than the calling identity unless a non-blank external ID is supplied; in-account hops are unchanged.
-- External ID: Citadel mints one STS external id per organisation (192 bits, `crypto.randomBytes(24)`, base64url) and presents it on every cross-account role hop made for that organisation. A tenant cannot choose it, so one tenant cannot name another tenant's role plus a guessable id and have Citadel assume it. The id is stored once, in the organisations table (`EXTERNAL_ID#<organisation name>`, written once with a conditional put), and is read at hop time from the record's organisation. New imports store no id: `importAgent` rejects a supplied `invocationExternalId` (or `invocation.externalId`) with `external id is minted by the platform`, and `invocation.externalIdRef` is not written. See [Organisation external id](#organisation-external-id).
+- External ID: Citadel mints one STS external id per organisation (192 bits, `crypto.randomBytes(24)`, base64url) and presents it on every cross-account role hop made for that organisation. A tenant cannot choose it, so one tenant cannot name another tenant's role plus a guessable id and have Citadel assume it. The id is stored once, in the organisations table (`EXTERNAL_ID#<organisation name>`, written once with a conditional put), and is read at hop time from the record's organisation. The GraphQL inputs take no external id: `ImportAgentInput.invocationExternalId` and `TestImportedAgentInput.invocationExternalId` were removed with the discovery arguments (CIT-504), and a client that still sends one gets a GraphQL validation error. New imports store no id: `importAgent` rejects an `invocation.externalId` smuggled into the manifest's nested `invocation` block (AWSJSON, which the schema does not validate) with `external id is minted by the platform`, and `invocation.externalIdRef` is not written. See [Organisation external id](#organisation-external-id).
 - Secrets: API keys, OAuth client secrets, and bearer tokens live in Secrets Manager and are referenced by `secretRef`. They never enter the descriptor record.
 
 Governance (as-built). Every import is recorded and gated through the existing governance engine:

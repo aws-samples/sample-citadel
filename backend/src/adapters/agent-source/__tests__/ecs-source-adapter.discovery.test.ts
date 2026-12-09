@@ -3,9 +3,9 @@
  * (US-IMP-018). ECS is a DISCOVERY SUBSTRATE: discover/describe/healthCheck are
  * ECS-specific (they resolve the service's HTTP endpoint), but the resulting
  * candidate's INVOCATION protocol is HTTP_ENDPOINT — invoke/test flow through
- * the existing HTTP adapter, so this adapter's invoke()/vendCredentials() are
- * NotImplemented stubs. The ECS + ELBv2 clients and global fetch are injected as
- * fakes — there are NO live AWS calls and NO live network.
+ * the existing HTTP adapter, so this adapter's invoke() is a NotImplemented
+ * stub. The ECS + ELBv2 clients and global fetch are injected as fakes — there
+ * are NO live AWS calls and NO live network.
  */
 import { EcsSourceAdapter } from "../ecs-source-adapter";
 import { NotImplementedError } from "../not-implemented";
@@ -405,23 +405,16 @@ describe("EcsSourceAdapter.healthCheck (US-IMP-018)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// invoke / vendCredentials — NotImplemented (ECS invokes via HTTP_ENDPOINT)
+// invoke — NotImplemented (ECS invokes via HTTP_ENDPOINT)
 // ---------------------------------------------------------------------------
 
-describe("EcsSourceAdapter invoke/vendCredentials are NotImplemented stubs", () => {
+describe("EcsSourceAdapter invoke is a NotImplemented stub", () => {
   const invocation: AgentInvocationBlock = {
     protocol: "HTTP_ENDPOINT",
     target: "https://agent.example.com",
     auth: { mode: "NONE" },
     mode: "sync",
   };
-
-  it("vendCredentials throws NotImplementedError (no AWS invoke role for ECS)", async () => {
-    const adapter = new EcsSourceAdapter({});
-    await expect(adapter.vendCredentials(invocation)).rejects.toBeInstanceOf(
-      NotImplementedError,
-    );
-  });
 
   it("invoke throws NotImplementedError (invoke flows through the HTTP adapter)", async () => {
     const adapter = new EcsSourceAdapter({});
