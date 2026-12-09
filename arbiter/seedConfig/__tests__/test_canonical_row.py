@@ -13,6 +13,7 @@ Verifies:
 import sys
 import os
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock, call
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -35,6 +36,7 @@ from index import (  # noqa: E402
     FABRICATOR_AGENT_ID,
     _write_canonical_and_pointer,
     _copy_s3_to_scoped_key,
+    _format_created_at,
 )
 
 REGISTRY_ID = "fake-registry-id"
@@ -55,7 +57,7 @@ class FakeTable:
         key = Item.get('agentId') or Item.get('unitId') or Item.get('layerId')
         self.items[key] = dict(Item)
 
-    def get_item(self, *, Key):
+    def get_item(self, *, Key, **_kwargs):
         key = list(Key.values())[0]
         item = self.items.get(key)
         return {'Item': item} if item else {}
@@ -141,6 +143,195 @@ class TestWriteCanonicalAndPointer:
 
 
 # ---------------------------------------------------------------------------
+# createdAt on the canonical row (CIT-742)
+# ---------------------------------------------------------------------------
+class TestFormatCreatedAt:
+    """One formatter for every createdAt the seeder writes: the form of the
+    other rows in the table, ``YYYY-MM-DDTHH:MM:SS.mmmZ``. The release gate
+    compares these strings lexicographically, so a second form would sort
+    wrongly against the cutoff."""
+
+    def test_utc_datetime_is_written_with_milliseconds_and_z(self):
+        value = datetime(2026, 9, 30, 10, 55, 19, 870655, tzinfo=timezone.utc)
+        assert _format_created_at(value) == '2026-09-30T10:55:19.870Z'
+
+    def test_microseconds_are_truncated_not_rounded(self):
+        value = datetime(2026, 9, 30, 10, 55, 19, 999999, tzinfo=timezone.utc)
+        assert _format_created_at(value) == '2026-09-30T10:55:19.999Z'
+
+    def test_an_offset_datetime_is_converted_to_utc(self):
+        tz = timezone(timedelta(hours=2))
+        value = datetime(2026, 9, 30, 10, 0, 0, 5000, tzinfo=tz)
+        assert _format_created_at(value) == '2026-09-30T08:00:00.005Z'
+
+    def test_a_naive_datetime_is_taken_as_utc(self):
+        assert _format_created_at(datetime(2026, 9, 30, 1, 2, 3)) == (
+            '2026-09-30T01:02:03.000Z'
+        )
+
+    def test_a_registry_iso_string_with_offset_is_rewritten(self):
+        # The form `aws agent-registry-control get-registry-record` prints.
+        assert _format_created_at('2026-09-30T10:55:19.870655+00:00') == (
+            '2026-09-30T10:55:19.870Z'
+        )
+
+    def test_a_string_already_in_the_row_form_is_unchanged(self):
+        assert _format_created_at('2026-09-26T08:12:25.545Z') == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_second_precision_string_gets_milliseconds(self):
+        assert _format_created_at('2026-01-01T00:00:00Z') == (
+            '2026-01-01T00:00:00.000Z'
+        )
+
+    def test_none_and_empty_values_give_none(self):
+        assert _format_created_at(None) is None
+        assert _format_created_at('') is None
+        assert _format_created_at('   ') is None
+
+    def test_a_string_that_is_not_a_timestamp_gives_none(self):
+        assert _format_created_at('yesterday') is None
+        assert _format_created_at('2026-13-45T00:00:00Z') is None
+
+    def test_a_value_of_another_type_gives_none(self):
+        assert _format_created_at(1790000000) is None
+        assert _format_created_at(object()) is None
+        assert _format_created_at(MagicMock()) is None
+
+    def test_formatted_values_sort_in_time_order_as_strings(self):
+        earlier = _format_created_at('2026-06-14T11:16:00Z')
+        later = _format_created_at(
+            datetime(2026, 6, 14, 11, 16, 0, 565000, tzinfo=timezone.utc)
+        )
+        assert earlier < later
+
+
+class TestCanonicalRowCreatedAt:
+    _CONFIG = {'name': 'echo', 'filename': 'echo.py', 'description': 'x',
+               'schema': {}, 'version': '1', 'action': {}}
+
+    def _write(self, table, created_at, rid=ECHO_RECORD_ID):
+        _write_canonical_and_pointer(
+            table, 'demo-echo-agent',
+            {'recordId': rid, 'status': 'APPROVED', 'createdAt': created_at},
+            self._CONFIG, description='x', categories=['a'],
+        )
+
+    def test_a_datetime_from_the_registry_is_stamped_in_the_row_form(self):
+        table = FakeTable()
+        self._write(table, datetime(2026, 9, 26, 8, 12, 25, 545280,
+                                    tzinfo=timezone.utc))
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_the_pointer_row_carries_no_createdAt(self):
+        table = FakeTable()
+        self._write(table, '2026-09-26T08:12:25.545Z')
+        assert 'createdAt' not in table.items['demo-echo-agent']
+
+    def test_a_second_run_without_a_registry_createdAt_keeps_the_first_value(self):
+        table = FakeTable()
+        self._write(table, '2026-09-26T08:12:25.545Z')
+        self._write(table, None)
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_value_set_by_hand_survives_a_run_with_no_registry_createdAt(self):
+        table = FakeTable()
+        table.items[ECHO_RECORD_ID] = {
+            'agentId': ECHO_RECORD_ID,
+            'config': {'filename': 'old.py'},
+            'createdAt': '2026-09-26T08:12:25.545Z',
+        }
+        self._write(table, None)
+        row = table.items[ECHO_RECORD_ID]
+        assert row['createdAt'] == '2026-09-26T08:12:25.545Z'
+        # The rest of the row is still refreshed.
+        assert row['config']['filename'] == 'echo.py'
+
+    def test_an_unparseable_registry_value_keeps_the_existing_value(self):
+        table = FakeTable()
+        table.items[ECHO_RECORD_ID] = {
+            'agentId': ECHO_RECORD_ID,
+            'createdAt': '2026-09-26T08:12:25.545Z',
+        }
+        self._write(table, 'not a time')
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_registry_createdAt_is_stamped_over_a_row_that_has_none(self):
+        table = FakeTable()
+        table.items[ECHO_RECORD_ID] = {'agentId': ECHO_RECORD_ID}
+        self._write(table, '2026-09-26T08:12:25.545Z')
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_registry_createdAt_wins_over_a_different_existing_value(self):
+        """The registry holds the creation time; a re-seed corrects a wrong
+        value instead of keeping it."""
+        table = FakeTable()
+        table.items[ECHO_RECORD_ID] = {
+            'agentId': ECHO_RECORD_ID,
+            'createdAt': '2026-11-27T11:25:00.474Z',
+        }
+        self._write(table, '2026-09-26T08:12:25.545Z')
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_no_createdAt_anywhere_leaves_the_attribute_absent(self):
+        table = FakeTable()
+        self._write(table, None)
+        assert 'createdAt' not in table.items[ECHO_RECORD_ID]
+
+    def test_an_empty_existing_createdAt_is_not_carried_forward(self):
+        table = FakeTable()
+        table.items[ECHO_RECORD_ID] = {'agentId': ECHO_RECORD_ID,
+                                       'createdAt': ''}
+        self._write(table, None)
+        assert 'createdAt' not in table.items[ECHO_RECORD_ID]
+
+    def test_the_table_is_not_read_when_the_registry_gave_a_createdAt(self):
+        table = MagicMock()
+        self._write(table, '2026-09-26T08:12:25.545Z')
+        table.get_item.assert_not_called()
+
+    def test_a_failed_read_still_writes_the_row(self):
+        from botocore.exceptions import ClientError
+        table = MagicMock()
+        table.get_item.side_effect = ClientError(
+            {'Error': {'Code': 'AccessDeniedException'}}, 'GetItem'
+        )
+        self._write(table, None)
+        canonical = table.put_item.call_args_list[0].kwargs['Item']
+        assert canonical['agentId'] == ECHO_RECORD_ID
+        assert 'createdAt' not in canonical
+        assert table.put_item.call_count == 2  # canonical + pointer
+
+    def test_the_read_asks_for_the_canonical_key_only(self):
+        table = FakeTable()
+        table.get_item = MagicMock(return_value={})
+        self._write(table, None)
+        assert table.get_item.call_args.kwargs['Key'] == {
+            'agentId': ECHO_RECORD_ID
+        }
+
+    def test_the_registry_unavailable_fallback_row_is_unchanged(self):
+        table = MagicMock()
+        _write_canonical_and_pointer(
+            table, 'test-agent', None, {'name': 'test'},
+            description='t', categories=[],
+        )
+        table.get_item.assert_not_called()
+        assert table.put_item.call_count == 1
+
+
+# ---------------------------------------------------------------------------
 # _copy_s3_to_scoped_key unit tests
 # ---------------------------------------------------------------------------
 class TestCopyS3ToScopedKey:
@@ -210,7 +401,10 @@ class TestHandlerCanonicalRows:
     """End-to-end: handler writes canonical + pointer rows for seeded agents."""
 
     def _run_handler(self, registry_client, existing_records=None,
-                     smoke=False):
+                     smoke=False, table=None, list_client=None):
+        """``table`` pre-loads the DynamoDB fake; ``list_client`` makes the
+        run call the real ``list_agent_records`` against that boto3 stand-in
+        instead of the ``list_mock`` below."""
         existing_records = existing_records or []
         created = {}
         approved = set()
@@ -262,9 +456,20 @@ class TestHandlerCanonicalRows:
                 )
             return mock
 
-        table = FakeTable()
+        if table is None:
+            table = FakeTable()
         mock_dynamodb = MagicMock()
         mock_dynamodb.Table.return_value = table
+
+        if list_client is not None:
+            list_patch = patch(
+                'catalog.registry_client._get_client',
+                return_value=list_client,
+            )
+        else:
+            list_patch = patch(
+                'catalog.registry_client.list_agent_records', list_mock,
+            )
 
         env = dict(os.environ)
         env['REGISTRY_ID'] = REGISTRY_ID
@@ -277,7 +482,7 @@ class TestHandlerCanonicalRows:
         with patch.dict(os.environ, env, clear=True), \
              patch('index.boto3') as mock_boto3, \
              patch('index._SETTLE_SLEEP', 0), \
-             patch('catalog.registry_client.list_agent_records', list_mock), \
+             list_patch, \
              patch('cfnresponse.send') as mock_send:
             mock_boto3.resource.return_value = mock_dynamodb
             mock_boto3.client.side_effect = _client_factory
@@ -342,6 +547,118 @@ class TestHandlerCanonicalRows:
         # Pointer exists
         assert 'demo-echo-agent' in table2.items
         assert table2.items['demo-echo-agent']['_canonicalRecordId'] == ECHO_RECORD_ID
+
+    # -- createdAt (CIT-742) ------------------------------------------------
+    _CREATED = {
+        'fabricator': datetime(2026, 9, 30, 10, 55, 19, 870655,
+                               tzinfo=timezone.utc),
+        'demo-echo-agent': datetime(2026, 9, 26, 8, 12, 25, 545280,
+                                    tzinfo=timezone.utc),
+    }
+
+    def _list_client(self, with_created_at=True):
+        """boto3 stand-in for ListRegistryRecords: APPROVED records for the
+        seeded system agents, createdAt as a datetime like real boto3."""
+        ids = {'fabricator': FABRICATOR_RECORD_ID,
+               'demo-echo-agent': ECHO_RECORD_ID}
+        summaries = []
+        for name, rid in ids.items():
+            summary = {'recordId': rid, 'displayName': name,
+                       'status': 'APPROVED', 'updatedAt': datetime(
+                           2026, 11, 19, tzinfo=timezone.utc)}
+            if with_created_at:
+                summary['createdAt'] = self._CREATED[name]
+            summaries.append(summary)
+        client = MagicMock(name='list-registry-client')
+        client.list_registry_records.return_value = {
+            'registryRecords': summaries,
+        }
+        return client
+
+    def test_rows_without_createdAt_get_the_registry_creation_time(self):
+        """The dev defect: a seeded row had no createdAt because the list
+        call dropped it. The record's own creation time is stamped now."""
+        table = FakeTable()
+        table.items[FABRICATOR_RECORD_ID] = {'agentId': FABRICATOR_RECORD_ID}
+        table.items[ECHO_RECORD_ID] = {'agentId': ECHO_RECORD_ID}
+        table, send = self._run_handler(
+            _make_registry_client(), table=table,
+            list_client=self._list_client(),
+        )
+        assert send.call_args[0][2] == 'SUCCESS'
+        assert table.items[FABRICATOR_RECORD_ID]['createdAt'] == (
+            '2026-09-30T10:55:19.870Z'
+        )
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_later_run_whose_list_has_no_createdAt_keeps_the_value(self):
+        table = FakeTable()
+        table.items[FABRICATOR_RECORD_ID] = {
+            'agentId': FABRICATOR_RECORD_ID,
+            'createdAt': '2026-09-30T10:55:19.870Z',
+        }
+        table.items[ECHO_RECORD_ID] = {
+            'agentId': ECHO_RECORD_ID,
+            'createdAt': '2026-09-26T08:12:25.545Z',
+        }
+        table, send = self._run_handler(
+            _make_registry_client(), table=table,
+            list_client=self._list_client(with_created_at=False),
+        )
+        assert send.call_args[0][2] == 'SUCCESS'
+        assert table.items[FABRICATOR_RECORD_ID]['createdAt'] == (
+            '2026-09-30T10:55:19.870Z'
+        )
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
+
+    def test_a_record_created_by_this_run_is_stamped_in_the_row_form(self):
+        """The real create call returns only ``recordArn`` and ``status``
+        (no ``recordId``, no ``createdAt``), so a record created by this run
+        is settled through the list call. The list summary carries the
+        creation time as a ``datetime``; it must reach the row as the
+        row-form string."""
+        created_names = set()
+        client = MagicMock(name='agent-registry-control-mock')
+
+        def _create(**kwargs):
+            created_names.add(kwargs.get('name'))
+            return {
+                'recordArn': 'arn:aws:bedrock-agentcore:us-east-1:'
+                             '123456789012:registry/r/record/new',
+                'status': 'CREATING',
+            }
+
+        client.create_registry_record.side_effect = _create
+        client.submit_registry_record_for_approval.return_value = {
+            'status': 'APPROVED'
+        }
+
+        ids = {'fabricator': FABRICATOR_RECORD_ID,
+               'demo-echo-agent': ECHO_RECORD_ID}
+
+        def _list(**kwargs):
+            # Before the create call the registry holds no record; after it,
+            # the settled record is listed with its creation time.
+            return {'registryRecords': [
+                {'recordId': ids[name], 'displayName': name,
+                 'status': 'APPROVED', 'createdAt': self._CREATED[name],
+                 'updatedAt': datetime(2026, 11, 19, tzinfo=timezone.utc)}
+                for name in ids if name in created_names
+            ]}
+
+        list_client = MagicMock(name='list-registry-client')
+        list_client.list_registry_records.side_effect = _list
+
+        table, send = self._run_handler(client, list_client=list_client)
+        assert send.call_args[0][2] == 'SUCCESS'
+        assert 'demo-echo-agent' in created_names
+        assert table.items[ECHO_RECORD_ID]['createdAt'] == (
+            '2026-09-26T08:12:25.545Z'
+        )
 
     def test_orgId_all_organizations_in_descriptor(self):
         """Registry descriptor carries orgId='All Organizations', not ''."""

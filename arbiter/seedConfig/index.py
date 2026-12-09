@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 import boto3
 import cfnresponse
 from botocore.exceptions import ClientError
@@ -106,6 +107,65 @@ def _resolve_settled_record(registry_id, agent_id, list_agent_records):
     return None
 
 
+def _format_created_at(value):
+    """Return *value* as ``YYYY-MM-DDTHH:MM:SS.mmmZ``, or ``None``.
+
+    This is the form of the ``createdAt`` of every other row in the agents
+    table. The release gate compares the strings lexicographically against a
+    cutoff in the same form, so the seeder writes no other form.
+
+    boto3 returns a registry timestamp as a ``datetime`` (a naive one is read
+    as UTC); an ISO 8601 string is accepted too. Fractional seconds are
+    truncated to milliseconds. Anything else, an empty string or a string
+    that is not a timestamp gives ``None``, so a bad value is never written.
+    """
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            print(f"WARNING: ignoring a createdAt that is not a timestamp: {text!r}")
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    stamp = moment.astimezone(timezone.utc).isoformat(timespec='milliseconds')
+    return stamp.replace('+00:00', 'Z')
+
+
+def _existing_created_at(table, record_id):
+    """Return the ``createdAt`` the canonical row already holds, or ``None``.
+
+    Used only when the registry gave no creation time, so that the whole-item
+    ``put_item`` of ``_write_canonical_and_pointer`` does not erase a value
+    that an earlier run (or an operator) stored. A failed read is logged and
+    treated as "no value": the row is still written.
+    """
+    try:
+        response = table.get_item(
+            Key={'agentId': record_id},
+            ProjectionExpression='createdAt',
+            ConsistentRead=True,
+        )
+    except ClientError as exc:
+        error_code = exc.response.get('Error', {}).get('Code', 'Unknown')
+        print(
+            f"WARNING: could not read the existing createdAt of {record_id} "
+            f"(errorCode={error_code}) — writing the row without it"
+        )
+        return None
+    item = response.get('Item') if isinstance(response, dict) else None
+    existing = item.get('createdAt') if isinstance(item, dict) else None
+    if isinstance(existing, str) and existing.strip():
+        return existing
+    return None
+
+
 def _write_canonical_and_pointer(
     table,
     agent_id: str,
@@ -126,12 +186,15 @@ def _write_canonical_and_pointer(
     state — no config. The worker resolves through it via
     ``_canonicalRecordId``.
 
+    ``createdAt`` is the registry record's creation time in the form of the
+    other rows (``_format_created_at``). When the registry gave none, the
+    value the canonical row already holds is kept; a run never replaces a
+    stored ``createdAt`` with nothing.
+
     Idempotent: plain ``put_item`` overwrites with identical data on re-run.
     When *record_info* is None (registry unavailable), falls back to the
     legacy name-keyed full-config row (the pre-canonical-row path).
     """
-    from datetime import datetime, timezone
-
     if record_info is None or record_info.get('recordId') is None:
         # Registry unavailable — fall back to legacy name-keyed row with
         # full config (same shape as before this change). No canonical row.
@@ -147,7 +210,10 @@ def _write_canonical_and_pointer(
 
     record_id = record_info['recordId']
     status = record_info.get('status')
-    created_at = record_info.get('createdAt')
+    created_at = _format_created_at(record_info.get('createdAt'))
+    if created_at is None:
+        # The registry gave no creation time: keep the one the row has.
+        created_at = _existing_created_at(table, record_id)
     now = datetime.now(timezone.utc).isoformat()
 
     manifest = {
