@@ -61,6 +61,39 @@ export function assertEnvComplete(): void {
   }
 }
 
+/**
+ * Preflight: fails before any AppSync call when the ID token has no
+ * `custom:organization` claim. The pre-token-generation trigger mints that
+ * claim only from a UserOrgMembership row (the Cognito attribute of the same
+ * name is never read), so a fixture user without a row signs in fine and then
+ * fails at its first resolver with "Organisation could not be determined".
+ * Reads the payload without verifying the signature: Cognito just issued it,
+ * and the backend verifies it again. The message never echoes the token.
+ */
+export function assertTokenHasOrganisation(idToken: string): void {
+  let claims: Record<string, unknown>;
+  try {
+    claims = JSON.parse(
+      Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8"),
+    );
+  } catch {
+    throw new Error(
+      "Cognito returned a value that is not a decodable ID token; cannot check its organisation claim.",
+    );
+  }
+  const org = claims?.["custom:organization"];
+  if (typeof org !== "string" || org.length === 0) {
+    throw new Error(
+      "The fixture user's ID token has no organisation claim, so every AppSync " +
+        'call would fail with "Organisation could not be determined". The claim ' +
+        "comes from a membership row (UserOrgMembership), not from the custom:organization " +
+        "attribute: have an admin run assignUserRole for the fixture user (this " +
+        "also adds the architect group), then run again. See RUNBOOK.md " +
+        '("One-time operator setup", step 1).',
+    );
+  }
+}
+
 let cachedToken: { token: string; expiresAt: number } | null = null;
 
 /**
@@ -103,8 +136,9 @@ export async function cognitoAuth(): Promise<string> {
     throw new Error(
       `Cognito authentication failed for the dedicated fixture user ` +
         `(SMOKE_FIXTURE_USERNAME). This harness never creates that user — ` +
-        `see RUNBOOK.md ("One-time operator setup") to provision it with ` +
-        `custom:role=architect and custom:organization=SMOKE-RELEASE-FIXTURE-ORG. ` +
+        `see RUNBOOK.md ("One-time operator setup") to create ` +
+        `the user, then have an admin add it to the architect group and give ` +
+        `it a membership row in SMOKE-RELEASE-FIXTURE-ORG (assignUserRole). ` +
         `Underlying error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
@@ -117,6 +151,8 @@ export async function cognitoAuth(): Promise<string> {
         "fixture user must be created with a permanent password and no MFA.",
     );
   }
+
+  assertTokenHasOrganisation(idToken);
 
   const expiresInSec = response.AuthenticationResult?.ExpiresIn ?? 3600;
   cachedToken = {

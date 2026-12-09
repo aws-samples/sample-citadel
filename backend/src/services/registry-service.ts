@@ -30,6 +30,7 @@ import { isRecordVisible } from "../utils/record-visibility";
 import { resolveKind, inferKindFromParsed } from "../utils/citadel-kind";
 import type { CitadelKind } from "../utils/citadel-kind";
 import { redactInvocationExternalIdFromConfig } from "../utils/invocation-redact";
+import { isSystemOrg } from "../utils/org-constants";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -135,6 +136,28 @@ export class RecordResolutionTimeoutError extends ConnectorError {
     );
     this.name = "RecordResolutionTimeoutError";
   }
+}
+
+/**
+ * Restricts {@link RegistryService.resolveRecordId} to one tenant (CIT-737).
+ * A name is shared registry-wide, so another organisation can register a
+ * record under the name of this organisation's legacy-only agent. With a
+ * scope, a name resolves only to a record of `orgId` or of the
+ * all-organisations scope (`ALL_ORGS`); any other match is ignored as if it
+ * did not exist.
+ */
+export interface RecordResolutionScope {
+  /** The caller's organisation (the app's organisation). Must be non-empty. */
+  orgId: string;
+  /**
+   * Compares two organisation names beyond exact equality (names that differ
+   * only by letter case; see utils/org-identity.ts). Without it only exact
+   * equality and `ALL_ORGS` match.
+   */
+  matchOrg?: (
+    recordOrgId: string | undefined,
+    scopeOrgId: string | undefined,
+  ) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1155,8 +1178,21 @@ export class RegistryService {
    *      comes first. Exhausting either bound throws a structured
    *      {@link RecordResolutionTimeoutError} rather than continuing to
    *      retry into the Lambda's own timeout.
+   *
+   * `scope` (CIT-737) limits a NAME to the caller's organisation or
+   * `ALL_ORGS`: each exact-name match is fetched (a handful at most, since
+   * names are unique) and kept only when its organisation is allowed, the
+   * organisation is part of the cache key, and a miss throws the same
+   * not-found error, so a caller falls through to the legacy agents row.
+   * Without a scope the behaviour is unchanged (any organisation's record).
+   * A recordId or ARN is never scoped here; callers check the organisation of
+   * the record they read.
    */
-  async resolveRecordId(type: ResourceType, id: string): Promise<string> {
+  async resolveRecordId(
+    type: ResourceType,
+    id: string,
+    scope?: RecordResolutionScope,
+  ): Promise<string> {
     // Fast path 1: already a recordId. Do not cache — already O(1).
     if (/^[a-zA-Z0-9]{12}$/.test(id)) {
       return id;
@@ -1169,8 +1205,19 @@ export class RegistryService {
       return arnRecordId;
     }
 
-    // Cache hit?
-    const cacheKey = `${type}:${id}`;
+    if (scope !== undefined && !scope.orgId) {
+      // A scope with no organisation would match nothing safely; refuse it
+      // rather than fall back to the unscoped lookup.
+      throw new Error(
+        `Registry record not found for ${type}: ${id} (no organisation scope)`,
+      );
+    }
+
+    // Cache hit? A scoped lookup never shares an entry with an unscoped one or
+    // with another organisation's: the organisation is part of the key.
+    const cacheKey = scope
+      ? `scoped:${type}:${encodeURIComponent(scope.orgId)}:${encodeURIComponent(id)}`
+      : `${type}:${id}`;
     const hit = this.cacheGet(cacheKey);
     if (hit) return hit;
 
@@ -1212,7 +1259,9 @@ export class RegistryService {
         (r) => r.name === id && r.recordId,
       );
       if (nameMatches.length > 0) {
-        const resolvedId = await this.pickBestNameMatch(type, nameMatches);
+        const resolvedId = scope
+          ? await this.pickNameMatchInScope(type, nameMatches, scope)
+          : await this.pickBestNameMatch(type, nameMatches);
         if (resolvedId) {
           this.cacheSet(cacheKey, resolvedId);
           return resolvedId;
@@ -1223,6 +1272,65 @@ export class RegistryService {
     } while (nextToken);
 
     throw new Error(`Registry record not found for ${type}: ${id}`);
+  }
+
+  /**
+   * The scoped counterpart of {@link pickBestNameMatch} (CIT-737): returns the
+   * first exact-name match that is a `type` record of the scope's
+   * organisation or of `ALL_ORGS`, or undefined when none is (the caller then
+   * keeps paging, and finally reports not-found). Summaries carry no
+   * descriptor, so each candidate is fetched; a candidate of the wrong type or
+   * one deleted since the list is skipped. Any other lookup failure is
+   * rethrown so the caller fails closed: swallowing it would let the legacy
+   * row answer while an own-organisation record exists.
+   */
+  private async pickNameMatchInScope(
+    type: ResourceType,
+    nameMatches: RegistryRecordSummary[],
+    scope: RecordResolutionScope,
+  ): Promise<string | undefined> {
+    for (const candidate of nameMatches) {
+      const candidateId = candidate.recordId;
+      if (!candidateId) continue;
+      let record: RegistryRecord | null;
+      try {
+        record = await this.getResource(type, candidateId);
+      } catch (err) {
+        if (err instanceof TypeMismatchError) continue;
+        throw err;
+      }
+      if (!record) continue;
+      if (await RegistryService.recordInScope(record, scope)) {
+        return candidateId;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a record's own `orgId` (read raw from its descriptor: a record
+   * with none belongs to no organisation and fails closed) is the scope's
+   * organisation or `ALL_ORGS`.
+   */
+  private static async recordInScope(
+    record: RegistryRecord,
+    scope: RecordResolutionScope,
+  ): Promise<boolean> {
+    let recordOrgId: string | undefined;
+    try {
+      const meta = record.customDescriptorContent
+        ? JSON.parse(record.customDescriptorContent)
+        : undefined;
+      if (meta && typeof meta === "object" && typeof meta.orgId === "string") {
+        recordOrgId = meta.orgId;
+      }
+    } catch {
+      // Unparseable descriptor: no organisation, so out of scope.
+      return false;
+    }
+    if (!recordOrgId) return false;
+    if (recordOrgId === scope.orgId || isSystemOrg(recordOrgId)) return true;
+    return scope.matchOrg ? scope.matchOrg(recordOrgId, scope.orgId) : false;
   }
 
   /**

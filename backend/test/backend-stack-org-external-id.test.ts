@@ -113,7 +113,7 @@ describe("BackendStack: organisation external id", () => {
       const orgStatements = found
         .flatMap((p) => p.Properties.PolicyDocument.Statement)
         .filter((st) =>
-          JSON.stringify(st.Resource).includes("OrganisationTable"),
+          JSON.stringify(st.Resource ?? "").includes("OrganisationTable"),
         );
       expect(orgStatements.length).toBeGreaterThan(0);
       const actions = orgStatements.flatMap((st) =>

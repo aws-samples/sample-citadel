@@ -349,8 +349,16 @@ describe("ArbiterStack: per-organisation enforcement mode read access", () => {
       template = synth(true);
     });
 
-    const onGovernanceParameters = (s: Statement): boolean =>
-      JSON.stringify(s.Resource ?? "").includes("/citadel/governance/");
+    // The shared mode source: enforce and effective_at. The release gate's own
+    // mode parameter (CIT-734, /citadel/governance/release-gate/) is a separate
+    // grant on two roles only, pinned by arbiter-stack-release-gate-mode.test.ts.
+    const onGovernanceParameters = (s: Statement): boolean => {
+      const resource = JSON.stringify(s.Resource ?? "");
+      return (
+        resource.includes("/citadel/governance/") &&
+        !resource.includes("/citadel/governance/release-gate/")
+      );
+    };
     const resourcesOf = (s: Statement): string[] =>
       Array.isArray(s.Resource)
         ? (s.Resource as string[])

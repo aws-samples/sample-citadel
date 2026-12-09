@@ -568,15 +568,33 @@ async function sendCreateGatewayTargetAndPersist(
  *
  * Strict ordering for full delete:
  *   1. DeleteGatewayTargetCommand   (RNF treated as success)
- *   2. deprovisionCredentialProvider (RNF already swallowed inside helper)
- *   3. DeleteSecretCommand          (best-effort)
- *   4. DeleteParameterCommand x N   (best-effort)
+ *   2. deprovisionCredentialProvider (RNF already swallowed inside helper;
+ *                                    any other error is remembered, steps
+ *                                    3 and 4 still run, then it is
+ *                                    re-thrown before step 5)
+ *   3. DeleteSecretCommand          (RNF treated as success; any other
+ *                                    error aborts and is re-thrown)
+ *   4. DeleteParameterCommand x N   (ParameterNotFound treated as success;
+ *                                    any other error aborts after the
+ *                                    remaining parameters were tried and
+ *                                    is re-thrown)
  *   5. DeleteCommand on DDB row     (best-effort)
+ *
+ * The row holds the only pointer to the secret, the parameter prefix and
+ * the credential provider ARN, so it is deleted only after steps 2, 3 and 4
+ * succeeded (CIT-740). A failure there leaves the row in DELETING, releases
+ * the idempotency claim, and EventBridge retries the event; the DLQ alarm
+ * fires when retries run out. Every step tolerates a repeat run, so the
+ * retry resumes where it stopped.
  *
  * If step 1 fails with a non-RNF error, the chain is aborted and the error
  * is re-thrown — the credential provider must NOT be deleted while a live
  * target still references it. If step 2 fails, the error is logged and a
- * metric is emitted; ops can retry the delete by re-emitting the event.
+ * metric is emitted, the secret and the parameters are still deleted (the
+ * credential should not outlive the user's delete request in more places
+ * than it must), and the error is re-thrown before the row is deleted: the
+ * provider holds a second copy of the credential and the row is the only
+ * pointer to it.
  *
  * If `detail.keepResources === true` (used by AppSync
  * `disconnectIntegration`), only steps 1 and the DDB status update run.
@@ -634,7 +652,11 @@ async function handleDisconnect(detail: IntegrationEvent): Promise<void> {
     return;
   }
 
-  // 2. Deprovision the AgentCore Identity credential provider.
+  // 2. Deprovision the AgentCore Identity credential provider. A failure is
+  // remembered and re-thrown after steps 3 and 4, before the row is deleted:
+  // the provider holds a second copy of the credential and the row's
+  // credentialProviderArn is the only pointer to it (CIT-740).
+  let providerError: unknown;
   const integrationProviderArn =
     detail.credentialProviderArn ?? integration?.credentialProviderArn;
   if (integrationProviderArn && credentialProviderType) {
@@ -648,11 +670,12 @@ async function handleDisconnect(detail: IntegrationEvent): Promise<void> {
         credentialProviderType,
       });
     } catch (error: unknown) {
-      // Provider delete failure: log + emit metric; do NOT abort, secret
-      // and DDB cleanup still need to run so the user isn't stuck with a
-      // half-deleted record. Ops can retry provider deletion separately.
+      // Provider delete failure: log + emit metric, remember the error.
+      // Secret and SSM cleanup still run; the row stays until a retry has
+      // deleted the provider.
+      providerError = error;
       console.error(
-        "Failed to deprovision credential provider — continuing teardown",
+        "Failed to deprovision credential provider — row kept for retry",
         {
           integrationId: detail.integrationId,
           credentialProviderType,
@@ -669,7 +692,9 @@ async function handleDisconnect(detail: IntegrationEvent): Promise<void> {
     }
   }
 
-  // 3. Delete Secrets Manager secret (best-effort).
+  // 3. Delete the Secrets Manager secret. Already gone is success; any other
+  // failure aborts BEFORE the row is deleted so the pointer to the secret
+  // survives and the event is retried (CIT-740).
   const secretArn = detail.secretArn ?? integration?.secretArn;
   if (secretArn) {
     try {
@@ -679,36 +704,62 @@ async function handleDisconnect(detail: IntegrationEvent): Promise<void> {
           ForceDeleteWithoutRecovery: true,
         }),
       );
-    } catch (error) {
-      console.warn("Failed to delete secret:", error);
+    } catch (error: unknown) {
+      if (
+        error instanceof Error &&
+        error.name === "ResourceNotFoundException"
+      ) {
+        console.info("Secret already absent — idempotent delete", {
+          integrationId: detail.integrationId,
+        });
+      } else {
+        console.error("Failed to delete secret — aborting cleanup", {
+          integrationId: detail.integrationId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
     }
   }
 
-  // 4. Delete SSM parameters (best-effort).
+  // 4. Delete SSM parameters. A missing parameter is success; any other
+  // failure is re-thrown after the remaining parameters were tried, before
+  // the row is deleted (CIT-740).
   const ssmParameterPrefix =
     detail.ssmParameterPrefix ?? integration?.ssmParameterPrefix;
   if (ssmParameterPrefix && integration) {
-    try {
-      const spec = getConnectorSpec(integration.integrationType);
-      if (spec?.configuration.ssmParameters) {
-        for (const paramName of spec.configuration.ssmParameters) {
-          try {
-            await ssm.send(
-              new DeleteParameterCommand({
-                Name: `${ssmParameterPrefix}/${paramName}`,
-              }),
-            );
-          } catch (error) {
-            console.warn("Failed to delete SSM parameter:", {
-              paramName,
-              error,
-            });
-          }
+    const paramNames =
+      getConnectorSpec(integration.integrationType)?.configuration
+        .ssmParameters ?? [];
+    let firstParamError: unknown;
+    for (const paramName of paramNames) {
+      try {
+        await ssm.send(
+          new DeleteParameterCommand({
+            Name: `${ssmParameterPrefix}/${paramName}`,
+          }),
+        );
+      } catch (error: unknown) {
+        if (error instanceof Error && error.name === "ParameterNotFound") {
+          continue;
         }
+        console.error("Failed to delete SSM parameter", {
+          integrationId: detail.integrationId,
+          paramName,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        firstParamError ??= error;
       }
-    } catch (error) {
-      console.warn("Failed to delete SSM parameters:", error);
     }
+    if (firstParamError !== undefined) {
+      throw firstParamError;
+    }
+  }
+
+  // Provider delete failed: keep the row (DELETING) so the retry and the DLQ
+  // alarm apply. Steps 3 and 4 have run.
+  if (providerError !== undefined) {
+    throw providerError;
   }
 
   // 5. Delete the DDB row last (best-effort).

@@ -8,6 +8,8 @@ import { CreateAgentWizard } from '../components/CreateAgentWizard';
 import { AgentCard } from '../components/AgentCard';
 import { TaskRunner } from '../components/TaskRunner';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { useOtherOrgReadOnly, useRowOrgIds } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice } from '../components/ReadOnlyNote';
 import { FabricationButton } from '../components/FabricationButton';
 import { summarizeFabricationQueue } from '../components/fabricationGrouping';
 import { FabricationTray } from '../components/FabricationTray';
@@ -43,6 +45,9 @@ export function AgentCatalog() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isFabricationTrayOpen, setIsFabricationTrayOpen] = useState(false);
+  // A platform admin may not change another organisation's agent (CIT-657).
+  const { reasonFor } = useOtherOrgReadOnly();
+  const agentOrgIds = useRowOrgIds(agentConfigService.listAgentOrgIds, agents);
   
   // Integrate fabricator queue hook with callback to refresh agents on completion
   const { queueItems, reload: reloadQueue, addPendingItem } = useFabricatorQueue({
@@ -329,6 +334,7 @@ export function AgentCatalog() {
         
         {activeTab === 'agents' && (
           <div className="flex flex-col gap-6">
+            <NoMembershipNotice />
             <div className="flex items-center justify-between px-2">
           <div>
             <h1 className="text-2xl font-semibold text-foreground">AI Agents</h1>
@@ -463,6 +469,7 @@ export function AgentCatalog() {
                 onDelete={handleDelete}
                 onConfigure={handleConfigureAgent}
                 userRole={currentUser?.role}
+                readOnlyReason={reasonFor(agentOrgIds[agent.agentId])}
               />
             ))}
           </div>

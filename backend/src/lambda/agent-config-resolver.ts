@@ -32,7 +32,11 @@ import {
 } from "../utils/auth-event";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
-import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
+import {
+  callerMayReadRecordById,
+  isRecordVisible,
+  viewerFromEvent,
+} from "../utils/record-visibility";
 import { isSystemOrg } from "../utils/org-constants";
 import {
   hydrateInvocationExternalId,
@@ -575,6 +579,19 @@ export async function getAgentConfigRegistry(
       ) {
         return null;
       }
+      // CIT-738: a by-id read follows the visibility rule too, so existence
+      // of a DRAFT or PENDING_APPROVAL record does not leak either.
+      if (
+        event !== undefined &&
+        !(await callerMayReadRecordById(event, {
+          status: mapped.registryStatus ?? undefined,
+          orgId: mapped.orgId,
+          createdBy: mapped.createdBy,
+          orgUnknown: mapped.orgUnknown,
+        }))
+      ) {
+        return null;
+      }
       auditCrossOrg(
         event,
         "agent-config-resolver#getAgentConfigRegistry",
@@ -599,6 +616,17 @@ export async function getAgentConfigRegistry(
   if (
     !admin &&
     !callerMayConsiderOrg(legacy.orgId, legacy.orgUnknown, callerOrgId)
+  ) {
+    return null;
+  }
+  if (
+    event !== undefined &&
+    !(await callerMayReadRecordById(event, {
+      status: legacy.registryStatus ?? undefined,
+      orgId: legacy.orgId,
+      createdBy: legacy.createdBy,
+      orgUnknown: legacy.orgUnknown,
+    }))
   ) {
     return null;
   }
@@ -2560,6 +2588,14 @@ async function getAgentConfig(
     categories: result.Item.categories || [],
     createdAt: result.Item.createdAt,
     updatedAt: result.Item.updatedAt,
+    // CIT-738: carry the governance status and owner so getAgentConfigRegistry
+    // can apply the by-id visibility rule to the legacy fallback.
+    ...(typeof result.Item.registryStatus === "string"
+      ? { registryStatus: result.Item.registryStatus }
+      : {}),
+    ...(typeof result.Item.createdBy === "string"
+      ? { createdBy: result.Item.createdBy }
+      : {}),
   };
 }
 

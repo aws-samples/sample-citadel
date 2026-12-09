@@ -32,7 +32,9 @@ import {
   METRIC_NODE_QUEUE_WAIT_MS,
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
   METRIC_PROVISIONER_SWEEP_ERRORS,
+  METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
   DIMENSION_ACCESS,
+  DIMENSION_RELEASE_MODE,
   DIMENSION_WORKFLOW_ID,
   DIMENSION_AGENT_ID,
 } from "../src/utils/metrics-constants";
@@ -2833,6 +2835,61 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-734: release-dispatch-would-block. The release gate runs in its own
+    // mode (/citadel/governance/release-gate/<env>, seeded shadow outside
+    // production). In shadow it dispatches anyway and emits one
+    // ReleaseDispatchWouldBlock (Count) per dispatch that strict would have
+    // refused. The arbiter writes the per-workflow series
+    // [ReleaseDispatchMode, WorkflowId] and, for each would-block, one more
+    // datapoint on [ReleaseDispatchMode] alone. A metric only matches on its
+    // exact dimension set and an alarm cannot SEARCH(), so this alarm sums the
+    // mode-only series of the two modes that emit it (shadow, and permissive,
+    // which would-blocks informationally). It is the signal that strict would
+    // refuse live traffic: Sum >= 1 in 15 minutes; missing data is NOT
+    // breaching (a gate in strict, or a platform with no dispatch, emits
+    // nothing). The operator reads the per-workflow series, then flips the
+    // parameter to strict (docs/RELEASE_RUNBOOK.md).
+    const releaseDispatchWouldBlockMetric = (mode: string) =>
+      new cloudwatch.Metric({
+        namespace: METRIC_NAMESPACE,
+        metricName: METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+        dimensionsMap: { [DIMENSION_RELEASE_MODE]: mode },
+        statistic: "Sum",
+        period: cdk.Duration.minutes(15),
+      });
+    const releaseDispatchWouldBlockAlarm = new cloudwatch.Alarm(
+      this,
+      "ReleaseDispatchWouldBlockAlarm",
+      {
+        alarmName: `citadel-release-dispatch-would-block-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(shadow, 0) + FILL(permissive, 0)",
+          usingMetrics: {
+            shadow: releaseDispatchWouldBlockMetric("shadow"),
+            permissive: releaseDispatchWouldBlockMetric("permissive"),
+          },
+          period: cdk.Duration.minutes(15),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The release gate is not strict and an agent was dispatched that " +
+            "strict would have refused (no release pointer, or a failed " +
+            "pointer lookup). Read ReleaseDispatchWouldBlock by WorkflowId, " +
+            "cut and promote releases for the agents that must run, then " +
+            "flip /citadel/governance/release-gate/<env> to strict.",
+          "citadel-release-dispatch-would-block",
+        ),
+      },
+    );
+    releaseDispatchWouldBlockAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2856,6 +2913,7 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-live-membership-mode-unresolved":
         liveMembershipModeUnresolvedAlarm,
       "citadel-platform-admin-cross-org-write": platformAdminCrossOrgWriteAlarm,
+      "citadel-release-dispatch-would-block": releaseDispatchWouldBlockAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {
       const members = subsystem.alarms.map((name) => {

@@ -157,6 +157,64 @@ export function isRecordVisible(
 }
 
 // ---------------------------------------------------------------------------
+// Single-record (by-id) read gate — CIT-738, decision 98fed078 (option B)
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether `viewer` may read ONE record by id. The caller has already applied
+ * the organisation check (cross-organisation reads are reported as not-found
+ * before this runs), so this only decides the status and ownership part.
+ *
+ * Differs from {@link isRecordVisible}, which governs catalogue lists and
+ * search, in two ways:
+ *   - the record's creator may always read it, whatever their role (the import
+ *     flow and the author's own editor load a DRAFT by id);
+ *   - REJECTED and DEPRECATED stay readable inside the organisation, so an app
+ *     that still binds a retired or rejected agent or tool keeps rendering.
+ *
+ * Everything else follows {@link isRecordVisible}: DRAFT and PENDING_APPROVAL
+ * are hidden from other users (architects see PENDING_APPROVAL), and a status
+ * the registry lifecycle does not govern fails closed.
+ */
+export function canReadRecordById(
+  viewer: Viewer,
+  record: VisibleRecord,
+): boolean {
+  if (viewer.isAdmin) return true;
+  if (record.status === "REJECTED" || record.status === "DEPRECATED") {
+    return true;
+  }
+  if (isCreator(viewer, record)) return true;
+  return isRecordVisible(viewer, record);
+}
+
+/**
+ * Whether the viewer created the record. The identity helper falls back to the
+ * literal "anonymous" (and writers stamp "unknown") when the caller has no
+ * identity, so neither value ever counts as a match.
+ */
+function isCreator(viewer: Viewer, record: VisibleRecord): boolean {
+  const userId = viewer.userId;
+  if (userId === null || userId === "") return false;
+  if (userId === "anonymous" || userId === "unknown") return false;
+  return record.createdBy !== undefined && record.createdBy === userId;
+}
+
+/**
+ * Statuses a by-id read can return without building a viewer: APPROVED,
+ * REJECTED, DEPRECATED and a record with no status. Every other value goes
+ * through {@link canReadRecordById}.
+ */
+function isOpenToOrganisation(status: string | undefined): boolean {
+  return (
+    status === undefined ||
+    status === "APPROVED" ||
+    status === "REJECTED" ||
+    status === "DEPRECATED"
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Derived helper — useful for documentation & test oracles
 // ---------------------------------------------------------------------------
 
@@ -208,4 +266,18 @@ export async function viewerFromEvent(event: unknown): Promise<Viewer> {
     orgId,
     userId: extractUserIdFromEvent(event),
   };
+}
+
+/**
+ * By-id read gate for an AppSync resolver event: true when the caller may read
+ * `record` (see {@link canReadRecordById}). Call it AFTER the organisation
+ * check. Builds the viewer only for a status that needs it, so a read of an
+ * APPROVED record costs nothing extra.
+ */
+export async function callerMayReadRecordById(
+  event: unknown,
+  record: VisibleRecord,
+): Promise<boolean> {
+  if (isOpenToOrganisation(record.status)) return true;
+  return canReadRecordById(await viewerFromEvent(event), record);
 }

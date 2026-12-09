@@ -29,7 +29,11 @@ import { getUserId } from "../utils/appsync";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
-import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
+import {
+  callerMayReadRecordById,
+  isRecordVisible,
+  viewerFromEvent,
+} from "../utils/record-visibility";
 import { ALL_ORGS as ALL_ORGS_ORG_ID } from "../utils/org-constants";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
@@ -1008,6 +1012,18 @@ export async function getToolConfigRegistry(
     if (!admin && (!mapped.orgId || mapped.orgId !== callerOrgId)) {
       return null;
     }
+    // CIT-738: a by-id read follows the visibility rule too, so existence of
+    // a DRAFT or PENDING_APPROVAL record does not leak either.
+    if (
+      event !== undefined &&
+      !(await callerMayReadRecordById(event, {
+        status: mapped.registryStatus ?? undefined,
+        orgId: mapped.orgId,
+        createdBy: mapped.createdBy,
+      }))
+    ) {
+      return null;
+    }
     auditCrossOrg(
       event,
       "tool-config-resolver#getToolConfigRegistry",
@@ -1020,6 +1036,16 @@ export async function getToolConfigRegistry(
   const legacy = await getToolConfig(toolId);
   if (!legacy) return null;
   if (!admin && (!legacy.orgId || legacy.orgId !== callerOrgId)) {
+    return null;
+  }
+  if (
+    event !== undefined &&
+    !(await callerMayReadRecordById(event, {
+      status: legacy.registryStatus ?? undefined,
+      orgId: legacy.orgId,
+      createdBy: legacy.createdBy,
+    }))
+  ) {
     return null;
   }
   auditCrossOrg(
@@ -1855,6 +1881,14 @@ async function getToolConfig(
     dataStoreBindings: sanitizeDataStoreBindings(result.Item.dataStoreBindings),
     createdAt: result.Item.createdAt,
     updatedAt: result.Item.updatedAt,
+    // CIT-738: carry the governance status and owner so getToolConfigRegistry
+    // can apply the by-id visibility rule to the legacy fallback.
+    ...(typeof result.Item.registryStatus === "string"
+      ? { registryStatus: result.Item.registryStatus }
+      : {}),
+    ...(typeof result.Item.createdBy === "string"
+      ? { createdBy: result.Item.createdBy }
+      : {}),
   };
 
   if (event === undefined) return item;

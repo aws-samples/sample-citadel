@@ -97,7 +97,8 @@ export type AuditScope =
   | "agent-delete"
   | "approval-policy-put"
   | "approval-policy-delete"
-  | "user-role-assignment";
+  | "user-role-assignment"
+  | "datastore-delete-trust-refused";
 
 export type AuditDecision = "permit" | "deny";
 

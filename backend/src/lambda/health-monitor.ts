@@ -21,6 +21,7 @@ import {
 } from "@aws-sdk/client-secrets-manager";
 import { getAdapter as getAdapterFromRegistry } from "./adapters/registry";
 import { PolicyManager } from "../utils/policy-manager";
+import { usesCrossAccountRole } from "../utils/arn-safety";
 
 // --- Clients ---
 
@@ -39,7 +40,19 @@ export interface HealthCheckResult {
   previousStatus: string;
   newStatus: string;
   errorMessage?: string;
+  /**
+   * Set when the store was not probed: the stored status is left as it is and
+   * this is the reason (CIT-652).
+   */
+  notProbedReason?: string;
 }
+
+/**
+ * CIT-652: the monitor does not take the customer-role hop: it runs on a
+ * schedule with no caller. A store reachable only through a customer role in
+ * another account is left unprobed, with its stored status unchanged.
+ */
+export const NOT_PROBED_CROSS_ACCOUNT = "not probed (cross-account)";
 
 interface DataStoreItem {
   dataStoreId: string;
@@ -126,6 +139,21 @@ function isPermissionError(
   return false;
 }
 
+/**
+ * Whether the store's customer role is in another account. Uses the known
+ * platform account, else asks STS once (GetCallerIdentity; no role is assumed).
+ */
+async function isCrossAccountStore(
+  config: Record<string, unknown>,
+  platformAccountId: string | undefined,
+): Promise<boolean> {
+  const accountId =
+    platformAccountId ??
+    (await new PolicyManager(undefined, stsClient).getAccountContext())
+      .accountId;
+  return usesCrossAccountRole(config, accountId);
+}
+
 // --- Testable core logic ---
 
 /**
@@ -140,6 +168,11 @@ function isPermissionError(
  * @param batchSize - Number of stores to process in parallel (default 10)
  * @param getStoredCredentialsFn - Reads the stored credentials of a store whose
  *   adapter does not use IAM_ROLE auth (Snowflake, Databricks)
+ * @param platformAccountId - The account the monitor runs in. When it is
+ *   known, a cross-account store is recognised without any STS call; when it
+ *   is not, one GetCallerIdentity answers it. A store whose
+ *   config.crossAccountRoleArn is in another account is not probed: no role is
+ *   assumed, the trust guard is not called, and its status is left unchanged.
  */
 export async function processHealthChecks(
   stores: DataStoreItem[],
@@ -147,6 +180,7 @@ export async function processHealthChecks(
   updateStoreFn: UpdateStoreFn,
   batchSize: number = 10,
   getStoredCredentialsFn?: GetStoredCredentialsFn,
+  platformAccountId?: string,
 ): Promise<HealthCheckResult[]> {
   const results: HealthCheckResult[] = [];
 
@@ -174,6 +208,20 @@ export async function processHealthChecks(
 
           let scopedCreds: Record<string, unknown> | undefined;
           if (!credentialBacked) {
+            if (
+              config.crossAccountRoleArn &&
+              (await isCrossAccountStore(config, platformAccountId))
+            ) {
+              const result: HealthCheckResult = {
+                dataStoreId: store.dataStoreId,
+                orgId: store.orgId,
+                previousStatus,
+                newStatus: previousStatus, // unchanged
+                notProbedReason: NOT_PROBED_CROSS_ACCOUNT,
+              };
+              logHealthCheckResult(result);
+              return result;
+            }
             // Try to assume scoped role for this datastore via PolicyManager
             // (produces WeakSet-marked credentials that pass requireScopedCredentials)
             try {
@@ -304,9 +352,11 @@ function logHealthCheckResult(result: HealthCheckResult): void {
   const level =
     result.newStatus === "ERROR"
       ? "WARN"
-      : result.previousStatus === "ERROR" && result.newStatus === "CONNECTED"
+      : result.notProbedReason
         ? "INFO"
-        : "DEBUG";
+        : result.previousStatus === "ERROR" && result.newStatus === "CONNECTED"
+          ? "INFO"
+          : "DEBUG";
 
   console.log(
     JSON.stringify({
@@ -317,6 +367,7 @@ function logHealthCheckResult(result: HealthCheckResult): void {
       previousStatus: result.previousStatus,
       newStatus: result.newStatus,
       errorMessage: result.errorMessage || null,
+      notProbedReason: result.notProbedReason,
       timestamp: new Date().toISOString(),
     }),
   );
@@ -324,7 +375,15 @@ function logHealthCheckResult(result: HealthCheckResult): void {
 
 // --- Lambda handler ---
 
-export async function handler(): Promise<void> {
+export async function handler(
+  _event?: unknown,
+  context?: { invokedFunctionArn?: string },
+): Promise<void> {
+  // The account the monitor runs in, from its own function ARN, so a
+  // cross-account store is recognised without an STS call.
+  const platformAccountId =
+    context?.invokedFunctionArn?.split(":")[4] || undefined;
+
   console.log(
     JSON.stringify({
       level: "INFO",
@@ -357,17 +416,20 @@ export async function handler(): Promise<void> {
     updateStoreInDynamo,
     BATCH_SIZE,
     readStoredCredentials,
+    platformAccountId,
   );
+  const probed = results.filter((r) => !r.notProbedReason);
 
   console.log(
     JSON.stringify({
       level: "INFO",
       component: "HealthMonitor",
       message: "Health check run complete",
-      totalChecked: results.length,
-      healthy: results.filter((r) => r.newStatus === "CONNECTED").length,
-      unhealthy: results.filter((r) => r.newStatus === "ERROR").length,
-      recovered: results.filter(
+      totalChecked: probed.length,
+      notProbed: results.length - probed.length,
+      healthy: probed.filter((r) => r.newStatus === "CONNECTED").length,
+      unhealthy: probed.filter((r) => r.newStatus === "ERROR").length,
+      recovered: probed.filter(
         (r) => r.previousStatus === "ERROR" && r.newStatus === "CONNECTED",
       ).length,
       timestamp: new Date().toISOString(),

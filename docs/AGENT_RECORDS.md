@@ -485,6 +485,27 @@ The gate resolves the `sourceProjectId` from the registry record (via
 `get_source_project_id` in Python), then reads
 `AgentDesignAssessmentsTable` by `projectId`.
 
+#### Design assessment mutations
+
+The assessment is created and completed through two AppSync mutations in
+`backend/src/lambda/agent-design-assessment-resolver.ts`. Both need the
+`assessment:submit` permission (architect, project manager, admin) and project
+access in the caller's organisation.
+
+- `startAgentDesignAssessment` is idempotent. When a row exists for the
+  Project it returns that row, pending or completed, and writes nothing. It
+  never resets a completed assessment.
+- `submitAgentDesignAssessment` is terminal. The first valid submit sets
+  `completedAt`; a second submit is refused. The server checks the content
+  before any write and names the field in the error:
+  - `accessibleDataSources` and `primaryRiskAreas`: 1 to 20 entries; each
+    entry is trimmed, non-empty and at most 200 characters.
+  - each `dimensionRanking` rationale: trimmed, non-empty, at most 2,000
+    characters.
+  - `archetypeConfidence`, when given: a finite number from 0 to 1. The
+    default is 1.0.
+  - The stored values are the trimmed ones.
+
 A request that carries no Project id is judged by the organisation's
 enforcement mode (CIT-681, CIT-714). Under `strict`, or when the mode cannot
 be read, the gate writes a deny finding to the governance ledger and refuses
@@ -720,6 +741,17 @@ A non-zero value counts reads of the shared flat key by records that were not bo
 
 Records created before this binding (including every hand-authored agent) carry neither field and keep the flat-key fallback for now. They are migrated in a later slice. The rule that attributes a shared flat object to one record is not decided yet, because the flat namespace was shared across tenants; until it is, those records are not bound and the metric above counts their reads.
 
+### Seeded agent rows
+
+`arbiter/seedConfig/index.py` seeds the system agents (`fabricator`, `demo-echo-agent`, `demo-router-agent`, and in non-production `smoke-idempotency-agent`). For each one it writes a canonical row (key `agentId` = the registry record id) and a thin pointer row (key = the agent name, `_canonicalRecordId` = the record id). The release gates read the creation time from the canonical row's `createdAt`, so the seeder stamps it:
+
+- The value is the registry record's creation time from `list_agent_records`: for an existing record, and for a record created by this run once it has settled (the `CreateRegistryRecord` response carries no creation time). It is written as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC, truncated to milliseconds), the form of every other row, because the gate compares the strings lexicographically.
+- When the registry gives no creation time (or a value that is not a timestamp), the seeder reads the `createdAt` the canonical row already holds and writes that back. A re-seed never replaces a stored `createdAt` with nothing. If that read fails, the row is still written, without `createdAt`, and the seeder logs a warning.
+- When the registry gives a creation time, it is written even if the row holds a different value, so a wrong value is corrected by the next seed.
+- The pointer row carries no `createdAt`; the step runner follows `_canonicalRecordId` to the canonical row.
+
+The seeder's role may call `dynamodb:GetItem` on the agents table with `ProjectionExpression` `createdAt` only (`backend/lib/arbiter-stack.ts`). A row that was seeded before this change and has no `createdAt` gets one the next time the seed runs: the seed source is part of the custom resource's `ModuleDigest`, so the next deploy of the arbiter stack re-invokes it.
+
 ## Imported Agent Records (Agent Import)
 
 An **imported** agent (see [docs/AGENT_IMPORT.md](AGENT_IMPORT.md)) is an ordinary CUSTOM `RegistryAgentRecord` — discovered from a foreign AWS substrate rather than fabricated. It carries the same `recordId` / `status` / timestamps as any record; what distinguishes it is the content of `customDescriptorContent` (the serialized `AgentCustomMetadata`), which adds an `invocation` block, an `origin` block, and up to four additive import sub-blocks. The authoritative types live in `backend/src/services/registry-service.ts`.
@@ -923,9 +955,13 @@ def list_agent_records(
 ```
 
 Wraps `ListRegistryRecords` and paginates to completion. Each item in the
-returned list has `recordId`, `name`, `status`, and `updatedAt` only —
-summary records do not include `customDescriptorContent`. Callers needing
-custom metadata must follow up with `get_agent_record`.
+returned list has `recordId`, `name`, `status`, `createdAt` and `updatedAt`
+only — summary records do not include `customDescriptorContent`. Callers
+needing custom metadata must follow up with `get_agent_record`. Both
+timestamps are returned as the registry gave them (`datetime` objects from
+boto3, as in `get_agent_record`); `createdAt` is `None` when the summary has
+none. `arbiter/seedConfig/index.py` reads `createdAt` here to stamp the
+seeded agent rows (see [Seeded agent rows](#seeded-agent-rows)).
 
 ### PR 4 usage example — fabricator design-assessment gate
 

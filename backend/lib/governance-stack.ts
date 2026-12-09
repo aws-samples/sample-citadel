@@ -42,6 +42,10 @@ import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
+import {
+  releaseGateParameterName,
+  releaseGateSeedValue,
+} from "./release-gate-mode";
 import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
@@ -267,6 +271,24 @@ export class GovernanceStack extends cdk.Stack {
           '"__EMPTY__" means no cutoff set; all projects grandfathered.',
       },
     );
+
+    // CIT-734: the release gate's own mode (lib/release-gate-mode.ts). The
+    // arbiter's release decisions read this instead of the shared enforce
+    // mode, so moving enforce to strict no longer refuses agents that have no
+    // release pointer yet. Operator-owned like the two above: a create-only
+    // seed, never rewritten by a deploy. `strict` for an environment whose name
+    // starts with `prod`, `shadow` otherwise; an operator flips it with
+    // `aws ssm put-parameter --overwrite` (docs/RELEASE_RUNBOOK.md).
+    createOnlySsmSeed(this, "ReleaseGateModeSeed", {
+      parameterName: releaseGateParameterName(props.environment),
+      value: releaseGateSeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Release-aware dispatch gate enforcement mode: permissive | shadow | strict. " +
+        "shadow records ReleaseDispatchWouldBlock and dispatches; strict refuses an " +
+        "agent created after the cutoff that has no release pointer. Seeded strict " +
+        "for production, shadow elsewhere. An unreadable parameter reads strict.",
+    });
 
     const effectiveAtAutoWriterFn = new lambda.Function(
       this,

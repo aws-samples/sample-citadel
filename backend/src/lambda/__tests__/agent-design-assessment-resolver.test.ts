@@ -170,6 +170,7 @@ describe("agent-design-assessment-resolver", () => {
 
   describe("startAgentDesignAssessment", () => {
     test("1. happy path: persists PENDING row with ISO-8601 timestamps and ConditionExpression attribute_not_exists(projectId)", async () => {
+      ddbMock.on(GetCommand).resolves({});
       ddbMock.on(PutCommand).resolves({});
       const auth = authContextFor("architect");
 
@@ -204,6 +205,7 @@ describe("agent-design-assessment-resolver", () => {
     });
 
     test("2. project_manager also allowed (assessment:submit grant on architect + project_manager)", async () => {
+      ddbMock.on(GetCommand).resolves({});
       ddbMock.on(PutCommand).resolves({});
       const auth = authContextFor("project_manager");
       const row = await startAgentDesignAssessment("proj-2", auth);
@@ -228,7 +230,8 @@ describe("agent-design-assessment-resolver", () => {
       expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
     });
 
-    test("5. ConditionalCheckFailedException from pre-existing row propagates", async () => {
+    test("5. ConditionalCheckFailedException with no row to return propagates", async () => {
+      ddbMock.on(GetCommand).resolves({});
       const ccf = new Error("The conditional request failed");
       ccf.name = "ConditionalCheckFailedException";
       ddbMock.on(PutCommand).rejects(ccf);
@@ -495,6 +498,223 @@ describe("agent-design-assessment-resolver", () => {
     });
   });
 
+  // ── CIT-735: idempotent start ─────────────────────────────────────────
+
+  describe("startAgentDesignAssessment — idempotent (CIT-735)", () => {
+    test("30. existing PENDING row is returned, nothing is written", async () => {
+      const pending = existingAssessment();
+      ddbMock.on(GetCommand).resolves({ Item: pending });
+      ddbMock.on(PutCommand).resolves({});
+      const row = await startAgentDesignAssessment(
+        "proj-1",
+        authContextFor("architect"),
+      );
+      expect(row).toEqual(pending);
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    });
+
+    test("31. completed row is returned unchanged, nothing is written", async () => {
+      const done = completedAssessment();
+      ddbMock.on(GetCommand).resolves({ Item: done });
+      ddbMock.on(PutCommand).resolves({});
+      const row = await startAgentDesignAssessment(
+        "proj-1",
+        authContextFor("architect"),
+      );
+      expect(row).toEqual(done);
+      expect(row.completedAt).toBe("2026-04-30T01:00:00.000Z");
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    });
+
+    test("32. second start after the first returns the same row, one write in total", async () => {
+      const auth = authContextFor("architect");
+      ddbMock.on(GetCommand).resolvesOnce({}).resolves({
+        Item: existingAssessment(),
+      });
+      ddbMock.on(PutCommand).resolves({});
+      const first = await startAgentDesignAssessment("proj-1", auth);
+      const second = await startAgentDesignAssessment("proj-1", auth);
+      expect(second.createdAt).toBe("2026-04-30T00:00:00.000Z");
+      expect(first.projectId).toBe(second.projectId);
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+    });
+
+    test("33. start losing a race (conditional check fails) returns the row that won", async () => {
+      const pending = existingAssessment();
+      ddbMock.on(GetCommand).resolvesOnce({}).resolvesOnce({ Item: pending });
+      const ccf = new Error("The conditional request failed");
+      ccf.name = "ConditionalCheckFailedException";
+      ddbMock.on(PutCommand).rejects(ccf);
+      const row = await startAgentDesignAssessment(
+        "proj-1",
+        authContextFor("architect"),
+      );
+      expect(row).toEqual(pending);
+    });
+
+    test("34. developer is still denied before any read", async () => {
+      await expect(
+        startAgentDesignAssessment("proj-1", authContextFor("developer")),
+      ).rejects.toThrow(/UnauthorizedError/);
+      expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    });
+  });
+
+  // ── CIT-735: server-side content rules ────────────────────────────────
+
+  describe("submitAgentDesignAssessment — content rules (CIT-735)", () => {
+    const auth = authContextFor("architect");
+    const refuses = async (
+      overrides: Partial<SubmitAgentDesignAssessmentInput>,
+      field: RegExp,
+    ) => {
+      ddbMock.on(GetCommand).resolves({ Item: existingAssessment() });
+      ddbMock.on(TransactWriteCommand).resolves({});
+      await expect(
+        submitAgentDesignAssessment(validInput(overrides), auth),
+      ).rejects.toThrow(field);
+      expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    };
+
+    test("35. whitespace-only data source refused, names the field", async () => {
+      await refuses(
+        { accessibleDataSources: [" "] },
+        /ValidationError.*accessibleDataSources/,
+      );
+    });
+
+    test("36. whitespace-only risk area refused, names the field", async () => {
+      await refuses(
+        { primaryRiskAreas: ["ok", "\t\n"] },
+        /ValidationError.*primaryRiskAreas/,
+      );
+    });
+
+    test("37. 21 data sources refused", async () => {
+      await refuses(
+        {
+          accessibleDataSources: Array.from({ length: 21 }, (_, i) => `s${i}`),
+        },
+        /ValidationError.*accessibleDataSources.*20/,
+      );
+    });
+
+    test("38. 21 risk areas refused", async () => {
+      await refuses(
+        { primaryRiskAreas: Array.from({ length: 21 }, (_, i) => `r${i}`) },
+        /ValidationError.*primaryRiskAreas.*20/,
+      );
+    });
+
+    test("39. 201-character entry refused, 200 accepted", async () => {
+      await refuses(
+        { accessibleDataSources: ["x".repeat(201)] },
+        /ValidationError.*accessibleDataSources.*200/,
+      );
+      ddbMock.reset();
+      ddbMock
+        .on(GetCommand)
+        .resolvesOnce({ Item: existingAssessment() })
+        .resolvesOnce({ Item: completedAssessment() });
+      ddbMock.on(TransactWriteCommand).resolves({});
+      await submitAgentDesignAssessment(
+        validInput({ primaryRiskAreas: ["x".repeat(200)] }),
+        auth,
+      );
+      expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(1);
+    });
+
+    test("40. non-string entry refused", async () => {
+      await refuses(
+        { primaryRiskAreas: [42 as unknown as string] },
+        /ValidationError.*primaryRiskAreas/,
+      );
+    });
+
+    test("41. rationale over 2000 characters refused", async () => {
+      const ranking = validRanking();
+      ranking[0].rationale = "r".repeat(2001);
+      await refuses(
+        { dimensionRanking: ranking },
+        /ValidationError.*rationale.*2000/,
+      );
+    });
+
+    test.each([1.5, -0.1, NaN, Infinity, "0.5" as unknown as number])(
+      "42. confidence %p refused, names the field",
+      async (bad) => {
+        await refuses(
+          { archetypeConfidence: bad },
+          /ValidationError.*archetypeConfidence/,
+        );
+      },
+    );
+
+    test.each([0, 0.5, 1])("43. confidence %p accepted", async (ok) => {
+      ddbMock
+        .on(GetCommand)
+        .resolvesOnce({ Item: existingAssessment() })
+        .resolvesOnce({ Item: completedAssessment() });
+      ddbMock.on(TransactWriteCommand).resolves({});
+      await submitAgentDesignAssessment(
+        validInput({ archetypeConfidence: ok }),
+        auth,
+      );
+      const tx = ddbMock.commandCalls(TransactWriteCommand)[0];
+      expect(
+        tx.args[0].input.TransactItems![0].Update!.ExpressionAttributeValues![
+          ":conf"
+        ],
+      ).toBe(ok);
+    });
+
+    test("44. valid submit stores trimmed values and sets completedAt", async () => {
+      ddbMock
+        .on(GetCommand)
+        .resolvesOnce({ Item: existingAssessment() })
+        .resolvesOnce({ Item: completedAssessment() });
+      ddbMock.on(TransactWriteCommand).resolves({});
+      const ranking = validRanking();
+      ranking[1].rationale = "  schema migration needed \n";
+      const result = await submitAgentDesignAssessment(
+        validInput({
+          dimensionRanking: ranking,
+          accessibleDataSources: ["  postgres-prod "],
+          primaryRiskAreas: ["\tdata-migration  "],
+        }),
+        auth,
+      );
+      expect(result.completedAt).not.toBeNull();
+      const vals =
+        ddbMock.commandCalls(TransactWriteCommand)[0].args[0].input
+          .TransactItems![0].Update!.ExpressionAttributeValues!;
+      expect(vals[":sources"]).toEqual(["postgres-prod"]);
+      expect(vals[":risks"]).toEqual(["data-migration"]);
+      expect(
+        (vals[":ranking"] as DimensionComplexityInput[])[1].rationale,
+      ).toBe("schema migration needed");
+      expect(typeof vals[":now"]).toBe("string");
+    });
+
+    test("45. submit on a completed row is still refused (terminal)", async () => {
+      ddbMock.on(GetCommand).resolves({ Item: completedAssessment() });
+      await expect(
+        submitAgentDesignAssessment(validInput(), auth),
+      ).rejects.toThrow(/already completed/);
+      expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+    });
+
+    test("46. developer denied before validation", async () => {
+      await expect(
+        submitAgentDesignAssessment(
+          validInput({ accessibleDataSources: [" "] }),
+          authContextFor("developer"),
+        ),
+      ).rejects.toThrow(/UnauthorizedError/);
+    });
+  });
+
   // ── handler dispatch ──────────────────────────────────────────────────
 
   describe("handler dispatch", () => {
@@ -534,6 +754,7 @@ describe("agent-design-assessment-resolver", () => {
     }
 
     test("21. dispatches startAgentDesignAssessment", async () => {
+      ddbMock.on(GetCommand, { TableName: ASSESS_TABLE }).resolves({});
       ddbMock.on(PutCommand).resolves({});
       const result = (await handler(
         event("startAgentDesignAssessment", { projectId: "proj-1" }),

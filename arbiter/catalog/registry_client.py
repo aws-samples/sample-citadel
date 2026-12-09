@@ -118,6 +118,11 @@ def get_source_project_id(registry_id: str, record_id: str) -> str | None:
 def list_agent_records(registry_id: str, filter_status: str | None = None) -> list[dict]:
     """Return a list of registry record dicts, filtered by status when given.
 
+    Each item has ``recordId``, ``name``, ``status``, ``createdAt`` and
+    ``updatedAt``. The two timestamps are handed through as the registry
+    returned them (boto3 gives ``datetime`` objects); ``createdAt`` is
+    ``None`` when the summary carries none.
+
     Paginates through the registry. Returns an empty list on any error.
     """
     client = _get_client()
@@ -142,6 +147,7 @@ def list_agent_records(registry_id: str, filter_status: str | None = None) -> li
                     "recordId": summary.get("recordId"),
                     "name": summary.get("displayName"),
                     "status": summary.get("status"),
+                    "createdAt": summary.get("createdAt"),
                     "updatedAt": summary.get("updatedAt"),
                 })
             next_token = response.get("nextToken")

@@ -57,7 +57,7 @@ jest.mock('@/components/ui/alert-dialog', () => ({
 }));
 
 jest.mock('@/contexts/OrganizationContext', () => ({
-  useOrganization: () => ({ selectedOrganization: 'org-1', currentUser: { role: 'admin' } }),
+  useOrganization: () => ({ selectedOrganization: 'org-1', currentUser: { role: 'admin', organization: 'org-1' } }),
 }));
 
 jest.mock('@/components/ToolTestingSandbox', () => ({

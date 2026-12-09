@@ -300,6 +300,9 @@ const TARGETS: Target[] = [
       // to build the SSM path for enforce/effective_at parameters. Loaded
       // dynamically by executor.py's _load_release_governance_modules().
       "governance/hierarchy.py",
+      // The release gate's own mode (CIT-734): release_gate_mode.py reads
+      // RELEASE_GATE_MODE_PARAMETER, so the function must carry it.
+      "governance/release_gate_mode.py",
     ],
     optional: new Set<string>([
       "REGISTRY_ENABLED", // registry feature gate; default off
@@ -358,6 +361,9 @@ const TARGETS: Target[] = [
       "governance/release_resolution.py",
       "governance/grandfathering.py",
       "governance/record_approval.py",
+      // The release gate's own mode (CIT-734): release_gate_mode.py reads
+      // RELEASE_GATE_MODE_PARAMETER, so the function must carry it.
+      "governance/release_gate_mode.py",
     ],
     optional: new Set<string>([]),
   },
@@ -412,7 +418,6 @@ const TARGETS: Target[] = [
     knownGaps: {
       AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
       APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
-      RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
     },
   },

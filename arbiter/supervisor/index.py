@@ -179,7 +179,7 @@ def _load_governance_package():
     # Explicitly load the submodules the supervisor needs. They use relative
     # imports (``from .models import ...``) which need the parent package
     # (``_citadel_governance``) to already be registered — done above.
-    for submod in ('models', 'hierarchy', 'engine', 'ledger', 'release_resolution', 'grandfathering', 'record_approval'):
+    for submod in ('models', 'hierarchy', 'engine', 'ledger', 'release_resolution', 'grandfathering', 'record_approval', 'release_gate_mode'):
         sub_file = os.path.join(pkg_dir, f'{submod}.py')
         if not os.path.isfile(sub_file):
             continue
@@ -218,6 +218,13 @@ try:
     ReleaseResolutionStatus = _gov_pkg.release_resolution.ReleaseResolutionStatus
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
     decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
+    decide_release_grandfathered = _gov_pkg.grandfathering.decide_release_grandfathered
+    # The release gate's own staged mode (CIT-734): the stricter of
+    # /citadel/governance/release-gate/{env} and the dispatching
+    # organisation's override. Loaded in the same single try/except, so a
+    # packaging regression that drops release_gate_mode.py is the same
+    # fail-closed governance_package_unavailable refusal.
+    resolve_release_gate_mode = _gov_pkg.release_gate_mode.resolve_release_gate_mode
     # Record-approval dispatch gate (step 5c, this story). Same
     # single-try/except load as every other governance symbol above — a
     # packaging regression that drops record_approval.py surfaces as the
@@ -699,57 +706,40 @@ ESCALATION_TOPIC_ARN = os.environ.get('ESCALATION_TOPIC_ARN')
 # lines below, and lets an operator flip this without a redeploy the same
 # way the emergency bypass can be flipped.
 
-# Named seam for the RELEASE pointers only: the release gate keys its pointer
-# lookups by one org id per deployment, because release pointers are written
-# per (org, agent, environment) and the dispatch path has no per-request
-# pointer scope. This is NOT the caller's tenancy. Since CIT-217 and CIT-566
-# the orchestration row carries a server-derived ``orgId`` (the organisation
-# NAME, written from the authenticated task.request), and governed_process_
-# agent_call uses it both to resolve the per-organisation enforcement mode and
-# to stamp ``org_id`` on every finding it writes. This env var is never
-# substituted for it: an org-less orchestration keeps writing org-less
-# findings (admin-only) rather than being attributed to the deployment's
-# release org. Unset -> the release gate treats every environment as
-# NO_POINTER (see governed_process_agent_call), which is the same safe,
-# backward-compatible outcome as the release tables themselves being
-# unprovisioned. Read live, same rationale as RELEASE_DISPATCH_ENVIRONMENT
-# above.
+# Release pointers are keyed (orgId, agentTargetId, environment), where orgId is
+# the organisation NAME and agentTargetId is the agent's registry record id (the
+# cut refuses a release unless the record's id equals the target id). The gate
+# therefore looks pointers up by the dispatch organisation, the orchestration
+# row's server-derived ``orgId`` that governed_process_agent_call also uses to
+# resolve the per-organisation enforcement mode, and by the agent row's record
+# id. A dispatch with no organisation does no lookup at all: strict refuses it
+# and shadow records a would-block. ``RELEASE_DEFAULT_ORG_ID`` is not read here
+# (it still seeds other consumers, for example the worker's idempotency org
+# fallback), and it is never substituted for the caller's organisation.
+# ``RELEASE_DISPATCH_ENVIRONMENT`` stays the feature switch, read live.
 
 
-def _resolve_agent_created_at(agent_name: str) -> str | None:
-    """Best-effort per-agent creation timestamp for the grandfathering
-    check. Returns None when no signal is available — which is the honest
-    default in this codebase today (see release_resolution.py's module
-    docstring and RELEASE_DEFAULT_ORG_ID's comment above): the arbiter's
-    agent config rows (agent_config.py) carry no createdAt field, and the
-    AgentCore Registry lookup that DOES expose one
-    (catalog.registry_client.get_agent_record) requires REGISTRY_ENABLED +
-    a resolvable recordId, which is optional and not guaranteed present.
+def _resolve_agent_created_at(agent_cfg: dict | None) -> str | None:
+    """Creation time of the agent for the grandfathering check, from the
+    agent's own stored row.
 
-    A None return is not a special case for the grandfathering rule — see
-    grandfathering.py's module docstring: is_grandfathered_pure(None, ...)
-    already resolves via the same conservative-bypass branch defined for
-    any malformed/absent created_at, so no additional logic is needed here
-    to accommodate "the arbiter doesn't have this data yet".
+    ``agent_cfg`` is the entry of ``agents_config`` that dispatch selected: the
+    projection of the citadel-agents row, which carries ``createdAt`` (set when
+    the row is created, or taken from the registry record by registry-sync and
+    the seeder). This is the same item the record-approval gate reads, so both
+    gates judge one value.
 
-    This function is a single, named seam for a future story to fill in
-    (e.g. once REGISTRY_ENABLED + a resolvable recordId are available for
-    every agent) without touching the call site in
-    governed_process_agent_call.
+    Returns None when the row carries no non-empty string ``createdAt``, or when
+    no row was found. The caller must not read None as "old": under strict,
+    ``decide_release_grandfathered`` refuses to grandfather it.
+
+    Before CIT-713 this asked the AgentCore Registry for a record whose id was
+    the agent's NAME, which never matched, so it always returned None and
+    every agent was grandfathered.
     """
-    if os.environ.get('REGISTRY_ENABLED') != 'true':
+    if not isinstance(agent_cfg, dict):
         return None
-    registry_id = os.environ.get('REGISTRY_ID')
-    if not registry_id:
-        return None
-    try:
-        from catalog.registry_client import get_agent_record
-        record = get_agent_record(registry_id, agent_name)
-    except Exception:
-        return None
-    if record is None:
-        return None
-    created_at = record.get('createdAt')
+    created_at = agent_cfg.get('createdAt')
     return created_at if isinstance(created_at, str) and created_at else None
 
 
@@ -803,6 +793,18 @@ def _emit_release_dispatch_metric(
                 'Unit': UNIT_COUNT,
                 'Dimensions': dimensions,
             })
+            if workflow_id:
+                # CIT-734: a CloudWatch alarm cannot SEARCH, and a metric only
+                # matches on its exact dimension set, so the per-workflow
+                # series above cannot be alarmed on as a whole. One more
+                # datapoint per would-block carries the mode alone; the
+                # ReleaseDispatchWouldBlock alarm (telemetry-stack.ts) sums it.
+                metric_data.append({
+                    'MetricName': METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+                    'Value': 1.0,
+                    'Unit': UNIT_COUNT,
+                    'Dimensions': [{'Name': DIMENSION_RELEASE_MODE, 'Value': mode}],
+                })
         if outcome == 'refused':
             metric_data.append({
                 'MetricName': METRIC_RELEASE_DISPATCH_REFUSED,
@@ -1163,12 +1165,32 @@ def governed_process_agent_call(
         orchestration.pop('resolvedReleaseId', None)
         canary_stickiness_key = orchestration.get('orchestrationId') or ''
         grandfather_reason = None
-        release_result = resolve_release(
-            org_id=os.environ.get('RELEASE_DEFAULT_ORG_ID') or '',
-            agent_target_id=agent_name,
-            environment=release_dispatch_environment,
-            stickiness_key=canary_stickiness_key,
-        )
+        # CIT-734: this gate runs in its own staged mode, not the shared
+        # enforcement mode (every other gate keeps ``enforcement_mode``).
+        # The stricter of the release-gate parameter and the dispatching
+        # organisation's override; an unreadable parameter reads strict.
+        release_gate_mode = resolve_release_gate_mode(dispatch_org_id)
+        # Pointers are keyed by the agent's registry record id (agent_cfg's
+        # agentId), not its name; the name is only a fallback for a row that
+        # carries no agentId. They are read for the dispatch organisation and
+        # for no other: a dispatch with no organisation does no lookup, and
+        # is refused under strict (see the module comment above).
+        release_target_id = (agent_cfg or {}).get('agentId')
+        if not isinstance(release_target_id, str) or not release_target_id:
+            release_target_id = agent_name
+        if dispatch_org_id:
+            release_result = resolve_release(
+                org_id=dispatch_org_id,
+                agent_target_id=release_target_id,
+                environment=release_dispatch_environment,
+                stickiness_key=canary_stickiness_key,
+            )
+        else:
+            release_result = ReleaseResolution(
+                status=ReleaseResolutionStatus.LOOKUP_FAILED,
+                error='dispatch carries no organisation; release pointers '
+                      'are read per organisation',
+            )
 
         if release_result.status == ReleaseResolutionStatus.RESOLVED:
             release_gate_outcome = 'proceed'
@@ -1195,34 +1217,32 @@ def governed_process_agent_call(
             # as "this agent predates the gate", so bypassing it on
             # grandfathering grounds would defeat the whole point of
             # distinguishing LOOKUP_FAILED from NO_POINTER.
-            release_gate_outcome = 'refused' if enforcement_mode == 'strict' else 'proceed'
-            release_would_block = enforcement_mode != 'strict'
+            release_gate_outcome = 'refused' if release_gate_mode == 'strict' else 'proceed'
+            release_would_block = release_gate_mode != 'strict'
         else:
             # NO_POINTER — the clean, expected backward-compat state. In
             # strict mode this refuses UNLESS the (org, agent, environment)
             # triple is grandfathered, via the same ported pure rule the
             # TS side owns (grandfathering.py's is_grandfathered_pure).
-            # _resolve_agent_created_at's honest None default (see its
-            # docstring) already routes through that rule's conservative-
-            # bypass branch, so an arbiter with no per-agent creation
-            # signal available today grandfathers by default rather than
-            # hardening into a block.
-            created_at = _resolve_agent_created_at(agent_name)
+            # The creation time comes from the agent's own stored row. A
+            # row that carries none is NOT read as "old": under strict it
+            # grandfathers nobody (reason created_at_unresolved).
+            created_at = _resolve_agent_created_at(agent_cfg)
             # Mode-aware: under shadow/strict a missing cutoff grandfathers
             # nobody (reason cutoff_missing); permissive is unchanged.
-            grandfather = decide_grandfathered(
-                created_at, state.effective_at, enforcement_mode,
+            grandfather = decide_release_grandfathered(
+                created_at, state.effective_at, release_gate_mode,
             )
             grandfather_reason = grandfather.reason
             grandfathered = grandfather.grandfathered
-            if enforcement_mode == 'strict' and not grandfathered:
+            if release_gate_mode == 'strict' and not grandfathered:
                 release_gate_outcome = 'refused'
             else:
                 release_gate_outcome = 'proceed'
-            release_would_block = enforcement_mode != 'strict'
+            release_would_block = release_gate_mode != 'strict'
 
         _emit_release_dispatch_metric(
-            mode=enforcement_mode,
+            mode=release_gate_mode,
             outcome=release_gate_outcome,
             would_block=release_would_block,
             workflow_id=workflow_id,

@@ -9,7 +9,7 @@ Proves three real code paths run end to end in a dev deployment:
 It arranges the *prerequisites* these two mutations only ever READ, then
 exercises the mutations themselves for real through AppSync, then asserts
 dispatch resolution sees the promoted release, in a **non-blocking**
-governance mode. See `../../../RUNBOOK.md` for how to run it; this file
+governance mode. See [`RUNBOOK.md`](RUNBOOK.md) in this directory for how to run it; this file
 explains what it does and why it is safe to run repeatedly.
 
 ## Files
@@ -18,11 +18,42 @@ explains what it does and why it is safe to run repeatedly.
 |---|---|
 | `fixtures.ts` | Sentinel constants + idempotent arrange (Project, APPROVED registry record found by name or created, whose registry-assigned recordId is the agentTargetId, APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
 | `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
-| `env.ts` | Reads operator-provisioned identity/config from the environment. Never provisions anything itself. |
+| `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim. Never provisions anything itself. |
 | `appsync-client.ts` | Minimal `fetch`-based AppSync GraphQL client (no new SDK dependency). |
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
 | `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. Needs `--release-id` and `--agent-target-id`, both printed by `run-smoke.ts`. |
 | `RUNBOOK.md` | One-time operator setup + how to run. |
+
+## Fixture identity and deployed names
+
+`run-smoke.ts` signs in as one dedicated Cognito user that an operator creates
+by hand; no script here creates it. The user pool signs in by e-mail, so the
+username is an e-mail address (the placeholder in RUNBOOK.md is on the reserved
+`example.invalid` domain). The harness does not store the password: it reads
+`SMOKE_FIXTURE_PASSWORD` from the environment and never writes or logs it. An
+operator who has lost it resets it with `aws cognito-idp
+admin-set-user-password --permanent` (RUNBOOK.md, setup step 1a, which gives a
+command that keeps the password out of shell history and argv).
+
+Creating the user is not enough. The token's organisation comes only from a
+`UserOrgMembership` row in `SMOKE-RELEASE-FIXTURE-ORG` and its role only from a
+Cognito group; the `custom:organization` and `custom:role` attributes are not
+read for authorisation. A platform admin must call `assignUserRole` for the
+fixture user with `role: "architect"` and that organisation (RUNBOOK.md, step
+1b; `docs/TENANCY.md`), which writes the row and adds the group. Without it the
+first AppSync call fails with `Organisation could not be determined for this
+account`, and `env.ts` stops the run earlier than that: `cognitoAuth` refuses
+an ID token that has no `custom:organization` claim.
+
+The stacks are `citadel-<stack>-<env>`. The three tables the harness touches
+(`citadel-eval-runs-<env>`, `citadel-environment-release-pointers-<env>`,
+`citadel-agent-releases-<env>`) are all in `citadel-backend-<env>` and have
+fixed names. The harness reads no stack name, so there is nothing to configure
+for that; only the table names and `AWS_REGION` come from the environment.
+
+`SENTINEL_REGION` in `fixtures.ts` is the fixed `region` label in the
+`cutAgentRelease` input. It is not used to choose where calls go (that is
+`AWS_REGION`), so it does not have to match the deployment's region.
 
 ## Why every field is what it is
 
@@ -32,7 +63,7 @@ in `release-resolver.ts` and `environment-release-pointer-resolver.ts`
 directly (never guessed):
 
 - `cutAgentRelease` needs, IN THIS ORDER: `release:cut` permission
-  (`custom:role` → `architect`/`admin`), a non-empty caller org
+  (the `architect` or `admin` Cognito group), a non-empty caller org
   (`extractOrgFromEvent`), an **APPROVED** registry record whose
   `customDescriptorContent.orgId` equals the caller's org and whose `recordId`
   equals `agentTargetId` (CIT-639; checked after the org check, before the
@@ -148,7 +179,7 @@ every row this harness ever writes from real tenant data at a glance.
 `package.json` in this directory pins exact, package-manager-resolved
 versions of `@aws-sdk/client-cognito-identity-provider`,
 `@aws-sdk/client-dynamodb`, `@aws-sdk/lib-dynamodb`, `typescript`,
-`ts-node`, and `@types/node` — resolved via `npm install` against the
+and `@types/node` — resolved via `npm install` against the
 same `^`-ranges `backend/package.json` already depends on, then pinned
 to the exact versions npm actually installed (never hand-typed from
 memory). `dependency_check` reported zero known advisories for every one
