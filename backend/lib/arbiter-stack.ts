@@ -2091,6 +2091,31 @@ export class ArbiterStack extends cdk.Stack {
     );
 
     props.agentConfigTable.grantWriteData(seedAgentConfigLambda);
+    // The seed rewrites each canonical row whole. When the registry gives no
+    // createdAt it first reads the one the row holds, so a re-seed never
+    // erases it (CIT-742, `_existing_created_at` in arbiter/seedConfig/
+    // index.py). GetItem only, and only the createdAt attribute:
+    // `dynamodb:Attributes` limits the projection, and `Null: false` makes a
+    // ProjectionExpression mandatory (ForAllValues alone is vacuously true
+    // for a request that names no attributes). Keep the attribute list in
+    // sync with the ProjectionExpression of that function (pinned by
+    // test/arbiter-stack-seed-created-at-read.test.ts).
+    seedAgentConfigLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.agentConfigTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:Attributes": ["createdAt"],
+          },
+          Null: { "dynamodb:Attributes": "false" },
+          StringEqualsIfExists: {
+            "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+          },
+        },
+      }),
+    );
 
     // Registry surface for the demo-agent record seed: the seed path calls
     // ListRegistryRecords (idempotency lookup), CreateRegistryRecord,
