@@ -37,6 +37,7 @@ import {
   DIMENSION_SITE,
   METRIC_NAMESPACE_AUTHZ,
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
+  METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK,
   UNIT_COUNT,
 } from "./metrics-constants";
 import { ALL_ORGS } from "./org-constants";
@@ -63,7 +64,7 @@ const reported = new WeakMap<object, Set<string>>();
 function alreadyReported(
   event: unknown,
   site: string,
-  access: PlatformAdminAccess,
+  access: PlatformAdminAccess | "would-block",
 ): boolean {
   if (typeof event !== "object" || event === null) return false;
   const key = `${site}|${access}`;
@@ -74,7 +75,10 @@ function alreadyReported(
   return false;
 }
 
-function foreignOrgs(callerOrg: string | null, target: unknown): string[] {
+export function foreignOrgs(
+  callerOrg: string | null,
+  target: unknown,
+): string[] {
   const resolved = typeof target === "function" ? target() : target;
   const candidates: unknown[] = Array.isArray(resolved) ? resolved : [resolved];
   const foreign = new Set<string>();
@@ -180,5 +184,67 @@ export function auditCrossOrgHttp(
     emit(event, extractOrgFromHttpEvent(event), site, access, target);
   } catch (err) {
     console.error("platform-admin-audit: failed", err);
+  }
+}
+
+/**
+ * Record that a platform-admin write on another organisation's row would be
+ * refused under the role-gate mode `strict` (CIT-657 PR 4), and was allowed
+ * because the mode is shadow or permissive. One metric
+ * `PlatformAdminWriteWouldBlock` (namespace `Citadel/Authz`, dimension `Site`)
+ * and one WARN log line `platform_admin_write_would_block` with the site, the
+ * mode, the caller's organisation and the target organisations. Never row
+ * content. One report per site per event. Never throws.
+ */
+export function auditWriteWouldBlock(
+  event: unknown,
+  site: string,
+  mode: string,
+  callerOrg: string | null,
+  targets: string[],
+): void {
+  try {
+    if (typeof site !== "string" || site.length === 0) return;
+    if (targets.length === 0 || alreadyReported(event, site, "would-block")) {
+      return;
+    }
+    console.log(
+      JSON.stringify({
+        _aws: {
+          Timestamp: Date.now(),
+          CloudWatchMetrics: [
+            {
+              Namespace: METRIC_NAMESPACE_AUTHZ,
+              Dimensions: [[DIMENSION_SITE]],
+              Metrics: [
+                {
+                  Name: METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK,
+                  Unit: UNIT_COUNT,
+                },
+              ],
+            },
+          ],
+        },
+        [DIMENSION_SITE]: site,
+        [METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK]: 1,
+      }),
+    );
+    console.warn(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "WARN",
+        message:
+          "Platform admin write on another organisation's row allowed; strict would refuse it",
+        type: "platform_admin_write_would_block",
+        site,
+        mode,
+        callerOrg,
+        targetOrg: targets[0],
+        targetOrgs: targets.slice(0, MAX_LOGGED_ORGS),
+        targetOrgCount: targets.length,
+      }),
+    );
+  } catch (err) {
+    console.error("platform-admin-audit: would-block emit failed", err);
   }
 }

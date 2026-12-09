@@ -21,9 +21,9 @@ import {
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   canCallerSeeRow,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { getUserId } from "../utils/appsync";
 import { assertWriteAllowed } from "../utils/write-gate";
@@ -1270,7 +1270,7 @@ export async function updateToolConfigRegistry(
   // updateDataStore gate (finding ca76d041) — fetch-then-verify via the
   // shared assertRowOrg helper, admin bypass included, fail closed on a
   // missing/unresolvable org on either side.
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
   // Preserve existing orgId; fall back to caller for legacy records.
   // Never derive orgId from input — that field is backend-owned.
@@ -1680,7 +1680,7 @@ export async function deleteToolConfigRegistry(
         { orgId: undefined },
       )
     : { orgId: undefined };
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
   try {
     await registryService.deleteResource("tool", toolId);
@@ -2005,7 +2005,7 @@ async function updateToolConfig(
   // caller BEFORE any write. Mirrors datastore-resolver.ts's updateDataStore
   // gate (finding ca76d041) — fetch-then-verify, admin bypass, fail closed
   // on a missing/unresolvable org on either side.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   // Validate bindings before persistence
   if (input.integrationBindings && Array.isArray(input.integrationBindings)) {
@@ -2117,7 +2117,7 @@ async function deleteToolConfig(
   // Org scoping (finding 13065e38): fetch-then-verify BEFORE the delete.
   // A missing row fails closed via assertRowOrg (no orgId to reconcile).
   const existing = await getToolConfig(toolId);
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   try {
     await docClient.send(

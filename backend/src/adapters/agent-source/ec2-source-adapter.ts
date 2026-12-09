@@ -7,8 +7,8 @@
  * the instance is a registered target of, or — failing both — the instance's
  * PRIVATE DNS/IP with an operator note, or empty). The produced candidate's
  * INVOCATION protocol is HTTP_ENDPOINT, so invoke()/test flow through the
- * existing HttpEndpointAdapter — this adapter's invoke() and vendCredentials()
- * are {@link NotImplementedError} stubs (there is no AWS "invoke" action for an
+ * existing HttpEndpointAdapter — this adapter's invoke() is a
+ * {@link NotImplementedError} stub (there is no AWS "invoke" action for an
  * EC2-hosted agent; reaching it is plain HTTP).
  *
  * Reachability of PRIVATE endpoints (VPC-internal hosts) is a separate concern
@@ -59,7 +59,6 @@ import type {
   HealthCheckResult,
   InvokeRequest,
   InvokeResponse,
-  VendedCredentials,
 } from "./base";
 import type {
   AdapterCredentialProvider,
@@ -289,18 +288,6 @@ export class Ec2SourceAdapter implements AgentSourceAdapter {
     } catch (err) {
       return { reachable: false, detail: errMessage(err) };
     }
-  }
-
-  /**
-   * Not applicable: EC2 candidates invoke over HTTP_ENDPOINT, which needs no
-   * AWS invoke role to vend.
-   */
-  async vendCredentials(
-    _invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    throw new NotImplementedError(
-      "Ec2SourceAdapter.vendCredentials: EC2 candidates invoke via HTTP_ENDPOINT — no AWS invoke role",
-    );
   }
 
   /**

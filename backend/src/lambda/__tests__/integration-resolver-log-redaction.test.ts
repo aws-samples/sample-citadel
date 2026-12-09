@@ -131,3 +131,71 @@ describe("integration resolver event logging", () => {
     }
   });
 });
+
+describe("integration resolver event logging: JSON-encoded string arguments (CIT-747)", () => {
+  const encode = (value: unknown, times: number): string => {
+    let out: unknown = value;
+    for (let i = 0; i < times; i++) out = JSON.stringify(out);
+    return out as string;
+  };
+
+  async function logged(args: Record<string, unknown>): Promise<string> {
+    const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+    const errSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const event = {
+        ...eventWithAuthHeader(),
+        arguments: args,
+      } as unknown as HandlerEvent;
+      await expect(handler(event)).rejects.toThrow();
+      return [...logSpy.mock.calls]
+        .map((c) => c.map((a) => String(a)).join(" "))
+        .join("\n");
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  }
+
+  test.each([1, 2, 3])(
+    "never logs a secret key inside a string encoded %i time(s)",
+    async (times) => {
+      const out = await logged({
+        input: { config: encode({ clientSecret: "hunter2-int-log" }, times) },
+      });
+      expect(out).toContain("createIntegration");
+      expect(out).not.toContain("hunter2-int-log");
+    },
+  );
+
+  test("matches secret keys regardless of case", async () => {
+    const out = await logged({
+      input: {
+        ApiToken: "hunter2-int-case",
+        CLIENTSECRET: "hunter2-int-case2",
+      },
+    });
+    expect(out).not.toContain("hunter2-int-case");
+  });
+
+  test("replaces a string wrapped beyond the unwrap bound", async () => {
+    const out = await logged({
+      input: { config: encode({ password: "hunter2-int-deep" }, 12) },
+    });
+    expect(out).not.toContain("hunter2-int-deep");
+  });
+
+  test("logs plain string arguments unchanged", async () => {
+    const out = await logged({ input: { name: "Wiki connector" } });
+    expect(out).toContain("Wiki connector");
+  });
+
+  test("hostile arguments never throw out of the logging step", async () => {
+    let nested: unknown = "leaf";
+    for (let i = 0; i < 5_000; i++) nested = { n: nested };
+    const out = await logged({
+      input: { deep: nested, s: "[".repeat(100_000) + "]".repeat(100_000) },
+    });
+    expect(out).toContain("createIntegration");
+  });
+});

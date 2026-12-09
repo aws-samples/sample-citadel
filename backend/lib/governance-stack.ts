@@ -1228,6 +1228,13 @@ exports.handler = async (event) => {
           EVAL_SUITES_TABLE: props.evalSuitesTable.tableName,
           EVAL_CASES_TABLE: props.evalCasesTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name) on an admin write to another organisation's
+          // suite. Unset, the mode resolves to strict. ENVIRONMENT labels
+          // the metric dimension in utils/emf.ts.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "EvalResolverFunctionLogs", {
@@ -1240,6 +1247,16 @@ exports.handler = async (event) => {
     props.evalSuitesTable.grantReadWriteData(evalResolverFunction);
     props.evalCasesTable.grantReadWriteData(evalResolverFunction);
     props.agentEventBus.grantPutEventsTo(evalResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    evalResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
 
     const evalDataSourceRole = new iam.Role(this, "EvalDataSourceRole", {
       assumedBy: new iam.ServicePrincipal("appsync.amazonaws.com"),
@@ -1366,6 +1383,10 @@ exports.handler = async (event) => {
           // utils/emf.ts labels its metric dimension from ENVIRONMENT and
           // defaults to "dev".
           ENVIRONMENT: props.environment,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name). Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "EvalRunResolverFunctionLogs", {
@@ -1382,6 +1403,16 @@ exports.handler = async (event) => {
     props.executionsTable.grantReadWriteData(evalRunResolverFunction);
     props.agentEventBus.grantPutEventsTo(evalRunResolverFunction);
     evalDispatchQueue.grantSendMessages(evalRunResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    evalRunResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
     // C14: eval-run-resolver reads the agent-config row to verify that
     // agentTargetId belongs to the same org as the eval suite (or is the
     // "All Organizations" sentinel). Read-only — no mutation.

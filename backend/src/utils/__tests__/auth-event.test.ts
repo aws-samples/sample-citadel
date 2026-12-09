@@ -25,7 +25,6 @@ import {
   isAdminFromEvent,
   hasRoleFromEvent,
   readGroups,
-  assertRowOrg,
   CrossOrgAccessError,
   deriveRoles,
   resolveScopedOrgFromEvent,
@@ -33,6 +32,7 @@ import {
   requireCallerOrg,
   OrgUnresolvedError,
 } from "../auth-event";
+import { assertRowOrg } from "../row-org-access";
 
 const cognitoMock = mockClient(CognitoIdentityProviderClient);
 
@@ -428,30 +428,30 @@ describe("auth-event", () => {
     test("resolves when the row orgId matches the caller server-derived org", async () => {
       const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
       await expect(
-        assertRowOrg({ orgId: "org-a" }, event),
+        assertRowOrg({ orgId: "org-a" }, event, "write"),
       ).resolves.toBeUndefined();
     });
 
     test("throws CrossOrgAccessError when the row orgId differs from the caller org", async () => {
       const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
       await expect(
-        assertRowOrg({ orgId: "org-b" }, event),
+        assertRowOrg({ orgId: "org-b" }, event, "write"),
       ).rejects.toBeInstanceOf(CrossOrgAccessError);
     });
 
     test("throws when the row has no orgId (fail closed, never silently allow)", async () => {
       const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-      await expect(assertRowOrg({}, event)).rejects.toBeInstanceOf(
+      await expect(assertRowOrg({}, event, "write")).rejects.toBeInstanceOf(
         CrossOrgAccessError,
       );
     });
 
     test("throws when the row is null/undefined (fail closed)", async () => {
       const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-      await expect(assertRowOrg(undefined, event)).rejects.toBeInstanceOf(
-        CrossOrgAccessError,
-      );
-      await expect(assertRowOrg(null, event)).rejects.toBeInstanceOf(
+      await expect(
+        assertRowOrg(undefined, event, "write"),
+      ).rejects.toBeInstanceOf(CrossOrgAccessError);
+      await expect(assertRowOrg(null, event, "write")).rejects.toBeInstanceOf(
         CrossOrgAccessError,
       );
     });
@@ -464,16 +464,16 @@ describe("auth-event", () => {
         UserAttributes: [{ Name: "custom:organization", Value: "org-a" }],
       });
       await expect(
-        assertRowOrg({ orgId: "org-a" }, event),
+        assertRowOrg({ orgId: "org-a" }, event, "write"),
       ).rejects.toBeInstanceOf(CrossOrgAccessError);
     });
 
-    test("admin bypasses the org check entirely, even for a cross-org row (group-derived admin)", async () => {
+    test("admin skips the org comparison for a cross-org READ (group-derived admin; writes are confined, see row-org-access-write-confinement.test.ts)", async () => {
       const event = {
         identity: { sub: "admin-1", "cognito:groups": ["admin"] },
       };
       await expect(
-        assertRowOrg({ orgId: "org-completely-different" }, event),
+        assertRowOrg({ orgId: "org-completely-different" }, event, "read"),
       ).resolves.toBeUndefined();
     });
 
@@ -486,15 +486,15 @@ describe("auth-event", () => {
         },
       };
       await expect(
-        assertRowOrg({ orgId: "org-completely-different" }, event),
+        assertRowOrg({ orgId: "org-completely-different" }, event, "write"),
       ).rejects.toBeInstanceOf(CrossOrgAccessError);
     });
 
     test('CrossOrgAccessError carries the "Access denied" message used by resolvers', async () => {
       const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-      await expect(assertRowOrg({ orgId: "org-b" }, event)).rejects.toThrow(
-        "Access denied",
-      );
+      await expect(
+        assertRowOrg({ orgId: "org-b" }, event, "write"),
+      ).rejects.toThrow("Access denied");
     });
   });
 

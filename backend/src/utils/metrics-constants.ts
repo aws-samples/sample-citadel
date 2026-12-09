@@ -187,3 +187,9 @@ export const METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS =
   "PlatformAdminCrossOrgAccess";
 export const DIMENSION_ACCESS = "Access";
 export const DIMENSION_SITE = "Site";
+// Emitted by utils/platform-admin-audit.ts (Count, dimension Site) when a
+// platform-admin write on another organisation's row is allowed only because
+// the role-gate mode is shadow or permissive (CIT-657 PR 4). Zero of these
+// over a soak window means strict refuses nothing that is in use.
+export const METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK =
+  "PlatformAdminWriteWouldBlock";

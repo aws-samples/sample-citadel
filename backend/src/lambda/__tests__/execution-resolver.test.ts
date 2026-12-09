@@ -40,6 +40,14 @@ jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("user-123"),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 import { handler, __resetColdStartForTest } from "../execution-resolver";
 
 type HandlerEvent = Parameters<typeof handler>[0];
@@ -127,6 +135,7 @@ describe("execution-resolver", () => {
     cwMock.reset();
     cognitoMock.reset();
     callerOrg = undefined;
+    mockRoleGateMode.mockResolvedValue("shadow");
     mockCognitoOrg("org-1");
     ebMock.on(PutEventsCommand).resolves({});
     cwMock.on(PutMetricDataCommand).resolves({});
@@ -674,7 +683,7 @@ describe("execution-resolver", () => {
     // gate so admins can start executions across organisations. The
     // execution row is stamped with the ADMIN's own org (requireCallerOrg)
     // so the admin can read it back via getExecution/listExecutions.
-    test("admin caller may start an execution for a workflow belonging to a different org", async () => {
+    test("admin caller may start an execution for a workflow belonging to a different org while the role gate is shadow", async () => {
       ddbMock.on(GetCommand).resolves({
         Item: { ...publishedWorkflow, orgId: "org-other" },
       });
@@ -696,6 +705,56 @@ describe("execution-resolver", () => {
 
       const result = await invoke(adminEvent);
       expect(result.orgId).toBe("org-admin"); // stamped with admin's own org
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
+    });
+
+    test("strict refuses an admin starting an execution for another org's workflow, and no row is written (CIT-657 PR 4)", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      ddbMock.on(GetCommand).resolves({
+        Item: { ...publishedWorkflow, orgId: "org-other" },
+      });
+      ddbMock.on(PutCommand).resolves({});
+
+      const adminEvent = {
+        info: { fieldName: "startExecution" },
+        arguments: { workflowId: "wf-1" },
+        identity: {
+          sub: "admin-1",
+          claims: {
+            sub: "admin-1",
+            "custom:organization": "org-admin",
+            "cognito:groups": ["admin"],
+          },
+        },
+      } as unknown as HandlerEvent;
+
+      await expect(invoke(adminEvent)).rejects.toThrow("Access denied");
+      expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    });
+
+    test("strict passes an admin starting an execution for a workflow of its own org", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      ddbMock.on(GetCommand).resolves({
+        Item: { ...publishedWorkflow, orgId: "org-admin" },
+      });
+      ddbMock.on(PutCommand).resolves({});
+
+      const adminEvent = {
+        info: { fieldName: "startExecution" },
+        arguments: { workflowId: "wf-1" },
+        identity: {
+          sub: "admin-1",
+          claims: {
+            sub: "admin-1",
+            "custom:organization": "org-admin",
+            "cognito:groups": ["admin"],
+          },
+        },
+      } as unknown as HandlerEvent;
+
+      const result = await invoke(adminEvent);
+      expect(result.orgId).toBe("org-admin");
       expect(ddbMock.commandCalls(PutCommand)).toHaveLength(1);
     });
 

@@ -815,10 +815,17 @@ export class RegistryStack extends cdk.Stack {
           // Org/role gate (finding 1a9181a4): the resolver fetches the
           // agent's Registry record via RegistryService before any S3 or
           // DynamoDB access, reconciling its orgId against the caller via
-          // the shared assertRowOrg gate (auth-event.ts) — mirrors the
+          // the shared assertRowOrg gate (row-org-access.ts) — mirrors the
           // publish handler's REGISTRY_ID wiring in gateway-stack.ts.
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name) on an admin write to another organisation's
+          // agent. Unset, the mode resolves to strict. ENVIRONMENT labels the
+          // metric dimension in utils/emf.ts.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AgentCodeResolverFunctionLogs", {
@@ -837,6 +844,16 @@ export class RegistryStack extends cdk.Stack {
     // UpdateRegistryRecordStatus — scoped to this registry's ARN (the gate
     // mirrors gateway-stack.ts's publish-handler owner gate, finding
     // 13a58234).
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    agentCodeResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
     agentCodeResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

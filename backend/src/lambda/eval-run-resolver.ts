@@ -2,8 +2,8 @@ import {
   deriveRoles,
   resolveScopedOrgFromEvent,
   canCallerSeeRow,
-  assertRowOrg,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 /**
  * EvalRun / EvalRunCaseResult resolver (CIT-102 Pass A).
  *
@@ -225,7 +225,7 @@ export async function startEvalRun(
     throw new Error(`EvalSuite not found: ${input.suiteId}`);
   }
   if (event) {
-    await assertRowOrg(suite, event);
+    await assertRowOrg(suite, event, "write");
   }
 
   // C14: resolve the agent target's org and verify it matches the

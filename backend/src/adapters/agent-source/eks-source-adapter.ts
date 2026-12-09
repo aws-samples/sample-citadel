@@ -7,8 +7,8 @@
  * DNS, or — failing both — left empty for the operator to supply at import).
  * The produced candidate's INVOCATION protocol is HTTP_ENDPOINT, so invoke()/
  * test flow through the existing HttpEndpointAdapter — this adapter's invoke()
- * and vendCredentials() are {@link NotImplementedError} stubs (there is no AWS
- * "invoke" action for an EKS-hosted agent; reaching it is plain HTTP).
+ * is a {@link NotImplementedError} stub (there is no AWS "invoke" action for an
+ * EKS-hosted agent; reaching it is plain HTTP).
  *
  * SCOPE: this increment discovers CLUSTERS and resolves the agent endpoint via
  * ELB/tag. In-cluster Kubernetes API enumeration (listing k8s Services /
@@ -57,7 +57,6 @@ import type {
   HealthCheckResult,
   InvokeRequest,
   InvokeResponse,
-  VendedCredentials,
 } from "./base";
 import type {
   AdapterCredentialProvider,
@@ -260,18 +259,6 @@ export class EksSourceAdapter implements AgentSourceAdapter {
     } catch (err) {
       return { reachable: false, detail: errMessage(err) };
     }
-  }
-
-  /**
-   * Not applicable: EKS candidates invoke over HTTP_ENDPOINT, which needs no
-   * AWS invoke role to vend.
-   */
-  async vendCredentials(
-    _invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    throw new NotImplementedError(
-      "EksSourceAdapter.vendCredentials: EKS candidates invoke via HTTP_ENDPOINT — no AWS invoke role",
-    );
   }
 
   /**

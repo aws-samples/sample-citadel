@@ -86,7 +86,8 @@ jest.mock("../../services/registry-service", () => {
   };
 });
 
-// The role-gate mode must not matter: this check is not staged by it.
+// The role check does not depend on the mode. The platform-admin organisation
+// check of assertRowOrg does (CIT-657 PR 4).
 const mockGetRoleGateMode = jest.fn();
 jest.mock("../../utils/role-gate-mode", () => ({
   ...jest.requireActual("../../utils/role-gate-mode"),
@@ -272,27 +273,58 @@ describe("updateAgentConfigRegistry — role gate (CIT-640)", () => {
       expect(mockUpdateResource).toHaveBeenCalled();
     });
 
-    test("admin from another organisation may deprecate", async () => {
-      mockGetResource.mockResolvedValue(record("APPROVED"));
+    // CIT-657 PR 4: assertRowOrg confines a platform admin's write to the
+    // admin's own organisation, staged by this mode. The role check above is
+    // not staged; this organisation check is.
+    if (mode === "strict") {
+      test("admin from another organisation is refused: deprecate", async () => {
+        mockGetResource.mockResolvedValue(record("APPROVED"));
 
-      await updateAgentConfigRegistry(
-        { agentId: "agent-1", state: "maintenance" },
-        adminOtherOrgEvent,
-      );
+        await expect(
+          updateAgentConfigRegistry(
+            { agentId: "agent-1", state: "maintenance" },
+            adminOtherOrgEvent,
+          ),
+        ).rejects.toThrow("Access denied");
 
-      expect(mockUpdateResourceStatus).toHaveBeenCalledTimes(1);
-    });
+        expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+      });
 
-    test("admin from another organisation may edit an APPROVED agent", async () => {
-      mockGetResource.mockResolvedValue(record("APPROVED"));
+      test("admin from another organisation is refused: edit an APPROVED agent", async () => {
+        mockGetResource.mockResolvedValue(record("APPROVED"));
 
-      await updateAgentConfigRegistry(
-        { agentId: "agent-1", categories: ["x"] },
-        adminOtherOrgEvent,
-      );
+        await expect(
+          updateAgentConfigRegistry(
+            { agentId: "agent-1", categories: ["x"] },
+            adminOtherOrgEvent,
+          ),
+        ).rejects.toThrow("Access denied");
 
-      expect(mockUpdateResource).toHaveBeenCalledTimes(1);
-    });
+        expect(mockUpdateResource).not.toHaveBeenCalled();
+      });
+    } else {
+      test("admin from another organisation may deprecate", async () => {
+        mockGetResource.mockResolvedValue(record("APPROVED"));
+
+        await updateAgentConfigRegistry(
+          { agentId: "agent-1", state: "maintenance" },
+          adminOtherOrgEvent,
+        );
+
+        expect(mockUpdateResourceStatus).toHaveBeenCalledTimes(1);
+      });
+
+      test("admin from another organisation may edit an APPROVED agent", async () => {
+        mockGetResource.mockResolvedValue(record("APPROVED"));
+
+        await updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          adminOtherOrgEvent,
+        );
+
+        expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+      });
+    }
 
     test("the role-gate mode is never consulted for this check", async () => {
       mockGetResource.mockResolvedValue(record("APPROVED"));

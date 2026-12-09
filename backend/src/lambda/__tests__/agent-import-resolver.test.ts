@@ -1189,20 +1189,21 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
   });
 
-  it("rejects a client-supplied invocationExternalId and writes nothing", async () => {
+  it("does not copy a stray flat invocationExternalId (the schema refuses the field before the resolver)", async () => {
     created();
 
-    await expect(
-      importAgent(
-        validInput({
-          invocationRoleArn: INVOKE_ROLE_ARN,
-          invocationExternalId: INVOKE_EXTERNAL_ID,
-        }),
-        eventWithOrg,
-      ),
-    ).rejects.toThrow(MINTED);
+    await importAgent(
+      validInput({
+        invocationRoleArn: INVOKE_ROLE_ARN,
+        invocationExternalId: INVOKE_EXTERNAL_ID,
+      }),
+      eventWithOrg,
+    );
 
-    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
   });
 
@@ -1217,22 +1218,22 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
     expect(persistedPayload()).not.toContain("nested-ext-9");
   });
 
-  it("handler: a flat invocationExternalId is rejected end-to-end", async () => {
+  it("handler: a stray flat invocationExternalId is not persisted end-to-end", async () => {
     created();
 
-    await expect(
-      handler({
-        info: { fieldName: "importAgent" },
-        arguments: {
-          input: validFlatInput({
-            invocationRoleArn: INVOKE_ROLE_ARN,
-            invocationExternalId: INVOKE_EXTERNAL_ID,
-          }),
-        },
-        identity: eventWithOrg.identity,
-      }),
-    ).rejects.toThrow(MINTED);
-    expect(mockCreateResource).not.toHaveBeenCalled();
+    await handler({
+      info: { fieldName: "importAgent" },
+      arguments: {
+        input: validFlatInput({
+          invocationRoleArn: INVOKE_ROLE_ARN,
+          invocationExternalId: INVOKE_EXTERNAL_ID,
+        }),
+      },
+      identity: eventWithOrg.identity,
+    });
+
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
   });
 
   it("a cross-account role needs no client id: the org id must resolve, nothing is stored", async () => {
@@ -1787,7 +1788,7 @@ describe("buildImportDescriptor", () => {
     ).toBe(false);
   });
 
-  it("carries invocationRoleArn + invocationExternalId as top-level descriptor fields (and omits when absent)", () => {
+  it("carries invocationRoleArn as a top-level descriptor field, never invocationExternalId (and omits when absent)", () => {
     const withRole = buildImportDescriptor(
       validFlatInput({
         invocationRoleArn: INVOKE_ROLE_ARN,
@@ -1795,7 +1796,8 @@ describe("buildImportDescriptor", () => {
       }),
     );
     expect(withRole.invocationRoleArn).toBe(INVOKE_ROLE_ARN);
-    expect(withRole.invocationExternalId).toBe(INVOKE_EXTERNAL_ID);
+    // A stray flat external id is not copied onto the descriptor.
+    expect("invocationExternalId" in withRole).toBe(false);
     // Not pre-nested into invocation at the mapping layer — importAgent stamps it.
     const inv = withRole.invocation as {
       roleArn?: string;

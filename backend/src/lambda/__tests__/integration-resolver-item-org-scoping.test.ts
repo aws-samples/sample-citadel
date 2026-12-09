@@ -25,6 +25,14 @@ const mockDynamoSend = jest.fn();
 jest.mock("@aws-sdk/client-dynamodb", () => ({
   DynamoDBClient: jest.fn().mockImplementation(() => ({})),
 }));
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 jest.mock("@aws-sdk/lib-dynamodb", () => {
   const actual = jest.requireActual("@aws-sdk/lib-dynamodb");
   return {
@@ -168,6 +176,7 @@ const ADMIN_IDENTITY = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockRoleGateMode.mockResolvedValue("shadow");
   mockDynamoSend.mockImplementation((cmd: { _type?: string }) => {
     if (cmd._type === "Query")
       return Promise.resolve({ Items: [{ ...VICTIM_ROW }] });
@@ -340,7 +349,7 @@ describe("legitimate same-org callers still succeed", () => {
     expect(mockEventBridgeSend).toHaveBeenCalledTimes(1);
   });
 
-  test("admin caller may act cross-org (bypass preserved)", async () => {
+  test("admin caller may READ cross-org (bypass preserved, audited)", async () => {
     const result = (await handler(
       makeEvent(
         "getIntegration",
@@ -433,5 +442,123 @@ describe("createIntegration rejects a foreign/mismatched orgId", () => {
     )) as { integrationId: string };
 
     expect(result.integrationId).toBe("test-uuid");
+  });
+});
+
+describe("platform-admin write confinement (CIT-657 PR 4)", () => {
+  const ADMIN_OTHER_ORG = {
+    sub: "admin-2",
+    "cognito:groups": ["admin"],
+    "custom:organization": "org-attacker",
+  };
+  const ADMIN_OWN_ORG = {
+    sub: "admin-3",
+    "cognito:groups": ["admin"],
+    "custom:organization": "org-victim",
+  };
+
+  /** Row status each operation accepts, so only the org gate can refuse. */
+  function useRowStatus(status: string): void {
+    mockDynamoSend.mockImplementation((cmd: { _type?: string }) => {
+      if (cmd._type === "Query")
+        return Promise.resolve({ Items: [{ ...VICTIM_ROW, status }] });
+      if (cmd._type === "Update")
+        return Promise.resolve({ Attributes: { ...VICTIM_ROW, status } });
+      return Promise.resolve({});
+    });
+  }
+
+  /** Every side effect a write handler could reach after the gate. */
+  function sideEffects(): number {
+    const mutating = mockDynamoSend.mock.calls.filter(
+      ([cmd]: [{ _type?: string }]) =>
+        cmd._type === "Put" || cmd._type === "Update",
+    ).length;
+    return (
+      mutating +
+      mockSecretsSend.mock.calls.length +
+      mockSsmSend.mock.calls.length +
+      mockEventBridgeSend.mock.calls.length
+    );
+  }
+
+  const writes: [string, Record<string, unknown>, string][] = [
+    [
+      "updateIntegration",
+      { input: { integrationId: "int-victim", name: "renamed" } },
+      "CONFIGURED",
+    ],
+    ["deleteIntegration", { integrationId: "int-victim" }, "CONFIGURED"],
+    ["testIntegration", { integrationId: "int-victim" }, "CONFIGURED"],
+    ["connectIntegration", { integrationId: "int-victim" }, "CONFIGURED"],
+    ["disconnectIntegration", { integrationId: "int-victim" }, "CONNECTED"],
+  ];
+
+  test.each(writes)(
+    "%s: strict refuses an admin of another org before any side effect",
+    async (field, args, status) => {
+      useRowStatus(status);
+      mockRoleGateMode.mockResolvedValue("strict");
+      await expect(
+        handler(makeEvent(field, args, ADMIN_OTHER_ORG)),
+      ).rejects.toThrow(/access denied/i);
+      expect(sideEffects()).toBe(0);
+    },
+  );
+
+  test.each(writes)(
+    "%s: strict refuses an admin with no organisation claim before any side effect",
+    async (field, args, status) => {
+      useRowStatus(status);
+      mockRoleGateMode.mockResolvedValue("strict");
+      await expect(
+        handler(makeEvent(field, args, ADMIN_IDENTITY)),
+      ).rejects.toThrow(/access denied/i);
+      expect(sideEffects()).toBe(0);
+    },
+  );
+
+  test.each(writes)(
+    "%s: shadow lets an admin of another org through and counts one would-block",
+    async (field, args, status) => {
+      useRowStatus(status);
+      mockRoleGateMode.mockResolvedValue("shadow");
+      const log = jest
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      await handler(makeEvent(field, args, ADMIN_OTHER_ORG));
+      const wouldBlock = log.mock.calls.filter((c) =>
+        String(c[0]).includes("PlatformAdminWriteWouldBlock"),
+      );
+      expect(wouldBlock).toHaveLength(1);
+      expect(sideEffects()).toBeGreaterThan(0);
+      jest.restoreAllMocks();
+    },
+  );
+
+  test("deleteIntegration: strict passes an admin of the row's own org", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    const result = (await handler(
+      makeEvent(
+        "deleteIntegration",
+        { integrationId: "int-victim" },
+        ADMIN_OWN_ORG,
+      ),
+    )) as { success: boolean };
+    expect(result.success).toBe(true);
+    expect(mockEventBridgeSend).toHaveBeenCalledTimes(1);
+  });
+
+  test("getIntegration: strict still lets an admin of another org read", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    const result = (await handler(
+      makeEvent(
+        "getIntegration",
+        { integrationId: "int-victim" },
+        ADMIN_OTHER_ORG,
+      ),
+    )) as { integrationId: string };
+    expect(result.integrationId).toBe("int-victim");
   });
 });

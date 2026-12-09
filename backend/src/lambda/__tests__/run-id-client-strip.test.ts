@@ -112,14 +112,11 @@ describe("runId client-strip — submitTask (task-runner-resolver)", () => {
 
 describe("runId client-strip — startExecution (execution-resolver)", () => {
   test("ignores a client-supplied runId planted in startExecution arguments and mints a fresh one", async () => {
-    // startExecution now gates via the shared assertRowOrg (finding
-    // b7ef1a41) instead of the old fail-open inline compare. assertRowOrg
-    // calls extractOrgFromEvent via a same-module reference internal to
-    // auth-event.ts, which bypasses this file's `jest.mock` override of
-    // the exported extractOrgFromEvent — so the REAL implementation runs
-    // and reads the claim straight off `identity`. This test is about
-    // runId stripping, not access control, so satisfy the gate with a
-    // same-org caller via the real custom:organization claim.
+    // startExecution gates via the shared assertRowOrg (finding b7ef1a41).
+    // assertRowOrg (utils/row-org-access.ts) imports extractOrgFromEvent from
+    // the mocked auth-event module, so name the caller's org here. This test
+    // is about runId stripping, not access control: a same-org caller.
+    mockExtractOrgFromEvent.mockResolvedValue("org-1");
     ddbMock.on(GetCommand).resolves({
       Item: {
         workflowId: "wf-1",

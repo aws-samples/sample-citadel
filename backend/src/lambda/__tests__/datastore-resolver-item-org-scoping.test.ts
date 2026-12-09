@@ -39,6 +39,14 @@ jest.mock("../../utils/write-gate", () => ({
   assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 jest.mock("@aws-sdk/client-dynamodb", () => ({
   DynamoDBClient: jest.fn().mockImplementation(() => ({})),
 }));
@@ -177,6 +185,7 @@ const ADMIN_IDENTITY = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockRoleGateMode.mockResolvedValue("shadow");
   // GetCommand always returns the victim row; everything else is a no-op
   // success unless a test overrides it — if the guard fails to block, every
   // one of these would otherwise "succeed".
@@ -321,7 +330,7 @@ describe("legitimate same-org callers still succeed", () => {
     expect(mockPolicyManager.deleteRole).toHaveBeenCalledTimes(1);
   });
 
-  test("admin caller may act cross-org for existing-row ops (bypass preserved)", async () => {
+  test("admin caller may READ cross-org for existing-row ops (bypass preserved, audited)", async () => {
     const result = (await handler(
       makeEvent("getDataStore", { dataStoreId: "ds-victim" }, ADMIN_IDENTITY),
     )) as { dataStoreId: string };
@@ -438,5 +447,104 @@ describe("createDataStore — server-derived org supersedes client-supplied orgI
       // remaining fail-closed branch (no org claim at all) fires — this is
       // the provisioning-gap case, not a security bypass being exercised.
     ).rejects.toThrow(/organization is provisioned/i);
+  });
+});
+
+describe("platform-admin write confinement (CIT-657 PR 4)", () => {
+  const ADMIN_OTHER_ORG = {
+    sub: "admin-2",
+    "cognito:groups": ["admin"],
+    "custom:organization": "org-attacker",
+  };
+  const ADMIN_OWN_ORG = {
+    sub: "admin-3",
+    "cognito:groups": ["admin"],
+    "custom:organization": "org-victim",
+  };
+
+  /** Every side effect a write handler could reach after the gate. */
+  function sideEffects(): number {
+    const mutating = mockDynamoSend.mock.calls.filter(
+      ([cmd]: [{ _type?: string }]) =>
+        cmd._type === "Update" || cmd._type === "Delete" || cmd._type === "Put",
+    ).length;
+    return (
+      mutating +
+      mockAdapter.connect.mock.calls.length +
+      mockAdapter.disconnect.mock.calls.length +
+      mockAdapter.deprovision.mock.calls.length +
+      mockAdapter.testConnection.mock.calls.length +
+      mockSecretsSend.mock.calls.length +
+      mockPolicyManager.deleteRole.mock.calls.length +
+      mockPolicyManager.assumeScopedRole.mock.calls.length
+    );
+  }
+
+  const writes: [string, Record<string, unknown>][] = [
+    [
+      "updateDataStore",
+      { input: { dataStoreId: "ds-victim", version: 1, name: "renamed" } },
+    ],
+    ["deleteDataStore", { dataStoreId: "ds-victim" }],
+    ["connectDataStore", { dataStoreId: "ds-victim" }],
+    ["disconnectDataStore", { dataStoreId: "ds-victim" }],
+    ["testDataStoreConnection", { dataStoreId: "ds-victim" }],
+  ];
+
+  test.each(writes)(
+    "%s: strict refuses an admin of another org before any side effect",
+    async (field, args) => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      await expect(
+        handler(makeEvent(field, args, ADMIN_OTHER_ORG)),
+      ).rejects.toThrow(/access denied/i);
+      expect(sideEffects()).toBe(0);
+    },
+  );
+
+  test.each(writes)(
+    "%s: strict refuses an admin with no organisation claim before any side effect",
+    async (field, args) => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      await expect(
+        handler(makeEvent(field, args, ADMIN_IDENTITY)),
+      ).rejects.toThrow(/access denied/i);
+      expect(sideEffects()).toBe(0);
+    },
+  );
+
+  test.each(writes)(
+    "%s: shadow lets an admin of another org through and counts one would-block",
+    async (field, args) => {
+      mockRoleGateMode.mockResolvedValue("shadow");
+      const log = jest
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      await handler(makeEvent(field, args, ADMIN_OTHER_ORG));
+      const wouldBlock = log.mock.calls.filter((c) =>
+        String(c[0]).includes("PlatformAdminWriteWouldBlock"),
+      );
+      expect(wouldBlock).toHaveLength(1);
+      expect(sideEffects()).toBeGreaterThan(0);
+      jest.restoreAllMocks();
+    },
+  );
+
+  test("deleteDataStore: strict passes an admin of the row's own org", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    const result = (await handler(
+      makeEvent("deleteDataStore", { dataStoreId: "ds-victim" }, ADMIN_OWN_ORG),
+    )) as { success: boolean };
+    expect(result.success).toBe(true);
+    expect(mockAdapter.deprovision).toHaveBeenCalledTimes(1);
+  });
+
+  test("getDataStore: strict still lets an admin of another org read", async () => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    const result = (await handler(
+      makeEvent("getDataStore", { dataStoreId: "ds-victim" }, ADMIN_OTHER_ORG),
+    )) as { dataStoreId: string };
+    expect(result.dataStoreId).toBe("ds-victim");
   });
 });

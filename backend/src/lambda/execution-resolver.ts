@@ -20,12 +20,12 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import { getUserId } from "../utils/appsync";
 import {
-  assertRowOrg,
   isAdminFromEvent,
   hasRoleFromEvent,
   extractOrgFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
@@ -393,7 +393,7 @@ async function getExecution(
   }
 
   // Admin cross-org read bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by
+  // assertRowOrg gate (row-org-access.ts) already used by
   // getWorkflow/listExecutions: admins may read any org's execution;
   // non-admins are reconciled against their server-derived org and denied
   // (fail-closed) when that org is unresolvable.
@@ -431,7 +431,7 @@ async function listExecutions(
   }
 
   // Admin cross-org read bypass (finding 4d69104a), mirroring the shared
-  // assertRowOrg gate (auth-event.ts): admins may list any org's
+  // assertRowOrg gate (row-org-access.ts): admins may list any org's
   // executions; non-admins are reconciled against their server-derived org
   // and denied (fail-closed) when that org is unresolvable, matching this
   // function's existing fail-closed contract for an org-less caller.
@@ -503,7 +503,7 @@ async function startExecution(
   }
 
   // Admin cross-org bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by
+  // assertRowOrg gate (row-org-access.ts) already used by
   // getWorkflow/listExecutions: admins may start executions of any org's
   // workflow; non-admins are reconciled against their server-derived org
   // and denied (fail-closed) when that org is unresolvable. This must run
@@ -517,7 +517,7 @@ async function startExecution(
   const isSystemBlueprint =
     workflow.orgId === "system" && workflow.status === "PUBLISHED";
   if (!isSystemBlueprint) {
-    await assertRowOrg(workflow as { orgId?: unknown }, event);
+    await assertRowOrg(workflow as { orgId?: unknown }, event, "write");
   }
 
   // Role gate: after the tenant check, before the execution row is written.
@@ -1129,7 +1129,7 @@ async function decideOrchestration(
 
   // Same fail-closed tenancy rule as getExecution: admins may decide across
   // organisations, everyone else only inside their own.
-  await assertRowOrg(row, event);
+  await assertRowOrg(row, event, "write");
 
   const request = orchestrationRequest(row);
   if (!request) {

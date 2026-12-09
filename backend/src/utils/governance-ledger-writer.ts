@@ -42,6 +42,7 @@ import { randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import { ledgerRetentionDays } from "./ledger-retention";
+import { redactJsonEncodedString } from "./redact-json-string";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -166,7 +167,17 @@ function validate(input: AuditRowInput): void {
 function sanitizeValue(value: unknown, depth: number): unknown {
   if (value === null) return null;
   if (typeof value === "string") {
-    return SECRET_VALUE_RES.some((re) => re.test(value)) ? REDACTED : value;
+    if (SECRET_VALUE_RES.some((re) => re.test(value))) return REDACTED;
+    // A string that holds a JSON document is unwrapped, redacted by key and
+    // value, and encoded again; plain text is returned unchanged.
+    return (
+      redactJsonEncodedString(
+        value,
+        depth,
+        (container, d) => sanitizeValue(container, d),
+        REDACTED,
+      ) ?? value
+    );
   }
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
   if (typeof value === "boolean") return value;
