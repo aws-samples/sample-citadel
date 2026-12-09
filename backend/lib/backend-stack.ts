@@ -41,6 +41,10 @@ import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
 import { grantLiveRoleRead } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
+  roleGateParameterName as roleGateName,
+  roleGateSeedValue,
+} from "./role-gate-mode";
+import {
   PermissionsBoundaries,
   boundaryEnvironment,
   roleMintingStatements,
@@ -1207,7 +1211,7 @@ export class BackendStack extends cdk.Stack {
     // Hoisted because the agent-config resolver reads it too: assertRowOrg
     // (utils/row-org-access.ts) stages the platform-admin write confinement
     // by this mode (CIT-657 PR 4).
-    const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
+    const roleGateParameterName = roleGateName(props.environment);
     const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
 
     const agentConfigResolverFunction = new lambda.Function(
@@ -1314,8 +1318,10 @@ export class BackendStack extends cdk.Stack {
     // (backend-stack-split phase 2, decision 30e6d067).
 
     // Role-gate enforcement mode for project / workflow / tool writes
-    // (utils/write-gate.ts). Seeded at 'shadow' ONLY WHEN ABSENT (decision
-    // 78894f36): a Create-only custom resource calls ssm:PutParameter with
+    // (utils/write-gate.ts). Seeded ONLY WHEN ABSENT (decision 78894f36) with
+    // roleGateSeedValue: 'strict' when the environment name starts with
+    // 'prod', 'shadow' otherwise (lib/role-gate-mode.ts, the release gate's
+    // rule; CIT-657 PR 4): a Create-only custom resource calls ssm:PutParameter with
     // Overwrite=false and tolerates ParameterAlreadyExists, and defines no
     // Update or Delete call. The template deliberately holds no
     // AWS::SSM::Parameter for it, because CloudFormation reapplies a managed
@@ -1336,11 +1342,11 @@ export class BackendStack extends cdk.Stack {
         action: "putParameter",
         parameters: {
           Name: roleGateParameterName,
-          Value: "shadow",
+          Value: roleGateSeedValue(props.environment),
           Type: "String",
           Overwrite: false,
           Description:
-            "Role-gate enforcement mode for project, workflow and tool writes: permissive | shadow | strict",
+            "Role-gate enforcement mode for project, workflow and tool writes and platform-admin write confinement: permissive | shadow | strict. Seeded strict in a production environment, shadow otherwise.",
         },
         physicalResourceId: cr.PhysicalResourceId.of(roleGateParameterName),
         ignoreErrorCodesMatching: "ParameterAlreadyExists",
