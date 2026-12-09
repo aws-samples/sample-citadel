@@ -199,6 +199,8 @@ function sanitizeForLogging(obj: any): any {
 }
 ```
 
+The snippet above shows the shape only. A string argument can hold a whole JSON document (an `AWSJSON` field), and the walk above never looks inside it. The resolvers that log arguments (`integration-resolver.ts`, `datastore-resolver.ts`) and the ledger and replay sanitisers pass every string value through `redactJsonEncodedString` (`backend/src/utils/redact-json-string.ts`). It parses a string that holds a JSON object or array, up to 8 layers of encoding, hands the container to the sanitiser's own redactor (own key list, own marker), and encodes the result again. A string that is not JSON is returned unchanged. A value wrapped deeper than 8 layers, nested deeper than 64 levels, or one that raises while being walked is replaced whole with the sanitiser's marker, and the helper never throws. Match keys case-insensitively.
+
 ### 4. Input Validation
 
 Validate all inputs at the resolver boundary using utilities from `backend/src/utils/validation.ts`:
