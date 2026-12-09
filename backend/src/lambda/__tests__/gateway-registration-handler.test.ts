@@ -1159,13 +1159,10 @@ describe("gateway-registration-handler — handleDisconnect ordering", () => {
     expect(mockDeprovisionCredentialProvider).toHaveBeenCalledTimes(1);
   });
 
-  test("provider delete fails (non-RNF) → does NOT abort; secret/SSM/DDB still run; metric emitted", async () => {
-    // Note: this codifies the ACTUAL handler behaviour. The block comment on
-    // `handleDisconnect` reads:
-    //   "If step 2 fails, the error is logged and a metric is emitted; ops
-    //    can retry the delete by re-emitting the event."
-    // i.e. provider failure is intentionally non-fatal so the user is not
-    // left with a half-deleted record. Test reflects what the code does.
+  test("provider delete fails (non-RNF) → secret/SSM still run, row is NOT deleted, error propagates, metric emitted", async () => {
+    // The credential provider holds a second copy of the credential, and the
+    // row holds the only pointer to it. A failed provider delete must keep
+    // the row (DELETING) so the retry and the DLQ alarm apply (CIT-740).
     ddbMock.on(QueryCommand).resolves({
       Items: [
         integrationItem({
@@ -1187,25 +1184,28 @@ describe("gateway-registration-handler — handleDisconnect ordering", () => {
     });
     const logSpy = jest.spyOn(console, "log");
 
-    await handler(
-      makeEvent("integration.disconnect.requested", {
-        integrationId: "conf-del-prov-fail",
-        integrationType: "CONFLUENCE",
-        orgId: "org-1",
-        gatewayTargetId: "tgt-pfail",
-        credentialProviderArn: REAL_PROVIDER_ARN,
-        credentialProviderType: "API_KEY",
-        secretArn: SECRET_ARN,
-        ssmParameterPrefix:
-          "/citadel/integrations/org-1/confluence-conf-del-prov-fail",
-      }),
-    );
+    await expect(
+      handler(
+        makeEvent("integration.disconnect.requested", {
+          integrationId: "conf-del-prov-fail",
+          integrationType: "CONFLUENCE",
+          orgId: "org-1",
+          gatewayTargetId: "tgt-pfail",
+          credentialProviderArn: REAL_PROVIDER_ARN,
+          credentialProviderType: "API_KEY",
+          secretArn: SECRET_ARN,
+          ssmParameterPrefix:
+            "/citadel/integrations/org-1/confluence-conf-del-prov-fail",
+        }),
+      ),
+    ).rejects.toThrow("AgentCore Identity unavailable");
 
-    // Target ran, provider rejected, but secret/SSM/DDB STILL ran.
+    // Target ran, provider rejected, secret and SSM STILL ran, row was kept.
     expect(callOrder).toContain("target");
     expect(callOrder).toContain("secret");
     expect(callOrder).toContain("ssm");
-    expect(callOrder).toContain("ddb");
+    expect(callOrder).not.toContain("ddb");
+    expect(ddbMock.commandCalls(DeleteCommand).length).toBe(0);
 
     // Metric emitted via console.log JSON line.
     const metricEmitted = logSpy.mock.calls.some((call) => {
@@ -1221,6 +1221,41 @@ describe("gateway-registration-handler — handleDisconnect ordering", () => {
       }
     });
     expect(metricEmitted).toBe(true);
+  });
+
+  test("provider delete failed once, retry succeeds → row is deleted on the retry", async () => {
+    const detail = {
+      integrationId: "conf-del-prov-retry",
+      integrationType: "CONFLUENCE",
+      orgId: "org-1",
+      gatewayTargetId: "tgt-pretry",
+      credentialProviderArn: REAL_PROVIDER_ARN,
+      credentialProviderType: "API_KEY",
+      secretArn: SECRET_ARN,
+      ssmParameterPrefix:
+        "/citadel/integrations/org-1/confluence-conf-del-prov-retry",
+    };
+    ddbMock.on(QueryCommand).resolves({
+      Items: [integrationItem({ ...detail })],
+    });
+    const callOrder = setupOrderTracking();
+    mockDeprovisionCredentialProvider.mockRejectedValueOnce(
+      new Error("AgentCore Identity unavailable"),
+    );
+
+    await expect(
+      handler(makeEvent("integration.disconnect.requested", detail)),
+    ).rejects.toThrow("AgentCore Identity unavailable");
+    expect(ddbMock.commandCalls(DeleteCommand).length).toBe(0);
+
+    // The retry is a new delivery of the same event: the provider now
+    // succeeds (default mock) and the row goes last.
+    callOrder.length = 0;
+    await handler(makeEvent("integration.disconnect.requested", detail));
+
+    expect(mockDeprovisionCredentialProvider).toHaveBeenCalledTimes(2);
+    expect(ddbMock.commandCalls(DeleteCommand).length).toBe(1);
+    expect(callOrder[callOrder.length - 1]).toBe("ddb");
   });
 
   test("legacy integration (no credentialProviderArn) → skips provider step cleanly", async () => {
@@ -1605,5 +1640,118 @@ describe("gateway-registration-handler — idempotency claim keyed on the event 
     );
 
     expect(keys[0]).not.toBe(keys[1]);
+  });
+});
+
+// ===========================================================================
+// CIT-740: the row stays until the secret and the parameters are gone
+// ===========================================================================
+describe("gateway-registration-handler — credential purge before row delete (CIT-740)", () => {
+  const detail = {
+    integrationId: "conf-purge",
+    integrationType: "CONFLUENCE",
+    orgId: "org-1",
+    secretArn: SECRET_ARN,
+    ssmParameterPrefix: "/citadel/integrations/org-1/confluence-conf-purge",
+  };
+
+  function awsError(name: string): Error {
+    const err = new Error(name);
+    err.name = name;
+    return err;
+  }
+
+  beforeEach(() => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        integrationItem({
+          integrationId: "conf-purge",
+          credentialProviderArn: undefined,
+          credentialProviderType: undefined,
+          secretArn: SECRET_ARN,
+          ssmParameterPrefix: detail.ssmParameterPrefix,
+        }),
+      ],
+    });
+    secretsMock.on(DeleteSecretCommand).resolves({});
+    ddbMock.on(DeleteCommand).resolves({});
+  });
+
+  test("DeleteSecret AccessDenied: the handler throws and the row and the parameters stay", async () => {
+    secretsMock
+      .on(DeleteSecretCommand)
+      .rejects(awsError("AccessDeniedException"));
+
+    await expect(
+      handler(makeEvent("integration.disconnect.requested", detail)),
+    ).rejects.toThrow(/AccessDeniedException/);
+
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+    expect(ssmMock.commandCalls(DeleteParameterCommand)).toHaveLength(0);
+  });
+
+  test("DeleteSecret ResourceNotFoundException is success: the chain reaches the row", async () => {
+    secretsMock
+      .on(DeleteSecretCommand)
+      .rejects(awsError("ResourceNotFoundException"));
+
+    await handler(makeEvent("integration.disconnect.requested", detail));
+
+    expect(ssmMock.commandCalls(DeleteParameterCommand).length).toBeGreaterThan(
+      0,
+    );
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(1);
+  });
+
+  test("DeleteParameter ParameterNotFound is success: the chain reaches the row", async () => {
+    ssmMock.on(DeleteParameterCommand).rejects(awsError("ParameterNotFound"));
+
+    await handler(makeEvent("integration.disconnect.requested", detail));
+
+    expect(ssmMock.commandCalls(DeleteParameterCommand)).toHaveLength(2);
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(1);
+  });
+
+  test("DeleteParameter AccessDenied: the handler throws and the row stays", async () => {
+    ssmMock
+      .on(DeleteParameterCommand)
+      .rejects(awsError("AccessDeniedException"));
+
+    await expect(
+      handler(makeEvent("integration.disconnect.requested", detail)),
+    ).rejects.toThrow(/AccessDeniedException/);
+
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+
+  test("a failed DeleteParameter does not skip the remaining parameters before it throws", async () => {
+    ssmMock
+      .on(DeleteParameterCommand)
+      .rejectsOnce(awsError("ThrottlingException"))
+      .resolves({});
+
+    await expect(
+      handler(makeEvent("integration.disconnect.requested", detail)),
+    ).rejects.toThrow(/ThrottlingException/);
+
+    // Both parameters were attempted, then the error surfaced.
+    expect(ssmMock.commandCalls(DeleteParameterCommand)).toHaveLength(2);
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+
+  test("keepResources=true (disconnect only) touches no secret and no parameter", async () => {
+    bedrockMock.on(DeleteGatewayTargetCommand).resolves({});
+
+    await handler(
+      makeEvent("integration.disconnect.requested", {
+        ...detail,
+        gatewayTargetId: "tgt-1",
+        keepResources: true,
+      }),
+    );
+
+    expect(secretsMock.commandCalls(DeleteSecretCommand)).toHaveLength(0);
+    expect(ssmMock.commandCalls(DeleteParameterCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
   });
 });
