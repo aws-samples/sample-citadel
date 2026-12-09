@@ -373,6 +373,15 @@ This over-blocking is an accepted residual (CIT-663, decision cd49f3ee, RR-12 in
 - To keep a tool usable, narrow the `deny` itself by `agentId`, `toolName` or `riskClass`, so that it does not cover that tool.
 - The workflow-node path evaluates the real arguments and is not affected.
 
+The console tool run (`testTool`, `process_tool_run` in `arbiter/workerWrapper/tool_run_handler.py`) is covered the same way (CIT-741). It has no node and no grant either, so it follows the supervisor path's rules with the tool's own name. The name comes from the loaded tool row: the registry record's `name` and the `name` inside its `config` JSON are both checked, and the record id stands in only when the tool has no name. The worker's `APPROVAL_POLICIES_TABLE` and `APPROVAL_REQUIRED_TOOLS` apply to it as they do to a dispatch:
+
+- A name in `APPROVAL_REQUIRED_TOOLS` is refused in every mode (`GOVERNANCE_DENIED`, "requires approval; run it from a workflow"), and a `worker-tool-approval` finding with reason `approval_required_console_run:<tool>` is written. Names are compared with case and hyphen versus underscore folded.
+- `strict` (or any unrecognised mode): a `deny` or `require_approval` policy that covers the tool for the console caller's user id (or any agent) refuses the run, because the console cannot park a run. Only the tool being run is matched: a policy for another tool is neither counted nor written as a finding. The `worker-tool-policy` finding `supervisor_path_policy:<action>:<policyId>:<tool>` is written, and the permit finding that follows a run is keyed by the tool name, not the record id.
+- `shadow`, `permissive` or `ARBITER_GOVERNANCE_BYPASS=true`: a match is counted as `ApprovalPolicyWouldBlock` and the tool runs.
+- The policies, the mode or the policy finding cannot be read or written while the table is configured: the run is refused in every mode.
+
+The console path does not check the tool record's own approval status. That gap is separate and open.
+
 The policy form shows the same rule next to the **Argument matches** field (`frontend/src/pages/governance/ApprovalPolicies.tsx`).
 
 The supervisor task path has its own wait, which is not an approval policy: an engine `ESCALATE` with `APPROVAL_GATE_ENABLED=true` parks the orchestration (CIT-032). The request lives on the orchestration row (scope `orchestration`, `metadata.calls` = the escalated calls of the turn, `expiresAt`), one decision covers every held call, and a human decides it through `approveExecution` / `denyExecution` with `nodeId` `__orchestration__`. The supervisor then:
