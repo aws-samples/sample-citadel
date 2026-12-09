@@ -342,7 +342,18 @@ def _log_event(action: str, **fields) -> None:
     trace_context = tracing.active_trace_context()
     if trace_context and trace_context.get('traceId'):
         payload['trace_id'] = trace_context['traceId']
-    print(json.dumps(payload))
+    try:
+        line = json.dumps(payload)
+    except RecursionError:
+        # A logged value taken from node output (``actual`` in
+        # condition_evaluated) can be a list nested deeper than the encoder's
+        # stack allows, although json.loads accepted it. Log its type instead
+        # so the log line cannot fail the caller.
+        line = json.dumps({
+            k: v if isinstance(v, (str, int, float, bool)) else '<%s>' % type(v).__name__
+            for k, v in payload.items()
+        })
+    print(line)
 
 
 def _duration_ms(started_at, completed_at) -> float | None:

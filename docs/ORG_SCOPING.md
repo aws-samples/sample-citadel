@@ -152,6 +152,25 @@ Key helpers (`backend/src/utils/auth-event.ts`):
 | Execution                    | DynamoDB                                      | row attribute              | resolver checks `userOrg`                       |
 | Organization                 | DynamoDB                                      | PK                         | N/A (admin-only operations)                     |
 
+### Reading one agent or tool config by id
+
+With the registry enabled, `getAgentConfig` and `getToolConfig` (both the
+registry read and its DynamoDB fallback) apply the organisation check first,
+then the record-visibility rule, and answer `null` for a record the caller
+may not read, so existence does not leak (CIT-738, decision 98fed078):
+
+| Status                   | Who can read it by id                                  |
+| ------------------------ | ------------------------------------------------------ |
+| `DRAFT`                  | the creator and admins                                 |
+| `PENDING_APPROVAL`       | the creator, architects of the organisation and admins |
+| `APPROVED`, no status    | every member of the organisation                       |
+| `REJECTED`, `DEPRECATED` | every member of the organisation (the list hides them) |
+
+A status the registry lifecycle does not govern is treated as hidden. The
+caller's own record is always readable, so the editor and the import flow can
+load a draft they created. `getAgentCode` is unchanged: it stays
+organisation-membership only.
+
 Things deliberately NOT org-scoped: ADRs, ProgramReviews,
 ExecutionSpecifications, AgentDesignAssessments, AuthorityUnits, CaseLaw,
 ConstitutionalLayers, GovernanceLedger, API keys. The first four are
@@ -395,8 +414,17 @@ org-scoped gate denies. Two windows follow from this:
   `orgId='system'`. Admin sees them; non-admin org users see none. If you
   want any of them assigned to a specific org, do a one-time DDB
   `UpdateItem` against the relevant table or extend the backfill script.
-- `resolveRecordId` re-lists the entire Registry on every name-based agent
-  lookup. Add an LRU if this becomes a hotspot.
+- `resolveRecordId` pages the Registry for a name-based agent lookup (bounded
+  by a time budget and a page cap) and caches the hit for 60 seconds per
+  process. Registry names are shared across organisations, so the app binding
+  paths (`addAppComponent`, `updateAgentBinding` including the READY gate, and
+  `publishApp`) pass the app's organisation: a name then resolves only to a
+  record of that organisation or of `All Organizations`, the organisation is
+  part of the cache key, and a miss throws the usual not-found error, so the
+  caller falls through to the legacy agents-table row. Another organisation's
+  record with the same name therefore cannot hide that row. A call without a
+  scope (any other caller) still matches the first record with the name,
+  whatever its organisation.
 - `ORG_MISSING` users (in a group, no `custom:organization`) are reported by
   the attribute sweep but not auto-fixed; an admin must assign the org.
 - `ORG_NO_MEMBERSHIP` users (attribute set, no membership row) are reported

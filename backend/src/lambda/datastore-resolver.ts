@@ -222,31 +222,110 @@ interface AppSyncEvent extends Omit<
 // --- Secret-field utilities ---
 
 /**
+ * Most JSON.parse layers deepRedactSecrets peels off one string value to
+ * reach a JSON object or array. A value still wrapped after this many layers
+ * is replaced whole with the redaction marker (fail closed).
+ */
+export const MAX_JSON_STRING_UNWRAP_DEPTH = 8;
+
+/**
+ * Deepest nesting deepRedactSecrets walks. Every object, array and
+ * JSON-string unwrap counts as one level. Anything below this level is
+ * replaced with the redaction marker (fail closed), so a hostile argument
+ * cannot overflow the stack before the role gate.
+ */
+export const MAX_REDACT_DEPTH = 64;
+
+const REDACTED_MARKER = "[REDACTED]";
+
+/** JSON.parse that reports failure as `ok: false` instead of throwing. */
+function tryParseJson(text: string): { ok: boolean; value?: unknown } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Redact a string value that may hold JSON. A string that parses to an
+ * object or array is redacted and re-serialised. A string that parses to
+ * another string (a JSON string literal, "double-encoded") is unwrapped one
+ * layer at a time, up to MAX_JSON_STRING_UNWRAP_DEPTH layers, until it
+ * reaches an object or array; that is redacted and encoded again the same
+ * number of times, so the logged value parses back to the same depth. A
+ * value still wrapped after the bound is replaced whole (fail closed). Any
+ * other string (plain text, a number, a boolean, null) is returned as-is.
+ * `depth` is the nesting level of the string; the unwrapped container is
+ * redacted one level deeper. Any error while redacting or re-encoding
+ * returns the marker.
+ */
+function redactJsonEncodedString(text: string, depth: number): string {
+  try {
+    return redactJsonEncodedStringUnsafe(text, depth);
+  } catch {
+    // Fail closed: a value that cannot be redacted safely is not logged.
+    return REDACTED_MARKER;
+  }
+}
+
+function redactJsonEncodedStringUnsafe(text: string, depth: number): string {
+  let current = text;
+  for (let layers = 1; layers <= MAX_JSON_STRING_UNWRAP_DEPTH; layers++) {
+    const parsed = tryParseJson(current);
+    if (!parsed.ok) return text;
+    if (typeof parsed.value === "string") {
+      current = parsed.value;
+      continue;
+    }
+    if (typeof parsed.value !== "object" || parsed.value === null) return text;
+    let encoded = JSON.stringify(redactAtDepth(parsed.value, depth + 1));
+    for (let i = 1; i < layers; i++) encoded = JSON.stringify(encoded);
+    return encoded;
+  }
+  // `current` was reached after the bound and is a string. Plain text there
+  // is left alone; anything that still parses as a string, object or array
+  // may hide a secret deeper than the bound allows us to look.
+  const rest = tryParseJson(current);
+  return rest.ok &&
+    (typeof rest.value === "string" ||
+      (typeof rest.value === "object" && rest.value !== null))
+    ? REDACTED_MARKER
+    : text;
+}
+
+/**
  * Deep-redact any key that appears in SECRET_FIELD_KEYS (or is exactly
  * "credentials") anywhere in a nested payload, including JSON-encoded
- * string values. Used for sanitising log output.
+ * string values. Used for sanitising log output. Never throws: input nested
+ * deeper than MAX_REDACT_DEPTH, or any value that raises while being walked,
+ * is replaced with the redaction marker.
  */
 export function deepRedactSecrets(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj === "string") {
-    try {
-      const parsed: unknown = JSON.parse(obj);
-      if (typeof parsed === "object" && parsed !== null) {
-        return JSON.stringify(deepRedactSecrets(parsed));
-      }
-    } catch {
-      /* not JSON — return as-is */
-    }
-    return obj;
+  try {
+    return redactAtDepth(obj, 0);
+  } catch {
+    // Fail closed: e.g. a throwing getter or proxy in the event.
+    return REDACTED_MARKER;
   }
-  if (Array.isArray(obj)) return obj.map(deepRedactSecrets);
+}
+
+function redactAtDepth(obj: unknown, depth: number): unknown {
+  if (obj === null || obj === undefined) return obj;
+  if (depth > MAX_REDACT_DEPTH) {
+    return typeof obj === "object" || typeof obj === "string"
+      ? REDACTED_MARKER
+      : obj;
+  }
+  if (typeof obj === "string") return redactJsonEncodedString(obj, depth);
+  if (Array.isArray(obj)) return obj.map((v) => redactAtDepth(v, depth + 1));
   if (typeof obj === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
       const redactedValue =
         SECRET_FIELD_KEYS.has(key) || key === "credentials"
-          ? "[REDACTED]"
-          : deepRedactSecrets(value);
+          ? REDACTED_MARKER
+          : redactAtDepth(value, depth + 1);
       Object.defineProperty(result, key, {
         value: redactedValue,
         enumerable: true,

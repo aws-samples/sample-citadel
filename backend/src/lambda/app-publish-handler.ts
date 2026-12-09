@@ -45,8 +45,10 @@ import {
   RegistryService,
   TypeMismatchError,
   RecordResolutionTimeoutError,
+  type RecordResolutionScope,
 } from "../services/registry-service";
 import {
+  appResolutionScope,
   assertAgentBindableToApp,
   assertManifestAccess,
   getLegacyAgentRow,
@@ -704,6 +706,11 @@ export async function publishApp(
   // grandfathered for in-flight bindings; see record-approval-check.ts.
   const enforcementMode = await getGovernanceEnforce(deps.environment);
   const agentBindingItems = manifestAgentBindings;
+  // A bound NAME resolves inside the app's organisation only (CIT-737), the
+  // same scope the guard above used, so another organisation's record of that
+  // name cannot supply the approval decision for a legacy agent.
+  // Built on first use: an app with no bindings needs no organisation here.
+  let resolutionScope: RecordResolutionScope | undefined;
   for (const binding of agentBindingItems) {
     const boundAgentId = binding.agentId as string | undefined;
     if (!boundAgentId) continue;
@@ -722,6 +729,7 @@ export async function publishApp(
       const boundRecordId = await getRegistryService().resolveRecordId(
         "agent",
         boundAgentId,
+        (resolutionScope ??= appResolutionScope(registryRecord)),
       );
       boundAgentRecord = await getRegistryService().getResource(
         "agent",

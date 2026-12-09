@@ -227,12 +227,18 @@ def evaluate_supervisor_path_policies(
     load_state_fn: Callable[[str | None], Any] | None = None,
     write_finding_fn: Callable[[Any], None] | None = None,
     emit_would_block_fn: Callable[[int], None] | None = None,
+    declared_only: bool = False,
 ) -> SupervisorPolicyResult:
     """Apply the organisation's approval policies to one supervisor dispatch.
 
     ``enabled`` is the caller's ``APPROVAL_POLICIES_TABLE`` check, the same
     condition the node path uses.  Raises :class:`SupervisorPolicyUnavailable`
     when the dispatch must be refused.
+
+    ``declared_only`` is for a caller that runs exactly the declared tools and
+    no others (the console tool run, CIT-741): only the declared names are
+    matched, and a policy that names or could cover some other tool is neither
+    counted, logged nor written as a finding.
     """
     if not enabled:
         return SupervisorPolicyResult()
@@ -271,7 +277,15 @@ def evaluate_supervisor_path_policies(
         logger.error('approval policy rows rejected as malformed: %d', rejected)
 
     matches: list[PolicyMatch] = []
-    for tool in _candidate_tools(declared_tools, policies):
+    if declared_only:
+        candidates = list(
+            dict.fromkeys(
+                t for t in declared_tools or () if isinstance(t, str) and t.strip()
+            )
+        )
+    else:
+        candidates = _candidate_tools(declared_tools, policies)
+    for tool in candidates:
         winner = _strongest_blocking_match(policies, agent_id, tool, org)
         if winner is not None:
             matches.append(
@@ -282,7 +296,11 @@ def evaluate_supervisor_path_policies(
     matched_ids = {m.policy_id for m in matches}
     # Policies no declared or exactly named tool accounts for: they can only
     # bite at call time, in the child.
-    unlisted = [p for p in applicable if p.policy_id not in matched_ids]
+    unlisted = (
+        []
+        if declared_only
+        else [p for p in applicable if p.policy_id not in matched_ids]
+    )
 
     if not matches and not unlisted:
         return SupervisorPolicyResult(mode=mode, enforcing=enforcing)

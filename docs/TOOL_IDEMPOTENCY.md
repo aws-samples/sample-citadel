@@ -19,10 +19,12 @@ only path that reserves against the ledger and can be fenced by
 resolver that synchronously `RequestResponse`-invokes the arbiter worker
 wrapper with a `{kind: 'tool-run'}` request. The worker's
 `tool_run_handler.process_tool_run` reuses the SAME governance
-(`record_governance_decision`) and idempotency (`execute_idempotent`
-reserve→execute→finalize) seams as an in-agent tool call, so a console "Run
-tool" and an autonomous agent's tool call can never diverge on auditability
-(board task 10c3bf48). This replaced the ungoverned in-Lambda `vm` sandbox
+(`record_governance_decision`, the organisation's approval policies as the
+supervisor path evaluates them, and the `APPROVAL_REQUIRED_TOOLS` set, all
+keyed on the tool's name; see `GOVERNANCE_POLICY_MODEL.md` section 9.3) and
+idempotency (`execute_idempotent` reserve→execute→finalize) seams as an
+in-agent tool call, so a console "Run tool" and an autonomous agent's tool
+call can never diverge on auditability (board task 10c3bf48, CIT-741). This replaced the ungoverned in-Lambda `vm` sandbox
 (`backend/src/lambda/tool-sandbox.ts`, deleted in Slice 2), which ran a
 tool's code directly in a Node `vm` with no ledger reservation at all.
 
