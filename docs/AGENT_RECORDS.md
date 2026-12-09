@@ -513,8 +513,30 @@ start only when get returns null, reuses a PENDING row, and shows a completed
 row read-only. It applies the same content limits before submit
 (`frontend/src/utils/designAssessmentRules.ts`), keeps an unsent draft per user
 and Project in localStorage, and asks for confirmation because a submitted
-assessment cannot be changed. No page mounts the form yet, and the form does not
-check the caller's role; the server does.
+assessment cannot be changed.
+
+#### Completing the assessment in the UI
+
+The Project page (`ProjectWorkspace`) shows a design-assessment strip under the
+phase progress bar (`frontend/src/components/DesignAssessmentPanel.tsx`):
+
+- A status chip reads **No assessment**, **In progress** (a started row without
+  `completedAt`) or **Completed**, or **Status unavailable** when the read
+  fails. The strip only reads; opening a Project never starts a row.
+- **Complete design assessment** (**Continue** for an in-progress row) opens the
+  form in a dialog. A submit sets `completedAt`, which the C3 phase gate
+  (`checkC3Assessment` in `backend/src/lambda/project-resolver.ts`) and the
+  fabrication gate read.
+- Who can submit: architect, project manager and admin. The UI mirrors the rule
+  (`frontend/src/utils/designAssessmentRoleGate.ts`); the server decides. Other
+  roles see the action inactive but focusable, with "Ask an architect or project
+  manager to complete the design assessment".
+- A submitted assessment cannot be changed. **View design assessment** shows it
+  read-only to every role, with who submitted it (the stored user id) and when.
+- Existing Projects get no backfill and no grandfather flag; each one is
+  completed in the UI. To list them, run
+  `npm run report:projects-without-assessment -- --env <env> --region <region>`
+  (read-only; see `backend/scripts/README.md`).
 
 ### Per-registryId authority units (US-ARB-014, Decision #9)
 

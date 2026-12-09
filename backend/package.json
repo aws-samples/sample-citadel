@@ -32,6 +32,7 @@
     "backfill:worker-state-ttl": "ts-node scripts/backfill-worker-state-ttl.ts",
     "backfill:user-org-membership": "ts-node scripts/backfill-user-org-membership.ts",
     "datastores:scan-s3-tags": "ts-node --project tsconfig.scripts.json scripts/scan-s3-datastore-tags.ts",
+    "report:projects-without-assessment": "ts-node --project tsconfig.scripts.json scripts/report-projects-without-assessment.ts",
     "integrations:scan-types": "ts-node --project tsconfig.scripts.json scripts/scan-integration-types.ts",
     "organizations:scan-trusted-accounts": "ts-node --project tsconfig.scripts.json scripts/scan-trusted-account-entries.ts",
     "audit:cognito-custom-attributes": "ts-node scripts/audit-cognito-custom-attributes.ts",

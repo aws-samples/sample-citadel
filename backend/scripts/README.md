@@ -289,6 +289,26 @@ Output is one `[FINDING] integrationId=... type=... organisation=...` line per
 row and a count by type; credentials, configuration and secret ARNs are never
 printed. Exit code 1 when any row has an unknown type, else 0.
 
+## report-projects-without-assessment
+
+Read-only report (CIT-735). There is no `--apply`, and the script imports no
+write command. It counts, per organisation, the Projects whose design assessment
+is not completed (no row, or a row without `completedAt`), the condition the C3
+phase gate checks. Complete each one in the UI (Project page, **Complete design
+assessment**).
+
+```bash
+npm run report:projects-without-assessment -- --env <env> --region <region> [--verbose]
+npm run report:projects-without-assessment -- --projects-table <t> --assessments-table <t> --region <region>
+```
+
+`--env` derives `citadel-projects-<env>` and
+`citadel-agent-design-assessments-<env>`; an explicit table flag wins.
+Permissions: `dynamodb:Scan` on both tables. Output is
+`organisation=... without=<n> of=<total>` per organisation (a Project with no
+`organization` is listed under `(no organisation)`), and `--verbose` adds
+`projectId=...` lines. Exit code 1 only when the report failed.
+
 ## scan-trusted-account-entries
 
 Read-only scan (CIT-651). There is no `--apply`, and the script imports no write command. The per-organisation cross-account allowlist used to hold whole accounts (`trustedCrossAccountIds`) and now exempts exact role ARNs (`trustedCrossAccountRoleArns`); a stored account entry exempts nothing, so roles in a previously listed account are inspected again at deploy, and under strict an unsafe one is refused until it is fixed or registered by ARN. The scan lists, for each organisation that still stores account entries, those accounts and the cross-account role ARNs its data stores (`config.crossAccountRoleArn` only; the guard never decides on a data store's analysis role) and imported agents (`invocation.roleArn`, `invocation.analysisRoleArn`) use in them, so an administrator can register them in Team, Manage Organizations, Trusted Roles. Run it before the deploy that carries CIT-651, and keep its output: registering needs the new mutation or panel, which exist only after that deploy, and under strict a data store whose `crossAccountRoleArn` is in a previously listed account is refused from the deploy until it is registered (see `docs/DATASTORES_INTEGRATIONS.md`).
