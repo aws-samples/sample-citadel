@@ -8,6 +8,7 @@ import {
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   orgNameReservationKey as nameReservationKey,
+  assertOrgNameNotReserved,
   type NameReservationItem,
 } from "../utils/org-name";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -399,6 +400,10 @@ async function createOrganization(
   input: CreateOrganizationInput,
 ): Promise<Organization> {
   console.log("Creating organization:", input);
+
+  // The all-organisations sentinel is the seeder's release scope, not a
+  // name an organisation may take (CIT-744).
+  assertOrgNameNotReserved(input.name);
 
   const reservationKey = nameReservationKey(input.name);
   const now = new Date().toISOString();

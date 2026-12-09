@@ -94,6 +94,7 @@ import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
 import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
+import { assertNotSeedScope } from "../utils/seed-scope";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { getActiveTraceContext } from "../utils/trace-context";
 import {
@@ -858,6 +859,7 @@ export async function promoteEnvironmentReleasePointer(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleasePromotePermission(authContext);
+  assertNotSeedScope(callerOrgId, "promote a pointer");
 
   const targetRelease = await getAgentRelease(input.releaseId);
   if (!targetRelease) {
@@ -987,6 +989,7 @@ export async function startCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "start a canary");
   validatePercentBasisPoints(input.percentBasisPoints);
 
   const candidate = await getAgentRelease(input.candidateReleaseId);
@@ -1085,6 +1088,7 @@ export async function reweightCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "reweight a canary");
   validatePercentBasisPoints(input.percentBasisPoints);
 
   const currentPointer = await getEnvironmentReleasePointer(
@@ -1139,6 +1143,7 @@ export async function promoteCanary(
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
   requireReleasePromotePermission(authContext); // D6: →100% needs promote too
+  assertNotSeedScope(callerOrgId, "promote a canary");
 
   const currentPointer = await getEnvironmentReleasePointer(
     callerOrgId,
@@ -1215,6 +1220,7 @@ export async function abortCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "abort a canary");
 
   const currentPointer = await getEnvironmentReleasePointer(
     callerOrgId,

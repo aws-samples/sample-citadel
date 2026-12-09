@@ -1,6 +1,6 @@
 # Release Promotion Runbook
 
-> **Last verified against code:** 2026-12-04. Sections 16 and 17 (canary and auto-rollback) were re-read against the code in CIT-575; the other sections were verified for file references only, which `scripts/verify-doc-claims.js` checks in CI.
+> **Last verified against code:** 2026-12-09. Sections 16 and 17 (canary and auto-rollback) were re-read against the code in CIT-575; sections 11 and 19 (the seeded system agents) were re-read in CIT-744; the other sections were verified for file references only, which `scripts/verify-doc-claims.js` checks in CI.
 
 How an agent release moves through environments (dev → staging → prod) in
 Citadel, who may do it, what gates it, and how to answer "what ran in prod
@@ -259,6 +259,10 @@ The pointer is read for the **dispatch organisation** and the agent's
   (`release_lookup_failed` on the supervisor, `release_org_unconfigured` on the
   step runner); under `shadow` it records a would-block and proceeds.
   `RELEASE_DEFAULT_ORG_ID` is no longer read by either gate.
+- The seeded system agents read one more scope (CIT-744, section 19): when the
+  dispatching organisation has no pointer for an agent whose own row carries
+  the all-organisations sentinel as `orgId`, the pointer under that scope
+  resolves. The organisation's own pointer wins, and no other agent falls back.
 - With no pointer, `strict` refuses unless the agent is grandfathered. The
   creation time is the agent row's `createdAt`. A row with no readable
   `createdAt` is not grandfathered under `strict` (reason
@@ -278,6 +282,8 @@ The same count sizes the flip of `/citadel/governance/release-gate/{env}` to
 `strict`.
 
 ## 12. Bootstrapping a new environment's first pointer
+
+(The seeded system agents need none: the seeder writes theirs, section 19.)
 
 The first promotion into an empty target env has **no baseline** to
 compare against. Under the default policy, `NO_BASELINE` is a fail state
@@ -601,3 +607,86 @@ UI). Until a release-detail view is built, consumers read `releaseDiff`
 directly (GraphQL Explorer, or by reading the embedded `diff` field on the
 `release-promotion-approval` finding via the governance UI's existing
 finding views) rather than a dedicated diff screen.
+
+## 19. Seed releases: the seeded system agents (CIT-744)
+
+**What they are.** The seeder (`arbiter/seedConfig/index.py`) creates four
+system agents: `fabricator`, `demo-echo-agent`, `demo-router-agent` and, in
+non-production environments only, `smoke-idempotency-agent`. They belong to no
+organisation: their rows carry the all-organisations sentinel `All Organizations`
+as `orgId`. `cutAgentRelease` refuses a caller whose organisation differs from the
+agent record's, so no organisation can cut a release for them (section 3), and
+without a release a `strict` gate (section 11) would refuse the Supervisor's
+dispatch to the fabricator and the Echo Demo workflow. A new production
+environment seeds the gate `strict`, so this would happen from its first
+deploy.
+
+**What the seeder writes.** For each seeded agent, at seed time, it writes under
+the all-organisations scope (`arbiter/seedConfig/seed_release.py`):
+
+- One **release**, keyed by a sha256 content hash of what the seeder deploys for
+  that agent: its row content, its config and, for an agent with a module, the
+  digest of the module it uploads. It has `orgId = All Organizations`,
+  `createdBy = seedConfig`, **`evidenceType = seed`**, an empty `execSpecId`
+  (version 0) and empty eval evidence. There is no execution specification and no
+  eval run: the deploy is the review. The write is create-only.
+- The **pointer** of the stack's own environment (`RELEASE_DISPATCH_ENVIRONMENT`),
+  for the agent's registry record id (the key the Supervisor reads) and for its
+  friendly name (the key the Echo Demo workflow nodes carry, read by the Step
+  Runner). Both point at the same release.
+
+**How they move.**
+
+- A seed run with the same content writes nothing: the release exists, and the
+  pointer already names it.
+- Changed content (a new queue URL, a changed config, a changed module) writes a
+  new release next to the old one, which stays untouched, and moves the pointer
+  to it under the same version lock as section 1 (`previousReleaseId` keeps the
+  old one, `version` goes up by one). The seed re-runs on every deploy that
+  changes the seeder's source, and an operator can force it with
+  `-c seedHealNonce=$(date +%s)`.
+- A run without the release tables, or without `RELEASE_DISPATCH_ENVIRONMENT`,
+  skips the step. A failed write (for example a denied grant) is logged as a
+  warning and reported as `seedReleaseErrors` in the custom resource's response
+  data; it does not fail the stack, and the agent then stays refused under
+  `strict` until a later run succeeds.
+- The seeder writes no pointer history row and no canary.
+
+**What dispatch does.** Both choke points call the same `resolve_release`. When
+the dispatching organisation has no pointer for the agent (a clean no-pointer
+result, not a failed lookup) **and** the agent's own row carries the sentinel as
+`orgId`, it reads the pointer under the sentinel scope once. The organisation's
+own pointer always wins. An agent whose row carries any other `orgId`, or none,
+never falls back. The release the seed pointer names must carry the sentinel as
+its own `orgId`, or the lookup counts as failed. Mode, grandfathering and the
+refusal reasons are unchanged; there is no exemption branch. A seeded agent
+dispatched under a seed pointer resolves like any other release (`resolvedReleaseId`
+is stamped on the orchestration).
+
+**Nobody else writes that scope.** `cutAgentRelease`, `promoteEnvironmentReleasePointer`,
+`startCanary`, `reweightCanary`, `promoteCanary` and `abortCanary` refuse a caller
+whose organisation is the sentinel, before any read. The two stores refuse to put
+a release or a pointer under it for any writer, the automated rollback path
+included (`backend/src/utils/seed-scope.ts`). A caller's organisation is the
+`custom:organization` claim, which is an organisation name, so a user would hold
+the sentinel only if an organisation or membership carried that name. That is
+closed three ways: `createOrganization` refuses the name (also in other casing
+and spacing), `assertOrgNameExists` (the check behind `assignUserRole` and
+`adminCreateUser`) refuses it, and the pre-token trigger mints no organisation
+claim for a membership row that carries it.
+
+**IAM.** The seeder role may `PutItem` on the releases table (the table is
+keyed by `releaseId`, so no key condition can restrict it to the scope; see the
+residual in [RISK_REGISTER.md](RISK_REGISTER.md), RR-16), and `GetItem` and
+`PutItem` on the pointers table with `dynamodb:LeadingKeys` limited to
+`All Organizations`. It has no grant on the pointer history table.
+
+**Operating notes.**
+
+- To see them: read the pointers table at `orgId = All Organizations`, or the
+  releases table for rows whose `evidenceType` is `seed`.
+- A tenant cannot read them through the API: pointer reads are keyed by the
+  caller's organisation, and `releaseDiff` refuses a release of another
+  organisation.
+- To retire a seeded agent from dispatch, remove its pointer row by hand; the
+  next seed run writes it again if the agent is still seeded.
