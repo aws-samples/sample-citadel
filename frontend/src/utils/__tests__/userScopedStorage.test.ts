@@ -5,10 +5,12 @@ import {
   RUN_INPUT_PREFIX,
   WORKFLOW_AUTOSAVE_PREFIX,
   WORKFLOW_OFFLINE_PREFIX,
+  DESIGN_ASSESSMENT_DRAFT_PREFIX,
   LEGACY_WORKFLOW_OFFLINE_PREFIX,
   STORAGE_OWNER_KEY,
   claimStorageForUser,
   runInputStorageKey,
+  designAssessmentDraftKey,
   workflowAutosaveStorageKey,
   workflowOfflineStorageKey,
   clearSignedOutUserStorage,
@@ -156,5 +158,24 @@ describe('userScopedStorage', () => {
       clearSignedOutUserStorage();
       expect(localStorage.getItem(STORAGE_OWNER_KEY)).toBeNull();
     });
+  });
+});
+
+describe('design-assessment draft key (CIT-735)', () => {
+  beforeEach(() => localStorage.clear());
+
+  it('is scoped by user and Project and uses the shared prefix', () => {
+    const key = designAssessmentDraftKey('u1', 'p1');
+    expect(key.startsWith(DESIGN_ASSESSMENT_DRAFT_PREFIX)).toBe(true);
+    expect(key).not.toBe(designAssessmentDraftKey('u2', 'p1'));
+    expect(key).not.toBe(designAssessmentDraftKey('u1', 'p2'));
+    expect(designAssessmentDraftKey('a:b', 'c')).not.toBe(designAssessmentDraftKey('a', 'b:c'));
+  });
+
+  it('is removed on sign-out', () => {
+    const key = designAssessmentDraftKey('u1', 'p1');
+    localStorage.setItem(key, '{}');
+    clearSignedOutUserStorage();
+    expect(localStorage.getItem(key)).toBeNull();
   });
 });
