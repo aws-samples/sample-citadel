@@ -105,6 +105,11 @@ const FOUR_DIMENSIONS: readonly FourDimensionLiteral[] = [
 ];
 const EXPECTED_RANKS = [1, 2, 3, 4];
 
+// Server-side content limits (CIT-735). The UI form enforces the same values.
+const MAX_LIST_ENTRIES = 20;
+const MAX_ENTRY_LENGTH = 200;
+const MAX_RATIONALE_LENGTH = 2000;
+
 /**
  * Merged view of every argument this resolver's fields receive.
  * submitAgentDesignAssessment spreads its input at the top level of
@@ -155,7 +160,9 @@ function requireAssessmentSubmitPermission(
   }
 }
 
-function validateDimensionRanking(ranking: DimensionComplexityInput[]): void {
+function validateDimensionRanking(
+  ranking: DimensionComplexityInput[],
+): DimensionComplexityInput[] {
   if (!Array.isArray(ranking) || ranking.length !== 4) {
     throw new Error(
       "ValidationError: dimensionRanking must have exactly 4 entries",
@@ -178,8 +185,9 @@ function validateDimensionRanking(ranking: DimensionComplexityInput[]): void {
     );
   }
 
-  // Each rationale must be a non-empty trimmed string.
-  for (const entry of ranking) {
+  // Each rationale must be a non-empty string of bounded length once trimmed.
+  // The trimmed value is what gets stored.
+  return ranking.map((entry) => {
     if (
       typeof entry.rationale !== "string" ||
       entry.rationale.trim().length === 0
@@ -188,7 +196,57 @@ function validateDimensionRanking(ranking: DimensionComplexityInput[]): void {
         "ValidationError: each dimensionRanking entry must have a non-empty rationale",
       );
     }
+    const rationale = entry.rationale.trim();
+    if (rationale.length > MAX_RATIONALE_LENGTH) {
+      throw new Error(
+        `ValidationError: dimensionRanking rationale must be at most ${MAX_RATIONALE_LENGTH} characters`,
+      );
+    }
+    return { ...entry, rationale };
+  });
+}
+
+/** Validate a free-text list and return its trimmed entries. */
+function validateTextList(field: string, value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(
+      `ValidationError: ${field} must contain at least one entry`,
+    );
   }
+  if (value.length > MAX_LIST_ENTRIES) {
+    throw new Error(
+      `ValidationError: ${field} must contain at most ${MAX_LIST_ENTRIES} entries`,
+    );
+  }
+  return value.map((entry) => {
+    const trimmed = typeof entry === "string" ? entry.trim() : "";
+    if (trimmed.length === 0) {
+      throw new Error(
+        `ValidationError: ${field} entries must be non-empty strings`,
+      );
+    }
+    if (trimmed.length > MAX_ENTRY_LENGTH) {
+      throw new Error(
+        `ValidationError: ${field} entries must be at most ${MAX_ENTRY_LENGTH} characters`,
+      );
+    }
+    return trimmed;
+  });
+}
+
+function validateConfidence(value: unknown): number {
+  if (value === undefined || value === null) return 1.0;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > 1
+  ) {
+    throw new Error(
+      "ValidationError: archetypeConfidence must be a number from 0 to 1",
+    );
+  }
+  return value;
 }
 
 export async function startAgentDesignAssessment(
@@ -209,6 +267,10 @@ export async function startAgentDesignAssessment(
     await assertProjectOrgAccess(projectId, event);
   }
 
+  // Idempotent: an existing row (PENDING or completed) is returned as is.
+  const existing = await getAgentDesignAssessment(projectId);
+  if (existing) return existing;
+
   const now = new Date().toISOString();
   const row: AgentDesignAssessment = {
     projectId,
@@ -224,13 +286,24 @@ export async function startAgentDesignAssessment(
     updatedAt: now,
   };
 
-  await docClient.send(
-    new PutCommand({
-      TableName: ASSESS_TABLE,
-      Item: row,
-      ConditionExpression: "attribute_not_exists(projectId)",
-    }),
-  );
+  try {
+    await docClient.send(
+      new PutCommand({
+        TableName: ASSESS_TABLE,
+        Item: row,
+        ConditionExpression: "attribute_not_exists(projectId)",
+      }),
+    );
+  } catch (err: unknown) {
+    // A concurrent start created the row first: return that row.
+    if (
+      (err as { name?: string })?.name === "ConditionalCheckFailedException"
+    ) {
+      const winner = await getAgentDesignAssessment(projectId);
+      if (winner) return winner;
+    }
+    throw err;
+  }
   return row;
 }
 
@@ -263,23 +336,16 @@ export async function submitAgentDesignAssessment(
   if (typeof input?.projectId !== "string" || input.projectId.length === 0) {
     throw new Error("ValidationError: projectId is required");
   }
-  validateDimensionRanking(input.dimensionRanking);
-  if (
-    !Array.isArray(input.accessibleDataSources) ||
-    input.accessibleDataSources.length === 0
-  ) {
-    throw new Error(
-      "ValidationError: accessibleDataSources must contain at least one entry",
-    );
-  }
-  if (
-    !Array.isArray(input.primaryRiskAreas) ||
-    input.primaryRiskAreas.length === 0
-  ) {
-    throw new Error(
-      "ValidationError: primaryRiskAreas must contain at least one entry",
-    );
-  }
+  const dimensionRanking = validateDimensionRanking(input.dimensionRanking);
+  const accessibleDataSources = validateTextList(
+    "accessibleDataSources",
+    input.accessibleDataSources,
+  );
+  const primaryRiskAreas = validateTextList(
+    "primaryRiskAreas",
+    input.primaryRiskAreas,
+  );
+  const archetypeConfidence = validateConfidence(input.archetypeConfidence);
 
   // Step 2b: org-reconciliation gate (finding 2c262386). Runs BEFORE the
   // existing-row fetch (step 3) and BEFORE the TransactWriteCommand is
@@ -306,7 +372,6 @@ export async function submitAgentDesignAssessment(
 
   // Step 4: atomic two-table write — assessments row + projects mirror.
   const now = new Date().toISOString();
-  const archetypeConfidence = input.archetypeConfidence ?? 1.0;
 
   await docClient.send(
     new TransactWriteCommand({
@@ -332,9 +397,9 @@ export async function submitAgentDesignAssessment(
               ":archetype": input.archetype,
               ":conf": archetypeConfidence,
               ":classified": ProjectArchetypeStatus.CLASSIFIED,
-              ":ranking": input.dimensionRanking,
-              ":sources": input.accessibleDataSources,
-              ":risks": input.primaryRiskAreas,
+              ":ranking": dimensionRanking,
+              ":sources": accessibleDataSources,
+              ":risks": primaryRiskAreas,
               ":now": now,
               ":userId": authContext.userId,
             },

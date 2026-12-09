@@ -180,6 +180,12 @@ describe("agent-design-assessment-resolver — project-org scoping (finding 2c26
 
     test("same-org caller with assessment:submit succeeds", async () => {
       stubProject("org-a");
+      ddbMock
+        .on(GetCommand, {
+          TableName: "citadel-agent-design-assessments-test",
+          Key: { projectId: "proj-1" },
+        })
+        .resolves({});
       ddbMock.on(PutCommand).resolves({});
       const auth = mockAuthContextFor("architect");
       const event = sameOrgEvent("startAgentDesignAssessment", {

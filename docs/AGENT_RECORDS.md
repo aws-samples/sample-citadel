@@ -485,6 +485,27 @@ The gate resolves the `sourceProjectId` from the registry record (via
 `get_source_project_id` in Python), then reads
 `AgentDesignAssessmentsTable` by `projectId`.
 
+#### Design assessment mutations
+
+The assessment is created and completed through two AppSync mutations in
+`backend/src/lambda/agent-design-assessment-resolver.ts`. Both need the
+`assessment:submit` permission (architect, project manager, admin) and project
+access in the caller's organisation.
+
+- `startAgentDesignAssessment` is idempotent. When a row exists for the
+  Project it returns that row, pending or completed, and writes nothing. It
+  never resets a completed assessment.
+- `submitAgentDesignAssessment` is terminal. The first valid submit sets
+  `completedAt`; a second submit is refused. The server checks the content
+  before any write and names the field in the error:
+  - `accessibleDataSources` and `primaryRiskAreas`: 1 to 20 entries; each
+    entry is trimmed, non-empty and at most 200 characters.
+  - each `dimensionRanking` rationale: trimmed, non-empty, at most 2,000
+    characters.
+  - `archetypeConfidence`, when given: a finite number from 0 to 1. The
+    default is 1.0.
+  - The stored values are the trimmed ones.
+
 ### Per-registryId authority units (US-ARB-014, Decision #9)
 
 Decision #9 renames `AuthorityUnit.appId` to `AuthorityUnit.registryId`. One
