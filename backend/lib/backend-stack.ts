@@ -2043,12 +2043,29 @@ export class BackendStack extends cdk.Stack {
         ],
       }),
     );
+    // CIT-740: deleteIntegration emits integration.disconnect.requested with
+    // keepResources=false; this handler then deletes the integration's secret
+    // and its SSM parameters (both named /citadel/integrations/<org>/<type>-<id>)
+    // before the row. Without these grants the deletes were denied and the
+    // credentials outlived the integration. Delete only, same name prefix.
     gatewayRegistrationHandler.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["secretsmanager:GetSecretValue"],
+        actions: [
+          "secretsmanager:GetSecretValue",
+          "secretsmanager:DeleteSecret",
+        ],
         resources: [
           `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*`,
+        ],
+      }),
+    );
+    gatewayRegistrationHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:DeleteParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/integrations/*`,
         ],
       }),
     );
