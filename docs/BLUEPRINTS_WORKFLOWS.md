@@ -342,6 +342,10 @@ Condition field: result.route
 
 Outputs that do not match the envelope shape (e.g. `{"result": {"status": "ok"}}`) bypass the unwrap and resolve via the standard dot-notation walk.
 
+#### Unparseable node output
+
+Condition evaluation never raises on node output. A string that `json.loads` rejects is an unresolvable field, whatever the reason: malformed JSON, an integer literal over Python's 4,300-digit limit (`ValueError`), or nesting deep enough to exhaust the stack (`RecursionError`). `resolve_field_path` returns `None`, `evaluate_condition` settles on that (false for every operator except `notEquals`, and except `equals` against a null value; this is the same result as for a missing field), and `diagnose_resolution_failure` reports `output_not_json`. When the condition is false, the edge's branch is skipped. The `condition_evaluated` event carries the reason. `arbiter/stepRunner/condition.py` catches `ValueError`, `TypeError` and `RecursionError` at its three `json.loads` sites; the step runner and the watchdog's `_reconcile_completed_edges` therefore get the same answer for the same stored output instead of failing on it every time.
+
 ## Naming Conventions
 
 | Entity | Pattern | Example |
