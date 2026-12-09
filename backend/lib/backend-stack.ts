@@ -3698,6 +3698,11 @@ export class BackendStack extends cdk.Stack {
           ROLE_GATE_PARAMETER: roleGateParameterName,
           // Live role (CIT-551): mode parameter and the membership table.
           ...gateLiveRoleEnv,
+          // deleteDataStore writes a 'datastore-delete-trust-refused' ledger
+          // row when the trust guard refuses the customer-role hop (CIT-652).
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3786,6 +3791,33 @@ export class BackendStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ["sts:AssumeRole"],
         resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`],
+      }),
+    );
+    // deleteDataStore writes one ledger row when the trust guard refuses the
+    // customer-role hop (CIT-652). PutItem only, like the other ledger writers.
+    dataStoreResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
+    // CIT-652: the customer-role hop of a cross-account store (hop 1 of
+    // create, connect, test, disconnect and delete; the health monitor does
+    // not take it) and the read-only analysis role the trust guard reads the
+    // customer role's trust policy through. The roles are operator-supplied
+    // and may live in any account, so the grant covers every role outside
+    // this account: NotResource excludes `role/*` of the platform account.
+    // That keeps the platform's own roles (which may trust the account root)
+    // out of reach of this statement. The same-account path does not use it:
+    // it assumes citadel-ds-* through the unconditioned statement above, and
+    // allows in an identity policy add up, so this exclusion narrows only
+    // this statement. The Null condition makes the external id an
+    // IAM-enforced requirement (an assume without one is denied at STS),
+    // behind the runtime check in PolicyManager and the trust guard. cdk-nag
+    // AwsSolutions-IAM5 reads only Resource, so no suppression is needed.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["sts:AssumeRole"],
+        notResources: [`arn:aws:iam::${this.account}:role/*`],
+        conditions: {
+          Null: { "sts:ExternalId": "false" },
+        },
       }),
     );
     dataStoreResolverFunction.addToRolePolicy(

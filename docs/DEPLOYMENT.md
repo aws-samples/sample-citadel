@@ -647,7 +647,7 @@ variable of the same name.
   shows only rows still within this window.
 - **A writer that does not receive the variable uses 365**, as before. The stacks
   set it on every writer: the agent-config, tool-config, user-management,
-  organization, workflow, registry-agent-record, intake-orchestration,
+  organization, workflow, datastore, registry-agent-record, intake-orchestration,
   tool-approval and approval-policy resolvers, the app publish handler, the
   environment release pointer resolver, the agent release rollback evaluator,
   the eval drift finding writer, and the worker, supervisor and orchestration

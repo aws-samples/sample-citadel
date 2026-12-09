@@ -97,7 +97,7 @@ describe("BackendStack — AgentReleasesTable (agent release bundles, slice 1)",
         return stmts.some((s: { Resource?: unknown }) => {
           const resources = Array.isArray(s.Resource)
             ? s.Resource
-            : [s.Resource];
+            : [s.Resource ?? ""];
           return resources.some((r: unknown) => {
             const asStr = JSON.stringify(r);
             return asStr.includes("AgentReleasesTable");
@@ -115,7 +115,7 @@ describe("BackendStack — AgentReleasesTable (agent release bundles, slice 1)",
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsReleaseTable = resources.some((r) =>
             JSON.stringify(r).includes("AgentReleasesTable"),
           );
@@ -146,7 +146,7 @@ describe("BackendStack — AgentReleasesTable (agent release bundles, slice 1)",
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsReleaseTable = resources.some((r) =>
             JSON.stringify(r).includes("AgentReleasesTable"),
           );

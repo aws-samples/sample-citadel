@@ -17,11 +17,7 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "./adapters/registry";
 import { AuthenticationMethod, type ConnectorAdapter } from "../adapters/base";
-import {
-  PolicyManager,
-  type AssumeTrustContext,
-  type ScopedCredentials,
-} from "../utils/policy-manager";
+import { PolicyManager, type ScopedCredentials } from "../utils/policy-manager";
 import type { RoleTagInput } from "../utils/policy-manager";
 import { getDataStoreOperations } from "../utils/operations-registry";
 import {
@@ -37,17 +33,14 @@ import {
   ValidationError,
 } from "./adapters/errors";
 import {
-  assertCrossAccountRole,
-  assertSameAccountArn,
-  ArnRejectedError,
-  emitArnRefused,
-} from "../utils/arn-safety";
+  assumeStoreScopedRole,
+  datastoreTrust,
+  isTrustRefusal,
+  validateCrossAccountConfig,
+} from "./datastore-cross-account";
 import { computeTrustPath } from "../utils/trust-path";
-import {
-  OrgExternalIdError,
-  rejectClientExternalId,
-  resolveHopExternalId,
-} from "../utils/external-id";
+import { rejectClientExternalId } from "../utils/external-id";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
 import { redactSecrets } from "../utils/secret-patterns";
 import { redactPII } from "../utils/redact-pii";
@@ -172,6 +165,30 @@ function pinImmutableResourceKeys(
         `Config field "${key}" cannot be changed after the data store is created`,
       );
     }
+  }
+}
+
+/**
+ * CIT-652: `config.crossAccountRoleArn` is fixed when the data store is
+ * created. Delete, disconnect and connect act through that role, and an update
+ * is not validated against it, so changing, adding or removing it would
+ * redirect (or drop) the customer-role hop of a stored record. Changing the
+ * role means deleting the data store and creating it again.
+ */
+function pinCrossAccountRole(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+): void {
+  const normalise = (value: unknown): unknown =>
+    value === undefined || value === null || value === "" ? undefined : value;
+  if (
+    normalise(recorded.crossAccountRoleArn) !==
+    normalise(updated.crossAccountRoleArn)
+  ) {
+    throw new ValidationError(
+      'Config field "crossAccountRoleArn" cannot be set, changed or removed after the data store is created. ' +
+        "To use a different role, delete the data store and create it again.",
+    );
   }
 }
 
@@ -759,135 +776,6 @@ async function listAvailableDataSources(orgId: string, usage?: string) {
 // --- Mutations ---
 
 /**
- * CIT-254 C12 + CIT-406: validate `config.crossAccountRoleArn` at mutation time
- * and return the external id every hop on this record presents.
- *
- * Same-account ARNs must match the platform account (from STS, not caller).
- * Non-IAM or malformed ARNs are rejected.
- *
- * The external id is minted by Citadel per organisation, never chosen by the
- * tenant. `mode: "new"` (create) rejects a client-supplied `config.externalId`.
- * `mode: "existing"` (connect, test) honours the id stored on a record created
- * before org-minted ids only during an opt-in grace period set by
- * EXTERNAL_ID_LEGACY_CUTOFF (see {@link resolveHopExternalId}); otherwise it is
- * refused. Returns `undefined` for same-account / absent.
- * Fails closed (ValidationError) when the organisation's id cannot be resolved.
- */
-async function validateCrossAccountConfig(
-  config: Record<string, unknown>,
-  pm: PolicyManager,
-  ctx: { org: string | undefined; mode: "new" | "existing" },
-): Promise<string | undefined> {
-  const storedId =
-    typeof config.externalId === "string" ? config.externalId : undefined;
-  if (ctx.mode === "new") {
-    rejectClientExternalId(storedId, (m) => new ValidationError(m));
-  }
-
-  const crossAccountRoleArn = config.crossAccountRoleArn;
-  if (!crossAccountRoleArn || typeof crossAccountRoleArn !== "string") {
-    return undefined;
-  }
-
-  const { accountId: platformAccountId } = await pm.getAccountContext();
-
-  let sameAccount = false;
-  try {
-    assertSameAccountArn(crossAccountRoleArn, {
-      platformAccountId,
-      allowedServices: ["iam"],
-    });
-    sameAccount = true;
-  } catch {
-    // intentional-empty-catch: not same-account; validated as cross-account below
-  }
-  if (sameAccount) return undefined; // same-account, no externalId needed
-
-  // Not same-account: must be a well-formed cross-account IAM role. The id is
-  // resolved first so the ARN check sees the id the hop will actually use.
-  let externalId: string;
-  try {
-    externalId = await resolveHopExternalId({
-      org: ctx.org ?? "",
-      hop: "datastore",
-      legacyId: ctx.mode === "existing" ? storedId : undefined,
-    });
-  } catch (e) {
-    if (e instanceof OrgExternalIdError) {
-      throw new ValidationError(e.message);
-    }
-    throw e;
-  }
-
-  try {
-    assertCrossAccountRole(crossAccountRoleArn, {
-      platformAccountId,
-      externalId,
-    });
-  } catch (e) {
-    if (e instanceof ArnRejectedError) {
-      emitArnRefused("datastore-resolver");
-    }
-    throw new ValidationError("Invalid resource reference");
-  }
-  assertAnalysisRole(config, crossAccountRoleArn, {
-    platformAccountId,
-    externalId,
-  });
-  return externalId;
-}
-
-/**
- * CIT-573: the optional read-only analysis role the trust guard reads the
- * customer role's trust policy through. It must be an IAM role in the SAME
- * account as `config.crossAccountRoleArn`: IAM answers by role name inside the
- * account the client runs in, so an analysis role elsewhere could answer for a
- * same-named decoy. Absent is allowed here; strict mode refuses the hop later
- * unless its `crossAccountRoleArn` is registered for the organisation
- * (`setOrganizationTrustedRoleArns`).
- */
-function assertAnalysisRole(
-  config: Record<string, unknown>,
-  crossAccountRoleArn: string,
-  ctx: { platformAccountId: string; externalId: string },
-): void {
-  const analysis = config.analysisRoleArn;
-  if (analysis === undefined || analysis === null || analysis === "") return;
-  if (typeof analysis !== "string") {
-    throw new ValidationError("config.analysisRoleArn must be an IAM role ARN");
-  }
-  if (analysis.split(":")[4] !== crossAccountRoleArn.split(":")[4]) {
-    throw new ValidationError(
-      "config.analysisRoleArn must be an IAM role in the same account as config.crossAccountRoleArn",
-    );
-  }
-  try {
-    assertCrossAccountRole(analysis, ctx);
-  } catch (e) {
-    if (e instanceof ArnRejectedError) {
-      emitArnRefused("datastore-resolver");
-    }
-    throw new ValidationError("Invalid resource reference");
-  }
-}
-
-/** Who is assuming the customer role, and how its trust policy is read. */
-function datastoreTrust(
-  config: Record<string, unknown>,
-  org: string | undefined,
-): AssumeTrustContext {
-  const analysis = config.analysisRoleArn;
-  return {
-    hop: "datastore",
-    org,
-    analysisRoleArn:
-      typeof analysis === "string" && analysis.trim() !== ""
-        ? analysis.trim()
-        : undefined,
-  };
-}
-
-/**
  * Tags persisted at create time (CIT-674), re-applied when connect recreates
  * the citadel-ds-* role. They were validated on the way in; a row that does
  * not parse is logged and treated as untagged rather than failing connect.
@@ -1470,6 +1358,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ? JSON.parse(existing.config)
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
+    pinCrossAccountRole(recordedConfig, parsedConfig);
     // CIT-456: a config change must still name a resource this organisation
     // owns. The resource keys are pinned above, so this re-proves ownership of
     // the recorded resource (and of any non-pinned resource key, e.g. an S3
@@ -1592,24 +1481,57 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
       : existing.config;
 
   // Get scoped credentials for disconnect (data-plane; the connect-only
-  // citadel-ds-<id> role still applies here).
+  // citadel-ds-<id> role still applies here). A cross-account store takes the
+  // customer-role hop connect takes (CIT-652). Under strict the trust guard may
+  // refuse that hop; any other failure to get credentials stays a warning, as
+  // before.
   let scopedCredentials: ScopedCredentials | undefined;
+  let hopRefused = false;
   try {
     const { accountId } = await policyManager.getAccountContext();
-    scopedCredentials = await policyManager.assumeScopedRole(
+    scopedCredentials = await assumeStoreScopedRole(policyManager, {
       dataStoreId,
       accountId,
-      "datastore",
-    );
+      config,
+      org: existing.orgId as string | undefined,
+    });
   } catch (error) {
-    console.warn("Failed to assume scoped role for cleanup:", error);
+    if (isTrustRefusal(error)) {
+      hopRefused = true;
+    } else {
+      console.warn("Failed to assume scoped role for cleanup:", error);
+    }
   }
 
-  // Disconnect first
-  try {
-    await adapter.disconnect(config, scopedCredentials);
-  } catch (error) {
-    console.warn("Failed to disconnect:", error);
+  // CIT-652: a refused hop must not make a store impossible to delete. Record
+  // the refusal first (fail closed: if the row cannot be written the delete
+  // fails and nothing has been removed), then skip only the customer-side
+  // disconnect and finish the platform-side clean-up below. The row carries no
+  // role ARN or account id.
+  if (hopRefused) {
+    await writeAuditRow({
+      scope: "datastore-delete-trust-refused",
+      decision: "deny",
+      requestingAgent: "datastore-resolver",
+      targetAgent: dataStoreId,
+      reason:
+        "trust guard refused the customer-role hop: customer-side disconnect skipped, " +
+        "platform-side clean-up (deprovision, secret, citadel-ds role, record) follows",
+      orgId: existing.orgId as string,
+      decidedBy: (event as AppSyncEvent).identity?.username || "system",
+      workflowId: `AUDIT#datastore-delete-trust-refused#${dataStoreId}`,
+      details: { dataStoreId, type: existing.type },
+    });
+  }
+
+  // Disconnect first (the customer side). Skipped when the guard refused the
+  // hop: nothing reaches the customer's account.
+  if (!hopRefused) {
+    try {
+      await adapter.disconnect(config, scopedCredentials);
+    } catch (error) {
+      console.warn("Failed to disconnect:", error);
+    }
   }
 
   // Continuum C3 (PR-2): deprovision (Delete*) runs on the PLATFORM path —
@@ -1677,7 +1599,12 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
     }),
   );
 
-  return { success: true, message: "Data store deleted successfully" };
+  return {
+    success: true,
+    message: hopRefused
+      ? "Data store deleted. The customer-side disconnect was skipped because the trust guard refused the customer role."
+      : "Data store deleted successfully",
+  };
 }
 
 async function connectDataStore(dataStoreId: string, event: unknown) {
@@ -1869,16 +1796,21 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
         ? JSON.parse(existing.config)
         : existing.config;
 
-    // Vend scoped credentials for disconnect (same as connect path)
+    // Vend scoped credentials for disconnect (same as connect path). A
+    // cross-account store takes the customer-role hop (CIT-652); under strict
+    // the trust guard's refusal fails the disconnect before the adapter is
+    // called and before the status changes. Any other failure stays a warning.
     let scopedCredentials: ScopedCredentials | undefined;
     try {
       const { accountId } = await policyManager.getAccountContext();
-      scopedCredentials = await policyManager.assumeScopedRole(
+      scopedCredentials = await assumeStoreScopedRole(policyManager, {
         dataStoreId,
         accountId,
-        "datastore",
-      );
+        config,
+        org: existing.orgId as string | undefined,
+      });
     } catch (error) {
+      if (isTrustRefusal(error)) throw error;
       console.warn("Failed to assume scoped role for disconnect:", error);
     }
 

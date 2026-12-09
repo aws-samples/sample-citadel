@@ -8,6 +8,10 @@
  *    `arn:aws:iam::*:role/*` sts:AssumeRole statement with
  *    `Null: { "sts:ExternalId": "false" }` (an assume without an ExternalId is
  *    denied by IAM).
+ *  - DataStoreResolver (CIT-652) carries an sts:AssumeRole statement with the
+ *    same Null condition whose NotResource is `role/*` of the stack's own
+ *    account, so it matches a role in every other account and no role of the
+ *    platform account.
  *  - The in-account prefixed assume grant (citadel-ds-*) carries NO Condition:
  *    those roles are Citadel-owned, same-account, and are assumed without an
  *    ExternalId by PolicyManager.
@@ -41,6 +45,7 @@ interface CfnStatement {
   Effect?: string;
   Action: string | string[];
   Resource?: unknown;
+  NotResource?: unknown;
   Condition?: Record<string, unknown>;
 }
 
@@ -178,9 +183,42 @@ describe("BackendStack — cross-account sts:AssumeRole requires ExternalId", ()
 
     test("has no unconditioned AssumeRole statement on a wildcard-account role", () => {
       const unconditioned = assumeStatementsFor(handler).filter(
-        (s) => JSON.stringify(s.Resource).includes("iam::*:") && !s.Condition,
+        (s) =>
+          JSON.stringify(s.Resource ?? "").includes("iam::*:") && !s.Condition,
       );
       expect(unconditioned).toEqual([]);
+    });
+  });
+
+  describe("DataStoreResolver customer-role grant (CIT-652)", () => {
+    const handler = "datastore-resolver.handler";
+
+    test("has one ExternalId-conditioned AssumeRole statement that excludes the platform account's roles", () => {
+      const external = assumeStatementsFor(handler).filter(
+        (s) => s.Condition !== undefined,
+      );
+      expect(external).toHaveLength(1);
+      expect(external[0].Effect).toBe("Allow");
+      expect(external[0].Condition).toEqual({
+        Null: { "sts:ExternalId": "false" },
+      });
+      expect(external[0].Resource).toBeUndefined();
+      expect(external[0].NotResource).toEqual(`arn:aws:iam::${ACCOUNT}:role/*`);
+    });
+
+    test("no AssumeRole statement names a wildcard-account role as its Resource", () => {
+      const wildcard = assumeStatementsFor(handler).filter((s) =>
+        JSON.stringify(s.Resource ?? "").includes("iam::*:"),
+      );
+      expect(wildcard).toEqual([]);
+    });
+
+    test("keeps the unconditioned citadel-ds-* grant for the same-account path", () => {
+      const prefixed = assumeStatementsFor(handler).filter(
+        (s) => s.Resource === `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
+      );
+      expect(prefixed).toHaveLength(1);
+      expect(prefixed[0].Condition).toBeUndefined();
     });
   });
 
