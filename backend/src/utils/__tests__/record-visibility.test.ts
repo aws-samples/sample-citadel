@@ -9,6 +9,7 @@
  */
 import * as fc from "fast-check";
 import {
+  canReadRecordById,
   isRecordVisible,
   visibleStatusesFor,
   Viewer,
@@ -453,5 +454,91 @@ describe("record-visibility policy (decision fa3f8363)", () => {
       };
       expect(visibleStatusesFor(viewer)).toEqual(["APPROVED"]);
     });
+  });
+});
+
+describe("canReadRecordById (CIT-738, decision 98fed078 option B)", () => {
+  const viewer = (roles: string[], userId: string | null): Viewer => ({
+    isAdmin: false,
+    roles,
+    orgId: "org-a",
+    userId,
+  });
+  const record = (status: string | undefined, createdBy = "owner") => ({
+    status,
+    orgId: "org-a",
+    createdBy,
+  });
+
+  test("hides another user's DRAFT from a developer and from an architect", () => {
+    expect(
+      canReadRecordById(viewer(["developer"], "u1"), record("DRAFT")),
+    ).toBe(false);
+    expect(
+      canReadRecordById(viewer(["architect"], "u1"), record("DRAFT")),
+    ).toBe(false);
+  });
+
+  test("hides PENDING_APPROVAL from a developer but not from an architect", () => {
+    expect(
+      canReadRecordById(
+        viewer(["developer"], "u1"),
+        record("PENDING_APPROVAL"),
+      ),
+    ).toBe(false);
+    expect(
+      canReadRecordById(
+        viewer(["architect"], "u1"),
+        record("PENDING_APPROVAL"),
+      ),
+    ).toBe(true);
+  });
+
+  test("lets the creator read their own DRAFT in any role", () => {
+    expect(
+      canReadRecordById(viewer(["developer"], "owner"), record("DRAFT")),
+    ).toBe(true);
+  });
+
+  test("does not treat the anonymous fallback identity as a creator", () => {
+    expect(
+      canReadRecordById(
+        viewer(["developer"], "anonymous"),
+        record("DRAFT", "anonymous"),
+      ),
+    ).toBe(false);
+    expect(
+      canReadRecordById(
+        viewer(["developer"], "unknown"),
+        record("DRAFT", "unknown"),
+      ),
+    ).toBe(false);
+    expect(
+      canReadRecordById(viewer(["developer"], null), record("DRAFT", "")),
+    ).toBe(false);
+  });
+
+  test("keeps REJECTED and DEPRECATED readable, which the list hides", () => {
+    for (const status of ["REJECTED", "DEPRECATED"]) {
+      expect(
+        canReadRecordById(viewer(["developer"], "u1"), record(status)),
+      ).toBe(true);
+      expect(isRecordVisible(viewer(["developer"], "u1"), record(status))).toBe(
+        false,
+      );
+    }
+  });
+
+  test("fails closed on a status the lifecycle does not govern", () => {
+    expect(
+      canReadRecordById(viewer(["developer"], "u1"), record("BOGUS")),
+    ).toBe(false);
+  });
+
+  test("lets an admin read everything", () => {
+    const admin: Viewer = { ...viewer([], "u1"), isAdmin: true };
+    for (const status of ["DRAFT", "PENDING_APPROVAL", "BOGUS"]) {
+      expect(canReadRecordById(admin, record(status))).toBe(true);
+    }
   });
 });

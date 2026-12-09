@@ -152,6 +152,25 @@ Key helpers (`backend/src/utils/auth-event.ts`):
 | Execution                    | DynamoDB                                      | row attribute              | resolver checks `userOrg`                       |
 | Organization                 | DynamoDB                                      | PK                         | N/A (admin-only operations)                     |
 
+### Reading one agent or tool config by id
+
+With the registry enabled, `getAgentConfig` and `getToolConfig` (both the
+registry read and its DynamoDB fallback) apply the organisation check first,
+then the record-visibility rule, and answer `null` for a record the caller
+may not read, so existence does not leak (CIT-738, decision 98fed078):
+
+| Status                   | Who can read it by id                                  |
+| ------------------------ | ------------------------------------------------------ |
+| `DRAFT`                  | the creator and admins                                 |
+| `PENDING_APPROVAL`       | the creator, architects of the organisation and admins |
+| `APPROVED`, no status    | every member of the organisation                       |
+| `REJECTED`, `DEPRECATED` | every member of the organisation (the list hides them) |
+
+A status the registry lifecycle does not govern is treated as hidden. The
+caller's own record is always readable, so the editor and the import flow can
+load a draft they created. `getAgentCode` is unchanged: it stays
+organisation-membership only.
+
 Things deliberately NOT org-scoped: ADRs, ProgramReviews,
 ExecutionSpecifications, AgentDesignAssessments, AuthorityUnits, CaseLaw,
 ConstitutionalLayers, GovernanceLedger, API keys. The first four are
