@@ -164,6 +164,7 @@ const SUBPROCESS_PROVIDED = new Set<string>([
   "CITADEL_RUN_ID", // server-minted run id; absent -> '' (omitted from evidence)
   "CITADEL_DECLARED_TOOLS", // declared tool list; absent -> None (scope unknown)
   "CITADEL_GOVERNANCE_STATE_FILE", // parent-loaded snapshot; absent -> live read
+  "CITADEL_CONSTITUTION_MODE", // mode the parent loaded, for an untrusted table; absent -> strict
 ]);
 
 // Read by the gate with a documented default but not yet set by any producer.

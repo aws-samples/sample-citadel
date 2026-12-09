@@ -51,6 +51,14 @@ from worker_governance import (  # noqa: E402
     declared_tool_identifiers,
 )
 
+def _outbox_for(path, monkeypatch):
+    """The private file the worker hands the child to queue its findings in."""
+    outbox = path + '.outbox.jsonl'
+    open(outbox, 'w').close()
+    monkeypatch.setenv('CITADEL_GOVERNANCE_FINDINGS_OUTBOX', outbox)
+    return outbox
+
+
 _WILDCARD_UNIT = AuthorityUnit(
     unit_id='worker-invoke-tool-all', agent_id='*',
     scope=AuthorityScope(
@@ -187,7 +195,7 @@ class TestGovernanceSnapshot:
                 'execution_lookup_fn',
                 lambda _e: {'executionId': 'exec-1', 'status': 'running'},
             ),
-            directory=str(tmp_path),
+            directory=str(tmp_path), declared_tools=['echo'],
         )
 
     def test_snapshot_file_is_private(self, tmp_path):
@@ -212,9 +220,9 @@ class TestGovernanceSnapshot:
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
+        _outbox_for(path, monkeypatch)
 
         gate = build_constitution_gate_from_env('agent-1')
-        gate._write_finding_fn = MagicMock()
         verdict = gate.evaluate('echo', 'tu-1', {})
 
         assert verdict.refuse is False
@@ -225,13 +233,13 @@ class TestGovernanceSnapshot:
         monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', str(bad))
+        _outbox_for(str(bad), monkeypatch)
 
         gate = build_constitution_gate_from_env('agent-1')
-        gate._write_finding_fn = MagicMock()
         verdict = gate.evaluate('echo', 'tu-1', {})
 
         assert verdict.refuse is True
-        assert verdict.reason == 'constitution_state_unavailable'
+        assert verdict.reason == 'constitution_table_unavailable'
 
     def test_snapshot_carries_missing_execution_record_as_missing_evidence(
         self, tmp_path, monkeypatch,
@@ -278,7 +286,7 @@ class TestGovernanceSnapshotOrganisation:
             execution_id='exec-1', registry_id=None, agent_id='agent-1', org_id=org_id,
             load_state_fn=load_state_fn or self._org_aware_state,
             execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
-            directory=str(tmp_path),
+            directory=str(tmp_path), declared_tools=['echo'],
         )
 
     def _gate_from_snapshot(self, path, monkeypatch):
@@ -296,9 +304,8 @@ class TestGovernanceSnapshotOrganisation:
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
-        gate = build_constitution_gate_from_env('agent-1')
-        gate._write_finding_fn = MagicMock()
-        return gate
+        _outbox_for(path, monkeypatch)
+        return build_constitution_gate_from_env('agent-1')
 
     def test_org_id_is_passed_to_the_state_loader(self, tmp_path):
         seen = {}
@@ -423,7 +430,7 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
             execution_id='exec-1', registry_id=None, agent_id=agent_id,
             load_state_fn=lambda registry_id=None: self._deployment_state(),
             execution_lookup_fn=lambda _e: {'executionId': 'exec-1', 'status': 'running'},
-            directory=str(tmp_path),
+            directory=str(tmp_path), declared_tools=['echo'],
         )
 
     def _loaded(self, path):
@@ -492,8 +499,8 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
         path = self._snapshot(tmp_path)
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
+        _outbox_for(path, monkeypatch)
         gate = build_constitution_gate_from_env('agent-a')
-        gate._write_finding_fn = MagicMock()
         projected = gate.evaluate('echo', 'tu-1', {})
 
         full = self._deployment_state()
@@ -507,7 +514,8 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
         )
         expected = full_gate.evaluate('echo', 'tu-1', {})
 
-        assert (projected.refuse, projected.reason) == (expected.refuse, expected.reason)
+        # The child reads the decision only; the reason stays in the parent.
+        assert (projected.refuse, projected.decision) == (expected.refuse, expected.decision)
 
 
 def _policy_row(policy_id, agent, description, org='org-a'):
@@ -607,18 +615,22 @@ class TestSnapshotContentsArePinned:
     def test_file_holds_exactly_state_execution_org_and_the_policies(self, tmp_path):
         data, _ = self._prepare(tmp_path)
 
-        assert set(data) == {'state', 'execution', 'org_id', 'approval_policies'}
+        assert set(data) == {
+            'state', 'execution', 'org_id', 'approval_policies', 'constitution_table',
+        }
         assert data['org_id'] == self.ORG
 
     def test_unreadable_policies_leave_a_flag_and_no_rows(self, tmp_path):
         data, _ = self._prepare(tmp_path, policies=RuntimeError('boom'))
 
-        assert set(data) == {'state', 'execution', 'org_id', 'approval_policies_error'}
+        assert set(data) == {
+            'state', 'execution', 'org_id', 'approval_policies_error', 'constitution_table',
+        }
 
     def test_no_policy_table_leaves_no_policy_key(self, tmp_path):
         data, _ = self._prepare(tmp_path, policies=None)
 
-        assert set(data) == {'state', 'execution', 'org_id'}
+        assert set(data) == {'state', 'execution', 'org_id', 'constitution_table'}
 
     def test_policies_are_read_for_the_requesting_organisation_only(self, tmp_path):
         _, calls = self._prepare(tmp_path)

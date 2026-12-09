@@ -37,14 +37,18 @@ the subprocess exits the parent writes every line with its own role
 (``drain_findings_outbox``). Without the variable the gate writes directly and
 fails closed.
 
-Verdict table (CIT-664, shadow): before the spawn the parent also runs the same
-engine on the same inputs for every tool the agent may call and keeps the result
-in memory (``build_verdict_table``, stored with the snapshot's parent-side
-metadata, never in the file). When the parent drains the outbox it compares each
-constitution finding with that table and reports a difference as one
-``ConstitutionTableMismatch`` metric and one log line. The in-child decision
-still governs; the table enforces nothing and a failure to build it changes
-nothing.
+Verdict table (CIT-664): before the spawn the parent runs the same engine on
+the same inputs for every tool the agent may call (``build_verdict_table``). It
+keeps the full table in memory and writes a reduced form, the decision and the
+refuse bit per tool, into the snapshot file under ``constitution_table``; the
+digest covers it. The agent child decides each call from that table and does not
+run the engine. It appends one line per call (tool name, ``toolUseId``, finding
+id, time) to the outbox, and the parent writes the ledger row from its own table
+(``drain_findings_outbox``): decision, reason, scope and contract come from the
+parent, so a line the child forges cannot put a decision in the ledger. A
+missing, unreadable or tampered table, or a missing default, refuses under
+``strict`` and follows the mode otherwise. The file still carries the rule data
+(the state and the execution row); a later change removes it.
 
 Enforcement mirrors the supervisor: ``strict`` refuses any non-PERMIT
 decision, ``shadow``/``permissive`` log the would-block and proceed. A state
@@ -93,6 +97,16 @@ KNOWN_CHILD_SCOPES = frozenset({
 })
 
 FINDINGS_OUTBOX_ENV = 'CITADEL_GOVERNANCE_FINDINGS_OUTBOX'
+# The enforcement mode the parent loaded, for the failures the table cannot
+# answer (no table, a failed digest). Unset or unknown means ``strict``.
+CONSTITUTION_MODE_ENV = 'CITADEL_CONSTITUTION_MODE'  # read by name in build_constitution_gate_from_env
+# ``kind`` of the outbox line a table-enforcing child writes per tool call. The
+# line carries no decision; the parent looks the call up in its own table.
+CONSTITUTION_CALL_KIND = 'constitution_call'
+# Key of the reduced table in the snapshot file.
+SNAPSHOT_TABLE_KEY = 'constitution_table'
+REASON_TABLE_UNAVAILABLE = 'constitution_table_unavailable'
+_MAX_TOOL_NAME_CHARS = 1024
 SNAPSHOT_SHA256_ENV = 'CITADEL_GOVERNANCE_STATE_SHA256'
 
 # Upper bounds on what the parent will read back from a file the agent
@@ -242,11 +256,11 @@ def _refuses(
     return not (bypass or enforcement_mode in ('permissive', 'shadow'))
 
 
-# --- Parent-computed verdict table (CIT-664, shadow) -------------------------
+# --- Parent-computed verdict table (CIT-664) ---------------------------------
 
-# Only used to say which of two non-PERMIT decisions is stricter (when a
-# toolUseId-pinned entry makes the table take the stricter of two evaluations,
-# and to label the direction of a mismatch). The refuse bit comes first.
+# Only used to say which of two non-PERMIT decisions is stricter, when a
+# toolUseId-pinned entry makes the table take the stricter of two evaluations.
+# The refuse bit comes first.
 _DECISION_STRICTNESS = {
     ArbitrationDecision.PERMIT: 0,
     ArbitrationDecision.REQUIRE_APPROVAL: 1,
@@ -265,9 +279,7 @@ _MAX_PINNED_USE_IDS = 64
 _NON_CONSTITUTION_SCOPES = KNOWN_CHILD_SCOPES - {SCOPE_WORKER_TOOL_DISPATCH}
 
 _KNOWN_ENFORCEMENT_MODES = frozenset({'strict', 'shadow', 'permissive'})
-
-DIRECTION_TABLE_STRICTER = 'table_stricter'
-DIRECTION_CHILD_STRICTER = 'child_stricter'
+_TABLE_WIRE_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -275,12 +287,16 @@ class VerdictEntry:
     """What the constitution decides for one tool.
 
     ``refuse`` is what the hook would enforce (mode and bypass applied).
-    ``reason`` stays in the parent: the comparison never logs or emits it.
+    ``reason``, ``scope_evaluated`` and ``contract_evaluated`` stay in the
+    parent: they are the content of the ledger row the parent writes, and the
+    reduced form the child reads (``table_to_wire``) leaves them out.
     """
 
     decision: ArbitrationDecision
     refuse: bool
     reason: str
+    scope_evaluated: str | None = None
+    contract_evaluated: str | None = None
 
 
 @dataclass(frozen=True)
@@ -295,7 +311,7 @@ class ConstitutionVerdictTable:
 
     ``use_id_pinned`` is True when case law pins a ``toolUseId``. Such an entry
     is evaluated both ways and the stricter verdict is kept, so the table can be
-    stricter than the child for a call whose id is not the pinned one.
+    stricter than the engine would be for a call whose id is not the pinned one.
     """
 
     mode: str
@@ -404,6 +420,11 @@ def build_verdict_table(
                 decision=finding.decision,
                 refuse=_refuses(finding.decision, mode, bypass),
                 reason=finding.reason,
+                scope_evaluated=finding.scope_evaluated or SCOPE_WORKER_TOOL_DISPATCH,
+                contract_evaluated=(
+                    finding.contract_evaluated
+                    if isinstance(finding.contract_evaluated, str) else None
+                ),
             )
             if best is None or _is_stricter(entry, best):
                 best = entry
@@ -433,6 +454,77 @@ def build_verdict_table(
     )
 
 
+def table_to_wire(table: ConstitutionVerdictTable) -> dict:
+    """The reduced table the child reads: a decision and a refuse bit per tool.
+
+    Reasons, the unit or case-law ids they name, scopes and contracts stay in
+    the parent. Only plain values, so the file holds no class to unpickle.
+    """
+    def pair(entry: VerdictEntry) -> list:
+        return [entry.decision.value, bool(entry.refuse)]
+
+    return {
+        'version': _TABLE_WIRE_VERSION,
+        'mode': table.mode,
+        'declared_tools': (
+            None if table.declared_tools is None else sorted(table.declared_tools)
+        ),
+        'unconfirmed': bool(table.unconfirmed),
+        'entries': {name: pair(entry) for name, entry in table.entries.items()},
+        'defaults': {
+            'in_scope': pair(table.defaults[False]),
+            'expansion': pair(table.defaults[True]),
+        },
+    }
+
+
+def _entry_from_wire(value: Any) -> VerdictEntry:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError('verdict entry is not a [decision, refuse] pair')
+    decision, refuse = value
+    if not isinstance(refuse, bool):
+        raise ValueError('verdict entry refuse bit is not a bool')
+    try:
+        parsed = ArbitrationDecision(decision)
+    except ValueError as exc:
+        raise ValueError('verdict entry decision is unknown') from exc
+    return VerdictEntry(decision=parsed, refuse=refuse, reason='')
+
+
+def table_from_wire(data: Any) -> ConstitutionVerdictTable:
+    """Rebuild the table the child decides from. Raises ``ValueError`` when the
+    data is not exactly the reduced form (including a missing default)."""
+    if not isinstance(data, dict) or data.get('version') != _TABLE_WIRE_VERSION:
+        raise ValueError('constitution table is missing or has an unknown version')
+    entries = data.get('entries')
+    defaults = data.get('defaults')
+    declared = data.get('declared_tools')
+    mode = data.get('mode')
+    if not isinstance(entries, dict) or not isinstance(defaults, dict):
+        raise ValueError('constitution table has no entries or defaults')
+    if not all(isinstance(name, str) for name in entries):
+        raise ValueError('constitution table names a tool that is not a string')
+    if declared is not None and not (
+        isinstance(declared, list) and all(isinstance(d, str) for d in declared)
+    ):
+        raise ValueError('constitution table declared tools are malformed')
+    if not isinstance(data.get('unconfirmed'), bool) or not isinstance(mode, str):
+        raise ValueError('constitution table flags are malformed')
+    if 'in_scope' not in defaults or 'expansion' not in defaults:
+        raise ValueError('constitution table lacks a default')
+    return ConstitutionVerdictTable(
+        mode=mode,
+        bypass=False,
+        declared_tools=None if declared is None else frozenset(declared),
+        unconfirmed=data['unconfirmed'],
+        entries={name: _entry_from_wire(v) for name, v in entries.items()},
+        defaults={
+            False: _entry_from_wire(defaults['in_scope']),
+            True: _entry_from_wire(defaults['expansion']),
+        },
+    )
+
+
 def _parse_declared_tools(raw: str | None) -> frozenset[str] | None:
     """The child's reading of ``CITADEL_DECLARED_TOOLS`` (None means unset)."""
     if raw is None:
@@ -452,7 +544,7 @@ def _declared_scope_for_child(tools: Any) -> frozenset[str] | None:
     return _parse_declared_tools(','.join(declared_tool_identifiers(tools)))
 
 
-def _shadow_verdict_table(
+def _parent_verdict_table(
     *,
     state: Any,
     item: dict | None,
@@ -465,8 +557,8 @@ def _shadow_verdict_table(
 ) -> ConstitutionVerdictTable | None:
     """The verdict table for this dispatch, or None. Never raises.
 
-    The table is shadow evidence only: a failure here is logged and leaves the
-    in-child gate to decide exactly as before.
+    A failure here is logged and leaves the file without a table: the child
+    cannot decide, and refuses under ``strict`` (see ``ConstitutionGate``).
     """
     try:
         return build_verdict_table(
@@ -482,73 +574,12 @@ def _shadow_verdict_table(
             trace_id=(trace_id_fn or _default_trace_id)(),
             bypass=_governance_bypass(),
         )
-    except Exception:  # noqa: BLE001 — shadow must never block the dispatch
+    except Exception:  # noqa: BLE001 — no table means the child refuses under strict
         logger.error(
             'constitution verdict table unavailable for execution=%s; the '
-            'in-child gate decides alone', execution_id, exc_info=True,
+            'child refuses under strict', execution_id, exc_info=True,
         )
         return None
-
-
-def _emit_table_mismatch(direction: str, mode: str) -> None:
-    try:
-        from emf_metrics import (
-            GOVERNANCE_METRIC_NAMESPACE,
-            METRIC_CONSTITUTION_TABLE_MISMATCH,
-            emit_count,
-        )
-        emit_count(
-            METRIC_CONSTITUTION_TABLE_MISMATCH, 1,
-            dimensions={'Mode': mode, 'Direction': direction},
-            namespace=GOVERNANCE_METRIC_NAMESPACE,
-        )
-    except Exception:  # noqa: BLE001 — telemetry never alters the drain outcome
-        logger.warning('ConstitutionTableMismatch metric emit failed', exc_info=True)
-
-
-def compare_with_verdict_table(
-    table: ConstitutionVerdictTable, finding: GovernanceFinding,
-) -> bool:
-    """Compare one drained child finding with the parent's table (shadow).
-
-    Returns True when the child's constitution decision differs from the
-    table's. A difference emits one ``ConstitutionTableMismatch`` metric and
-    writes one log line with the tool name and the two decisions; neither
-    carries rule text, a reason or an argument. Findings from the child's other
-    gates, and findings that do not target a tool, are not compared. Never
-    raises and never changes the finding.
-    """
-    try:
-        if finding.scope_evaluated in _NON_CONSTITUTION_SCOPES:
-            return False
-        target = finding.target_agent
-        if not isinstance(target, str) or not target.startswith(TOOL_TARGET_PREFIX):
-            return False
-        tool_name = target[len(TOOL_TARGET_PREFIX):]
-        entry = table.entry_for(tool_name)
-        if finding.decision == entry.decision:
-            return False
-        child = VerdictEntry(
-            decision=finding.decision,
-            refuse=_refuses(finding.decision, table.mode, table.bypass),
-            reason='',
-        )
-        direction = (
-            DIRECTION_TABLE_STRICTER if _is_stricter(entry, child)
-            else DIRECTION_CHILD_STRICTER
-        )
-        mode = table.mode if table.mode in _KNOWN_ENFORCEMENT_MODES else 'unknown'
-        logger.warning(
-            'constitution verdict table mismatch tool=%r table=%s child=%s '
-            'direction=%s mode=%s use_id_pinned=%s',
-            tool_name[:200], entry.decision.value, finding.decision.value,
-            direction, mode, table.use_id_pinned,
-        )
-        _emit_table_mismatch(direction, mode)
-        return True
-    except Exception:  # noqa: BLE001 — shadow must never alter the drain
-        logger.warning('constitution verdict table comparison failed', exc_info=True)
-        return False
 
 
 def _default_load_policies(org_id: str | None) -> list | None:
@@ -609,10 +640,12 @@ def prepare_governance_snapshot(
 
     ``declared_tools`` (the agent's ``config['tools']``) and ``run_id`` are the
     two inputs of the child's gate that the snapshot does not carry. With them
-    the parent also computes the per-tool verdict table (CIT-664, shadow) and
-    keeps it in memory beside the file's digest (``snapshot_verdict_table``). The
-    table is not written to the file, and a failure to build it is logged and
-    changes nothing else.
+    the parent also computes the per-tool verdict table (CIT-664). The file
+    carries its reduced form (``table_to_wire``: decision and refuse bit per
+    tool) under ``constitution_table``, and the parent keeps the full table in
+    memory beside the file's digest (``snapshot_verdict_table``) to write the
+    ledger rows. A failure to build it is logged and leaves the key out: the
+    child then refuses under ``strict``.
 
     Returns the file path, or None when any read fails (logged). None leaves
     the subprocess to read live, which fails closed if it lacks access.
@@ -634,6 +667,11 @@ def prepare_governance_snapshot(
             'will read live', execution_id, exc_info=True,
         )
         return None
+    table = _parent_verdict_table(
+        state=state, item=item, agent_id=agent_id, execution_id=execution_id,
+        node_id=node_id, run_id=run_id, declared_tools=declared_tools,
+        trace_id_fn=trace_id_fn,
+    )
     fd, path = tempfile.mkstemp(
         prefix='citadel-governance-', suffix='.pkl', dir=directory,
     )
@@ -641,6 +679,8 @@ def prepare_governance_snapshot(
         snapshot: dict[str, Any] = {
             'state': state, 'execution': item, 'org_id': org_id or None,
         }
+        if table is not None:
+            snapshot[SNAPSHOT_TABLE_KEY] = table_to_wire(table)
         try:
             policies = (load_policies_fn or _default_load_policies)(org_id or None)
             if policies is not None:
@@ -665,11 +705,8 @@ def prepare_governance_snapshot(
     _SNAPSHOT_META[path] = _SnapshotMeta(
         sha256=hashlib.sha256(payload).hexdigest(),
         scope_ids=_authority_unit_ids(state),
-        verdict_table=_shadow_verdict_table(
-            state=state, item=item, agent_id=agent_id, execution_id=execution_id,
-            node_id=node_id, run_id=run_id, declared_tools=declared_tools,
-            trace_id_fn=trace_id_fn,
-        ),
+        verdict_table=table,
+        enforcement_mode=_known_mode(getattr(state, 'enforcement_mode', None)),
     )
     return path
 
@@ -748,6 +785,11 @@ class _SnapshotMeta:
     sha256: str
     scope_ids: frozenset
     verdict_table: ConstitutionVerdictTable | None = None
+    enforcement_mode: str | None = None
+
+
+def _known_mode(mode: Any) -> str | None:
+    return mode if isinstance(mode, str) and mode in _KNOWN_ENFORCEMENT_MODES else None
 
 
 # Parent-process only: path -> what the parent knew when it wrote the file.
@@ -781,6 +823,16 @@ def snapshot_verdict_table(path: str | None) -> ConstitutionVerdictTable | None:
     """The verdict table the parent computed for this snapshot (None if none)."""
     meta = _SNAPSHOT_META.get(path or '')
     return meta.verdict_table if meta else None
+
+
+def snapshot_enforcement_mode(path: str | None) -> str | None:
+    """The enforcement mode the parent loaded for this snapshot.
+
+    Handed to the child in the environment, so it can still follow the mode
+    when the file cannot be trusted. None when the mode is unknown.
+    """
+    meta = _SNAPSHOT_META.get(path or '')
+    return meta.enforcement_mode if meta else None
 
 
 def remove_governance_snapshot(path: str | None) -> None:
@@ -873,11 +925,15 @@ def _valid_uuid(value: Any) -> bool:
         return False
 
 
-def _stamped_finding(record: dict, identity: OutboxIdentity) -> GovernanceFinding:
+def _stamped_finding(
+    record: dict, identity: OutboxIdentity, *, reject_constitution: bool = False,
+) -> GovernanceFinding:
     """Build the ledger row from the parent's own context.
 
     Only decision-specific fields come from the child: scope, decision,
-    target, reason and the contract that was evaluated.
+    target, reason and the contract that was evaluated. With
+    ``reject_constitution`` a line at a constitution scope is refused: the
+    parent writes those from its verdict table.
     """
     if not isinstance(record, dict):
         raise OutboxRejected('line is not an object')
@@ -905,7 +961,31 @@ def _stamped_finding(record: dict, identity: OutboxIdentity) -> GovernanceFindin
     reason = record.get('reason')
     if not isinstance(target, str) or not isinstance(reason, str):
         raise OutboxRejected('target or reason missing')
-    contract = record.get('contract_evaluated')
+    if reject_constitution and scope not in _NON_CONSTITUTION_SCOPES:
+        raise OutboxRejected('constitution decisions are written by the parent')
+    return _identity_finding(
+        identity, record, decision=decision, target=target, reason=reason,
+        scope=scope, contract=record.get('contract_evaluated'),
+        requesting_agent=str(child_agent or 'unknown-agent'),
+    )
+
+
+def _identity_finding(
+    identity: OutboxIdentity,
+    record: dict,
+    *,
+    decision: ArbitrationDecision,
+    target: str,
+    reason: str,
+    scope: str,
+    contract: Any,
+    requesting_agent: str = 'unknown-agent',
+) -> GovernanceFinding:
+    """The ledger row for one outbox line, stamped from the parent's identity.
+
+    Time and finding id come from the line (a recent time and a valid UUID are
+    kept; anything else is replaced). Everything else is the parent's.
+    """
     now = time.time()
     ts = record.get('timestamp')
     if isinstance(ts, bool) or not isinstance(ts, (int, float)) or abs(now - float(ts)) > _RECENT_SECONDS:
@@ -914,7 +994,7 @@ def _stamped_finding(record: dict, identity: OutboxIdentity) -> GovernanceFindin
     return GovernanceFinding(
         workflow_id=identity.workflow_id,
         decision=decision,
-        requesting_agent=identity.agent_id or str(child_agent or 'unknown-agent'),
+        requesting_agent=identity.agent_id or requesting_agent,
         target_agent=target,
         reason=reason,
         finding_id=finding_id if _valid_uuid(finding_id) else str(uuid.uuid4()),
@@ -927,6 +1007,40 @@ def _stamped_finding(record: dict, identity: OutboxIdentity) -> GovernanceFindin
         run_id=identity.run_id or None,
         eval_run_id=identity.eval_run_id,
         org_id=identity.org_id or None,
+    )
+
+
+def _table_finding(
+    record: dict,
+    identity: OutboxIdentity,
+    table: ConstitutionVerdictTable | None,
+) -> GovernanceFinding:
+    """The ledger row for a child's ``constitution_call`` line, from the parent's table.
+
+    Decision, reason, scope and contract come from the table. The line supplies
+    the tool name, the time and the finding id, and says only whether the child
+    could not use its table; a decision field in it is ignored.
+    """
+    tool_name = record.get('toolName')
+    if not isinstance(tool_name, str) or len(tool_name) > _MAX_TOOL_NAME_CHARS:
+        raise OutboxRejected('tool name missing or too long')
+    ts = record.get('timestamp')
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        raise OutboxRejected('timestamp missing')
+    if record.get('failure') is True:
+        return _identity_finding(
+            identity, record, decision=ArbitrationDecision.DENY,
+            target=f'{TOOL_TARGET_PREFIX}{tool_name}', reason=REASON_TABLE_UNAVAILABLE,
+            scope=SCOPE_WORKER_TOOL_DISPATCH, contract=None,
+        )
+    if table is None:
+        raise OutboxRejected('no verdict table to decide the call from')
+    entry = table.entry_for(tool_name)
+    return _identity_finding(
+        identity, record, decision=entry.decision,
+        target=f'{TOOL_TARGET_PREFIX}{tool_name}', reason=entry.reason,
+        scope=entry.scope_evaluated or SCOPE_WORKER_TOOL_DISPATCH,
+        contract=entry.contract_evaluated,
     )
 
 
@@ -960,9 +1074,12 @@ def drain_findings_outbox(
     and counted (``GovernanceOutboxRejected``), and scopes outside the known
     set are refused.
 
-    With ``verdict_table`` (CIT-664, shadow) each constitution finding that
-    passed those checks is also compared with the parent's table; a difference
-    is reported by ``compare_with_verdict_table`` and changes nothing here.
+    With ``verdict_table`` (CIT-664) the constitution findings are the
+    parent's: a ``constitution_call`` line names a tool and the row is written
+    from the table, and a line of the child's own that claims a constitution
+    scope is rejected, so the child cannot put a decision of its own in the
+    ledger. A ``constitution_call`` line that says the child could not use its
+    table is written as a DENY row, with or without a table.
     """
     result = OutboxDrainResult()
     if not path:
@@ -990,8 +1107,14 @@ def drain_findings_outbox(
             continue
         try:
             record = json.loads(line)
-            if identity is not None:
-                finding = _stamped_finding(record, identity)
+            if isinstance(record, dict) and record.get('kind') == CONSTITUTION_CALL_KIND:
+                if identity is None:
+                    raise OutboxRejected('constitution call line without an identity')
+                finding = _table_finding(record, identity, verdict_table)
+            elif identity is not None:
+                finding = _stamped_finding(
+                    record, identity, reject_constitution=verdict_table is not None,
+                )
             else:
                 if (
                     expected_workflow_id is not None
@@ -1010,8 +1133,6 @@ def drain_findings_outbox(
             result.failed += 1
             result.permit_failures.append('<unreadable>')
             continue
-        if verdict_table is not None:
-            compare_with_verdict_table(verdict_table, finding)
         try:
             writer(finding)
             result.written += 1
@@ -1055,7 +1176,12 @@ def drain_findings_outbox(
 def _append_to_outbox(path: str, finding: GovernanceFinding) -> None:
     """Append one finding (the item ``write_finding`` would store) as a JSON line."""
     from governance.ledger import _serialize_finding
-    data = (json.dumps(_serialize_finding(finding), default=str) + '\n').encode('utf-8')
+    _append_line_to_outbox(path, _serialize_finding(finding))
+
+
+def _append_line_to_outbox(path: str, record: dict) -> None:
+    """Append one record as a single JSON line (one ``O_APPEND`` write loop)."""
+    data = (json.dumps(record, default=str) + '\n').encode('utf-8')
     fd = os.open(path, os.O_WRONLY | os.O_APPEND)
     try:
         view = memoryview(data)
@@ -1165,6 +1291,8 @@ class ConstitutionGate:
         findings_outbox: str | None = None,
         execution_lookup_fn: Callable[[str], dict | None] | None = None,
         trace_id_fn: Callable[[], str | None] | None = None,
+        load_table_fn: Callable[[], ConstitutionVerdictTable] | None = None,
+        fallback_mode: str | None = None,
     ):
         self._agent_id = agent_id or 'unknown-agent'
         self._workflow_id = workflow_id or execution_id or 'unknown-workflow'
@@ -1193,6 +1321,13 @@ class ConstitutionGate:
         # Per-process cache of the execution record (success only).
         self._execution_item: dict | None = None
         self._execution_cached = False
+        # With ``load_table_fn`` (the worker child, CIT-664) the gate decides
+        # from the parent's verdict table and does not run the engine.
+        # ``fallback_mode`` is the mode the parent handed over for the calls
+        # the table cannot answer; unknown means strict.
+        self._load_table_fn = load_table_fn
+        self._fallback_mode = fallback_mode or ''
+        self._table: ConstitutionVerdictTable | None = None
 
     # -- evidence ---------------------------------------------------------
 
@@ -1233,9 +1368,79 @@ class ConstitutionGate:
             audit_write_failed=write_failed,
         )
 
+    def _verdict_table(self) -> ConstitutionVerdictTable | None:
+        """The parent's table, loaded once (a failure is not cached), or None."""
+        if self._table is not None:
+            return self._table
+        try:
+            self._table = self._load_table_fn()
+        except Exception:  # noqa: BLE001 — an untrusted table is no table
+            logger.error(
+                'constitution verdict table unusable; deciding by mode', exc_info=True,
+            )
+            return None
+        return self._table
+
+    def _evaluate_from_table(
+        self, tool_name: str, tool_use_id: str,
+    ) -> ConstitutionVerdict:
+        """Decide from the parent's table; queue a line the parent writes the row from."""
+        table = self._verdict_table()
+        finding_id = str(uuid.uuid4())
+        if table is None:
+            decision = ArbitrationDecision.DENY
+            refuse = _refuses(decision, self._fallback_mode, _governance_bypass())
+            reason = REASON_TABLE_UNAVAILABLE
+        else:
+            entry = table.entry_for(tool_name)
+            decision, refuse = entry.decision, entry.refuse
+            # The parent's reason names units, layers and cases; the child gets
+            # the decision only.
+            reason = f'constitution_{decision.value}'
+        try:
+            if not self._findings_outbox:
+                raise LedgerWriteError('no findings outbox for a table decision')
+            try:
+                _append_line_to_outbox(self._findings_outbox, {
+                    'kind': CONSTITUTION_CALL_KIND,
+                    'findingId': finding_id,
+                    'toolName': tool_name,
+                    'toolUseId': tool_use_id,
+                    'timestamp': time.time(),
+                    'failure': table is None,
+                })
+            except Exception as exc:  # noqa: BLE001 — queueing failed
+                raise LedgerWriteError(f'findings outbox write failed: {exc}') from exc
+        except LedgerWriteError as exc:
+            logger.error(
+                'constitution call line NOT queued (fail-closed) finding_id=%s '
+                'tool=%s: %s', finding_id, tool_name, exc,
+            )
+            try:
+                _record_write_refusal(exc)
+            except Exception:  # noqa: BLE001 — sink problems must not unblock
+                logger.error('failed to record write refusal', exc_info=True)
+            return ConstitutionVerdict(
+                refuse=True, decision=decision,
+                reason='constitution_finding_write_failed',
+                finding_id=finding_id, audit_write_failed=True,
+            )
+        would_block = decision != ArbitrationDecision.PERMIT and not refuse
+        if would_block:
+            logger.warning(
+                'constitution would block tool=%s decision=%s finding_id=%s '
+                'reason=%s; proceeding', tool_name, decision, finding_id, reason,
+            )
+        return ConstitutionVerdict(
+            refuse=refuse, decision=decision, reason=reason,
+            finding_id=finding_id, would_block=would_block,
+        )
+
     def evaluate(
         self, tool_name: str, tool_use_id: str, tool_input: Any,
     ) -> ConstitutionVerdict:
+        if self._load_table_fn is not None:
+            return self._evaluate_from_table(tool_name, tool_use_id)
         try:
             from governance.engine import GovernanceEngine
             state = self._load_state_fn(registry_id=self._registry_id)
@@ -1353,6 +1558,7 @@ def build_constitution_gate_from_env(agent_id: str) -> ConstitutionGate | None:
         return None
     load_state_fn = None
     execution_lookup_fn = None
+    load_table_fn = None
     snapshot_path = os.environ.get('CITADEL_GOVERNANCE_STATE_FILE')
     if snapshot_path:
         snapshot_digest = os.environ.get(SNAPSHOT_SHA256_ENV)
@@ -1362,9 +1568,14 @@ def build_constitution_gate_from_env(agent_id: str) -> ConstitutionGate | None:
 
         def execution_lookup_fn(_eid, _p=snapshot_path, _d=snapshot_digest):  # noqa: F811
             return _load_snapshot(_p, _d).get('execution')
+
+        def load_table_fn(_p=snapshot_path, _d=snapshot_digest):  # noqa: F811
+            return table_from_wire(_load_snapshot(_p, _d).get(SNAPSHOT_TABLE_KEY))
     return ConstitutionGate(
         load_state_fn=load_state_fn,
         execution_lookup_fn=execution_lookup_fn,
+        load_table_fn=load_table_fn,
+        fallback_mode=os.environ.get('CITADEL_CONSTITUTION_MODE') or None,
         agent_id=agent_id,
         workflow_id=os.environ.get('CITADEL_WORKFLOW_ID', execution_id),
         execution_id=execution_id,

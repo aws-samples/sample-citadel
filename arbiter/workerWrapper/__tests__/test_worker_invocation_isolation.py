@@ -387,13 +387,15 @@ class TestSnapshotDigest:
         monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', '0' * 64)
+        outbox = path + '.outbox.jsonl'
+        open(outbox, 'w').close()
+        monkeypatch.setenv('CITADEL_GOVERNANCE_FINDINGS_OUTBOX', outbox)
 
         gate = build_constitution_gate_from_env('agent-1')
-        gate._write_finding_fn = MagicMock()
         verdict = gate.evaluate('echo', 'tu-1', {})
 
         assert verdict.refuse is True
-        assert verdict.reason == 'constitution_state_unavailable'
+        assert verdict.reason == 'constitution_table_unavailable'
 
     def test_digest_is_passed_to_the_child_environment(self):
         env = build_subprocess_env(
