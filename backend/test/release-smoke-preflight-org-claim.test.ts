@@ -98,6 +98,7 @@ describe("release-path smoke preflight: the token must carry an organisation (CI
         AuthenticationResult: {
           IdToken: fakeJwt({
             "custom:organization": "SMOKE-RELEASE-FIXTURE-ORG",
+            "cognito:groups": ["architect", "project_manager"],
           }),
           ExpiresIn: 3600,
         },

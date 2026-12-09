@@ -16,9 +16,9 @@ explains what it does and why it is safe to run repeatedly.
 
 | File | Purpose |
 |---|---|
-| `fixtures.ts` | Sentinel constants + idempotent arrange (Project, APPROVED registry record found by name or created, whose registry-assigned recordId is the agentTargetId, APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
+| `fixtures.ts` | Sentinel constants + idempotent arrange (Project, registry record found by name or created, whose registry-assigned recordId is the agentTargetId and which must be APPROVED before the cut (RUNBOOK.md, step 1d), APPROVED exec spec, throwaway FROZEN eval suite + case, COMPLETED eval run) + post-arrange invariant assertions. |
 | `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
-| `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim. Never provisions anything itself. |
+| `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim or whose groups do not cover the roles the steps need (`project_manager` and `architect`, or `admin`). Never provisions anything itself. |
 | `appsync-client.ts` | Minimal `fetch`-based AppSync GraphQL client (no new SDK dependency). |
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
 | `assert_dispatch_resolves.py` | Read-only: calls `resolve_release` and asserts `RESOLVED` with the matching `releaseId`. Needs `--release-id` and `--agent-target-id`, both printed by `run-smoke.ts`. |
@@ -44,6 +44,21 @@ fixture user with `role: "architect"` and that organisation (RUNBOOK.md, step
 first AppSync call fails with `Organisation could not be determined for this
 account`, and `env.ts` stops the run earlier than that: `cognitoAuth` refuses
 an ID token that has no `custom:organization` claim.
+
+The `architect` group is not enough. `arrange()` calls `createProject`, which
+needs `project:create`, held only by `project_manager` and `admin`; the spec,
+eval and release steps need `architect` or `admin` (`spec:approve`,
+`eval:author`, `eval:approve`, `release:cut`, `release:promote`). The user
+therefore needs both groups: after `assignUserRole`, an admin adds
+`project_manager` with `admin-add-user-to-group` (RUNBOOK.md, step 1b has the
+permission table and the command). `cognitoAuth` checks the token's groups
+against that table and stops with `Missing role: <group>` before any AppSync
+call.
+
+One step is not a role: the fixture agent's registry record must be `APPROVED`
+for `cutAgentRelease`. A registry deployed without `registryAutoApproval=true`
+leaves it `PENDING_APPROVAL` until an admin approves it, and the harness never
+does (RUNBOOK.md, step 1d).
 
 The stacks are `citadel-<stack>-<env>`. The three tables the harness touches
 (`citadel-eval-runs-<env>`, `citadel-environment-release-pointers-<env>`,
