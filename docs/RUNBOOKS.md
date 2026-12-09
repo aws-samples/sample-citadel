@@ -68,6 +68,7 @@ Procedures
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
+- [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
 
 ## Shared Lambda error triage
 
@@ -1315,3 +1316,30 @@ Exit codes: 0 nothing left to do; 1 a failure (re-run, and read the `ERROR` line
 **What it does not do.** It never changes a row that has a `ttl`, and it does not skip open rows: a legacy open row has no `createdAt`, so the watchdog could never fail it, and a new row gets the same 7 days whether it is open, complete or parked. DynamoDB deletes a row some time after its `ttl` passes, so a row is not removed at the moment the ttl is set or reached.
 
 **Escalation.** A non-zero `failed` after a re-run goes to the platform on-call engineer. Record the environment, the counts and the first error line.
+
+<a id="failed-stack-delete"></a>
+## Stack in ROLLBACK_COMPLETE or DELETE_FAILED
+
+This is a procedure, not an alarm. `./deploy.sh` stops with `<stack> is in ROLLBACK_COMPLETE (or DELETE_FAILED) and must be deleted before it can be deployed again` and exits non-zero. It has not deleted anything and has not started `cdk deploy` for that stack (CIT-707). A deploy that carries `--allow-deletions` still stops here; the two flags are separate ([DEPLOYMENT.md, Failed stacks](DEPLOYMENT.md#failed-stacks)).
+
+**Why.** CloudFormation cannot update a stack whose first create rolled back (`ROLLBACK_COMPLETE`) or whose delete failed (`DELETE_FAILED`), so the stack must be deleted first. The delete is destructive and is not in `cdk diff`, so the script asks for its own flag.
+
+**Steps.**
+
+1. Read the resource list `deploy.sh` printed (logical id, type, status, physical id). Anything not `DELETE_COMPLETE` is still there. To list it again:
+
+   ```bash
+   aws cloudformation list-stack-resources --stack-name <stack> --region <region> \
+     --query "StackResourceSummaries[?ResourceStatus!='DELETE_COMPLETE'].[LogicalResourceId,ResourceType,ResourceStatus,PhysicalResourceId]" --output table
+   ```
+
+   The edge stack lives in `us-east-1`; every other stack is in the deploy region.
+
+2. Find why the stack failed: `aws cloudformation describe-stack-events --stack-name <stack> --region <region>` and look for the first `CREATE_FAILED` or `DELETE_FAILED` event. Fix the cause in code or configuration first, or the next create fails the same way.
+3. Decide about each remaining resource that has a fixed name (an S3 bucket, a log group, a DynamoDB table, a role). A new create with the same name fails while the old one exists. Empty and delete it by hand if its data is disposable. If it holds data you need, stop and escalate to the stack owner.
+4. Re-run the same command with the flag added, for example `./deploy.sh --all --allow-deletions --allow-failed-stack-delete --expect-ref <sha>`. The script deletes the stack, waits for `stack-delete-complete`, then deploys it fresh.
+5. If the script reports `delete-stack failed` or `did not finish deleting (stack-delete-complete failed)`, the stack is now `DELETE_FAILED`. Read the `DELETE_FAILED` event for the blocking resource, remove that resource or retain it (`aws cloudformation delete-stack --stack-name <stack> --retain-resources <logical-id>`, only for a resource you accept to leave behind), then run step 4 again.
+
+**What this does not do.** It does not touch stacks in any other state, and it does not delete a stack that is healthy; a normal stack deletion remains the `cdk diff` deletion gate and `--allow-deletions`.
+
+Escalation: a `DELETE_FAILED` stack that holds a datastore, a bucket with data or a KMS key goes to the stack owner before anything is retained or removed.

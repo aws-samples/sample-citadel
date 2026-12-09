@@ -243,6 +243,7 @@ The Gateway ID is automatically imported from the Services Stack and passed to t
 | `--no-verify` | Skip post-deploy health checks and the post-deploy smoke (the manifest records `smoke: skipped`) |
 | `--expect-ref <ref>` | Abort unless HEAD resolves to `<ref>` (branch name, full or short sha). See Deploy Safety Gates. |
 | `--allow-deletions` | Proceed even if `cdk diff` shows resource DELETIONS (default: refuse). Does not lift the mode parameter gate below. |
+| `--allow-failed-stack-delete` | Delete a stack that is in `ROLLBACK_COMPLETE` or `DELETE_FAILED` so it can be deployed again (default: refuse). `--allow-deletions` does not lift this refusal. See [Failed stacks](#failed-stacks). |
 | `--allow-replacements` | Proceed even if `cdk diff` shows hard resource REPLACEMENTS (default: refuse; Lambda layer and version replacements are not gated). |
 | `--allow-unsnapshotted-mode-parameters` | Proceed although the diff deletes a governance or authz mode parameter whose value `deploy.sh` could not read beforehand (default: refuse). See [Mode parameter snapshot](#7-mode-parameter-snapshot). |
 | `--allow-unbounded-roles` | Deploy the gateway and arbiter stacks although a minted role lacks its permissions boundary (default: refuse). See [Permissions boundary preflight](#8-permissions-boundary-preflight). |
@@ -331,6 +332,36 @@ first token is the CDK removal marker `[-]`) and **REFUSES**, naming each
 resource (e.g. `this deploy will DELETE citadel-smoke-idempotency-dev`), unless
 you pass `--allow-deletions`. It **fails closed**: if the diff is empty or
 `cdk diff` failed, it refuses rather than assume there are no deletions.
+
+<a id="failed-stacks"></a>
+#### Failed stacks
+
+CloudFormation cannot update a stack in `ROLLBACK_COMPLETE` (the first create
+failed and rolled back) or `DELETE_FAILED`, so the stack has to be deleted
+before it can be deployed again. That delete is not a line in `cdk diff`, so
+the deletion gate does not see it, and `--allow-deletions` does not cover it.
+`deploy.sh` deletes such a stack only when you pass `--allow-failed-stack-delete`.
+
+Without the flag, `deploy_stack` prints the stack's resources that are not yet
+`DELETE_COMPLETE` (logical id, type, status, physical id), names the stack and
+its status, and returns failure. In an `--all` run the stacks that depend on it
+are skipped and the run exits non-zero; in `--backend-only`, `--frontend-only`
+and single-stack runs the script exits at once. Nothing is deleted and
+`cdk deploy` does not start for that stack.
+
+With the flag, `deploy.sh` prints the same resource list, runs `delete-stack`,
+and waits for `stack-delete-complete`. If `delete-stack` or the wait fails (for
+example a retained fixed-name resource blocks the delete), the deploy fails for
+that stack; it no longer carries on to a doomed `cdk deploy`. The same rule
+applies to the clean-up between the two deploy attempts: a stack left in
+`ROLLBACK_COMPLETE` by a failed first attempt is not deleted and retried unless
+the flag is given. `REVIEW_IN_PROGRESS` stacks (an unexecuted change set, no
+resources) are still reset without the flag.
+
+Read the printed resources before you pass the flag. Resources a failed create
+left behind with a fixed name (an S3 bucket, a log group, a table) will block
+the next create. See the runbook
+[Stack in ROLLBACK_COMPLETE or DELETE_FAILED](RUNBOOKS.md#failed-stack-delete).
 
 ### 4. Provenance record (`deployment-manifest.json`)
 
