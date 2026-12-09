@@ -20,11 +20,8 @@ import { AuthenticationMethod, type ConnectorAdapter } from "../adapters/base";
 import { PolicyManager, type ScopedCredentials } from "../utils/policy-manager";
 import type { RoleTagInput } from "../utils/policy-manager";
 import { getDataStoreOperations } from "../utils/operations-registry";
-import {
-  extractOrgFromEvent,
-  isAdminFromEvent,
-  assertRowOrg,
-} from "../utils/auth-event";
+import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   ConflictError,
@@ -42,6 +39,11 @@ import { computeTrustPath } from "../utils/trust-path";
 import { rejectClientExternalId } from "../utils/external-id";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
+import {
+  MAX_JSON_STRING_UNWRAP_DEPTH,
+  MAX_REDACT_DEPTH,
+  redactJsonEncodedString,
+} from "../utils/redact-json-string";
 import { redactSecrets } from "../utils/secret-patterns";
 import { redactPII } from "../utils/redact-pii";
 import { parseProvisioningTags } from "../utils/tag-policy";
@@ -224,32 +226,54 @@ interface AppSyncEvent extends Omit<
 
 // --- Secret-field utilities ---
 
+export { MAX_JSON_STRING_UNWRAP_DEPTH, MAX_REDACT_DEPTH };
+
+const REDACTED_MARKER = "[REDACTED]";
+
+/**
+ * SECRET_FIELD_KEYS lower-cased, plus "credentials". Key matching ignores
+ * case, so `Password`, `APIKEY` and `Credentials` are redacted too.
+ */
+const REDACT_KEYS_LOWER: ReadonlySet<string> = new Set([
+  ...[...SECRET_FIELD_KEYS].map((k) => k.toLowerCase()),
+  "credentials",
+]);
+
 /**
  * Deep-redact any key that appears in SECRET_FIELD_KEYS (or is exactly
  * "credentials") anywhere in a nested payload, including JSON-encoded
- * string values. Used for sanitising log output.
+ * string values. Used for sanitising log output. Never throws: input nested
+ * deeper than MAX_REDACT_DEPTH, or any value that raises while being walked,
+ * is replaced with the redaction marker.
  */
 export function deepRedactSecrets(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj === "string") {
-    try {
-      const parsed: unknown = JSON.parse(obj);
-      if (typeof parsed === "object" && parsed !== null) {
-        return JSON.stringify(deepRedactSecrets(parsed));
-      }
-    } catch {
-      /* not JSON — return as-is */
-    }
-    return obj;
+  try {
+    return redactAtDepth(obj, 0);
+  } catch {
+    // Fail closed: e.g. a throwing getter or proxy in the event.
+    return REDACTED_MARKER;
   }
-  if (Array.isArray(obj)) return obj.map(deepRedactSecrets);
+}
+
+function redactAtDepth(obj: unknown, depth: number): unknown {
+  if (obj === null || obj === undefined) return obj;
+  if (depth > MAX_REDACT_DEPTH) {
+    return typeof obj === "object" || typeof obj === "string"
+      ? REDACTED_MARKER
+      : obj;
+  }
+  if (typeof obj === "string") {
+    return (
+      redactJsonEncodedString(obj, depth, redactAtDepth, REDACTED_MARKER) ?? obj
+    );
+  }
+  if (Array.isArray(obj)) return obj.map((v) => redactAtDepth(v, depth + 1));
   if (typeof obj === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      const redactedValue =
-        SECRET_FIELD_KEYS.has(key) || key === "credentials"
-          ? "[REDACTED]"
-          : deepRedactSecrets(value);
+      const redactedValue = REDACT_KEYS_LOWER.has(key.toLowerCase())
+        ? REDACTED_MARKER
+        : redactAtDepth(value, depth + 1);
       Object.defineProperty(result, key, {
         value: redactedValue,
         enumerable: true,
@@ -1330,7 +1354,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
   // Org scoping (finding ca76d041): reconcile BEFORE the optimistic-lock
   // check or any write — a cross-org caller must never learn version info
   // via a ConflictError side channel either.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   // Optimistic locking
   if (existing.version !== input.version) {
@@ -1472,7 +1496,7 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
   // worst-case operation (it deprovisions infrastructure, force-deletes the
   // secret, and deletes the citadel-ds IAM role), so the gate must run before
   // any of that, not just before the final DynamoDB delete.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =
@@ -1613,7 +1637,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
 
     // Org scoping (finding ca76d041): reconcile BEFORE assuming any scoped
     // role, retrieving credentials, or calling adapter.connect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1786,7 +1810,7 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
     const existing = await getDataStore(dataStoreId);
 
     // Org scoping (finding ca76d041): reconcile BEFORE adapter.disconnect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1862,7 +1886,7 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE retrieving credentials
   // from Secrets Manager or calling adapter.testConnection.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =

@@ -33,12 +33,12 @@ Not done on purpose: the two `@aws_cognito_user_pools(cognito_groups: ["admin"])
 
 Counted with a TypeScript AST walk over `backend/src` (production files, no tests, no comments or imports) on `origin/main` before this change: **90 call sites**. Every one is classified:
 
-| Group | Meaning | Count |
-| --- | --- | --- |
-| (a) | Confined in this slice | 8 |
-| (b) | Platform-only gates (or uses that do not decide access), correct as they are | 44 |
-| (c) | Cross-organisation bypasses, left unchanged for CIT-567 slice 3 | 38 |
-| Total | | 90 |
+| Group | Meaning                                                                      | Count |
+| ----- | ---------------------------------------------------------------------------- | ----- |
+| (a)   | Confined in this slice                                                       | 8     |
+| (b)   | Platform-only gates (or uses that do not decide access), correct as they are | 44    |
+| (c)   | Cross-organisation bypasses, left unchanged for CIT-567 slice 3              | 38    |
+| Total |                                                                              | 90    |
 
 After this change the same walk finds 87 call sites: the five replaced gates in group (a) are gone, and two internal sites are new (`requireUserAdminScope` resolving the platform branch, and `assertCallerMayAdministerOrg` letting a platform admin pass). The sites in (b) and (c) are not changed by this PR. The `roles.includes("admin")` copies (`requireAdmin` in `organization-resolver.ts`, `eval-sampling-config-resolver.ts` and others) and `hasPermission`'s admin bypass are platform-only gates by the same rule and are not part of the count.
 
@@ -46,112 +46,112 @@ After this change the same walk finds 87 call sites: the five replaced gates in 
 
 The five mutations replaced their `isAdminFromEvent` gate with `requireUserAdminScope`; the three reads already confine a non-platform caller to its own organisation and now carry org-admin tests.
 
-| File | Function |
-| --- | --- |
-| `backend/src/lambda/user-management-resolver.ts` | `listUsers` |
-| `backend/src/lambda/user-management-resolver.ts` | `getUser` |
-| `backend/src/lambda/user-management-resolver.ts` | `assignUserRole` |
-| `backend/src/lambda/user-management-resolver.ts` | `removeUserRole` |
-| `backend/src/lambda/user-management-resolver.ts` | `listOrganizations` |
+| File                                             | Function                 |
+| ------------------------------------------------ | ------------------------ |
+| `backend/src/lambda/user-management-resolver.ts` | `listUsers`              |
+| `backend/src/lambda/user-management-resolver.ts` | `getUser`                |
+| `backend/src/lambda/user-management-resolver.ts` | `assignUserRole`         |
+| `backend/src/lambda/user-management-resolver.ts` | `removeUserRole`         |
+| `backend/src/lambda/user-management-resolver.ts` | `listOrganizations`      |
 | `backend/src/lambda/user-management-resolver.ts` | `adminResetUserPassword` |
-| `backend/src/lambda/user-management-resolver.ts` | `adminCreateUser` |
-| `backend/src/lambda/user-management-resolver.ts` | `adminResendInvitation` |
+| `backend/src/lambda/user-management-resolver.ts` | `adminCreateUser`        |
+| `backend/src/lambda/user-management-resolver.ts` | `adminResendInvitation`  |
 
 ### (b) Platform-only gates, correct as is (44)
 
 Admin (or admin and architect) role gates with no organisation dimension: governance platform views and mutations, agent-import role gates, platform model catalog, platform health, approval-policy table, approve and reject of tools and apps, plus audit-label and own-organisation uses that do not decide access (`deleteAgentConfigRegistry` and `deleteApp` actor labels, the `tool-run-resolver` effective organisation, which is the caller's own on both branches).
 
-| File | Function |
-| --- | --- |
-| `backend/src/lambda/agent-config-resolver.ts` | `deleteAgentConfigRegistry` |
-| `backend/src/lambda/agent-config-resolver.ts` | `listPendingApprovalsHandler` |
-| `backend/src/lambda/agent-import-resolver.ts` | `requireDiscoveryRole` |
-| `backend/src/lambda/agent-import-resolver.ts` | `approveAdminPlatformTestTarget` |
-| `backend/src/lambda/agent-import-resolver.ts` | `requireAdminForPlatformIdentity` |
-| `backend/src/lambda/agent-import-resolver.ts` | `importAgent` |
-| `backend/src/lambda/agent-import-resolver.ts` | `importAgent` |
-| `backend/src/lambda/agent-import-resolver.ts` | `attestAgentImport` |
-| `backend/src/lambda/agent-import-resolver.ts` | `probeImportReachability` |
-| `backend/src/lambda/agent-import-resolver.ts` | `loadImportForGatewayOp` |
-| `backend/src/lambda/agent-import-resolver.ts` | `testImportedAgent` |
-| `backend/src/lambda/agent-import-resolver.ts` | `probeAgentCandidate` |
-| `backend/src/lambda/agent-import-resolver.ts` | `proposeAgentManifestTier3` |
-| `backend/src/lambda/agent-import-resolver.ts` | `acceptProposedManifestTier3` |
-| `backend/src/lambda/approval-policy-resolver.ts` | `assertCanRead` |
-| `backend/src/lambda/approval-policy-resolver.ts` | `assertCanWrite` |
-| `backend/src/lambda/execution-resolver.ts` | `assertAdminOrArchitect` |
-| `backend/src/lambda/fabricator-request-resolver.ts` | `requireArchitectOrAdmin` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getReconcilerStatus` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getRolloutReadiness` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getMismatchHeatmap` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getEscalationMetricSeries` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `setGovernanceMode` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `markReadinessCheckVerified` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listAuthorityUnits` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listCompositionContracts` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getRevokeImpact` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listConstitutionalLayers` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getConstitutionalRuleStats` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listCaseLaw` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `assertAdmin` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listAuthorityGraphSnapshots` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getAuthorityGraphSnapshot` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getD4RetrospectiveReport` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `getTrustPath` |
-| `backend/src/lambda/model-config-resolver.ts` | `updateModelConfig` |
-| `backend/src/lambda/model-config-resolver.ts` | `setModelCatalogEntryStatus` |
-| `backend/src/lambda/model-config-resolver.ts` | `syncModelCatalog` |
-| `backend/src/lambda/platform-health-resolver.ts` | `handler` |
-| `backend/src/lambda/registry-agent-record-resolver.ts` | `preflight` |
-| `backend/src/lambda/registry-agent-record-resolver.ts` | `deleteApp` |
-| `backend/src/lambda/task-runner-resolver.ts` | `requireArchitectOrAdmin` |
-| `backend/src/lambda/tool-config-resolver.ts` | `updateToolConfigRegistry` |
-| `backend/src/lambda/tool-run-resolver.ts` | `handler` |
+| File                                                   | Function                          |
+| ------------------------------------------------------ | --------------------------------- |
+| `backend/src/lambda/agent-config-resolver.ts`          | `deleteAgentConfigRegistry`       |
+| `backend/src/lambda/agent-config-resolver.ts`          | `listPendingApprovalsHandler`     |
+| `backend/src/lambda/agent-import-resolver.ts`          | `requireDiscoveryRole`            |
+| `backend/src/lambda/agent-import-resolver.ts`          | `approveAdminPlatformTestTarget`  |
+| `backend/src/lambda/agent-import-resolver.ts`          | `requireAdminForPlatformIdentity` |
+| `backend/src/lambda/agent-import-resolver.ts`          | `importAgent`                     |
+| `backend/src/lambda/agent-import-resolver.ts`          | `importAgent`                     |
+| `backend/src/lambda/agent-import-resolver.ts`          | `attestAgentImport`               |
+| `backend/src/lambda/agent-import-resolver.ts`          | `probeImportReachability`         |
+| `backend/src/lambda/agent-import-resolver.ts`          | `loadImportForGatewayOp`          |
+| `backend/src/lambda/agent-import-resolver.ts`          | `testImportedAgent`               |
+| `backend/src/lambda/agent-import-resolver.ts`          | `probeAgentCandidate`             |
+| `backend/src/lambda/agent-import-resolver.ts`          | `proposeAgentManifestTier3`       |
+| `backend/src/lambda/agent-import-resolver.ts`          | `acceptProposedManifestTier3`     |
+| `backend/src/lambda/approval-policy-resolver.ts`       | `assertCanRead`                   |
+| `backend/src/lambda/approval-policy-resolver.ts`       | `assertCanWrite`                  |
+| `backend/src/lambda/execution-resolver.ts`             | `assertAdminOrArchitect`          |
+| `backend/src/lambda/fabricator-request-resolver.ts`    | `requireArchitectOrAdmin`         |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getReconcilerStatus`             |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getRolloutReadiness`             |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getMismatchHeatmap`              |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getEscalationMetricSeries`       |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `setGovernanceMode`               |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `markReadinessCheckVerified`      |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `listAuthorityUnits`              |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `listCompositionContracts`        |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getRevokeImpact`                 |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `listConstitutionalLayers`        |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getConstitutionalRuleStats`      |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `listCaseLaw`                     |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `assertAdmin`                     |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `listAuthorityGraphSnapshots`     |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getAuthorityGraphSnapshot`       |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getD4RetrospectiveReport`        |
+| `backend/src/lambda/governance-ui-resolver.ts`         | `getTrustPath`                    |
+| `backend/src/lambda/model-config-resolver.ts`          | `updateModelConfig`               |
+| `backend/src/lambda/model-config-resolver.ts`          | `setModelCatalogEntryStatus`      |
+| `backend/src/lambda/model-config-resolver.ts`          | `syncModelCatalog`                |
+| `backend/src/lambda/platform-health-resolver.ts`       | `handler`                         |
+| `backend/src/lambda/registry-agent-record-resolver.ts` | `preflight`                       |
+| `backend/src/lambda/registry-agent-record-resolver.ts` | `deleteApp`                       |
+| `backend/src/lambda/task-runner-resolver.ts`           | `requireArchitectOrAdmin`         |
+| `backend/src/lambda/tool-config-resolver.ts`           | `updateToolConfigRegistry`        |
+| `backend/src/lambda/tool-run-resolver.ts`              | `handler`                         |
 
 ### (c) Cross-organisation bypasses left for CIT-567 slice 3 (38)
 
 The admin skips an organisation comparison, filter or role check. Each needs its own decision in slice 3: confine to the caller's organisation, or keep as a documented platform capability.
 
-| File | Function |
-| --- | --- |
-| `backend/src/lambda/agent-code-resolver.ts` | `assertAgentCodeAccess` |
-| `backend/src/lambda/agent-config-resolver.ts` | `getAgentConfigRegistry` |
-| `backend/src/lambda/agent-config-resolver.ts` | `listAgentConfigsRegistry` |
-| `backend/src/lambda/agent-config-resolver.ts` | `assertMayChangeAgent` |
-| `backend/src/lambda/agent-config-resolver.ts` | `publishAgentManifestRegistry` |
-| `backend/src/lambda/agent-config-resolver.ts` | `searchAgentConfigsRegistry` |
-| `backend/src/lambda/agent-resolver.ts` | `getAgentStatus` |
-| `backend/src/lambda/agent-resolver.ts` | `updateAgentStatus` |
-| `backend/src/lambda/backend-subscription-authorizer.ts` | `authorizeWorkflowProgress` |
-| `backend/src/lambda/backend-subscription-authorizer.ts` | `authorizeAppStatusChange` |
-| `backend/src/lambda/chatter-subscription-authorizer.ts` | `handler` |
-| `backend/src/lambda/datastore-resolver.ts` | `requireEffectiveOrgId` |
-| `backend/src/lambda/eval-comparison-resolver.ts` | `getEvalComparisonHydrated` |
-| `backend/src/lambda/execution-resolver.ts` | `listAwaitingApprovals` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `listGovernanceFindings` |
-| `backend/src/lambda/governance-ui-resolver.ts` | `callerCanSeeRow` |
-| `backend/src/lambda/integration-resolver.ts` | `requireEffectiveOrgId` |
-| `backend/src/lambda/integration-resolver.ts` | `createIntegration` |
-| `backend/src/lambda/organization-resolver.ts` | `getTagPolicy` |
-| `backend/src/lambda/project-resolver.ts` | `getProject` |
-| `backend/src/lambda/project-resolver.ts` | `listProjects` |
-| `backend/src/lambda/registry-agent-record-resolver.ts` | `getApp` |
-| `backend/src/lambda/registry-agent-record-resolver.ts` | `listApps` |
-| `backend/src/lambda/registry-agent-record-resolver.ts` | `callerMeetsManifestRole` |
-| `backend/src/lambda/tool-config-resolver.ts` | `listToolConfigsRegistry` |
-| `backend/src/lambda/tool-config-resolver.ts` | `getToolConfigRegistry` |
-| `backend/src/lambda/tool-config-resolver.ts` | `searchToolConfigs` |
-| `backend/src/lambda/tool-config-resolver.ts` | `listToolConfigs` |
-| `backend/src/lambda/workflow-resolver.ts` | `listWorkflows` |
-| `backend/src/lambda/workflow-resolver.ts` | `listBlueprints` |
-| `backend/src/lambda/workflow-resolver.ts` | `importBlueprint` |
-| `backend/src/utils/auth-event.ts` | `assertRowOrg` |
-| `backend/src/utils/auth-event.ts` | `resolveScopedOrgFromEvent` |
-| `backend/src/utils/auth-event.ts` | `canCallerSeeRow` |
-| `backend/src/utils/project-access.ts` | `assertProjectAccess` |
-| `backend/src/utils/project-org-access.ts` | `assertProjectOrgAccess` |
-| `backend/src/utils/record-visibility.ts` | `viewerFromEvent` |
-| `backend/src/utils/write-gate.ts` | `evaluateWorkflow` |
+| File                                                    | Function                                            |
+| ------------------------------------------------------- | --------------------------------------------------- |
+| `backend/src/lambda/agent-code-resolver.ts`             | `assertAgentCodeAccess`                             |
+| `backend/src/lambda/agent-config-resolver.ts`           | `getAgentConfigRegistry`                            |
+| `backend/src/lambda/agent-config-resolver.ts`           | `listAgentConfigsRegistry`                          |
+| `backend/src/lambda/agent-config-resolver.ts`           | `assertMayChangeAgent`                              |
+| `backend/src/lambda/agent-config-resolver.ts`           | `publishAgentManifestRegistry`                      |
+| `backend/src/lambda/agent-config-resolver.ts`           | `searchAgentConfigsRegistry`                        |
+| `backend/src/lambda/agent-resolver.ts`                  | `getAgentStatus`                                    |
+| `backend/src/lambda/agent-resolver.ts`                  | `updateAgentStatus`                                 |
+| `backend/src/lambda/backend-subscription-authorizer.ts` | `authorizeWorkflowProgress`                         |
+| `backend/src/lambda/backend-subscription-authorizer.ts` | `authorizeAppStatusChange`                          |
+| `backend/src/lambda/chatter-subscription-authorizer.ts` | `handler`                                           |
+| `backend/src/lambda/datastore-resolver.ts`              | `requireEffectiveOrgId`                             |
+| `backend/src/lambda/eval-comparison-resolver.ts`        | `getEvalComparisonHydrated`                         |
+| `backend/src/lambda/execution-resolver.ts`              | `listAwaitingApprovals`                             |
+| `backend/src/lambda/governance-ui-resolver.ts`          | `listGovernanceFindings`                            |
+| `backend/src/lambda/governance-ui-resolver.ts`          | `callerCanSeeRow`                                   |
+| `backend/src/lambda/integration-resolver.ts`            | `requireEffectiveOrgId`                             |
+| `backend/src/lambda/integration-resolver.ts`            | `createIntegration`                                 |
+| `backend/src/lambda/organization-resolver.ts`           | `getTagPolicy`                                      |
+| `backend/src/lambda/project-resolver.ts`                | `getProject`                                        |
+| `backend/src/lambda/project-resolver.ts`                | `listProjects`                                      |
+| `backend/src/lambda/registry-agent-record-resolver.ts`  | `getApp`                                            |
+| `backend/src/lambda/registry-agent-record-resolver.ts`  | `listApps`                                          |
+| `backend/src/lambda/registry-agent-record-resolver.ts`  | `callerMeetsManifestRole`                           |
+| `backend/src/lambda/tool-config-resolver.ts`            | `listToolConfigsRegistry`                           |
+| `backend/src/lambda/tool-config-resolver.ts`            | `getToolConfigRegistry`                             |
+| `backend/src/lambda/tool-config-resolver.ts`            | `searchToolConfigs`                                 |
+| `backend/src/lambda/tool-config-resolver.ts`            | `listToolConfigs`                                   |
+| `backend/src/lambda/workflow-resolver.ts`               | `listWorkflows`                                     |
+| `backend/src/lambda/workflow-resolver.ts`               | `listBlueprints`                                    |
+| `backend/src/lambda/workflow-resolver.ts`               | `importBlueprint`                                   |
+| `backend/src/utils/row-org-access.ts`                   | `assertRowOrg` (moved from `auth-event.ts` in PR 4) |
+| `backend/src/utils/auth-event.ts`                       | `resolveScopedOrgFromEvent`                         |
+| `backend/src/utils/auth-event.ts`                       | `canCallerSeeRow`                                   |
+| `backend/src/utils/project-access.ts`                   | `assertProjectAccess`                               |
+| `backend/src/utils/project-org-access.ts`               | `assertProjectOrgAccess`                            |
+| `backend/src/utils/record-visibility.ts`                | `viewerFromEvent`                                   |
+| `backend/src/utils/write-gate.ts`                       | `evaluateWorkflow`                                  |
 
 ## Addendum 2026-12-07 (CIT-657): the count, the owner's decision and the PR sequence
 
@@ -168,18 +168,17 @@ Group (a) now has 5 sites and group (b) has 43. `handleRawTraceId` (`trace-query
 
 **Decision (owner, 2026-12-07): Option 3, "read across, write home".** The platform admin keeps cross-organisation reads (oversight, approval review, incident triage), which are to be audited. Its writes are to be confined to its own organisation. Option 1 (an ordinary member of its organisation on all 47 sites) stays reachable site by site. The cross-organisation reads that remain are the permanent residual of RR-08.
 
-**Classification.** `backend/test/fixtures/platform-admin-sites.json` classifies every call site by file, enclosing function and marker (not by line): group, access (read, write, or read+write for a shared gate) and decision (`keep`; `keep-and-audit` for a cross-organisation read; `confine-pr4`, `confine-pr5` or `confine-pr6` for the PR that confines the write path). `backend/test/platform-admin-sites.guard.test.ts` fails, naming file and function, when a call site exists that the fixture does not list, when the fixture lists one that no longer exists, or when a function's number of calls differs. It also fails on an aliased import of either marker and on a reference that is not a call, because the scan could not count those.
+**Classification.** `backend/test/fixtures/platform-admin-sites.json` classifies every call site by file, enclosing function and marker (not by line): group, access (read, write, or read+write for a shared gate) and decision (`keep`; `keep-and-audit` for a cross-organisation read; `confined` for a write path confined in PR 4; `confine-pr5` or `confine-pr6` for the PR that will confine it). `backend/test/platform-admin-sites.guard.test.ts` fails, naming file and function, when a call site exists that the fixture does not list, when the fixture lists one that no longer exists, or when a function's number of calls differs. It also fails on an aliased import of either marker and on a reference that is not a call, because the scan could not count those.
 
-**PR sequence** (CIT-657, one PR each). PR 1 is the change that adds this addendum. PRs 2 to 6 are planned and not yet built:
+**PR sequence** (CIT-657, one PR each). PR 1 is the change that adds this addendum. PRs 2 and 3 are merged, PR 4 is built, and PRs 5 and 6 are planned:
 
-| PR | Content |
-| --- | --- |
-| 1 | The guard and fixture above, and the counts in this ADR, RR-08 and TENANCY. No resolver changes. |
-| 2 | An audit helper wired into all 47 sites (metric and log line per cross-organisation use), a write alarm, and `assertProjectOrgAccess` reading the project to learn its organisation. |
-| 3 | A membership row for the seeded admin, and the UI shows other organisations' rows read-only. |
-| 4 | `assertRowOrg(row, event, access)` with a required access argument, and its callers; write callers are confined. Closes sites 1, 4, 5 and the target-app check of 31. |
-| 5 | The same split for `assertProjectAccess` and `assertProjectOrgAccess`. |
-| 6 | The resolver-local writes: `updateAgentStatus`, `createIntegration`, the write operations of app access (`callerMeetsManifestRole`), `evaluateWorkflow`, `assertAppOwner`, the `activateProjectAgents` case, and the four agent-import sites. RR-08's residual is rewritten then. |
+| PR  | Content                                                                                                                                                                                                                                                                                                                                                     |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The guard and fixture above, and the counts in this ADR, RR-08 and TENANCY. No resolver changes.                                                                                                                                                                                                                                                            |
+| 2   | An audit helper wired into all 47 sites (metric and log line per cross-organisation use), a write alarm, and `assertProjectOrgAccess` reading the project to learn its organisation.                                                                                                                                                                        |
+| 3   | A membership row for the seeded admin, and the UI shows other organisations' rows read-only.                                                                                                                                                                                                                                                                |
+| 4   | `assertRowOrg(row, event, access)` with a required access argument, and its callers; write callers are confined, staged under the role-gate mode (strict refuses, shadow and permissive count a would-block, an unreadable mode reads strict). The function moved to `utils/row-org-access.ts`. Closes sites 1, 4, 5 and the target-app check of 31. Built. |
+| 5   | The same split for `assertProjectAccess` and `assertProjectOrgAccess`.                                                                                                                                                                                                                                                                                      |
+| 6   | The resolver-local writes: `updateAgentStatus`, `createIntegration`, the write operations of app access (`callerMeetsManifestRole`), `evaluateWorkflow`, `assertAppOwner`, the `activateProjectAgents` case, and the four agent-import sites. RR-08's residual is rewritten then.                                                                           |
 
 RR-08 keeps its status and its review date (2027-02-28) until PR 6.
-

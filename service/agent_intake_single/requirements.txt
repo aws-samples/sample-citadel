@@ -1,6 +1,6 @@
 bedrock-agentcore==1.30.0
 strands-agents[otel]==1.69.0
-fastapi==0.165.1
+fastapi==0.165.2
 boto3==1.44.19
 python-dotenv==1.2.4
 requests==2.34.2

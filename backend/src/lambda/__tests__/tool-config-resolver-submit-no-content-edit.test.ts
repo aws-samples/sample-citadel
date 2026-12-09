@@ -128,8 +128,11 @@ jest.mock("../../services/registry-service", () => ({
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("test-org-a"),
   isAdminFromEvent: jest.fn().mockReturnValue(true),
-  assertRowOrg: jest.fn().mockResolvedValue(undefined),
   canCallerSeeRow: jest.fn().mockResolvedValue(true),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
+  assertRowOrg: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock("../../utils/appsync", () => ({

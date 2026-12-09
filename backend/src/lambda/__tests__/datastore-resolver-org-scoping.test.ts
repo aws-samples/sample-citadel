@@ -24,6 +24,9 @@ const mockDynamoSend = jest.fn();
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn(),
   isAdminFromEvent: jest.fn(),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
   assertRowOrg: jest.fn(),
 }));
 jest.mock("@aws-sdk/client-dynamodb", () => ({

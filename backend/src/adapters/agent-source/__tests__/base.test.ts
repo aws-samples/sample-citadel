@@ -12,11 +12,9 @@ import {
   type AgentCandidate,
   type AgentCapabilityDescriptor,
   type HealthCheckResult,
-  type VendedCredentials,
   type InvokeRequest,
   type InvokeResponse,
   type AgentInvocationProtocol,
-  type AgentInvocationBlock,
 } from "../base";
 
 /**
@@ -74,12 +72,6 @@ class FakeAdapter implements AgentSourceAdapter {
 
   async healthCheck(_ref: AgentCandidate | string): Promise<HealthCheckResult> {
     return { reachable: true };
-  }
-
-  async vendCredentials(
-    _invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return { roleArn: "arn:aws:iam::123456789012:role/fake" };
   }
 
   async invoke(
@@ -150,16 +142,6 @@ describe("AgentSourceAdapterRegistry (US-IMP-002)", () => {
     expect(descriptor.invocation.protocol).toBe("AGENTCORE_RUNTIME");
 
     expect(await resolved.healthCheck("ref")).toEqual({ reachable: true });
-    const vendInvocation: AgentInvocationBlock = {
-      protocol: "AGENTCORE_RUNTIME",
-      target: "fake-target",
-      auth: { mode: "NONE" },
-      mode: "sync",
-    };
-    expect((await resolved.vendCredentials(vendInvocation)).roleArn).toContain(
-      "role/fake",
-    );
-
     const response = await resolved.invoke({ prompt: "hi" }, descriptor);
     expect(response.output).toBe("echo:hi");
   });

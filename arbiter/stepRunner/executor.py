@@ -443,6 +443,34 @@ def _resolve_agent_created_at(agent_id: str) -> str | None:
     return created_at if _is_usable_created_at(created_at) else None
 
 
+def _resolve_agent_org_id(agent_id: str) -> str | None:
+    """``orgId`` of the agent's canonical row, for the seed-scope fallback of
+    ``resolve_release``.
+
+    A thin name-keyed pointer row (the seeded agents, for example) carries only
+    ``_canonicalRecordId``, so the canonical row under that record id is read
+    and its ``orgId`` is the answer, never the pointer row's own. Returns None
+    when no row, no non-empty string ``orgId`` or a failed read is all there
+    is; the caller then reads only the dispatching organisation's pointer, so
+    an unreadable row can never widen the lookup.
+    """
+    if not agent_id:
+        return None
+    try:
+        row = _read_agent_row(agent_id)
+        if row is not None:
+            canonical_id = row.get('_canonicalRecordId')
+            if isinstance(canonical_id, str) and canonical_id and canonical_id != agent_id:
+                row = _read_agent_row(canonical_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable row never widens the lookup
+        _logger.warning(
+            'agent orgId read failed for target_agent=%s: %s', agent_id, type(exc).__name__,
+        )
+        return None
+    org_id = (row or {}).get('orgId')
+    return org_id if isinstance(org_id, str) and org_id else None
+
+
 def _emit_release_dispatch_metric(
     *, mode: str, outcome: str, would_block: bool, workflow_id: str = '',
 ) -> None:
@@ -609,6 +637,10 @@ def _check_release_gate(
         # equivalent of the supervisor's orchestrationId; server-minted,
         # never client-supplied). Interim key — no conversationId threading.
         stickiness_key=execution_id or '',
+        # The orgId of the agent's own canonical row. The resolver falls back
+        # to the all-organisations pointer only when it is the sentinel (the
+        # seeded system agents) and the organisation has no pointer.
+        agent_org_id=_resolve_agent_org_id(agent_id),
     )
 
     if release_result.status == ReleaseResolutionStatus.RESOLVED:

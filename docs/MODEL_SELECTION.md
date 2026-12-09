@@ -393,6 +393,14 @@ seed file is the single sanctioned place a concrete model id appears.
 - **Least privilege.** The Supervisor (`arbiter-stack.ts`) and the intake
   runtime (`services-stack.ts`) receive **read-only** grants on both tables; only
   the resolver and the sync Lambda write.
+- **IAM scope of model invoke.** The roles that call a model (the Supervisor,
+  Fabricator, worker and eval judge in `arbiter-stack.ts`, and the intake runtime
+  in `services-stack.ts`) hold `bedrock:InvokeModel` and
+  `InvokeModelWithResponseStream` only on `anthropic.claude-*` and `amazon.*`
+  foundation models (any region, because a cross-region inference profile routes
+  to the model in other regions) and on this account's inference profiles. None
+  holds `Resource: *` (CIT-689). A model of another vendor that is `enabled` in
+  the catalog is refused by IAM until its prefix is added to those statements.
 - **Only `enabled` models are selectable.** The UI populates dropdowns from
   `enabled` entries and the resolver rejects non-`enabled` candidates; the
   `discovered` status is applied by the sync and is not offered in the UI status

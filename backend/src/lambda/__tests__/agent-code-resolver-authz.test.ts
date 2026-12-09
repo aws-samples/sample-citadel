@@ -41,6 +41,14 @@ import {
 } from "@aws-sdk/client-agent-registry-control";
 import { mockClient } from "aws-sdk-client-mock";
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 const dynamoMock = mockClient(DynamoDBDocumentClient);
 const s3Mock = mockClient(S3Client);
 const registryMock = mockClient(AgentRegistryControlClient);
@@ -96,6 +104,7 @@ describe("agent-code-resolver — authorization (finding 1a9181a4)", () => {
     process.env.AGENT_BUCKET_NAME = "test-bucket";
     process.env.AGENT_CONFIG_TABLE = "test-agent-config";
     process.env.REGISTRY_ID = "test-registry-id";
+    mockRoleGateMode.mockResolvedValue("shadow");
   });
 
   afterEach(() => {
@@ -211,7 +220,7 @@ describe("agent-code-resolver — authorization (finding 1a9181a4)", () => {
       expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
     });
 
-    test("updateAgentCode: admin succeeds regardless of org", async () => {
+    test("updateAgentCode: an admin of another org succeeds while the role gate is shadow", async () => {
       mockRegistryRecord("agent-1", ORG_A);
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "agent-1", config: { filename: "agent-1.py" } },
@@ -228,6 +237,84 @@ describe("agent-code-resolver — authorization (finding 1a9181a4)", () => {
 
       expect(result.agentId).toBe("agent-1");
       expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+    });
+  });
+
+  describe("platform-admin write confinement (CIT-657 PR 4)", () => {
+    const adminNoOrg = {
+      sub: "admin-2",
+      "cognito:groups": ["admin"],
+    };
+
+    test("updateAgentCode: strict refuses an admin of another org before any S3 or DynamoDB access", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockRegistryRecord("agent-1", ORG_A);
+
+      await expect(
+        handler(
+          makeEvent(
+            "updateAgentCode",
+            { input: { agentId: "agent-1", code: "print('x')" } },
+            adminCaller,
+          ),
+        ),
+      ).rejects.toThrow("Access denied");
+
+      expectZeroDataAccess();
+      expect(
+        registryMock.commandCalls(UpdateRegistryRecordCommand),
+      ).toHaveLength(0);
+    });
+
+    test("updateAgentCode: strict refuses an admin with no organisation claim", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockRegistryRecord("agent-1", ORG_A);
+
+      await expect(
+        handler(
+          makeEvent(
+            "updateAgentCode",
+            { input: { agentId: "agent-1", code: "print('x')" } },
+            adminNoOrg,
+          ),
+        ),
+      ).rejects.toThrow("Access denied");
+
+      expectZeroDataAccess();
+    });
+
+    test("updateAgentCode: strict passes an admin writing its own organisation's agent", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockRegistryRecord("agent-1", ORG_B);
+      dynamoMock.on(GetCommand).resolves({
+        Item: { agentId: "agent-1", config: { filename: "agent-1.py" } },
+      });
+      s3Mock.on(PutObjectCommand).resolves({ VersionId: "v4" });
+
+      await handler(
+        makeEvent(
+          "updateAgentCode",
+          { input: { agentId: "agent-1", code: "print('own')" } },
+          adminCaller,
+        ),
+      );
+
+      expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(1);
+    });
+
+    test("getAgentCode: strict still lets an admin of another org read", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockRegistryRecord("agent-1", ORG_A);
+      dynamoMock.on(GetCommand).resolves({
+        Item: { agentId: "agent-1", config: { filename: "agent-1.py" } },
+      });
+      s3Mock.on(GetObjectCommand).resolves({
+        Body: { transformToString: async () => "print('hi')" },
+      } as never);
+
+      await expect(
+        handler(makeEvent("getAgentCode", { agentId: "agent-1" }, adminCaller)),
+      ).resolves.toBeDefined();
     });
   });
 

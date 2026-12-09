@@ -61,6 +61,18 @@ export function assertEnvComplete(): void {
   }
 }
 
+function decodeIdTokenClaims(idToken: string): Record<string, unknown> {
+  try {
+    return JSON.parse(
+      Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8"),
+    );
+  } catch {
+    throw new Error(
+      "Cognito returned a value that is not a decodable ID token; cannot check its claims.",
+    );
+  }
+}
+
 /**
  * Preflight: fails before any AppSync call when the ID token has no
  * `custom:organization` claim. The pre-token-generation trigger mints that
@@ -71,16 +83,7 @@ export function assertEnvComplete(): void {
  * and the backend verifies it again. The message never echoes the token.
  */
 export function assertTokenHasOrganisation(idToken: string): void {
-  let claims: Record<string, unknown>;
-  try {
-    claims = JSON.parse(
-      Buffer.from(idToken.split(".")[1] ?? "", "base64url").toString("utf8"),
-    );
-  } catch {
-    throw new Error(
-      "Cognito returned a value that is not a decodable ID token; cannot check its organisation claim.",
-    );
-  }
+  const claims = decodeIdTokenClaims(idToken);
   const org = claims?.["custom:organization"];
   if (typeof org !== "string" || org.length === 0) {
     throw new Error(
@@ -88,10 +91,116 @@ export function assertTokenHasOrganisation(idToken: string): void {
         'call would fail with "Organisation could not be determined". The claim ' +
         "comes from a membership row (UserOrgMembership), not from the custom:organization " +
         "attribute: have an admin run assignUserRole for the fixture user (this " +
-        "also adds the architect group), then run again. See RUNBOOK.md " +
+        "also adds the architect group; step 1b also adds project_manager), then " +
+        "run again. See RUNBOOK.md " +
         '("One-time operator setup", step 1).',
     );
   }
+}
+
+/**
+ * What the harness's AppSync calls demand of the token's groups. The backend
+ * checks `hasPermission` against `cognito:groups` only, and the admin group
+ * holds every permission. `roles` lists the groups that hold `permission`, the
+ * first non-admin one being the one to name when it is missing. The test in
+ * backend/test/release-smoke-preflight-roles.test.ts compares this table with
+ * the real `hasPermission`, so it cannot drift from backend/src/utils/auth.ts.
+ */
+export const FIXTURE_ROLE_REQUIREMENTS: ReadonlyArray<{
+  readonly permission: string;
+  readonly roles: readonly string[];
+  readonly operations: readonly string[];
+}> = [
+  {
+    permission: "project:create",
+    roles: ["project_manager", "admin"],
+    operations: ["createProject"],
+  },
+  {
+    permission: "spec:approve",
+    roles: ["architect", "admin"],
+    operations: [
+      "createExecutionSpecification",
+      "approveExecutionSpecification",
+    ],
+  },
+  {
+    permission: "eval:author",
+    roles: ["architect", "admin"],
+    operations: ["createEvalSuite", "addEvalCase"],
+  },
+  {
+    permission: "eval:approve",
+    roles: ["architect", "admin"],
+    operations: ["freezeEvalSuite"],
+  },
+  {
+    permission: "release:cut",
+    roles: ["architect", "admin"],
+    operations: ["cutAgentRelease"],
+  },
+  {
+    permission: "release:promote",
+    roles: ["architect", "admin"],
+    operations: ["promoteEnvironmentReleasePointer"],
+  },
+];
+
+/** Reads `cognito:groups` the way backend/src/utils/auth-event.ts readGroups
+ * does: a JS array, or a comma-separated string; anything else is no groups.
+ * `custom:role` is not read, because the backend does not read it either. */
+function readGroupsClaim(claims: Record<string, unknown>): string[] {
+  const groups = claims?.["cognito:groups"];
+  if (Array.isArray(groups)) {
+    return groups.filter((g): g is string => typeof g === "string");
+  }
+  if (typeof groups === "string") {
+    return groups
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+  }
+  return [];
+}
+
+/**
+ * Preflight: fails before any AppSync call when the token's groups do not
+ * cover every permission the harness needs (FIXTURE_ROLE_REQUIREMENTS). No
+ * single non-admin group does: project:create is held by project_manager, the
+ * rest by architect. A user in architect alone signed in, passed the
+ * organisation check, and then failed at createProject (2026-12-09 dev run).
+ * The message names each missing role and what needs it, and never echoes the
+ * token.
+ */
+export function assertTokenRolesCoverFixture(idToken: string): void {
+  const groups = readGroupsClaim(decodeIdTokenClaims(idToken));
+  if (groups.includes("admin")) return;
+
+  const uncovered = FIXTURE_ROLE_REQUIREMENTS.filter(
+    (req) => !req.roles.some((role) => groups.includes(role)),
+  );
+  if (uncovered.length === 0) return;
+
+  const missingRoles = Array.from(
+    new Set(uncovered.map((req) => req.roles[0])),
+  );
+  const needs = uncovered
+    .map(
+      (req) =>
+        `${req.permission} (${req.operations.join(", ")}; held by ` +
+        `${req.roles.join(" or ")})`,
+    )
+    .join("; ");
+  throw new Error(
+    `The fixture user's ID token is in group(s) [${groups.join(", ") || "none"}], ` +
+      `which do not cover what the harness calls. Missing role: ` +
+      `${missingRoles.join(", ")}. Not covered: ${needs}. No single group covers ` +
+      `every step, so the user needs architect and project_manager together ` +
+      `(the admin group alone also covers all of them). assignUserRole keeps ` +
+      `one group per user, so an admin adds the second group by hand after ` +
+      `it, with admin-add-user-to-group. See RUNBOOK.md ("One-time operator ` +
+      `setup", step 1b) for the permission table and the commands.`,
+  );
 }
 
 let cachedToken: { token: string; expiresAt: number } | null = null;
@@ -111,10 +220,8 @@ export async function cognitoAuth(): Promise<string> {
 
   assertEnvComplete();
 
-  const {
-    CognitoIdentityProviderClient,
-    InitiateAuthCommand,
-  } = require("@aws-sdk/client-cognito-identity-provider") as typeof import("@aws-sdk/client-cognito-identity-provider");
+  const { CognitoIdentityProviderClient, InitiateAuthCommand } =
+    require("@aws-sdk/client-cognito-identity-provider") as typeof import("@aws-sdk/client-cognito-identity-provider");
 
   const client = new CognitoIdentityProviderClient({
     region: readRequiredEnv("AWS_REGION"),
@@ -137,8 +244,9 @@ export async function cognitoAuth(): Promise<string> {
       `Cognito authentication failed for the dedicated fixture user ` +
         `(SMOKE_FIXTURE_USERNAME). This harness never creates that user — ` +
         `see RUNBOOK.md ("One-time operator setup") to create ` +
-        `the user, then have an admin add it to the architect group and give ` +
-        `it a membership row in SMOKE-RELEASE-FIXTURE-ORG (assignUserRole). ` +
+        `the user, then have an admin give it a membership row in ` +
+        `SMOKE-RELEASE-FIXTURE-ORG and the architect and project_manager ` +
+        `groups (RUNBOOK.md step 1b). ` +
         `Underlying error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
@@ -153,6 +261,7 @@ export async function cognitoAuth(): Promise<string> {
   }
 
   assertTokenHasOrganisation(idToken);
+  assertTokenRolesCoverFixture(idToken);
 
   const expiresInSec = response.AuthenticationResult?.ExpiresIn ?? 3600;
   cachedToken = {

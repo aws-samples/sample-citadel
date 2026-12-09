@@ -54,6 +54,7 @@ import {
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
 import { releaseGateParameterName } from "./release-gate-mode";
+import { SEED_SCOPE_ORG_ID } from "../src/utils/seed-scope";
 import { describeAlarm } from "./runbook-links";
 import { orchestrationTableName } from "./orchestration-table-name";
 import {
@@ -2109,11 +2110,57 @@ export class ArbiterStack extends cdk.Stack {
           // SMOKE_FIXTURES_ENABLED check (arbiter/seedConfig/index.py) skips
           // the whole block.
           ...(isNonProdSmokeEnv && { SMOKE_FIXTURES_ENABLED: "true" }),
+          // CIT-744: the seeder writes a seed release and the pointer of this
+          // environment for each seeded system agent, so a strict release gate
+          // can dispatch them (arbiter/seedConfig/seed_release.py). Both
+          // tables and the switch travel together; without the release tables
+          // the seeder skips the step.
+          ...(props.agentReleasesTable &&
+            props.environmentReleasePointersTable && {
+              AGENT_RELEASES_TABLE: props.agentReleasesTable.tableName,
+              ENVIRONMENT_RELEASE_POINTERS_TABLE:
+                props.environmentReleasePointersTable.tableName,
+              RELEASE_DISPATCH_ENVIRONMENT: props.environment.toUpperCase(),
+            }),
         },
       },
     );
 
     props.agentConfigTable.grantWriteData(seedAgentConfigLambda);
+    // CIT-744: the seeder's grants on the two release tables, the narrowest
+    // that the seed step needs (arbiter/seedConfig/seed_release.py).
+    //  * Releases are keyed by releaseId (a content hash), so no key
+    //    condition can tie a row to the all-organisations scope. PutItem
+    //    only: a release is create-only (the code's attribute_not_exists
+    //    condition), so the seeder is never granted UpdateItem or DeleteItem.
+    //  * Pointers are keyed by orgId. GetItem (read the current pointer, to
+    //    skip an unchanged one and to take its version) and PutItem
+    //    (create it, or move it under the version lock), both limited by
+    //    dynamodb:LeadingKeys to the all-organisations partition: the seeder
+    //    can neither read nor write another organisation's pointer.
+    // The pointer history table gets no grant. Nobody else writes the scope
+    // either: the TypeScript stores refuse it (src/utils/seed-scope.ts).
+    if (props.agentReleasesTable && props.environmentReleasePointersTable) {
+      seedAgentConfigLambda.addToRolePolicy(
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [props.agentReleasesTable.tableArn],
+        }),
+      );
+      seedAgentConfigLambda.addToRolePolicy(
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+          resources: [props.environmentReleasePointersTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:LeadingKeys": [SEED_SCOPE_ORG_ID],
+            },
+          },
+        }),
+      );
+    }
     // The seed rewrites each canonical row whole. When the registry gives no
     // createdAt it first reads the one the row holds, so a re-seed never
     // erases it (CIT-742, `_existing_created_at` in arbiter/seedConfig/

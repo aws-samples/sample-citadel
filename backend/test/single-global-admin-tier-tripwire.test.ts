@@ -95,10 +95,10 @@ import { guardCdkOutInCi } from "./helpers/cdk-out-guard";
 import {
   isAdminFromEvent,
   deriveRoles,
-  assertRowOrg,
   canCallerSeeRow,
   CrossOrgAccessError,
 } from "../src/utils/auth-event";
+import { assertRowOrg } from "../src/utils/row-org-access";
 import {
   hasPermission,
   createAuthContext,
@@ -559,13 +559,13 @@ describe("single-global-admin tripwire (finding 59e5a79c)", () => {
 
       test("assertRowOrg refuses an org-admin on another organisation's row and on a row with no org", async () => {
         await expect(
-          assertRowOrg({ orgId: "org-B" }, orgAdminOf("org-A")),
+          assertRowOrg({ orgId: "org-B" }, orgAdminOf("org-A"), "write"),
         ).rejects.toBeInstanceOf(CrossOrgAccessError);
         await expect(
-          assertRowOrg({}, orgAdminOf("org-A")),
+          assertRowOrg({}, orgAdminOf("org-A"), "write"),
         ).rejects.toBeInstanceOf(CrossOrgAccessError);
         await expect(
-          assertRowOrg({ orgId: "org-A" }, orgAdminOf("org-A")),
+          assertRowOrg({ orgId: "org-A" }, orgAdminOf("org-A"), "write"),
         ).resolves.toBeUndefined();
       });
 

@@ -173,8 +173,6 @@ export interface TestImportedAgentInput {
    * credentials. Not a secret — the role must trust Citadel.
    */
   invocationRoleArn?: string;
-  /** STS ExternalId forwarded when assuming {@link invocationRoleArn}. */
-  invocationExternalId?: string;
   prompt?: string;
 }
 
@@ -334,7 +332,6 @@ interface ImportAgentEvent {
     agentId?: unknown;
     importId?: unknown;
     discoveryRoleArn?: unknown;
-    discoveryExternalId?: unknown;
   };
   identity?: ImportEventIdentity;
 }
@@ -602,17 +599,15 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   );
   if (invocationAnalysisRoleArn)
     descriptor.invocationAnalysisRoleArn = invocationAnalysisRoleArn;
-  // Optional operator-supplied CROSS-ACCOUNT INVOKE role + STS external id
-  // (US-IMP Phase-2 keystone). Carried as top-level descriptor fields — mirroring
-  // invocationAnalysisRoleArn — so importAgent can stamp them onto
-  // invocation.roleArn / invocation.externalId. Kept OFF the nested invocation
-  // here so the flat→nested stamp stays single-sourced in importAgent. Neither is
-  // sensitive (the role must trust Citadel and is externalId-gated).
+  // Optional operator-supplied CROSS-ACCOUNT INVOKE role (US-IMP Phase-2
+  // keystone). Carried as a top-level descriptor field — mirroring
+  // invocationAnalysisRoleArn — so importAgent can stamp it onto
+  // invocation.roleArn. Kept OFF the nested invocation here so the flat→nested
+  // stamp stays single-sourced in importAgent. Not sensitive (the role must
+  // trust Citadel and is externalId-gated). There is no external id input: the
+  // platform presents the organisation's own id (CIT-504).
   const invocationRoleArn = asTrimmedString(flat.invocationRoleArn);
   if (invocationRoleArn) descriptor.invocationRoleArn = invocationRoleArn;
-  const invocationExternalId = asNonEmptyString(flat.invocationExternalId);
-  if (invocationExternalId)
-    descriptor.invocationExternalId = invocationExternalId;
   return descriptor;
 }
 
@@ -756,7 +751,6 @@ export const handler = async (
           ref,
           event,
           asTrimmedString(event.arguments?.discoveryRoleArn),
-          asNonEmptyString(event.arguments?.discoveryExternalId),
           correlationId,
         );
       }
@@ -817,7 +811,6 @@ export const handler = async (
         const discoveryExternalId = await resolveDiscoveryExternalId(
           event,
           discoveryRoleArn,
-          event.arguments?.discoveryExternalId,
           "import-describe",
         );
         return await describeAgentCandidate(
@@ -1093,9 +1086,8 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
 /**
  * The external id a discovery hop presents when it assumes `discoveryRoleArn`
  * (CIT-478, CIT-406 slice 2): the caller organisation's id, minted by the
- * platform. The tenant does not choose it, so a client-supplied
- * `discoveryExternalId` is rejected the way {@link rejectClientExternalId}
- * rejects it on the invoke, attest and test hops, with or without a role.
+ * platform. The tenant does not choose it: no discovery operation takes an
+ * external id argument (CIT-504).
  *
  * Returns `undefined` when no role is supplied (a same-account hop assumes
  * nothing). A discovery hop has no stored record, so there is no legacy id to
@@ -1107,10 +1099,8 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
 async function resolveDiscoveryExternalId(
   event: ImportAgentEvent,
   discoveryRoleArn: string | undefined,
-  clientExternalId: unknown,
   hop: ExternalIdHop,
 ): Promise<string | undefined> {
-  rejectClientExternalId(asNonEmptyString(clientExternalId));
   if (!discoveryRoleArn) return undefined;
   const callerOrg = await extractOrgFromEvent(event);
   return resolveHopExternalId({ org: callerOrg ?? "", hop });
@@ -1150,7 +1140,6 @@ async function discoverAgents(
       const discoveryExternalId = await resolveDiscoveryExternalId(
         event,
         discoveryRoleArn,
-        flat.discoveryExternalId,
         "import-discover",
       );
       const candidates = await tagScanDiscover({
@@ -1435,13 +1424,13 @@ export async function importAgent(
   if (analysisRoleArn) {
     invocation.analysisRoleArn = analysisRoleArn;
   }
-  // Optional operator-supplied CROSS-ACCOUNT INVOKE role + STS external id
-  // (US-IMP Phase-2 keystone). When the caller provides them at import time,
-  // stamp them onto the invocation block so the persisted record carries the
-  // cross-account target: the later activation trust-path + invoke paths read
-  // invocation.roleArn (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and
-  // assume it (externalId-gated). Omitted ⇒ left unset (back-compat: existing
-  // same-account imports unchanged). Not secrets — the role must trust Citadel
+  // Optional operator-supplied CROSS-ACCOUNT INVOKE role (US-IMP Phase-2
+  // keystone). When the caller provides it at import time, stamp it onto the
+  // invocation block so the persisted record carries the cross-account target:
+  // the later activation trust-path + invoke paths read invocation.roleArn
+  // (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and assume it
+  // (externalId-gated). Omitted ⇒ left unset (back-compat: existing
+  // same-account imports unchanged). Not a secret — the role must trust Citadel
   // and is externalId-gated — so the role ARN is persisted verbatim alongside
   // the other invocation fields; the external id is NOT (see below).
   // (testImportedAgent/probe map these via buildTestInvocationDescriptor; this
@@ -1453,12 +1442,11 @@ export async function importAgent(
   // The external id is a confused-deputy control and is minted by the
   // platform, one per organisation: Citadel presents the organisation's id at
   // every hop (invoke, attestation, test), so a tenant-supplied value is
-  // rejected (flat field or smuggled into the nested invocation block) and the
-  // record stores no id at all. A stale reference from a client is dropped.
-  rejectClientExternalId(
-    asNonEmptyString(root.invocationExternalId) ??
-      asNonEmptyString(invocation.externalId),
-  );
+  // rejected and the record stores no id at all. The GraphQL input has no
+  // external id field (CIT-504); the nested `invocation` block arrives as
+  // AWSJSON, which the schema does not validate, so a value smuggled into it is
+  // refused here. A stale reference from a client is dropped.
+  rejectClientExternalId(asNonEmptyString(invocation.externalId));
   delete invocation.externalId;
   delete invocation.externalIdRef;
   // Fail closed up front for a cross-account role: its hops can only succeed if
@@ -2515,9 +2503,8 @@ function buildTestInvocationDescriptor(
   const analysisRoleArn = asTrimmedString(flat.invocationAnalysisRoleArn);
   if (analysisRoleArn) invocation.analysisRoleArn = analysisRoleArn;
   // The external id is the organisation's, minted by the platform and applied
-  // when the role is assumed (see buildInvokeRegistryFor); a tenant-supplied
-  // value is rejected.
-  rejectClientExternalId(asNonEmptyString(flat.invocationExternalId));
+  // when the role is assumed (see buildInvokeRegistryFor). The input carries no
+  // external id field (CIT-504).
 
   const origin: AgentOrigin = {
     substrate: "test-invoke",
@@ -3077,8 +3064,8 @@ async function sendManifestProposalToFabricator(
  * the platform identity and is admin only (CIT-479). For a
  * CROSS-ACCOUNT candidate, supply `discoveryRoleArn`: a READ-ONLY role in the
  * TARGET account assumed for the signal-gathering describe, presenting the
- * caller organisation's minted external id (CIT-478). A client-supplied
- * `discoveryExternalId` (the 4th argument) is rejected.
+ * caller organisation's minted external id (CIT-478). The operation takes no
+ * external id argument (CIT-504).
  *
  * @returns `{ requestId, status: 'PENDING' }` on a successful enqueue.
  */
@@ -3086,7 +3073,6 @@ export async function proposeAgentManifestTier3(
   rawRef: string,
   event: ImportAgentEvent,
   rawDiscoveryRoleArn?: string,
-  clientDiscoveryExternalId?: string,
   correlationId: string = uuidv4(),
 ): Promise<Tier3ProposalResult> {
   // Normalise once, before the gates and the describe below compare them.
@@ -3119,12 +3105,10 @@ export async function proposeAgentManifestTier3(
   //    candidate describeAgentCandidate assumes the supplied READ-ONLY discovery
   //    role (externalId-gated) so the describe runs in the target account. We
   //    additionally allow-list ONLY safe fields into the enqueued signals.
-  //    CIT-478: the id presented is the organisation's. The 4th argument is the
-  //    client's `discoveryExternalId`; it is rejected, never forwarded.
+  //    CIT-478: the id presented is the organisation's, never the client's.
   const orgExternalId = await resolveDiscoveryExternalId(
     event,
     discoveryRoleArn,
-    clientDiscoveryExternalId,
     "import-propose",
   );
   const descriptor = JSON.parse(

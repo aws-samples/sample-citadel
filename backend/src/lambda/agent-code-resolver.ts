@@ -7,11 +7,8 @@ import {
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { AppSyncResolverEvent } from "aws-lambda";
-import {
-  assertRowOrg,
-  isAdminFromEvent,
-  hasRoleFromEvent,
-} from "../utils/auth-event";
+import { isAdminFromEvent, hasRoleFromEvent } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import {
   RegistryService,
   RegistryRecord,
@@ -98,7 +95,7 @@ const REQUIRED_WRITE_ROLE = "architect";
  * operations below. Loads the agent's Registry record via
  * RegistryService.getResource("agent", agentId) — the SAME lookup
  * agent-config-resolver.ts's getAgentConfigRegistry uses for this resource
- * type — then reuses the shared `assertRowOrg` gate (auth-event.ts) for org
+ * type — then reuses the shared `assertRowOrg` gate (row-org-access.ts) for org
  * reconciliation, since RegistryService.mapToAgentConfig(record) already
  * projects the record into a `{orgId}`-shaped object assertRowOrg expects.
  * This is NOT the registry-agent-record-resolver.ts assertManifestAccess

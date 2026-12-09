@@ -390,6 +390,12 @@ const UNREACHED_SECURITY: Classified[] = [
     "Reached via registry-agent-record-resolver -> write-gate, but assertWriteAllowed runs only in that module's bindWorkflowToApp (CIT-721), which is not exported; the publish handler imports only assertAgentBindableToApp, assertManifestAccess and getLegacyAgentRow. The live-role read sits behind the same call.",
   ),
   ...classify(
+    "registry",
+    "agent-import-resolver",
+    "ROLE_GATE_PARAMETER",
+    "Reached via agent-config-resolver -> utils/row-org-access.ts, but assertRowOrg's write path (which reads the role-gate mode) runs only in agent-config-resolver's own handlers; the import resolver imports only getRegistryService, validateImportDescriptor and validateImportInvokeIdentity (CIT-657 PR 4).",
+  ),
+  ...classify(
     "services",
     "intake-orchestration-resolver",
     ["ROLE_GATE_PARAMETER", "LIVE_MEMBERSHIP_PARAMETER"],

@@ -1179,11 +1179,17 @@ def governed_process_agent_call(
         if not isinstance(release_target_id, str) or not release_target_id:
             release_target_id = agent_name
         if dispatch_org_id:
+            # ``agent_org_id`` is the orgId of the agent's own row. The
+            # resolver falls back to the all-organisations pointer only when it
+            # is the all-organisations sentinel (the seeded system agents) and
+            # the dispatching organisation has no pointer; see
+            # release_resolution.py "Seed scope".
             release_result = resolve_release(
                 org_id=dispatch_org_id,
                 agent_target_id=release_target_id,
                 environment=release_dispatch_environment,
                 stickiness_key=canary_stickiness_key,
+                agent_org_id=(agent_cfg or {}).get('orgId'),
             )
         else:
             release_result = ReleaseResolution(

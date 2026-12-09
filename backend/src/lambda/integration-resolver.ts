@@ -43,12 +43,16 @@ import { storeCredentials } from "../utils/credential-manager";
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   deriveRoles,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { hasPermission } from "../utils/auth";
 import { redactAuth } from "../utils/redact-auth";
+import {
+  MAX_REDACT_DEPTH,
+  redactJsonEncodedString,
+} from "../utils/redact-json-string";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
@@ -291,6 +295,8 @@ interface AppSyncEvent extends Omit<
   identity?: AppSyncEventIdentity;
 }
 
+const REDACTED_MARKER = "[REDACTED]";
+
 /**
  * Sanitize event arguments before logging to prevent credential leakage
  * Redacts all sensitive credential fields including IAM role ARNs
@@ -307,13 +313,25 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
     "rolearn",
   ];
 
-  const sanitizeObject = (obj: unknown): unknown => {
+  // Keys match case-insensitively (`lowerKey`). A string value that holds a
+  // JSON document is unwrapped, redacted and encoded again; a value nested
+  // deeper than MAX_REDACT_DEPTH is replaced (fail closed).
+  const sanitizeObject = (obj: unknown, depth: number): unknown => {
+    if (typeof obj === "string") {
+      return (
+        redactJsonEncodedString(obj, depth, sanitizeObject, REDACTED_MARKER) ??
+        obj
+      );
+    }
     if (!obj || typeof obj !== "object") {
       return obj;
     }
+    if (depth > MAX_REDACT_DEPTH) {
+      return REDACTED_MARKER;
+    }
 
     if (Array.isArray(obj)) {
-      return obj.map((item) => sanitizeObject(item));
+      return obj.map((item) => sanitizeObject(item, depth + 1));
     }
 
     const sanitized: Record<string, unknown> = {};
@@ -323,13 +341,9 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
         lowerKey.includes(field),
       );
 
-      if (isSensitive) {
-        sanitized[key] = "[REDACTED]";
-      } else if (typeof value === "object" && value !== null) {
-        sanitized[key] = sanitizeObject(value);
-      } else {
-        sanitized[key] = value;
-      }
+      sanitized[key] = isSensitive
+        ? REDACTED_MARKER
+        : sanitizeObject(value, depth + 1);
     }
     return sanitized;
   };
@@ -337,7 +351,13 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
   // Field-name redaction above covers integration credentials; redactAuth
   // additionally masks the caller's bearer token (request.headers.authorization)
   // and any JWT/Bearer-shaped value.
-  return redactAuth(sanitizeObject(event));
+  try {
+    return redactAuth(sanitizeObject(event, 0));
+  } catch {
+    // Fail closed: e.g. a throwing getter in the event. Never throw into the
+    // resolver from a logging helper.
+    return REDACTED_MARKER;
+  }
 }
 
 /**
@@ -1438,7 +1458,7 @@ async function updateIntegration(
 
   // Org scoping (finding ca76d041): reconcile BEFORE any Secrets Manager
   // read/write, SSM write, or the final DynamoDB Put.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   const spec = getConnectorSpec(integration.integrationType);
   if (!spec) {
@@ -1659,7 +1679,7 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE reading the secret or
   // touching the provider, the gateway or the row.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!getConnectorSpec(integration.integrationType)) {
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
@@ -1747,7 +1767,7 @@ async function testIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE reading the secret,
   // reading SSM parameters, or calling testConnection.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!canTest(integration.status as IntegrationStatus)) {
     throw new Error(
@@ -1884,7 +1904,7 @@ async function connectIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
   // connect-requested event or writing CONNECTING status to DynamoDB.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!canConnect(integration.status as IntegrationStatus)) {
     throw new Error(
@@ -1969,7 +1989,7 @@ async function disconnectIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
   // disconnect-requested event or writing DISCONNECTED status to DynamoDB.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!canDisconnect(integration.status as IntegrationStatus)) {
     throw new Error(
@@ -2107,7 +2127,7 @@ async function deleteIntegration(integrationId: string, event: unknown) {
   // the Secrets Manager secret, and deletes the DynamoDB row — so the gate
   // must run before the event that drives all of that is ever emitted, not
   // just before the local DynamoDB status update below.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   try {
     await emitIntegrationEvent("integration.disconnect.requested", {

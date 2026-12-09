@@ -38,6 +38,7 @@ import type {
   PointerTransitionType,
 } from "../types";
 import { historySortKeyPrefix } from "./environment-release-pointer-history-store";
+import { assertNotSeedScope } from "../utils/seed-scope";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -221,6 +222,10 @@ export interface SetEnvironmentReleasePointerParams {
 export async function setEnvironmentReleasePointer(
   params: SetEnvironmentReleasePointerParams,
 ): Promise<EnvironmentReleasePointer> {
+  // The all-organisations scope holds the seeder's pointers and nobody
+  // else's (CIT-744): refuse it here, the one place every TypeScript writer
+  // passes through, the automated rollback path included.
+  assertNotSeedScope(params.orgId, "move a pointer");
   const nextVersion = (params.expectedVersion ?? 0) + 1;
   const promotedAt = new Date().toISOString();
   const previousReleaseId = params.currentReleaseId ?? null;

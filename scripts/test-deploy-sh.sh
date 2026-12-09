@@ -330,6 +330,185 @@ else
 fi
 
 ########################################
+# CIT-707: deleting a failed stack needs --allow-failed-stack-delete, and a
+# failed delete (or failed delete wait) fails the deploy
+########################################
+# Runs deploy_stack against fakes. Args:
+#   $1 statuses   space-separated describe-stacks answers, one per call (the last repeats)
+#   $2 flag       value of ALLOW_FAILED_STACK_DELETE (true|false)
+#   $3 wait_rc    exit code of `aws cloudformation wait stack-delete-complete`
+#   $4 delete_rc  exit code of `aws cloudformation delete-stack`
+#   $5 cdk_rc     exit code of every `cdk deploy`
+# Sets FS_OUT (stdout+stderr), FS_RC, and the call logs FS_AWS_LOG / FS_NPX_LOG.
+FS_AWS_LOG="$TMP_DIR/fs-aws-log"
+FS_NPX_LOG="$TMP_DIR/fs-npx-log"
+run_failed_stack_case() {
+  local statuses="$1" flag="$2" wait_rc="$3" delete_rc="$4" cdk_rc="$5"
+  reset_fakes
+  rm -f "$FS_AWS_LOG" "$FS_NPX_LOG" "$TMP_DIR/fs-describe-count"
+  echo "$statuses" > "$TMP_DIR/fs-statuses"
+  cat > "$FAKE_BIN/aws" <<FAKE_AWS_EOF
+#!/bin/bash
+echo "\$*" >> "$FS_AWS_LOG"
+if [ "\$1" = "cloudformation" ] && [ "\$2" = "describe-stacks" ]; then
+  n=0
+  [ -f "$TMP_DIR/fs-describe-count" ] && n=\$(cat "$TMP_DIR/fs-describe-count")
+  n=\$((n + 1))
+  echo "\$n" > "$TMP_DIR/fs-describe-count"
+  set -- \$(cat "$TMP_DIR/fs-statuses")
+  if [ "\$n" -gt "\$#" ]; then n=\$#; fi
+  eval "echo \\\${\$n}"
+  exit 0
+fi
+if [ "\$1" = "cloudformation" ] && [ "\$2" = "list-stack-resources" ]; then
+  printf 'FixedNameBucket\tAWS::S3::Bucket\tDELETE_FAILED\tciti-retained-bucket-0001\n'
+  exit 0
+fi
+if [ "\$1" = "cloudformation" ] && [ "\$2" = "delete-stack" ]; then
+  exit $delete_rc
+fi
+if [ "\$1" = "cloudformation" ] && [ "\$2" = "wait" ]; then
+  [ $wait_rc -ne 0 ] && echo "Waiter StackDeleteComplete failed" >&2
+  exit $wait_rc
+fi
+exit 0
+FAKE_AWS_EOF
+  chmod +x "$FAKE_BIN/aws"
+  cat > "$FAKE_BIN/npx" <<FAKE_NPX_EOF
+#!/bin/bash
+if [ "\$1" = "cdk" ] && [ "\$2" = "deploy" ]; then
+  echo "cdk deploy \$*" >> "$FS_NPX_LOG"
+  if [ $cdk_rc -ne 0 ]; then
+    echo "Resource creation failed: transient CloudFormation state" >&2
+  fi
+  exit $cdk_rc
+fi
+exit 0
+FAKE_NPX_EOF
+  chmod +x "$FAKE_BIN/npx"
+  printf '#!/bin/bash\nexit 0\n' > "$FAKE_BIN/docker"
+  chmod +x "$FAKE_BIN/docker"
+  mkdir -p "$TMP_DIR/backend"
+  set +e
+  FS_OUT=$(cd "$TMP_DIR" && PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" CDK_DEPLOY_RETRY_SLEEP=0 ALLOW_FAILED_STACK_DELETE="$flag" deploy_stack "test-stack-test" </dev/null 2>&1)
+  FS_RC=$?
+  set -e 2>/dev/null || true
+}
+fs_count() { # fs_count <file> <pattern>: number of matching log lines
+  local n
+  n=$(grep -c -- "$2" "$1" 2>/dev/null || true)
+  echo "${n:-0}"
+}
+
+section "failed stack: ROLLBACK_COMPLETE without the flag -> refused, naming the stack and the flag, nothing deleted"
+run_failed_stack_case "ROLLBACK_COMPLETE" "false" 0 0 0
+if [ "$FS_RC" -ne 0 ]; then pass "deploy_stack returns non-zero"; else fail "expected non-zero rc, got $FS_RC: $FS_OUT"; fi
+if echo "$FS_OUT" | grep -qF "test-stack-test" && echo "$FS_OUT" | grep -qF "ROLLBACK_COMPLETE" && echo "$FS_OUT" | grep -qF -- "--allow-failed-stack-delete"; then
+  pass "refusal names the stack, its status and --allow-failed-stack-delete"
+else
+  fail "refusal message incomplete: $FS_OUT"
+fi
+if [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ]; then pass "delete-stack never called"; else fail "delete-stack was called: $(cat "$FS_AWS_LOG")"; fi
+if [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 0 ]; then pass "cdk deploy never started"; else fail "cdk deploy ran after the refusal"; fi
+if echo "$FS_OUT" | grep -qF "citi-retained-bucket-0001"; then pass "the stack's retained resources are printed before the refusal"; else fail "retained resources not printed: $FS_OUT"; fi
+
+section "failed stack: DELETE_FAILED without the flag -> refused the same way"
+run_failed_stack_case "DELETE_FAILED" "false" 0 0 0
+if [ "$FS_RC" -ne 0 ] && echo "$FS_OUT" | grep -qF "DELETE_FAILED" && echo "$FS_OUT" | grep -qF -- "--allow-failed-stack-delete"; then
+  pass "DELETE_FAILED refused, naming status and flag"
+else
+  fail "expected refusal for DELETE_FAILED; rc=$FS_RC out=$FS_OUT"
+fi
+if [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 0 ]; then
+  pass "no delete-stack and no cdk deploy"
+else
+  fail "delete or deploy ran for DELETE_FAILED"
+fi
+
+section "failed stack: --allow-deletions alone does not lift the refusal (flag is separate)"
+ALLOW_DELETIONS=true
+run_failed_stack_case "ROLLBACK_COMPLETE" "false" 0 0 0
+ALLOW_DELETIONS=false
+if [ "$FS_RC" -ne 0 ] && [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ]; then
+  pass "ALLOW_DELETIONS=true still refuses the failed-stack delete"
+else
+  fail "ALLOW_DELETIONS lifted the failed-stack refusal; rc=$FS_RC"
+fi
+
+section "failed stack: ROLLBACK_COMPLETE with the flag -> retained resources printed, deleted, wait run, deploy proceeds"
+run_failed_stack_case "ROLLBACK_COMPLETE" "true" 0 0 0
+if [ "$FS_RC" -eq 0 ]; then pass "deploy_stack returns 0"; else fail "expected rc 0, got $FS_RC: $FS_OUT"; fi
+if [ "$(fs_count "$FS_AWS_LOG" "delete-stack --stack-name test-stack-test")" -eq 1 ]; then pass "delete-stack called once for the stack"; else fail "delete-stack count wrong: $(cat "$FS_AWS_LOG")"; fi
+if [ "$(fs_count "$FS_AWS_LOG" "wait stack-delete-complete")" -eq 1 ]; then pass "stack-delete-complete wait ran"; else fail "wait did not run once: $(cat "$FS_AWS_LOG")"; fi
+if [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 1 ]; then pass "cdk deploy ran after the delete"; else fail "cdk deploy count wrong"; fi
+if echo "$FS_OUT" | grep -qF "citi-retained-bucket-0001"; then pass "retained resources printed before the delete"; else fail "retained resources not printed: $FS_OUT"; fi
+
+section "failed stack: DELETE_FAILED with the flag -> deleted and deployed"
+run_failed_stack_case "DELETE_FAILED" "true" 0 0 0
+if [ "$FS_RC" -eq 0 ] && [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 1 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 1 ]; then
+  pass "DELETE_FAILED deleted once, then deployed"
+else
+  fail "rc=$FS_RC out=$FS_OUT"
+fi
+
+section "failed stack: a failed stack-delete-complete wait fails the deploy (was ignored)"
+run_failed_stack_case "ROLLBACK_COMPLETE" "true" 255 0 0
+if [ "$FS_RC" -ne 0 ]; then pass "deploy_stack returns non-zero"; else fail "failed wait was ignored: $FS_OUT"; fi
+if echo "$FS_OUT" | grep -qF "test-stack-test" && echo "$FS_OUT" | grep -qi "delete"; then pass "message names the stack and the delete"; else fail "message incomplete: $FS_OUT"; fi
+if [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 0 ]; then pass "cdk deploy never started after the failed wait"; else fail "cdk deploy ran after a failed wait"; fi
+
+section "failed stack: a failed delete-stack call fails the deploy"
+run_failed_stack_case "ROLLBACK_COMPLETE" "true" 0 254 0
+if [ "$FS_RC" -ne 0 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 0 ]; then
+  pass "failed delete-stack returns non-zero and no deploy runs"
+else
+  fail "rc=$FS_RC out=$FS_OUT"
+fi
+
+section "failed stack: healthy and absent stacks are untouched by the new gate"
+run_failed_stack_case "CREATE_COMPLETE" "false" 0 0 0
+if [ "$FS_RC" -eq 0 ] && [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 1 ]; then
+  pass "CREATE_COMPLETE deploys without any delete"
+else
+  fail "rc=$FS_RC out=$FS_OUT"
+fi
+run_failed_stack_case "NOT_FOUND" "false" 0 0 0
+if [ "$FS_RC" -eq 0 ] && [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ]; then
+  pass "NOT_FOUND deploys without any delete"
+else
+  fail "rc=$FS_RC out=$FS_OUT"
+fi
+
+section "failed stack: rollback after a failed attempt, no flag -> stops, no delete, no second attempt"
+run_failed_stack_case "NOT_FOUND ROLLBACK_COMPLETE" "false" 0 0 1
+if [ "$FS_RC" -ne 0 ]; then pass "deploy_stack returns non-zero"; else fail "expected non-zero rc: $FS_OUT"; fi
+if [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 0 ]; then pass "delete-stack never called between attempts"; else fail "delete-stack called: $(cat "$FS_AWS_LOG")"; fi
+if [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 1 ]; then pass "no second attempt on a stack left in ROLLBACK_COMPLETE"; else fail "cdk deploy count wrong: $(cat "$FS_NPX_LOG")"; fi
+if echo "$FS_OUT" | grep -qF -- "--allow-failed-stack-delete" && echo "$FS_OUT" | grep -qF "citi-retained-bucket-0001"; then pass "message names the flag and prints the retained resources"; else fail "message incomplete: $FS_OUT"; fi
+
+section "failed stack: rollback after a failed attempt, with the flag -> deleted, retried"
+run_failed_stack_case "NOT_FOUND ROLLBACK_COMPLETE NOT_FOUND" "true" 0 0 1
+if [ "$(fs_count "$FS_AWS_LOG" "delete-stack")" -eq 1 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 2 ]; then
+  pass "deleted once between attempts, second attempt ran"
+else
+  fail "delete=$(fs_count "$FS_AWS_LOG" "delete-stack") deploys=$(fs_count "$FS_NPX_LOG" "cdk deploy"): $FS_OUT"
+fi
+
+section "failed stack: a failed wait between attempts fails the deploy, no second attempt"
+run_failed_stack_case "NOT_FOUND ROLLBACK_COMPLETE" "true" 255 0 1
+if [ "$FS_RC" -ne 0 ] && [ "$(fs_count "$FS_NPX_LOG" "cdk deploy")" -eq 1 ]; then
+  pass "failed wait between attempts returns non-zero and stops"
+else
+  fail "rc=$FS_RC deploys=$(fs_count "$FS_NPX_LOG" "cdk deploy"): $FS_OUT"
+fi
+
+section "failed stack: --allow-failed-stack-delete is parsed, defaulted to false and documented in usage"
+if print_usage | grep -qF -- "--allow-failed-stack-delete"; then pass "print_usage lists the flag"; else fail "flag missing from print_usage"; fi
+if grep -qE '^ALLOW_FAILED_STACK_DELETE=false$' "$DEPLOY_SH"; then pass "default is false"; else fail "ALLOW_FAILED_STACK_DELETE default missing"; fi
+if grep -qE -- '--allow-failed-stack-delete\) +ALLOW_FAILED_STACK_DELETE=true; shift ;;' "$DEPLOY_SH"; then pass "argument sets the variable"; else fail "argument case missing"; fi
+if sed -n '1,45p' "$DEPLOY_SH" | grep -qF -- "--allow-failed-stack-delete"; then pass "header comment lists the flag"; else fail "header comment missing the flag"; fi
+
+########################################
 # Scenario 7: cdk diff failure -> run continues with named warning; --all absent
 ########################################
 section "cdk_diff: failure -> continues with named warning; --all absent from invocation"
@@ -2922,12 +3101,12 @@ rm -f "$TMP_DIR/region-aws-log"
 (
   cd "$TMP_DIR" || exit 1
   export CDK_DEFAULT_REGION="ap-southeast-2"
-  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" deploy_stack "citadel-edge-test" </dev/null >/dev/null 2>&1
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ALLOW_FAILED_STACK_DELETE=true deploy_stack "citadel-edge-test" </dev/null >/dev/null 2>&1
 )
 if [ -s "$TMP_DIR/region-aws-log" ] \
   && grep -q -- '--region us-east-1' "$TMP_DIR/region-aws-log" \
   && ! grep -q -- '--region ap-southeast-2' "$TMP_DIR/region-aws-log"; then
-  pass "edge stack status checks and cleanup target us-east-1 (delete-stack included)"
+  pass "edge stack status checks and cleanup target us-east-1 (delete-stack included, with --allow-failed-stack-delete)"
 else
   fail "edge stack must use --region us-east-1 only: $(cat "$TMP_DIR/region-aws-log" 2>/dev/null)"
 fi
@@ -2935,7 +3114,7 @@ rm -f "$TMP_DIR/region-aws-log"
 (
   cd "$TMP_DIR" || exit 1
   export CDK_DEFAULT_REGION="ap-southeast-2"
-  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" deploy_stack "citadel-backend-test" </dev/null >/dev/null 2>&1
+  PATH="$FAKE_BIN:$PATH" DEPLOY_LOG="$TMP_DIR/deploy.log" ALLOW_FAILED_STACK_DELETE=true deploy_stack "citadel-backend-test" </dev/null >/dev/null 2>&1
 )
 if [ -s "$TMP_DIR/region-aws-log" ] \
   && grep -q -- '--region ap-southeast-2' "$TMP_DIR/region-aws-log" \
