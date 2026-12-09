@@ -82,36 +82,48 @@ class TestWorkerSystemAgent:
 class TestLoadFileFromS3IntoTmp:
     """H7 artifact binding tests."""
 
+    @staticmethod
+    def _writing_s3(content=b"print('hello')"):
+        mock_s3 = MagicMock()
+
+        def fake_download(bucket, key, path):
+            with open(path, "wb") as f:
+                f.write(content)
+
+        mock_s3.download_file.side_effect = fake_download
+        return mock_s3, hashlib.sha256(content).hexdigest()
+
     def test_traversal_stripped(self):
         index = _fresh_index()
-        mock_s3 = MagicMock()
+        mock_s3, digest = self._writing_s3()
         with patch("index.boto3") as mock_boto3:
             mock_boto3.client.return_value = mock_s3
             index.load_file_from_s3_into_tmp(
-                "bucket", "../../etc/passwd", record_id="rec-1"
+                "bucket", "../../etc/passwd", record_id="rec-1",
+                expected_sha256=digest, code_key="agents/rec-1/passwd",
             )
         # The key must use basename only, scoped by record_id
         mock_s3.download_file.assert_called_once_with(
             "bucket", "agents/rec-1/passwd", index.loaded_module_path()
         )
 
-    def test_legacy_fallback_no_record_id(self):
+    def test_no_record_id_is_refused_not_read_from_the_flat_key(self):
         index = _fresh_index()
         mock_s3 = MagicMock()
         with patch("index.boto3") as mock_boto3:
             mock_boto3.client.return_value = mock_s3
-            index.load_file_from_s3_into_tmp("bucket", "agent.py")
-        mock_s3.download_file.assert_called_once_with(
-            "bucket", "agents/agent.py", index.loaded_module_path()
-        )
+            with pytest.raises(index.AgentCodeNotBoundError):
+                index.load_file_from_s3_into_tmp("bucket", "agent.py")
+        mock_s3.download_file.assert_not_called()
 
     def test_record_id_key_derivation(self):
         index = _fresh_index()
-        mock_s3 = MagicMock()
+        mock_s3, digest = self._writing_s3()
         with patch("index.boto3") as mock_boto3:
             mock_boto3.client.return_value = mock_s3
             index.load_file_from_s3_into_tmp(
-                "bucket", "my_agent.py", record_id="abc-123"
+                "bucket", "my_agent.py", record_id="abc-123",
+                expected_sha256=digest, code_key="agents/abc-123/my_agent.py",
             )
         mock_s3.download_file.assert_called_once_with(
             "bucket", "agents/abc-123/my_agent.py", index.loaded_module_path()
@@ -137,7 +149,8 @@ class TestLoadFileFromS3IntoTmp:
             mock_boto3.client.return_value = mock_s3
             with pytest.raises(ValueError, match="digest mismatch"):
                 index.load_file_from_s3_into_tmp(
-                    "bucket", "agent.py", record_id="r1", expected_sha256=bad_hash
+                    "bucket", "agent.py", record_id="r1", expected_sha256=bad_hash,
+                    code_key="agents/r1/agent.py",
                 )
         # File must be removed after digest failure
         assert not os.path.exists(target)
@@ -159,6 +172,7 @@ class TestLoadFileFromS3IntoTmp:
             mock_boto3.client.return_value = mock_s3
             # Should not raise
             index.load_file_from_s3_into_tmp(
-                "bucket", "agent.py", record_id="r1", expected_sha256=actual_hash
+                "bucket", "agent.py", record_id="r1", expected_sha256=actual_hash,
+                code_key="agents/r1/agent.py",
             )
         assert os.path.exists(index.loaded_module_path())

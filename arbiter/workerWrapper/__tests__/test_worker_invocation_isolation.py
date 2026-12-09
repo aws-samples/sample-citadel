@@ -269,9 +269,9 @@ class TestStrayProcessSweep:
         assert emf_metrics.METRIC_GOVERNANCE_OUTBOX_REJECTED == (
             mc.METRIC_GOVERNANCE_OUTBOX_REJECTED
         )
-        assert mc.METRIC_LEGACY_AGENT_KEY_FALLBACK == 'LegacyAgentKeyFallback'
-        assert emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK == (
-            mc.METRIC_LEGACY_AGENT_KEY_FALLBACK
+        assert mc.METRIC_UNBOUND_AGENT_CODE_REFUSED == 'UnboundAgentCodeRefused'
+        assert emf_metrics.METRIC_UNBOUND_AGENT_CODE_REFUSED == (
+            mc.METRIC_UNBOUND_AGENT_CODE_REFUSED
         )
         assert emf_metrics.GOVERNANCE_METRIC_NAMESPACE == mc.GOVERNANCE_METRIC_NAMESPACE
         assert emf_metrics.METRIC_CONSTITUTION_TABLE_MISMATCH == (
@@ -301,9 +301,19 @@ class TestPerInvocationDirectory:
     def test_s3_download_target_is_inside_the_invocation_directory(self):
         index = _index()
         s3 = MagicMock()
+
+        def write_module(bucket, key, path):
+            with open(path, 'wb') as fh:
+                fh.write(b'x = 1\n')
+
+        s3.download_file.side_effect = write_module
         with patch('index.boto3') as boto3_mock:
             boto3_mock.client.return_value = s3
-            index.load_file_from_s3_into_tmp('bucket', 'agent.py', record_id='r1')
+            index.load_file_from_s3_into_tmp(
+                'bucket', 'agent.py', record_id='r1',
+                expected_sha256=hashlib.sha256(b'x = 1\n').hexdigest(),
+                code_key='agents/r1/agent.py',
+            )
 
         target = s3.download_file.call_args.args[2]
         assert target != '/tmp/loaded_module.py'

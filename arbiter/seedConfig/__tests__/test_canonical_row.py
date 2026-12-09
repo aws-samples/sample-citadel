@@ -6,13 +6,16 @@ Verifies:
   - seedConfig writes one thin pointer row (agentId = name) with
     _canonicalRecordId and no config.
   - Running twice produces exactly two rows per agent (idempotent upsert).
-  - S3 scoped key agents/{recordId}/{basename} is created via copy.
+  - The module is written to its scoped key agents/{recordId}/{basename}, and
+    the canonical row names that key and its SHA-256 (CIT-750); no flat
+    agents/{basename} object is written.
   - Registry-unavailable fallback: legacy name-keyed full-config row.
 """
 
 import sys
 import os
 import json
+import hashlib
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock, call
 
@@ -35,7 +38,7 @@ from index import (  # noqa: E402
     DEMO_ECHO_MODULE_FILENAME,
     FABRICATOR_AGENT_ID,
     _write_canonical_and_pointer,
-    _copy_s3_to_scoped_key,
+    _put_scoped_module,
     _format_created_at,
 )
 
@@ -332,27 +335,70 @@ class TestCanonicalRowCreatedAt:
 
 
 # ---------------------------------------------------------------------------
-# _copy_s3_to_scoped_key unit tests
+# Code binding (CIT-750): the seeded row names its code key and digest
 # ---------------------------------------------------------------------------
-class TestCopyS3ToScopedKey:
-    def test_copies_when_scoped_key_missing(self):
-        from botocore.exceptions import ClientError
+_SEED_DIR = os.path.join(os.path.dirname(__file__), "..")
+
+
+def _module_bytes(filename):
+    with open(os.path.join(_SEED_DIR, filename), "rb") as fh:
+        return fh.read()
+
+
+def _module_sha(filename):
+    return hashlib.sha256(_module_bytes(filename)).hexdigest()
+
+
+class TestPutScopedModule:
+    def test_writes_the_module_bytes_to_the_scoped_key(self):
         s3 = MagicMock()
-        s3.head_object.side_effect = ClientError(
-            {'Error': {'Code': '404'}}, 'HeadObject'
-        )
-        _copy_s3_to_scoped_key(s3, 'bucket', 'demo_echo_agent.py', 'recId')
-        s3.copy_object.assert_called_once_with(
-            Bucket='bucket',
-            CopySource={'Bucket': 'bucket', 'Key': 'agents/demo_echo_agent.py'},
-            Key='agents/recId/demo_echo_agent.py',
+        _put_scoped_module(s3, 'bucket', 'demo_echo_agent.py', 'recId', b'body')
+        s3.put_object.assert_called_once_with(
+            Bucket='bucket', Key='agents/recId/demo_echo_agent.py', Body=b'body',
         )
 
-    def test_skips_when_scoped_key_exists(self):
+    def test_never_reads_or_writes_the_flat_key(self):
         s3 = MagicMock()
-        s3.head_object.return_value = {}
-        _copy_s3_to_scoped_key(s3, 'bucket', 'demo_echo_agent.py', 'recId')
+        _put_scoped_module(s3, 'bucket', 'sub/demo_echo_agent.py', 'recId', b'body')
+        keys = [c.kwargs['Key'] for c in s3.put_object.call_args_list]
+        assert keys == ['agents/recId/demo_echo_agent.py']
         s3.copy_object.assert_not_called()
+        s3.get_object.assert_not_called()
+
+
+class TestCanonicalRowCodeBinding:
+    CONFIG = {'name': 'demo-echo-agent', 'filename': 'demo_echo_agent.py'}
+
+    def test_canonical_row_names_its_scoped_key_and_digest(self):
+        table = FakeTable()
+        _write_canonical_and_pointer(
+            table, 'demo-echo-agent',
+            {'recordId': ECHO_RECORD_ID, 'status': 'APPROVED'}, self.CONFIG,
+            description='d', categories=['a'], module_filename='demo_echo_agent.py',
+        )
+        canonical = table.items[ECHO_RECORD_ID]
+        assert canonical['codeKey'] == f'agents/{ECHO_RECORD_ID}/demo_echo_agent.py'
+        assert canonical['codeSha256'] == _module_sha('demo_echo_agent.py')
+        assert 'codeKey' not in table.items['demo-echo-agent']
+
+    def test_a_row_without_a_module_carries_no_binding(self):
+        table = FakeTable()
+        _write_canonical_and_pointer(
+            table, 'fabricator', {'recordId': FABRICATOR_RECORD_ID},
+            {'name': 'fabricator'}, description='d', categories=['a'],
+        )
+        canonical = table.items[FABRICATOR_RECORD_ID]
+        assert 'codeKey' not in canonical and 'codeSha256' not in canonical
+
+    def test_registry_less_row_binds_to_the_agent_name(self):
+        table = FakeTable()
+        _write_canonical_and_pointer(
+            table, 'demo-echo-agent', None, self.CONFIG,
+            description='d', categories=['a'], module_filename='demo_echo_agent.py',
+        )
+        row = table.items['demo-echo-agent']
+        assert row['codeKey'] == 'agents/demo-echo-agent/demo_echo_agent.py'
+        assert row['codeSha256'] == _module_sha('demo_echo_agent.py')
 
 
 # ---------------------------------------------------------------------------
@@ -408,6 +454,7 @@ class TestHandlerCanonicalRows:
         existing_records = existing_records or []
         created = {}
         approved = set()
+        self.s3_clients = []
 
         # Capture the original side_effect before wrapping
         orig_se = registry_client.create_registry_record.side_effect
@@ -454,6 +501,7 @@ class TestHandlerCanonicalRows:
                 mock.head_object.side_effect = ClientError(
                     {'Error': {'Code': '404'}}, 'HeadObject'
                 )
+                self.s3_clients.append(mock)
             return mock
 
         if table is None:
@@ -482,6 +530,7 @@ class TestHandlerCanonicalRows:
         with patch.dict(os.environ, env, clear=True), \
              patch('index.boto3') as mock_boto3, \
              patch('index._SETTLE_SLEEP', 0), \
+             patch('index.SMOKE_FIXTURES_ENABLED', smoke), \
              list_patch, \
              patch('cfnresponse.send') as mock_send:
             mock_boto3.resource.return_value = mock_dynamodb
@@ -508,6 +557,58 @@ class TestHandlerCanonicalRows:
         assert pointer['_canonicalRecordId'] == ECHO_RECORD_ID
         assert 'config' not in pointer
         assert pointer['orgId'] == ALL_ORGS
+
+    def _uploads(self):
+        """Every (key, body) the run put into S3, across all S3 clients."""
+        return {
+            c.kwargs['Key']: c.kwargs['Body']
+            for client in self.s3_clients
+            for c in client.put_object.call_args_list
+        }
+
+    def test_seeded_modules_are_bound_to_their_scoped_objects(self):
+        """Each seeded canonical row names the key and digest of the object
+        the seeder wrote for it (CIT-750)."""
+        client = _make_registry_client()
+        table, _ = self._run_handler(client, smoke=True)
+        uploads = self._uploads()
+
+        for name, filename in (
+            ('demo-echo-agent', 'demo_echo_agent.py'),
+            ('demo-router-agent', 'demo_router_agent.py'),
+            ('smoke-idempotency-agent', 'smoke_idempotency_agent.py'),
+        ):
+            pointer = table.items[name]
+            canonical = table.items[pointer['_canonicalRecordId']]
+            key = f"agents/{pointer['_canonicalRecordId']}/{filename}"
+            assert canonical['codeKey'] == key
+            assert canonical['codeSha256'] == _module_sha(filename)
+            # The object the worker will read has exactly the digest's bytes.
+            assert hashlib.sha256(uploads[key]).hexdigest() == canonical['codeSha256']
+
+    def test_the_fabricator_row_has_no_code_binding(self):
+        table, _ = self._run_handler(_make_registry_client())
+        canonical = table.items[FABRICATOR_RECORD_ID]
+        assert 'codeKey' not in canonical and 'codeSha256' not in canonical
+
+    def test_no_flat_agent_object_is_written(self):
+        """Nothing reads agents/{basename} any more, so none is written."""
+        self._run_handler(_make_registry_client(), smoke=True)
+        flat = [
+            k for k in self._uploads()
+            if k.startswith('agents/') and k.count('/') == 1
+        ]
+        assert flat == []
+
+    def test_a_changed_module_is_rewritten_even_if_the_scoped_key_exists(self):
+        """The scoped object is written on every run, so a stale object from
+        an earlier deploy cannot fail the digest of the new module."""
+        client = _make_registry_client()
+        self._run_handler(client)
+        assert f'agents/{ECHO_RECORD_ID}/demo_echo_agent.py' in self._uploads()
+        for s3_client in self.s3_clients:
+            s3_client.head_object.assert_not_called()
+            s3_client.copy_object.assert_not_called()
 
     def test_fabricator_canonical_and_pointer_exist(self):
         client = _make_registry_client()
