@@ -1344,13 +1344,24 @@ def handler(event, context):
       }),
     });
 
+    // CIT-689: model invoke is scoped to the families and profiles the other
+    // model-invoking roles hold (arbiter-stack.ts supervisor, worker,
+    // fabricator and eval judge), never "*". Region stays "*" because a
+    // cross-region inference profile (us., eu., apac.) routes to the model in
+    // other regions, so the foundation-model ARN of the profile's target can
+    // sit outside this stack's region. A model from another vendor family is
+    // refused until its prefix is added here.
     agentIntakeSingleRuntime.grantPrincipal.addToPrincipalPolicy(
       new iam.PolicyStatement({
         actions: [
           "bedrock:InvokeModel",
           "bedrock:InvokeModelWithResponseStream",
         ],
-        resources: ["*"],
+        resources: [
+          `arn:aws:bedrock:*::foundation-model/anthropic.claude-*`,
+          `arn:aws:bedrock:*::foundation-model/amazon.*`,
+          `arn:aws:bedrock:*:${cdk.Stack.of(this).account}:inference-profile/*`,
+        ],
       }),
     );
 

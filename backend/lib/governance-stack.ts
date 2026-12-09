@@ -2441,11 +2441,16 @@ exports.handler = async (event) => {
     evalConversationWorkerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock-agentcore:InvokeAgent",
+        // CIT-689: the worker only calls InvokeAgentRuntimeCommand
+        // (eval-conversation-worker.ts); "bedrock-agentcore:InvokeAgent" is
+        // not an AgentCore action. The target runtime ARN is read from SSM per
+        // case, so the runtime id is a wildcard. The client is built for
+        // AWS_REGION, so the grant names runtime ARNs of this account and
+        // region only.
+        actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+        resources: [
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/*`,
         ],
-        resources: ["*"],
       }),
     );
     evalConversationWorkerFunction.addToRolePolicy(
@@ -2473,10 +2478,10 @@ exports.handler = async (event) => {
         maxConcurrency: 10,
       }),
     );
-    // Resource::* is required here: an eval case's agentTargetId resolves
+    // The runtime id is a wildcard here: an eval case's agentTargetId resolves
     // to an AgentCore runtime ARN discovered at RUNTIME via SSM (mirrors
-    // AgentMessageHandlerFunction's identical InvokeAgentRuntime grant,
-    // backend-stack.ts).
+    // AgentMessageHandlerFunction's InvokeAgentRuntime grant, backend-stack.ts).
+    // The grant is already pinned to this account and region (CIT-689).
     NagSuppressions.addResourceSuppressionsByPath(
       this,
       `/${this.stackName}/EvalConversationWorkerFunction/ServiceRole/DefaultPolicy/Resource`,
@@ -2485,10 +2490,16 @@ exports.handler = async (event) => {
           id: "AwsSolutions-IAM5",
           reason:
             "InvokeAgentRuntime target ARN is resolved at runtime per eval " +
-            "case (agentTargetId -> SSM-stored AgentCore runtime ARN, " +
-            "potentially cross-region), not known at synth time. Mirrors " +
-            "AgentMessageHandlerFunction's identical grant.",
-          appliesTo: ["Resource::*"],
+            "case (agentTargetId -> SSM-stored AgentCore runtime ARN), so the " +
+            "runtime id is a wildcard. The grant is limited to runtime ARNs of " +
+            "this account and region (the worker's client uses AWS_REGION). " +
+            "Tracked: CIT-689.",
+          appliesTo: [
+            {
+              regex:
+                "/^Resource::arn:aws:bedrock-agentcore:.*:.*:runtime\\/\\*$/g",
+            },
+          ],
         },
       ],
     );
