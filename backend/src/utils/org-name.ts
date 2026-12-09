@@ -1,4 +1,5 @@
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { SEED_SCOPE_ORG_ID } from "./seed-scope";
 
 /**
  * The key of the name-reservation/tombstone row for a given organisation
@@ -37,6 +38,24 @@ export interface NameReservationItem {
 }
 
 /**
+ * Refuses an organisation name that reads as the all-organisations sentinel
+ * (CIT-744). That value is the scope under which the seeder alone writes seed
+ * releases and pointers, and a caller's `custom:organization` claim is the
+ * organisation NAME, so an organisation with that name would hand its members
+ * the scope. Compared after trimming, collapsing inner whitespace and ignoring
+ * case, so a near-miss spelling cannot pass either; a name that merely contains
+ * the words ("All Organizations Inc") is fine.
+ */
+export function assertOrgNameNotReserved(name: string): void {
+  const normalised = name.trim().replace(/\s+/g, " ").toLowerCase();
+  if (normalised === SEED_SCOPE_ORG_ID.toLowerCase()) {
+    throw new Error(
+      `Organization name "${name}" is reserved for the all-organisations scope and cannot be used.`,
+    );
+  }
+}
+
+/**
  * Write-boundary organisation-name validation (Wave-3B design item 1,
  * finding: adminCreateUser/assignUserRole accepted any string as
  * `custom:organization` with no existence check, letting a typo or
@@ -59,6 +78,9 @@ export async function assertOrgNameExists(
   tableName: string,
   name: string,
 ): Promise<void> {
+  // Refused even when a legacy row for the name exists (CIT-744).
+  assertOrgNameNotReserved(name);
+
   const result = await doc.send(
     new GetCommand({
       TableName: tableName,

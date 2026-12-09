@@ -101,6 +101,7 @@ import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
 import { lookupOwnerOrganization } from "../utils/org-membership";
 import { putRelease } from "./release-store";
+import { assertNotSeedScope } from "../utils/seed-scope";
 import {
   agentProjectIdFromMeta,
   assertRecordBoundToAgent,
@@ -334,6 +335,9 @@ export async function cutAgentRelease(
   // other work (matches execspec-resolver.ts's approveExecutionSpecification
   // convention: "Permission check FIRST").
   requireReleaseCutPermission(authContext);
+  // The all-organisations scope is the seeder's (CIT-744): a caller whose
+  // organisation is the sentinel cuts nothing, whatever the descriptor says.
+  assertNotSeedScope(callerOrgId, "cut a release");
 
   // ---- Registry record (agent config) validation ----
   const record = await getRegistryService().getResource(

@@ -882,7 +882,9 @@ export interface ProgramReview {
 //     toolConfigs, policySnapshot).
 //
 // Eval evidence is intentionally NON-NULLABLE: a release cannot exist
-// without evalRunId + evalSuiteId + evalSuiteVersion.
+// without evalRunId + evalSuiteId + evalSuiteVersion. The one exception is a
+// seed release (evidenceType "seed"), written by the seeder for the seeded
+// system agents, which carries empty evidence: the deploy is its review.
 
 /** Class B — inline content snapshot + digest of a mutable source. */
 export interface ContentSnapshot {
@@ -944,6 +946,14 @@ export interface AgentReleaseConstituents {
  * reassigned after the row is created. */
 export interface AgentRelease extends AgentReleaseConstituents {
   releaseId: string;
+  /** Set only on the releases the seeder writes for the seeded system agents
+   * (CIT-744): `"seed"` means the deploy is the review, with no execution
+   * specification (`execSpecId` is `""`) and no eval run (`evalEvidence` is
+   * empty). The seeder hashes it with the constituents, so a seed release can
+   * never share a releaseId with a cut one. No TypeScript writer sets it: the
+   * seeder writes those rows (arbiter/seedConfig/seed_release.py) and the
+   * stores refuse the scope they live in (utils/seed-scope.ts). */
+  evidenceType?: "seed";
   orgId: string;
   agentTargetId: string;
   semver: string;
@@ -956,7 +966,10 @@ export interface AgentRelease extends AgentReleaseConstituents {
 }
 
 /** Input to cut a new release — everything but the computed releaseId. */
-export type AgentReleaseInput = Omit<AgentRelease, "releaseId">;
+export type AgentReleaseInput = Omit<
+  AgentRelease,
+  "releaseId" | "evidenceType"
+>;
 
 // ── Environment Release Pointer (agent releases, follow-on slice) ──────
 //

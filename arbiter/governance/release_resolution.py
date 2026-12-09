@@ -42,6 +42,16 @@ release-dispatch gate's strict-mode doctrine depends on distinguishing
                     yet promoted" state, and must be treated the same as
                     any other lookup failure).
 
+Seed scope (CIT-744). The agents the seeder writes (``fabricator``, the demo
+agents, the smoke fixture) belong to no tenant: their canonical rows carry the
+all-organisations sentinel as ``orgId``, so no organisation can cut a release
+for them. For those agents, and only those, a dispatching organisation that has
+no pointer of its own falls back to the pointer under the sentinel scope, which
+the seeder alone writes at deploy (``arbiter/seedConfig/seed_release.py``). The
+organisation's own pointer always wins. There is no exemption branch: the
+fallback resolves an ordinary pointer and release through the same mode,
+grandfathering and refusal rules as any other release.
+
 Why LOOKUP_FAILED is not silently folded into NO_POINTER: this codebase's
 established doctrine (see hierarchy.py's SSM-failure handling and the
 class-level guidance this task follows) is assert-or-refuse, not
@@ -64,6 +74,12 @@ from botocore.exceptions import ClientError
 from .canary_assignment import assign_arm
 
 _dynamodb = None
+
+# The all-organisations sentinel (TENANCY.md "All Organizations"). The same
+# value as ``common.tenant_guard.ALL_ORGS`` and the seeder's ``ALL_ORGS``; the
+# parity is pinned by tests, because this package must not import ``common``
+# (the supervisor and the step runner load it as a standalone package).
+SEED_SCOPE_ORG_ID = "All Organizations"
 
 
 def _get_resource() -> Any:
@@ -115,6 +131,10 @@ class ReleaseResolution:
     # equal to the stable release — fully backward-compatible.
     arm: str = "stable"
     resolved_release_id: str | None = None
+    # Which scope the pointer came from: "org" (the dispatching organisation's
+    # own pointer, or no pointer at all) or "seed" (the all-organisations
+    # fallback of a seeded agent).
+    scope: str = "org"
 
 
 def resolve_release(
@@ -122,12 +142,21 @@ def resolve_release(
     agent_target_id: str,
     environment: str,
     stickiness_key: str | None = None,
+    agent_org_id: str | None = None,
 ) -> ReleaseResolution:
     """Resolve the release currently pointed at for (org_id,
     agent_target_id, environment). Read-only: issues at most one GetItem
-    against each of EnvironmentReleasePointersTable and AgentReleasesTable.
-    Never raises — every failure mode is captured in the returned
+    against each of EnvironmentReleasePointersTable and AgentReleasesTable
+    per scope. Never raises — every failure mode is captured in the returned
     ``ReleaseResolution.status``.
+
+    ``agent_org_id`` is the ``orgId`` of the agent's canonical row. Only when it
+    is the all-organisations sentinel, the dispatching organisation has no
+    pointer (NO_POINTER, not a failed lookup) and ``org_id`` is not the sentinel
+    itself, the same triple is read once more under the sentinel scope (see
+    "Seed scope" in the module docstring). Any other value, or None, never
+    falls back. A pointer read that way takes no canary arm: the seed scope has
+    no canary.
 
     Canary (decision D2, attribution-only): when the pointer row carries a
     ``canary`` object AND a ``stickiness_key`` is supplied, the arm is
@@ -141,6 +170,34 @@ def resolve_release(
     candidate is a data-integrity failure, LOOKUP_FAILED, same as a
     dangling stable pointer.
     """
+    result = _resolve_in_scope(
+        org_id, agent_target_id, environment, stickiness_key,
+    )
+    if (
+        result.status == ReleaseResolutionStatus.NO_POINTER
+        and agent_org_id == SEED_SCOPE_ORG_ID
+        and org_id != SEED_SCOPE_ORG_ID
+    ):
+        # No canary on the seed scope: pass no stickiness key, so the arm is
+        # always stable whatever a pointer row there carries.
+        return _resolve_in_scope(
+            SEED_SCOPE_ORG_ID, agent_target_id, environment, None,
+            scope="seed",
+        )
+    return result
+
+
+def _resolve_in_scope(
+    org_id: str,
+    agent_target_id: str,
+    environment: str,
+    stickiness_key: str | None,
+    scope: str = "org",
+) -> ReleaseResolution:
+    """One pointer -> release lookup under one scope (the body of
+    ``resolve_release``). ``scope="seed"`` additionally requires the release
+    row to carry the sentinel as its own ``orgId``: the seeder writes it so, and
+    a pointer there that names any other release is a data-integrity failure."""
     pointer_table_name = _pointer_table_name()
     release_table_name = _release_table_name()
 
@@ -214,11 +271,22 @@ def resolve_release(
             error=f"dangling pointer: releaseId {resolved_release_id!r} has no matching release row",
         )
 
+    if scope == "seed" and release_item.get("orgId") != SEED_SCOPE_ORG_ID:
+        return ReleaseResolution(
+            status=ReleaseResolutionStatus.LOOKUP_FAILED,
+            error=(
+                f"seed pointer: releaseId {resolved_release_id!r} is not in the "
+                "all-organisations scope"
+            ),
+            scope=scope,
+        )
+
     return ReleaseResolution(
         status=ReleaseResolutionStatus.RESOLVED,
         release=release_item,
         arm=arm,
         resolved_release_id=resolved_release_id,
+        scope=scope,
     )
 
 

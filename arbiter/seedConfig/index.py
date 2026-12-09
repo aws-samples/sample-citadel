@@ -7,6 +7,8 @@ import boto3
 import cfnresponse
 from botocore.exceptions import ClientError
 
+from seed_release import build_deployed_content, seed_release_and_pointer
+
 logger = logging.getLogger(__name__)
 
 # US-ARB-011: governance table env vars. Read at module scope so the
@@ -578,7 +580,9 @@ def _stamp_registry_linkage(item, record_info):
     return item
 
 
-def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
+def _seed_smoke_idempotency_agent(
+    table, worker_queue_url, agent_bucket, seed_release=None,
+):
     """Seed the diagnostic smoke-idempotency agent (DDB row + module upload
     + registry record) — a NON-PROD-ONLY fixture, gated on
     ``SMOKE_FIXTURES_ENABLED``.
@@ -589,6 +593,10 @@ def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
     Never called at all in a production deploy — see ``SMOKE_FIXTURES_ENABLED``
     and ``backend/lib/arbiter-stack.ts`` for how CDK withholds the env var
     (and therefore the table/grant this agent's tool needs) in prod.
+
+    ``seed_release``, when given, is called with the agent id, the registry
+    record info, the config and the row content, once the row is written, so
+    the smoke fixture gets a seed release like the other seeded agents.
 
     Returns the registry seed's success flag (see
     ``_seed_agent_registry_record``); the DDB row and module upload are
@@ -643,6 +651,13 @@ def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
         f"Seeded agent: {SMOKE_IDEMPOTENCY_AGENT_ID} (smoke fixture) with "
         f"queue: {worker_queue_url}"
     )
+    if seed_release is not None:
+        seed_release(
+            SMOKE_IDEMPOTENCY_AGENT_ID, smoke_record, smoke_agent['config'],
+            description=SMOKE_IDEMPOTENCY_DESCRIPTION,
+            categories=smoke_agent['categories'],
+            module_filename=SMOKE_IDEMPOTENCY_MODULE_FILENAME,
+        )
 
     if agent_bucket:
         module_path = os.path.join(
@@ -680,6 +695,62 @@ def _registry_seeded(record_info):
     return record_info is not None
 
 
+def _seed_agent_release(
+    dynamodb, agent_id, record_info, config, *,
+    description, categories, state='active', module_filename='', run_id='',
+):
+    """Write the seed release and environment pointer of one seeded agent
+    (CIT-744; see ``seed_release.py``).
+
+    A no-op (``None``) when the release tables or the dispatch environment are
+    not configured, which is a deployment without release-aware dispatch. A
+    failed write is returned as ``{'error': <code>}`` and logged, never raised:
+    the agent rows and module uploads stay authoritative, and a failed seed
+    release must not roll the stack back.
+    """
+    releases_table = os.environ.get('AGENT_RELEASES_TABLE')
+    pointers_table = os.environ.get('ENVIRONMENT_RELEASE_POINTERS_TABLE')
+    environment = os.environ.get('RELEASE_DISPATCH_ENVIRONMENT')
+    if not releases_table or not pointers_table or not environment:
+        print(
+            f"Release tables or RELEASE_DISPATCH_ENVIRONMENT unset - skipping "
+            f"the seed release of {agent_id}"
+        )
+        return None
+
+    module_body = None
+    if module_filename:
+        module_path = os.path.join(os.path.dirname(__file__), module_filename)
+        with open(module_path, 'rb') as module_file:
+            module_body = module_file.read()
+
+    deployed = build_deployed_content(
+        agent_name=agent_id,
+        description=description,
+        categories=categories,
+        state=state,
+        config=config,
+        module_filename=module_filename,
+        module_body=module_body,
+    )
+    record_id = record_info.get('recordId') if record_info else None
+    result = seed_release_and_pointer(
+        releases_table=dynamodb.Table(releases_table),
+        pointers_table=dynamodb.Table(pointers_table),
+        environment=environment,
+        agent_name=agent_id,
+        record_id=record_id,
+        deployed=deployed,
+        run_id=run_id,
+    )
+    print(
+        f"Seed release for {agent_id}: release={result.get('releaseId')} "
+        f"written={result.get('releaseWritten')} "
+        f"pointers={result.get('pointersWritten')} error={result.get('error')}"
+    )
+    return result
+
+
 def handler(event, context):
     print('Event:', json.dumps(event))
     
@@ -694,7 +765,20 @@ def handler(event, context):
         fabricator_queue_url = os.environ['FABRICATOR_QUEUE_URL']
         
         table = dynamodb.Table(table_name)
-        
+
+        # CIT-744: one seed release and environment pointer per seeded agent,
+        # under the all-organisations scope. Failures are collected, never
+        # raised; see _seed_agent_release.
+        seed_release_results = []
+        run_id = event.get('RequestId', '')
+
+        def seed_release(agent_id, record_info, config, **kwargs):
+            result = _seed_agent_release(
+                dynamodb, agent_id, record_info, config, run_id=run_id, **kwargs,
+            )
+            if result is not None:
+                seed_release_results.append(result)
+
         # Seed fabricator agent
         fabricator_agent = {
             'agentId': 'fabricator',
@@ -738,6 +822,11 @@ def handler(event, context):
             categories=fabricator_agent['categories'],
         )
         print(f"Seeded agent: fabricator with queue: {fabricator_queue_url}")
+        seed_release(
+            FABRICATOR_AGENT_ID, fabricator_record, fabricator_agent['config'],
+            description=FABRICATOR_DESCRIPTION,
+            categories=fabricator_agent['categories'],
+        )
 
         # ------------------------------------------------------------------
         # Runnable demo echo agent
@@ -789,6 +878,12 @@ def handler(event, context):
             categories=echo_agent['categories'],
         )
         print(f"Seeded agent: {DEMO_ECHO_AGENT_ID} with queue: {worker_queue_url}")
+        seed_release(
+            DEMO_ECHO_AGENT_ID, echo_record, echo_agent['config'],
+            description=DEMO_ECHO_DESCRIPTION,
+            categories=echo_agent['categories'],
+            module_filename=DEMO_ECHO_MODULE_FILENAME,
+        )
 
         registry_seeded = _registry_seeded(echo_record)
 
@@ -877,6 +972,12 @@ def handler(event, context):
             categories=router_agent['categories'],
         )
         print(f"Seeded agent: {DEMO_ROUTER_AGENT_ID} with queue: {worker_queue_url}")
+        seed_release(
+            DEMO_ROUTER_AGENT_ID, router_record, router_agent['config'],
+            description=DEMO_ROUTER_DESCRIPTION,
+            categories=router_agent['categories'],
+            module_filename=DEMO_ROUTER_MODULE_FILENAME,
+        )
 
         if agent_bucket:
             router_module_path = os.path.join(
@@ -914,7 +1015,7 @@ def handler(event, context):
         # by the same plain-put_item/put_object semantics as the echo agent.
         if SMOKE_FIXTURES_ENABLED:
             smoke_registry_seeded = _seed_smoke_idempotency_agent(
-                table, worker_queue_url, agent_bucket
+                table, worker_queue_url, agent_bucket, seed_release=seed_release,
             )
             registry_seeded = registry_seeded and _registry_seeded(smoke_registry_seeded)
         else:
@@ -1042,6 +1143,8 @@ def handler(event, context):
         cfnresponse.send(event, context, cfnresponse.SUCCESS, {
             'Message': 'Agent config seeded successfully',
             'registrySeeded': registry_seeded,
+            'seedReleases': len(seed_release_results),
+            'seedReleaseErrors': sum(1 for r in seed_release_results if r.get('error')),
         })
     except Exception as e:
         print(f"Error seeding data: {str(e)}")
