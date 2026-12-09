@@ -1203,6 +1203,13 @@ export class BackendStack extends cdk.Stack {
     // backend-stack-split phase 1 (see backend/lib/projects-stack.ts).
     // agentStatusTable stays here (shared with the unmoved
     // agentMessageHandlerFunction) and is passed to ProjectsStack as a prop.
+    // Role-gate mode parameter (seeded below, see "Role gate: flip to strict").
+    // Hoisted because the agent-config resolver reads it too: assertRowOrg
+    // (utils/row-org-access.ts) stages the platform-admin write confinement
+    // by this mode (CIT-657 PR 4).
+    const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
+    const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
+
     const agentConfigResolverFunction = new lambda.Function(
       this,
       "AgentConfigResolverFunction",
@@ -1252,6 +1259,10 @@ export class BackendStack extends cdk.Stack {
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
           // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
           ...ledgerRetentionEnv(),
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode on an admin write to another
+          // organisation's row. Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1313,12 +1324,12 @@ export class BackendStack extends cdk.Stack {
     // mode with `aws ssm put-parameter --overwrite` (docs/RUNBOOKS.md,
     // "Role gate: flip to strict"). An unreadable parameter reads as strict
     // (utils/role-gate-mode.ts), so the seed matters for new environments only.
-    // Consumers (this stack's workflow, tool-config, execution and datastore
-    // resolvers, and the projects stack's project, document-upload,
+    // Consumers (this stack's workflow, tool-config, execution, datastore,
+    // agent-config and integration resolvers, the registry stack's agent-code
+    // resolver, the governance stack's eval and eval-run resolvers, and the
+    // projects stack's project, document-upload,
     // conversation and intake-consent resolvers) reference it by
     // deterministic name.
-    const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
-    const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
     new cr.AwsCustomResource(this, "RoleGateModeSeed", {
       onCreate: {
         service: "SSM",
@@ -1499,6 +1510,14 @@ export class BackendStack extends cdk.Stack {
     this.agentConfigTable.grantReadWriteData(agentConfigResolverFunction);
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(agentConfigResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    agentConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
     // Attestation analysis-role hop: assumes the customer's role with the
     // organisation's external id, so its role is a trust policy principal.
     publishCrossAccountHop(
@@ -1841,6 +1860,10 @@ export class BackendStack extends cdk.Stack {
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
           // Tag-policy enforcement at create time (CIT-674).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode on an admin write to another
+          // organisation's row. Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "IntegrationResolverFunctionLogs", {
@@ -1889,6 +1912,14 @@ export class BackendStack extends cdk.Stack {
     // CIT-674: createIntegration loads the org tag policy (read-only) and the
     // governance enforcement mode before it writes anything.
     organisationTable.grantReadData(integrationResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

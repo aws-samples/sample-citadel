@@ -7,7 +7,12 @@
  * and one structured log line. Own-organisation and non-admin calls emit
  * nothing, and a failure to emit never reaches the caller.
  */
-import { auditCrossOrg, auditCrossOrgHttp } from "../platform-admin-audit";
+import {
+  auditCrossOrg,
+  auditCrossOrgHttp,
+  auditWriteWouldBlock,
+  foreignOrgs,
+} from "../platform-admin-audit";
 import {
   METRIC_NAMESPACE_AUTHZ,
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
@@ -276,5 +281,100 @@ describe("platform-admin cross-organisation audit", () => {
       );
       expect(metricLines()).toHaveLength(0);
     });
+  });
+});
+
+describe("write would-block record (CIT-657 PR 4)", () => {
+  let logSpy: jest.SpyInstance;
+  let warnSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  const wouldBlockMetrics = (): Record<string, unknown>[] =>
+    logSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.includes("PlatformAdminWriteWouldBlock"))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+  test("one call emits one Citadel/Authz metric with the Site dimension", () => {
+    auditWriteWouldBlock(adminEvent("org-a"), SITE, "shadow", "org-a", [
+      "org-b",
+    ]);
+    const [line] = wouldBlockMetrics();
+    expect(wouldBlockMetrics()).toHaveLength(1);
+    expect(line.Site).toBe(SITE);
+    expect(line.PlatformAdminWriteWouldBlock).toBe(1);
+    const metrics = (
+      line._aws as { CloudWatchMetrics: { Namespace: string }[] }
+    ).CloudWatchMetrics;
+    expect(metrics[0].Namespace).toBe(METRIC_NAMESPACE_AUTHZ);
+  });
+
+  test("the log line names the mode and organisations, never row content", () => {
+    auditWriteWouldBlock(adminEvent("org-a"), SITE, "permissive", "org-a", [
+      "org-b",
+      "org-c",
+    ]);
+    const parsed = JSON.parse(String(warnSpy.mock.calls[0][0]));
+    expect(parsed).toMatchObject({
+      type: "platform_admin_write_would_block",
+      site: SITE,
+      mode: "permissive",
+      callerOrg: "org-a",
+      targetOrg: "org-b",
+      targetOrgCount: 2,
+    });
+  });
+
+  test("a second call for the same event and site reports nothing more", () => {
+    const event = adminEvent("org-a");
+    auditWriteWouldBlock(event, SITE, "shadow", "org-a", ["org-b"]);
+    auditWriteWouldBlock(event, SITE, "shadow", "org-a", ["org-b"]);
+    expect(wouldBlockMetrics()).toHaveLength(1);
+  });
+
+  test("a different site in the same event reports again", () => {
+    const event = adminEvent("org-a");
+    auditWriteWouldBlock(event, SITE, "shadow", "org-a", ["org-b"]);
+    auditWriteWouldBlock(event, `${SITE}-2`, "shadow", "org-a", ["org-b"]);
+    expect(wouldBlockMetrics()).toHaveLength(2);
+  });
+
+  test("no targets emits nothing", () => {
+    auditWriteWouldBlock(adminEvent("org-a"), SITE, "shadow", "org-a", []);
+    expect(wouldBlockMetrics()).toHaveLength(0);
+  });
+
+  test("a failure to emit never reaches the caller", () => {
+    logSpy.mockImplementation(() => {
+      throw new Error("stdout closed");
+    });
+    expect(() =>
+      auditWriteWouldBlock(adminEvent("org-a"), SITE, "shadow", "org-a", [
+        "org-b",
+      ]),
+    ).not.toThrow();
+  });
+
+  test("foreignOrgs drops the caller's own and the shared organisations", () => {
+    expect(
+      foreignOrgs("org-a", [
+        "org-a",
+        "org-b",
+        "All Organizations",
+        "system",
+        "",
+        undefined,
+      ]),
+    ).toEqual(["org-b"]);
+    expect(foreignOrgs(null, "org-b")).toEqual(["org-b"]);
   });
 });

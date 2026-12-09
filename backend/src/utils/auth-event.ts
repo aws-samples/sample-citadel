@@ -26,13 +26,10 @@
  * utils/org-membership.ts and reads the UserOrgMembership table.
  */
 
-import {
-  auditCrossOrg,
-  type PlatformAdminAccess,
-} from "./platform-admin-audit";
+import { auditCrossOrg } from "./platform-admin-audit";
 
 /**
- * Thrown by {@link assertRowOrg} when a loaded row's org does not match the
+ * Thrown by `assertRowOrg` (row-org-access.ts) when a loaded row's org does not match the
  * caller's server-derived org. Callers should let this propagate (fail
  * closed) rather than catching and continuing.
  */
@@ -248,7 +245,7 @@ export class OrgUnresolvedError extends Error {
  * Extracts the caller's org and FAILS CLOSED when it is absent.
  *
  * For list/create paths that need the caller's own org as a filter key or
- * stamp value — NOT for by-ID reads (use {@link assertRowOrg} /
+ * stamp value — NOT for by-ID reads (use `assertRowOrg` from row-org-access.ts /
  * {@link canCallerSeeRow} for those).
  *
  * Admin callers: this function does NOT special-case admins.  Admin bypass
@@ -256,7 +253,7 @@ export class OrgUnresolvedError extends Error {
  * — the admin code path should never call requireCallerOrg in the first
  * place.  If an admin somehow reaches this function, they are treated
  * identically to a non-admin: claim present → return it, claim absent →
- * throw.  This is deliberate: {@link assertRowOrg} is the admin-bypass
+ * throw.  This is deliberate: `assertRowOrg` (row-org-access.ts) is the admin-bypass
  * primitive for row-level reads; requireCallerOrg is the non-admin
  * primitive for list/create paths.
  *
@@ -308,46 +305,6 @@ export async function requireCallerOrg(
 }
 
 /**
- * Fetch-then-verify row-org reconciliation gate. Shared by every resolver
- * that loads a client-supplied-ID row and must refuse a cross-org caller
- * BEFORE any mutation/side-effect (finding ca76d041). Mirrors the
- * already-correct `getExecution` gate in execution-resolver.ts and the
- * `assertRowOrg`/`CrossOrgRowError` pattern duplicated in
- * eval-comparison-resolver.ts and replay-package-builder.ts — this is the
- * ONE shared version new callers should use instead of inlining another
- * copy.
- *
- * Admins bypass (mirrors isAdminFromEvent usage elsewhere in this file).
- * Otherwise: the caller's server-derived org (extractOrgFromEvent) must
- * equal the row's `orgId`. Fail closed — a row with no orgId, or a caller
- * with no resolvable org, is denied rather than silently allowed.
- *
- * Throws {@link CrossOrgAccessError} on denial.
- *
- * `access` says what the caller does with the row, for the platform-admin
- * audit (CIT-657): an admin on another organisation's row is reported, as a
- * write unless the caller says it only reads. PR 4 makes the argument
- * required, so the compiler lists every caller.
- */
-export async function assertRowOrg(
-  row: { orgId?: unknown } | null | undefined,
-  event: unknown,
-  access: PlatformAdminAccess = "write",
-): Promise<void> {
-  if (isAdminFromEvent(event)) {
-    auditCrossOrg(event, "auth-event#assertRowOrg", access, row?.orgId);
-    return;
-  }
-
-  const rowOrgId = typeof row?.orgId === "string" ? row.orgId : undefined;
-  const callerOrgId = await extractOrgFromEvent(event);
-
-  if (!rowOrgId || !callerOrgId || rowOrgId !== callerOrgId) {
-    throw new CrossOrgAccessError();
-  }
-}
-
-/**
  * AppSync-identity twin of `resolveScopedOrg` (cost-http-shared.ts), used
  * by list-by-org reads that must resolve which org's key/filter condition
  * to use (Wave-3A, board task a6ff10ff, "Helpers"):
@@ -392,7 +349,7 @@ export async function resolveScopedOrgFromEvent(
 }
 
 /**
- * Return-null-friendly twin of {@link assertRowOrg}, mirroring
+ * Return-null-friendly twin of `assertRowOrg` (row-org-access.ts), mirroring
  * governance-ui-resolver.ts's `callerCanSeeRow` (Wave-3A, board task
  * a6ff10ff, "Helpers"). For BY-ID reads that must return `null`/`false`
  * instead of throwing, so a cross-org id is indistinguishable from a

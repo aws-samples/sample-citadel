@@ -21,11 +21,11 @@ import { getUserId } from "../utils/appsync";
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   canCallerSeeRow,
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
@@ -330,7 +330,7 @@ async function getWorkflow(
   }
 
   // Admin cross-org read bypass (finding 4d69104a), mirroring the shared
-  // assertRowOrg gate (auth-event.ts): admins may read any org's workflow;
+  // assertRowOrg gate (row-org-access.ts): admins may read any org's workflow;
   // non-admins are reconciled against their server-derived org and denied
   // (fail-closed) when that org is unresolvable, matching assertRowOrg's
   // own contract rather than this function's previous fail-open behavior
@@ -1505,11 +1505,11 @@ export async function importBlueprint(
   }
 
   // Admin cross-org bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by getWorkflow: admins
+  // assertRowOrg gate (row-org-access.ts) already used by getWorkflow: admins
   // may import a blueprint into any org's app; non-admins are reconciled
   // against their server-derived org and denied (fail-closed) when that
   // org is unresolvable.
-  await assertRowOrg(app as { orgId?: unknown }, event);
+  await assertRowOrg(app as { orgId?: unknown }, event, "write");
   auditCrossOrg(event, "workflow-resolver#importBlueprint", "write", [
     blueprint.orgId,
     app.orgId,
@@ -1761,7 +1761,7 @@ async function listAppWorkflows(
   }
 
   // Admin cross-org read bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by getWorkflow: admins
+  // assertRowOrg gate (row-org-access.ts) already used by getWorkflow: admins
   // may list any org's app workflows; non-admins are reconciled against
   // their server-derived org and denied (fail-closed) when that org is
   // unresolvable.

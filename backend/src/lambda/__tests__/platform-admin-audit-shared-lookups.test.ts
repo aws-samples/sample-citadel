@@ -23,7 +23,10 @@ import {
   QueryCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
-import { EventBridgeClient } from "@aws-sdk/client-eventbridge";
+import {
+  EventBridgeClient,
+  PutEventsCommand,
+} from "@aws-sdk/client-eventbridge";
 import { S3Client } from "@aws-sdk/client-s3";
 import { SSMClient } from "@aws-sdk/client-ssm";
 import { BedrockAgentClient } from "@aws-sdk/client-bedrock-agent";
@@ -41,6 +44,14 @@ jest.mock("../../utils/write-gate", () => ({
 }));
 jest.mock("../../utils/appsync", () => ({
   getUserId: jest.fn().mockReturnValue("admin-1"),
+}));
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it. The audit
+// tests below run in shadow, where the cross-organisation write proceeds.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
 }));
 jest.mock("../../utils/live-authz-core", () => ({
   checkLiveAuthority: jest.fn().mockResolvedValue({ allowed: true }),
@@ -79,6 +90,7 @@ const adminB = { groups: ["admin"], org: "org-b" };
 let logSpy: jest.SpyInstance;
 
 beforeEach(() => {
+  mockRoleGateMode.mockResolvedValue("shadow");
   ddbMock.reset();
   ebMock.reset();
   logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
@@ -222,6 +234,89 @@ describe("execution-resolver: the shared getExecution lookup reports the caller'
     );
     expect(metrics()).toHaveLength(0);
   });
+});
+
+describe("CIT-657 PR 4: strict refuses the write operations of the shared lookups before any write", () => {
+  const writeCalls = (): number =>
+    ddbMock.commandCalls(PutCommand).length +
+    ddbMock.commandCalls(UpdateCommand).length +
+    ebMock.commandCalls(PutEventsCommand).length;
+
+  beforeEach(() => {
+    mockRoleGateMode.mockResolvedValue("strict");
+    seedRows();
+    ddbMock.on(GetCommand).callsFake((i: { TableName?: string }) => {
+      if (i.TableName === "citadel-executions-test") return { Item: EXECUTION };
+      if (i.TableName === "citadel-workflows-test") return { Item: WORKFLOW };
+      return {};
+    });
+  });
+
+  test.each([
+    ["updateWorkflow", { input: { workflowId: "wf-1", name: "x" } }],
+    ["deleteWorkflow", { workflowId: "wf-1" }],
+    ["publishWorkflow", { workflowId: "wf-1" }],
+    ["unpublishWorkflow", { workflowId: "wf-1" }],
+    [
+      "updateWorkflowConfiguration",
+      { workflowId: "wf-1", configuration: "{}" },
+    ],
+  ])(
+    "workflow %s: an org-a admin on an org-b workflow is refused, with no write and no write metric",
+    async (fieldName, args) => {
+      await expect(
+        call(workflowResolver, appsync(fieldName, args, adminA)),
+      ).rejects.toThrow("Access denied");
+      expect(writeCalls()).toBe(0);
+      expect(metrics().filter((m) => m.Access === "write")).toHaveLength(0);
+    },
+  );
+
+  test.each([
+    ["cancelExecution", { executionId: "ex-1" }],
+    ["resumeExecution", { executionId: "ex-1" }],
+    ["pauseExecution", { executionId: "ex-1", nodeId: "n1", reason: "r" }],
+    ["approveExecution", { executionId: "ex-1", nodeId: "n1" }],
+    ["denyExecution", { executionId: "ex-1", nodeId: "n1", reason: "r" }],
+  ])(
+    "execution %s: an org-a admin on an org-b execution is refused, with no write and no write metric",
+    async (fieldName, args) => {
+      await expect(
+        call(executionResolver, appsync(fieldName, args, adminA)),
+      ).rejects.toThrow("Access denied");
+      expect(writeCalls()).toBe(0);
+      expect(metrics().filter((m) => m.Access === "write")).toHaveLength(0);
+    },
+  );
+
+  test("an admin with no organisation claim is refused a workflow write", async () => {
+    await expect(
+      call(
+        workflowResolver,
+        appsync(
+          "deleteWorkflow",
+          { workflowId: "wf-1" },
+          { groups: ["admin"] },
+        ),
+      ),
+    ).rejects.toThrow("Access denied");
+    expect(writeCalls()).toBe(0);
+  });
+
+  test.each([
+    [workflowResolver, "getWorkflow", { workflowId: "wf-1" }],
+    [executionResolver, "getExecution", { executionId: "ex-1" }],
+  ])(
+    "strict still lets an org-a admin READ an org-b row via %#:%s",
+    async (resolver, fieldName, args) => {
+      await expect(
+        call(resolver, appsync(fieldName, args, adminA)),
+      ).resolves.toBeDefined();
+      const reads = metrics().filter((m) => m.Site.includes("assertRowOrg"));
+      expect(reads).toHaveLength(1);
+      expect(reads[0].Access).toBe("read");
+    },
+  );
 });
 
 describe("document-upload-resolver: listing and status are reads", () => {

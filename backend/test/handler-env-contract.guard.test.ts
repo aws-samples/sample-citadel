@@ -552,6 +552,16 @@ const BACKEND_STACK_OPTIONAL: Record<string, Set<string>> = {
   // which never enter the project branch (unused-sibling attribution, as for
   // integration-resolver below).
   "workflow-resolver": new Set(["PROJECTS_TABLE"]),
+  // utils/row-org-access.ts reads the role-gate mode (ROLE_GATE_PARAMETER, and
+  // ENVIRONMENT through utils/emf.ts) only for a platform admin WRITE on
+  // another organisation's row (CIT-657 PR 4). The subscription authorizer
+  // calls assertRowOrg for a non-admin only (an admin skips the lookup, see
+  // the module header) and never writes, so the read is never reached. Its
+  // "always strict, no SSM-staged mode" rule stays: it gets no SSM grant.
+  "backend-subscription-authorizer": new Set([
+    "ROLE_GATE_PARAMETER",
+    "ENVIRONMENT",
+  ]),
   "execution-resolver": new Set(["PROJECTS_TABLE"]),
   // logger.ts: `process.env.LOG_LEVEL || "INFO"` — defaults when unset.
   // Every handler transitively imports the shared logger; listing the ones

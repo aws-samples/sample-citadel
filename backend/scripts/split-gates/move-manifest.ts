@@ -2716,6 +2716,17 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // now resolves the registry reference via SSM parameters instead of
   // Fn::ImportValue.
   AgentCodeResolverFunction720FFFB6: [
+    // CIT-657 PR 4: assertRowOrg (utils/row-org-access.ts) reads the role-gate
+    // mode parameter owned by BackendStack to stage the platform-admin write
+    // confinement. Read-only, scoped to that one parameter.
+    {
+      effect: "Allow",
+      actions: ["ssm:GetParameter"],
+      resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+      ],
+      conditionKeys: [],
+    },
     {
       effect: "Allow",
       actions: [

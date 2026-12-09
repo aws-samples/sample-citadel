@@ -27,9 +27,9 @@ import {
   extractOrgFromEvent,
   isAdminFromEvent,
   hasRoleFromEvent,
-  assertRowOrg,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
 import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
@@ -1312,7 +1312,7 @@ export async function updateAgentConfigRegistry(
   // claim it by having this function stamp their org onto it); only a
   // platform admin may touch one. A record whose orgId differs from the
   // caller's is rejected the same way.
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
   // Kind guard: apps and tools share the registry and its recordId namespace
   // with agents, so a caller must not be able to mutate a non-agent record
@@ -1849,7 +1849,7 @@ export async function deleteAgentConfigRegistry(
     }
 
     const mapped = registryService.mapToAgentConfig(existing);
-    await assertRowOrg(mapped, event);
+    await assertRowOrg(mapped, event, "write");
 
     // Kind guard (after the org gate): apps and tools share the registry's
     // recordId namespace, so the agent mutator must not delete them.
@@ -1990,7 +1990,7 @@ export async function publishAgentManifestRegistry(
 
   // Tenancy + role gate BEFORE any mutation (finding 1fcfd11e).
   const mapped = registryService.mapToAgentConfig(existing);
-  await assertRowOrg(mapped, event);
+  await assertRowOrg(mapped, event, "write");
 
   // Kind guard (after the org gate): apps and tools share the registry's
   // recordId namespace, so the agent mutator must not rewrite their manifest.
@@ -2699,7 +2699,7 @@ async function deleteAgentConfig(
       };
     }
 
-    await assertRowOrg(row, event);
+    await assertRowOrg(row, event, "write");
 
     // Kind guard (after the org gate). Rows written before kinds existed
     // carry none and are agents; a row stamped app or tool is not.
