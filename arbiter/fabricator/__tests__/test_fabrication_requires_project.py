@@ -18,6 +18,7 @@ through ``_write_ledger_finding``; both are patched here.
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 from typing import Any
@@ -38,6 +39,14 @@ import index  # noqa: E402
 from design_assessment_gate import (  # noqa: E402
     DesignAssessmentMissingError,
     check_design_assessment,
+)
+
+# Several arbiter directories ship an ``index.py`` (see arbiter/conftest.py). This
+# file calls ``process_event(..., request_type=...)``, which only the fabricator's
+# takes (workerWrapper's third parameter is ``message_attributes``). Fail at
+# collection, with a clear message, if ``index`` is not the fabricator's module.
+assert "request_type" in inspect.signature(index.process_event).parameters, (
+    "`index` is not arbiter/fabricator/index.py"
 )
 
 REASON_STRICT = "fabrication_project_id_missing"
