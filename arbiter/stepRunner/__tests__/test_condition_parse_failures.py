@@ -143,7 +143,9 @@ def _events(capsys):
         try:
             events.append(json.loads(line))
         except json.JSONDecodeError:
-            pass
+            # Intentional: stdout also carries plain-text lines (prints, tracebacks)
+            # that are not structured log events; only JSON lines are collected.
+            continue
     return events
 
 
