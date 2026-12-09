@@ -506,6 +506,16 @@ access in the caller's organisation.
     default is 1.0.
   - The stored values are the trimmed ones.
 
+The frontend has a service (`frontend/src/services/designAssessmentService.ts`)
+for get, start and submit, and a form
+(`frontend/src/components/DesignAssessmentForm.tsx`). The form calls get, calls
+start only when get returns null, reuses a PENDING row, and shows a completed
+row read-only. It applies the same content limits before submit
+(`frontend/src/utils/designAssessmentRules.ts`), keeps an unsent draft per user
+and Project in localStorage, and asks for confirmation because a submitted
+assessment cannot be changed. No page mounts the form yet, and the form does not
+check the caller's role; the server does.
+
 ### Per-registryId authority units (US-ARB-014, Decision #9)
 
 Decision #9 renames `AuthorityUnit.appId` to `AuthorityUnit.registryId`. One
