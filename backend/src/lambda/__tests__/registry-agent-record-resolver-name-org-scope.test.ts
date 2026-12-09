@@ -128,7 +128,12 @@ jest.mock("@aws-sdk/client-cognito-identity-provider", () => ({
 }));
 
 import { handler } from "../registry-agent-record-resolver";
-import { _resetRegistryService } from "../../services/registry-service";
+
+// The real module has no `_resetRegistryService`; the `jest.mock` factory above
+// supplies it, so read it from the mocked module (typed) instead of importing it.
+const { _resetRegistryService } = jest.requireMock(
+  "../../services/registry-service",
+) as { _resetRegistryService: () => void };
 
 type HandlerEvent = Parameters<typeof handler>[0];
 const invokeHandler = handler as (event: HandlerEvent) => Promise<unknown>;
