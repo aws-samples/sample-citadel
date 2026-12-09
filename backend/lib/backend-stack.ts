@@ -3020,16 +3020,25 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
-    // Grant permissions to invoke Bedrock AgentCore Runtime
+    // Grant permissions to invoke Bedrock AgentCore Runtime (CIT-689).
+    // The handler's only Bedrock call is InvokeAgentRuntimeCommand
+    // (agent-message-handler.ts sendMessageToAgentCore, plus the imported
+    // AgentCore adapter), so that is the only action granted. The handler
+    // never calls InvokeModel, and "bedrock-agentcore:InvokeAgent" is not an
+    // AgentCore action. The runtime ARN comes from SSM or from an imported
+    // agent's record and is unknown at synth time, so the grant is pinned to
+    // runtime ARNs of THIS account in any region (an imported same-account
+    // runtime can live in another region; the account segment cannot be
+    // widened). An IAM wildcard also matches the runtime-endpoint segment
+    // the DEFAULT qualifier adds. Cross-account runtimes are reached by
+    // assuming the operator's invoke role (the sts:AssumeRole statement
+    // above), not through this statement. The runtime/* wildcard is
+    // suppressed in bin/app.ts with this reasoning.
     agentMessageHandlerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock-agentcore:InvokeAgent",
-          "bedrock:InvokeModel",
-        ],
-        resources: ["*"], // AgentCore agents can be in different regions
+        actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+        resources: [`arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`],
       }),
     );
 

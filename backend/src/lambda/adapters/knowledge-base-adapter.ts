@@ -309,9 +309,15 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
     dataStoreId: string,
     orgId: string,
     collectionArn: string,
+    embeddingModelArn?: string,
   ): Promise<string> {
     const iamClient = this.platformIamClient();
-    const { accountId } = await this.getAccountContext();
+    const { accountId, region } = await this.getAccountContext();
+    // CIT-689: the service role may invoke only the embedding model its
+    // knowledge base is created with (the same default as the create call).
+    const invokeModelArn =
+      embeddingModelArn ??
+      `arn:aws:bedrock:${region}::foundation-model/${DEFAULT_EMBEDDING_MODEL}`;
     const roleName = this.deriveServiceRoleName(dataStoreId);
 
     // CIT-557: the service role is a citadel-ds-* role, so it is created with
@@ -378,7 +384,7 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
             "bedrock:InvokeModel",
             "bedrock:InvokeModelWithResponseStream",
           ],
-          Resource: ["*"],
+          Resource: [invokeModelArn],
         },
         {
           Effect: "Allow",
@@ -925,6 +931,7 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
           dataStoreId,
           orgId,
           tempCollectionArn,
+          embeddingModelArn,
         );
         await new Promise((resolve) =>
           setTimeout(resolve, this.roleCreationDelayMs),
@@ -1022,7 +1029,12 @@ export class KnowledgeBaseAdapter implements ConnectorAdapter {
     // Path for caller-provided storage config or collectionArn
     let roleArn = config.roleArn as string | undefined;
     if (!roleArn) {
-      roleArn = await this.createServiceRole(dataStoreId, orgId, collectionArn);
+      roleArn = await this.createServiceRole(
+        dataStoreId,
+        orgId,
+        collectionArn,
+        embeddingModelArn,
+      );
       await new Promise((resolve) =>
         setTimeout(resolve, this.roleCreationDelayMs),
       );

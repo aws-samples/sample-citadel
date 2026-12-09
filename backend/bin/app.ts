@@ -970,6 +970,66 @@ if (app.node.tryGetContext("nag") !== "false") {
     ],
   );
 
+  // IAM5 — CIT-689: the handler's AgentCore invoke grant. The runtime id comes
+  // from SSM or from an imported agent's record at run time, so the id segment
+  // stays a wildcard. The account is fixed to this account (a cross-account
+  // runtime is reached through the assumed invoke role above, not this grant).
+  // The region stays a wildcard because an imported same-account runtime can be
+  // in another region (InvokeAgentRuntime takes the region from the agent's
+  // record, agent-message-handler.ts sendMessageToAgentCore).
+  NagSuppressions.addResourceSuppressionsByPath(
+    backendStack,
+    `/${backendStack.stackName}/AgentMessageHandlerFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "bedrock-agentcore:InvokeAgentRuntime only, on runtime ARNs of this account. " +
+          "The runtime id is read from SSM or an imported agent record at run time, so it cannot be named at synth time. " +
+          "The region is a wildcard because an imported same-account runtime can sit in another region. " +
+          "Cross-account runtimes are invoked through the assumed invoke role, not through this statement. " +
+          "Tracked: CIT-689.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock-agentcore:\\*:.*:runtime\\/\\*$/g",
+          },
+        ],
+      },
+    ],
+  );
+
+  // IAM5 — CIT-689: the intake runtime's model invoke grant. Region is a
+  // wildcard because a cross-region inference profile routes to the model in
+  // other regions, so the foundation-model ARN of the profile's target is not
+  // in this stack's region. The model families (anthropic.claude-*, amazon.*)
+  // match the other model-invoking roles in arbiter-stack.ts; the profile
+  // wildcard is limited to this account's inference profiles.
+  NagSuppressions.addResourceSuppressionsByPath(
+    servicesStack,
+    `/${servicesStack.stackName}/AgentIntakeSingleRuntime/ExecutionRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "bedrock:InvokeModel and InvokeModelWithResponseStream on anthropic.claude-* and amazon.* foundation models and on this account's inference profiles. " +
+          "The model id is chosen by the operator in the model catalog, so the version suffix is a wildcard. " +
+          "The region is a wildcard because a cross-region inference profile routes to the model in other regions. " +
+          "Tracked: CIT-689.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock:\\*::foundation-model\\/.+\\*$/g",
+          },
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock:\\*:.*:inference-profile\\/\\*$/g",
+          },
+        ],
+      },
+    ],
+  );
+
   // IAM5 — Phase-2 cross-account INVOKE. When an imported agent's
   // invocation.roleArn is cross-account, the agent-message-handler
   // assumes that operator-supplied invoke role (externalId-gated) and
