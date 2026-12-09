@@ -26,6 +26,10 @@
 #                        authz mode parameter whose value could not be read
 #                        beforehand (default: refuse; --allow-deletions does
 #                        not override it)
+#   --allow-failed-stack-delete
+#                        Delete a stack left in ROLLBACK_COMPLETE or DELETE_FAILED
+#                        so it can be deployed again (default: refuse;
+#                        --allow-deletions does not override it)
 #   --admin-email <addr>  Admin email for initial user (overrides ADMIN_EMAIL env var)
 #   --help               Show this help message
 #
@@ -1186,6 +1190,59 @@ stack_region() {
   esac
 }
 
+# --- Delete a stack that failed to create or delete (CIT-707) ---
+# A stack in ROLLBACK_COMPLETE or DELETE_FAILED cannot be updated, so a retry
+# needs it deleted first. Deleting a stack is destructive and sits outside
+# deletion_gate (which reads cdk diff), so it needs its own explicit flag:
+# --allow-failed-stack-delete. Resources the failed create left behind (fixed
+# names, retained resources) are printed first, so the operator sees what the
+# next create will collide with. A failed delete-stack call or a failed
+# stack-delete-complete wait is an error, not something to carry on past.
+# Args: stack name, region, profile flag ("" or "--profile <name>"), status.
+# Returns 0 when the stack is gone; 1 when refused or the delete failed.
+delete_failed_stack() {
+  local stack_name="$1"
+  local stack_region_arg="$2"
+  local profile_arg="$3"
+  local stack_state="$4"
+
+  local remaining
+  remaining=$(aws cloudformation list-stack-resources \
+    --stack-name "$stack_name" \
+    --region "$stack_region_arg" \
+    $profile_arg \
+    --query "StackResourceSummaries[?ResourceStatus!='DELETE_COMPLETE'].[LogicalResourceId,ResourceType,ResourceStatus,PhysicalResourceId]" \
+    --output text 2>/dev/null || echo "")
+  if [ -n "$remaining" ]; then
+    warn "$stack_name still holds these resources (logical id, type, status, physical id):"
+    echo "$remaining" | sed 's/^/    /' | tee -a "$DEPLOY_LOG"
+  fi
+
+  if [ "${ALLOW_FAILED_STACK_DELETE:-false}" != "true" ]; then
+    err "$stack_name is in $stack_state and must be deleted before it can be deployed again. Refusing to delete it without --allow-failed-stack-delete."
+    err "Check the resources above, then re-run with --allow-failed-stack-delete to delete the stack and deploy it fresh (docs/DEPLOYMENT.md, \"Failed stacks\")."
+    return 1
+  fi
+
+  warn "$stack_name is in $stack_state — deleting it (--allow-failed-stack-delete)..."
+  if ! aws cloudformation delete-stack \
+      --stack-name "$stack_name" \
+      --region "$stack_region_arg" \
+      $profile_arg; then
+    err "delete-stack failed for $stack_name — not deploying."
+    return 1
+  fi
+  if ! aws cloudformation wait stack-delete-complete \
+      --stack-name "$stack_name" \
+      --region "$stack_region_arg" \
+      $profile_arg; then
+    err "$stack_name did not finish deleting (stack-delete-complete failed); it may be in DELETE_FAILED. Fix the blocking resource and re-run."
+    return 1
+  fi
+  ok "$stack_name deleted"
+  return 0
+}
+
 # --- Deploy a single stack with retry ---
 deploy_stack() {
   local stack_name="$1"
@@ -1202,7 +1259,8 @@ deploy_stack() {
   local profile_flag=""
   [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
 
-  # Pre-check: if stack is in ROLLBACK_COMPLETE, delete it first
+  # Pre-check: a stack in ROLLBACK_COMPLETE or DELETE_FAILED cannot be updated.
+  # Delete it first, but only with --allow-failed-stack-delete (CIT-707).
   local stack_status
   stack_status=$(aws cloudformation describe-stacks \
     --stack-name "$stack_name" \
@@ -1212,15 +1270,7 @@ deploy_stack() {
     --output text 2>/dev/null || echo "NOT_FOUND")
 
   if [ "$stack_status" = "ROLLBACK_COMPLETE" ] || [ "$stack_status" = "DELETE_FAILED" ]; then
-      warn "$stack_name is in $stack_status — deleting before redeploy..."
-      aws cloudformation delete-stack \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag
-      aws cloudformation wait stack-delete-complete \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag 2>/dev/null || true
+      delete_failed_stack "$stack_name" "$stack_deploy_region" "$profile_flag" "$stack_status" || return 1
       ok "$stack_name deleted, proceeding with fresh deploy"
     elif [ "$stack_status" = "REVIEW_IN_PROGRESS" ]; then
       # REVIEW_IN_PROGRESS means a first change set was created but never
@@ -1313,15 +1363,8 @@ deploy_stack() {
       --output text 2>/dev/null || echo "NOT_FOUND")
 
     if [ "$stack_status" = "ROLLBACK_COMPLETE" ]; then
-      warn "$stack_name rolled back to ROLLBACK_COMPLETE — cleaning up..."
-      aws cloudformation delete-stack \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag
-      aws cloudformation wait stack-delete-complete \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag 2>/dev/null || true
+      warn "$stack_name rolled back to ROLLBACK_COMPLETE."
+      delete_failed_stack "$stack_name" "$stack_deploy_region" "$profile_flag" "$stack_status" || return 1
     fi
 
     if [ $attempt -lt $max_attempts ]; then
@@ -2198,6 +2241,7 @@ print_usage() {
   echo "  --no-verify          Skip post-deploy health checks and the post-deploy smoke"
   echo "  --expect-ref <ref>   Abort unless HEAD resolves to <ref> (branch name, full or short sha)"
   echo "  --allow-deletions    Proceed even if cdk diff shows resource DELETIONS (default: refuse)"
+  echo "  --allow-failed-stack-delete Delete a stack left in ROLLBACK_COMPLETE or DELETE_FAILED so it can be deployed again (default: refuse; --allow-deletions does not override it)"
   echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse; Lambda layer/version replacements are not gated)"
   echo "  --allow-unbounded-roles Deploy the gateway and arbiter stacks even if minted roles lack their permissions boundary (default: refuse)"
   echo "  --allow-unsnapshotted-mode-parameters Proceed even if the diff deletes a mode parameter whose value could not be read beforehand (default: refuse; --allow-deletions does not override it)"
@@ -2236,6 +2280,7 @@ NO_VERIFY=false
 ADMIN_EMAIL_ARG=""
 EXPECT_REF=""
 ALLOW_DELETIONS=false
+ALLOW_FAILED_STACK_DELETE=false
 ALLOW_REPLACEMENTS=false
 ALLOW_UNBOUNDED_ROLES=false
 ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=false
@@ -2256,6 +2301,7 @@ while [[ $# -gt 0 ]]; do
     --no-verify)      NO_VERIFY=true; shift ;;
     --expect-ref)     EXPECT_REF="$2"; shift 2 ;;
     --allow-deletions) ALLOW_DELETIONS=true; shift ;;
+    --allow-failed-stack-delete) ALLOW_FAILED_STACK_DELETE=true; shift ;;
     --allow-replacements) ALLOW_REPLACEMENTS=true; shift ;;
     --allow-unbounded-roles) ALLOW_UNBOUNDED_ROLES=true; shift ;;
     --allow-unsnapshotted-mode-parameters) ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=true; shift ;;
