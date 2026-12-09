@@ -99,6 +99,7 @@ import {
   TypeMismatchError,
   RegistryLifecycleError,
   RecordResolutionTimeoutError,
+  type RecordResolutionScope,
   type RegistryRecord,
   type RegistryRecordStatusValue,
   type AgentCustomMetadata,
@@ -1383,6 +1384,23 @@ function readAppOrgId(record: RegistryRecord): string | undefined {
 }
 
 /**
+ * The scope for resolving a bound agent's NAME (CIT-737): the app's
+ * organisation, compared the way the binding guard compares it. A name
+ * resolves only to a record of that organisation or of ALL_ORGS; a miss falls
+ * through to the legacy agents row. Throws when the app has no organisation
+ * (callers run it after, or instead of, the guard that fails closed on that).
+ */
+export function appResolutionScope(
+  appRecord: RegistryRecord,
+): RecordResolutionScope {
+  const orgId = readAppOrgId(appRecord);
+  if (!orgId) {
+    throw new Error("ValidationError: the app's organisation is unknown");
+  }
+  return { orgId, matchOrg: newOrgMatcher() };
+}
+
+/**
  * Binding guard shared by `addAppComponent` (agent) and `updateAgentBinding`
  * (CIT-486). Runs inside `commitManifestMutation`'s plan, so it sees the app
  * record read under the lock. The bound record must:
@@ -1423,7 +1441,12 @@ export async function assertAgentBindableToApp(
   const registry = getRegistryService();
   let agentRecord: RegistryRecord | null = null;
   try {
-    const targetRecordId = await registry.resolveRecordId("agent", agentId);
+    // Scoped to the app's organisation (CIT-737): another organisation's
+    // record with this name must not hide the legacy row below.
+    const targetRecordId = await registry.resolveRecordId("agent", agentId, {
+      orgId: appOrgId,
+      matchOrg,
+    });
     agentRecord = await registry.getResource("agent", targetRecordId);
   } catch (err) {
     if (err instanceof TypeMismatchError) {
@@ -3249,6 +3272,7 @@ export async function updateAgentBinding(
           const targetRecordId = await getRegistryService().resolveRecordId(
             "agent",
             input.agentId,
+            appResolutionScope(record),
           );
           targetAgent = await getRegistryService().getResource(
             "agent",

@@ -395,8 +395,17 @@ org-scoped gate denies. Two windows follow from this:
   `orgId='system'`. Admin sees them; non-admin org users see none. If you
   want any of them assigned to a specific org, do a one-time DDB
   `UpdateItem` against the relevant table or extend the backfill script.
-- `resolveRecordId` re-lists the entire Registry on every name-based agent
-  lookup. Add an LRU if this becomes a hotspot.
+- `resolveRecordId` pages the Registry for a name-based agent lookup (bounded
+  by a time budget and a page cap) and caches the hit for 60 seconds per
+  process. Registry names are shared across organisations, so the app binding
+  paths (`addAppComponent`, `updateAgentBinding` including the READY gate, and
+  `publishApp`) pass the app's organisation: a name then resolves only to a
+  record of that organisation or of `All Organizations`, the organisation is
+  part of the cache key, and a miss throws the usual not-found error, so the
+  caller falls through to the legacy agents-table row. Another organisation's
+  record with the same name therefore cannot hide that row. A call without a
+  scope (any other caller) still matches the first record with the name,
+  whatever its organisation.
 - `ORG_MISSING` users (in a group, no `custom:organization`) are reported by
   the attribute sweep but not auto-fixed; an admin must assign the org.
 - `ORG_NO_MEMBERSHIP` users (attribute set, no membership row) are reported
