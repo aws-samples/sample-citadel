@@ -690,6 +690,7 @@ class TestSnapshotContentsArePinned:
         assert names(CompositionContract) == {
             'contract_id', 'party_a', 'party_b', 'authority_precedence', 'invariants',
             'conflict_resolution', 'stop_rights', 'scope', 'escalation_path',
+            'fail_closed',
         }
         assert names(CaseLawEntry) == {
             'case_id', 'pattern', 'resolution', 'encoded_at', 'encoded_by',

@@ -55,9 +55,11 @@ from .models import (
 )
 from .policy_validation import (
     FAIL_CLOSED_KEY,
+    INERT_CONTRACT_CODES,
     UNKNOWN_PATTERN_KEY,
     parse_expiry,
     problem_code,
+    validate_contract,
     validate_case_law,
     validate_layer_rules,
     validate_rule,
@@ -478,7 +480,11 @@ def _authority_unit_from_item(
     )
 
 
-def _composition_contract_from_item(item: dict) -> CompositionContract | None:
+def _composition_contract_from_item(
+    item: dict,
+    enforcement_mode: str | None = None,
+    tally: PolicyTally | None = None,
+) -> CompositionContract | None:
     try:
         contract_id = item["contractId"]
         party_a = item["partyA"]
@@ -490,8 +496,22 @@ def _composition_contract_from_item(item: dict) -> CompositionContract | None:
             list(item.keys()),
         )
         return None
-    invariants = _maybe_json(item.get("invariants"), []) or []
-    stop_rights = _maybe_json(item.get("stopRights"), []) or []
+    problems = validate_contract(item)
+    fail_closed = False
+    if problems:
+        # A party that is not a non-empty string can never match a request
+        # (and a list party is unhashable): the row is inert in every mode.
+        inert = any(problem_code(p) in INERT_CONTRACT_CODES for p in problems)
+        _note_policy_defect(
+            "contract", contract_id, problems, enforcement_mode, tally, always_skip=inert
+        )
+        if inert:
+            return None
+        # Strict keeps the row and flags it. Dropping it would let the pair
+        # fall through to the single-domain permit.
+        fail_closed = enforcement_mode == "strict"
+    invariants = _list_or_empty(item.get("invariants"))
+    stop_rights = _list_or_empty(item.get("stopRights"))
     try:
         conflict_resolution = ConflictResolution(
             item.get("conflictResolution", ConflictResolution.DEFAULT_DENY.value)
@@ -503,12 +523,23 @@ def _composition_contract_from_item(item: dict) -> CompositionContract | None:
         party_a=party_a,
         party_b=party_b,
         authority_precedence=item.get("authorityPrecedence", "none"),
-        invariants=list(invariants),
+        invariants=invariants,
         conflict_resolution=conflict_resolution,
-        stop_rights=list(stop_rights),
+        stop_rights=stop_rights,
         scope=_scope_from_item(item),
         escalation_path=item.get("escalationPath"),
+        fail_closed=fail_closed,
     )
+
+
+def _list_or_empty(raw: Any) -> list:
+    """The stored list attribute, or ``[]`` when it is absent or not a list.
+
+    ``list(value)`` on a dict or a string would turn it into its keys or its
+    characters, so only a real list is kept.
+    """
+    value = _maybe_json(raw, []) or []
+    return list(value) if isinstance(value, list) else []
 
 
 def _case_law_from_item(
@@ -651,15 +682,19 @@ def _load_authority_units(enforcement_mode: str | None = None) -> list[Authority
     return result
 
 
-def _load_composition_contracts() -> list[CompositionContract]:
+def _load_composition_contracts(
+    enforcement_mode: str | None = None,
+) -> list[CompositionContract]:
     items = _scan_table_by_env("COMPOSITION_CONTRACTS_TABLE")
     if items is None:
         return []
     result: list[CompositionContract] = []
+    tally: PolicyTally = {}
     for item in items:
-        contract = _composition_contract_from_item(item)
+        contract = _composition_contract_from_item(item, enforcement_mode, tally)
         if contract is not None:
             result.append(contract)
+    _flush_policy_tally(tally)
     return result
 
 
@@ -1474,7 +1509,7 @@ def load_governance_state(
     authority_units = _apply_registry_filter(
         _load_authority_units(enforcement_mode), registry_id
     )
-    composition_contracts = _load_composition_contracts()
+    composition_contracts = _load_composition_contracts(enforcement_mode)
     case_law = _load_case_law(enforcement_mode)
     constitutional_layers = _load_constitutional_layers(enforcement_mode)
     table_tally: PolicyTally = {}

@@ -18,6 +18,8 @@ import math
 from numbers import Number
 from typing import Any
 
+from .models import ConflictResolution
+
 # Operators the constitutional review (engine.py ``_constitutional_review``)
 # evaluates. Anything else is an unknown operator.
 RULE_OPERATORS: tuple[str, ...] = ("eq", "neq", "exists", "not_exists", "gt", "lt")
@@ -236,3 +238,59 @@ def validate_case_law(row: Any) -> list[str]:
         detail = ", ".join(_describe_pattern_key(k) for k in unknown)
         return [f"{UNKNOWN_PATTERN_KEY}: {detail}"]
     return []
+
+
+# Problem codes ``validate_contract`` reports. A party defect makes the row
+# inert (see ``INERT_CONTRACT_CODES``); the others leave a row the engine can
+# still match, so strict mode flags it instead of dropping it.
+UNKNOWN_CONFLICT_RESOLUTION = "unknown_conflict_resolution"
+INVALID_PARTY_PREFIX = "invalid_party_"
+INERT_CONTRACT_CODES: frozenset[str] = frozenset(
+    {"contract_not_object", "invalid_party_a", "invalid_party_b"}
+)
+CONFLICT_RESOLUTION_VALUES: tuple[str, ...] = tuple(m.value for m in ConflictResolution)
+
+
+def _list_problems(row: dict, key: str, code: str) -> list[str]:
+    """Problems with an optional list attribute (list, or JSON string of one).
+
+    Absent and null are valid: the loader reads them as an empty list.
+    """
+    raw = row.get(key)
+    if raw is None:
+        return []
+    value, err = _parse_json_object(raw)
+    if err is not None:
+        return [f"{code}_unparsable"]
+    if not isinstance(value, list):
+        return [f"{code}_not_list"]
+    return []
+
+
+def validate_contract(row: Any) -> list[str]:
+    """Problems with a raw composition-contract row (empty list when valid).
+
+    * ``partyA`` / ``partyB`` must be non-empty strings (``invalid_party_a``,
+      ``invalid_party_b``). A row with another type can never match a request,
+      and a list or dict party is unhashable, which breaks the engine's index.
+    * ``conflictResolution``, when present, must be one of
+      ``CONFLICT_RESOLUTION_VALUES`` (``unknown_conflict_resolution``). The
+      loader reads an unknown value as ``default_deny``. An absent key is
+      valid and takes that same default.
+    * ``invariants`` and ``stopRights``, when present and not null, must be a
+      list or a JSON string of one. The engine does not read either field.
+    """
+    if not isinstance(row, dict):
+        return ["contract_not_object"]
+    problems: list[str] = []
+    for key, code in (("partyA", "invalid_party_a"), ("partyB", "invalid_party_b")):
+        value = row.get(key)
+        if not isinstance(value, str) or not value:
+            problems.append(code)
+    if "conflictResolution" in row:
+        value = row["conflictResolution"]
+        if not isinstance(value, str) or value not in CONFLICT_RESOLUTION_VALUES:
+            problems.append(f"{UNKNOWN_CONFLICT_RESOLUTION}: {value!r}")
+    problems.extend(_list_problems(row, "invariants", "invariants"))
+    problems.extend(_list_problems(row, "stopRights", "stop_rights"))
+    return problems

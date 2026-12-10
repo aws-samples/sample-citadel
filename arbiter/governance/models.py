@@ -146,17 +146,27 @@ class CompositionContract:
     """
     Governs what happens when two authority domains intersect.
     Four primitives from Article 9: conjunction, disjunction, delegation, precedence.
+
+    The engine reads ``party_a``, ``party_b``, ``authority_precedence``,
+    ``conflict_resolution``, ``scope`` and ``escalation_path``. ``invariants``
+    and ``stop_rights`` are descriptive: they are loaded and shown in the
+    Governance UI, but no engine step evaluates them. In particular
+    ``stop_rights`` gives no party a unilateral stop today. Seed data sets
+    both, so the write path does not refuse them. ``fail_closed`` is set by the
+    loader in strict mode on a row that failed ``validate_contract``; the
+    engine then denies every request the contract governs.
     """
 
     contract_id: str
     party_a: str                                # agent_id
     party_b: str                                # agent_id
     authority_precedence: str                   # party_a | party_b | "none"
-    invariants: list = field(default_factory=list)
+    invariants: list = field(default_factory=list)      # descriptive; not evaluated
     conflict_resolution: ConflictResolution = ConflictResolution.DEFAULT_DENY
-    stop_rights: list = field(default_factory=list)     # agent_ids with unilateral halt
+    stop_rights: list = field(default_factory=list)     # descriptive; not evaluated
     scope: AuthorityScope = field(default_factory=lambda: AuthorityScope("*", "*"))
     escalation_path: str | None = None          # SNS topic ARN or queue URL
+    fail_closed: bool = False                   # loader flag: row failed validation under strict
 
 
 # --- Constitutional Layer ---
@@ -165,16 +175,26 @@ class CompositionContract:
 @dataclass
 class ConstitutionalLayer:
     """
-    One level of the constitutional hierarchy:
-    global constitution -> domain contracts -> pairwise contracts.
-    Evaluated in order: pairwise first, then domain, then global.
+    One constitutional layer: an id and a list of rules.
+
+    The engine reads only ``layer_id`` and ``rules``. Every layer applies to
+    every request, and layers are evaluated in the order the loader returns
+    them (DynamoDB table-scan order). The first violated rule in the first
+    layer that has one produces the DENY, so the order changes which rule the
+    finding names, never whether a request is denied.
+
+    ``layer_type``, ``applies_to`` and ``parent_layer_id`` are descriptive:
+    they are loaded and shown in the Governance UI, but the engine neither
+    orders layers by type nor limits a layer to the agents or domains in
+    ``applies_to``, and it does not follow ``parent_layer_id``. Seed data sets
+    them, so the write path does not refuse them.
     """
 
     layer_id: str
-    layer_type: Literal["global", "domain", "pairwise"]
-    applies_to: list = field(default_factory=list)    # agent_ids or domain names
+    layer_type: Literal["global", "domain", "pairwise"]   # descriptive; no ordering
+    applies_to: list = field(default_factory=list)    # descriptive; agent_ids or domain names, not enforced
     rules: list = field(default_factory=list)          # deterministic rule set
-    parent_layer_id: str | None = None
+    parent_layer_id: str | None = None                 # descriptive; not followed
 
 
 # --- Dispatch Request (governance engine input) ---
