@@ -579,6 +579,16 @@ async function updateWorkflow(
     throw new Error("Workflow not found");
   }
 
+  // CIT-756: everything below (PUBLISHED or not, bound app PUBLISHED or not)
+  // is decided from this row, so the write must be conditioned on this row's
+  // version and status, not on the version the client sent. A client that
+  // read an older or newer row is refused before anything is written.
+  if (input.version !== existing.version) {
+    throw new Error(
+      "Conflict: workflow was modified concurrently. Please retry.",
+    );
+  }
+
   const now = new Date().toISOString();
   const updateExpression: string[] = [];
   const expressionAttributeNames: Record<string, string> = {};
@@ -648,7 +658,6 @@ async function updateWorkflow(
       }
       resetToDraft = true;
       updateExpression.push("#status = :draftStatus");
-      expressionAttributeNames["#status"] = "status";
       expressionAttributeValues[":draftStatus"] = "DRAFT";
     }
     updateExpression.push("#definition = :definition");
@@ -674,8 +683,12 @@ async function updateWorkflow(
 
   updateExpression.push("#version = :nextVersion");
   expressionAttributeNames["#version"] = "version";
-  expressionAttributeValues[":nextVersion"] = input.version + 1;
-  expressionAttributeValues[":currentVersion"] = input.version;
+  expressionAttributeValues[":nextVersion"] = existing.version + 1;
+  // CIT-756: the condition names the version and status of the row that was
+  // read; a publish or unpublish that committed since makes this write fail.
+  expressionAttributeNames["#status"] = "status";
+  expressionAttributeValues[":existingVersion"] = existing.version;
+  expressionAttributeValues[":existingStatus"] = existing.status;
 
   try {
     const result = await docClient.send(
@@ -683,7 +696,8 @@ async function updateWorkflow(
         TableName: WORKFLOWS_TABLE,
         Key: { workflowId: input.workflowId },
         UpdateExpression: `SET ${updateExpression.join(", ")}`,
-        ConditionExpression: "version = :currentVersion",
+        ConditionExpression:
+          "#version = :existingVersion AND #status = :existingStatus",
         ExpressionAttributeNames: expressionAttributeNames,
         ExpressionAttributeValues: expressionAttributeValues,
         ReturnValues: "ALL_NEW",
@@ -1392,6 +1406,14 @@ async function updateWorkflowConfiguration(
   const existing = await getWorkflow(workflowId, userId, event, "write");
   if (!existing) {
     throw new Error("Workflow not found");
+  }
+
+  // CIT-756: same rule as updateWorkflow: the client's version must be the
+  // version of the row that was read.
+  if (version !== existing.version) {
+    throw new Error(
+      "Conflict: workflow was modified concurrently. Please retry.",
+    );
   }
 
   const existingConfig = existing.configuration

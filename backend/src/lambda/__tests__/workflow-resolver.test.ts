@@ -3303,10 +3303,13 @@ describe("workflow-resolver", () => {
       });
       expect(input.ExpressionAttributeValues).toMatchObject({
         ":draftStatus": "DRAFT",
-        ":currentVersion": 4,
+        ":existingVersion": 4,
+        ":existingStatus": "PUBLISHED",
         ":nextVersion": 5,
       });
-      expect(input.ConditionExpression).toBe("version = :currentVersion");
+      expect(input.ConditionExpression).toBe(
+        "#version = :existingVersion AND #status = :existingStatus",
+      );
     });
 
     test("the reset emits workflow.unpublished next to workflow.updated", async () => {
