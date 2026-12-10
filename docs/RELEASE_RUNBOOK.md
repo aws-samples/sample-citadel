@@ -180,7 +180,15 @@ Every promotion produces, durably:
 
 - a **governance ledger finding** (`release-promotion`,
   `release-promotion-approval`) with the deciding `traceId` (fail-closed
-  in shadow and strict);
+  in shadow and strict). Each row is write-once, keyed on the org, agent,
+  environment, release and decision plus the environment pointer's version
+  at the time of the decision and the decider
+  (`backend/src/lambda/utils/release-finding-key.ts`). A retry of one
+  attempt writes the same id and dedupes. A later promotion of the same
+  release, after the pointer moved, or another approver writes its own
+  row, so the ledger names who approved each promotion. Rows written
+  before this keying have ids without the version and the decider and are
+  not rewritten;
 - an **atomic history row** (§8);
 - a best-effort **`citadel.*` event** `release.pointer.moved` (§10).
 

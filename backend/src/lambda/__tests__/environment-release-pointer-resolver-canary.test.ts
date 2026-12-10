@@ -51,6 +51,8 @@ import {
 import * as auth from "../../utils/auth";
 import * as governanceFlag from "../../utils/governance-flag";
 import * as releaseGateEvidence from "../utils/release-gate-evidence";
+import * as releaseGateFindingWriter from "../utils/release-gate-finding-writer";
+import * as releasePromotionApprovalWriter from "../utils/release-promotion-approval-writer";
 import type { ReleaseGateInputs } from "../utils/release-gate";
 import { DEFAULT_PROMOTION_POLICY } from "../utils/release-gate";
 
@@ -607,5 +609,75 @@ describe("canary paths — CIT-662 binding re-checked on the candidate release",
       ),
     ).rejects.toThrow(RECORD_MISMATCH);
     expect(ddbMock.commandCalls(TransactWriteCommand)).toHaveLength(0);
+  });
+});
+
+describe("canary ledger rows carry the pointer version (CIT-754)", () => {
+  function spyWriters() {
+    const gate = jest
+      .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
+      .mockResolvedValue(undefined);
+    const approval = jest
+      .spyOn(
+        releasePromotionApprovalWriter,
+        "writeReleasePromotionApprovalFinding",
+      )
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(governanceFlag, "getGovernanceEnforce")
+      .mockResolvedValue("shadow");
+    return { gate, approval };
+  }
+
+  it("startCanary passes the stable pointer's version to both finding writers", async () => {
+    const { gate, approval } = spyWriters();
+    stubCurrentPointer("DEV", pointer({ version: 7 }));
+    await startCanary(
+      {
+        agentTargetId: "agent-1",
+        environment: "DEV",
+        candidateReleaseId: "release-candidate",
+        percentBasisPoints: 1000,
+        stickiness: "conversation",
+        approval: { approved: true, justification: "ok" },
+      } as never,
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(gate.mock.calls[0][0]).toMatchObject({ expectedPointerVersion: 7 });
+    expect(approval.mock.calls[0][0]).toMatchObject({
+      expectedPointerVersion: 7,
+    });
+  });
+
+  it("promoteCanary passes the pointer's (newer) version, so its rows differ from startCanary's", async () => {
+    const { gate, approval } = spyWriters();
+    stubCurrentPointer(
+      "DEV",
+      pointer({
+        version: 8,
+        canary: {
+          candidateReleaseId: "release-candidate",
+          percentBasisPoints: 1000,
+          stickiness: "conversation",
+          salt: "salt-A",
+          startedAt: "2026-02-01T00:00:00.000Z",
+          startedBy: "user-architect",
+        },
+      }),
+    );
+    await promoteCanary(
+      {
+        agentTargetId: "agent-1",
+        environment: "DEV",
+        approval: { approved: true, justification: "ok" },
+      } as never,
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(gate.mock.calls[0][0]).toMatchObject({ expectedPointerVersion: 8 });
+    expect(approval.mock.calls[0][0]).toMatchObject({
+      expectedPointerVersion: 8,
+    });
   });
 });

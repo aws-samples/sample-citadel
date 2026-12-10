@@ -15,6 +15,7 @@
 import {
   DynamoDBDocumentClient,
   GetCommand,
+  PutCommand,
   QueryCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
@@ -2834,5 +2835,151 @@ describe("handler — environmentReleasePointerHistory query (G6)", () => {
       "BETWEEN :prefix AND :upper",
     );
     void querySpy;
+  });
+});
+
+describe("promotion ledger rows name the promotion attempt (CIT-754)", () => {
+  const LEDGER_TABLE = "citadel-governance-ledger-test";
+  const userA = { ...authContextFor("architect"), userId: "user-a" };
+  const userB = { ...authContextFor("architect"), userId: "user-b" };
+
+  function stubPointerAtVersion(version: number | undefined): void {
+    ddbMock
+      .on(GetCommand, { TableName: POINTERS_TABLE })
+      .resolves({
+        Item:
+          version === undefined
+            ? undefined
+            : {
+                orgId: "org-1",
+                agentTargetId: "agent-1",
+                environment: "PROD",
+                releaseId: "release-other",
+                previousReleaseId: null,
+                promotedAt: "2026-01-01T00:00:00.000Z",
+                promotedBy: "user-a",
+                version,
+              },
+      });
+    stubLadderSatisfied();
+  }
+
+  function setup(): void {
+    ddbMock
+      .on(GetCommand, { TableName: "citadel-agent-releases-test" })
+      .resolves({ Item: release() });
+    ddbMock.on(TransactWriteCommand).resolves({});
+    ddbMock.on(PutCommand).resolves({});
+    stubEvidence(passingInputs());
+  }
+
+  function promoteAs(user: AuthContext) {
+    return promoteEnvironmentReleasePointer(
+      {
+        agentTargetId: "agent-1",
+        environment: "PROD",
+        releaseId: "release-1",
+        approval: { approved: true, justification: "ok" },
+      },
+      user,
+      "org-1",
+    );
+  }
+
+  function ledgerRows(): Record<string, unknown>[] {
+    return ddbMock
+      .commandCalls(PutCommand)
+      .map((c) => c.args[0].input)
+      .filter((i) => i.TableName === LEDGER_TABLE)
+      .map((i) => i.Item as Record<string, unknown>);
+  }
+
+  function rowsOf(category: string): Record<string, unknown>[] {
+    return ledgerRows().filter((r) => r.category === category);
+  }
+
+  test("passes the current pointer's version to both finding writers", async () => {
+    setup();
+    stubPointerAtVersion(3);
+    const gate = jest
+      .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
+      .mockResolvedValue(undefined);
+    const approval = jest
+      .spyOn(
+        releasePromotionApprovalWriter,
+        "writeReleasePromotionApprovalFinding",
+      )
+      .mockResolvedValue(undefined);
+
+    await promoteAs(userA);
+
+    expect(gate.mock.calls[0][0]).toMatchObject({ expectedPointerVersion: 3 });
+    expect(approval.mock.calls[0][0]).toMatchObject({
+      expectedPointerVersion: 3,
+    });
+  });
+
+  test("passes null when the environment has no pointer yet", async () => {
+    setup();
+    stubPointerAtVersion(undefined);
+    const gate = jest
+      .spyOn(releaseGateFindingWriter, "writeReleaseGateFinding")
+      .mockResolvedValue(undefined);
+    const approval = jest
+      .spyOn(
+        releasePromotionApprovalWriter,
+        "writeReleasePromotionApprovalFinding",
+      )
+      .mockResolvedValue(undefined);
+
+    await promoteAs(userA);
+
+    expect(gate.mock.calls[0][0]).toMatchObject({
+      expectedPointerVersion: null,
+    });
+    expect(approval.mock.calls[0][0]).toMatchObject({
+      expectedPointerVersion: null,
+    });
+  });
+
+  test("a second promotion of the same release after the pointer moved writes its own approval and gate rows, naming its own approver", async () => {
+    setup();
+    stubPointerAtVersion(1);
+    await promoteAs(userA);
+    stubPointerAtVersion(3); // PROD moved to another release in between
+    await promoteAs(userB);
+
+    const approvals = rowsOf("release-promotion-approval");
+    expect(approvals).toHaveLength(2);
+    expect(approvals.map((r) => r.decided_by)).toEqual(["user-a", "user-b"]);
+    expect(new Set(approvals.map((r) => r.findingId)).size).toBe(2);
+
+    const gates = rowsOf("release-promotion");
+    expect(gates).toHaveLength(2);
+    expect(new Set(gates.map((r) => r.findingId)).size).toBe(2);
+  });
+
+  test("a later approver against the same pointer version gets its own approval row", async () => {
+    setup();
+    stubPointerAtVersion(2);
+    await promoteAs(userA);
+    await promoteAs(userB);
+
+    const approvals = rowsOf("release-promotion-approval");
+    expect(approvals.map((r) => r.decided_by)).toEqual(["user-a", "user-b"]);
+    expect(new Set(approvals.map((r) => r.findingId)).size).toBe(2);
+  });
+
+  test("a retry by the same user against the same pointer version writes the same ids (still dedupes)", async () => {
+    setup();
+    stubPointerAtVersion(2);
+    await promoteAs(userA);
+    await promoteAs(userA);
+
+    const approvals = rowsOf("release-promotion-approval");
+    expect(approvals).toHaveLength(2);
+    expect(approvals[0].findingId).toBe(approvals[1].findingId);
+    const gates = rowsOf("release-promotion");
+    expect(gates[0].findingId).toBe(gates[1].findingId);
   });
 });
