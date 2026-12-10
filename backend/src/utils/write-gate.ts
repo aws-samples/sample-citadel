@@ -150,6 +150,7 @@ async function evaluateProject(
       row.projectId ?? "",
       createAuthContext(event).userId,
       event,
+      "write",
     );
   } catch (err) {
     return {
@@ -283,7 +284,7 @@ async function evaluateConversation(
   }
   if (!row.projectId) return null;
   try {
-    await assertProjectAccess(row.projectId, auth.userId, event);
+    await assertProjectAccess(row.projectId, auth.userId, event, "write");
   } catch (err) {
     return {
       reason: "project_access_denied",

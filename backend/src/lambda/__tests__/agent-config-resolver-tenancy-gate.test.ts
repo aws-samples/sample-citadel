@@ -596,7 +596,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       identity: Record<string, unknown> = {},
     ) => ({ info: { fieldName }, arguments: args, identity });
 
-    test("dispatch calls assertProjectOrgAccess(projectId, event) BEFORE activation runs", async () => {
+    test('dispatch calls assertProjectOrgAccess(projectId, event, "write") BEFORE activation runs', async () => {
       mockAssertProjectOrgAccess.mockResolvedValue(undefined);
       // Provide one GSI row so the zero-records ValidationError does not fire.
       dynamoMock.on(QueryCommand).resolves({
@@ -635,6 +635,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(mockAssertProjectOrgAccess).toHaveBeenCalledWith(
         "proj-1",
         expect.anything(),
+        "write",
       );
     });
 

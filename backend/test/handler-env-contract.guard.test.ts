@@ -119,6 +119,29 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // registry-service -> record-visibility -> auth -> "../types" re-exports
   // types only, so no ENVIRONMENT read is reachable at runtime.
   "conversation-resolver": new Set(["ENVIRONMENT"]),
+
+  // utils/project-access.ts reads the role-gate mode (ROLE_GATE_PARAMETER, and
+  // ENVIRONMENT through utils/emf.ts) only for a platform admin WRITE on
+  // another organisation's project (CIT-657 PR 5). These five handlers call
+  // assertProjectAccess with access "read" and never write, so the read is
+  // never reached and they get no SSM grant (least privilege).
+  // test/project-access-read-only-handlers.guard.test.ts proves that every
+  // call in these files passes the literal "read"; a "write" call there fails
+  // it and must be wired with ROLE_GATE_PARAMETER, ENVIRONMENT and the grant.
+  "document-resolver": new Set(["ROLE_GATE_PARAMETER", "ENVIRONMENT"]),
+  "assessment-progress-resolver": new Set([
+    "ROLE_GATE_PARAMETER",
+    "ENVIRONMENT",
+  ]),
+  "design-progress-subscription-authorizer": new Set([
+    "ROLE_GATE_PARAMETER",
+    "ENVIRONMENT",
+  ]),
+  "project-subscription-authorizer": new Set([
+    "ROLE_GATE_PARAMETER",
+    "ENVIRONMENT",
+  ]),
+  "generate-report-url": new Set(["ROLE_GATE_PARAMETER", "ENVIRONMENT"]),
 };
 
 // ---------------------------------------------------------------------------

@@ -194,7 +194,7 @@ export async function createExecutionSpecification(
     throw new Error("ValidationError: projectId is required");
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(input.projectId, event);
+    await assertProjectOrgAccess(input.projectId, event, "write");
   }
   if (!Array.isArray(input.sourceAdrIds) || input.sourceAdrIds.length === 0) {
     throw new Error("ValidationError: sourceAdrIds must be a non-empty array");
@@ -310,7 +310,7 @@ export async function submitExecutionSpecification(
   const spec = await getExecutionSpecification(specId);
   if (!spec) throw new Error(`ExecutionSpecification not found: ${specId}`);
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   execSpecLifecycle.validateTransition(spec.status, "PENDING_REVIEW");
   return updateStatus(specId, spec.version, spec.status, "PENDING_REVIEW", {
@@ -333,7 +333,7 @@ export async function approveExecutionSpecification(
   // in the module (approval changes a governance decision's state), so
   // nothing state-changing may happen before this gate passes.
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   // Strict: an APPROVED spec must not be approved again (that would rewrite
   // approvedAt/approvedBy and re-emit the approval event).
@@ -425,7 +425,7 @@ export async function rejectExecutionSpecification(
   let orgAccessError: unknown;
   if (spec && event !== undefined) {
     try {
-      await assertProjectOrgAccess(spec.projectId, event);
+      await assertProjectOrgAccess(spec.projectId, event, "write");
     } catch (err) {
       orgAccessError = err;
     }
@@ -499,7 +499,7 @@ export async function reviseExecutionSpecification(
   const spec = await getExecutionSpecification(specId);
   if (!spec) throw new Error(`ExecutionSpecification not found: ${specId}`);
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   execSpecLifecycle.validateTransition(spec.status, "DRAFT");
 

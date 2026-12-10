@@ -1,5 +1,5 @@
 {
-  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does; read+write for a shared gate with both kinds of caller. decision: keep, keep-and-audit (a cross-organisation read), or confine-pr4/5/6 (the PR that confines the write path to the caller's own organisation). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
+  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does; read+write for a shared gate with both kinds of caller. decision: keep, keep-and-audit (a cross-organisation read), confined (the write path is confined to the caller's own organisation: PR 4 and PR 5), or confine-pr6 (the PR that will confine it). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
   "derivedAt": "origin/main 11117637, 2026-12-07",
   "sites": [
     {
@@ -910,9 +910,9 @@
       "count": 1,
       "group": "c",
       "access": "read+write",
-      "decision": "confine-pr5",
+      "decision": "confined",
       "planSite": 35,
-      "note": "gets a required access argument; tenant content reads are open question 2 of the plan"
+      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited"
     },
     {
       "file": "backend/src/utils/project-org-access.ts",
@@ -921,9 +921,9 @@
       "count": 1,
       "group": "c",
       "access": "read+write",
-      "decision": "confine-pr5",
+      "decision": "confined",
       "planSite": 36,
-      "note": "gets a required access argument; passes before the project is read"
+      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited"
     },
     {
       "file": "backend/src/utils/record-visibility.ts",

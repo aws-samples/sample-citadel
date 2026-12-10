@@ -17,6 +17,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
 import { projectAccessAllowed } from "./project-access-policy";
+import { adminWriteRefused } from "./platform-admin-confinement";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
@@ -57,15 +58,25 @@ export class ProjectAccessDeniedError extends Error {
  * BEFORE constructing any S3 key, presigning any URL, reading conversation
  * history, or dispatching any agent message.
  *
- * `access` says what the caller does with the project, for the platform-admin
- * audit (CIT-657): an admin on another organisation's project is reported, as
- * a write unless the caller says it only reads. PR 5 makes it required.
+ * `access` says what the caller does with the project and is required, so the
+ * compiler lists every caller (CIT-657 PR 5). It decides what a PLATFORM ADMIN
+ * may do:
+ *   - "read": the admin passes and the use is audited
+ *     (platform-admin-audit.ts).
+ *   - "write": an admin writing a project of ANOTHER organisation is confined
+ *     to its own organisation, staged by the role-gate mode
+ *     (platform-admin-confinement.ts): strict refuses with
+ *     {@link ProjectAccessDeniedError} before the caller's first write,
+ *     shadow and permissive allow it and record a would-block metric. An admin
+ *     with no organisation claim belongs to no organisation. A legacy project
+ *     without an organisation is not another organisation's.
+ * A non-admin caller is judged the same whatever `access` says.
  */
 export async function assertProjectAccess(
   projectId: string,
   userId: string,
   event: unknown,
-  access: PlatformAdminAccess = "write",
+  access: PlatformAdminAccess,
 ): Promise<void> {
   if (!projectId) {
     throw new ProjectAccessDeniedError("Access denied");
@@ -99,8 +110,19 @@ export async function assertProjectAccess(
     throw new ProjectAccessDeniedError("Access denied");
   }
 
-  // Admin bypass: cross-org access to EXISTING projects is permitted.
+  // Admin: cross-org READS of EXISTING projects pass and are audited; a WRITE
+  // on another organisation's project is confined (CIT-657 PR 5).
   if (isAdminFromEvent(event)) {
+    if (
+      access === "write" &&
+      (await adminWriteRefused(
+        event,
+        "project-access#assertProjectAccess",
+        project.organization,
+      ))
+    ) {
+      throw new ProjectAccessDeniedError("Access denied");
+    }
     auditCrossOrg(
       event,
       "project-access#assertProjectAccess",

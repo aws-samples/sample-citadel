@@ -189,7 +189,7 @@ export async function startInterrogationRound(
     throw new Error("ValidationError: projectId is required");
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   const row: InterrogationRound = {
@@ -273,7 +273,7 @@ export async function injectConstraints(
   }
 
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Only IN_PROGRESS and REVISED rounds accept new constraints (per the
@@ -340,7 +340,7 @@ export async function stabiliseRound(
   }
 
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Idempotent early-return mirrors lockADR. A retry of
