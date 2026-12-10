@@ -91,8 +91,7 @@ export function assertTokenHasOrganisation(idToken: string): void {
         'call would fail with "Organisation could not be determined". The claim ' +
         "comes from a membership row (UserOrgMembership), not from the custom:organization " +
         "attribute: have an admin run assignUserRole for the fixture user (this " +
-        "also adds the architect group; step 1b also adds project_manager), then " +
-        "run again. See RUNBOOK.md " +
+        "also adds the architect group), then run again. See RUNBOOK.md " +
         '("One-time operator setup", step 1).',
     );
   }
@@ -102,7 +101,9 @@ export function assertTokenHasOrganisation(idToken: string): void {
  * What the harness's AppSync calls demand of the token's groups. The backend
  * checks `hasPermission` against `cognito:groups` only, and the admin group
  * holds every permission. `roles` lists the groups that hold `permission`, the
- * first non-admin one being the one to name when it is missing. The test in
+ * first non-admin one being the one to name when it is missing. There is no
+ * project:create row: the harness never calls createProject (CIT-728), so the
+ * architect group is enough. The test in
  * backend/test/release-smoke-preflight-roles.test.ts compares this table with
  * the real `hasPermission`, so it cannot drift from backend/src/utils/auth.ts.
  */
@@ -111,11 +112,6 @@ export const FIXTURE_ROLE_REQUIREMENTS: ReadonlyArray<{
   readonly roles: readonly string[];
   readonly operations: readonly string[];
 }> = [
-  {
-    permission: "project:create",
-    roles: ["project_manager", "admin"],
-    operations: ["createProject"],
-  },
   {
     permission: "spec:approve",
     roles: ["architect", "admin"],
@@ -164,12 +160,13 @@ function readGroupsClaim(claims: Record<string, unknown>): string[] {
 }
 
 /**
- * Preflight: fails before any AppSync call when the token's groups do not
- * cover every permission the harness needs (FIXTURE_ROLE_REQUIREMENTS). No
- * single non-admin group does: project:create is held by project_manager, the
- * rest by architect. A user in architect alone signed in, passed the
- * organisation check, and then failed at createProject (2026-12-09 dev run).
- * The message names each missing role and what needs it, and never echoes the
+ * Preflight: fails before any AppSync call when the token's groups do not cover
+ * every permission the harness needs (FIXTURE_ROLE_REQUIREMENTS). The architect
+ * group covers all of them (CIT-728: the harness no longer creates a project,
+ * so project:create is not needed); admin also does. A user with no groups, or
+ * in developer, project_manager or org-admin only, signs in, passes the
+ * organisation check and then fails at its first spec or eval write. The
+ * message names each missing role and what needs it, and never echoes the
  * token.
  */
 export function assertTokenRolesCoverFixture(idToken: string): void {
@@ -194,12 +191,10 @@ export function assertTokenRolesCoverFixture(idToken: string): void {
   throw new Error(
     `The fixture user's ID token is in group(s) [${groups.join(", ") || "none"}], ` +
       `which do not cover what the harness calls. Missing role: ` +
-      `${missingRoles.join(", ")}. Not covered: ${needs}. No single group covers ` +
-      `every step, so the user needs architect and project_manager together ` +
-      `(the admin group alone also covers all of them). assignUserRole keeps ` +
-      `one group per user, so an admin adds the second group by hand after ` +
-      `it, with admin-add-user-to-group. See RUNBOOK.md ("One-time operator ` +
-      `setup", step 1b) for the permission table and the commands.`,
+      `${missingRoles.join(", ")}. Not covered: ${needs}. The architect group ` +
+      `covers every step (the admin group alone also would). An admin gives ` +
+      `it with assignUserRole. See RUNBOOK.md ("One-time operator setup", ` +
+      `step 1b) for the permission table and the command.`,
   );
 }
 
@@ -245,8 +240,8 @@ export async function cognitoAuth(): Promise<string> {
         `(SMOKE_FIXTURE_USERNAME). This harness never creates that user — ` +
         `see RUNBOOK.md ("One-time operator setup") to create ` +
         `the user, then have an admin give it a membership row in ` +
-        `SMOKE-RELEASE-FIXTURE-ORG and the architect and project_manager ` +
-        `groups (RUNBOOK.md step 1b). ` +
+        `SMOKE-RELEASE-FIXTURE-ORG and the architect group ` +
+        `(RUNBOOK.md step 1b). ` +
         `Underlying error: ${err instanceof Error ? err.message : String(err)}`,
     );
   }

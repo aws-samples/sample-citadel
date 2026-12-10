@@ -6,19 +6,30 @@
  * `cutAgentRelease` / `promoteEnvironmentReleasePointer` READ but never
  * write, per the field-by-field validation read directly out of
  * backend/src/lambda/release-resolver.ts and
- * environment-release-pointer-resolver.ts:
+ * environment-release-pointer-resolver.ts, EXCEPT the two prerequisites an
+ * operator creates once per environment (CIT-728):
  *
- *   - a Project (owner = the fixture Cognito user, so
+ *   - a Project (owner = a user of SENTINEL_ORG, so
  *     resolveExecSpecOrgId's Project.owner -> lookupUserOrganization path
- *     resolves to SENTINEL_ORG)
- *   - an APPROVED agent registry record via createAgentConfig (AppSync
- *     createAgentConfig -> createAgentConfigRegistry ->
- *     RegistryService.createResource + submitForApproval,
- *     customDescriptorContent.orgId = the caller's org, exactly what
- *     cutAgentRelease's registry check reads). The registry assigns the
- *     record's id; the harness finds the record by name (listAgentConfigs)
- *     or creates it, and uses the id the registry returns. That recordId is
- *     the agentTargetId everywhere below (see "AGENT IDENTITY").
+ *     resolves to SENTINEL_ORG). The harness only READS it (listProjects).
+ *     createProject needs project:create, held only by project_manager and
+ *     admin, and the fixture user is an architect only, so an operator
+ *     creates the project once (RUNBOOK.md, step 1d).
+ *   - an APPROVED agent registry record (RegistryService.createResource +
+ *     submitForApproval, customDescriptorContent.orgId = the caller's org,
+ *     exactly what cutAgentRelease's registry check reads). The harness only
+ *     READS it (listAgentConfigs, by name, with its registryStatus). Without
+ *     registry auto-approval a record is APPROVED only by an admin's
+ *     decision, which the harness can neither make nor fake, so an operator
+ *     creates the record and an admin approves it once (RUNBOOK.md, step
+ *     1d). The registry assigns the record's id; that recordId is the
+ *     agentTargetId everywhere below (see "AGENT IDENTITY").
+ *
+ *     The harness sends neither createProject nor createAgentConfig and
+ *     writes neither row directly. When either is missing, or the record is
+ *     not APPROVED, arrange() stops before it writes anything and says what
+ *     the operator must do.
+ *
  *   - an APPROVED ExecutionSpecification (createExecutionSpecification ->
  *     approveExecutionSpecification)
  *   - a DEDICATED THROWAWAY EvalSuite (createEvalSuite) + one EvalCase
@@ -37,9 +48,9 @@
  *
  * IDEMPOTENCY / BOUNDED-ROW GUARANTEE (constraint: "re-running must
  * converge, not accumulate"):
- *   - Project / EvalSuite / ExecutionSpecification IDs are server-minted
- *     (uuidv4) on every AppSync create call — there is no field in any of
- *     createProject / createEvalSuite / createExecutionSpecification that
+ *   - EvalSuite / ExecutionSpecification IDs are server-minted
+ *     (uuidv4) on every AppSync create call — there is no field in either of
+ *     createEvalSuite / createExecutionSpecification that
  *     lets a caller pin a deterministic id. So "create-if-absent" here
  *     means "list, find-by-sentinel-name, create only if not found",
  *     never "create, ignore AlreadyExists" — the fixed set is enforced by
@@ -175,31 +186,12 @@ const LIST_PROJECTS = /* GraphQL */ `
   }
 `;
 
-const CREATE_PROJECT = /* GraphQL */ `
-  mutation CreateProject($input: CreateProjectInput!) {
-    createProject(input: $input) {
-      id
-      name
-      owner
-    }
-  }
-`;
-
 const LIST_AGENT_CONFIGS = /* GraphQL */ `
   query ListAgentConfigs {
     listAgentConfigs {
       agentId
       name
-    }
-  }
-`;
-
-const CREATE_AGENT_CONFIG = /* GraphQL */ `
-  mutation CreateAgentConfig($input: CreateAgentConfigInput!) {
-    createAgentConfig(input: $input) {
-      agentId
-      orgId
-      state
+      registryStatus
     }
   }
 `;
@@ -381,59 +373,64 @@ export async function arrange(): Promise<ArrangeResult> {
   const token = await cognitoAuth();
   const callerOrgId = SENTINEL_ORG;
 
-  // ---- Project (owner = fixture user; owner's Cognito profile carries
-  // custom:organization = SENTINEL_ORG, so resolveExecSpecOrgId's
-  // Project.owner -> lookupUserOrganization path resolves correctly) ----
+  // ---- Project: READ ONLY (CIT-728). An operator created it once, in the
+  // fixture organisation (RUNBOOK.md, step 1d). listProjects is scoped to
+  // the caller's organisation. The harness never calls createProject: that
+  // needs project:create, which the architect group lacks. ----
   const existingProjects = await appsyncRequest<{
     listProjects: { items: { id: string; name: string; owner: string }[] };
   }>(token, LIST_PROJECTS);
-  let projectId = existingProjects.listProjects.items.find(
+  const projectId = existingProjects.listProjects.items.find(
     (p) => p.name === SENTINEL_PROJECT_NAME,
   )?.id;
   if (!projectId) {
-    const created = await appsyncRequest<{
-      createProject: { id: string };
-    }>(token, CREATE_PROJECT, {
-      input: {
-        name: SENTINEL_PROJECT_NAME,
-        description:
-          "Throwaway project owned by the release-path smoke fixture harness. Never used by any shipped seed data.",
-      },
-    });
-    projectId = created.createProject.id;
+    throw new Error(
+      `Prerequisite missing: project ${SENTINEL_PROJECT_NAME} was not found in ` +
+        `organisation ${callerOrgId}. This harness does not create projects ` +
+        `(that needs project:create, which the fixture user's architect group ` +
+        `does not hold). An operator creates it once, as a user of ` +
+        `${callerOrgId} who holds project_manager or admin: see ` +
+        `scripts/smoke/release-path/RUNBOOK.md ("One-time operator setup", ` +
+        `step 1d). Nothing was written.`,
+    );
   }
 
-  // ---- APPROVED agent registry record ----
-  // createAgentConfig -> createAgentConfigRegistry derives orgId from the
-  // caller's own org claim (never trusts client input) and, with state:
-  // active, submits the new record for approval (APPROVED when the registry
-  // auto-approves). The REGISTRY assigns the recordId: input.agentId is only
-  // a hint, and the AppSync result's `agentId` is the real recordId. That
-  // recordId is what cutAgentRelease must be given as agentTargetId (CIT-639
-  // binding rule). So look the record up by name first (listAgentConfigs is
-  // scoped to the caller's org) and create it only when it is absent.
+  // ---- Agent registry record: READ ONLY (CIT-728). An operator created it
+  // once and an admin approved it (RUNBOOK.md, step 1d). The harness finds it
+  // by name (listAgentConfigs is scoped to the caller's org) and takes its
+  // REGISTRY-ASSIGNED recordId, which is what cutAgentRelease must be given as
+  // agentTargetId (CIT-639 binding rule). It never calls createAgentConfig and
+  // never decides an approval: without registry auto-approval only an admin
+  // can, and cutAgentRelease refuses a record that is not APPROVED. ----
   const existingAgents = await appsyncRequest<{
-    listAgentConfigs: { agentId: string; name: string | null }[] | null;
+    listAgentConfigs:
+      | { agentId: string; name: string | null; registryStatus?: string | null }[]
+      | null;
   }>(token, LIST_AGENT_CONFIGS);
-  let registryRecordId = (existingAgents.listAgentConfigs ?? []).find(
+  const agentRecord = (existingAgents.listAgentConfigs ?? []).find(
     (a) => a.name === SENTINEL_AGENT_NAME,
-  )?.agentId;
-  if (!registryRecordId) {
-    const createdAgent = await appsyncRequest<{
-      createAgentConfig: { agentId: string };
-    }>(token, CREATE_AGENT_CONFIG, {
-      input: {
-        agentId: SENTINEL_AGENT_NAME,
-        config: JSON.stringify({
-          name: SENTINEL_AGENT_NAME,
-          marker: "SMOKE-RELEASE-FIXTURE-AGENT-CONFIG",
-        }),
-        state: "active",
-        categories: ["smoke-release-fixture"],
-      },
-    });
-    registryRecordId = createdAgent.createAgentConfig.agentId;
+  );
+  if (!agentRecord) {
+    throw new Error(
+      `Prerequisite missing: the agent registry record ${SENTINEL_AGENT_NAME} ` +
+        `was not found in organisation ${callerOrgId}. This harness does not ` +
+        `create agent records. An operator creates it once (as the fixture ` +
+        `user, with createAgentConfig) and a platform admin approves it: see ` +
+        `scripts/smoke/release-path/RUNBOOK.md ("One-time operator setup", ` +
+        `step 1d). Nothing was written.`,
+    );
   }
+  if (agentRecord.registryStatus !== "APPROVED") {
+    throw new Error(
+      `Prerequisite not met: the agent registry record ${SENTINEL_AGENT_NAME} ` +
+        `has registry status ${agentRecord.registryStatus ?? "none"}, but ` +
+        `cutAgentRelease needs APPROVED. This harness does not approve ` +
+        `records: a platform admin decides it (the console's /approvals page): ` +
+        `see scripts/smoke/release-path/RUNBOOK.md ("One-time operator ` +
+        `setup", step 1d). Nothing was written.`,
+    );
+  }
+  const registryRecordId = agentRecord.agentId;
   const agentTargetId = registryRecordId;
 
   // ---- APPROVED ExecutionSpecification ----
