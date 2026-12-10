@@ -125,11 +125,14 @@ jest.mock("@aws-sdk/client-sts", () => {
 
 // The trust guard: PolicyManager loads it on first cross-account use.
 const mockGuard = jest.fn();
+// The organisation's enforcement mode (CIT-731): strict or not.
+const mockStrict = jest.fn();
 jest.mock("../../utils/cross-account-trust-guard", () => {
   const actual = jest.requireActual("../../utils/cross-account-trust-guard");
   return {
     ...actual,
     assertCrossAccountTrust: (...args: unknown[]) => mockGuard(...args),
+    isStrictForOrg: (...args: unknown[]) => mockStrict(...args),
   };
 });
 
@@ -582,5 +585,288 @@ describe("CIT-652 updateDataStore pins config.crossAccountRoleArn", () => {
     installDynamo({ bucketName: "b" });
     await update({ bucketName: "b2" });
     expect(wrote()).toBe(true);
+  });
+});
+
+const THIRD = "111122223333";
+const THIRD_ANALYSIS = `arn:aws:iam::${THIRD}:role/CitadelAnalysis`;
+
+describe("CIT-731 updateDataStore validates config.analysisRoleArn", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockStsCalls.length = 0;
+    __resetExternalIdCacheForTests();
+    delete process.env.EXTERNAL_ID_LEGACY_CUTOFF;
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  const update = (config: Record<string, unknown>) =>
+    handler(
+      event("updateDataStore", {
+        input: { dataStoreId: "ds-1", version: 1, config },
+      }),
+    );
+  const wrote = () => dynamoTypes().includes("Update");
+  const storedConfig = () => {
+    const call = mockDynamoSend.mock.calls
+      .map((c) => c[0] as { _type?: string; input?: any })
+      .find((c) => c._type === "Update");
+    return JSON.parse(call?.input.ExpressionAttributeValues[":config"]);
+  };
+
+  it.each([
+    ["an analysis role in a third account", THIRD_ANALYSIS],
+    ["a malformed ARN", "not-an-arn"],
+    ["an IAM user ARN", `arn:aws:iam::${FOREIGN}:user/someone`],
+    ["a role of the platform account", DS_ROLE],
+    ["a number", 12345],
+    ["an object", { arn: FOREIGN_ANALYSIS }],
+    ["an ARN with a leading space", ` ${FOREIGN_ANALYSIS}`],
+  ])("refuses %s and writes nothing", async (_label, value) => {
+    installDynamo(CROSS_CONFIG);
+    await expect(
+      update({ ...CROSS_CONFIG, analysisRoleArn: value }),
+    ).rejects.toThrow(/analysisRoleArn|Invalid resource reference/);
+    expect(wrote()).toBe(false);
+  });
+
+  it("refuses adding an analysis role to a store with no cross-account role", async () => {
+    installDynamo({ bucketName: "b" });
+    await expect(
+      update({ bucketName: "b", analysisRoleArn: FOREIGN_ANALYSIS }),
+    ).rejects.toThrow(/analysisRoleArn/);
+    expect(wrote()).toBe(false);
+  });
+
+  it("refuses an analysis role on a store whose role is in the platform account", async () => {
+    const same = `arn:aws:iam::${PLATFORM}:role/SameAccountRole`;
+    installDynamo({ bucketName: "b", crossAccountRoleArn: same });
+    await expect(
+      update({
+        bucketName: "b",
+        crossAccountRoleArn: same,
+        analysisRoleArn: FOREIGN_ANALYSIS,
+      }),
+    ).rejects.toThrow(/analysisRoleArn/);
+    expect(wrote()).toBe(false);
+  });
+
+  it("refuses a new analysis role when the organisation has no external id", async () => {
+    installDynamo(CROSS_CONFIG, null);
+    await expect(
+      update({
+        ...CROSS_CONFIG,
+        analysisRoleArn: `arn:aws:iam::${FOREIGN}:role/Other`,
+      }),
+    ).rejects.toThrow();
+    expect(wrote()).toBe(false);
+  });
+
+  it("accepts an analysis role in the customer role's account and stores it", async () => {
+    installDynamo(CROSS_CONFIG);
+    const other = `arn:aws:iam::${FOREIGN}:role/OtherAnalysis`;
+    await update({ ...CROSS_CONFIG, analysisRoleArn: other });
+    expect(storedConfig().analysisRoleArn).toBe(other);
+  });
+
+  it("accepts removing the analysis role", async () => {
+    installDynamo(CROSS_CONFIG);
+    const { analysisRoleArn: _drop, ...without } = CROSS_CONFIG;
+    await update(without);
+    expect(wrote()).toBe(true);
+    expect(storedConfig().analysisRoleArn).toBeUndefined();
+  });
+
+  it("accepts an empty analysis role", async () => {
+    installDynamo(CROSS_CONFIG);
+    await update({ ...CROSS_CONFIG, analysisRoleArn: "" });
+    expect(wrote()).toBe(true);
+  });
+
+  it("a store with no analysis role updates as before", async () => {
+    installDynamo({ bucketName: "b" });
+    await update({ bucketName: "b2" });
+    expect(wrote()).toBe(true);
+  });
+
+  it("a legacy same-account row may send back the value it already holds", async () => {
+    const legacy = { bucketName: "b", analysisRoleArn: "legacy-value" };
+    installDynamo(legacy);
+    await update({ ...legacy, bucketName: "b2" });
+    expect(wrote()).toBe(true);
+  });
+});
+
+describe("CIT-731 a stored cross-account configuration that fails validation, under strict", () => {
+  const INVALID_CONFIGS: Array<[string, Record<string, unknown>]> = [
+    [
+      "an analysis role in a third account",
+      { ...CROSS_CONFIG, analysisRoleArn: THIRD_ANALYSIS },
+    ],
+    ["a malformed analysis role", { ...CROSS_CONFIG, analysisRoleArn: "x" }],
+    [
+      "a non-string analysis role",
+      { ...CROSS_CONFIG, analysisRoleArn: { a: 1 } },
+    ],
+    [
+      "a malformed customer role",
+      { bucketName: "b", crossAccountRoleArn: "not-an-arn" },
+    ],
+  ];
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockStsCalls.length = 0;
+    __resetExternalIdCacheForTests();
+    delete process.env.EXTERNAL_ID_LEGACY_CUTOFF;
+    mockAdapter.disconnect.mockResolvedValue(undefined);
+    mockAdapter.deprovision.mockResolvedValue(undefined);
+    mockIamSend.mockReset().mockResolvedValue({});
+    mockSecretsSend.mockReset().mockResolvedValue({});
+    mockWriteAuditRow.mockReset().mockResolvedValue("finding-1");
+    mockGuard.mockReset().mockResolvedValue(undefined);
+    mockStrict.mockReset().mockResolvedValue(true);
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  describe.each(INVALID_CONFIGS)("%s", (_label, config) => {
+    it("delete writes one ledger row before any clean-up, then finishes the platform-side clean-up", async () => {
+      installDynamo(config, undefined, {
+        secretArn: "arn:aws:secretsmanager:us-east-1:123456789012:secret:s",
+      });
+      const order: string[] = [];
+      mockWriteAuditRow.mockImplementation(async () => {
+        order.push("ledger");
+        return "finding-1";
+      });
+      mockSecretsSend.mockImplementation(async () => {
+        order.push("secret");
+        return {};
+      });
+      mockIamSend.mockImplementation(async () => {
+        order.push("deleteRole");
+        return {};
+      });
+
+      const result = await handler(event("deleteDataStore"));
+
+      expect(result).toEqual(expect.objectContaining({ success: true }));
+      expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+      expect(mockWriteAuditRow).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: "datastore-delete-trust-refused",
+          decision: "deny",
+          orgId: "org-test",
+          targetAgent: "ds-1",
+        }),
+      );
+      expect(order[0]).toBe("ledger");
+      expect(order.filter((o) => o === "ledger")).toHaveLength(1);
+      expect(order).toContain("secret");
+      expect(order).toContain("deleteRole");
+      expect(dynamoTypes()).toContain("Delete");
+      expect(mockAdapter.disconnect).not.toHaveBeenCalled();
+      expect(assumeCalls()).toEqual([]);
+    });
+
+    it("delete fails and removes nothing when the ledger row cannot be written", async () => {
+      installDynamo(config, undefined, {
+        secretArn: "arn:aws:secretsmanager:us-east-1:123456789012:secret:s",
+      });
+      mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+
+      await expect(handler(event("deleteDataStore"))).rejects.toThrow(
+        LedgerWriteError,
+      );
+      expect(dynamoTypes()).not.toContain("Delete");
+      expect(mockSecretsSend).not.toHaveBeenCalled();
+      expect(mockIamSend).not.toHaveBeenCalled();
+      expect(mockAdapter.deprovision).not.toHaveBeenCalled();
+      expect(mockAdapter.disconnect).not.toHaveBeenCalled();
+    });
+
+    it("the ledger row carries no role ARN or account id", async () => {
+      installDynamo(config);
+      await handler(event("deleteDataStore"));
+      const row = JSON.stringify(mockWriteAuditRow.mock.calls[0][0]);
+      expect(row).not.toContain(FOREIGN);
+      expect(row).not.toContain(THIRD);
+    });
+
+    it("disconnect is refused: nothing assumed, nothing disconnected, no status change", async () => {
+      installDynamo(config);
+
+      await expect(handler(event("disconnectDataStore"))).rejects.toThrow(
+        /analysisRoleArn|Invalid resource reference/,
+      );
+      expect(assumeCalls()).toEqual([]);
+      expect(mockAdapter.disconnect).not.toHaveBeenCalled();
+      expect(dynamoTypes()).not.toContain("Update");
+    });
+  });
+
+  describe("under any other mode the failure stays a warning", () => {
+    const bad = { ...CROSS_CONFIG, analysisRoleArn: THIRD_ANALYSIS };
+
+    it("delete writes no ledger row and disconnects without credentials", async () => {
+      mockStrict.mockResolvedValue(false);
+      installDynamo(bad);
+
+      await handler(event("deleteDataStore"));
+
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+      expect(mockAdapter.disconnect).toHaveBeenCalledWith(
+        expect.anything(),
+        undefined,
+      );
+      expect(dynamoTypes()).toContain("Delete");
+    });
+
+    it("disconnect succeeds", async () => {
+      mockStrict.mockResolvedValue(false);
+      installDynamo(bad);
+
+      await handler(event("disconnectDataStore"));
+
+      expect(dynamoTypes()).toContain("Update");
+    });
+  });
+
+  describe("what is not a configuration failure is unchanged", () => {
+    it("an organisation without an external id stays a warning under strict", async () => {
+      installDynamo(CROSS_CONFIG, null);
+
+      await handler(event("deleteDataStore"));
+
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+      expect(mockAdapter.disconnect).toHaveBeenCalledWith(
+        expect.anything(),
+        undefined,
+      );
+    });
+
+    it("a valid cross-account store takes the hop and writes no ledger row", async () => {
+      installDynamo(CROSS_CONFIG);
+
+      await handler(event("deleteDataStore"));
+      await handler(event("disconnectDataStore"));
+
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+      expect(mockAdapter.disconnect).toHaveBeenCalledTimes(2);
+    });
+
+    it("a same-account store never consults the mode", async () => {
+      installDynamo({ bucketName: "b", analysisRoleArn: "legacy-value" });
+
+      await handler(event("deleteDataStore"));
+      await handler(event("disconnectDataStore"));
+
+      expect(mockStrict).not.toHaveBeenCalled();
+      expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    });
   });
 });
