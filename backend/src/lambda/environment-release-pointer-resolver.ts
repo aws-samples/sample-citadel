@@ -298,6 +298,7 @@ export async function validateReleaseGate(
   environment: EnvironmentLiteral,
   callerOrgId: string,
   authContext: AuthContext,
+  expectedPointerVersion: number | null = null,
 ): Promise<void> {
   const now = new Date().toISOString();
 
@@ -438,6 +439,7 @@ export async function validateReleaseGate(
           releaseId: release.releaseId,
           decidedBy: authContext.userId,
           decision,
+          expectedPointerVersion,
           reasons: verdict.reasons as never,
           scoreVector: verdict.scoreVector,
           mode,
@@ -710,6 +712,7 @@ export async function validatePromotionApproval(
   callerOrgId: string,
   authContext: AuthContext,
   approval: PromotionApproval | null | undefined,
+  expectedPointerVersion: number | null = null,
 ): Promise<void> {
   const mode = await getGovernanceEnforce(environment);
   const disposition = governanceDisposition(mode);
@@ -748,6 +751,7 @@ export async function validatePromotionApproval(
           releaseId: release.releaseId,
           decidedBy: authContext.userId,
           decision,
+          expectedPointerVersion,
           justification: approval.justification,
           ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
           ...(diff !== undefined ? { diff } : {}),
@@ -776,6 +780,7 @@ export async function validatePromotionApproval(
         releaseId: release.releaseId,
         decidedBy: authContext.userId,
         decision,
+        expectedPointerVersion,
         justification: approval.justification,
         ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
         ...(diff !== undefined ? { diff } : {}),
@@ -902,6 +907,7 @@ export async function promoteEnvironmentReleasePointer(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer?.version ?? null,
   );
 
   await validatePromotionApproval(
@@ -910,6 +916,7 @@ export async function promoteEnvironmentReleasePointer(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer?.version ?? null,
   );
 
   const moved = await setEnvironmentReleasePointer({
@@ -1038,6 +1045,7 @@ export async function startCanary(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer.version,
   );
   await validatePromotionApproval(
     candidate,
@@ -1045,6 +1053,7 @@ export async function startCanary(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer.version,
   );
   // D5 org ceiling (fail-closed) — checked BEFORE the write.
   await enforceCanaryCeiling(
@@ -1183,6 +1192,7 @@ export async function promoteCanary(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer.version,
   );
   await validatePromotionApproval(
     candidate,
@@ -1190,6 +1200,7 @@ export async function promoteCanary(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer.version,
   );
 
   const moved = await setEnvironmentReleasePointer({

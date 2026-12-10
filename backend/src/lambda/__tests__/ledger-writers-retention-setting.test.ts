@@ -67,6 +67,7 @@ const WRITERS: Writer[] = [
         releaseId: "release-1",
         decidedBy: "user-architect",
         decision: "deny",
+        expectedPointerVersion: 1,
         reasons: ["MATERIAL_REGRESSION"],
         scoreVector: [
           { dimension: "task_success", passRate: 0.5, scoredCount: 10 },
@@ -84,6 +85,7 @@ const WRITERS: Writer[] = [
         releaseId: "release-1",
         decidedBy: "user-architect",
         decision: "permit",
+        expectedPointerVersion: 1,
       }),
   },
   {

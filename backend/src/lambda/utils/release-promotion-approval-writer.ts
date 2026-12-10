@@ -31,18 +31,19 @@
  * dedupe rejection (ConditionalCheckFailedException) is caught; every
  * other error is rethrown unchanged.
  *
- * findingId is derived deterministically from
- * `{orgId}#{agentTargetId}#{environment}#{releaseId}#approval#{decision}`
- * — same idempotency discipline as release-gate-finding-writer.ts's
- * findingIdFor, with an extra `#approval` segment so an approval
- * decision's findingId can never collide with the gate's own finding
- * for the same release+environment+decision.
+ * findingId is derived deterministically by release-finding-key.ts from
+ * `{orgId}#{agentTargetId}#{environment}#{releaseId}#approval#{decision}
+ * #v{pointerVersion}#{decidedBy}` — the same helper the gate writer uses,
+ * with an extra `#approval` segment so an approval decision's findingId can
+ * never collide with the gate's own finding. The pointer version and the
+ * decider name the promotion attempt (CIT-754): a retry of one attempt
+ * dedupes, a later promotion or another approver gets its own row.
  */
-import { createHash } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import type { EnvironmentLiteral } from "../../types";
 import { ledgerRetentionDays } from "../../utils/ledger-retention";
+import { releaseFindingId } from "./release-finding-key";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -66,6 +67,10 @@ export interface ReleasePromotionApprovalInput {
    * authContext.userId), never from caller-supplied input. */
   decidedBy: string;
   decision: ReleasePromotionApprovalDecision;
+  /** Version of the environment pointer this decision was taken against
+   * (null when there is no pointer yet). Part of the finding id, so a later
+   * promotion of the same release gets its own row (CIT-754). */
+  expectedPointerVersion: number | null;
   /** Caller-supplied justification, carried verbatim. Optional — the
    * `PromotionApproval` schema input's `justification` field is
    * nullable. */
@@ -88,8 +93,7 @@ export interface ReleasePromotionApprovalInput {
 }
 
 function findingIdFor(input: ReleasePromotionApprovalInput): string {
-  const raw = `${input.orgId}#${input.agentTargetId}#${input.environment}#${input.releaseId}#approval#${input.decision}`;
-  return createHash("sha256").update(raw).digest("hex");
+  return releaseFindingId({ ...input, kind: "approval" });
 }
 
 function workflowIdFor(input: ReleasePromotionApprovalInput): string {
@@ -111,7 +115,7 @@ function buildReason(input: ReleasePromotionApprovalInput): string {
 /**
  * Writes one write-once GovernanceFinding row for a release-promotion
  * approval decision. Idempotent per (orgId, agentTargetId, environment,
- * releaseId, decision) — see module doc. Rethrows any error other than
+ * releaseId, decision, pointer version, decider) — see module doc. Rethrows any error other than
  * the expected write-once dedupe rejection (ConditionalCheckFailedException).
  */
 export async function writeReleasePromotionApprovalFinding(
@@ -168,8 +172,8 @@ export async function writeReleasePromotionApprovalFinding(
       err.name === "ConditionalCheckFailedException"
     ) {
       // intentional-empty-catch: expected outcome — a finding for this
-      // exact (org, agent, environment, release, approval, decision)
-      // already exists. Not an error, same dedupe discipline as
+      // exact (org, agent, environment, release, approval, decision,
+      // pointer version, decider) already exists. Not an error, same dedupe discipline as
       // release-gate-finding-writer.ts.
       return;
     }
