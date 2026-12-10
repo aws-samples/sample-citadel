@@ -60,14 +60,16 @@ def _intake_accepts(org_value, session_org: str) -> bool:
 
 
 def test_sentinel_is_identical_in_all_three_runtimes():
-    ts = open(TS_CONSTANTS_PATH, encoding="utf8").read()
+    with open(TS_CONSTANTS_PATH, encoding="utf8") as f:
+        ts = f.read()
     match = re.search(r'export const ALL_ORGS = "([^"]*)"', ts)
     assert match, "ALL_ORGS not found in org-constants.ts"
     assert org_constants.ALL_ORGS == tenant_guard.ALL_ORGS == match.group(1)
 
 
 def test_typescript_system_org_test_is_sentinel_equality_only():
-    ts = open(TS_CONSTANTS_PATH, encoding="utf8").read()
+    with open(TS_CONSTANTS_PATH, encoding="utf8") as f:
+        ts = f.read()
     match = re.search(r"export function isSystemOrg\([^)]*\)[^{]*\{(.*?)\n\}", ts, re.S)
     assert match, "isSystemOrg not found in org-constants.ts"
     assert match.group(1).strip() == "return v === ALL_ORGS;"

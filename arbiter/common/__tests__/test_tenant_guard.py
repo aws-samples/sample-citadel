@@ -5,6 +5,7 @@ import logging
 import pytest
 from hypothesis import given, strategies as st, assume
 
+from common import tenant_guard as tg
 from common.tenant_guard import (
     ALL_ORGS,
     OrgMismatchError,
@@ -306,8 +307,6 @@ class TestBlankOrgNeverMatches:
             )
 
     def test_blank_record_org_emits_org_unknown_metric(self, monkeypatch):
-        import common.tenant_guard as tg
-
         names = []
         monkeypatch.setattr(tg, "_emit_metric", lambda name, comp, rid: names.append(name))
         with pytest.raises(OrgMismatchError):
@@ -327,8 +326,6 @@ class TestBlankOrgNeverMatches:
         assert [i["agentId"] for i in got] == ["a2"]
 
     def test_filter_with_blank_bound_org_emits_org_unknown_metric(self, monkeypatch):
-        import common.tenant_guard as tg
-
         names = []
         monkeypatch.setattr(tg, "_emit_metric", lambda name, comp, rid: names.append(name))
         assert filter_by_org([{"agentId": "a1", "orgId": "org-a"}], "  ", component="test") == []
