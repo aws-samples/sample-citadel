@@ -488,7 +488,6 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
           integrationBindings: [
             { integrationId: "int1", integrationType: "SLACK" },
           ],
-          dataStoreBindings: [{ dataStoreId: "ds1", dataStoreType: "S3" }],
         },
         "unknown",
         eventWithOrg,
@@ -499,7 +498,6 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
           integrationBindings: [
             { integrationId: "int1", integrationType: "SLACK" },
           ],
-          dataStoreBindings: [{ dataStoreId: "ds1", dataStoreType: "S3" }],
         }),
       );
     });
