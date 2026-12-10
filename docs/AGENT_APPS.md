@@ -136,6 +136,10 @@ publish gate only. The status is read before the binding write and is not part
 of the transaction, so an app published in the same instant as a bind is not
 caught.
 
+## Config schema limits
+
+An app's config schema is written by any editor of the app, so it is checked before Ajv compiles it (`backend/src/utils/app-config-validator.ts`, used by `setAppConfigSchema`, `setAppConfigValues` and the publish handler's config check). The schema is refused when it uses `pattern`, `patternProperties` or `format: "regex"` (they run a backtracking regular expression), nests deeper than 64 levels of objects and arrays, or is larger than 64 KB as JSON. The error names the keyword. A property that is only named `pattern` or `format` under `properties` is allowed, and so are the other formats such as `email` and `date-time`. A schema stored before this check that uses a refused keyword is refused the next time it is saved or used to validate values, and it blocks publishing the app until a new schema is set.
+
 ## Manifest write conflicts
 
 Every write to an app's registry manifest (agent components and bindings, permissions, config schema and values, auth config, access grants and revokes, `updateApp`) is a read-modify-write of the whole manifest. Writers therefore serialise on a per-app lock row in the AppsTable (`<appId>#LOCK`, `backend/src/utils/app-manifest-lock.ts`). The lock lives 15 s and is renewed before a slow write.
