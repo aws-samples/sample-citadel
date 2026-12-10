@@ -168,8 +168,14 @@ may not read, so existence does not leak (CIT-738, decision 98fed078):
 
 A status the registry lifecycle does not govern is treated as hidden. The
 caller's own record is always readable, so the editor and the import flow can
-load a draft they created. `getAgentCode` is unchanged: it stays
-organisation-membership only.
+load a draft they created.
+
+`getAgentCode` applies the same rule after the organisation check and the
+agent-kind check (CIT-757). A caller who may not read the record by id gets
+`Access denied: agent <id> not found`, the message the kind guard uses, so
+the source of another user's `DRAFT` or `PENDING_APPROVAL` agent is not served
+and the refusal does not reveal that the agent exists. `updateAgentCode` is
+unchanged: it keeps its architect role gate.
 
 Things deliberately NOT org-scoped: ADRs, ProgramReviews,
 ExecutionSpecifications, AgentDesignAssessments, AuthorityUnits, CaseLaw,
