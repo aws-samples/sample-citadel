@@ -65,7 +65,14 @@ def run_pandoc_with_timeout(cmd, env, context=None):
 # Disable raw_tex, raw_html, and raw_attribute extensions so LLM-generated
 # markdown cannot inject TeX commands (\input, \write18) or HTML into the
 # xelatex pipeline.  This is defence layer 1 of 4 (see build_pandoc_command).
-PANDOC_INPUT_FORMAT = 'markdown+hard_line_breaks-raw_tex-raw_html-raw_attribute'
+# The TeX math extensions are off too: pandoc writes the text of a Math node to
+# the LaTeX output unescaped, so ``$\def\x{\x}\x$`` would run as TeX in xelatex
+# (CIT-751).  ``tex_math_dollars`` is a default markdown extension; the two
+# backslash forms are listed so the rule survives a change of pandoc defaults.
+PANDOC_INPUT_FORMAT = (
+    'markdown+hard_line_breaks-raw_tex-raw_html-raw_attribute'
+    '-tex_math_dollars-tex_math_single_backslash-tex_math_double_backslash'
+)
 
 # Lua pattern for the only image targets allowed through the filter: the
 # diagrams this job renders itself (see extract_and_render_dot_diagrams).
@@ -79,8 +86,9 @@ IMAGE_ALLOWLIST_LUA_PATTERN = '^diagram_%d+%.svg$'
 def write_lua_filter(tmp_dir):
     """Write a Lua filter that inserts page breaks before H2 headers and
     strips any raw TeX/HTML blocks that survive the input-format restriction
-    (defence layer 3 — belt-and-suspenders). It also replaces every image
-    outside the diagram allowlist with its alt text."""
+    (defence layer 3 — belt-and-suspenders). It renders Math nodes as plain
+    code text, so no TeX from the document reaches xelatex. It also replaces
+    every image outside the diagram allowlist with its alt text."""
     lua_filter = r'''
 -- Defence layer 3: strip raw blocks/inlines regardless of format flags
 function RawBlock(el)
@@ -95,6 +103,13 @@ function RawInline(el)
     return {}
   end
   return el
+end
+
+-- Math nodes are written to the LaTeX output unescaped, so none may reach the
+-- writer whatever the input-format flags say (CIT-751): render the source as
+-- plain code text, which the writer escapes.
+function Math(el)
+  return pandoc.Code(el.text)
 end
 
 -- Only job-rendered diagrams may be embedded; anything else becomes alt text.
