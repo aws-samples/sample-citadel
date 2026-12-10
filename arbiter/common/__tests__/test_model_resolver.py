@@ -8,7 +8,7 @@ any provider-specific identifiers.
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from common.region import known_region_prefix
+from common.region import StrictLocalityUnavailableError, known_region_prefix
 from common.model_types import (
     CatalogEntry,
     InvocationMode,
@@ -298,13 +298,35 @@ _COMMON = dict(
 )
 
 
+def _resolve_or_refuse(slot, requirements, config, catalog, region, agent_id):
+    """Resolve, or return None for the one refusal CIT-762 allows.
+
+    Under strict locality in a region the prefix table does not list, every
+    candidate is rejected and ``resolve_model`` raises
+    ``StrictLocalityUnavailableError`` instead of returning the bootstrap id.
+    Every other input returns a result.
+    """
+    refusal_expected = (
+        config.locality_mode == LocalityMode.STRICT and known_region_prefix(region) is None
+    )
+    try:
+        result = resolve_model(slot, requirements, config, catalog, region, BOOTSTRAP, agent_id=agent_id)
+    except StrictLocalityUnavailableError:
+        assert refusal_expected
+        return None
+    assert not refusal_expected
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Property tests
 # ---------------------------------------------------------------------------
 @settings(max_examples=75, deadline=None)
 @given(**_COMMON)
-def test_resolve_model_never_raises(catalog, config, requirements, region, slot, agent_id):
-    result = resolve_model(slot, requirements, config, catalog, region, BOOTSTRAP, agent_id=agent_id)
+def test_resolve_model_never_raises_except_the_strict_unlisted_refusal(catalog, config, requirements, region, slot, agent_id):
+    result = _resolve_or_refuse(slot, requirements, config, catalog, region, agent_id)
+    if result is None:
+        return
     assert isinstance(result, ResolvedModel)
 
 
@@ -312,14 +334,18 @@ def test_resolve_model_never_raises(catalog, config, requirements, region, slot,
 @given(**_COMMON)
 def test_strict_never_yields_global_scope(catalog, config, requirements, region, slot, agent_id):
     config.locality_mode = LocalityMode.STRICT
-    result = resolve_model(slot, requirements, config, catalog, region, BOOTSTRAP, agent_id=agent_id)
+    result = _resolve_or_refuse(slot, requirements, config, catalog, region, agent_id)
+    if result is None:
+        return
     assert result.profile_scope != ProfileScope.GLOBAL
 
 
 @settings(max_examples=75, deadline=None)
 @given(**_COMMON)
 def test_result_key_is_present_and_valid(catalog, config, requirements, region, slot, agent_id):
-    result = resolve_model(slot, requirements, config, catalog, region, BOOTSTRAP, agent_id=agent_id)
+    result = _resolve_or_refuse(slot, requirements, config, catalog, region, agent_id)
+    if result is None:
+        return
     if result.model_key is not None:
         assert result.model_key in catalog
         assert is_valid_for_slot(catalog[result.model_key], requirements)
@@ -328,7 +354,9 @@ def test_result_key_is_present_and_valid(catalog, config, requirements, region, 
 @settings(max_examples=75, deadline=None)
 @given(**_COMMON)
 def test_bootstrap_when_no_candidate_resolves(catalog, config, requirements, region, slot, agent_id):
-    result = resolve_model(slot, requirements, config, catalog, region, BOOTSTRAP, agent_id=agent_id)
+    result = _resolve_or_refuse(slot, requirements, config, catalog, region, agent_id)
+    if result is None:
+        return
     any_resolves = False
     for _source, key in candidate_chain(slot, agent_id, config):
         entry = catalog.get(key)

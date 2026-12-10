@@ -13,7 +13,11 @@ from __future__ import annotations
 
 from typing import Mapping, Optional
 
-from common.region import count_unlisted_region, known_region_prefix
+from common.region import (
+    count_unlisted_region,
+    known_region_prefix,
+    refuse_strict_unlisted_region,
+)
 from common.model_types import (
     CatalogEntry,
     InvocationMode,
@@ -150,7 +154,10 @@ def resolve_model(
     Walks the precedence chain and returns the first candidate that is
     present in the catalog, valid for the slot, and resolvable to a profile.
     If nothing resolves, returns the caller-supplied bootstrap default. Total
-    for valid dataclass inputs: never raises for normal input.
+    for valid dataclass inputs, with one exception: under strict data locality
+    in a region the prefix table does not list, the bootstrap default is a
+    global id that could leave the region, so this counts the refusal and
+    raises ``StrictLocalityUnavailableError`` instead of returning it.
     """
     for source, key in candidate_chain(slot, agent_id, config):
         entry = catalog.get(key)
@@ -166,6 +173,9 @@ def resolve_model(
             profile_scope=scope,
             warnings=warnings,
         )
+
+    if config.locality_mode == LocalityMode.STRICT and known_region_prefix(region) is None:
+        refuse_strict_unlisted_region(region, 'resolver')
 
     return ResolvedModel(
         model_id=bootstrap_default_model_id,

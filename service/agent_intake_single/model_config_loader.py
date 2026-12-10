@@ -1,5 +1,6 @@
 import logging, os
 from model_mapping import resolve_model_id_from_items
+from region import StrictLocalityUnavailableError
 from model_types import SlotRequirements, Modality
 logger = logging.getLogger(__name__)
 _INTAKE_REQ = SlotRequirements(requires_tools=True, modality=Modality.TEXT, requires_converse=True)
@@ -43,6 +44,10 @@ def _load(slot, requirements, region, fallback_model_id, dynamodb_resource=None)
         config_item = resource.Table(config_table).get_item(Key={'scope': 'platform'}).get('Item')
         catalog_items = _scan_all_items(resource.Table(catalog_table), _CATALOG_MAX_PAGES)
         return resolve_model_id_from_items(slot=slot, requirements=requirements, config_item=config_item, catalog_items=catalog_items, region=region, fallback_model_id=fallback_model_id)
+    except StrictLocalityUnavailableError:
+        # Strict data locality in an unlisted region: refuse, never fall back
+        # to a global id that could leave the region (CIT-762).
+        raise
     except Exception as exc:
         logger.warning('model resolution failed for slot %s; using fallback: %s', slot, exc)
         return fallback_model_id

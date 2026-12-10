@@ -2,8 +2,9 @@
 
 Dependency-free helper shared across arbiter Lambda functions via the bundled
 layer. No AWS clients. ``deployment_region`` is the only function that reads
-the environment, and ``count_unlisted_region`` is the only one that writes (a
-log line and one stdout metric line).
+the environment, and ``count_unlisted_region`` and
+``refuse_strict_unlisted_region`` are the only ones that write (a log line and
+one stdout metric line each).
 
 One region is pinned per deployment: every Bedrock and boto3 client is built
 from ``deployment_region()``, never from a literal or a literal default.
@@ -14,7 +15,7 @@ import json
 import logging
 import os
 import time
-from typing import Optional
+from typing import NoReturn, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,11 @@ GLOBAL_PREFIX = 'global'
 # unlisted region (namespace ``Citadel/Arbiter``, dimension ``Component``).
 UNLISTED_REGION_METRIC = 'UnlistedRegionWarning'
 
+# Name of the CloudWatch EMF metric emitted once per dispatch refused because
+# strict data locality cannot be honoured in an unlisted region (same
+# namespace and dimension as ``UNLISTED_REGION_METRIC``).
+STRICT_REFUSAL_METRIC = 'StrictLocalityRefusal'
+
 # The US commercial regions. ``us-gov-*`` and the ``us-iso*`` partitions are
 # other partitions with their own profiles; they are not ``us``.
 _US_COMMERCIAL_REGIONS = frozenset(
@@ -36,6 +42,16 @@ _US_COMMERCIAL_REGIONS = frozenset(
 
 class RegionUnresolvedError(RuntimeError):
     """Neither AWS_REGION nor AWS_DEFAULT_REGION is set."""
+
+
+class StrictLocalityUnavailableError(RuntimeError):
+    """Strict data locality cannot be honoured: the region has no regional profile.
+
+    Raised when the resolver has rejected every candidate under ``strict`` in a
+    region the prefix table does not list (``us-gov-*``, ``cn-*``, ...). The
+    only id left would be the global bootstrap id, which can route a prompt out
+    of the region, so the dispatch is refused instead.
+    """
 
 
 def deployment_region() -> str:
@@ -82,6 +98,22 @@ def known_region_prefix(region: str) -> Optional[str]:
     return None
 
 
+def _emit_metric(metric: str, component: str) -> None:
+    """Print one CloudWatch EMF line (``Citadel/Arbiter``, dimension ``Component``)."""
+    print(json.dumps({
+        'Component': component,
+        metric: 1,
+        '_aws': {
+            'Timestamp': int(time.time() * 1000),
+            'CloudWatchMetrics': [{
+                'Namespace': 'Citadel/Arbiter',
+                'Dimensions': [['Component']],
+                'Metrics': [{'Name': metric, 'Unit': 'Count'}],
+            }],
+        },
+    }))
+
+
 def count_unlisted_region(region: str, component: str) -> None:
     """Warn and count one use of an unlisted region. Never raises.
 
@@ -97,20 +129,31 @@ def count_unlisted_region(region: str, component: str) -> None:
             region,
             component,
         )
-        print(json.dumps({
-            'Component': component,
-            UNLISTED_REGION_METRIC: 1,
-            '_aws': {
-                'Timestamp': int(time.time() * 1000),
-                'CloudWatchMetrics': [{
-                    'Namespace': 'Citadel/Arbiter',
-                    'Dimensions': [['Component']],
-                    'Metrics': [{'Name': UNLISTED_REGION_METRIC, 'Unit': 'Count'}],
-                }],
-            },
-        }))
+        _emit_metric(UNLISTED_REGION_METRIC, component)
     except Exception as exc:  # noqa: BLE001 — a metric must never break dispatch
         logger.warning('unlisted-region metric emit failed: %s', exc)
+
+
+def refuse_strict_unlisted_region(region: str, component: str) -> NoReturn:
+    """Count one refused dispatch and raise ``StrictLocalityUnavailableError``.
+
+    Called when strict data locality is set and the region has no regional
+    prefix, so the only remaining model id would be a global one. The metric
+    (``StrictLocalityRefusal``) is written first and its failure is swallowed;
+    the error is always raised.
+    """
+    message = (
+        f"strict data locality cannot be honoured in region '{region}': it has "
+        "no regional inference-profile prefix and no configured model resolved, "
+        "so the dispatch is refused instead of using a global or cross-region "
+        "profile"
+    )
+    try:
+        logger.error('%s (%s)', message, component)
+        _emit_metric(STRICT_REFUSAL_METRIC, component)
+    except Exception as exc:  # noqa: BLE001 — a metric must never mask the refusal
+        logger.warning('strict-locality refusal metric emit failed: %s', exc)
+    raise StrictLocalityUnavailableError(message)
 
 
 def bootstrap_model_id(region: str, base_model_id: str) -> str:
@@ -118,8 +161,10 @@ def bootstrap_model_id(region: str, base_model_id: str) -> str:
 
     A listed region gets ``<prefix>.<base_model_id>``. An unlisted region gets
     ``global.<base_model_id>`` and a counted warning; it never gets ``us.``.
-    The bootstrap id is the "never fails" layer, so it cannot be refused, and
-    its callers do not read the data-locality mode.
+    The callers build this id at import, before the data-locality mode is
+    read, so the builder cannot refuse. Under ``strict`` the refusal happens
+    where the id is used: ``resolve_model`` raises
+    ``StrictLocalityUnavailableError`` instead of returning it.
     """
     prefix = known_region_prefix(region)
     if prefix is None:

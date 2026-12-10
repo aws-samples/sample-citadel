@@ -23,7 +23,9 @@ catalog table, and every runtime decision is validated against it.
 - **Safe by construction.** Resolution is a pure function with a bulletproof
   fallback. A missing config, a malformed catalog row, a disabled model, or any
   read failure returns the caller's previous default rather than raising —
-  model configuration can never break agent dispatch.
+  model configuration can never break agent dispatch. The one exception is
+  `strict` data locality in a region the prefix table does not list: there the
+  dispatch is refused (see "Unlisted regions").
 - **Region-aware.** A chosen model is mapped to a cross-region inference profile
   appropriate to the deployment region, with an optional data-locality policy.
 
@@ -144,7 +146,7 @@ slot, and resolves to a profile:
 2. Org default for the slot — `orgDefaults[slot]`
 3. Slot default — `slotDefaults[slot]`
 4. Global default — `globalDefaultKey`
-5. **Bootstrap fallback** — the caller-supplied default id (never fails)
+5. **Bootstrap fallback** — the caller-supplied default id (never fails, except under `strict` in an unlisted region, where resolution raises `StrictLocalityUnavailableError`; see "Unlisted regions")
 
 **Validity for a slot.** A candidate must be `enabled`, match the slot's
 required `modality`, support tools if the slot requires them, and use the
@@ -160,7 +162,7 @@ region's cross-region prefix:
 |----------------|----------|
 | `off` | Prefer the regional profile, else the `global` profile, else construct `{prefix}.{baseModelId}` by Bedrock convention |
 | `regional_preferred` | Same as `off`, but attaches a warning when it has to fall back to global/constructed |
-| `strict` | Only a known regional profile is acceptable; if none exists the candidate is rejected and resolution moves on |
+| `strict` | Only a known regional profile is acceptable; if none exists the candidate is rejected and resolution moves on. In a region the table does not list, every candidate is rejected and the dispatch is refused (see "Unlisted regions") |
 
 Cross-region prefixes (`arbiter/common/region.py`, mirrored by `crossRegionPrefix` in `backend/lib/services-stack.ts`; both are tested against `arbiter/common/__tests__/region-prefix-cases.json`):
 
@@ -176,9 +178,9 @@ Cross-region prefixes (`arbiter/common/region.py`, mirrored by `crossRegionPrefi
 | `af-*` | `af` |
 | anything else, including `us-gov-*`, `us-iso*` and `cn-*` | none (see below) |
 
-**Unlisted regions.** A region the table does not list has no prefix and is never mapped to `us`. Outside `strict`, the resolver uses the catalog entry's `global` profile (scope `global`) and counts a warning; an entry without a `global` profile is rejected, so resolution moves on to the next candidate, and finally to the bootstrap fallback. No `{prefix}.{baseModelId}` id is constructed for such a region. Under `strict` the region is rejected, as before. The warning is a log line plus one CloudWatch EMF metric, `UnlistedRegionWarning` in namespace `Citadel/Arbiter` with dimension `Component` (`resolver` or `bootstrap_fallback`). `cdk synth` also prints the warning `citadel:unlisted-region-no-inference-prefix` when the stack region is unlisted. `global` profiles can route a prompt to another geography, so a tenant in an unlisted region that must keep prompts in the region should set `strict`.
+**Unlisted regions.** A region the table does not list has no prefix and is never mapped to `us`. Outside `strict`, the resolver uses the catalog entry's `global` profile (scope `global`) and counts a warning; an entry without a `global` profile is rejected, so resolution moves on to the next candidate, and finally to the bootstrap fallback. No `{prefix}.{baseModelId}` id is constructed for such a region. Under `strict` the region is rejected, and so is the bootstrap fallback: a `global.` id can route a prompt out of the region, which `strict` promises not to do, so `resolve_model` counts the refusal and raises `StrictLocalityUnavailableError` (a `RuntimeError`) instead of returning the bootstrap id. This holds for `us-gov-*`, `cn-*` and any other unlisted region, and only when a model-config item exists and sets `strict`; with no config item, or when the config or catalog cannot be read, the mode is unknown and the bootstrap id applies. The refusal is counted as `StrictLocalityRefusal` (same namespace and dimension, `Component` = `resolver`); the supervisor, fabricator, intake and extraction loaders and the eval judge re-raise it instead of returning their fallback, so the supervisor and fabricator Lambdas and the extraction tool fail at import with the error, the intake agent fails on first model use, and the judge fails the invocation. Listed regions, and `off` and `regional_preferred` everywhere, behave as before. The warning is a log line plus one CloudWatch EMF metric, `UnlistedRegionWarning` in namespace `Citadel/Arbiter` with dimension `Component` (`resolver` or `bootstrap_fallback`). `cdk synth` also prints the warning `citadel:unlisted-region-no-inference-prefix` when the stack region is unlisted. `global` profiles can route a prompt to another geography, so a tenant in an unlisted region that must keep prompts in the region should set `strict`.
 
-**Deployment region.** The deployment region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, read by `deployment_region()` in `region.py`) is the only region Citadel calls Bedrock in. Every Bedrock and boto3 client is built from it, no code carries a literal region or a literal default, and a runtime with neither variable set fails with `RegionUnresolvedError` instead of guessing. Under `strict` a region whose prefix is not in the table above is rejected (it is not treated as `us`); outside `strict` it uses a global profile with a counted warning, as described under "Unlisted regions". `strict` is a geography-level guarantee: `eu.` and `apac.` inference profiles can route to any region in that geography, so strict keeps data inside the geography, not inside the single deployment region. A tenant that needs a different region gets its own deployment in that region.
+**Deployment region.** The deployment region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, read by `deployment_region()` in `region.py`) is the only region Citadel calls Bedrock in. Every Bedrock and boto3 client is built from it, no code carries a literal region or a literal default, and a runtime with neither variable set fails with `RegionUnresolvedError` instead of guessing. Under `strict` a region whose prefix is not in the table above is rejected (it is not treated as `us`) and the dispatch is refused; outside `strict` it uses a global profile with a counted warning, as described under "Unlisted regions". `strict` is a geography-level guarantee: `eu.` and `apac.` inference profiles can route to any region in that geography, so strict keeps data inside the geography, not inside the single deployment region. A tenant that needs a different region gets its own deployment in that region.
 
 ## GraphQL API
 
@@ -272,11 +274,14 @@ config row plus the catalog, and delegates to the pure resolver:
 
 Each loader is handed a **bootstrap fallback** model id by its caller (a
 default built at the call site by `bootstrap_model_id(region, baseModelId)`)
-and returns that fallback on any failure, logging a warning — it never raises.
-For a listed region the id is `{prefix}.{baseModelId}`. For an unlisted region
-it is `global.{baseModelId}` with a counted warning, never `us.`. The bootstrap
-fallback is the layer that cannot be refused and its callers do not read the
-data-locality mode, so it applies the same `global` id under `strict` too.
+and returns that fallback on any failure, logging a warning — it does not raise
+for an I/O or data failure. For a listed region the id is `{prefix}.{baseModelId}`. For an unlisted region
+it is `global.{baseModelId}` with a counted warning, never `us.`. The callers
+build the id at import, before they read the data-locality mode, so the builder
+cannot refuse. The refusal sits where the id would be used: under `strict` in an
+unlisted region the loaders raise `StrictLocalityUnavailableError` and count
+`StrictLocalityRefusal`, and the `global.` id is returned only outside `strict`
+(or when no config item says `strict`).
 
 The supervisor and fabricator loaders read the catalog through the bounded
 shared paginator (`common.dynamo_pagination.paginate_pages`), so they see every
@@ -414,9 +419,9 @@ seed file is the single sanctioned place a concrete model id appears.
 - **Regions.** Choose `localityMode: strict` to guarantee an in-region
   inference profile (candidates without one are rejected); `off` /
   `regional_preferred` allow global or constructed profiles. In a region the
-  prefix table does not list, `strict` rejects every candidate (the bootstrap
-  fallback then applies, as a `global.` id), and the other modes use the
-  entry's global profile with a counted warning.
+  prefix table does not list, `strict` rejects every candidate and refuses the dispatch (the bootstrap
+  fallback is not used, so no prompt leaves the region), and the other modes use
+  the entry's global profile with a counted warning.
 
 ## Source map
 
