@@ -200,28 +200,131 @@ describe("deleteDataStore - infrastructure cleanup", () => {
     expect(callOrder).toEqual(["disconnect", "deprovision"]);
   });
 
-  test("continues deletion even if deprovision fails", async () => {
-    mockAdapter.deprovision.mockRejectedValueOnce(
-      new Error("deprovision failed"),
-    );
+  describe("when deprovision fails", () => {
+    type Cmd = { _type: string; input: Record<string, unknown> };
+    const STORE_ARN = "arn:aws:s3:::citadel-ds-bucket";
+    const SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123:secret:test";
+    const row = {
+      dataStoreId: "ds-fail",
+      type: "S3",
+      status: "CONNECTED",
+      provisionMode: "CREATE_NEW",
+      orgId: "org-test",
+      config: JSON.stringify({ bucketName: "citadel-ds-bucket" }),
+      resourceArn: STORE_ARN,
+      secretArn: SECRET_ARN,
+      version: 1,
+    };
+    const sent = (type: string): Cmd[] =>
+      mockDynamoSend.mock.calls
+        .map((c) => c[0] as Cmd)
+        .filter((c) => c._type === type);
 
-    mockDynamoSend.mockResolvedValueOnce({
-      Item: {
-        dataStoreId: "ds-fail",
-        type: "S3",
-        status: "CONNECTED",
-        provisionMode: "CREATE_NEW",
-        orgId: "org-test",
-        config: JSON.stringify({ bucketName: "bucket" }),
-        version: 1,
-      },
+    beforeEach(() => {
+      mockDynamoSend.mockReset();
+      mockSecretsSend.mockReset();
+      mockSecretsSend.mockResolvedValue({});
+      mockAdapter.deprovision.mockReset();
+      mockAdapter.disconnect.mockReset();
+      mockAdapter.disconnect.mockResolvedValue(undefined);
+      mockDynamoSend.mockImplementation((cmd: Cmd) =>
+        Promise.resolve(cmd._type === "Get" ? { Item: row } : {}),
+      );
     });
-    mockDynamoSend.mockResolvedValue({});
-    mockSecretsSend.mockResolvedValue({});
 
-    const result = await invokeDelete("ds-fail");
+    test("rejects with the reason instead of reporting success", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(
+        new Error("deprovision failed: access denied"),
+      );
 
-    // Should still succeed — deprovision failure is non-fatal
-    expect(result.success).toBe(true);
+      await expect(invokeDelete("ds-fail")).rejects.toThrow(
+        /Delete failed: deprovision failed: access denied/,
+      );
+    });
+
+    test("keeps the row: no DynamoDB delete is sent", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(new Error("boom"));
+
+      await expect(invokeDelete("ds-fail")).rejects.toThrow();
+
+      expect(sent("Delete")).toHaveLength(0);
+    });
+
+    test("keeps the secret and the citadel-ds role for the retry", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(new Error("boom"));
+
+      await expect(invokeDelete("ds-fail")).rejects.toThrow();
+
+      expect(mockSecretsSend).not.toHaveBeenCalled();
+      expect(mockPolicyManager.deleteRole).not.toHaveBeenCalled();
+    });
+
+    test("writes status ERROR with the reason and leaves resourceArn alone", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(
+        new Error("deprovision failed: access denied"),
+      );
+
+      await expect(invokeDelete("ds-fail")).rejects.toThrow();
+
+      const updates = sent("Update");
+      expect(updates).toHaveLength(1);
+      const values = updates[0].input.ExpressionAttributeValues as Record<
+        string,
+        unknown
+      >;
+      expect(values[":status"]).toBe("ERROR");
+      expect(values[":errorMessage"]).toContain(
+        "deprovision failed: access denied",
+      );
+      expect(values).not.toHaveProperty(":resourceArn");
+      expect(updates[0].input.ConditionExpression).toBe(
+        "attribute_exists(dataStoreId)",
+      );
+    });
+
+    test("redacts a secret in the failure reason before it is stored", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(
+        new Error("denied for password=hunter2hunter2"),
+      );
+
+      await expect(invokeDelete("ds-fail")).rejects.toThrow();
+
+      const values = sent("Update")[0].input.ExpressionAttributeValues as Record<
+        string,
+        unknown
+      >;
+      expect(String(values[":errorMessage"])).not.toContain("hunter2");
+    });
+
+    test("still rejects when the ERROR state cannot be written", async () => {
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      mockAdapter.deprovision.mockRejectedValueOnce(new Error("boom"));
+      mockDynamoSend.mockImplementation((cmd: Cmd) =>
+        cmd._type === "Update"
+          ? Promise.reject(new Error("throttled"))
+          : Promise.resolve(cmd._type === "Get" ? { Item: row } : {}),
+      );
+
+      await expect(invokeDelete("ds-fail")).rejects.toThrow(/Delete failed/);
+
+      expect(sent("Delete")).toHaveLength(0);
+      errorSpy.mockRestore();
+    });
+
+    test("a retry that deprovisions cleanly deletes the secret, the role and the row", async () => {
+      mockAdapter.deprovision.mockRejectedValueOnce(new Error("boom"));
+      await expect(invokeDelete("ds-fail")).rejects.toThrow();
+      mockAdapter.deprovision.mockResolvedValueOnce(undefined);
+
+      const result = await invokeDelete("ds-fail");
+
+      expect(result.success).toBe(true);
+      expect(mockAdapter.deprovision).toHaveBeenCalledTimes(2);
+      expect(mockSecretsSend).toHaveBeenCalledTimes(1);
+      expect(mockPolicyManager.deleteRole).toHaveBeenCalledTimes(1);
+      expect(sent("Delete")).toHaveLength(1);
+    });
   });
 });

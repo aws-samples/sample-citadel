@@ -758,6 +758,7 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 | Adapter error during connect | The existing record is kept and set to `status: ERROR` with the same kind of `errorMessage`. The role rolls back as before. The secret stays. The error is re-thrown |
 | Error during update (for example a DynamoDB throttle) | The record is left unchanged. The error is re-thrown |
 | Deleting a record | Only `deleteDataStore` deletes a data store record |
+| `deprovision` fails during `deleteDataStore` | The record, the secret and the `citadel-ds-{id}` role are kept. The record is set to `status: ERROR` with a redacted `errorMessage` that starts `Delete failed:`, and its `resourceArn` is left as it was, so a retry can use it. The call fails with that message instead of returning success. A retry that deprovisions cleanly deletes the secret, the role and the record. An ownership refusal (`ResourceOwnershipError`) is the exception: the platform will not touch that resource, so the record is still removed and the refusal is logged. The S3 and knowledge base adapters build their `deprovision` client from scoped credentials, which `deleteDataStore` does not pass, so deleting a `CREATE_NEW` store of those two types currently ends this way until they move to the platform path |
 
 ### Tool Config Resolver
 
