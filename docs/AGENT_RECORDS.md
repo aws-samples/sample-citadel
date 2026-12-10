@@ -773,6 +773,10 @@ A non-zero value counts reads of the shared flat key by records that were not bo
 
 Records created before this binding (including every hand-authored agent) carry neither field and keep the flat-key fallback for now. They are migrated in a later slice. The rule that attributes a shared flat object to one record is not decided yet, because the flat namespace was shared across tenants; until it is, those records are not bound and the metric above counts their reads.
 
+### Binding records that were never bound (CIT-761)
+
+`backend/scripts/bind-flat-agent-code.ts` (`npm run agents:bind-flat-code`) binds the unbound tenant records of one organisation in a non-production environment. For each canonical agent row of that organisation with neither `codeKey` nor `codeSha256` whose `config.filename` names an existing object directly under `agents/`, it returns an APPROVED or PENDING_APPROVAL record to DRAFT, copies `agents/{basename}` to `agents/{recordId}/{basename}`, and stamps `codeKey` and the SHA-256 of the copy on the registry record. The demotion and the stamp are the functions `updateAgentCode` uses (`invalidateApprovalForCodeChange`, `stampCodeBinding`), so a bound record looks the same as one saved in the editor. A record is DRAFT afterwards, so its owner resubmits it and an approver reviews the code before approving. The script never changes or deletes a flat object, never writes the agents table, and is dry run by default. A row whose file is missing, or that has no file name, is reported and left alone. The procedure is in [RUNBOOKS.md](RUNBOOKS.md#binding-unbound-agent-code).
+
 ### Seeded agent rows
 
 `arbiter/seedConfig/index.py` seeds the system agents (`fabricator`, `demo-echo-agent`, `demo-router-agent`, and in non-production `smoke-idempotency-agent`). For each one it writes a canonical row (key `agentId` = the registry record id) and a thin pointer row (key = the agent name, `_canonicalRecordId` = the record id). The release gates read the creation time from the canonical row's `createdAt`, so the seeder stamps it:
