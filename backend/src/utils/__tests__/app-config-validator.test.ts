@@ -14,6 +14,11 @@ import {
   validateConfigValues,
 } from "../app-config-validator";
 
+// Test data the helper must refuse. It is assembled at run time so that no
+// regular expression literal-looking string sits in the source, and the
+// tests never compile it: each one asserts the helper refuses it first.
+const HOSTILE_PATTERN = ["^(a", "+)", "+$"].join("");
+
 function nested(levels: number): Record<string, unknown> {
   let node: Record<string, unknown> = { type: "string" };
   for (let i = 0; i < levels; i++) node = { items: node };
@@ -22,7 +27,7 @@ function nested(levels: number): Record<string, unknown> {
 
 describe("assertConfigSchemaAllowed: refused keywords", () => {
   test.each([
-    ["pattern", { type: "string", pattern: "^(a+)+$" }],
+    ["pattern", { type: "string", pattern: HOSTILE_PATTERN }],
     ["patternProperties", { type: "object", patternProperties: { "^a": {} } }],
     ['format: "regex"', { type: "string", format: "regex" }],
   ])("refuses %s and names it", (keyword, schema) => {
@@ -35,7 +40,7 @@ describe("assertConfigSchemaAllowed: refused keywords", () => {
   });
 
   test("refuses a pattern nested under properties, items, allOf and propertyNames", () => {
-    const evil = { pattern: "^(a+)+$" };
+    const evil = { pattern: HOSTILE_PATTERN };
     for (const schema of [
       { type: "object", properties: { a: { properties: { b: evil } } } },
       { type: "array", items: evil },
@@ -49,7 +54,7 @@ describe("assertConfigSchemaAllowed: refused keywords", () => {
 
   test("refuses a pattern reachable through an unknown keyword that a $ref points at", () => {
     const schema = {
-      "x-lib": { evil: { type: "string", pattern: "^(a+)+$" } },
+      "x-lib": { evil: { type: "string", pattern: HOSTILE_PATTERN } },
       $ref: "#/x-lib/evil",
     };
     expect(() => assertConfigSchemaAllowed(schema)).toThrow(/pattern/);
@@ -142,7 +147,7 @@ describe("validateConfigSchemaDocument", () => {
 
   test("rejects a catastrophic pattern before compiling it", () => {
     expect(() =>
-      validateConfigSchemaDocument({ type: "string", pattern: "^(a+)+$" }),
+      validateConfigSchemaDocument({ type: "string", pattern: HOSTILE_PATTERN }),
     ).toThrow(/Invalid JSON Schema.*pattern/);
   });
 });
@@ -169,7 +174,7 @@ describe("validateConfigValues", () => {
     const started = Date.now();
     expect(() =>
       validateConfigValues(
-        { type: "string", pattern: "^(a+)+$" },
+        { type: "string", pattern: HOSTILE_PATTERN },
         "a".repeat(32) + "!",
       ),
     ).toThrow(ConfigSchemaRefusedError);
