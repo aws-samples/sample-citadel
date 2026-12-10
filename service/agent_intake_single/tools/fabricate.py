@@ -12,6 +12,7 @@ from tools.converse_utils import extract_text, capture_converse_usage
 from tools.consent import require_consent, consume_consent, ConsentRequired
 from config import bedrock, get_agent_model_id
 from region import deployment_region
+from org_constants import is_visible_org
 from tools.fence import fence_untrusted
 import request_context
 
@@ -384,7 +385,8 @@ def _extract_org_from_summary(summary: dict) -> str | None:
     the key ``orgId``.  Returns:
 
     - The orgId string (possibly ``""``) when descriptors are present and
-      parseable.  ``""`` means system/shared — visible to every tenant.
+      parseable.  ``""`` is returned as is; it is NOT shared (only
+      ``"All Organizations"`` is), so callers hide it from every tenant.
     - ``None`` when descriptors are absent or unparseable — the caller MUST
       treat this as "org undeterminable" and EXCLUDE the record.
 
@@ -393,7 +395,7 @@ def _extract_org_from_summary(summary: dict) -> str | None:
     Returning ``None`` (not ``""``) for absent descriptors prevents a false
     "system" classification that would let every record through the filter.
     Records whose org cannot be determined from the summary are excluded;
-    a system record is identified ONLY by an explicit ``orgId == ""`` in the
+    a shared record is identified ONLY by ``orgId == "All Organizations"`` in the
     detailed record's custom descriptor data.
     """
     try:
@@ -428,8 +430,8 @@ def _get_agents_from_projection(session_org: str) -> dict[str, dict] | None:
     or ``None`` when the projection table is unavailable/empty — signalling
     the caller to fall through to the detail-read path.
 
-    Filters: citadelKind == "agent", orgId in {session_org, ""} (own org +
-    system), registryStatus in {APPROVED, PENDING_APPROVAL} matching the
+    Filters: citadelKind == "agent", orgId in {session_org, "All Organizations"}
+    (own org + shared; a blank orgId is never shared), registryStatus in {APPROVED, PENDING_APPROVAL} matching the
     active/draft lifecycle that plan_fabrication consumes.
     """
     if not AGENT_CONFIG_TABLE:
@@ -463,7 +465,7 @@ def _get_agents_from_projection(session_org: str) -> dict[str, dict] | None:
                 item.get("agentId") or item.get("name") or "<unknown>",
             )
             continue
-        # Org-scope: own org or system (orgId "").
+        # Org-scope: own org or "All Organizations". A blank orgId is not shared.
         item_org = item.get("orgId")
         if item_org is None:
             logger.warning(
@@ -471,7 +473,7 @@ def _get_agents_from_projection(session_org: str) -> dict[str, dict] | None:
                 item.get("agentId") or item.get("name") or "<unknown>",
             )
             continue
-        if item_org != "" and item_org != session_org:
+        if not is_visible_org(item_org, session_org):
             continue
         # Status filter: only active lifecycle statuses.
         reg_status = (item.get("registryStatus") or "").upper()
@@ -525,7 +527,7 @@ def _bounded_detail_reads(
         # Extract org from the detail record's descriptors.
         record_data = detail if isinstance(detail, dict) else {}
         record_org = _extract_org_from_summary(record_data)
-        if record_org is None or (record_org != "" and record_org != session_org):
+        if not is_visible_org(record_org, session_org):
             continue
         agents[name] = {
             "name": name,
@@ -546,8 +548,8 @@ def _get_existing_agents() -> dict[str, dict]:
     the intake catalog must read the registry to see ap-*-agent-v1 agents.
 
     **Org-scoped** (C23 fix): only records belonging to the session's
-    organisation (from ``request_context``) or system records (orgId ``""``)
-    are returned.  This prevents one tenant's agents from leaking into
+    organisation (from ``request_context``) or shared records (orgId ``"All Organizations"``)
+    are returned. A blank orgId is never shared.  This prevents one tenant's agents from leaking into
     another tenant's fabrication prompt or being bound by another tenant's
     session.  The session org_id is REQUIRED — if the session has no org,
     the function fails closed (returns ``{}``) instead of exposing the full
@@ -567,7 +569,7 @@ def _get_existing_agents() -> dict[str, dict]:
         Never the uncapped fan-out.
 
     Records whose org cannot be determined after all tiers are excluded
-    (fail-closed). System records (orgId ``""``) are visible to every tenant.
+    (fail-closed). Shared records (orgId ``"All Organizations"``) are visible to every tenant; a blank orgId is not shared.
 
     Each value is::
 
@@ -642,7 +644,7 @@ def _get_existing_agents() -> dict[str, dict]:
         if record_org is None:
             unresolved.append(summary)
             continue
-        if record_org != "" and record_org != session_org:
+        if not is_visible_org(record_org, session_org):
             continue
         name = summary["name"]
         agents[name] = {

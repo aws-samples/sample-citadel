@@ -2,7 +2,7 @@
 
 Validates the PR1 change in ``load_config_from_dynamodb(org_id=...)``:
 org-B agents MUST be excluded when the execution's org is org-A.
-System records (orgId='') MUST still be included when allow_system=True.
+System records (orgId='All Organizations') MUST still be included when allow_system=True.
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ class TestSupervisorTwoOrgNegative:
         mock_table.scan.return_value = {
             "Items": [
                 _make_item("org-a-agent", "org-a"),
-                _make_item("system-echo", ""),
+                _make_item("system-echo", "All Organizations"),
             ]
         }
         _mock_dynamodb.Table.return_value = mock_table
@@ -73,6 +73,21 @@ class TestSupervisorTwoOrgNegative:
         names = [a["name"] for a in result["agents"]]
         assert "org-a-agent" in names
         assert "system-echo" in names
+
+    def test_excludes_blank_org_agent(self):
+        """A blank orgId is not shared: another tenant's blank-org agent is dropped."""
+        mock_table = MagicMock()
+        mock_table.scan.return_value = {
+            "Items": [
+                _make_item("org-a-agent", "org-a"),
+                _make_item("blank-org-agent", ""),
+            ]
+        }
+        _mock_dynamodb.Table.return_value = mock_table
+
+        result = load_config_from_dynamodb(org_id="org-a")
+        names = [a["name"] for a in result["agents"]]
+        assert names == ["org-a-agent"]
 
     def test_no_filter_when_org_id_none(self):
         """When org_id is None (legacy path), all agents are returned."""

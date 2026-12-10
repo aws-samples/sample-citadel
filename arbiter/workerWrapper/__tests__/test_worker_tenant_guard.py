@@ -3,7 +3,7 @@
 Validates:
 - Two-org negative: mismatch between agent's orgId and the execution's org
   raises OrgMismatchError (no execution).
-- System agent (orgId='') is allowed through with allow_system=True.
+- System agent (orgId='All Organizations') is allowed through with allow_system=True.
 - H7: path traversal is stripped; digest mismatch removes the file.
 """
 from __future__ import annotations
@@ -60,12 +60,12 @@ class TestWorkerTwoOrgNegative:
 
 
 class TestWorkerSystemAgent:
-    """System agent (orgId='') should be allowed by the worker."""
+    """System agent (orgId='All Organizations') is allowed; a blank orgId is not."""
 
     def test_system_agent_allowed(self):
-        from common.tenant_guard import require_same_org
+        from common.tenant_guard import ALL_ORGS, require_same_org
 
-        agent_record = {"agentId": "echo-demo", "orgId": ""}
+        agent_record = {"agentId": "echo-demo", "orgId": ALL_ORGS}
         # Should NOT raise
         require_same_org(
             agent_record,
@@ -74,6 +74,18 @@ class TestWorkerSystemAgent:
             component="worker",
             allow_system=True,
         )
+
+    def test_blank_org_agent_rejected(self):
+        from common.tenant_guard import OrgMismatchError, require_same_org
+
+        with pytest.raises(OrgMismatchError):
+            require_same_org(
+                {"agentId": "blank-org", "orgId": ""},
+                "org-a",
+                record_id_field="agentId",
+                component="worker",
+                allow_system=True,
+            )
 
 
 # ---------------------------------------------------------------------------

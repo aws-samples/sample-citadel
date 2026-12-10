@@ -2231,7 +2231,7 @@ def _ledger_org_id(dispatch_org_id, agent_record) -> str | None:
 
     The dispatch payload's server-derived ``orgId`` wins. When the dispatch
     carries none, the org of the agent row this worker loaded is used. A
-    platform sentinel (``All Organizations`` or the empty-string convention)
+    platform sentinel (``All Organizations``)
     is never returned: spend filed under a shared sentinel belongs to no
     tenant, so the ledger writer's own resolution decides instead. Never
     raises.
