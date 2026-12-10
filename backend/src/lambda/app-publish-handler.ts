@@ -7,8 +7,10 @@
  * Requirements: 1.1-1.11, 2.1-2.10
  */
 import { summarizeAppSyncEvent } from "../utils/redact-auth";
-import Ajv from "ajv";
-import addFormats from "ajv-formats";
+import {
+  ConfigSchemaRefusedError,
+  validateConfigValues,
+} from "../utils/app-config-validator";
 import { randomBytes } from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -211,24 +213,19 @@ export function validatePublishPreconditions(
         "Configuration values are required when a config schema is defined",
       );
     } else {
-      // ajv 8 compat: config schemas are user-authored and were stored under
-      // ajv 6, which ignored unknown keywords and validated `format` built-in.
-      // strictSchema: false + addFormats keeps those stored schemas compiling.
-      const ajv = new Ajv({ allErrors: true, strictSchema: false });
-      addFormats(ajv);
-      const validate = ajv.compile(configSchema.schema);
-      const valid = validate(configValues.values);
-      if (!valid) {
-        const validationErrors = (validate.errors || [])
-          .map((e) => {
-            const path =
-              e.instancePath ||
-              ((e.params as { missingProperty?: string }).missingProperty ??
-                "");
-            return `${path ? path + ": " : ""}${e.message}`;
-          })
-          .join("; ");
-        errors.push(`Config validation failed: ${validationErrors}`);
+      // One shared helper (backend/src/utils/app-config-validator.ts): it
+      // refuses regex keywords and oversized schemas before compiling.
+      try {
+        const validationErrors = validateConfigValues(
+          configSchema.schema,
+          configValues.values,
+        );
+        if (validationErrors !== null) {
+          errors.push(`Config validation failed: ${validationErrors}`);
+        }
+      } catch (err) {
+        if (!(err instanceof ConfigSchemaRefusedError)) throw err;
+        errors.push(err.message);
       }
     }
   }
