@@ -157,12 +157,70 @@ export function extractCarried(detail: unknown): TraceContext | undefined {
   }
 }
 
+/** Name of the subsegment that carries the annotations when the current segment is the Lambda facade. */
+const CARRIED_SUBSEGMENT_NAME = "citadel.carried-context";
+
+/**
+ * True when `segment` is the facade the X-Ray SDK installs in Lambda
+ * (aws-xray-sdk-core dist/lib/env/aws_lambda.js builds it as a Segment named
+ * "facade"). Its addAnnotation and addMetadata only log a warning, so nothing
+ * written to it is recorded; only its subsegments are.
+ */
+function isFacadeSegment(segment: unknown): boolean {
+  return (
+    typeof segment === "object" &&
+    segment !== null &&
+    (segment as { name?: unknown }).name === "facade"
+  );
+}
+
+interface AnnotationTarget {
+  addAnnotation(key: string, value: string): void;
+  addMetadata(key: string, value: unknown): void;
+}
+
+function writeCarried(
+  target: AnnotationTarget,
+  carried: NonNullable<Parameters<typeof annotateFromCarried>[0]>,
+): void {
+  if (carried.correlationId) {
+    target.addAnnotation("correlation_id", carried.correlationId);
+  }
+  if (carried.traceId) {
+    target.addAnnotation("source_trace_id", carried.traceId);
+  }
+  if (carried.executionId) {
+    target.addAnnotation("execution_id", carried.executionId);
+  }
+  if (carried.nodeId) {
+    target.addAnnotation("node_id", carried.nodeId);
+  }
+  if (carried.sessionId) {
+    target.addAnnotation("session_id", carried.sessionId);
+  }
+  // Additive, nullable (Pass 1, decision f1cbd5ef, design §2 "Carried
+  // trace context" row): stamp the server-minted runId when the carried
+  // context happens to include one. Absent ⇒ no annotation, same
+  // discipline as every other field above.
+  if (carried.runId) {
+    target.addAnnotation("run_id", carried.runId);
+  }
+  target.addMetadata("trace_context", carried);
+}
+
 /**
  * Annotate the active X-Ray segment/subsegment from a carried TraceContext
  * (stable annotation-key contract — the waterfall-viewer story consumes
  * these keys, see design). No-op when there is no active segment AND
  * no-op when `carried` is undefined/malformed — never throws
  * (property-tested against arbitrary input).
+ *
+ * In Lambda the current segment is the SDK's facade, which silently drops
+ * annotations and metadata (CIT-693). In that case the annotations go to a
+ * short-lived named subsegment (`citadel.carried-context`) that is opened
+ * here and closed on every path; nothing is written to the facade. Outside
+ * Lambda, or when the current segment is a real segment or subsegment, it is
+ * annotated directly as before.
  *
  * Optional identity fields (executionId/nodeId/sessionId) are read off the
  * carried context when present so a single call site can stamp the full
@@ -179,33 +237,25 @@ export function annotateFromCarried(
 ): void {
   try {
     const segment = AWSXRay.getSegment();
-    if (!segment) {
+    if (!segment || !carried) {
       return;
     }
-    if (carried?.correlationId) {
-      segment.addAnnotation("correlation_id", carried.correlationId);
+    if (!isFacadeSegment(segment)) {
+      writeCarried(segment, carried);
+      return;
     }
-    if (carried?.traceId) {
-      segment.addAnnotation("source_trace_id", carried.traceId);
+    const subsegment = segment.addNewSubsegment(CARRIED_SUBSEGMENT_NAME);
+    if (!subsegment) {
+      return;
     }
-    if (carried?.executionId) {
-      segment.addAnnotation("execution_id", carried.executionId);
-    }
-    if (carried?.nodeId) {
-      segment.addAnnotation("node_id", carried.nodeId);
-    }
-    if (carried?.sessionId) {
-      segment.addAnnotation("session_id", carried.sessionId);
-    }
-    // Additive, nullable (Pass 1, decision f1cbd5ef, design §2 "Carried
-    // trace context" row): stamp the server-minted runId when the carried
-    // context happens to include one. Absent ⇒ no annotation, same
-    // discipline as every other field above.
-    if (carried?.runId) {
-      segment.addAnnotation("run_id", carried.runId);
-    }
-    if (carried) {
-      segment.addMetadata("trace_context", carried);
+    try {
+      writeCarried(subsegment, carried);
+    } finally {
+      try {
+        subsegment.close();
+      } catch {
+        // No-op-safe: a failed close must never break the consumer.
+      }
     }
   } catch {
     // No-op-safe: annotation failure must never break the consumer.
