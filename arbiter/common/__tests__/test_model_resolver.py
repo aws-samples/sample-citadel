@@ -1,14 +1,14 @@
 """Unit and property tests for pure model resolution.
 
 All model ids and profile ids used here are generic placeholders; region
-prefixes are always derived from ``cross_region_prefix`` (plus the ``'global'``
+prefixes are always derived from ``known_region_prefix`` (plus the ``'global'``
 sentinel), never hardcoded, so the suite exercises behaviour without baking in
 any provider-specific identifiers.
 """
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from common.region import cross_region_prefix
+from common.region import known_region_prefix
 from common.model_types import (
     CatalogEntry,
     InvocationMode,
@@ -138,7 +138,7 @@ def test_modality_mismatch_is_skipped():
 
 
 def test_regional_profile_chosen_when_present():
-    prefix = cross_region_prefix('us-east-1')
+    prefix = known_region_prefix('us-east-1')
     catalog = {'k': make_entry('k', region_profiles={prefix: 'regional-profile'})}
     config = ModelConfig(global_default_key='k')
     result = resolve_model('chat', SlotRequirements(), config, catalog, 'us-east-1', BOOTSTRAP)
@@ -175,7 +175,7 @@ def test_strict_without_regional_blocks_and_falls_to_bootstrap():
 
 
 def test_strict_falls_through_to_next_candidate_with_regional():
-    prefix = cross_region_prefix('us-east-1')
+    prefix = known_region_prefix('us-east-1')
     catalog = {
         'k_blocked': make_entry('k_blocked', region_profiles={'global': 'global-profile'}),
         'k_ok': make_entry('k_ok', region_profiles={prefix: 'regional-profile'}),
@@ -196,7 +196,7 @@ def test_construction_fallback_for_empty_profiles_under_off():
     base = 'placeholder-base'
     catalog = {'k': make_entry('k', base_model_id=base, region_profiles={})}
     config = ModelConfig(global_default_key='k', locality_mode=LocalityMode.OFF)
-    prefix = cross_region_prefix('us-east-1')
+    prefix = known_region_prefix('us-east-1')
     result = resolve_model('chat', SlotRequirements(), config, catalog, 'us-east-1', BOOTSTRAP)
     assert result.model_id == f"{prefix}.{base}"
     assert result.profile_scope == ProfileScope.REGIONAL
@@ -226,7 +226,7 @@ _REGIONS = [
 ]
 # Region prefixes are derived from the shared helper; only the 'global'
 # sentinel is added. No prefix literals are hardcoded.
-_PREFIXES = sorted({cross_region_prefix(r) for r in _REGIONS} | {'global'})
+_PREFIXES = sorted({known_region_prefix(r) for r in _REGIONS if known_region_prefix(r)} | {'global'})
 
 _KEYS = ['k1', 'k2', 'k3']
 _SLOTS = ['s1', 's2', 's3']

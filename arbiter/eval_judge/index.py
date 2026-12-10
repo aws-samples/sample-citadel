@@ -48,7 +48,7 @@ from typing import Any
 from common.model_resolver import resolve_model
 from common.model_types import Modality, SlotRequirements
 from common.model_mapping import model_config_from_item, catalog_from_items
-from common.region import cross_region_prefix, deployment_region
+from common.region import bootstrap_model_id, deployment_region
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +132,7 @@ def _resolve_judge_model():
     exactly like every other arbiter slot loader.
     """
     region = deployment_region()
-    bootstrap_default = f"{cross_region_prefix(region)}.anthropic.claude-sonnet-4-6"
+    bootstrap_default = bootstrap_model_id(region, "anthropic.claude-sonnet-4-6")
     try:
         config_table_name = os.environ.get("MODEL_CONFIG_TABLE")
         catalog_table_name = os.environ.get("MODEL_CATALOG_TABLE")

@@ -9,7 +9,7 @@ from tools.kb import kb_retrieve, load_json_from_s3, save_json_to_s3
 from tools.fence import fence_untrusted
 from tools.converse_utils import extract_text, capture_converse_usage
 from config import bedrock, AWS_REGION
-from region import cross_region_prefix
+from region import bootstrap_model_id
 from model_config_loader import load_extraction_model_id
 import request_context
 
@@ -23,7 +23,7 @@ TEMPLATES_DIR = os.path.join(os.path.dirname(__file__), '..', 'templates')
 # cleanly because _init_if_needed only creates pillar state that's missing.
 PILLARS = ['business', 'technical', 'governance', 'dimensions']
 
-_FALLBACK_EXTRACTION_MODEL = os.environ.get("EXTRACTION_MODEL") or f"{cross_region_prefix(AWS_REGION)}.anthropic.claude-haiku-4-5-20251001-v1:0"
+_FALLBACK_EXTRACTION_MODEL = os.environ.get("EXTRACTION_MODEL") or bootstrap_model_id(AWS_REGION, "anthropic.claude-haiku-4-5-20251001-v1:0")
 EXTRACTION_MODEL = load_extraction_model_id(region=AWS_REGION, fallback_model_id=_FALLBACK_EXTRACTION_MODEL)
 
 EXTRACTION_SYSTEM_PROMPT = """You are extracting specific information from business documents to assess whether a process is suitable for agentification.
