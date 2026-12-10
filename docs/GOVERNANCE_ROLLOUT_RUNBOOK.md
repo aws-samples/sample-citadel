@@ -581,6 +581,11 @@ the change. To verify the active behavior:
   Time-box the change, record in the incident ticket why it was set and
   by whom, and unset it (restoring normal `strict` enforcement) as soon
   as the incident is resolved.
+- **Read once per agent process:** the constitution gate and the approval
+  policy gate read the variable when each is built, before the agent module
+  is imported, and keep that value. Agent or tool code that writes the
+  variable afterwards changes nothing in that process. To change the bypass
+  for a run, set it in the worker environment before the run starts.
 - **Explicit limitation:** setting this variable does **not** re-enable
   dispatch when the governance package itself is unavailable. It only
   affects gate 2 (enforcement mode); gate 1 (package availability) is

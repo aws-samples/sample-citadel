@@ -116,7 +116,7 @@ Resolution fails closed (`arbiter/governance/hierarchy.py:501-599`):
 - `ENVIRONMENT` unset returns `strict` (`arbiter/governance/hierarchy.py:528-538`).
 - An SSM error or an invalid value returns the last known good value, or `strict` when there is none. The read is retried after 30 seconds (`arbiter/governance/hierarchy.py:572-573`, `arbiter/governance/hierarchy.py:67`).
 
-Both enforcement points treat `permissive` and `shadow` the same. They evaluate, write the finding, and proceed. Under `strict`, a non-PERMIT decision blocks (`arbiter/supervisor/index.py`, the mode branch of `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:572-593`). The `ARBITER_GOVERNANCE_BYPASS` variable forces the shadow behaviour in both places (`arbiter/supervisor/index.py`, `bypass_override` in `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:573`).
+Both enforcement points treat `permissive` and `shadow` the same. They evaluate, write the finding, and proceed. Under `strict`, a non-PERMIT decision blocks (`arbiter/supervisor/index.py`, the mode branch of `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:572-593`). The `ARBITER_GOVERNANCE_BYPASS` variable forces the shadow behaviour in both places (`arbiter/supervisor/index.py`, `bypass_override` in `governed_process_agent_call`; `arbiter/workerWrapper/constitution_gate.py:573`). The two in-child gates (`ConstitutionGate`, `ApprovalPolicyGate`) read the variable once, when each is built and before the agent module is imported, so agent code that writes `os.environ` later cannot lift enforcement.
 
 ### 5.2 Grandfathering
 
