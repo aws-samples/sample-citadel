@@ -376,7 +376,7 @@ Every resolver operation follows the same org-scoped access control pattern:
 
 Exception: `listBlueprints` is org-agnostic — blueprints are shared templates accessible to all organizations.
 
-Optimistic locking prevents concurrent modification conflicts. All state-mutating operations (`updateWorkflow`, `updateApp`) use a DynamoDB conditional expression requiring `version = :currentVersion` and increment `version` on success. On conflict, the resolver throws `"Conflict: workflow was modified concurrently. Please retry."`.
+Optimistic locking prevents concurrent modification conflicts. All state-mutating operations (`updateWorkflow`, `updateWorkflowConfiguration`, `updateApp`) use a DynamoDB conditional expression on `version` and increment `version` on success. On conflict, the resolver throws `"Conflict: workflow was modified concurrently. Please retry."`. `updateWorkflow` and `updateWorkflowConfiguration` first refuse a client `version` that differs from the version of the row they read. `updateWorkflow` then conditions its write on that row's `version` and `status` (CIT-756), because it decides from the read row whether the workflow is `PUBLISHED` and whether a bound app is `PUBLISHED`. An update that races `publishWorkflow` therefore fails with the same conflict error instead of writing a definition that publish validation never checked.
 
 Lambda functions receive least-privilege IAM policies:
 
