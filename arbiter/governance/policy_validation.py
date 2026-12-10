@@ -278,7 +278,9 @@ def validate_contract(row: Any) -> list[str]:
       loader reads an unknown value as ``default_deny``. An absent key is
       valid and takes that same default.
     * ``invariants`` and ``stopRights``, when present and not null, must be a
-      list or a JSON string of one. The engine does not read either field.
+      list or a JSON string of one. The check runs on the raw row: the loaded
+      contract no longer carries either field and the engine does not read
+      them, but a malformed value stays a visible defect.
     """
     if not isinstance(row, dict):
         return ["contract_not_object"]

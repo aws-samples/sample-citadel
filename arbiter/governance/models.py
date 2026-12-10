@@ -148,22 +148,21 @@ class CompositionContract:
     Four primitives from Article 9: conjunction, disjunction, delegation, precedence.
 
     The engine reads ``party_a``, ``party_b``, ``authority_precedence``,
-    ``conflict_resolution``, ``scope`` and ``escalation_path``. ``invariants``
-    and ``stop_rights`` are descriptive: they are loaded and shown in the
-    Governance UI, but no engine step evaluates them. In particular
-    ``stop_rights`` gives no party a unilateral stop today. Seed data sets
-    both, so the write path does not refuse them. ``fail_closed`` is set by the
-    loader in strict mode on a row that failed ``validate_contract``; the
-    engine then denies every request the contract governs.
+    ``conflict_resolution``, ``scope`` and ``escalation_path``. A stored row
+    may also carry ``invariants`` and ``stopRights``. They are descriptive
+    attributes of the row, shown in the Governance UI, and this class does not
+    load them: no engine step evaluates them, and ``stopRights`` gives no party
+    a unilateral stop today. Seed data sets both, so the write path does not
+    refuse them. ``fail_closed`` is set by the loader in strict mode on a row
+    that failed ``validate_contract``; the engine then denies every request the
+    contract governs.
     """
 
     contract_id: str
     party_a: str                                # agent_id
     party_b: str                                # agent_id
     authority_precedence: str                   # party_a | party_b | "none"
-    invariants: list = field(default_factory=list)      # descriptive; not evaluated
     conflict_resolution: ConflictResolution = ConflictResolution.DEFAULT_DENY
-    stop_rights: list = field(default_factory=list)     # descriptive; not evaluated
     scope: AuthorityScope = field(default_factory=lambda: AuthorityScope("*", "*"))
     escalation_path: str | None = None          # SNS topic ARN or queue URL
     fail_closed: bool = False                   # loader flag: row failed validation under strict
@@ -183,18 +182,16 @@ class ConstitutionalLayer:
     layer that has one produces the DENY, so the order changes which rule the
     finding names, never whether a request is denied.
 
-    ``layer_type``, ``applies_to`` and ``parent_layer_id`` are descriptive:
-    they are loaded and shown in the Governance UI, but the engine neither
-    orders layers by type nor limits a layer to the agents or domains in
-    ``applies_to``, and it does not follow ``parent_layer_id``. Seed data sets
+    A stored row may also carry ``layerType``, ``appliesTo`` and
+    ``parentLayerId``. They are descriptive attributes of the row, shown in the
+    Governance UI, and this class does not load them: the engine neither orders
+    layers by type nor limits a layer to the agents or domains in
+    ``appliesTo``, and it does not follow ``parentLayerId``. Seed data sets
     them, so the write path does not refuse them.
     """
 
     layer_id: str
-    layer_type: Literal["global", "domain", "pairwise"]   # descriptive; no ordering
-    applies_to: list = field(default_factory=list)    # descriptive; agent_ids or domain names, not enforced
     rules: list = field(default_factory=list)          # deterministic rule set
-    parent_layer_id: str | None = None                 # descriptive; not followed
 
 
 # --- Dispatch Request (governance engine input) ---

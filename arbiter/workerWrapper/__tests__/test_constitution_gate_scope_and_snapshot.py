@@ -59,7 +59,7 @@ _WILDCARD_UNIT = AuthorityUnit(
     risk_rating='low', registry_id='*GLOBAL*', revoked=False,
 )
 _GLOBAL_LAYER = ConstitutionalLayer(
-    layer_id='global-constitution', layer_type='global', applies_to=[],
+    layer_id='global-constitution',
     rules=[
         {'field': 'audit.record_produced', 'operator': 'eq', 'value': True,
          'description': 'no_irreversible_action_without_audit_trail'},
@@ -397,7 +397,6 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
                 CompositionContract(
                     contract_id='contract-org-b', party_a='agent-b', party_b='agent-b2',
                     authority_precedence='agent-b',
-                    invariants=['org-b-secret-invariant'],
                 ),
                 CompositionContract(
                     contract_id='contract-a-echo', party_a='agent-a', party_b='tool:echo',
@@ -438,7 +437,7 @@ class TestSnapshotIsScopedToTheDispatchingAgent:
         with open(path, 'rb') as fh:
             raw = fh.read()
 
-        for leaked in (b'agent-b', b'app-org-b', b'fabricator', b'org-b-secret-invariant',
+        for leaked in (b'agent-b', b'app-org-b', b'fabricator',
                        b'contract-org-b', b'case-org-b', self.ADJUDICATOR.encode()):
             assert leaked not in raw
 
@@ -563,7 +562,7 @@ class TestSnapshotContentsArePinned:
         unit = _unit_for('unit-a', 'agent-a', registry_id='app-org-a')
         unit.delegation_source = grantor.unit_id
         layer = ConstitutionalLayer(
-            layer_id='domain-layer', layer_type='domain', applies_to=['agent-b', 'agent-a'],
+            layer_id='domain-layer',
             rules=[{'field': 'x', 'operator': 'exists'}],
         )
         case = CaseLawEntry(
@@ -688,17 +687,14 @@ class TestSnapshotContentsArePinned:
             'expiry_timestamp', 'revoked', 'risk_rating', 'registry_id',
         }
         assert names(CompositionContract) == {
-            'contract_id', 'party_a', 'party_b', 'authority_precedence', 'invariants',
-            'conflict_resolution', 'stop_rights', 'scope', 'escalation_path',
-            'fail_closed',
+            'contract_id', 'party_a', 'party_b', 'authority_precedence',
+            'conflict_resolution', 'scope', 'escalation_path', 'fail_closed',
         }
         assert names(CaseLawEntry) == {
             'case_id', 'pattern', 'resolution', 'encoded_at', 'encoded_by',
             'scope_of_applicability', 'precedence', 'revoked',
         }
-        assert names(ConstitutionalLayer) == {
-            'layer_id', 'layer_type', 'applies_to', 'rules', 'parent_layer_id',
-        }
+        assert names(ConstitutionalLayer) == {'layer_id', 'rules'}
 
     def test_rows_hold_no_adjudicator_grantor_or_applicability_text(self, tmp_path):
         data, _ = self._prepare(tmp_path)
@@ -707,7 +703,6 @@ class TestSnapshotContentsArePinned:
         assert [e.encoded_by for e in state.case_law] == ['']
         assert [e.scope_of_applicability for e in state.case_law] == [{}]
         assert {u.delegation_source for u in state.authority_units} == {None}
-        assert [layer.applies_to for layer in state.constitutional_layers] == [[], []]
 
     def test_kept_state_is_the_agents_rows_the_star_units_and_every_layer(self, tmp_path):
         data, _ = self._prepare(tmp_path)

@@ -4,7 +4,8 @@ Covers the pure ``validate_contract``, the loader wiring (strict refuses and
 counts ``GovernancePolicyInvalid``; shadow and permissive warn and count), the
 engine's refusal of a contract the loader flagged, and the guarantee that the
 fields the engine never reads (``invariants``, ``stopRights``, ``layerType``,
-``appliesTo``, ``parentLayerId``) are still accepted, because seeds set them.
+``appliesTo``, ``parentLayerId``) are no longer loaded, while rows that carry
+them (seeds set them) still load.
 """
 from __future__ import annotations
 
@@ -369,7 +370,23 @@ def test_contract_is_not_fail_closed_by_default() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_seeded_descriptive_fields_load_in_strict_without_a_defect(
+_UNREAD_CONTRACT_FIELDS = {"invariants", "stop_rights"}
+_UNREAD_LAYER_FIELDS = {"layer_type", "applies_to", "parent_layer_id"}
+
+
+def test_models_do_not_carry_the_fields_the_engine_never_reads() -> None:
+    import dataclasses
+
+    from arbiter.governance.models import ConstitutionalLayer
+
+    contract_fields = {f.name for f in dataclasses.fields(CompositionContract)}
+    layer_fields = {f.name for f in dataclasses.fields(ConstitutionalLayer)}
+    assert not contract_fields & _UNREAD_CONTRACT_FIELDS
+    assert not layer_fields & _UNREAD_LAYER_FIELDS
+    assert layer_fields == {"layer_id", "rules"}
+
+
+def test_seeded_descriptive_fields_still_load_but_are_not_carried(
     monkeypatch: pytest.MonkeyPatch, cw: MagicMock
 ) -> None:
     contract = _row(
@@ -386,25 +403,41 @@ def test_seeded_descriptive_fields_load_in_strict_without_a_defect(
         {"layerId": "L-global", "layerType": "global", "appliesTo": [], "rules": []},
     ]
     state = _load(monkeypatch, "strict", contracts=[contract], layers=layers)
-    assert state.composition_contracts[0].invariants == [
-        "no_double_spend",
-        "audit_trail_required",
-    ]
-    assert state.composition_contracts[0].stop_rights == ["agent-b"]
-    assert state.composition_contracts[0].fail_closed is False
-    assert [(l.layer_id, l.layer_type, l.applies_to, l.parent_layer_id) for l in state.constitutional_layers] == [
-        ("L-domain", "domain", ["payment"], "L-global"),
-        ("L-global", "global", [], None),
-    ]
+    loaded = state.composition_contracts[0]
+    assert loaded.contract_id == "c1"
+    assert loaded.fail_closed is False
+    for name in _UNREAD_CONTRACT_FIELDS:
+        assert not hasattr(loaded, name)
+    assert [l.layer_id for l in state.constitutional_layers] == ["L-domain", "L-global"]
+    for layer in state.constitutional_layers:
+        for name in _UNREAD_LAYER_FIELDS:
+            assert not hasattr(layer, name)
     assert _metric_calls(cw) == []
     plain = _load(monkeypatch, "strict", contracts=[_row()], layers=[])
     assert _decide(state).decision == _decide(plain).decision
 
 
+def test_a_row_with_malformed_unread_fields_still_fails_the_list_shape_check(
+    monkeypatch: pytest.MonkeyPatch, cw: MagicMock
+) -> None:
+    # validate_contract runs on the raw row, so a bad value is still a defect
+    # even though the loaded object no longer carries the field.
+    state = _load(monkeypatch, "strict", contracts=[_row(invariants={"a": 1})])
+    assert state.composition_contracts[0].fail_closed is True
+    assert _decide(state).reason == "composition_contract_invalid:c1"
+    assert [m["dims"] for m in _metric_calls(cw)] == [
+        {"Kind": "contract", "Reason": "invariants_not_list"}
+    ]
+
+
 def test_models_docstring_does_not_promise_an_evaluation_order() -> None:
     from arbiter.governance import models
 
-    doc = models.ConstitutionalLayer.__doc__ or ""
+    doc = " ".join((models.ConstitutionalLayer.__doc__ or "").split())
     assert "pairwise first" not in doc
     assert "table-scan order" in doc or "scan order" in doc
     assert "descriptive" in doc
+    assert "does not load them" in doc
+    contract_doc = " ".join((models.CompositionContract.__doc__ or "").split())
+    assert "descriptive" in contract_doc
+    assert "does not load them" in contract_doc
