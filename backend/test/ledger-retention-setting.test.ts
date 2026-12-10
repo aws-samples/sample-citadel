@@ -73,6 +73,9 @@ const PYTHON_WRITER_PREFIXES = [
   "WorkerAgentWrapper",
   "SupervisorAgent",
   "OrchestrationWatchdogFunction",
+  // CIT-681: the design-assessment gate writes a finding for a request with
+  // no Project id.
+  "FabricatorAgent",
 ];
 
 type FnResource = {

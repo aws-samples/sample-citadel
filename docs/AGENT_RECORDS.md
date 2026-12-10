@@ -538,6 +538,22 @@ phase progress bar (`frontend/src/components/DesignAssessmentPanel.tsx`):
   `npm run report:projects-without-assessment -- --env <env> --region <region>`
   (read-only; see `backend/scripts/README.md`).
 
+A request that carries no Project id is judged by the organisation's
+enforcement mode (CIT-681, CIT-714). Under `strict`, or when the mode cannot
+be read, the gate writes a deny finding to the governance ledger and refuses
+the request (`ProjectIdRequiredError`). Under `shadow` it writes a would-block
+finding and proceeds. Under `permissive` it proceeds as before. A request
+that carries a Project id is checked against its design assessment in every
+mode, as before.
+
+The intake path sends its session id, which is the Project id, in
+`agent_input.projectId`. A Supervisor fabrication carries no Project id, and
+none is invented for it, so `strict` refuses it. The Supervisor drops any
+Project id or `grandfathered` key the model puts in its tool input, and the
+gate ignores `grandfathered` on a request with no Project id. The rules, the finding and
+the grants are in
+[GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#56-fabrication-needs-a-project-id-cit-681-cit-714).
+
 ### Per-registryId authority units (US-ARB-014, Decision #9)
 
 Decision #9 renames `AuthorityUnit.appId` to `AuthorityUnit.registryId`. One

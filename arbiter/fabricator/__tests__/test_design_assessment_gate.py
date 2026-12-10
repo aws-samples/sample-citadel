@@ -69,6 +69,13 @@ def _reset_gate_clients(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     design_assessment_gate.__reset_clients_for_test()
     monkeypatch.setenv("AGENT_DESIGN_ASSESSMENTS_TABLE", "citadel-agent-design-assessments-test")
+    # A request without a Project id is judged by the enforcement mode
+    # (CIT-681, CIT-714; see test_fabrication_requires_project.py). The tests in
+    # this file that pass no id model today's no-op, which is the permissive
+    # behaviour.
+    monkeypatch.setattr(
+        design_assessment_gate, "_resolve_enforcement_mode", lambda org_id: "permissive"
+    )
     yield
     design_assessment_gate.__reset_clients_for_test()
 
@@ -223,7 +230,9 @@ def test_property_gate_decision_truth_table(
         AND env var is set
         AND (assessment missing OR not completed)
 
-    Otherwise the gate returns None silently.
+    Otherwise the gate returns None silently. The enforcement mode is
+    permissive (see the autouse fixture), so a falsy project_id is the no-op;
+    test_fabrication_requires_project.py covers strict and shadow.
     """
     # Build the fake table state. If the row exists but completed=False,
     # we emit completedAt='' (falsy); if completed=True, a real ISO stamp.

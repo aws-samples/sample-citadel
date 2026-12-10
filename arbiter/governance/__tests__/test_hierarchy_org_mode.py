@@ -196,3 +196,55 @@ def test_resolve_effective_at_applies_the_org_cutoff(
         == "2026-05-15T00:00:00Z"
     )
     assert hierarchy._resolve_effective_at() == "2026-06-01T00:00:00Z"
+
+
+# ---- resolve_enforcement_mode_for_org (mode only, no table scans) -----------
+
+
+def _org_override(monkeypatch: pytest.MonkeyPatch, mode: str | None) -> MagicMock:
+    getter = MagicMock(return_value=hierarchy._OrgOverride(mode=mode))
+    monkeypatch.setattr(hierarchy, "_get_org_override", getter)
+    return getter
+
+
+def test_mode_for_org_is_the_stricter_of_the_deployment_and_the_org_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _deployment_mode(monkeypatch, "permissive")
+    getter = _org_override(monkeypatch, "strict")
+    assert hierarchy.resolve_enforcement_mode_for_org("org-a") == "strict"
+    getter.assert_called_once_with("org-a")
+
+
+def test_mode_for_org_never_loosens_the_deployment_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _deployment_mode(monkeypatch, "strict")
+    _org_override(monkeypatch, "permissive")
+    assert hierarchy.resolve_enforcement_mode_for_org("org-a") == "strict"
+
+
+def test_mode_for_org_without_an_override_is_the_deployment_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _deployment_mode(monkeypatch, "shadow")
+    _org_override(monkeypatch, None)
+    assert hierarchy.resolve_enforcement_mode_for_org("org-a") == "shadow"
+
+
+def test_mode_for_org_uses_the_deployment_mode_when_the_org_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _deployment_mode(monkeypatch, "permissive")
+    assert hierarchy.resolve_enforcement_mode_for_org(None) == "permissive"
+    assert hierarchy.resolve_enforcement_mode_for_org("") == "permissive"
+
+
+def test_mode_for_org_is_strict_when_the_deployment_mode_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = MagicMock()
+    client.get_parameter.side_effect = RuntimeError("ssm down")
+    monkeypatch.setattr(hierarchy, "_get_ssm_client", lambda: client)
+    _org_override(monkeypatch, None)
+    assert hierarchy.resolve_enforcement_mode_for_org("org-a") == "strict"

@@ -301,8 +301,11 @@ describe("ArbiterStack: per-organisation enforcement mode read access", () => {
           }
         }
       }
+      // The fabricator's design-assessment gate reads the organisation's
+      // override too (CIT-681); it is checked in
+      // arbiter-stack-fabricator-governance-mode.test.ts.
       const expected = new Set(
-        GOVERNED_FUNCTIONS.map((prefix) =>
+        [...GOVERNED_FUNCTIONS, "FabricatorAgent"].map((prefix) =>
           roleLogicalId(functionResource(template, prefix).props),
         ),
       );

@@ -327,7 +327,15 @@ const TARGETS: Target[] = [
   {
     name: "FabricatorAgent",
     logicalIdPrefix: "FabricatorAgent",
-    sources: ["fabricator"],
+    // The design-assessment gate (fabricator/design_assessment_gate.py) reads
+    // the enforcement mode (hierarchy.py) and writes a ledger finding
+    // (ledger.py, retention.py) when a request carries no Project id.
+    sources: [
+      "fabricator",
+      "governance/hierarchy.py",
+      "governance/ledger.py",
+      "governance/retention.py",
+    ],
     optional: new Set<string>([]),
   },
   {

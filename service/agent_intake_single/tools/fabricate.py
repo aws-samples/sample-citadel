@@ -686,7 +686,13 @@ def _send_to_fabricator(session_id: str, agent: dict, agent_index: int = 0, tota
             "orchestration_id": session_id,
             "agent_use_id": agent["name"],
             "node": "fabricator",
-            "agent_input": {"taskDetails": f"Create an agent with the following specification:\n\n{agent['spec']}"},
+            "agent_input": {
+                "taskDetails": f"Create an agent with the following specification:\n\n{agent['spec']}",
+                # The intake session id is the Project id (see PROJECTS_TABLE
+                # above). The fabricator's design-assessment gate reads this
+                # field and, under strict, refuses a request that has none.
+                "projectId": session_id,
+            },
             "agent_index": agent_index,
             "total_agents": total_agents,
             "org_id": org_id,
