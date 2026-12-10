@@ -307,5 +307,44 @@ describe('ExecutionHistoryPanel', () => {
       // Load More should be gone since nextToken is null
       expect(screen.queryByRole('button', { name: /load more/i })).not.toBeInTheDocument();
     });
+
+    it('requests the next page with the returned token and a page size, and appends it', async () => {
+      const user = userEvent.setup();
+      const listExecutions = executionApiService.listExecutions as jest.Mock;
+      listExecutions.mockReset();
+      listExecutions
+        .mockResolvedValueOnce({ items: [mockExecutions[0]], nextToken: 'token-1' })
+        .mockResolvedValueOnce({ items: [mockExecutions[1]], nextToken: null });
+
+      render(<ExecutionHistoryPanel {...defaultProps} />);
+      await waitFor(() => expect(screen.getByText('exec-3')).toBeInTheDocument());
+
+      await user.click(screen.getByRole('button', { name: /load more/i }));
+      await waitFor(() => expect(screen.getByText('exec-2')).toBeInTheDocument());
+
+      // the first page is still shown, and was not fetched twice
+      expect(screen.getByText('exec-3')).toBeInTheDocument();
+      expect(listExecutions).toHaveBeenCalledTimes(2);
+      expect(listExecutions.mock.calls[0][1]).toEqual({ limit: 20 });
+      expect(listExecutions.mock.calls[1][1]).toEqual({ limit: 20, nextToken: 'token-1' });
+    });
+
+    it('restarts from the first page when the workflow changes', async () => {
+      const listExecutions = executionApiService.listExecutions as jest.Mock;
+      listExecutions.mockReset();
+      listExecutions
+        .mockResolvedValueOnce({ items: [mockExecutions[0]], nextToken: 'token-wf-1' })
+        .mockResolvedValueOnce({ items: [mockExecutions[1]], nextToken: null });
+
+      const { rerender } = render(<ExecutionHistoryPanel {...defaultProps} workflowId="wf-1" />);
+      await waitFor(() => expect(screen.getByText('exec-3')).toBeInTheDocument());
+
+      rerender(<ExecutionHistoryPanel {...defaultProps} workflowId="wf-2" />);
+      await waitFor(() => expect(screen.getByText('exec-2')).toBeInTheDocument());
+
+      // the token of wf-1 is never sent for wf-2
+      expect(listExecutions.mock.calls[1][0]).toBe('wf-2');
+      expect(listExecutions.mock.calls[1][1]).toEqual({ limit: 20 });
+    });
   });
 });
