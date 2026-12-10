@@ -6,7 +6,12 @@
  * writes a live JWT to CloudWatch. `redactAuth` returns a deep copy in which
  * credential-named keys are masked and any JWT-shaped string value is
  * replaced, so an event can be logged without leaking the caller's session.
+ * A string that holds a JSON object or array (up to the shared unwrap bound,
+ * see `redact-json-string.ts`) is unwrapped, redacted the same way and encoded
+ * again; a value wrapped deeper is replaced whole.
  */
+
+import { redactJsonEncodedString } from "./redact-json-string";
 
 const REDACTED = "[REDACTED]";
 
@@ -46,7 +51,18 @@ function redactValue(
   depth: number,
   seen: WeakSet<object>,
 ): unknown {
-  if (typeof value === "string") return redactString(value);
+  if (typeof value === "string") {
+    // A string that holds a JSON document is unwrapped, redacted by key and
+    // value, and encoded again; plain text only gets the token masks.
+    return (
+      redactJsonEncodedString(
+        value,
+        depth,
+        (container, d) => redactValue(container, d, seen),
+        REDACTED,
+      ) ?? redactString(value)
+    );
+  }
   if (value === null || typeof value !== "object") return value;
   if (depth >= MAX_DEPTH) return REDACTED;
   if (seen.has(value)) return "[Circular]";
