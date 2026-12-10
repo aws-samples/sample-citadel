@@ -11,6 +11,7 @@ record (Decision #6), one design-assessment gate per record (US-ARB-017).
 ## Table of Contents
 
 - [Overview](#overview)
+- [Record kind](#record-kind)
 - [Status Lifecycle](#status-lifecycle)
   - [Approvals](#approvals)
   - [Enabling manual review in a development deployment](#enabling-manual-review-in-a-development-deployment)
@@ -113,6 +114,29 @@ through Decision #9). The canonical record is stored in the memory namespace
 `projects.agenticai-factory.agentcore-governance-retrofit` under keys
 `retrofit-state` (PR progress) and `decision-9-authority-unit-key-rename`.
 Decisions cited in this document are listed in [References](#references).
+
+### Record kind
+
+Apps, agents and tools share one registry and one record id space. The kind of
+a record is the `citadelKind` value (`agent`, `app` or `tool`) in its custom
+descriptor. `RegistryService.getResource` and `listResources` read it through
+`resolveKindFromParsed` (`backend/src/utils/citadel-kind.ts`), so an agent
+record is readable whether or not it has a `manifest`:
+
+1. A valid `citadelKind` decides the kind.
+2. A record with no valid stamp (written before the stamp existed) falls back
+   to its shape: an app marker (`appId`, or `agentBindings`, `access` or
+   `workflowIds` in the manifest) means app, a manifest means agent, and no
+   manifest means tool.
+
+The `agent` resource type accepts an `agent` or an `app` record, and the `tool`
+type accepts a `tool` record. Only server code writes the stamp, with a literal
+kind, at create time: `createAgentConfig` (`agent`), `createToolConfig` and the
+smoke-echo seeder (`tool`), `createApp` (`app`), `importAgent` and the
+fabricator (`agent`; the fabricator also writes `tool`). No request field is
+copied into it, and each update carries it forward (`updateToolConfig` writes it
+again on every update). A caller-supplied field such as `appId` therefore cannot
+change the kind of a stamped record.
 
 ## Status Lifecycle
 
@@ -838,7 +862,7 @@ Each sub-block lives inside the serialized `AgentCustomMetadata`, is written by 
 | `reachability` | `probeImportReachability` | `{ reachable, classification:'reachable'\|'unreachable'\|'unverifiable_private'\|'no_endpoint', detail?, checkedAt }` |
 | `gatewayPublication` | `publishImportToGateway` / `unpublishImportFromGateway` | `{ status:'published'\|'unpublished', targetType:'mcpServer', gatewayId, gatewayTargetId, credentialProviderArn?, publishedAt, publishedBy }` |
 
-`getResource('agent', …)` still classifies the record as an agent purely by the presence of a `manifest` (the agent/tool discriminator), so imported records always carry a manifest. The full discover → describe → register → govern → invoke pipeline, the GraphQL surface, and the emitted events are documented in [docs/AGENT_IMPORT.md](AGENT_IMPORT.md) and [docs/EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md).
+`getResource('agent', …)` classifies an imported record by its `citadelKind` stamp (`agent`), as it does every record (see [Record kind](#record-kind)); imported records also carry a `manifest`. The full discover → describe → register → govern → invoke pipeline, the GraphQL surface, and the emitted events are documented in [docs/AGENT_IMPORT.md](AGENT_IMPORT.md) and [docs/EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md).
 
 ## Migration Guide — AgentApp to RegistryRecord
 
