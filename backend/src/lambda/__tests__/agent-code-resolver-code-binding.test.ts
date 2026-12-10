@@ -44,12 +44,15 @@ const WRITER = {
   "cognito:groups": ["architect"],
 };
 
+// The reader created the record, so its DRAFT status does not hide it from the
+// by-id visibility rule (CIT-757); these tests are about the code binding.
 const BASE_META = {
   categories: [],
   icon: "",
   state: "active",
   manifest: { note: "marks record type=agent" },
   orgId: ORG_ID,
+  createdBy: READER.sub,
 };
 
 function mockRecord(extra: Record<string, unknown>, status = "DRAFT"): void {

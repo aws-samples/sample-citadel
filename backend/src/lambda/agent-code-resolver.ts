@@ -15,6 +15,7 @@ import {
   AgentCustomMetadata,
 } from "../services/registry-service";
 import { resolveKind } from "../utils/citadel-kind";
+import { callerMayReadRecordById } from "../utils/record-visibility";
 import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
@@ -320,8 +321,9 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
   const { agentId } = args;
 
   // Org gate (finding 1a9181a4) — BEFORE any S3 or DynamoDB access. Reads
-  // require org membership only, no additional role (mirrors
-  // getAgentConfigRegistry's read-side gate in agent-config-resolver.ts).
+  // need org membership and no platform role, then the by-id visibility rule
+  // below (CIT-757), as getAgentConfigRegistry's read-side gate does since
+  // CIT-738.
   const rec = await assertAgentCodeAccess(agentId, event);
 
   // Kind guard (mirrors updateAgentCode, CIT-483): apps share the Registry and
@@ -330,6 +332,24 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
   // after the org gate so a cross-org caller learns nothing about the
   // record's kind.
   if (resolveKind(rec) !== "agent") {
+    throw new Error(`Access denied: agent ${agentId} not found`);
+  }
+
+  // By-id visibility (CIT-757, the code twin of CIT-738): the source of a
+  // DRAFT or PENDING_APPROVAL agent is hidden from members who are not its
+  // creator, an admin, or (for PENDING_APPROVAL) an architect, exactly as the
+  // config read hides the record. Same message as the kind guard, so the
+  // caller cannot tell a hidden agent from a missing one. The write path
+  // (updateAgentCode) keeps its architect role gate.
+  const mapped = getRegistryService().mapToAgentConfig(rec);
+  if (
+    !(await callerMayReadRecordById(event, {
+      status: mapped.registryStatus ?? undefined,
+      orgId: mapped.orgId,
+      createdBy: mapped.createdBy,
+      orgUnknown: mapped.orgUnknown,
+    }))
+  ) {
     throw new Error(`Access denied: agent ${agentId} not found`);
   }
 
