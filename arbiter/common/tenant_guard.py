@@ -7,13 +7,15 @@ CLOSED — the record is rejected, a structured log is emitted, and a best-effor
 CloudWatch metric is published.
 
 System records:
-    Records with orgId == '' (empty string, DEPRECATED) or
-    orgId == 'All Organizations' are platform-seeded / shared.
-    Callers that need these records set ``allow_system=True``.
+    Only records with orgId == 'All Organizations' are platform-seeded /
+    shared. Callers that need these records set ``allow_system=True``.
 
-    The empty-string convention is retained for backward compatibility
-    with records written before the 'All Organizations' sentinel was
-    adopted. New code paths MUST write 'All Organizations'.
+    A blank (''), absent or orgUnknown orgId is never shared: it fails
+    closed, the same as the backend (backend/src/utils/org-constants.ts).
+    A blank or whitespace-only organisation on either side (the record's or
+    the bound one) never matches anything, not even another blank one.
+    Records written before the sentinel was adopted must be stamped by the
+    backfill scripts first.
 """
 from __future__ import annotations
 
@@ -26,14 +28,22 @@ _METRIC_NAMESPACE = "Citadel/Arbiter"
 _METRIC_NAME = "TenantOrgMismatch"
 _ORG_UNKNOWN_METRIC = "OrgUnknownRecord"
 
-# System/platform-shared sentinel. Records with this orgId (or the
-# deprecated empty-string convention) pass the tenant guard when
-# ``allow_system=True``.
+# System/platform-shared sentinel. Records with this orgId (and only this
+# one) pass the tenant guard when ``allow_system=True``.
 ALL_ORGS = "All Organizations"
 
+def _is_blank_org(org_value: object) -> bool:
+    """True when *org_value* is not a usable organisation id.
+
+    A non-string, an empty string and a whitespace-only string are all blank.
+    A blank organisation never matches anything, not even another blank one.
+    """
+    return not isinstance(org_value, str) or org_value.strip() == ""
+
+
 def _is_system_org(org_value: str) -> bool:
-    """True if *org_value* is a recognised system/platform-shared sentinel."""
-    return org_value == "" or org_value == ALL_ORGS
+    """True only for the shared sentinel; a blank value is not shared."""
+    return org_value == ALL_ORGS
 
 
 class OrgMismatchError(Exception):
@@ -73,13 +83,24 @@ def require_same_org(
         record_id_field: Key to use for the record identifier in logs/errors.
         org_field: Key on the record that holds the org_id.
         component: Caller component name for structured metrics.
-        allow_system: If ``True``, records with ``orgId == ''`` are allowed
-            through (for platform-seeded agents).  Default ``False``.
+        allow_system: If ``True``, records with ``orgId == 'All Organizations'``
+            are allowed through (for platform-seeded agents).  Default ``False``.
 
     Raises:
         OrgMismatchError: on mismatch or missing orgId.
     """
     record_id = record.get(record_id_field, "<unknown>")
+
+    # A blank bound organisation matches nothing (not even a blank record and
+    # not the shared sentinel): fail closed.
+    if _is_blank_org(bound_org):
+        logger.warning(
+            "tenant_guard: OrgUnknownRecord record_id=%s component=%s — bound org blank (fail-closed)",
+            record_id,
+            component,
+        )
+        _emit_metric(_ORG_UNKNOWN_METRIC, component, record_id)
+        raise OrgMismatchError(str(record.get(org_field, "<absent>")), "<blank>", record_id, component)
 
     # orgUnknown rows: the record's org was never set (pre-tagging legacy).
     # Fail closed — never treat as system-shared.
@@ -104,7 +125,17 @@ def require_same_org(
         _emit_metric(_ORG_UNKNOWN_METRIC, component, record_id)
         raise OrgMismatchError("<absent>", bound_org, record_id, component)
 
-    # System / shared records (empty-string convention or 'All Organizations')
+    # A blank or whitespace record orgId is not an organisation: fail closed.
+    if _is_blank_org(record_org):
+        logger.warning(
+            "tenant_guard: OrgUnknownRecord record_id=%s component=%s — orgId blank, excluded (fail-closed)",
+            record_id,
+            component,
+        )
+        _emit_metric(_ORG_UNKNOWN_METRIC, component, record_id)
+        raise OrgMismatchError("<blank>", bound_org, record_id, component)
+
+    # Shared records ('All Organizations' only; a blank orgId is not shared)
     if allow_system and _is_system_org(record_org):
         return
 
@@ -139,6 +170,15 @@ def filter_by_org(
     (fail-closed) with an ``OrgUnknownRecord`` metric.
     """
     result: list[dict[str, Any]] = []
+    # A blank bound organisation matches nothing, so nothing is returned.
+    if _is_blank_org(bound_org):
+        logger.warning(
+            "tenant_guard: OrgUnknownRecord component=%s — bound org blank, empty %s catalogue (fail-closed)",
+            component,
+            component,
+        )
+        _emit_metric(_ORG_UNKNOWN_METRIC, component, "<bound-org-blank>")
+        return result
     for item in items:
         # orgUnknown rows: org was never set — fail closed.
         if item.get("orgUnknown"):
@@ -156,6 +196,16 @@ def filter_by_org(
             record_id = item.get("agentId") or item.get("toolId") or "<unknown>"
             logger.warning(
                 "tenant_guard: OrgUnknownRecord record=%s component=%s — orgId absent, excluded from %s catalogue",
+                record_id,
+                component,
+                component,
+            )
+            _emit_metric(_ORG_UNKNOWN_METRIC, component, str(record_id))
+            continue
+        if _is_blank_org(item_org):
+            record_id = item.get("agentId") or item.get("toolId") or "<unknown>"
+            logger.warning(
+                "tenant_guard: OrgUnknownRecord record=%s component=%s — orgId blank, excluded from %s catalogue",
                 record_id,
                 component,
                 component,

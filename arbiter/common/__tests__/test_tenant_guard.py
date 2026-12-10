@@ -21,9 +21,11 @@ class TestRequireSameOrgMatch:
         record = {"agentId": "a1", "orgId": "org-a"}
         require_same_org(record, "org-a", component="test")
 
-    def test_system_record_passes_when_allow_system(self):
+    def test_blank_org_record_rejected_even_when_allow_system(self):
+        """A blank orgId is never a wildcard (Continuum 01a25ce2347e)."""
         record = {"agentId": "echo", "orgId": ""}
-        require_same_org(record, "org-a", allow_system=True, component="test")
+        with pytest.raises(OrgMismatchError):
+            require_same_org(record, "org-a", allow_system=True, component="test")
 
     def test_all_organizations_passes_when_allow_system(self):
         """The 'All Organizations' sentinel is system-shared."""
@@ -66,7 +68,7 @@ class TestRequireSameOrgMismatch:
 
     def test_missing_orgId_rejected_even_with_system(self):
         """A record without orgId is NOT treated as system-shared — fail closed.
-        Only an explicit orgId == '' counts as system."""
+        Only the 'All Organizations' sentinel counts as system."""
         record = {"agentId": "x1"}
         with pytest.raises(OrgMismatchError):
             require_same_org(record, "org-a", allow_system=True, component="test")
@@ -111,10 +113,18 @@ class TestFilterByOrg:
     def test_includes_system_when_allowed(self):
         items = [
             {"agentId": "a1", "orgId": "org-a"},
-            {"agentId": "sys", "orgId": ""},
+            {"agentId": "sys", "orgId": ALL_ORGS},
         ]
         result = filter_by_org(items, "org-a", allow_system=True, component="test")
         assert len(result) == 2
+
+    def test_drops_blank_org_even_when_system_allowed(self):
+        items = [
+            {"agentId": "a1", "orgId": "org-a"},
+            {"agentId": "blank", "orgId": ""},
+        ]
+        result = filter_by_org(items, "org-a", allow_system=True, component="test")
+        assert [r["agentId"] for r in result] == ["a1"]
 
     def test_includes_all_organizations_when_allowed(self):
         items = [
@@ -169,9 +179,9 @@ def test_filter_never_returns_another_orgs_record(org_a, org_b, n_a, n_b, n_sys)
     )
     filtered = filter_by_org(items, org_a, allow_system=True, component="test")
     for item in filtered:
-        assert item["orgId"] in (org_a, "", ALL_ORGS), (
+        assert item["orgId"] in (org_a, ALL_ORGS), (
             f"filter_by_org returned item with org={item['orgId']!r}, "
-            f"expected org_a={org_a!r} or system (''/'{ALL_ORGS}')"
+            f"expected org_a={org_a!r} or '{ALL_ORGS}'"
         )
 
 
@@ -186,9 +196,9 @@ class TestOrgUnknownRequireSameOrg:
         with pytest.raises(OrgMismatchError):
             require_same_org(record, "org-a", allow_system=True, component="test")
 
-    def test_orgUnknown_false_system_allowed(self):
-        """orgUnknown=False with orgId='' is system-shared — should pass."""
-        record = {"agentId": "sys-1", "orgId": "", "orgUnknown": False}
+    def test_orgUnknown_false_all_orgs_allowed(self):
+        """orgUnknown=False with the 'All Organizations' sentinel passes."""
+        record = {"agentId": "sys-1", "orgId": ALL_ORGS, "orgUnknown": False}
         require_same_org(record, "org-a", allow_system=True, component="test")
 
     def test_absent_orgId_raises(self):
@@ -197,10 +207,11 @@ class TestOrgUnknownRequireSameOrg:
         with pytest.raises(OrgMismatchError):
             require_same_org(record, "org-a", allow_system=True, component="test")
 
-    def test_explicit_empty_string_system_allowed(self):
-        """Explicit orgId='' (no orgUnknown) is system-shared."""
+    def test_explicit_empty_string_rejected(self):
+        """Explicit orgId='' (no orgUnknown) is not shared; it fails closed."""
         record = {"agentId": "seeded", "orgId": ""}
-        require_same_org(record, "org-a", allow_system=True, component="test")
+        with pytest.raises(OrgMismatchError):
+            require_same_org(record, "org-a", allow_system=True, component="test")
 
 
 class TestOrgUnknownFilterByOrg:
@@ -210,7 +221,7 @@ class TestOrgUnknownFilterByOrg:
         items = [
             {"agentId": "a1", "orgId": "org-a"},
             {"agentId": "legacy", "orgId": "", "orgUnknown": True},
-            {"agentId": "sys", "orgId": ""},
+            {"agentId": "sys", "orgId": ALL_ORGS},
         ]
         result = filter_by_org(items, "org-a", allow_system=True, component="test")
         ids = [r["agentId"] for r in result]
@@ -253,3 +264,72 @@ def test_orgUnknown_record_never_returned_regardless_of_orgId_value(
             f"orgUnknown=True record with orgId={record_org!r} was returned "
             f"— must fail closed regardless of orgId value"
         )
+
+
+# ---------------------------------------------------------------------------
+# A blank or whitespace organisation never matches, on either side (CIT-753)
+# ---------------------------------------------------------------------------
+BLANKS = ["", " ", "  ", "\t", "\n"]
+
+
+class TestBlankOrgNeverMatches:
+    @pytest.mark.parametrize("blank", BLANKS)
+    @pytest.mark.parametrize("allow_system", [False, True])
+    def test_blank_record_with_equal_blank_bound_org_is_rejected(self, blank, allow_system):
+        record = {"agentId": "a1", "orgId": blank}
+        with pytest.raises(OrgMismatchError):
+            require_same_org(record, blank, allow_system=allow_system, component="test")
+
+    @pytest.mark.parametrize("blank", BLANKS)
+    def test_blank_bound_org_rejects_a_tenant_record(self, blank):
+        with pytest.raises(OrgMismatchError):
+            require_same_org({"agentId": "a1", "orgId": "org-a"}, blank, component="test")
+
+    @pytest.mark.parametrize("blank", BLANKS)
+    def test_blank_bound_org_rejects_all_organizations_even_when_allowed(self, blank):
+        record = {"agentId": "a1", "orgId": ALL_ORGS}
+        with pytest.raises(OrgMismatchError):
+            require_same_org(record, blank, allow_system=True, component="test")
+
+    def test_non_string_bound_org_is_rejected(self):
+        for bound in (None, 7, ["org-a"]):
+            with pytest.raises(OrgMismatchError):
+                require_same_org(
+                    {"agentId": "a1", "orgId": "org-a"}, bound, component="test"  # type: ignore[arg-type]
+                )
+
+    @pytest.mark.parametrize("blank", BLANKS)
+    def test_blank_record_org_is_rejected_for_a_real_bound_org(self, blank):
+        with pytest.raises(OrgMismatchError):
+            require_same_org(
+                {"agentId": "a1", "orgId": blank}, "org-a", allow_system=True, component="test"
+            )
+
+    def test_blank_record_org_emits_org_unknown_metric(self, monkeypatch):
+        import common.tenant_guard as tg
+
+        names = []
+        monkeypatch.setattr(tg, "_emit_metric", lambda name, comp, rid: names.append(name))
+        with pytest.raises(OrgMismatchError):
+            require_same_org({"agentId": "a1", "orgId": " "}, " ", component="test")
+        assert names == ["OrgUnknownRecord"]
+
+    @pytest.mark.parametrize("blank", BLANKS)
+    @pytest.mark.parametrize("allow_system", [False, True])
+    def test_filter_drops_blank_record_for_equal_blank_bound_org(self, blank, allow_system):
+        items = [{"agentId": "a1", "orgId": blank}, {"agentId": "a2", "orgId": ALL_ORGS}]
+        assert filter_by_org(items, blank, allow_system=allow_system, component="test") == []
+
+    @pytest.mark.parametrize("blank", BLANKS)
+    def test_filter_drops_blank_record_for_a_real_bound_org(self, blank):
+        items = [{"agentId": "a1", "orgId": blank}, {"agentId": "a2", "orgId": "org-a"}]
+        got = filter_by_org(items, "org-a", allow_system=True, component="test")
+        assert [i["agentId"] for i in got] == ["a2"]
+
+    def test_filter_with_blank_bound_org_emits_org_unknown_metric(self, monkeypatch):
+        import common.tenant_guard as tg
+
+        names = []
+        monkeypatch.setattr(tg, "_emit_metric", lambda name, comp, rid: names.append(name))
+        assert filter_by_org([{"agentId": "a1", "orgId": "org-a"}], "  ", component="test") == []
+        assert "OrgUnknownRecord" in names
