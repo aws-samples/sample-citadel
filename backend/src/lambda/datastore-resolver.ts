@@ -1589,7 +1589,19 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
           { dataStoreId },
         );
       } else {
-        console.warn("Failed to deprovision infrastructure:", error);
+        // Any other failure means the platform resource may still exist.
+        // Keep the row, the secret and the citadel-ds role: the row is the
+        // only record of what is left and carries the resourceArn a retry
+        // needs. Record ERROR with the reason and report the failure instead
+        // of "deleted successfully". An ownership refusal (above) is
+        // different: the platform will not touch that resource, so a retry
+        // cannot succeed and the record is still removed.
+        console.error("Failed to deprovision infrastructure:", {
+          dataStoreId,
+          error,
+        });
+        await persistErrorState(dataStoreId, error, "Delete failed");
+        throw new Error(sanitizedErrorMessage("Delete failed", error));
       }
     }
   }
