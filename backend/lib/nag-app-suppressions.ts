@@ -35,10 +35,11 @@ export const appLambdaSuppressions: NagPackSuppression[] = [
           "/^Resource::[a-z0-9-]+:ExportsOutputFnGetAtt[A-Za-z0-9]+Arn[A-Za-z0-9]+\\/index\\/\\*$/g",
       },
       // Object keys and agent code prefixes of a bucket that belongs to another
-      // stack (grantRead/Put on an imported bucket).
+      // stack (grantRead/Put on an imported bucket). `agents/*/*` is the
+      // record-scoped key form of the agent code bucket (CIT-759).
       {
         regex:
-          "/^Resource::[a-z0-9-]+:ExportsOutputFnGetAtt[A-Za-z0-9]+Arn[A-Za-z0-9]+\\/(agents\\/)?\\*$/g",
+          "/^Resource::[a-z0-9-]+:ExportsOutputFnGetAtt[A-Za-z0-9]+Arn[A-Za-z0-9]+\\/(agents\\/(\\*\\/)?)?\\*$/g",
       },
       // Lambda version/alias wildcard on a function that belongs to another stack.
       {

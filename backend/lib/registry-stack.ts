@@ -885,7 +885,10 @@ export class RegistryStack extends cdk.Stack {
         ],
         resources: [
           `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}`,
-          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*`,
+          // Record-scoped keys only (agents/<recordId>/<basename>). A key
+          // directly under agents/ belongs to no record and is not readable
+          // or writable here (CIT-759).
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*/*`,
         ],
       }),
     );
