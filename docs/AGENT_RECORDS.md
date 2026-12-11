@@ -380,6 +380,13 @@ the pending count. After a decision is recorded, the approval history
   required. The registry stamps `decidedBy`, `decidedAt`, and the reason
   into the manifest.
 
+**Ledger row.** Each decision on an agent or app record writes one
+`registry-approval` row to the governance ledger, filed under the record's
+organisation: the manifest's `orgId`, or, for a record `createAgentConfig`
+wrote (no manifest), the `orgId` at the top level of its descriptor. A record
+with neither is refused before any write, so no decision is applied without a
+row (CIT-770). See [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+
 **Rejected records cannot be resubmitted.** The only status-transition
 target from `REJECTED` via `UpdateRegistryRecordStatus` is `DEPRECATED`
 (abandon). To revise, create a new record. See [Rejection and
