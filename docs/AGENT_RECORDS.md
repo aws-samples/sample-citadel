@@ -751,27 +751,30 @@ An idempotent re-registration of an existing record writes no content and is not
 
 ### How readers resolve a record
 
-| Record | Worker (`load_file_from_s3_into_tmp`) and `getAgentCode` |
-|--------|-----------------------------------------------------------|
-| **Bound** (has `codeSha256` or `codeKey`) | Reads `agents/{recordId}/{basename}` only. There is no flat fallback: a missing object is an error (`getAgentCode` reports no code). A `codeKey` naming any other key is refused. The object's SHA-256 must equal `codeSha256`; a mismatch is refused and the downloaded file is removed. A malformed digest value fails the check rather than turning the record back into a legacy one. |
-| **Legacy** (neither field) | Reads the scoped key, then falls back to the shared flat key `agents/{basename}`. Each flat read logs a warning and emits the `LegacyAgentKeyFallback` metric. |
+A record's code is read only from the key its own record names. There is no other worker or resolver path: neither the worker nor `getAgentCode` reads the shared flat key `agents/{basename}`. The one remaining reader is the operator script `backend/scripts/reconcile-seeded-rows.ts`, which copies a flat seeded object to its scoped key when it collapses a legacy twin pair; it serves no request. `basename` comes from `config.filename`, which the creator of a record chooses, so a flat read would let one tenant load or read another tenant's object by naming its file (Continuum finding 01a25ce23522, CIT-750).
 
-`registry-sync` copies `codeKey` and `codeSha256` from the record into the AgentConfig cache row (`buildAgentCacheRecordBase`), which is where the worker reads them. The worker follows a thin pointer row to its canonical row and takes the binding from the canonical row.
+| Record | Worker (`load_file_from_s3_into_tmp`) | `getAgentCode` |
+|--------|----------------------------------------|----------------|
+| **Bound** (has both `codeKey` and `codeSha256`) | Reads `codeKey`, which must equal `agents/{recordId}/{basename}`; any other value is refused. The object's SHA-256 must equal `codeSha256`; a mismatch is refused and the downloaded file is removed. A missing object is an error. | Reads the same key and checks the same digest. A missing object reports no code (the editor's starter template). A mismatch or a `codeKey` naming another key is refused. |
+| **Not bound** (lacks `codeKey`, `codeSha256` or both, or a value is empty or not a string; also a call without a record id) | Fails closed with `AgentCodeNotBoundError` before any S3 call. The node fails, the worker logs `agent_code_unbound` and emits `UnboundAgentCodeRefused`. | Reads nothing and returns the starter template, with an `agent_code_unbound` warning. |
 
-`updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and a legacy record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
+`getAgentCode` takes the binding from the record's custom metadata. A record with none there falls back to the pair on its AgentConfig cache row, which is where the worker reads it; a platform record written by the seeder carries the pair only there.
 
-### The `LegacyAgentKeyFallback` metric
+`registry-sync` copies `codeKey` and `codeSha256` from the record into the AgentConfig cache row (`buildAgentCacheRecordBase`). The worker follows a thin pointer row to its canonical row and takes the binding from the canonical row.
+
+`updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and an unbound record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
+
+### The `UnboundAgentCodeRefused` metric
 
 | Emitter | Namespace | Dimension |
 |---------|-----------|-----------|
 | Worker (`arbiter/workerWrapper`, via `emf_metrics`) | `Citadel/Workflows` | `Site` = `load_file_from_s3_into_tmp` |
-| `getAgentCode` (`backend/src/lambda/agent-code-resolver.ts`) | `Citadel/AgentCodeKey` | `Site` = `getAgentCode` |
 
-A non-zero value counts reads of the shared flat key by records that were not bound. It is the signal for the later slice that retires the flat fallback.
+A non-zero value counts dispatches refused because the agent's record names no code key and digest. The metric replaces `LegacyAgentKeyFallback`, which counted reads of the flat key and is no longer emitted.
 
 ### Migration note
 
-Records created before this binding (including every hand-authored agent) carry neither field and keep the flat-key fallback for now. They are migrated in a later slice. The rule that attributes a shared flat object to one record is not decided yet, because the flat namespace was shared across tenants; until it is, those records are not bound and the metric above counts their reads.
+Records created before the binding (including hand-authored agents) carry neither field. They no longer run: the worker fails the node and `getAgentCode` shows the starter template. Their owner re-saves the code in the agent editor. `updateAgentCode` writes `agents/{recordId}/{basename}` and stamps both fields, and the record is returned to DRAFT and re-approved as for any code change. The flat objects that earlier deploys left under `agents/{basename}` are no longer read by the worker or by `getAgentCode`; only the operator script `backend/scripts/reconcile-seeded-rows.ts` still copies a flat seeded object to its scoped key. They stay in the bucket until an operator removes them; no attribution rule was needed because no request path migrates from them.
 
 ### Binding records that were never bound (CIT-761)
 
@@ -785,6 +788,8 @@ Records created before this binding (including every hand-authored agent) carry 
 - When the registry gives no creation time (or a value that is not a timestamp), the seeder reads the `createdAt` the canonical row already holds and writes that back. A re-seed never replaces a stored `createdAt` with nothing. If that read fails, the row is still written, without `createdAt`, and the seeder logs a warning.
 - When the registry gives a creation time, it is written even if the row holds a different value, so a wrong value is corrected by the next seed.
 - The pointer row carries no `createdAt`; the step runner follows `_canonicalRecordId` to the canonical row.
+
+Each seeded row that has a module (`demo-echo-agent`, `demo-router-agent`, and in non-production `smoke-idempotency-agent`) carries `codeKey` and `codeSha256`, because the worker loads an agent only from the key and digest its record names. `codeKey` is `agents/{recordId}/{basename}` (`agents/{agentName}/{basename}` when no registry record exists), and `codeSha256` is the SHA-256 of the module bundled with the seeder. The seeder writes the module bytes to that key on every run, so the object always matches the digest, and it writes nothing under the flat `agents/{basename}` key. The `fabricator` row has no module and carries neither field.
 
 The seeder's role may call `dynamodb:GetItem` on the agents table with `ProjectionExpression` `createdAt` only (`backend/lib/arbiter-stack.ts`). A row that was seeded before this change and has no `createdAt` gets one the next time the seed runs: the seed source is part of the custom resource's `ModuleDigest`, so the next deploy of the arbiter stack re-invokes it.
 

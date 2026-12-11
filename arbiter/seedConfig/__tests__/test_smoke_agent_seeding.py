@@ -94,7 +94,10 @@ class TestProdExclusion:
             call.kwargs.get("Key")
             for call in s3_client.put_object.call_args_list
         ]
-        assert "agents/smoke_idempotency_agent.py" not in uploaded_keys
+        assert not any(
+            key and key.endswith("smoke_idempotency_agent.py")
+            for key in uploaded_keys
+        )
 
     def test_no_registry_lookup_for_smoke_agent_when_disabled(self):
         """Even with a registry configured, a disabled smoke gate must never
@@ -183,7 +186,12 @@ class TestNonProdSeeding:
             call.kwargs.get("Key")
             for call in s3_client.put_object.call_args_list
         ]
-        assert "agents/smoke_idempotency_agent.py" in uploaded_keys
+        # Scoped by the agent name here: this run has no registry record.
+        assert (
+            f"agents/{SMOKE_IDEMPOTENCY_AGENT_ID}/smoke_idempotency_agent.py"
+            in uploaded_keys
+        )
+        assert "agents/smoke_idempotency_agent.py" not in uploaded_keys
 
 
 class TestSeederIdempotency:

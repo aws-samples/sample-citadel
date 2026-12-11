@@ -970,88 +970,79 @@ def _agent_code_scoped_key(record_id, basename):
     return f"agents/{record_id}/{basename}"
 
 
-def _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id):
-    """Warn and count one read of the shared flat agent-code key (CIT-625)."""
+class AgentCodeNotBoundError(ValueError):
+    """The agent record names no code key and digest, so its code is not loaded.
+
+    Raised by ``load_file_from_s3_into_tmp`` before any S3 read (CIT-750).
+    """
+
+
+def _refuse_unbound_agent_code(record_id, code_key, expected_sha256):
+    """Log and count one refused load of an agent whose record names no code."""
     print(json.dumps({
-        'level': 'WARNING',
+        'level': 'ERROR',
         'component': 'WorkerWrapper',
-        'action': 'legacy_code_key',
-        'scoped_key': scoped_key,
-        'legacy_key': legacy_key,
+        'action': 'agent_code_unbound',
         'record_id': record_id,
-        'metric': emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK,
+        'has_code_key': bool(code_key),
+        'has_code_sha256': bool(expected_sha256),
+        'metric': emf_metrics.METRIC_UNBOUND_AGENT_CODE_REFUSED,
     }))
     emf_metrics.emit_count(
-        emf_metrics.METRIC_LEGACY_AGENT_KEY_FALLBACK, 1,
+        emf_metrics.METRIC_UNBOUND_AGENT_CODE_REFUSED, 1,
         dimensions={'Site': 'load_file_from_s3_into_tmp'},
+    )
+    raise AgentCodeNotBoundError(
+        "agent record names no code key and digest; its code is not loaded"
     )
 
 
 def load_file_from_s3_into_tmp(bucket_name, file_name, record_id=None, expected_sha256=None, code_key=None):
-    """Download agent code, validating key derivation and optional digest.
+    """Download agent code from the key its own record names and verify it.
 
-    Basename enforcement strips traversal components.
-
-    A record that carries ``expected_sha256`` or ``code_key`` was bound to its
-    own code by the fabricator (CIT-625). It is read from
-    ``agents/{record_id}/{basename}`` ONLY: there is no flat fallback, a
-    missing object raises, a ``code_key`` that names any other key is refused,
-    and the downloaded file's SHA-256 must match ``expected_sha256``. A
+    An agent's code is read only when its record carries BOTH ``code_key`` and
+    ``expected_sha256`` (stamped by the fabricator, ``updateAgentCode`` or the
+    seeder). The key must be the record's own ``agents/{record_id}/{basename}``;
+    a ``code_key`` that names any other key is refused, a missing object
+    raises, and the downloaded file's SHA-256 must match ``expected_sha256``. A
     mismatch raises ``ValueError`` and REMOVES the file.
 
-    A record with neither (seeded or pre-binding) keeps the legacy behaviour:
-    with *record_id* the scoped key is tried first and a 404/NoSuchKey falls
-    back to the flat key ``agents/{basename}``; with no *record_id* the flat key
-    is used directly. Each flat read logs a WARNING and emits the
-    ``LegacyAgentKeyFallback`` metric.
+    A record without a code key and digest, or a call without a record id,
+    fails closed with ``AgentCodeNotBoundError`` before any S3 call: there is
+    no fallback to the shared flat key ``agents/{basename}`` (CIT-750). Its
+    name comes from a creator-chosen ``config.filename``, so reading it would
+    let one tenant load another tenant's pre-scoped object.
+
+    Basename enforcement strips traversal components.
     """
     import hashlib
+    if not (
+        record_id
+        and isinstance(code_key, str) and code_key
+        and isinstance(expected_sha256, str) and expected_sha256
+    ):
+        _refuse_unbound_agent_code(record_id, code_key, expected_sha256)
     s3 = boto3.client('s3')
     basename = os.path.basename(file_name)  # strip traversal
     module_path = loaded_module_path()
-    bound = bool(expected_sha256 or code_key)
 
-    if bound:
-        if not record_id:
-            raise ValueError(
-                "agent code is bound to its record but no record id was supplied"
-            )
-        scoped_key = _agent_code_scoped_key(record_id, basename)
-        if code_key and code_key != scoped_key:
-            raise ValueError(
-                f"agent codeKey {code_key!r} does not match the record's own key "
-                f"{scoped_key!r}"
-            )
-        s3.download_file(bucket_name, scoped_key, module_path)
-        s3_key = scoped_key
-    elif record_id:
-        scoped_key = _agent_code_scoped_key(record_id, basename)
-        legacy_key = f"agents/{basename}"
-        try:
-            s3.download_file(bucket_name, scoped_key, module_path)
-            s3_key = scoped_key
-        except ClientError as exc:
-            error_code = exc.response.get('Error', {}).get('Code', '')
-            if error_code in ('404', 'NoSuchKey'):
-                _note_legacy_agent_key_fallback(scoped_key, legacy_key, record_id)
-                s3.download_file(bucket_name, legacy_key, module_path)
-                s3_key = legacy_key
-            else:
-                raise
-    else:
-        s3_key = f"agents/{basename}"  # legacy fallback
-        _note_legacy_agent_key_fallback(None, s3_key, record_id)
-        s3.download_file(bucket_name, s3_key, module_path)
+    scoped_key = _agent_code_scoped_key(record_id, basename)
+    if code_key != scoped_key:
+        raise ValueError(
+            f"agent codeKey {code_key!r} does not match the record's own key "
+            f"{scoped_key!r}"
+        )
+    s3.download_file(bucket_name, code_key, module_path)
+    s3_key = code_key
 
-    if expected_sha256:
-        with open(module_path, "rb") as f:
-            actual = hashlib.sha256(f.read()).hexdigest()
-        if actual != expected_sha256:
-            os.remove(module_path)
-            raise ValueError(
-                f"S3 artifact digest mismatch: expected={expected_sha256}, "
-                f"actual={actual}, key={s3_key}"
-            )
+    with open(module_path, "rb") as f:
+        actual = hashlib.sha256(f.read()).hexdigest()
+    if actual != expected_sha256.lower():
+        os.remove(module_path)
+        raise ValueError(
+            f"S3 artifact digest mismatch: expected={expected_sha256}, "
+            f"actual={actual}, key={s3_key}"
+        )
 
 def load_config_from_dynamodb(agent_name: str):
     """Load agent config by name; follows thin pointers to canonical rows.
