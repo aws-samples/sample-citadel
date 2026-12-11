@@ -92,10 +92,18 @@ export function extractResolverKeys(
 /**
  * Normalize an IAM policy document's statements into a flat, comparable
  * shape. Handles the common CFN forms: string|string[] for Action/Resource,
- * and Allow/Deny effect. `Resource: "*"` and `NotAction`/`NotResource` are
- * preserved as literal entries (no attempt to expand wildcards) — equality
- * comparison in rail 6 is deliberately conservative (exact-or-subset), not
- * semantic IAM evaluation.
+ * and Allow/Deny effect. `Resource: "*"` is preserved as a literal entry (no
+ * attempt to expand wildcards) — equality comparison in rail 6 is
+ * deliberately conservative (exact-or-subset), not semantic IAM evaluation.
+ *
+ * `NotAction` and `NotResource` are kept in their own fields. They are not
+ * folded into `actions` / `resources`: a statement that allows everything
+ * except X is not a statement that allows X (CIT-692).
+ *
+ * `conditions` records every condition as `<operator>:<key>=<sorted values
+ * as JSON>`, so rail 6 can tell a dropped condition, a changed operator and a
+ * changed value from an unchanged statement. `conditionKeys` keeps the
+ * `<operator>:<key>` form the committed baselines were captured with.
  */
 export function normalizePolicyStatements(
   policyDocument: unknown,
@@ -115,19 +123,23 @@ export function normalizePolicyStatements(
     if (stmt === null || typeof stmt !== "object") continue;
     const s = stmt as Record<string, unknown>;
     const effect = typeof s.Effect === "string" ? s.Effect : "Allow";
-    const actions = toStringArray(s.Action ?? s.NotAction, knownLogicalIds);
-    const resources = toStringArray(
-      s.Resource ?? s.NotResource,
-      knownLogicalIds,
-    );
-    const conditionKeys = s.Condition
-      ? flattenConditionKeys(s.Condition as Record<string, unknown>)
+    const actions = toStringArray(s.Action, knownLogicalIds);
+    const notActions = toStringArray(s.NotAction, knownLogicalIds);
+    const resources = toStringArray(s.Resource, knownLogicalIds);
+    const notResources = toStringArray(s.NotResource, knownLogicalIds);
+    const condition = s.Condition as Record<string, unknown> | undefined;
+    const conditionKeys = condition ? flattenConditionKeys(condition) : [];
+    const conditions = condition
+      ? flattenConditions(condition, knownLogicalIds)
       : [];
     out.push({
       effect,
       actions: actions.sort(),
       resources: resources.sort(),
+      notActions: notActions.sort(),
+      notResources: notResources.sort(),
       conditionKeys: conditionKeys.sort(),
+      conditions: conditions.sort(),
     });
   }
   return out;
@@ -377,6 +389,29 @@ function findLongestLogicalIdPrefix(
     }
   }
   return best;
+}
+
+/**
+ * One string per condition: `<operator>:<key>=<values>`, where values are the
+ * condition's value list, sorted and JSON-encoded (IAM treats the values of
+ * one key as a set, and a bare string equals a one-element list).
+ */
+function flattenConditions(
+  condition: Record<string, unknown>,
+  knownLogicalIds?: ReadonlySet<string>,
+): string[] {
+  const entries: string[] = [];
+  for (const [operator, body] of Object.entries(condition)) {
+    if (body !== null && typeof body === "object") {
+      for (const [conditionKey, value] of Object.entries(
+        body as Record<string, unknown>,
+      )) {
+        const values = toStringArray(value, knownLogicalIds).sort();
+        entries.push(`${operator}:${conditionKey}=${JSON.stringify(values)}`);
+      }
+    }
+  }
+  return entries;
 }
 
 function flattenConditionKeys(condition: Record<string, unknown>): string[] {

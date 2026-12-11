@@ -27,7 +27,7 @@ import { LifecycleManager, REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
 import { ConnectorError } from "../adapters/errors";
 import type { Viewer } from "../utils/record-visibility";
 import { isRecordVisible } from "../utils/record-visibility";
-import { resolveKind, inferKindFromParsed } from "../utils/citadel-kind";
+import { resolveKind, resolveKindFromParsed } from "../utils/citadel-kind";
 import type { CitadelKind } from "../utils/citadel-kind";
 import { redactInvocationExternalIdFromConfig } from "../utils/invocation-redact";
 import { isSystemOrg } from "../utils/org-constants";
@@ -1088,16 +1088,16 @@ export class RegistryService {
 
       const customDescriptorContent = result.descriptors?.custom?.data;
 
-      // Enforce requested type vs descriptor content. Tools store their
-      // config in the `description` field and have no manifest; agents
-      // always have a manifest. Mismatches indicate the caller is reading
-      // a record of the wrong type — throw rather than leaking mis-typed
-      // data to the UI.
+      // Enforce requested type vs descriptor content. The kind is the
+      // server's `citadelKind` stamp; a record written before the stamp
+      // existed falls back to its shape (an agent carries a manifest, a tool
+      // does not). Mismatches indicate the caller is reading a record of the
+      // wrong type — throw rather than leaking mis-typed data to the UI.
       const meta = customDescriptorContent
         ? JSON.parse(customDescriptorContent)
         : {};
-      const inferredKind = inferKindFromParsed(meta);
-      const isAgentOrApp = inferredKind === "agent" || inferredKind === "app";
+      const recordKind = resolveKindFromParsed(meta);
+      const isAgentOrApp = recordKind === "agent" || recordKind === "app";
       if (type === "agent" && !isAgentOrApp) {
         throw new TypeMismatchError(
           `Record ${recordId} exists but is not an agent (no manifest)`,
@@ -2033,17 +2033,15 @@ export class RegistryService {
               createdAt: detail.createdAt,
               updatedAt: detail.updatedAt,
             };
-            // Filter by type using authoritative kind inference:
-            // agents and apps both carry a `manifest` in
-            // customDescriptorContent; tools do not. The shared
-            // inferKindFromParsed helper applies the canonical decision
-            // tree (app-only fields vs agent-only shape).
+            // Filter by type with the same decision getResource applies:
+            // the server's `citadelKind` stamp, else the shape (agents and
+            // apps carry a `manifest`, tools do not) through the shared
+            // resolveKindFromParsed helper.
             const meta = full.customDescriptorContent
               ? JSON.parse(full.customDescriptorContent)
               : {};
-            const inferredKind = inferKindFromParsed(meta);
-            const isAgentOrApp =
-              inferredKind === "agent" || inferredKind === "app";
+            const recordKind = resolveKindFromParsed(meta);
+            const isAgentOrApp = recordKind === "agent" || recordKind === "app";
             const typeMatches = type === "agent" ? isAgentOrApp : !isAgentOrApp;
             outcomes[i] = typeMatches
               ? { kind: "full", record: full }

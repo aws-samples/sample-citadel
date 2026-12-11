@@ -557,7 +557,7 @@ def test_engine_unknown_operator_warning_carries_validator_problem(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     layer = ConstitutionalLayer(
-        layer_id="L9", layer_type="global", rules=[{"field": "x", "operator": "regex", "value": "a"}]
+        layer_id="L9", rules=[{"field": "x", "operator": "regex", "value": "a"}]
     )
     from arbiter.governance.models import AuthorityScope, AuthorityUnit
 
@@ -579,9 +579,9 @@ def test_engine_fail_closed_flag_denies_only_when_validator_still_fails() -> Non
     )
     flagged_bad = {"field": "x", "operator": "regex", "value": "a", policy_validation.FAIL_CLOSED_KEY: True}
     flagged_ok = {"field": "x", "operator": "eq", "value": 1, policy_validation.FAIL_CLOSED_KEY: True}
-    deny = GovernanceEngine([unit], [], [], [ConstitutionalLayer("L", "global", rules=[flagged_bad])])
+    deny = GovernanceEngine([unit], [], [], [ConstitutionalLayer("L", rules=[flagged_bad])])
     assert deny.evaluate(_request(x=1)).decision == ArbitrationDecision.DENY
-    ok = GovernanceEngine([unit], [], [], [ConstitutionalLayer("L", "global", rules=[flagged_ok])])
+    ok = GovernanceEngine([unit], [], [], [ConstitutionalLayer("L", rules=[flagged_ok])])
     assert ok.evaluate(_request(x=1)).decision == ArbitrationDecision.PERMIT
 
 

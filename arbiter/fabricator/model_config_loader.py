@@ -10,8 +10,10 @@ Unlike ``common/`` this module is intentionally NOT pure: it reads environment
 variables and DynamoDB. It lives under ``fabricator/`` because the read is a
 per-unit concern. Every failure mode — a missing env var, a missing config
 item, a malformed catalog item, or any other exception — returns the
-caller-supplied fallback and logs a warning. It never raises and never crashes
-module import.
+caller-supplied fallback and logs a warning. It never crashes module import
+for those. The one exception is ``StrictLocalityUnavailableError``, which is
+re-raised: under strict data locality in a region the prefix table does not
+list, the load is refused instead of falling back to a global id.
 
 The read is a cold-start read (one config get + one catalog scan that follows
 every page, per Lambda container). TTL caching can be layered on later without
@@ -22,6 +24,7 @@ import os
 
 from common.dynamo_pagination import paginate_pages
 from common.model_mapping import resolve_model_id_from_items
+from common.region import StrictLocalityUnavailableError
 from common.model_types import Modality, SlotRequirements
 
 logger = logging.getLogger(__name__)
@@ -44,7 +47,7 @@ def load_model_id(*, region, fallback_model_id, dynamodb_resource=None):
     Returns the resolved inference-profile id when the config and catalog
     tables yield a valid model for the fabricator slot; otherwise returns
     ``fallback_model_id``. Any exception is swallowed (logged as a warning) so
-    this never raises.
+    this never raises, except for ``StrictLocalityUnavailableError`` (re-raised).
     """
     try:
         config_table = os.environ.get('MODEL_CONFIG_TABLE')
@@ -73,6 +76,10 @@ def load_model_id(*, region, fallback_model_id, dynamodb_resource=None):
             region=region,
             fallback_model_id=fallback_model_id,
         )
+    except StrictLocalityUnavailableError:
+        # Strict data locality in an unlisted region: refuse, never fall back
+        # to a global id that could leave the region (CIT-762).
+        raise
     except Exception as exc:
         logger.warning('fabricator model resolution failed; using fallback: %s', exc)
         return fallback_model_id

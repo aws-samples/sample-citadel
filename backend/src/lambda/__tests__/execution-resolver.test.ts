@@ -567,6 +567,277 @@ describe("execution-resolver", () => {
     });
   });
 
+  // ─── listExecutions pagination (CIT-704) ───────────────────────
+
+  describe("listExecutions pagination", () => {
+    const makeRows = (workflowId: string, n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        executionId: `${workflowId}-exec-${String(i).padStart(3, "0")}`,
+        workflowId,
+        orgId: "org-1",
+        status: "completed",
+        // newest first, as ScanIndexForward:false returns them
+        startedAt: `2024-01-01T00:${String(59 - i).padStart(2, "0")}:00Z`,
+      }));
+
+    /** WorkflowIndex stand-in that honours Limit and ExclusiveStartKey. */
+    function mockWorkflowIndex(rowsByWorkflow: Record<string, unknown[]>) {
+      ddbMock.on(QueryCommand).callsFake((input) => {
+        const wf = input.ExpressionAttributeValues[":workflowId"] as string;
+        const rows = rowsByWorkflow[wf] ?? [];
+        const start = input.ExclusiveStartKey
+          ? rows.findIndex(
+              (r) =>
+                (r as { executionId: string }).executionId ===
+                input.ExclusiveStartKey.executionId,
+            ) + 1
+          : 0;
+        const take = input.Limit ?? rows.length;
+        const page = rows.slice(start, start + take);
+        const more = start + take < rows.length;
+        const last = page[page.length - 1] as
+          | { executionId: string; workflowId: string; startedAt: string }
+          | undefined;
+        return {
+          Items: page,
+          ...(more && last
+            ? {
+                LastEvaluatedKey: {
+                  executionId: last.executionId,
+                  workflowId: last.workflowId,
+                  startedAt: last.startedAt,
+                },
+              }
+            : {}),
+        };
+      });
+    }
+
+    function mockWorkflowRow(workflowId: string, orgId = "org-1") {
+      ddbMock.on(GetCommand).callsFake((input) => ({
+        Item:
+          input.Key.workflowId === workflowId
+            ? { workflowId, orgId, status: "PUBLISHED" }
+            : undefined,
+      }));
+    }
+
+    test("pages through more executions than one page holds with no duplicate or missing item", async () => {
+      const rows = makeRows("wf-1", 25);
+      mockWorkflowRow("wf-1");
+      mockWorkflowIndex({ "wf-1": rows });
+
+      const seen: string[] = [];
+      let token: string | undefined;
+      let pages = 0;
+      do {
+        const res = await invoke<{
+          items: { executionId: string }[];
+          nextToken?: string;
+        }>(
+          makeEvent("listExecutions", {
+            workflowId: "wf-1",
+            limit: 10,
+            ...(token ? { nextToken: token } : {}),
+          }),
+        );
+        seen.push(...res.items.map((i) => i.executionId));
+        token = res.nextToken;
+        pages += 1;
+      } while (token && pages < 10);
+
+      expect(pages).toBe(3);
+      expect(seen).toEqual(rows.map((r) => r.executionId));
+      expect(new Set(seen).size).toBe(25);
+    });
+
+    test("passes limit to the query and caps it at 100", async () => {
+      mockWorkflowRow("wf-1");
+      mockWorkflowIndex({ "wf-1": makeRows("wf-1", 3) });
+
+      await invoke(
+        makeEvent("listExecutions", { workflowId: "wf-1", limit: 7 }),
+      );
+      await invoke(
+        makeEvent("listExecutions", { workflowId: "wf-1", limit: 5000 }),
+      );
+
+      const calls = ddbMock.commandCalls(QueryCommand);
+      expect(calls[0].args[0].input.Limit).toBe(7);
+      expect(calls[1].args[0].input.Limit).toBe(100);
+    });
+
+    test("a caller that passes neither argument gets the first page and an opaque nextToken", async () => {
+      mockWorkflowRow("wf-1");
+      const lek = {
+        executionId: "exec-9",
+        workflowId: "wf-1",
+        startedAt: "2024-01-01T00:00:00Z",
+      };
+      ddbMock.on(QueryCommand).resolves({ Items: [], LastEvaluatedKey: lek });
+
+      const res = await invoke<{ nextToken?: string }>(
+        makeEvent("listExecutions", { workflowId: "wf-1" }),
+      );
+
+      expect(res.nextToken).toBeDefined();
+      // opaque: not the raw LastEvaluatedKey JSON
+      expect(res.nextToken).not.toBe(JSON.stringify(lek));
+      expect(res.nextToken).not.toContain("exec-9");
+      const input = ddbMock.commandCalls(QueryCommand)[0].args[0].input;
+      expect(input.Limit).toBeUndefined();
+      expect(input.ExclusiveStartKey).toBeUndefined();
+    });
+
+    async function firstToken(workflowId: string): Promise<string> {
+      const res = await invoke<{ nextToken?: string }>(
+        makeEvent("listExecutions", { workflowId, limit: 2 }),
+      );
+      expect(res.nextToken).toBeDefined();
+      return res.nextToken as string;
+    }
+
+    test("refuses a token minted for another workflow, with no execution query", async () => {
+      mockWorkflowRow("wf-1");
+      ddbMock.on(GetCommand).callsFake((input) => ({
+        Item: { workflowId: input.Key.workflowId, orgId: "org-1" },
+      }));
+      mockWorkflowIndex({
+        "wf-1": makeRows("wf-1", 5),
+        "wf-2": makeRows("wf-2", 5),
+      });
+      const tokenForWf1 = await firstToken("wf-1");
+      const before = ddbMock.commandCalls(QueryCommand).length;
+
+      await expect(
+        invoke(
+          makeEvent("listExecutions", {
+            workflowId: "wf-2",
+            nextToken: tokenForWf1,
+          }),
+        ),
+      ).rejects.toThrow(/ValidationError/);
+      expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(before);
+    });
+
+    test("refuses a token minted for another organisation", async () => {
+      ddbMock.on(GetCommand).callsFake((input) => ({
+        Item: { workflowId: input.Key.workflowId, orgId: "org-1" },
+      }));
+      mockWorkflowIndex({ "wf-1": makeRows("wf-1", 5) });
+      const tokenFromOrg1 = await firstToken("wf-1");
+
+      // Same workflow id, caller now belongs to another org; the workflow
+      // row is readable by an admin of that other org.
+      mockCognitoOrg("org-2");
+      const adminOfOrg2 = {
+        info: { fieldName: "listExecutions" },
+        arguments: { workflowId: "wf-1", nextToken: tokenFromOrg1 },
+        identity: {
+          sub: "admin-2",
+          "custom:organization": "org-2",
+          claims: {
+            sub: "admin-2",
+            "custom:organization": "org-2",
+            "cognito:groups": ["admin"],
+          },
+        },
+      } as unknown as HandlerEvent;
+      const before = ddbMock.commandCalls(QueryCommand).length;
+
+      await expect(invoke(adminOfOrg2)).rejects.toThrow(/ValidationError/);
+      expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(before);
+    });
+
+    test.each([
+      ["not base64 json", "%%%not-a-token%%%"],
+      [
+        "the raw LastEvaluatedKey json of the old format",
+        '{"executionId":"e"}',
+      ],
+      ["base64 of a non-object", Buffer.from("42").toString("base64url")],
+      [
+        "a token whose key belongs to another workflow",
+        Buffer.from(
+          JSON.stringify({
+            v: 1,
+            w: "wf-1",
+            o: "org-1",
+            k: { executionId: "x", workflowId: "wf-2", startedAt: "t" },
+          }),
+        ).toString("base64url"),
+      ],
+      ...[
+        ["a key without startedAt", { executionId: "x", workflowId: "wf-1" }],
+        [
+          "a key whose executionId is a number",
+          { executionId: 7, workflowId: "wf-1", startedAt: "t" },
+        ],
+        [
+          "a key with an extra attribute",
+          { executionId: "x", workflowId: "wf-1", startedAt: "t", extra: "y" },
+        ],
+        ["a key that holds only workflowId", { workflowId: "wf-1" }],
+        [
+          "a key with an empty startedAt",
+          { executionId: "x", workflowId: "wf-1", startedAt: "" },
+        ],
+      ].map(([name, k]) => [
+        name as string,
+        Buffer.from(
+          JSON.stringify({ v: 1, w: "wf-1", o: "org-1", k }),
+        ).toString("base64url"),
+      ]),
+    ])("an invalid token (%s) is a validation error", async (_n, bad) => {
+      mockWorkflowRow("wf-1");
+      mockWorkflowIndex({ "wf-1": makeRows("wf-1", 5) });
+
+      await expect(
+        invoke(
+          makeEvent("listExecutions", { workflowId: "wf-1", nextToken: bad }),
+        ),
+      ).rejects.toThrow(/ValidationError/);
+      expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(0);
+    });
+
+    test.each([0, -1, 1.5])("limit %s is a validation error", async (limit) => {
+      mockWorkflowRow("wf-1");
+      mockWorkflowIndex({ "wf-1": makeRows("wf-1", 5) });
+
+      await expect(
+        invoke(makeEvent("listExecutions", { workflowId: "wf-1", limit })),
+      ).rejects.toThrow(/ValidationError/);
+      expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(0);
+    });
+
+    test("a token does not skip the org check: a foreign-org workflow is still denied", async () => {
+      mockWorkflowRow("wf-victim", "org-other");
+      mockWorkflowIndex({ "wf-victim": makeRows("wf-victim", 5) });
+      const token = Buffer.from(
+        JSON.stringify({
+          v: 1,
+          w: "wf-victim",
+          o: "org-1",
+          k: {
+            executionId: "wf-victim-exec-000",
+            workflowId: "wf-victim",
+            startedAt: "t",
+          },
+        }),
+      ).toString("base64url");
+
+      await expect(
+        invoke(
+          makeEvent("listExecutions", {
+            workflowId: "wf-victim",
+            nextToken: token,
+          }),
+        ),
+      ).rejects.toThrow("Access denied");
+      expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(0);
+    });
+  });
+
   // ─── startExecution ────────────────────────────────────────────
 
   describe("startExecution", () => {

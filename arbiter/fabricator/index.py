@@ -62,18 +62,17 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from common.agent_config_contract import agent_config_problem
-from common.region import cross_region_prefix, deployment_region
+from common.region import bootstrap_model_id, deployment_region
 from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS
 from model_config_loader import load_model_id
 
 _REGION = deployment_region()
-_MODEL_PREFIX = cross_region_prefix(_REGION)
 # Configurable model selection: resolve the fabricator's model from the
 # platform model-config + catalog tables via the shared pure resolver,
 # falling back to the previous default on any miss.
 FABRICATOR_MODEL_ID = load_model_id(
     region=_REGION,
-    fallback_model_id=f"{_MODEL_PREFIX}.anthropic.claude-sonnet-4-6",
+    fallback_model_id=bootstrap_model_id(_REGION, 'anthropic.claude-sonnet-4-6'),
 )
 
 # CIT-125 slice B: shared idempotency table (backend-stack.ts:178-ish,
