@@ -19,6 +19,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { ScanCommand } from "@aws-sdk/lib-dynamodb";
 
+import { agentCodeBindingFromFields } from "../../src/utils/agent-code-key";
 import {
   parseArgs,
   reportFatal,
@@ -540,13 +541,91 @@ describe("selection", () => {
     const E = "55555555-5555-4555-8555-555555555555";
     const F = "66666666-6666-4666-8666-666666666666";
     addAgent(w, D, { rowExtra: { _canonicalRecordId: REC_A } });
-    addAgent(w, E, { rowExtra: { codeKey: `agents/${E}/agent.py` } });
-    addAgent(w, F, { rowExtra: { codeSha256: "ab" } });
+    // A row that names both its key and digest is bound for the resolver
+    // (agentCodeBindingFromFields), even when the registry record is not.
+    addAgent(w, E, {
+      rowExtra: { codeKey: `agents/${E}/agent.py`, codeSha256: "ab" },
+    });
+    addAgent(w, F, {
+      rowExtra: { codeKey: `agents/${F}/agent.py`, codeSha256: "AB" },
+    });
 
     const r = await runBind(opts(w));
 
     expect(w.events).toEqual([]);
     expect(r.summary.candidates).toBe(0);
+  });
+
+  // CIT-750 (#956): a record is bound only when it names BOTH its code key and
+  // its digest. A row with one of them, or an empty one, is unbound for the
+  // resolver (it serves a placeholder), so the script selects it.
+  it.each([
+    ["only a code key", { codeKey: "agents/x/agent.py" }],
+    ["only a digest", { codeSha256: "ab" }],
+    ["an empty key and a digest", { codeKey: "", codeSha256: "ab" }],
+    [
+      "a key and an empty digest",
+      { codeKey: "agents/x/agent.py", codeSha256: "" },
+    ],
+    [
+      "a key and a null digest",
+      { codeKey: "agents/x/agent.py", codeSha256: null },
+    ],
+    ["a non-string key", { codeKey: 7, codeSha256: "ab" }],
+  ])("selects and binds a row with %s", async (_label, rowExtra) => {
+    const w = newWorld();
+    put(w, "agents/agent.py", "print('a')");
+    addAgent(w, REC_A, { rowExtra });
+
+    const r = await runBind(opts(w));
+
+    expect(r.summary.candidates).toBe(1);
+    expect(r.summary.bound).toBe(1);
+    expect(boundMeta(w, REC_A)).toMatchObject({
+      codeKey: `agents/${REC_A}/agent.py`,
+      codeSha256: sha("print('a')"),
+    });
+  });
+
+  it.each([
+    ["only a code key", { codeKey: "agents/x/y.py" }],
+    ["only a digest", { codeSha256: "ab" }],
+  ])(
+    "does not skip a record whose registry metadata has %s",
+    async (_label, meta) => {
+      const w = newWorld();
+      put(w, "agents/agent.py", "print('a')");
+      addAgent(w, REC_A, { meta });
+
+      const r = await runBind(opts(w));
+
+      expect(r.summary.bound).toBe(1);
+      expect(boundMeta(w, REC_A)).toMatchObject({
+        codeKey: `agents/${REC_A}/agent.py`,
+        codeSha256: sha("print('a')"),
+      });
+    },
+  );
+
+  it("selects exactly the rows the resolver reads as unbound", async () => {
+    const shapes: Array<Record<string, unknown>> = [
+      {},
+      { codeKey: "k" },
+      { codeSha256: "d" },
+      { codeKey: "k", codeSha256: "d" },
+      { codeKey: "", codeSha256: "d" },
+      { codeKey: "k", codeSha256: "" },
+      { codeKey: null, codeSha256: null },
+    ];
+    for (const shape of shapes) {
+      const w = newWorld();
+      put(w, "agents/agent.py", "x");
+      addAgent(w, REC_A, { rowExtra: shape });
+      const r = await runBind(opts(w, { apply: false }));
+      expect(r.summary.candidates).toBe(
+        agentCodeBindingFromFields(shape) === undefined ? 1 : 0,
+      );
+    }
   });
 
   it("does not select a row whose id is the target of a pointer row", async () => {

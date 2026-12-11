@@ -14,7 +14,8 @@
  * What it does, for one organisation per run:
  *   - Selection: the canonical agent rows of that organisation (no
  *     `_canonicalRecordId`, not seeder-owned, not the target of a pointer row)
- *     that carry neither `codeKey` nor `codeSha256` and whose `config.filename`
+ *     that do not carry both `codeKey` and `codeSha256` (a row with only one of them,
+ *     or an empty one, is unbound, as the resolver reads it since CIT-750) and whose `config.filename`
  *     names an existing object directly under `agents/`. A row whose file does
  *     not exist, or that has no file name, is reported as not bindable and left
  *     alone. The registry record is the source of truth for status and binding:
@@ -93,6 +94,7 @@ import { resolveKind } from "../src/utils/citadel-kind";
 import { ALL_ORGS } from "../src/utils/org-constants";
 import {
   AgentCodeKeyError,
+  agentCodeBindingFromFields,
   readAgentCodeBinding,
   resolveRecordScopedAgentCodeKey,
   sha256Hex,
@@ -503,8 +505,7 @@ export async function runBind(o: RunBindOptions): Promise<BindResult> {
     if (
       r._canonicalRecordId !== undefined ||
       isSeederOwnedRow(r, { pointerTargetIds: pointerTargets }) ||
-      (r.codeKey !== undefined && r.codeKey !== null) ||
-      (r.codeSha256 !== undefined && r.codeSha256 !== null)
+      agentCodeBindingFromFields(r) !== undefined
     ) {
       summary.excluded++;
       continue;
@@ -562,7 +563,9 @@ export async function runBind(o: RunBindOptions): Promise<BindResult> {
       throw err;
     }
     entry.basename = keys.basename;
-    const flatKey = keys.legacyKey;
+    // The shared flat key. The resolver no longer has a name for it (CIT-750
+    // removed `legacyKey`); it is `agents/<basename>`, directly under the prefix.
+    const flatKey = `agents/${keys.basename}`;
     const targetKey = keys.scopedKey;
 
     // Read-only preflight: flat object, registry record, existing target.
@@ -607,7 +610,7 @@ export async function runBind(o: RunBindOptions): Promise<BindResult> {
       skip("not-an-agent");
       continue;
     }
-    if (readAgentCodeBinding(rec.customDescriptorContent).bound) {
+    if (readAgentCodeBinding(rec.customDescriptorContent) !== undefined) {
       skip("already-bound-in-registry");
       continue;
     }
@@ -710,6 +713,7 @@ export async function runBind(o: RunBindOptions): Promise<BindResult> {
       if (
         !back ||
         back.status !== "DRAFT" ||
+        binding === undefined ||
         binding.codeKey !== targetKey ||
         binding.codeSha256 !== digest
       ) {
