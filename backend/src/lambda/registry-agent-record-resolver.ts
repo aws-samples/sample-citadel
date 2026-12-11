@@ -1085,7 +1085,7 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
   return {
     ...base,
     status: record.status ?? "DRAFT",
-    orgId: manifest.orgId ?? descriptor.orgId ?? "",
+    orgId: readAppOrgId(record) ?? "",
     createdBy: manifest.createdBy ?? descriptor.createdBy ?? "",
     version: toIntVersion(manifest.version ?? descriptor.version),
     // The app's workflow list is owned by the AppsTable #META row. The
@@ -2481,7 +2481,6 @@ async function updateApp(
 
     const isDecision = isStatusChange && DECISION_STATUSES.has(input.status!);
     return {
-      existingManifest,
       existingVersion,
       currentStatus,
       isStatusChange,
@@ -2492,7 +2491,6 @@ async function updateApp(
   };
   const pre = await preflight(existing);
   const {
-    existingManifest,
     isContentChange,
     isDecision,
     currentStatus: decisionBaseStatus,
@@ -2517,6 +2515,18 @@ async function updateApp(
         "ValidationError: approve/reject is a status-only operation — " +
           "content fields (name, description, routingConfig, sourceProjectId) " +
           "cannot be changed in the same request",
+      );
+    }
+
+    // The ledger row needs the record's own organisation (CIT-770). Resolved
+    // the way the read path does (readAppOrgId: the manifest's, else the
+    // descriptor's top-level orgId that createAgentConfig writes), from the
+    // stored record and never from the request. Checked BEFORE the first
+    // write: a decision that could not be recorded is not applied.
+    const decisionOrgId = readAppOrgId(existing);
+    if (!decisionOrgId) {
+      throw new Error(
+        `Cannot ${input.status === "APPROVED" ? "approve" : "reject"} app ${input.appId}: it has no organisation, so the decision cannot be recorded.`,
       );
     }
 
@@ -2650,8 +2660,8 @@ async function updateApp(
     // the registry transition AND the decision metadata/approval cache above,
     // so a ledger failure cannot leave the stores half-updated, and before
     // the response. FAIL-CLOSED: a LedgerWriteError fails the mutation. The
-    // tenant is the app manifest's own org (never client input); a blank org
-    // is refused by the writer.
+    // tenant is the record's own org (decisionOrgId, never client input); a
+    // decision on a record without one was refused before the first write.
     await writeAuditRow({
       scope: "registry-approval",
       decision: input.status === "APPROVED" ? "permit" : "deny",
@@ -2660,7 +2670,7 @@ async function updateApp(
       reason:
         `App ${input.appId} ${input.status} by ${callerUserId}` +
         (result.statusReason ? `: ${result.statusReason}` : ""),
-      orgId: existingManifest.orgId ?? "",
+      orgId: decisionOrgId,
       decidedBy: callerUserId,
       workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
     });
