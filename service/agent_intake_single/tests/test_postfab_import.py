@@ -12,6 +12,8 @@ Contract:
 - Idempotent via marker.workflowId; requires blueprint + app steps first.
   The already_done branch still re-issues the idempotent mutation so the
   backend heals missing app agent bindings (best-effort, never an error).
+  The re-issue needs a valid consent record like the first import does; without
+  one the tool sends nothing and returns consent_required.
 - Errors return the nothing-changed copy.
 
 Run with:
@@ -21,6 +23,7 @@ from the service/agent_intake_single directory.
 import json
 import os
 import sys
+import time
 from unittest import mock
 
 import pytest
@@ -32,6 +35,7 @@ import request_context
 os.environ.setdefault("APPSYNC_GRAPHQL_URL", "https://test.example/graphql")
 
 import tools.postfab as postfab
+from tools import consent as consent_module
 from tools.appsync_client import AppSyncError
 
 
@@ -65,6 +69,26 @@ def execute(monkeypatch):
     return ex
 
 
+@pytest.fixture
+def consent_table(monkeypatch):
+    """Real consent functions over a mock table.
+
+    The conftest bypass is undone here. SESSION_MEMORY_TABLE must be set:
+    require_consent skips the check when it is empty. The table holds a valid
+    consent for import_blueprint_to_app until a test blanks it.
+    """
+    table = mock.MagicMock()
+    table.get_item.return_value = {"Item": {
+        "p_key": "sess-1", "s_key": "consent#import_blueprint_to_app",
+        "ttl": int(time.time()) + 600,
+    }}
+    monkeypatch.setenv("SESSION_MEMORY_TABLE", "test-session-memory")
+    monkeypatch.setattr(consent_module, "_table", lambda: table)
+    monkeypatch.setattr(postfab, "require_consent", consent_module.require_consent)
+    monkeypatch.setattr(postfab, "consume_consent", consent_module.consume_consent)
+    return table
+
+
 def _contract(result):
     assert result.get("summary")
     assert result.get("consent_question")
@@ -94,7 +118,7 @@ def test_marker_updated_with_workflow_id(execute, marker_store):
     assert marker_store["sess-1"]["workflowId"] == "wf-1"
 
 
-def test_idempotent_second_call_heals_via_backend_without_duplicating(execute, marker_store):
+def test_idempotent_second_call_heals_via_backend_without_duplicating(execute, marker_store, consent_table):
     # The already_done branch STILL calls the (idempotent) mutation: the
     # backend returns the existing workflow instead of duplicating it AND
     # re-ensures the app's agent bindings — this is what heals a live app
@@ -115,7 +139,7 @@ def test_idempotent_second_call_heals_via_backend_without_duplicating(execute, m
     _contract(second)
 
 
-def test_already_done_still_returns_when_heal_call_fails(execute, marker_store):
+def test_already_done_still_returns_when_heal_call_fails(execute, marker_store, consent_table):
     # Healing is best-effort: the workflow IS imported, so a failing backend
     # call must not turn the already_done answer into an error.
     marker_store["sess-1"].update({"stage": "workflow_imported", "workflowId": "wf-1"})
@@ -128,6 +152,45 @@ def test_already_done_still_returns_when_heal_call_fails(execute, marker_store):
     assert result["workflow_id"] == "wf-1"
     assert "FROBOZZ" not in json.dumps(result)
     _contract(result)
+
+
+def test_already_done_without_consent_sends_no_mutation(execute, marker_store, consent_table):
+    # The re-issue can create a new draft workflow (after the user deleted the
+    # imported one) and re-bind agents, so it needs a click like the first import.
+    marker_store["sess-1"].update({"stage": "workflow_imported", "workflowId": "wf-1"})
+    consent_table.get_item.return_value = {}
+
+    result = json.loads(postfab.import_blueprint_to_app())
+
+    execute.assert_not_called()
+    assert result["ok"] is False
+    assert result["status"] == "consent_required"
+    assert result["consent_action"] == "import_blueprint_to_app"
+    consent_table.delete_item.assert_not_called()
+    _contract(result)
+
+
+def test_already_done_with_consent_reissues_once_and_consumes_consent(execute, marker_store, consent_table):
+    marker_store["sess-1"].update({"stage": "workflow_imported", "workflowId": "wf-1"})
+
+    result = json.loads(postfab.import_blueprint_to_app())
+
+    assert execute.call_count == 1
+    assert result["ok"] is True
+    assert result["status"] == "already_done"
+    consent_table.delete_item.assert_called_once_with(
+        Key={"p_key": "sess-1", "s_key": "consent#import_blueprint_to_app"}
+    )
+
+
+def test_already_done_failed_reissue_keeps_consent(execute, marker_store, consent_table):
+    marker_store["sess-1"].update({"stage": "workflow_imported", "workflowId": "wf-1"})
+    execute.side_effect = AppSyncError("boom", retryable=True)
+
+    result = json.loads(postfab.import_blueprint_to_app())
+
+    assert result["status"] == "already_done"
+    consent_table.delete_item.assert_not_called()
 
 
 def test_requires_blueprint_first(execute, marker_store):

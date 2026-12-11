@@ -1606,8 +1606,15 @@ def import_blueprint_to_app() -> str:
         # workflow instead of duplicating it AND re-ensures the app's agent
         # bindings — this heals apps whose workflow was imported before
         # app-level bindings existed. Best-effort: the workflow IS imported,
-        # so a failed call never turns this answer into an error.
+        # so a failed call never turns this answer into an error. The
+        # re-issue can add a new draft workflow (when the user deleted the
+        # imported one), so it needs the same consent as the first import.
         if marker.get("blueprintId") and marker.get("appId"):
+            try:
+                heal_consent = require_consent(session_id, "import_blueprint_to_app")
+            except ConsentRequired:
+                question, actions = _import_gate(app_name)
+                return _consent_refusal("import_blueprint_to_app", question, actions)
             try:
                 appsync_client.execute(
                     _IMPORT_MUTATION,
@@ -1620,6 +1627,8 @@ def import_blueprint_to_app() -> str:
                     "already_done binding heal failed session=%s type=%s",
                     session_id, err.error_type,
                 )
+            else:
+                consume_consent(heal_consent)
         question, actions = _final_gate(app_name)
         return _result(
             True, "already_done",
