@@ -110,13 +110,13 @@ The harness's steps need permissions that the `architect` group holds. The
 backend checks them in `backend/src/utils/auth.ts` (`hasPermission`) against the
 token's `cognito:groups` claim only; the `admin` group holds all of them.
 
-| Harness step (file)                                             | Permission        | Groups that hold it  |
-| --------------------------------------------------------------- | ----------------- | -------------------- |
-| `createExecutionSpecification`, `approveExecutionSpecification` | `spec:approve`    | `architect`, `admin` |
-| `createEvalSuite`, `addEvalCase`                                | `eval:author`     | `architect`, `admin` |
-| `freezeEvalSuite`                                               | `eval:approve`    | `architect`, `admin` |
-| `cutAgentRelease` (`run-smoke.ts`)                              | `release:cut`     | `architect`, `admin` |
-| `promoteEnvironmentReleasePointer` (`run-smoke.ts`)             | `release:promote` | `architect`, `admin` |
+| Harness step (file)                                                                             | Permission        | Groups that hold it  |
+| ----------------------------------------------------------------------------------------------- | ----------------- | -------------------- |
+| `createExecutionSpecification`, `submitExecutionSpecification`, `approveExecutionSpecification` | `spec:approve`    | `architect`, `admin` |
+| `createEvalSuite`, `addEvalCase`                                                                | `eval:author`     | `architect`, `admin` |
+| `freezeEvalSuite`                                                                               | `eval:approve`    | `architect`, `admin` |
+| `cutAgentRelease` (`run-smoke.ts`)                                                              | `release:cut`     | `architect`, `admin` |
+| `promoteEnvironmentReleasePointer` (`run-smoke.ts`)                                             | `release:promote` | `architect`, `admin` |
 
 The list and read calls (`listProjects`, `listAgentConfigs`, `getEvalRun`, the
 pointer read) need only an organisation claim. The seeded `EvalRun` is written
