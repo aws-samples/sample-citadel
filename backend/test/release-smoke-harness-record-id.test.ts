@@ -26,8 +26,14 @@ import * as path from "path";
 import {
   DynamoDBDocumentClient,
   GetCommand,
+  PutCommand,
+  QueryCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
+import {
+  EventBridgeClient,
+  PutEventsCommand,
+} from "@aws-sdk/client-eventbridge";
 import { CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
 import { mockClient } from "aws-sdk-client-mock";
 
@@ -47,11 +53,15 @@ process.env.USER_ORG_MEMBERSHIP_TABLE = "citadel-user-org-membership-test";
 process.env.REGISTRY_ENABLED = "true";
 process.env.REGISTRY_ID = "test-registry";
 process.env.AWS_REGION = "us-east-1";
+process.env.EVENT_BUS_NAME = "citadel-agents-test";
+// A bucket name in the shape the real stack gives it (the resolver checks the
+// narrative URI against NARRATIVE_URI_ALLOWLIST), with a synthetic account id.
 process.env.SMOKE_GOVERNANCE_TRANSCRIPTS_BUCKET_NAME =
-  "citadel-governance-transcripts-test";
+  "citadel-governance-transcripts-test-123456789012-us-east-1";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const cognitoMock = mockClient(CognitoIdentityProviderClient);
+const ebMock = mockClient(EventBridgeClient);
 
 // The registry the fake AppSync creates records in. getResource answers the
 // way the real RegistryService does: by recordId only (a name is a 404).
@@ -110,6 +120,8 @@ jest.mock("../../scripts/smoke/release-path/eval-runs-ddb", () => ({
 }));
 
 import { cutAgentRelease } from "../src/lambda/release-resolver";
+import { handler as execSpecHandler } from "../src/lambda/execspec-resolver";
+import { __resetGovernanceNotifierForTest } from "../src/utils/notifier-base";
 import {
   arrange,
   SENTINEL_ORG,
@@ -133,6 +145,7 @@ interface FakeState {
     version: number;
     structuredPayload: string;
     projectId: string;
+    [field: string]: unknown;
   }[];
   suites: Record<string, unknown>[];
   cases: { caseId: string; name: string }[];
@@ -179,6 +192,37 @@ function seedOperatorPrerequisites(): void {
   });
 }
 
+/** The identity AppSync hands the resolvers for the fixture user. */
+const FIXTURE_IDENTITY = {
+  sub: OWNER_SUB,
+  username: "smoke-release-fixture",
+  "cognito:groups": ["architect"],
+  "custom:organization": SENTINEL_ORG,
+};
+
+/**
+ * One AppSync call into the REAL execspec resolver (not a stub of it). AppSync
+ * parses an AWSJSON value before the Lambda sees it: a JSON object arrives as
+ * an object, and a JSON string literal arrives as a string. The resolver
+ * refuses anything but a string structuredPayload, so the harness has to send
+ * a JSON string literal.
+ */
+async function callExecSpecResolver(
+  fieldName: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const input = args.input as Record<string, unknown> | undefined;
+  const parsed =
+    input && typeof input.structuredPayload === "string"
+      ? { ...input, structuredPayload: JSON.parse(input.structuredPayload) }
+      : input;
+  return execSpecHandler({
+    info: { fieldName },
+    arguments: { ...args, ...(parsed ? { input: parsed } : {}) },
+    identity: FIXTURE_IDENTITY,
+  } as never);
+}
+
 /** AWSJSON arrives parsed at the resolver; the harness sends JSON strings. */
 function parseAwsJson(input: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...input };
@@ -216,26 +260,32 @@ async function fakeAppsync(
       };
     case "ListExecutionSpecifications":
       return {
-        listExecutionSpecifications: state.specs.filter(
-          (s) => s.projectId === variables.projectId,
+        listExecutionSpecifications: await callExecSpecResolver(
+          "listExecutionSpecifications",
+          { projectId: variables.projectId },
         ),
       };
-    case "CreateExecSpec": {
-      const s = {
-        specId: `spec-${state.specs.length + 1}`,
-        status: "DRAFT",
-        version: 1,
-        structuredPayload: variables.input.structuredPayload as string,
-        projectId: variables.input.projectId as string,
+    case "CreateExecSpec":
+      return {
+        createExecutionSpecification: await callExecSpecResolver(
+          "createExecutionSpecification",
+          { input: variables.input },
+        ),
       };
-      state.specs.push(s);
-      return { createExecutionSpecification: s };
-    }
-    case "ApproveExecSpec": {
-      const s = state.specs.find((x) => x.specId === variables.specId)!;
-      s.status = "APPROVED";
-      return { approveExecutionSpecification: s };
-    }
+    case "SubmitExecSpec":
+      return {
+        submitExecutionSpecification: await callExecSpecResolver(
+          "submitExecutionSpecification",
+          { specId: variables.specId },
+        ),
+      };
+    case "ApproveExecSpec":
+      return {
+        approveExecutionSpecification: await callExecSpecResolver(
+          "approveExecutionSpecification",
+          { specId: variables.specId },
+        ),
+      };
     case "ListEvalSuites":
       return {
         listEvalSuites: state.suites.filter(
@@ -345,7 +395,51 @@ function wireDynamo(): void {
         return {};
     }
   });
-  ddbMock.on(UpdateCommand).resolves({});
+  // The execution-specification table behaves like the real one for the three
+  // calls the resolver makes: put a new row, query a project's rows, and the
+  // optimistic-lock status update (ReturnValues ALL_NEW).
+  ddbMock.on(PutCommand).callsFake((input) => {
+    if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+      state.specs.push(input.Item);
+    }
+    return {};
+  });
+  ddbMock.on(QueryCommand).callsFake((input) => {
+    if (input.TableName === process.env.EXECUTION_SPECS_TABLE) {
+      return {
+        Items: state.specs.filter(
+          (s) => s.projectId === input.ExpressionAttributeValues[":pid"],
+        ),
+      };
+    }
+    return { Items: [] };
+  });
+  ddbMock.on(UpdateCommand).callsFake((input) => {
+    if (input.TableName !== process.env.EXECUTION_SPECS_TABLE) return {};
+    const spec = state.specs.find((s) => s.specId === input.Key.specId);
+    const values = input.ExpressionAttributeValues;
+    if (
+      !spec ||
+      spec.version !== values[":currentVersion"] ||
+      spec.status !== values[":currentStatus"]
+    ) {
+      const err = new Error("conditional check failed");
+      err.name = "ConditionalCheckFailedException";
+      throw err;
+    }
+    for (const attr of Object.values(
+      input.ExpressionAttributeNames as Record<string, string>,
+    )) {
+      const valueKey =
+        attr === "status"
+          ? ":newStatus"
+          : attr === "version"
+            ? ":newVersion"
+            : `:${attr}`;
+      (spec as Record<string, unknown>)[attr] = values[valueKey];
+    }
+    return { Attributes: spec };
+  });
 }
 
 beforeEach(() => {
@@ -357,6 +451,11 @@ beforeEach(() => {
   state = freshState();
   seedOperatorPrerequisites();
   wireDynamo();
+  ebMock.reset();
+  ebMock
+    .on(PutEventsCommand)
+    .resolves({ FailedEntryCount: 0, Entries: [{ EventId: "evt-1" }] });
+  __resetGovernanceNotifierForTest();
   jest.spyOn(console, "log").mockImplementation(() => undefined);
   // The resolver logs each opaque refusal; the refusals are the point here.
   jest.spyOn(console, "error").mockImplementation(() => undefined);
@@ -464,6 +563,76 @@ describe("release-path smoke harness cuts with the registry record id (CIT-659)"
     for (const sent of state.promoteInputs) {
       expect(sent.agentTargetId).toBe(REGISTRY_RECORD_ID);
     }
+  });
+});
+
+describe("release-path smoke harness sends execution-specification input the real resolver accepts (CIT-771)", () => {
+  test("arrange creates the spec through the real resolver and ends with it APPROVED", async () => {
+    const arranged = await arrange();
+    expect(state.specs).toHaveLength(1);
+    expect(state.specs[0].specId).toBe(arranged.execSpecId);
+    expect(state.specs[0].status).toBe("APPROVED");
+    expect(state.specs[0].projectId).toBe("project-1");
+  });
+
+  test("the stored structuredPayload is the fixture's JSON marker", async () => {
+    await arrange();
+    expect(typeof state.specs[0].structuredPayload).toBe("string");
+    expect(JSON.parse(state.specs[0].structuredPayload)).toEqual({
+      marker: "SMOKE-RELEASE-FIXTURE-EXEC-SPEC",
+    });
+  });
+
+  test("the spec goes through submit before approve (DRAFT cannot be approved directly)", async () => {
+    await arrange();
+    const ops = state.operations.filter((o) => /ExecSpec$/.test(o));
+    expect(ops).toEqual([
+      "CreateExecSpec",
+      "SubmitExecSpec",
+      "ApproveExecSpec",
+    ]);
+  });
+
+  test("a rerun finds the spec by its marker and creates no second one", async () => {
+    await arrange();
+    state.operations.length = 0;
+    await arrange();
+    expect(state.specs).toHaveLength(1);
+    expect(state.operations).not.toContain("CreateExecSpec");
+    expect(state.operations).not.toContain("ApproveExecSpec");
+  });
+
+  test("a rerun finishes a spec an earlier run left in DRAFT", async () => {
+    await arrange();
+    state.specs[0].status = "DRAFT";
+    state.specs[0].version = 1;
+    const arranged = await arrange();
+    expect(arranged.execSpecId).toBe(state.specs[0].specId);
+    expect(state.specs[0].status).toBe("APPROVED");
+    expect(state.specs).toHaveLength(1);
+  });
+
+  test("the real resolver still refuses a payload that is a JSON object (the shape the harness used to send)", async () => {
+    await expect(
+      callExecSpecResolver("createExecutionSpecification", {
+        input: {
+          projectId: "project-1",
+          sourceAdrIds: ["SMOKE-RELEASE-FIXTURE-ADR"],
+          structuredPayload: JSON.stringify({ marker: "x" }),
+          narrativeS3Uri: `s3://${process.env.SMOKE_GOVERNANCE_TRANSCRIPTS_BUCKET_NAME}/projects/project-1/n.md`,
+        },
+      }),
+    ).rejects.toThrow("ValidationError: structuredPayload is required");
+  });
+
+  test("the real resolver refuses to approve a DRAFT spec", async () => {
+    await arrange();
+    state.specs[0].status = "DRAFT";
+    await expect(
+      callExecSpecResolver("approveExecutionSpecification", {
+        specId: state.specs[0].specId,
+      }),
+    ).rejects.toThrow(/Invalid status transition: DRAFT/);
   });
 });
 

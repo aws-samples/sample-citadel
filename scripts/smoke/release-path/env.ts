@@ -117,6 +117,7 @@ export const FIXTURE_ROLE_REQUIREMENTS: ReadonlyArray<{
     roles: ["architect", "admin"],
     operations: [
       "createExecutionSpecification",
+      "submitExecutionSpecification",
       "approveExecutionSpecification",
     ],
   },

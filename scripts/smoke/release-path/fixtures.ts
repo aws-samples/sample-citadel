@@ -31,7 +31,7 @@
  *     the operator must do.
  *
  *   - an APPROVED ExecutionSpecification (createExecutionSpecification ->
- *     approveExecutionSpecification)
+ *     submitExecutionSpecification -> approveExecutionSpecification)
  *   - a DEDICATED THROWAWAY EvalSuite (createEvalSuite) + one EvalCase
  *     (addEvalCase), then FROZEN (freezeEvalSuite) — never the shipped
  *     seed suite. See the module docstring on SENTINEL_* below for why
@@ -210,6 +210,16 @@ const LIST_EXEC_SPECS = /* GraphQL */ `
 const CREATE_EXEC_SPEC = /* GraphQL */ `
   mutation CreateExecSpec($input: ExecutionSpecificationInput!) {
     createExecutionSpecification(input: $input) {
+      specId
+      status
+      version
+    }
+  }
+`;
+
+const SUBMIT_EXEC_SPEC = /* GraphQL */ `
+  mutation SubmitExecSpec($specId: ID!) {
+    submitExecutionSpecification(specId: $specId) {
       specId
       status
       version
@@ -459,13 +469,29 @@ export async function arrange(): Promise<ArrangeResult> {
       input: {
         projectId,
         sourceAdrIds: ["SMOKE-RELEASE-FIXTURE-ADR"],
-        structuredPayload: JSON.stringify({
-          marker: "SMOKE-RELEASE-FIXTURE-EXEC-SPEC",
-        }),
+        // The schema types this field AWSJSON, and AppSync parses an AWSJSON
+        // value before the resolver sees it. The resolver
+        // (execspec-resolver.ts) accepts only a string payload, so the value
+        // sent is a JSON string literal that holds the JSON text: it
+        // arrives as the string `{"marker":"..."}`. Sending the JSON text
+        // itself would arrive as an object and be refused with
+        // "structuredPayload is required".
+        structuredPayload: JSON.stringify(
+          JSON.stringify({ marker: "SMOKE-RELEASE-FIXTURE-EXEC-SPEC" }),
+        ),
         narrativeS3Uri: `s3://${bucketName}/projects/${projectId}/smoke-release-fixture-narrative.md`,
       },
     });
     execSpec = { ...created.createExecutionSpecification, structuredPayload: "" };
+  }
+  // A spec is created as DRAFT, and the lifecycle allows DRAFT -> PENDING_REVIEW
+  // -> APPROVED only: approving a DRAFT is refused. A rerun can find the
+  // spec in either state.
+  if (execSpec.status === "DRAFT") {
+    const submitted = await appsyncRequest<{
+      submitExecutionSpecification: { specId: string; status: string; version: number };
+    }>(token, SUBMIT_EXEC_SPEC, { specId: execSpec.specId });
+    execSpec = { ...execSpec, ...submitted.submitExecutionSpecification };
   }
   if (execSpec.status !== "APPROVED") {
     const approved = await appsyncRequest<{
