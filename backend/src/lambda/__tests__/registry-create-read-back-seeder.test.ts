@@ -86,7 +86,7 @@ afterEach(() => {
 
 describe("smoke-echo seeder read-back (CIT-760 sibling check)", () => {
   it("creates a record that getResource returns as a tool", async () => {
-    await handler(event, context, () => undefined);
+    await handler(event, context);
 
     expect(fake.records.size).toBe(1);
     const [recordId] = [...fake.records.keys()];
@@ -96,7 +96,7 @@ describe("smoke-echo seeder read-back (CIT-760 sibling check)", () => {
   });
 
   it("does not let the record be read as an agent", async () => {
-    await handler(event, context, () => undefined);
+    await handler(event, context);
 
     const [recordId] = [...fake.records.keys()];
     await expect(service.getResource("agent", recordId)).rejects.toBeInstanceOf(

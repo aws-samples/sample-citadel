@@ -166,12 +166,10 @@ const CARRIED_SUBSEGMENT_NAME = "citadel.carried-context";
  * "facade"). Its addAnnotation and addMetadata only log a warning, so nothing
  * written to it is recorded; only its subsegments are.
  */
-function isFacadeSegment(segment: unknown): boolean {
-  return (
-    typeof segment === "object" &&
-    segment !== null &&
-    (segment as { name?: unknown }).name === "facade"
-  );
+function isFacadeSegment(
+  segment: AWSXRay.Segment | AWSXRay.Subsegment,
+): boolean {
+  return segment.name === "facade";
 }
 
 interface AnnotationTarget {
