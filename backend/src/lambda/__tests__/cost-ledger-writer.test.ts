@@ -346,6 +346,44 @@ describe("cost-ledger-writer (pass 2 — pricing + decomposition)", () => {
     expect(item.estimate).toBe(true);
   });
 
+  test("priced row records the catalog's pricingSource so the cost API can flag placeholder prices (CIT-709)", async () => {
+    const { GetCommand, PutCommand } = await import("@aws-sdk/lib-dynamodb");
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        modelKey: "anthropic-claude-sonnet-5",
+        inputPer1kTokens: 0.003,
+        outputPer1kTokens: 0.015,
+        currency: "USD",
+        pricingSource: "placeholder",
+      },
+    });
+
+    await handler(intakeUsageEvent());
+
+    const item = ddbMock.commandCalls(PutCommand)[0].args[0].input
+      .Item as Record<string, unknown>;
+    expect(item.priced).toBe(true);
+    expect(item.pricingSource).toBe("placeholder");
+  });
+
+  test("a catalog row with no pricingSource leaves the attribute off the ledger row (CIT-709)", async () => {
+    const { GetCommand, PutCommand } = await import("@aws-sdk/lib-dynamodb");
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        modelKey: "anthropic-claude-sonnet-5",
+        inputPer1kTokens: 0.003,
+        outputPer1kTokens: 0.015,
+        currency: "USD",
+      },
+    });
+
+    await handler(intakeUsageEvent());
+
+    const item = ddbMock.commandCalls(PutCommand)[0].args[0].input
+      .Item as Record<string, unknown>;
+    expect("pricingSource" in item).toBe(false);
+  });
+
   test("priced row: decomposition shape has tokenCost populated, compute/idle/memory null, runtimeComponentsPending true", async () => {
     const { GetCommand } = await import("@aws-sdk/lib-dynamodb");
     ddbMock.on(GetCommand).resolves({

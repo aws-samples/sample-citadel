@@ -15,6 +15,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../ui
 import { Skeleton } from '../ui/skeleton';
 import { EstimateBadge } from './EstimateBadge';
 import { UnpricedChip } from './UnpricedChip';
+import { PlaceholderPriceChip } from './PlaceholderPriceChip';
 import type { CostSummaryResponse } from '../../services/costService';
 import { CHART_GRID_STROKE, CHART_AXIS_STROKE, CHART_TOOLTIP_STYLE, cssVar } from '../../pages/dashboard/chartStyles';
 
@@ -54,6 +55,7 @@ export function CostByDimensionChart({
             <div className="flex items-center gap-2">
               <EstimateBadge show={buckets.length > 0} />
               <UnpricedChip count={data.unpricedRows} />
+              <PlaceholderPriceChip count={data.placeholderPricedRows} />
             </div>
           )}
         </div>

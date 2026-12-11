@@ -1023,7 +1023,7 @@ This prevents double-billing without any cross-event lookup.
 
 ### Pricing resolution (per row)
 
-For each usage record, the writer resolves the raw `modelId` to a catalog `modelKey` (same slug logic as `model-catalog-sync.ts`'s `modelKeyFromId`) and reads pricing via `GetItem` on the model-catalog table. A catalog-read failure, a missing row, or a row without usable pricing (`inputPer1kTokens`/`outputPer1kTokens`/`currency`) never drops the ledger row — it is written with `priced:false`, null cost fields, and an `unpricedReason` (`model_not_in_catalog` | `pricing_absent`), logged via `console.warn`/`console.error`. See [MODEL_SELECTION.md](./MODEL_SELECTION.md#pricing-metadata) for the pricing field contract.
+For each usage record, the writer resolves the raw `modelId` to a catalog `modelKey` (same slug logic as `model-catalog-sync.ts`'s `modelKeyFromId`) and reads pricing via `GetItem` on the model-catalog table. A catalog-read failure, a missing row, or a row without usable pricing (`inputPer1kTokens`/`outputPer1kTokens`/`currency`) never drops the ledger row — it is written with `priced:false`, null cost fields, and an `unpricedReason` (`model_not_in_catalog` | `pricing_absent`), logged via `console.warn`/`console.error`. A priced row also carries the catalog row's `pricingSource` (omitted when the row has none); the cost API counts a priced row whose source is not `operator` as placeholder priced. The Tier B reconciler sets the same attribute when it recomputes a row. See [MODEL_SELECTION.md](./MODEL_SELECTION.md#pricing-metadata) for the pricing field contract.
 
 ## Cost Budget Events (producer: `cost-budget-evaluator` / `cost-notifier`, source: `citadel.telemetry`)
 

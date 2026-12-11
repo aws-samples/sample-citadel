@@ -166,6 +166,7 @@ async function handleSummary(
     totalCostMicros: result.totalCostMicros,
     pricedRows: result.pricedRows,
     unpricedRows: result.unpricedRows,
+    placeholderPricedRows: result.placeholderPricedRows,
     estimate: true,
     truncated,
     buckets: result.buckets,
@@ -229,6 +230,7 @@ async function handleSeries(
     estimate: true,
     truncated,
     unpricedCount: result.unpricedCount,
+    placeholderPricedCount: result.placeholderPricedCount,
     points: result.points,
   });
 }

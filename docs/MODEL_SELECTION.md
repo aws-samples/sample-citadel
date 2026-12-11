@@ -100,17 +100,21 @@ Partition key: `modelKey` (a slug derived from the Bedrock model id).
 
 ### Pricing metadata
 
-Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the sync's `PROVIDER_PRICING` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
+Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the sync's `PLACEHOLDER_PRICING_PER_MILLION` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `inputPer1kTokens` | Number | List price per 1000 input tokens |
-| `outputPer1kTokens` | Number | List price per 1000 output tokens |
+| `inputPer1kTokens` | Number | Price per 1000 input tokens (not per million) |
+| `outputPer1kTokens` | Number | Price per 1000 output tokens (not per million) |
 | `currency` | String | ISO 4217 code, e.g. `USD` |
-| `pricingSource` | String | `seed` \| `synced_default` \| `operator` |
+| `pricingSource` | String | `placeholder` \| `operator`; `seed` and `synced_default` are legacy values the sync corrects (below) |
 | `pricingUpdatedAt` | String | ISO 8601 timestamp of the last pricing write |
 
-**Additive-only merge.** `model-catalog-sync.ts` applies the provider default pricing **only when the row has no pricing yet** — exactly like the existing operator-`status` preservation (`{...existing, ...apiDerived, status: existing.status}`): a row with any usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every subsequent sync, and `pricingSource` is left as `'operator'` rather than being overwritten to `'synced_default'`. Newly-discovered rows and the deployment seed get `pricingSource: 'synced_default'` / `'seed'` respectively.
+**Additive-only merge.** `model-catalog-sync.ts` applies the provider default pricing **only when the row has no pricing yet** — exactly like the existing operator-`status` preservation (`{...existing, ...apiDerived, status: existing.status}`): a row with any usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every subsequent sync. The one exception is the correction below. Newly-discovered rows and the deployment seed get `pricingSource: 'placeholder'`.
+
+**Placeholder prices.** No default price has a dated source. The sync overlay lists the figures per million tokens and stores them divided by 1000 in the per-1k fields (3 and 15 USD per million for `anthropic` are stored as 0.003 and 0.015). Every price the sync or the seed writes carries `pricingSource: 'placeholder'`. The cost-ledger writer copies the source onto each priced ledger row, and the cost API reports a priced row whose source is not `operator` (or is missing) as placeholder priced ([COST_QUERY.md](./COST_QUERY.md)). A dated per-model price table that replaces the placeholders is a follow-up row.
+
+**One-time correction of old rows (CIT-709).** Until CIT-709 the sync and the seed stored those per-million figures in the per-1k fields, so every cost estimate and budget evaluation from them was 1,000 times too high. The next scheduled sync after the deploy rewrites such a row itself: when `pricingSource` is `synced_default` or `seed` and the three pricing fields equal exactly what the old sync stored for the row's provider, it sets the per-1k figures, `pricingSource: 'placeholder'` and a new `pricingUpdatedAt`. The rewrite covers rows Bedrock no longer lists, and it runs once per row because the new source no longer matches. A row with a legacy source and any other value (edited by hand) and every `operator` row are left alone; the first of those is logged and still reported as placeholder priced. Ledger rows already written keep their recorded costs; they are not recomputed.
 
 **No mutation added this story.** `listModelCatalog` passes pricing fields through verbatim (interface passthrough only — `ModelCatalogEntry` in `model-config-resolver.ts` was extended with the five optional fields above). An operator-facing `updateModelPricing` mutation to edit pricing directly through the GraphQL API is a **deferred follow-up**; until it lands, pricing is set by the seed, the sync overlay, or a direct edit of the catalog row.
 

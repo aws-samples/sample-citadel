@@ -190,7 +190,7 @@ describe("model-catalog-sync — pricing overlay (pass 2)", () => {
     expect(item.inputPer1kTokens).toEqual(expect.any(Number));
     expect(item.outputPer1kTokens).toEqual(expect.any(Number));
     expect(item.currency).toEqual(expect.any(String));
-    expect(item.pricingSource).toBe("synced_default");
+    expect(item.pricingSource).toBe("placeholder");
     expect(item.pricingUpdatedAt).toEqual(expect.any(String));
   });
 
@@ -209,6 +209,6 @@ describe("model-catalog-sync — pricing overlay (pass 2)", () => {
     const item = putFor("prov-model-c"); // provider: stability
     expect(item.inputPer1kTokens).toEqual(expect.any(Number));
     expect(item.outputPer1kTokens).toEqual(expect.any(Number));
-    expect(item.pricingSource).toBe("synced_default");
+    expect(item.pricingSource).toBe("placeholder");
   });
 });

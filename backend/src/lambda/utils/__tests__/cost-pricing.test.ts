@@ -34,6 +34,41 @@ describe("resolvePricing", () => {
     expect(result.modelKey).toBe("anthropic-claude-sonnet-5");
   });
 
+  test("returns the catalog row's pricingSource beside the pricing (CIT-709)", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        inputPer1kTokens: 0.003,
+        outputPer1kTokens: 0.015,
+        currency: "USD",
+        pricingSource: "placeholder",
+      },
+    });
+
+    const result = await resolvePricing("anthropic.claude-sonnet-5");
+
+    expect(result.pricingSource).toBe("placeholder");
+    expect(result.pricing).toEqual({
+      inputPer1kTokens: 0.003,
+      outputPer1kTokens: 0.015,
+      currency: "USD",
+    });
+  });
+
+  test("pricingSource is undefined when the row has none or a non-string value", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        inputPer1kTokens: 1,
+        outputPer1kTokens: 2,
+        currency: "USD",
+        pricingSource: 7,
+      },
+    });
+
+    const result = await resolvePricing("anthropic.claude-sonnet-5");
+
+    expect(result.pricingSource).toBeUndefined();
+  });
+
   test("returns undefined pricing with model_not_in_catalog reason when the row is missing", async () => {
     ddbMock.on(GetCommand).resolves({ Item: undefined });
 
