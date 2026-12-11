@@ -470,7 +470,11 @@ export const handler = async (
 
       case "activateProjectAgents": {
         const projectId = event.arguments.projectId as string;
-        const projectOrg = await assertProjectOrgAccess(projectId, event);
+        const projectOrg = await assertProjectOrgAccess(
+          projectId,
+          event,
+          "write",
+        );
         auditCrossOrg(
           event,
           "agent-config-resolver#handler",

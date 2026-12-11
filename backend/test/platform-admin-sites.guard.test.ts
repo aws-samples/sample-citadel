@@ -24,7 +24,8 @@
  * read is kept and audited; a cross-organisation write is confined to the
  * caller's own organisation in PR 4, 5 or 6. `confined` marks a site whose
  * write path is confined (PR 4: assertRowOrg and the sites that close through
- * it); `confine-pr5` and `confine-pr6` are not yet.
+ * it; PR 5: assertProjectAccess and assertProjectOrgAccess); `confine-pr6` is
+ * not yet.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -39,7 +40,6 @@ const DECISIONS = [
   "keep",
   "keep-and-audit",
   "confined",
-  "confine-pr5",
   "confine-pr6",
 ] as const;
 
@@ -586,21 +586,21 @@ describe("CIT-657 the fixture is well formed and follows Option 3", () => {
     ).toBe("confined");
     expect(
       decisionOf("backend/src/utils/project-access.ts", "assertProjectAccess"),
-    ).toBe("confine-pr5");
+    ).toBe("confined");
     expect(
       decisionOf(
         "backend/src/utils/project-org-access.ts",
         "assertProjectOrgAccess",
       ),
-    ).toBe("confine-pr5");
+    ).toBe("confined");
   });
 
-  test("the sites the PR 4 write path of assertRowOrg closes are confined (plan sites 1, 4, 5, 31, 32)", () => {
+  test("the sites the write paths of assertRowOrg (PR 4) and of the project helpers (PR 5) close are confined (plan sites 1, 4, 5, 31, 32, 35, 36)", () => {
     const confined = fixture.sites
       .filter((r) => r.decision === "confined")
       .map((r) => r.planSite)
       .sort((x, y) => (x ?? 0) - (y ?? 0));
-    expect(confined).toEqual([1, 4, 5, 31, 32]);
+    expect(confined).toEqual([1, 4, 5, 31, 32, 35, 36]);
   });
 
   test("the classification totals are 97 sites: 5 in (a), 45 in (b), 47 in (c)", () => {

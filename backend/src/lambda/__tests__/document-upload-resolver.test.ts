@@ -435,6 +435,7 @@ describe("document-upload-resolver", () => {
         "victim-proj",
         "user-123",
         expect.anything(),
+        "write",
       );
       // ZERO presign calls recorded — the acceptance criterion for the worst-case write path.
       expect(getSignedUrl).toHaveBeenCalledTimes(0);
@@ -506,6 +507,7 @@ describe("document-upload-resolver", () => {
         "my-proj",
         "user-123",
         expect.anything(),
+        "write",
       );
       expect(getSignedUrl).toHaveBeenCalledTimes(1);
     });

@@ -284,7 +284,7 @@ async function sendMessage(event: AppSyncEvent) {
   // it against the caller BEFORE any write — reusing the same gate
   // project-resolver.ts's getProject enforces. Fail closed on any
   // identity/lookup failure.
-  await assertProjectAccess(projectId, userId, event);
+  await assertProjectAccess(projectId, userId, event, "write");
   // Role gate (utils/write-gate.ts, "conversation" kind): sending an intake
   // message stores a USER_INPUT row and dispatches it to the project's agents.
   // Every platform role (admin, project_manager, architect, developer) may

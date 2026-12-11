@@ -133,6 +133,7 @@ describe("assertWriteAllowed", () => {
         "p1",
         "user-1",
         expect.anything(),
+        "write",
       );
     });
 
@@ -430,6 +431,7 @@ describe("assertWriteAllowed", () => {
         "proj-9",
         "user-1",
         expect.anything(),
+        "write",
       );
       expect(deniedLogs(warn)[0]).toMatchObject({
         reason: "project_access_denied",

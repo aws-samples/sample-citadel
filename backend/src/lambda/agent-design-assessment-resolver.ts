@@ -264,7 +264,7 @@ export async function startAgentDesignAssessment(
   }
 
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Idempotent: an existing row (PENDING or completed) is returned as is.
@@ -354,7 +354,7 @@ export async function submitAgentDesignAssessment(
   // TransactWriteCommand calls at all, meaning neither the assessments-
   // table leg NOR the PROJECTS-table leg is ever attempted.
   if (event !== undefined) {
-    await assertProjectOrgAccess(input.projectId, event);
+    await assertProjectOrgAccess(input.projectId, event, "write");
   }
 
   // Step 3: existing-row guards.
