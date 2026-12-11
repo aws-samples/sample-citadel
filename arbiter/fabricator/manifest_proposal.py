@@ -110,12 +110,48 @@ def _is_secret_key(key: Any) -> bool:
 _UNREDACTABLE = object()
 
 
-def _try_parse_json(text: str) -> tuple[bool, Any]:
+def _nests_deeper_than(text: str, limit: int) -> bool:
+    """True when ``text`` opens more than ``limit`` objects or arrays at once.
+
+    One linear pass that follows JSON string quoting, so brackets inside a
+    string value do not count. It does not validate the document: it only
+    bounds the nesting before the parser runs, because the parser's own
+    recursion limit differs between Python builds and must not decide whether
+    a hostile value is replaced.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _try_parse_json(text: str, max_nesting: int = MAX_REDACT_DEPTH) -> tuple[bool, Any]:
     """``json.loads`` that reports failure as ``(False, None)`` instead of
-    raising. Text nested so deeply that the parser hits the recursion limit may
-    hide a secret, so it is reported as a string that cannot be redacted. Any
-    other parser refusal (a ``ValueError`` that is not a syntax error, such as
-    an over-long integer) is treated the same way."""
+    raising. Text nested deeper than ``max_nesting`` is not parsed: it may hide
+    a secret below the depth the walker visits, so it is reported as a string
+    that cannot be redacted. So is text nested so deeply that the parser hits
+    the recursion limit. Any other parser refusal (a ``ValueError`` that is not
+    a syntax error, such as an over-long integer) is treated the same way."""
+    # Only text that can be a JSON document (it starts with a bracket, brace
+    # or quote) is bounded; prose that merely holds many brackets is not.
+    if text.lstrip()[:1] in ('[', '{', '"') and _nests_deeper_than(text, max_nesting):
+        return True, _UNREDACTABLE
     try:
         return True, json.loads(text)
     except RecursionError:
@@ -132,7 +168,7 @@ def _try_parse_json(text: str) -> tuple[bool, Any]:
 def _unwrap_and_redact(text: str, depth: int) -> str | None:
     current = text
     for layers in range(1, MAX_JSON_STRING_UNWRAP_DEPTH + 1):
-        ok, parsed = _try_parse_json(current)
+        ok, parsed = _try_parse_json(current, MAX_REDACT_DEPTH - depth)
         if not ok:
             return None
         if parsed is _UNREDACTABLE:
@@ -148,7 +184,7 @@ def _unwrap_and_redact(text: str, depth: int) -> str | None:
         return encoded
     # Still wrapped after the bound: a string, object or array may hide a
     # secret deeper than the bound allows us to look, so replace the value.
-    ok, parsed = _try_parse_json(current)
+    ok, parsed = _try_parse_json(current, MAX_REDACT_DEPTH - depth)
     if ok and (parsed is _UNREDACTABLE or isinstance(parsed, (str, dict, list))):
         return _REDACTED
     return None

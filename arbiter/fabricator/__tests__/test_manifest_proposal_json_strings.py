@@ -10,13 +10,11 @@ import os
 import re
 import sys
 
-import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-import manifest_proposal  # noqa: E402
 from manifest_proposal import (  # noqa: E402
     MAX_JSON_STRING_UNWRAP_DEPTH,
     MAX_REDACT_DEPTH,
@@ -107,6 +105,29 @@ class TestJsonEncodedStrings:
         deep = "[" * 100000 + "]" * 100000
         out = redact_signals({"deep": deep})
         assert out["deep"] == "[REDACTED]"
+
+    def test_json_string_nested_beyond_the_depth_bound_is_replaced_whole(self):
+        # Shallow enough for every json parser, so the result does not depend
+        # on the parser's own recursion limit (it differs between Python builds).
+        n = MAX_REDACT_DEPTH * 3
+        deep = "[" * n + '"leaf-secret-8"' + "]" * n
+        out = redact_signals({"deep": deep})
+        assert out["deep"] == "[REDACTED]"
+
+    def test_json_string_nested_within_the_depth_bound_is_still_redacted_by_key(self):
+        n = MAX_REDACT_DEPTH // 4
+        deep = "[" * n + '{"password":"within-bound-9"}' + "]" * n
+        out = redact_signals({"deep": deep})
+        assert "within-bound-9" not in json.dumps(out)
+        assert out["deep"] != "[REDACTED]"
+
+    def test_brackets_inside_json_string_values_and_prose_do_not_count_as_nesting(self):
+        prose = "see " + "[" * (MAX_REDACT_DEPTH * 3)
+        doc = json.dumps({"note": prose, "password": "unbal-10"})
+        out = redact_signals({"body": doc, "prose": prose})
+        assert "unbal-10" not in json.dumps(out)
+        assert decode(out["body"], 1)["note"] == prose
+        assert out["prose"] == prose
 
     def test_secret_survives_not_when_document_holds_an_over_long_integer(self):
         # json.loads raises a plain ValueError (int-string digit limit), not a
