@@ -55,6 +55,16 @@ function getRegistryService(): RegistryService {
   return _registryService;
 }
 
+/**
+ * The registry calls the two code-binding writers below make. The Lambda uses
+ * its own singleton; the owner-run script backend/scripts/bind-flat-agent-code.ts
+ * passes its own client, so it runs the same code as the editor's save.
+ */
+export type CodeBindingRegistry = Pick<
+  RegistryService,
+  "getResource" | "updateResource" | "serializeCustomMetadata"
+>;
+
 interface GetAgentCodeArgs {
   agentId: string;
 }
@@ -164,9 +174,10 @@ const APPROVAL_INVALIDATED_BY_CODE_CHANGE = new Set([
  * never run unreviewed code (fail-closed). The converse failure (demoted,
  * then S3 write fails) leaves the old code under a DRAFT record, which is safe.
  */
-async function invalidateApprovalForCodeChange(
+export async function invalidateApprovalForCodeChange(
   agentId: string,
   record: RegistryRecord,
+  registryService: CodeBindingRegistry = getRegistryService(),
 ): Promise<void> {
   if (!APPROVAL_INVALIDATED_BY_CODE_CHANGE.has(record.status)) {
     return;
@@ -188,7 +199,6 @@ async function invalidateApprovalForCodeChange(
     );
   }
 
-  const registryService = getRegistryService();
   const updated = await registryService.updateResource("agent", agentId, {
     customMetadata: registryService.serializeCustomMetadata({
       ...(existingMeta as AgentCustomMetadata),
@@ -224,12 +234,12 @@ async function invalidateApprovalForCodeChange(
  * (including the `codeUpdatedAt` stamp invalidateApprovalForCodeChange just
  * wrote). A no-op when the record already carries these exact values.
  */
-async function stampCodeBinding(
+export async function stampCodeBinding(
   agentId: string,
   codeKey: string,
   codeSha256: string,
+  registryService: CodeBindingRegistry = getRegistryService(),
 ): Promise<void> {
-  const registryService = getRegistryService();
   const current = await registryService.getResource("agent", agentId);
   if (!current) {
     throw new Error(`cannot stamp code digest: agent ${agentId} not found`);
