@@ -79,6 +79,7 @@ import boto3
 # ---------------------------------------------------------------------------
 from governed_tool_handler import (  # noqa: E402
     DeniedSelectors,
+    _name_cannot_be_a_tool_name,
     _parse_approval_required_tools_env,
     record_approval_finding,
     record_governance_decision,
@@ -749,26 +750,49 @@ def _tool_names(tool_config: dict, tool_id: str) -> list[str]:
 def _approval_required_refusal(
     tool_names: list[str], run_id: str | None, agent_id: str, org_id: str,
 ) -> str | None:
-    """A refusal message when any of the tool's names is in the OPT-IN
-    ``APPROVAL_REQUIRED_TOOLS`` set, else ``None``.
+    """A refusal message when any of the tool's names cannot be a tool name,
+    or is in the OPT-IN ``APPROVAL_REQUIRED_TOOLS`` set, else ``None``.
 
     The console has no workflow node and no grant, so a gated tool is refused
     in every mode, as on the supervisor path. Names are compared folded
-    (case, hyphen versus underscore), which can only refuse more. The refusal
-    stands even when its finding cannot be written.
+    (case, hyphen versus underscore, white space at either end), which can
+    only refuse more. A name with a control, zero-width or other format
+    character, or white space, inside it is refused before the comparison
+    (CIT-765), by the rule the governed tool handler applies
+    (``_name_cannot_be_a_tool_name``, CIT-763): otherwise it would differ from
+    a gated name and pass. The refusal stands even when its finding cannot be
+    written.
     """
+    invalid = next((n for n in tool_names if _name_cannot_be_a_tool_name(n)), None)
+    if invalid is not None:
+        # Escape the name: it holds characters that must not reach a log line,
+        # a finding or an error message raw.
+        shown = ascii(invalid)[1:-1][:100]
+        return _refuse_console_run(
+            shown, "tool_name_invalid", run_id, agent_id, org_id,
+            f"Tool name '{shown}' is not a valid tool name",
+        )
     gated = {fold_name(t) for t in _parse_approval_required_tools_env()}
     hit = next((n for n in tool_names if fold_name(n) in gated), None)
     if hit is None:
         return None
+    return _refuse_console_run(
+        hit, "approval_required_console_run", run_id, agent_id, org_id,
+        f"Tool '{hit}' requires approval; run it from a workflow",
+    )
+
+
+def _refuse_console_run(
+    tool: str, reason_code: str, run_id: str | None, agent_id: str, org_id: str, message: str,
+) -> str:
     try:
         record_approval_finding(
-            hit, permitted=False, reason_code="approval_required_console_run",
+            tool, permitted=False, reason_code=reason_code,
             agent_id=agent_id, workflow_id=run_id or "", org_id=org_id or None,
         )
     except Exception:  # noqa: BLE001 — the refusal does not depend on its audit record
-        logger.error("tool-run approval-required finding write failed tool=%s", hit, exc_info=True)
-    return f"Tool '{hit}' requires approval; run it from a workflow"
+        logger.error("tool-run refusal finding write failed tool=%s reason=%s", tool, reason_code, exc_info=True)
+    return message
 
 
 def _selectors_from_result(entries: Any) -> DeniedSelectors:

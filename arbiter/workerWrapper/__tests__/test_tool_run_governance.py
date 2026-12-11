@@ -263,6 +263,65 @@ def test_approval_required_name_is_matched_ignoring_case_and_hyphens(harness):
     harness.assert_refused(result)
 
 
+# CIT-765: the console run applies the governed tool handler's canonical-name
+# rule (CIT-763), through the same function, to the approval-required set.
+_VARIANTS = [
+    "wire_transfer\x00", "\x00wire_transfer", "wire\x00_transfer", "wire_transfer\x1b[0m",
+    "wire_transfer\x7f", "wire\u200b_transfer", "\ufeffwire_transfer", "wire_transfer\u200d",
+    "wire transfer", "wire_transfer\ue000", "wire_\u00adtransfer",
+]
+
+
+def _assert_refused_as_invalid_name(harness, result):
+    harness.assert_refused(result)
+    assert "not a valid tool name" in result["error"]["message"]
+    assert "\x00" not in result["error"]["message"] and "\u200b" not in result["error"]["message"]
+    assert len(harness.handler_findings) == 1
+    assert harness.handler_findings[0].reason.startswith("tool_name_invalid:")
+
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_name_differing_from_an_approval_required_one_by_an_invisible_character_is_refused(
+    harness, variant,
+):
+    harness.monkeypatch.setenv("APPROVAL_REQUIRED_TOOLS", TOOL_NAME)
+    _assert_refused_as_invalid_name(harness, harness.run(tool_config=_tool_config(name=variant)))
+
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_such_a_name_is_refused_even_when_the_approval_required_set_is_empty(harness, variant):
+    _assert_refused_as_invalid_name(harness, harness.run(tool_config=_tool_config(name=variant)))
+
+
+@pytest.mark.parametrize("variant", ["\x85wire_transfer", "wire_transfer\u2028", "\u00a0Wire-Transfer\u00a0", " WIRE_TRANSFER "])
+def test_name_differing_only_by_surrounding_white_space_or_case_is_treated_as_the_tool(
+    harness, variant,
+):
+    harness.monkeypatch.setenv("APPROVAL_REQUIRED_TOOLS", TOOL_NAME)
+    result = harness.run(tool_config=_tool_config(name=variant))
+    harness.assert_refused(result)
+    assert "requires approval" in result["error"]["message"]
+
+
+def test_a_variant_name_in_the_config_json_is_refused_too(harness):
+    harness.monkeypatch.setenv("APPROVAL_REQUIRED_TOOLS", TOOL_NAME)
+    cfg = _tool_config(name="harmless_tool", config=json.dumps({"name": "wire_transfer\u200b"}))
+    _assert_refused_as_invalid_name(harness, harness.run(tool_config=cfg))
+
+
+def test_the_approval_check_uses_the_governed_handlers_name_rule(harness):
+    with patch.object(trh, "_name_cannot_be_a_tool_name", return_value=True) as rule:
+        harness.assert_refused(harness.run())
+    rule.assert_called()
+    assert trh._name_cannot_be_a_tool_name is gth._name_cannot_be_a_tool_name
+
+
+@pytest.mark.parametrize("name", ["wire_transfer", "Wire-Transfer", "send.email", "tool:v2"])
+def test_an_ordinary_name_outside_the_approval_required_set_still_runs(harness, name):
+    harness.monkeypatch.setenv("APPROVAL_REQUIRED_TOOLS", "some_other_tool")
+    harness.assert_ran(harness.run(tool_config=_tool_config(name=name)))
+
+
 # ---------------------------------------------------------------------------
 # Unreadable policies: refused in every mode (fail closed)
 # ---------------------------------------------------------------------------
