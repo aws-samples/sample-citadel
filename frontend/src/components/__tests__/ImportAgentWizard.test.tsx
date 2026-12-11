@@ -483,6 +483,47 @@ describe('ImportAgentWizard — step 4 (Configure + Test)', () => {
   });
 });
 
+// CIT-776: the backend refuses a client-supplied invocationSecretRef, so the
+// wizard sends the raw secret only, even when the descriptor it was handed
+// carries a secretRef.
+describe('ImportAgentWizard — never sends invocationSecretRef (CIT-776)', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('test-invoke and import inputs carry the raw secret and no invocationSecretRef', async () => {
+    const user = userEvent.setup();
+    renderWizard();
+    svc.describeAgentCandidate.mockResolvedValue({
+      ...descriptor,
+      invocation: {
+        ...descriptor.invocation,
+        auth: {
+          mode: 'API_KEY',
+          secretRef:
+            'arn:aws:secretsmanager:us-east-1:111122223333:secret:/citadel/agents/org-a/abc-AbCdEf',
+        },
+      },
+    });
+    await gotoConfigure(user);
+
+    await user.type(screen.getByLabelText(/invocation secret/i), 's3cr3t-value');
+    svc.testImportedAgent.mockResolvedValue(testOk);
+    await user.click(screen.getByRole('button', { name: /test connection/i }));
+    await screen.findByText(/connection verified/i);
+    await user.click(nextBtn());
+    await screen.findByRole('button', { name: /register agent/i });
+    svc.importAgent.mockResolvedValue(successResult);
+    await user.click(screen.getByRole('button', { name: /register agent/i }));
+    await waitFor(() => expect(svc.importAgent).toHaveBeenCalledTimes(1));
+
+    const testInput = svc.testImportedAgent.mock.calls[0][0];
+    const importInput = svc.importAgent.mock.calls[0][0];
+    expect(testInput.invocationSecret).toBe('s3cr3t-value');
+    expect(importInput.invocationSecret).toBe('s3cr3t-value');
+    expect(testInput).not.toHaveProperty('invocationSecretRef');
+    expect(importInput).not.toHaveProperty('invocationSecretRef');
+  });
+});
+
 describe('ImportAgentWizard — step 5 (Governance & register)', () => {
   beforeEach(() => jest.clearAllMocks());
 

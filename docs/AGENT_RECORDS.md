@@ -885,7 +885,7 @@ interface AgentOrigin {
 }
 ```
 
-Secrets are never inlined — `auth.secretRef` points at a Secrets Manager ARN; a raw secret submitted at import time is persisted there and only the reference is stored on the record.
+Secrets are never inlined — `auth.secretRef` points at a Secrets Manager ARN; a raw secret submitted at import time is persisted there and only the reference is stored on the record. A client never supplies the reference (`importAgent`, `testImportedAgent` and `probeAgentCandidate` refuse `invocationSecretRef`), and the `config` returned to clients omits `auth.secretRef`.
 
 ### AgentCustomMetadata import sub-blocks
 

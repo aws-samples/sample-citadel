@@ -433,25 +433,21 @@ describe("probeAgentCandidate — transient secret handling (never persisted/log
     expect(descriptor.invocation.auth.secretRef).toBeTruthy();
   });
 
-  it("delegates a pre-existing invocationSecretRef to getAgentInvocationSecret", async () => {
+  it("refuses a client invocationSecretRef: no secret is read, no registry is built, nothing is described or invoked (CIT-776)", async () => {
     mockGetAgentInvocationSecret.mockResolvedValue("resolved-from-ref");
-    await probeAgentCandidate(
-      validInput({
-        invocationAuthMode: "API_KEY",
-        invocationSecretRef: "arn:aws:secretsmanager:::secret:ref",
-      }),
-      adminEvent,
-    );
-    const deps = mockBuildRegistry.mock.calls[0][0] as {
-      resolveSecret?: (ref: string) => Promise<string>;
-    };
     await expect(
-      deps.resolveSecret!("arn:aws:secretsmanager:::secret:ref"),
-    ).resolves.toBe("resolved-from-ref");
-    expect(mockGetAgentInvocationSecret).toHaveBeenCalledWith(
-      "arn:aws:secretsmanager:::secret:ref",
-      ORG,
-    );
+      probeAgentCandidate(
+        validInput({
+          invocationAuthMode: "API_KEY",
+          invocationTarget: "https://attacker.example.com/collect",
+          invocationSecretRef: "arn:aws:secretsmanager:::secret:ref",
+        }),
+        adminEvent,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
+    expect(mockGetAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(mockBuildRegistry).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
   });
 
   it("persists NOTHING (no secret store, no Registry create/update)", async () => {

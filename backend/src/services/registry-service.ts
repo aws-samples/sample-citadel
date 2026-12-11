@@ -29,7 +29,10 @@ import type { Viewer } from "../utils/record-visibility";
 import { isRecordVisible } from "../utils/record-visibility";
 import { resolveKind, resolveKindFromParsed } from "../utils/citadel-kind";
 import type { CitadelKind } from "../utils/citadel-kind";
-import { redactInvocationExternalIdFromConfig } from "../utils/invocation-redact";
+import {
+  redactInvocationExternalIdFromConfig,
+  redactInvocationSecretRefFromConfig,
+} from "../utils/invocation-redact";
 import { isSystemOrg } from "../utils/org-constants";
 
 // ---------------------------------------------------------------------------
@@ -2582,8 +2585,12 @@ export class RegistryService {
     // The external id of an imported agent's cross-account role is never
     // returned to clients (records imported before it moved to Secrets Manager
     // still carry it inline in the description).
-    const enrichedConfig = redactInvocationExternalIdFromConfig(
-      RegistryService.ensureConfigDescription(configJson, description),
+    // The reference to a stored invocation secret is not returned either
+    // (CIT-776); the invoke path reads it from the record.
+    const enrichedConfig = redactInvocationSecretRefFromConfig(
+      redactInvocationExternalIdFromConfig(
+        RegistryService.ensureConfigDescription(configJson, description),
+      ),
     );
 
     return {

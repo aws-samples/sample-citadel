@@ -890,24 +890,31 @@ describe("importAgent — invocation auth-secret storage", () => {
     warnSpy.mockRestore();
   });
 
-  it("uses a pre-existing invocationSecretRef as-is and does NOT call the secret store", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await importAgent(
-      withAuth({ mode: "API_KEY", secretRef: "preexisting-ref-1" }),
-      eventWithOrg,
-    );
+  it("refuses a caller-supplied secretRef: no secret store call, no record written (CIT-776)", async () => {
+    await expect(
+      importAgent(
+        withAuth({ mode: "API_KEY", secretRef: "preexisting-ref-1" }),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
 
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
-    expect(stampedMeta()?.invocation?.auth?.secretRef).toBe(
-      "preexisting-ref-1",
-    );
+    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+  });
+
+  it("refuses a caller-supplied secretRef sent together with a raw secret", async () => {
+    await expect(
+      importAgent(
+        withAuth(
+          { mode: "API_KEY", secretRef: "preexisting-ref-1" },
+          { invocationSecret: "raw-secret-value" },
+        ),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(mockCreateResource).not.toHaveBeenCalled();
   });
 
   it("stores nothing and sets no secretRef when neither raw secret nor ref is provided", async () => {

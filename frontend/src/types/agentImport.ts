@@ -173,7 +173,6 @@ export interface ImportAgentInput {
   invocationProtocol: string;
   invocationTarget: string;
   invocationAuthMode?: string;
-  invocationSecretRef?: string;
   /**
    * Optional custom request-header name for the resolved API_KEY secret (e.g.
    * 'x-api-key'). Only meaningful for `invocationAuthMode: 'API_KEY'`; absent ⇒
@@ -184,7 +183,7 @@ export interface ImportAgentInput {
    * Raw secret value the caller may submit at import time. On a record-creating
    * import the backend persists it to Secrets Manager and stores only the
    * resulting reference — the raw value never lands on the record or its logs.
-   * Takes precedence over `invocationSecretRef`.
+   * A caller never names a secret reference.
    */
   invocationSecret?: string;
   invocationMode?: string;
@@ -238,7 +237,6 @@ export interface TestImportedAgentInput {
   invocationTarget: string;
   invocationAuthMode?: string;
   invocationAuthHeader?: string;
-  invocationSecretRef?: string;
   invocationSecret?: string;
   invocationMode?: string;
   /**

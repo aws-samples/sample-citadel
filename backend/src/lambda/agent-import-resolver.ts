@@ -160,7 +160,6 @@ export interface TestImportedAgentInput {
   invocationTarget: string;
   invocationAuthMode?: string;
   invocationAuthHeader?: string;
-  invocationSecretRef?: string;
   /** RAW secret used for THIS test only — resolved transiently, never persisted. */
   invocationSecret?: string;
   invocationMode?: string;
@@ -521,6 +520,24 @@ function parseManifestInput(value: unknown): Record<string, unknown> {
     }
   }
   return {};
+}
+
+/**
+ * CIT-776: a stored invocation secret is never resolved from a reference the
+ * client names. A reference is an ARN inside the organisation's secret
+ * namespace, and the only check on it was that namespace, so any architect
+ * could point a test, probe or import at another record's secret and a target
+ * of their own. A caller attaches a secret by submitting `invocationSecret`
+ * (raw, transient on test and probe, stored by the server on import). A blank
+ * value counts as absent.
+ */
+const CLIENT_SECRET_REF_MESSAGE =
+  "invocationSecretRef is not accepted: submit invocationSecret instead";
+
+function rejectClientSecretRef(value: unknown): void {
+  if (asNonEmptyString(value)) {
+    throw new Error(CLIENT_SECRET_REF_MESSAGE);
+  }
 }
 
 /**
@@ -1449,6 +1466,11 @@ export async function importAgent(
   rejectClientExternalId(asNonEmptyString(invocation.externalId));
   delete invocation.externalId;
   delete invocation.externalIdRef;
+  // CIT-776: the secret reference on the record is minted below from the raw
+  // secret; one the caller names is refused, before anything is stored.
+  rejectClientSecretRef(
+    isRecord(invocation.auth) ? invocation.auth.secretRef : undefined,
+  );
   // Fail closed up front for a cross-account role: its hops can only succeed if
   // the organisation's id resolves, so refuse the record rather than persist
   // an import that can never be invoked. (The IAM policy condition
@@ -2468,13 +2490,10 @@ function buildTestInvocationDescriptor(
   };
   const authHeader = asNonEmptyString(flat.invocationAuthHeader);
   if (authHeader) auth.header = authHeader;
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
   if (hasRawSecret) {
     // Transient ref so the adapter calls resolveSecret (which returns the raw
-    // value). Prefer a supplied ref name; else a clearly-labelled sentinel.
-    auth.secretRef = secretRef ?? TRANSIENT_TEST_SECRET_REF;
-  } else if (secretRef) {
-    auth.secretRef = secretRef;
+    // value): a clearly-labelled sentinel, never a client-named reference.
+    auth.secretRef = TRANSIENT_TEST_SECRET_REF;
   }
 
   const invocation: AgentInvocationBlock = {
@@ -2612,9 +2631,8 @@ async function buildInvokeRegistryFor(
  *
  * Secret handling is TRANSIENT (RD1, least-privilege invariant 2): a RAW
  * `invocationSecret` is resolved by an in-memory closure that returns it
- * verbatim and is discarded when the call returns; a pre-existing
- * `invocationSecretRef` is resolved on demand via {@link getAgentInvocationSecret}.
- * Nothing is written to Secrets Manager or the Registry. The raw value is NEVER
+ * verbatim and is discarded when the call returns; a client-named
+ * `invocationSecretRef` is refused (CIT-776). Nothing is written to Secrets Manager or the Registry. The raw value is NEVER
  * logged, and the candidate's UNTRUSTED output is ALWAYS passed through
  * {@link sanitizeUntrustedAgentOutput} before it is returned.
  */
@@ -2642,8 +2660,9 @@ export async function testImportedAgent(
   ) {
     requireAdminForPlatformIdentity(event, "testImportedAgent");
   }
+  // CIT-776: refused like the gates above, before any secret is read.
+  rejectClientSecretRef(flat.invocationSecretRef);
   const rawSecret = asNonEmptyString(flat.invocationSecret);
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
   const start = Date.now();
   try {
@@ -2655,16 +2674,12 @@ export async function testImportedAgent(
       throw new Error("testImportedAgent: invocationTarget is required");
 
     // Transient secret resolver — NEVER persisted. A RAW secret is returned
-    // verbatim (ref ignored); else a provided ref is fetched on demand; else no
-    // resolver is wired (the adapter invokes without an auth header).
+    // verbatim; else no resolver is wired (the adapter invokes without an auth
+    // header).
     let resolveSecret: ((ref: string) => Promise<string>) | undefined;
     const callerOrgId = await extractOrgFromEvent(event);
     if (rawSecret) {
       resolveSecret = async () => rawSecret;
-    } else if (secretRef) {
-      if (!callerOrgId) throw new Error("Access denied");
-      resolveSecret = (ref: string) =>
-        getAgentInvocationSecret(ref, callerOrgId);
     }
 
     // Build the candidate's invocation descriptor first so its (possibly
@@ -2832,19 +2847,16 @@ export async function probeAgentCandidate(
     requireAdminForPlatformIdentity(event, "probeAgentCandidate");
   }
 
+  // CIT-776: refused like the gate above, before any secret is read.
+  rejectClientSecretRef(flat.invocationSecretRef);
   const rawSecret = asNonEmptyString(flat.invocationSecret);
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
   // Transient secret resolver — NEVER persisted (identical to testImportedAgent):
-  // a RAW secret is returned verbatim (ref ignored); else a provided ref is
-  // fetched on demand; else no resolver is wired.
+  // a RAW secret is returned verbatim; else no resolver is wired.
   let resolveSecret: ((ref: string) => Promise<string>) | undefined;
   const callerOrgId = await extractOrgFromEvent(event);
   if (rawSecret) {
     resolveSecret = async () => rawSecret;
-  } else if (secretRef) {
-    if (!callerOrgId) throw new Error("Access denied");
-    resolveSecret = (ref: string) => getAgentInvocationSecret(ref, callerOrgId);
   }
 
   // The operator-supplied invocation block (carries the optional invoke role).
