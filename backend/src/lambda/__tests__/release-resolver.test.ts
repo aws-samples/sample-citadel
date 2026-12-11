@@ -20,6 +20,7 @@ import {
   CognitoIdentityProviderClient,
   AdminGetUserCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
+import fc from "fast-check";
 import { mockClient } from "aws-sdk-client-mock";
 import type {
   AuthContext,
@@ -95,6 +96,8 @@ function approvedRegistryRecord(
     recordId: "agent-1",
     name: "intake-agent",
     status: "APPROVED",
+    // Last changed before the default eval run starts (CIT-766).
+    updatedAt: new Date("2026-07-31T00:00:00.000Z"),
     customDescriptorContent: JSON.stringify({
       orgId: "org-1",
       manifest: { name: "intake-agent" },
@@ -1091,6 +1094,141 @@ describe("cutAgentRelease — CIT-662 execution spec bound to the released agent
     });
     const err = await errorFor();
     expect(err.message).toBe(MISMATCH);
+  });
+});
+
+describe("cutAgentRelease — CIT-766 eval evidence must postdate the record's last change", () => {
+  const STALE_RUN =
+    /ValidationError: eval run did not start after the agent record's last change/;
+
+  function expectNothingWritten(): void {
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(UpdateCommand)).toHaveLength(0);
+  }
+
+  test("refuses a run that started before the record was last updated; no release, no freeze", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({
+        updatedAt: new Date("2026-12-05T00:00:00.000Z"),
+      }),
+    );
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(STALE_RUN);
+    expectNothingWritten();
+  });
+
+  test("the refusal tells the caller to start a new run and names no id", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({
+        updatedAt: new Date("2026-12-05T00:00:00.000Z"),
+      }),
+    );
+    const err = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    ).catch((e: Error) => e);
+    expect((err as Error).message).toMatch(/new idempotencyKey/);
+    expect((err as Error).message).not.toMatch(/run-1|agent-1/);
+  });
+
+  test("cuts when the run started exactly when the record was last updated", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({
+        updatedAt: new Date("2026-08-01T00:00:00.000Z"),
+      }),
+    );
+    const release = await cutAgentRelease(
+      baseCutInput(),
+      authContextFor("architect"),
+      "org-1",
+    );
+    expect(release.evalEvidence.evalRunId).toBe("run-1");
+  });
+
+  test("refuses a record that carries no updatedAt", async () => {
+    mockHappyPath();
+    mockGetResource.mockResolvedValue(
+      approvedRegistryRecord({ updatedAt: undefined }),
+    );
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(STALE_RUN);
+    expectNothingWritten();
+  });
+
+  test("refuses a run that carries no usable startedAt", async () => {
+    mockHappyPath();
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === process.env.EXECUTION_SPECS_TABLE)
+        return { Item: approvedExecSpec() };
+      if (input.TableName === process.env.EVAL_RUNS_TABLE)
+        return { Item: completedEvalRun({ startedAt: "not-a-date" }) };
+      if (input.TableName === process.env.EVAL_SUITES_TABLE)
+        return { Item: frozenSuite() };
+      if (input.TableName === process.env.PROJECTS_TABLE)
+        return { Item: { id: "project-1", owner: OWNER_IN_ORG_1 } };
+      if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE)
+        return membershipGet(input);
+      return {};
+    });
+    await expect(
+      cutAgentRelease(baseCutInput(), authContextFor("architect"), "org-1"),
+    ).rejects.toThrow(STALE_RUN);
+    expectNothingWritten();
+  });
+
+  test("property: a cut is accepted exactly when startedAt >= updatedAt", async () => {
+    const base = Date.parse("2026-01-01T00:00:00.000Z");
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 0, max: 1_000_000 }),
+        fc.integer({ min: 0, max: 1_000_000 }),
+        async (updatedOffsetSec, startedOffsetSec) => {
+          ddbMock.reset();
+          jest.clearAllMocks();
+          mockHappyPath();
+          mockGetResource.mockResolvedValue(
+            approvedRegistryRecord({
+              updatedAt: new Date(base + updatedOffsetSec * 1000),
+            }),
+          );
+          const startedAt = new Date(
+            base + startedOffsetSec * 1000,
+          ).toISOString();
+          ddbMock.on(GetCommand).callsFake((input) => {
+            if (input.TableName === process.env.EXECUTION_SPECS_TABLE)
+              return { Item: approvedExecSpec() };
+            if (input.TableName === process.env.EVAL_RUNS_TABLE)
+              return { Item: completedEvalRun({ startedAt }) };
+            if (input.TableName === process.env.EVAL_SUITES_TABLE)
+              return { Item: frozenSuite() };
+            if (input.TableName === process.env.PROJECTS_TABLE)
+              return { Item: { id: "project-1", owner: OWNER_IN_ORG_1 } };
+            if (input.TableName === process.env.USER_ORG_MEMBERSHIP_TABLE)
+              return membershipGet(input);
+            return {};
+          });
+          const outcome = await cutAgentRelease(
+            baseCutInput(),
+            authContextFor("architect"),
+            "org-1",
+          ).then(
+            () => "cut",
+            () => "refused",
+          );
+          return (
+            outcome ===
+            (startedOffsetSec >= updatedOffsetSec ? "cut" : "refused")
+          );
+        },
+      ),
+      { numRuns: 25 },
+    );
   });
 });
 

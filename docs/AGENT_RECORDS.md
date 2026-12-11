@@ -652,9 +652,16 @@ An agent fabricated through intake carries the intake session id as `sourceProje
 
 An agent fabricated by the Supervisor inside an orchestration carries the orchestration id as `sourceProjectId`. `create_orchestration` (`arbiter/supervisor/index.py`) mints that id as a new uuid, so it names no project, and every cut of such an agent is refused until the follow-up maps it to a real project.
 
+- **Evidence freshness (CIT-766).** The eval run must have started at or after
+  the record's `updatedAt`; otherwise the cut is refused. At promotion the gate
+  refuses a candidate that pins the baseline release's own eval run with a
+  different agent config digest (`EVIDENCE_NOT_FRESH`). See
+  [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#3-cutting-a-release-prerequisite).
+
 Order at the cut: permission, record organisation, record binding, record
-status, spec organisation, project binding, spec status. Organisation
-refusals are opaque ("not found", no id, no status), so a caller learns
+status, spec organisation, project binding, spec status, then the eval run
+(organisation, status, agent, suite, and run start against the record's last
+change). Organisation refusals are opaque ("not found", no id, no status), so a caller learns
 nothing about another tenant's rows; the binding refusals name no id and are
 only reachable for rows of the caller's own organisation.
 
