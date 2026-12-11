@@ -27,6 +27,7 @@ interface CatalogPricingRow {
   inputPer1kTokens?: unknown;
   outputPer1kTokens?: unknown;
   currency?: unknown;
+  pricingSource?: unknown;
 }
 
 /**
@@ -42,6 +43,8 @@ export async function resolvePricing(modelId: string): Promise<{
   pricing: PricingInfo | undefined;
   reason: UnpricedReason;
   modelKey: string;
+  /** Where the catalog row's price came from (see pricing-source.ts); undefined when absent. */
+  pricingSource?: string;
 }> {
   const modelKey = modelId ? modelKeyFromId(modelId) : "";
 
@@ -90,5 +93,7 @@ export async function resolvePricing(modelId: string): Promise<{
     },
     reason: "pricing_absent", // unused when pricing is defined
     modelKey,
+    pricingSource:
+      typeof item.pricingSource === "string" ? item.pricingSource : undefined,
   };
 }

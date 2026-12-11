@@ -103,34 +103,71 @@ interface ProviderPricing {
   currency: string;
 }
 
+/** pricingSource of a price that has no dated source behind it. */
+export const PLACEHOLDER_PRICING_SOURCE = "placeholder";
+
 /**
- * Pricing overlay keyed by lowercase provider name — mirrors
- * PROVIDER_CAPABILITIES. The Bedrock ListFoundationModels API does NOT
- * expose pricing, so this is the sanctioned source of SYNCED DEFAULT list
- * prices. Applied ONLY when a catalog row has no pricing yet (see the
- * preserve-like-status merge below) — an operator-set price is never
- * overwritten by a sync. Values are illustrative list-price placeholders;
- * operators are expected to correct them via the (deferred) pricing mutation
- * or by editing the catalog row directly.
+ * Sources an earlier sync (`synced_default`) or the deployment seed (`seed`)
+ * wrote while the placeholder figures below were stored as per-1k prices
+ * although they are per-million numbers (CIT-709). A row with one of these
+ * sources and exactly those figures is corrected by the sync, once.
  */
-const PROVIDER_PRICING: Record<string, ProviderPricing> = {
-  anthropic: { inputPer1kTokens: 3, outputPer1kTokens: 15, currency: "USD" },
-  mistral: { inputPer1kTokens: 2, outputPer1kTokens: 6, currency: "USD" },
-  meta: { inputPer1kTokens: 1, outputPer1kTokens: 3, currency: "USD" },
-  amazon: { inputPer1kTokens: 0.8, outputPer1kTokens: 1.6, currency: "USD" },
-  cohere: { inputPer1kTokens: 1.5, outputPer1kTokens: 2, currency: "USD" },
-  ai21: { inputPer1kTokens: 2, outputPer1kTokens: 2, currency: "USD" },
-  openai: { inputPer1kTokens: 5, outputPer1kTokens: 15, currency: "USD" },
-  deepseek: { inputPer1kTokens: 0.5, outputPer1kTokens: 1.5, currency: "USD" },
-  stability: { inputPer1kTokens: 0, outputPer1kTokens: 0, currency: "USD" },
+const LEGACY_PLACEHOLDER_SOURCES = new Set(["synced_default", "seed"]);
+
+/** Per-million figures; the catalog stores per 1k tokens. */
+interface PerMillionPricing {
+  inputPerMillion: number;
+  outputPerMillion: number;
+  currency: string;
+}
+
+/** Converts a per-million price to the catalog's per-1k unit. */
+function perMillionToPer1k(perMillion: number): number {
+  return Number((perMillion / 1000).toPrecision(12));
+}
+
+function toPer1k(p: PerMillionPricing): ProviderPricing {
+  return {
+    inputPer1kTokens: perMillionToPer1k(p.inputPerMillion),
+    outputPer1kTokens: perMillionToPer1k(p.outputPerMillion),
+    currency: p.currency,
+  };
+}
+
+/**
+ * Placeholder prices per million tokens, keyed by lowercase provider name —
+ * mirrors PROVIDER_CAPABILITIES. The Bedrock ListFoundationModels API does
+ * NOT expose pricing. None of these figures has a dated source, so every row
+ * priced from this table is written with pricingSource "placeholder" and the
+ * cost API reports it. They are never an operator price: they are applied
+ * ONLY when a catalog row has no pricing yet (see the preserve-like-status
+ * merge below), and an operator-set price is never overwritten by a sync.
+ * A dated per-model price table replaces them (follow-up row).
+ */
+const PLACEHOLDER_PRICING_PER_MILLION: Record<string, PerMillionPricing> = {
+  anthropic: { inputPerMillion: 3, outputPerMillion: 15, currency: "USD" },
+  mistral: { inputPerMillion: 2, outputPerMillion: 6, currency: "USD" },
+  meta: { inputPerMillion: 1, outputPerMillion: 3, currency: "USD" },
+  amazon: { inputPerMillion: 0.8, outputPerMillion: 1.6, currency: "USD" },
+  cohere: { inputPerMillion: 1.5, outputPerMillion: 2, currency: "USD" },
+  ai21: { inputPerMillion: 2, outputPerMillion: 2, currency: "USD" },
+  openai: { inputPerMillion: 5, outputPerMillion: 15, currency: "USD" },
+  deepseek: { inputPerMillion: 0.5, outputPerMillion: 1.5, currency: "USD" },
+  stability: { inputPerMillion: 0, outputPerMillion: 0, currency: "USD" },
 };
 
 /** Conservative fallback pricing for providers not in the overlay — never left unpriced. */
-const DEFAULT_PRICING: ProviderPricing = {
-  inputPer1kTokens: 1,
-  outputPer1kTokens: 3,
+const DEFAULT_PLACEHOLDER_PER_MILLION: PerMillionPricing = {
+  inputPerMillion: 1,
+  outputPerMillion: 3,
   currency: "USD",
 };
+
+function placeholderPerMillionFor(provider: string): PerMillionPricing {
+  return (
+    PLACEHOLDER_PRICING_PER_MILLION[provider] || DEFAULT_PLACEHOLDER_PER_MILLION
+  );
+}
 
 /** True when a catalog row already carries a complete, usable pricing set. */
 function hasPricing(entry: Record<string, unknown>): boolean {
@@ -145,8 +182,10 @@ function hasPricing(entry: Record<string, unknown>): boolean {
 /**
  * Additive pricing fields to merge onto a row that has NO pricing yet.
  * Returns an empty object when the row is already priced (operator or a
- * prior sync) — the caller spreads this after the operator/existing fields
- * so preservation is a pure no-op-if-present merge, exactly like `status`.
+ * prior sync), except for the one-time correction of legacy per-million
+ * figures (see legacyPricingCorrection). The caller spreads this after the
+ * operator/existing fields so preservation is a no-op-if-present merge,
+ * exactly like `status`.
  */
 function pricingOverlayFor(
   provider: string,
@@ -156,14 +195,48 @@ function pricingOverlayFor(
   ProviderPricing & { pricingSource: string; pricingUpdatedAt: string }
 > {
   if (existing && hasPricing(existing)) {
+    return legacyPricingCorrection(provider, existing, now);
+  }
+  return {
+    ...toPer1k(placeholderPerMillionFor(provider)),
+    pricingSource: PLACEHOLDER_PRICING_SOURCE,
+    pricingUpdatedAt: now,
+  };
+}
+
+/**
+ * One-time correction (CIT-709) of a row an older sync or the seed wrote
+ * with per-million figures in the per-1k fields. It applies only when the
+ * row's pricingSource is a legacy placeholder source AND its prices equal the
+ * figures that writer stored for the provider, so an edited price is never
+ * overwritten. After the rewrite the source is "placeholder", which no longer
+ * matches, so the correction does not repeat.
+ */
+function legacyPricingCorrection(
+  provider: string,
+  existing: Record<string, unknown>,
+  now: string,
+): Partial<
+  ProviderPricing & { pricingSource: string; pricingUpdatedAt: string }
+> {
+  const source = existing.pricingSource;
+  if (typeof source !== "string" || !LEGACY_PLACEHOLDER_SOURCES.has(source)) {
     return {};
   }
-  const pricing = PROVIDER_PRICING[provider] || DEFAULT_PRICING;
+  const legacy = placeholderPerMillionFor(provider);
+  if (
+    existing.inputPer1kTokens !== legacy.inputPerMillion ||
+    existing.outputPer1kTokens !== legacy.outputPerMillion ||
+    existing.currency !== legacy.currency
+  ) {
+    console.warn(
+      `[model-catalog-sync] ${String(existing.modelKey)}: legacy pricing source "${source}" with a value the old sync did not write; left unchanged, reported as placeholder`,
+    );
+    return {};
+  }
   return {
-    inputPer1kTokens: pricing.inputPer1kTokens,
-    outputPer1kTokens: pricing.outputPer1kTokens,
-    currency: pricing.currency,
-    pricingSource: "synced_default",
+    ...toPer1k(legacy),
+    pricingSource: PLACEHOLDER_PRICING_SOURCE,
     pricingUpdatedAt: now,
   };
 }
@@ -321,17 +394,22 @@ export async function syncModelCatalog(): Promise<{
     }
   }
 
-  // 6. Deprecate catalog entries Bedrock no longer returns.
+  // 6. Deprecate catalog entries Bedrock no longer returns. Their legacy
+  // placeholder prices are corrected too (cost of past calls still reads them).
   for (const [key, entry] of Object.entries(existingByKey)) {
-    if (!seenKeys.has(key) && entry.status !== "deprecated") {
-      await docClient.send(
-        new PutCommand({
-          TableName: CATALOG_TABLE,
-          Item: { ...entry, status: "deprecated" },
-        }),
-      );
-      deprecated++;
-    }
+    if (seenKeys.has(key)) continue;
+    const entryProvider =
+      typeof entry.provider === "string" ? entry.provider.toLowerCase() : "";
+    const correction = legacyPricingCorrection(entryProvider, entry, now);
+    const becomesDeprecated = entry.status !== "deprecated";
+    if (!becomesDeprecated && Object.keys(correction).length === 0) continue;
+    await docClient.send(
+      new PutCommand({
+        TableName: CATALOG_TABLE,
+        Item: { ...entry, ...correction, status: "deprecated" },
+      }),
+    );
+    if (becomesDeprecated) deprecated++;
   }
 
   // 7. Emit a summary event and return it.

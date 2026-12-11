@@ -42,12 +42,13 @@ export const SEED_MODEL_CATALOG_ITEM = {
     us: "us.anthropic.claude-sonnet-5",
     global: "global.anthropic.claude-sonnet-5",
   },
-  // Baseline list pricing — additive, same shape as the sync overlay.
-  // Illustrative placeholder; operators may correct via the catalog row.
-  inputPer1kTokens: 3,
-  outputPer1kTokens: 15,
+  // Placeholder pricing, per 1k tokens (CIT-709): 3 and 15 USD per million.
+  // It has no dated source, so pricingSource is "placeholder" and the cost
+  // API reports it. Operators may correct it via the catalog row.
+  inputPer1kTokens: 0.003,
+  outputPer1kTokens: 0.015,
   currency: "USD",
-  pricingSource: "seed",
+  pricingSource: "placeholder",
   pricingUpdatedAt: new Date().toISOString(),
 };
 

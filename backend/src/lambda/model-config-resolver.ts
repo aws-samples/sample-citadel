@@ -43,7 +43,7 @@ interface ModelCatalogEntry {
   inputPer1kTokens?: number;
   outputPer1kTokens?: number;
   currency?: string;
-  pricingSource?: "seed" | "synced_default" | "operator";
+  pricingSource?: "placeholder" | "seed" | "synced_default" | "operator";
   pricingUpdatedAt?: string;
 }
 

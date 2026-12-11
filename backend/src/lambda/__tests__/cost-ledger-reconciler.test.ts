@@ -402,6 +402,51 @@ describe("tierBReconcile — real matching (log-source-gated)", () => {
     expect(values[":reconciledAt"]).toBeDefined();
   });
 
+  test("an upgraded row records the pricingSource the actual cost was computed from (CIT-709)", async () => {
+    process.env.COST_RECONCILER_TIER_B_ENABLED = "true";
+    process.env.BEDROCK_INVOCATION_LOG_GROUP = "/aws/bedrock/invocation-logs";
+
+    cwlMock.on(FilterLogEventsCommand).resolves({
+      events: [
+        {
+          message: JSON.stringify({
+            requestId: "req-1",
+            input: { inputTokenCount: 90 },
+            output: { outputTokenCount: 45 },
+          }),
+        },
+      ],
+    });
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        inputPer1kTokens: 0.003,
+        outputPer1kTokens: 0.015,
+        currency: "USD",
+        pricingSource: "placeholder",
+      },
+    });
+    ddbMock.on(UpdateCommand).resolves({});
+
+    await tierBReconcile({ startSec: 0, endSec: 3600 }, [
+      ledgerRow({
+        estimate: true,
+        bedrockRequestId: "req-1",
+        modelKey: "anthropic-claude-sonnet-5",
+        modelId: "anthropic.claude-sonnet-5",
+      }),
+    ]);
+
+    const upgrade = ddbMock
+      .commandCalls(UpdateCommand)
+      .find((c) => c.args[0].input.Key?.SK === ledgerRow().SK)!;
+    expect(String(upgrade.args[0].input.UpdateExpression)).toContain(
+      "pricingSource = :pricingSource",
+    );
+    expect(
+      upgrade.args[0].input.ExpressionAttributeValues![":pricingSource"],
+    ).toBe("placeholder");
+  });
+
   test("idempotent re-run: conditional UpdateItem CCF on an already-upgraded row is a no-op, not an error", async () => {
     process.env.COST_RECONCILER_TIER_B_ENABLED = "true";
     process.env.BEDROCK_INVOCATION_LOG_GROUP = "/aws/bedrock/invocation-logs";

@@ -9,6 +9,7 @@ import { render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { EstimateBadge } from '../EstimateBadge';
 import { UnpricedChip } from '../UnpricedChip';
+import { PlaceholderPriceChip } from '../PlaceholderPriceChip';
 
 describe('EstimateBadge', () => {
   it('renders the "Estimate" label when show is true', () => {
@@ -36,5 +37,28 @@ describe('UnpricedChip', () => {
   it('renders nothing when count is negative', () => {
     const { container } = render(<UnpricedChip count={-1} />);
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe('PlaceholderPriceChip', () => {
+  it('renders the placeholder-priced count when count > 0', () => {
+    render(<PlaceholderPriceChip count={4} />);
+    expect(screen.getByText('4 placeholder-priced')).toBeInTheDocument();
+  });
+
+  it('explains that the price has no dated source', () => {
+    render(<PlaceholderPriceChip count={4} />);
+    expect(screen.getByText('4 placeholder-priced')).toHaveAttribute(
+      'title',
+      expect.stringMatching(/no dated source/i),
+    );
+  });
+
+  it('renders nothing when count is 0, negative or undefined', () => {
+    for (const count of [0, -1, undefined]) {
+      const { container, unmount } = render(<PlaceholderPriceChip count={count} />);
+      expect(container).toBeEmptyDOMElement();
+      unmount();
+    }
   });
 });

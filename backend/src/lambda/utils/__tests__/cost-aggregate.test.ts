@@ -227,3 +227,37 @@ describe("aggregateSeries — evalContext exclusion (CIT-102)", () => {
     expect(result.points[0].rows).toBe(2);
   });
 });
+
+describe("placeholder-priced rows (CIT-709)", () => {
+  test("summary counts priced rows whose pricingSource is not operator, including rows with no source", () => {
+    const rows = [
+      row({ pricingSource: "placeholder" }),
+      row({ pricingSource: "synced_default" }),
+      row({}), // written before the source was recorded
+      row({ pricingSource: "operator" }),
+      row({ priced: false, costMicros: null, tokenCost: null, currency: null }),
+    ];
+    const result = aggregateSummary(rows, "app");
+    expect(result.placeholderPricedRows).toBe(3);
+    expect(result.pricedRows).toBe(4);
+    expect(result.unpricedRows).toBe(1);
+  });
+
+  test("summary reports zero when every priced row is operator-priced", () => {
+    const result = aggregateSummary(
+      [row({ pricingSource: "operator" }), row({ pricingSource: "operator" })],
+      "app",
+    );
+    expect(result.placeholderPricedRows).toBe(0);
+  });
+
+  test("series counts the same rows, and leaves eval rows out", () => {
+    const rows = [
+      row({ pricingSource: "placeholder" }),
+      row({ pricingSource: "operator" }),
+      row({ pricingSource: "placeholder", evalContext: true }),
+    ];
+    const result = aggregateSeries(rows, "day");
+    expect(result.placeholderPricedCount).toBe(1);
+  });
+});

@@ -427,6 +427,10 @@ interface LedgerRow {
   costMicros: number | null;
   priced: boolean;
   unpricedReason?: UnpricedReason;
+  /** CIT-709, additive/omit-when-absent: the catalog row's pricingSource when
+   * the row is priced. The cost API reports a priced row whose source is not
+   * "operator" (or that has none) as placeholder priced. */
+  pricingSource?: string;
   decomposition: Decomposition;
   estimate: true;
   schemaVersion: 1;
@@ -469,7 +473,8 @@ async function buildLedgerRow(
   const modelId =
     typeof usage.modelId === "string" && usage.modelId ? usage.modelId : "";
 
-  const { pricing, reason, modelKey } = await resolvePricing(modelId);
+  const { pricing, reason, modelKey, pricingSource } =
+    await resolvePricing(modelId);
   const cost = computeTokenCost(inputTokens, outputTokens, pricing, reason);
 
   const decomposition: Decomposition = {
@@ -508,6 +513,9 @@ async function buildLedgerRow(
 
   if (!cost.priced && cost.unpricedReason) {
     row.unpricedReason = cost.unpricedReason;
+  }
+  if (cost.priced && pricingSource) {
+    row.pricingSource = pricingSource;
   }
 
   if (typeof usage.bedrockRequestId === "string" && usage.bedrockRequestId) {

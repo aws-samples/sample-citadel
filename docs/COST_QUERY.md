@@ -64,6 +64,7 @@ Dimension rollup for the caller's org. `from`/`to` default to the last 30 days (
   "totalCostMicros": 12345678,
   "pricedRows": 940,
   "unpricedRows": 6,
+  "placeholderPricedRows": 940,
   "estimate": true,
   "truncated": false,
   "buckets": [
@@ -74,6 +75,7 @@ Dimension rollup for the caller's org. `from`/`to` default to the last 30 days (
 
 - `currencyMixed: true` means the org's rows span more than one currency in the window — `currency` is `null` and totals should be read per-bucket, never summed, until the frontend buckets by currency.
 - `unpricedRows` rows are excluded from `totalCostMicros` (never fabricate a price for a call the catalog couldn't price) but are counted so the UI can disclose them via the unpriced chip.
+- `placeholderPricedRows` counts the priced rows whose price has no dated source: the ledger row's `pricingSource` is anything but `operator`, or the row has no `pricingSource` (rows written before the field existed). Those rows stay in `totalCostMicros`, so the total is an estimate built on placeholder prices until an operator sets the price (`pricingSource: operator`) or a dated price table lands. The UI shows the count as a "placeholder-priced" chip. Rows written before CIT-709 were also costed 1,000 times too high (see [MODEL_SELECTION.md](./MODEL_SELECTION.md#pricing-metadata)); they are not rewritten.
 - `truncated: true` means the window was capped at `MAX_ROWS_PER_REQUEST` (50,000) rows server-side before aggregation — the response body itself stays small regardless, since aggregation happens in the Lambda.
 
 ### `GET /cost/series?dimension=org|app|agent|model|project&id?&bucket=hour|day&from&to`
@@ -91,11 +93,14 @@ Time series for the caller's org, optionally filtered to one dimension value (`i
   "estimate": true,
   "truncated": false,
   "unpricedCount": 2,
+  "placeholderPricedCount": 38,
   "points": [
     { "t": "2026-07-20", "costMicros": 1200000, "totalTokens": 15000, "rows": 40, "unpricedRows": 0 }
   ]
 }
 ```
+
+`placeholderPricedCount` has the same meaning as `placeholderPricedRows` on the summary route.
 
 `t` is the UTC bucket start — `YYYY-MM-DD` for `bucket=day`, `YYYY-MM-DDTHH` for `bucket=hour`.
 
@@ -164,7 +169,7 @@ A sparse `BudgetIndex` GSI (only budget rows are projected) lets the hourly eval
 `cost-budget-evaluator.ts` runs hourly:
 
 1. Enumerate all budgets via `BudgetIndex`.
-2. For each, compute period-to-date spend (`PK=ORG#<org> AND SK BETWEEN periodStartIso AND nowIso`, summing only `priced===true` rows — unpriced calls are tracked, never guessed at).
+2. For each, compute period-to-date spend (`PK=ORG#<org> AND SK BETWEEN periodStartIso AND nowIso`, summing only `priced===true` rows — unpriced calls are tracked, never guessed at). The sum uses the same ledger costs as the cost API, so it includes placeholder-priced rows; the budget alert does not carry the placeholder flag yet (follow-up).
 3. Compare against each configured threshold (e.g. `0.8`, `1.0`).
 4. On a crossing, attempt an atomic conditional `UpdateItem` (`notified.<periodKey> < :threshold` or unset) — this is the dedupe: at most one publish per `(period, threshold)`, safe under concurrent/retried evaluator runs. A higher threshold crossed later in the same period (0.8 → 1.0) publishes again.
 5. On a successful conditional update, publish `cost.budget.threshold.crossed` (or `cost.budget.breached` for the `1.0` threshold) to the shared EventBridge bus, source `citadel.telemetry`. See [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-budget-events) for the full event schema.
