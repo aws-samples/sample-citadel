@@ -136,13 +136,13 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
     mockWriteAuditRow.mockResolvedValue("finding-1");
   });
 
-  it("approves a record with no manifest and writes one permit row for its top-level orgId", async () => {
+  it("approves a record with no manifest and writes a pending and a completed permit row for its top-level orgId", async () => {
     seedConfigRecord(CONFIG_DESCRIPTOR);
 
     await invokeHandler(adminEvent({ appId: "cfg-1", status: "APPROVED" }));
 
     expect(await storedStatus()).toBe("APPROVED");
-    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
     expect(mockWriteAuditRow).toHaveBeenCalledWith(
       expect.objectContaining({
         scope: "registry-approval",
@@ -154,7 +154,7 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
     );
   });
 
-  it("rejects a record with no manifest and writes one deny row for its top-level orgId", async () => {
+  it("rejects a record with no manifest and writes a pending and a completed deny row for its top-level orgId", async () => {
     seedConfigRecord(CONFIG_DESCRIPTOR);
 
     await invokeHandler(
@@ -166,7 +166,7 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
     );
 
     expect(await storedStatus()).toBe("REJECTED");
-    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
     expect(mockWriteAuditRow).toHaveBeenCalledWith(
       expect.objectContaining({
         decision: "deny",
@@ -189,8 +189,9 @@ describe("registry-approval ledger row for a createAgentConfig-shaped record (CI
 
     await invokeHandler(adminEvent({ appId: "cfg-1", status: "APPROVED" }));
 
-    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
     expect(mockWriteAuditRow.mock.calls[0][0].orgId).toBe("org-manifest");
+    expect(mockWriteAuditRow.mock.calls[1][0].orgId).toBe("org-manifest");
   });
 
   it("does not take the organisation from the caller's input", async () => {

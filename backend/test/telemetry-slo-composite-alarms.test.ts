@@ -46,6 +46,7 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-live-membership-mode-unresolved",
     "citadel-platform-admin-cross-org-write",
     "citadel-release-dispatch-would-block",
+    "citadel-ledger-write-error",
   ],
 };
 

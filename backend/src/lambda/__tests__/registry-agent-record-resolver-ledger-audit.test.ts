@@ -1,12 +1,16 @@
 /**
- * Ledger audit row for app approve/reject decisions made through
+ * Ledger audit rows for app approve/reject decisions made through
  * registry-agent-record-resolver's updateApp (scope 'registry-approval').
  *
- *   - APPROVED -> permit row, REJECTED -> deny row, tenant = the app
+ *   - APPROVED -> permit rows, REJECTED -> deny rows, tenant = the app
  *     manifest's orgId, decidedBy = the server-derived caller sub
- *   - the row is written AFTER the registry transition and the decision
- *     metadata persisted, before the response
- *   - FAIL-CLOSED: a LedgerWriteError fails the mutation
+ *   - CIT-698: a PENDING row is written BEFORE the registry transition (it
+ *     is not a DynamoDB write, so it cannot share a transaction with the
+ *     ledger) and a completed row after the transition and the decision
+ *     metadata, before the response
+ *   - FAIL-CLOSED: a pending row that cannot be written stops the decision:
+ *     the record stays as it was. A completed row that cannot be written
+ *     leaves the pending row, and the decision stands
  *   - non-decision updates (submit) write nothing
  */
 
@@ -35,6 +39,7 @@ installFakeAppsTable();
 import {
   seedMockRegistry,
   resetMockRegistry,
+  getUpdateResourceStatusCallCount,
 } from "./fixtures/registry-service-mock";
 
 jest.mock("../../services/registry-service", () => {
@@ -166,17 +171,22 @@ describe("registry-agent-record-resolver — registry-approval ledger audit row"
       ),
     );
 
-    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
-    expect(mockWriteAuditRow).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: "registry-approval",
-        decision: "permit",
-        requestingAgent: "registry-approval",
-        targetAgent: "app-1",
-        orgId: "org-7",
-        decidedBy: "admin-1",
-      }),
-    );
+    // The pending row, then the completed row: same decision, same tenant.
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    for (const call of mockWriteAuditRow.mock.calls) {
+      expect(call[0]).toEqual(
+        expect.objectContaining({
+          scope: "registry-approval",
+          decision: "permit",
+          requestingAgent: "registry-approval",
+          targetAgent: "app-1",
+          orgId: "org-7",
+          decidedBy: "admin-1",
+        }),
+      );
+    }
+    expect(mockWriteAuditRow.mock.calls[0][0].reason).toMatch(/^PENDING: /);
+    expect(mockWriteAuditRow.mock.calls[1][0].reason).not.toMatch(/^PENDING/);
   });
 
   it("writes a deny row carrying the rejection reason when an admin rejects", async () => {
@@ -197,15 +207,61 @@ describe("registry-agent-record-resolver — registry-approval ledger audit row"
       ),
     );
 
-    const row = mockWriteAuditRow.mock.calls[0][0];
-    expect(row.decision).toBe("deny");
-    expect(row.reason).toContain("missing tests");
-    expect(row.orgId).toBe("org-7");
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    for (const call of mockWriteAuditRow.mock.calls) {
+      expect(call[0].decision).toBe("deny");
+      expect(call[0].reason).toContain("missing tests");
+      expect(call[0].orgId).toBe("org-7");
+    }
   });
 
-  it("fails the mutation when the ledger write fails (fail-closed)", async () => {
+  it("writes the pending row BEFORE the registry transition and the completed row after it", async () => {
+    seedApp("PENDING_APPROVAL", 1, "org-7");
+    const statusCallsAtWrite: number[] = [];
+    mockWriteAuditRow.mockImplementation(async () => {
+      statusCallsAtWrite.push(getUpdateResourceStatusCallCount());
+      return `finding-${statusCallsAtWrite.length}`;
+    });
+    const before = getUpdateResourceStatusCallCount();
+
+    await invokeHandler(
+      makeEvent(
+        "updateApp",
+        { input: { appId: "app-1", status: "APPROVED", version: 1 } },
+        true,
+      ),
+    );
+
+    expect(statusCallsAtWrite).toEqual([before, before + 1]);
+  });
+
+  it("the completed row names the pending row", async () => {
+    seedApp("PENDING_APPROVAL", 1, "org-7");
+    mockWriteAuditRow
+      .mockResolvedValueOnce("finding-pending")
+      .mockResolvedValueOnce("finding-done");
+
+    await invokeHandler(
+      makeEvent(
+        "updateApp",
+        { input: { appId: "app-1", status: "APPROVED", version: 1 } },
+        true,
+      ),
+    );
+
+    expect(mockWriteAuditRow.mock.calls[0][0].details).toMatchObject({
+      phase: "pending",
+    });
+    expect(mockWriteAuditRow.mock.calls[1][0].details).toMatchObject({
+      phase: "completed",
+      pendingFindingId: "finding-pending",
+    });
+  });
+
+  it("a failed ledger write commits no decision: the record stays as it was (fail-closed)", async () => {
     seedApp("PENDING_APPROVAL", 1, "org-7");
     mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+    const before = getUpdateResourceStatusCallCount();
 
     await expect(
       invokeHandler(
@@ -216,6 +272,49 @@ describe("registry-agent-record-resolver — registry-approval ledger audit row"
         ),
       ),
     ).rejects.toThrow(/ledger down/);
+
+    expect(getUpdateResourceStatusCallCount()).toBe(before);
+    expect(mockPublishAppStatusEvent).not.toHaveBeenCalled();
+    expect(ebMock.commandCalls(PutEventsCommand)).toHaveLength(0);
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+    expect(mockWriteAuditRow.mock.calls[0][0].reason).toMatch(/^PENDING: /);
+  });
+
+  it("a failed completed row leaves the pending row and the decision stands", async () => {
+    seedApp("PENDING_APPROVAL", 1, "org-7");
+    mockWriteAuditRow
+      .mockResolvedValueOnce("finding-pending")
+      .mockRejectedValueOnce(new LedgerWriteError("ledger down"));
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const before = getUpdateResourceStatusCallCount();
+
+    await expect(
+      invokeHandler(
+        makeEvent(
+          "updateApp",
+          { input: { appId: "app-1", status: "APPROVED", version: 1 } },
+          true,
+        ),
+      ),
+    ).resolves.toBeDefined();
+
+    expect(getUpdateResourceStatusCallCount()).toBe(before + 1);
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+  });
+
+  it("a rejection without a reason is refused before any ledger row (CIT-698)", async () => {
+    seedApp("PENDING_APPROVAL", 1, "org-7");
+
+    await expect(
+      invokeHandler(
+        makeEvent(
+          "updateApp",
+          { input: { appId: "app-1", status: "REJECTED", version: 1 } },
+          true,
+        ),
+      ),
+    ).rejects.toThrow(/statusReason is required/);
+    expect(mockWriteAuditRow).not.toHaveBeenCalled();
   });
 
   it("writes nothing for a non-decision update (submit for approval)", async () => {

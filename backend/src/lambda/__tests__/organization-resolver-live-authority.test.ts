@@ -43,10 +43,13 @@ jest.mock("../../utils/emf", () => ({
 jest.mock("../../utils/governance-ledger-writer", () => ({
   ...jest.requireActual("../../utils/governance-ledger-writer"),
   writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+  // setOrganizationEnforcementMode commits its row with the update (CIT-698).
+  commitWithAuditRow: jest.fn().mockResolvedValue("finding-1"),
 }));
 
 jest.mock("uuid", () => ({ v4: jest.fn().mockReturnValue("org-uuid-123") }));
 
+import { commitWithAuditRow } from "../../utils/governance-ledger-writer";
 import { handler } from "../organization-resolver";
 
 const MEMBERSHIP_TABLE = "test-user-org-membership";
@@ -123,6 +126,13 @@ function rowWith(row: Record<string, unknown> | undefined) {
     .resolves({ Item: row });
 }
 
+/** The organisation row setOrganizationEnforcementMode reads before it writes. */
+function organizationRow() {
+  dynamoMock
+    .on(GetCommand, { TableName: "test-orgs" })
+    .resolves({ Item: { orgId: ORG, name: "acme", description: "" } });
+}
+
 const AGREEING_ROW = { sub: "admin-1", orgName: "acme" };
 const MOVED_ROW = { sub: "admin-1", orgName: "other-org" };
 const REVOKED_ROW = {
@@ -132,6 +142,7 @@ const REVOKED_ROW = {
 };
 
 beforeEach(() => {
+  jest.mocked(commitWithAuditRow).mockClear();
   dynamoMock.reset();
   cognitoMock.reset();
   ssmMock.reset();
@@ -274,9 +285,7 @@ describe("setOrganizationEnforcementMode end to end", () => {
   test("strict: a live admin still changes the mode", async () => {
     modeMock.mockResolvedValue("strict");
     rowWith(AGREEING_ROW);
-    dynamoMock
-      .on(UpdateCommand)
-      .resolves({ Attributes: { orgId: ORG, name: "acme", description: "" } });
+    organizationRow();
     await expect(
       handler(
         eventFor(
@@ -286,7 +295,7 @@ describe("setOrganizationEnforcementMode end to end", () => {
         ) as never,
       ),
     ).resolves.toMatchObject({ orgId: ORG });
-    expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+    expect(commitWithAuditRow).toHaveBeenCalledTimes(1);
   });
 
   test("strict: a stale admin writes nothing", async () => {
@@ -308,9 +317,7 @@ describe("setOrganizationEnforcementMode end to end", () => {
   test("shadow: a stale admin still changes the mode, and the denial is logged", async () => {
     modeMock.mockResolvedValue("shadow");
     rowWith(REVOKED_ROW);
-    dynamoMock
-      .on(UpdateCommand)
-      .resolves({ Attributes: { orgId: ORG, name: "acme", description: "" } });
+    organizationRow();
     await handler(
       eventFor(
         "setOrganizationEnforcementMode",
@@ -318,7 +325,7 @@ describe("setOrganizationEnforcementMode end to end", () => {
         adminIdentity(),
       ) as never,
     );
-    expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(1);
+    expect(commitWithAuditRow).toHaveBeenCalledTimes(1);
     expect(deniedLogs()[0]).toMatchObject({
       field: "setOrganizationEnforcementMode",
       reason: "session_revoked",

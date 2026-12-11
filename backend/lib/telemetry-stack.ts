@@ -22,8 +22,10 @@ import {
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_REFUSED,
   METRIC_DEPLOY_SMOKE_FAILED,
+  METRIC_LEDGER_WRITE_ERROR,
   METRIC_NAMESPACE_AUTHZ,
   METRIC_NAMESPACE_DEPLOY,
+  METRIC_NAMESPACE_GOVERNANCE,
   METRIC_NAMESPACE_RECONCILER,
   METRIC_NAMESPACE,
   METRIC_NODE_COLD_START,
@@ -2890,6 +2892,44 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-698: a governance-ledger write failed. A human decision (a publish,
+    // an approval, a mode change) is recorded in the ledger; when the row
+    // cannot be written the decision is refused (or, for the registry
+    // transition, left with only its pending row). utils/governance-ledger-
+    // writer.ts emits one Citadel/Governance LedgerWriteError (Count) per
+    // LedgerWriteError under the dimension sets [Scope] and []; this alarm
+    // reads the dimension-less set, so one alarm sums every scope (an alarm
+    // cannot SEARCH). Sum >= 1 in one 5 minute period; missing data is NOT
+    // breaching (a platform with no failed ledger write emits nothing).
+    const ledgerWriteErrorAlarm = new cloudwatch.Alarm(
+      this,
+      "LedgerWriteErrorAlarm",
+      {
+        alarmName: `citadel-ledger-write-error-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_GOVERNANCE,
+          metricName: METRIC_LEDGER_WRITE_ERROR,
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "A governance-ledger audit row could not be written, so a human " +
+            "decision was refused or is recorded only by its pending row. " +
+            "Find the scope in the LedgerWriteError metric and the error in " +
+            "the resolver log, then follow the runbook.",
+          "citadel-ledger-write-error",
+        ),
+      },
+    );
+    ledgerWriteErrorAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2914,6 +2954,7 @@ export class TelemetryStack extends cdk.Stack {
         liveMembershipModeUnresolvedAlarm,
       "citadel-platform-admin-cross-org-write": platformAdminCrossOrgWriteAlarm,
       "citadel-release-dispatch-would-block": releaseDispatchWouldBlockAlarm,
+      "citadel-ledger-write-error": ledgerWriteErrorAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {
       const members = subsystem.alarms.map((name) => {

@@ -385,7 +385,10 @@ the pending count. After a decision is recorded, the approval history
 organisation: the manifest's `orgId`, or, for a record `createAgentConfig`
 wrote (no manifest), the `orgId` at the top level of its descriptor. A record
 with neither is refused before any write, so no decision is applied without a
-row (CIT-770). See [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+row (CIT-770). The row is written as a pending row before the registry
+transition and a completed row after it (CIT-698): if the pending row cannot be
+written the decision is not applied. See
+[GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
 
 **Rejected records cannot be resubmitted.** The only status-transition
 target from `REJECTED` via `UpdateRegistryRecordStatus` is `DEPRECATED`

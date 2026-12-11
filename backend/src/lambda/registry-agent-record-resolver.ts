@@ -149,10 +149,12 @@ import {
   type AppMetaRow,
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
+import { recordDeleteAudit } from "../utils/governance-ledger-writer";
 import {
-  recordDeleteAudit,
-  writeAuditRow,
-} from "../utils/governance-ledger-writer";
+  beginPendingAudit,
+  completePendingAudit,
+  type PendingAudit,
+} from "../utils/pending-audit";
 import {
   countRunningExecutions,
   deleteAppProjectionRow,
@@ -2532,6 +2534,26 @@ async function updateApp(
 
     const callerUserId = getUserId(event.identity);
 
+    // Governance-ledger audit row (scope 'registry-approval', CIT-698). The
+    // registry transition below is not a DynamoDB write, so it cannot share a
+    // transaction with the ledger row: a PENDING row is written BEFORE it
+    // (decideRecord's beforeApply hook, after the transition has been
+    // validated) and a completed row after it (utils/pending-audit.ts).
+    // FAIL-CLOSED: when the pending row cannot be written (LedgerWriteError)
+    // the transition is not attempted. The tenant is the record's own org
+    // (decisionOrgId, never client input); a decision on a record without one
+    // was refused above.
+    const decisionAudit = {
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.appId,
+      orgId: decisionOrgId,
+      decidedBy: callerUserId,
+      workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
+    } as const;
+    let pendingAudit: PendingAudit | undefined;
+
     const result = await decideRecord(getRegistryService(), {
       recordType: "agent",
       recordId: input.appId,
@@ -2539,6 +2561,14 @@ async function updateApp(
       reason: input.statusReason,
       decidedBy: callerUserId,
       expectedStatus: decisionBaseStatus,
+      beforeApply: async () => {
+        pendingAudit = await beginPendingAudit({
+          ...decisionAudit,
+          reason:
+            `App ${input.appId} ${input.status} by ${callerUserId}` +
+            (input.statusReason ? `: ${input.statusReason}` : ""),
+        });
+      },
     });
 
     // Persist decision metadata into the manifest (customDescriptorContent)
@@ -2656,23 +2686,16 @@ async function updateApp(
       }
     }
 
-    // Governance-ledger audit row (scope 'registry-approval'). Written after
-    // the registry transition AND the decision metadata/approval cache above,
-    // so a ledger failure cannot leave the stores half-updated, and before
-    // the response. FAIL-CLOSED: a LedgerWriteError fails the mutation. The
-    // tenant is the record's own org (decisionOrgId, never client input); a
-    // decision on a record without one was refused before the first write.
-    await writeAuditRow({
-      scope: "registry-approval",
-      decision: input.status === "APPROVED" ? "permit" : "deny",
-      requestingAgent: "registry-approval",
-      targetAgent: input.appId,
+    // The completed ledger row, after the registry transition AND the decision
+    // metadata/approval cache above. It never throws: the transition has been
+    // applied and the pending row written before it already names it, so a
+    // failed write is logged, counted (LedgerWriteError metric) and the
+    // decision stands.
+    await completePendingAudit(pendingAudit!, {
+      ...decisionAudit,
       reason:
         `App ${input.appId} ${input.status} by ${callerUserId}` +
         (result.statusReason ? `: ${result.statusReason}` : ""),
-      orgId: decisionOrgId,
-      decidedBy: callerUserId,
-      workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
     });
 
     // Re-fetch so the returned projection carries the post-transition status.

@@ -587,7 +587,7 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
     expect(result!.decidedAt).toBe("2026-01-15T10:00:00.000Z");
     expect(result!.statusReason).toBe("Looks good");
   });
-  test("admin approval writes a permit ledger row scoped to the tool's org", async () => {
+  test("admin approval writes a pending and a completed permit ledger row scoped to the tool's org", async () => {
     registryStore.set("tool-001", { ...pendingRecord });
 
     await updateToolConfigRegistry(
@@ -596,17 +596,61 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
       adminEvent,
     );
 
-    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
-    expect(mockWriteAuditRow).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: "registry-approval",
-        decision: "permit",
-        requestingAgent: "registry-approval",
-        targetAgent: "tool-001",
-        orgId: "test-org-a",
-        decidedBy: "admin-user-123",
-      }),
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    for (const call of mockWriteAuditRow.mock.calls) {
+      expect(call[0]).toEqual(
+        expect.objectContaining({
+          scope: "registry-approval",
+          decision: "permit",
+          requestingAgent: "registry-approval",
+          targetAgent: "tool-001",
+          orgId: "test-org-a",
+          decidedBy: "admin-user-123",
+        }),
+      );
+    }
+    expect(mockWriteAuditRow.mock.calls[0][0].reason).toMatch(/^PENDING: /);
+    expect(mockWriteAuditRow.mock.calls[1][0].reason).not.toMatch(/^PENDING/);
+  });
+
+  test("the pending row is written BEFORE the registry transition, the completed row after it (CIT-698)", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+    const statusCallsAtWrite: number[] = [];
+    mockWriteAuditRow.mockImplementation(async () => {
+      statusCallsAtWrite.push(mockUpdateResourceStatus.mock.calls.length);
+      return `finding-${statusCallsAtWrite.length}`;
+    });
+    const before = mockUpdateResourceStatus.mock.calls.length;
+
+    await updateToolConfigRegistry(
+      { toolId: "tool-001", status: "APPROVED" },
+      "admin-user-123",
+      adminEvent,
     );
+
+    expect(statusCallsAtWrite).toEqual([before, before + 1]);
+    expect(mockWriteAuditRow.mock.calls[1][0].details).toMatchObject({
+      phase: "completed",
+    });
+  });
+
+  test("a failed completed row leaves the pending row and the approval stands (CIT-698)", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+    mockWriteAuditRow
+      .mockResolvedValueOnce("finding-pending")
+      .mockRejectedValueOnce(new LedgerWriteError("ledger down"));
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+
+    await expect(
+      updateToolConfigRegistry(
+        { toolId: "tool-001", status: "APPROVED" },
+        "admin-user-123",
+        adminEvent,
+      ),
+    ).resolves.toBeDefined();
+
+    expect(registryStore.get("tool-001")!.status).toBe("APPROVED");
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
   });
 
   test("admin rejection writes a deny ledger row carrying the reason", async () => {
@@ -622,14 +666,17 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
       adminEvent,
     );
 
-    const row = mockWriteAuditRow.mock.calls[0][0];
-    expect(row.decision).toBe("deny");
-    expect(row.reason).toContain("Policy violation");
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(2);
+    for (const call of mockWriteAuditRow.mock.calls) {
+      expect(call[0].decision).toBe("deny");
+      expect(call[0].reason).toContain("Policy violation");
+    }
   });
 
-  test("fails the mutation when the ledger write fails (fail-closed)", async () => {
+  test("a failed ledger write commits no approval: the record stays PENDING_APPROVAL (fail-closed)", async () => {
     registryStore.set("tool-001", { ...pendingRecord });
     mockWriteAuditRow.mockRejectedValue(new LedgerWriteError("ledger down"));
+    const before = mockUpdateResourceStatus.mock.calls.length;
 
     await expect(
       updateToolConfigRegistry(
@@ -638,6 +685,36 @@ describe("Tool approval/rejection decisions (CIT-215)", () => {
         adminEvent,
       ),
     ).rejects.toThrow(/ledger down/);
+
+    expect(mockUpdateResourceStatus.mock.calls.length).toBe(before);
+    expect(registryStore.get("tool-001")!.status).toBe("PENDING_APPROVAL");
+    expect(mockWriteAuditRow).toHaveBeenCalledTimes(1);
+  });
+
+  test("a transition the registry refuses writes no pending row (CIT-698)", async () => {
+    registryStore.set("tool-001", { ...pendingRecord, status: "DRAFT" });
+
+    await expect(
+      updateToolConfigRegistry(
+        { toolId: "tool-001", status: "APPROVED" },
+        "admin-user-123",
+        adminEvent,
+      ),
+    ).rejects.toThrow(/Invalid status transition/);
+    expect(mockWriteAuditRow).not.toHaveBeenCalled();
+  });
+
+  test("a rejection without a reason writes no pending row (CIT-698)", async () => {
+    registryStore.set("tool-001", { ...pendingRecord });
+
+    await expect(
+      updateToolConfigRegistry(
+        { toolId: "tool-001", status: "REJECTED" },
+        "admin-user-123",
+        adminEvent,
+      ),
+    ).rejects.toThrow(/statusReason is required/);
+    expect(mockWriteAuditRow).not.toHaveBeenCalled();
   });
 
   test("a refused (non-admin) approval writes no ledger row", async () => {

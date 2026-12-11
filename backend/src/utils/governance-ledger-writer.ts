@@ -37,11 +37,37 @@
  * ConditionalCheckFailedException is NOT swallowed: findingId is a fresh uuid
  * per call (a repeated approval is a new decision, not a duplicate), so a
  * collision means something is wrong.
+ *
+ * ORDER OF THE DECISION AND ITS ROW (CIT-698). A row written after the
+ * mutation commits leaves a committed decision with no row when the ledger
+ * write fails. Three shapes close that gap:
+ *  - the mutation is a DynamoDB write: commitWithAuditRow sends it and the
+ *    row in one TransactWriteItems call (both commit or neither does);
+ *  - the mutation is not a DynamoDB write (the registry transition):
+ *    utils/pending-audit.ts writes a row marked PENDING before it, so a failed
+ *    ledger write stops the change, and an outcome row after it. A completed
+ *    row that fails to write leaves the pending row, which names the target
+ *    and the actor;
+ *  - delete paths: recordDeleteAudit before the first destructive write.
+ * Every LedgerWriteError raised here also emits a LedgerWriteError metric
+ * (namespace Citadel/Governance, dimension Scope), which the telemetry stack
+ * alarms on (docs/RUNBOOKS.md#citadel-ledger-write-error).
  */
 import { randomUUID } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
-import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  DynamoDBDocumentClient,
+  PutCommand,
+  TransactWriteCommand,
+  type TransactWriteCommandInput,
+} from "@aws-sdk/lib-dynamodb";
 import { ledgerRetentionDays } from "./ledger-retention";
+import {
+  DIMENSION_SCOPE,
+  METRIC_LEDGER_WRITE_ERROR,
+  METRIC_NAMESPACE_GOVERNANCE,
+  UNIT_COUNT,
+} from "./metrics-constants";
 import { redactJsonEncodedString } from "./redact-json-string";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -133,6 +159,40 @@ export class LedgerWriteError extends Error {
     this.name = "LedgerWriteError";
     this.cause = cause;
   }
+}
+
+/**
+ * Emits one LedgerWriteError datapoint (EMF on stdout, no PutMetricData call)
+ * for a ledger failure and returns the error unchanged. Anything that is not a
+ * LedgerWriteError passes through unmeasured. Never throws.
+ */
+function countLedgerFailure(err: unknown, scope: unknown): unknown {
+  if (!(err instanceof LedgerWriteError)) return err;
+  try {
+    const scopeValue =
+      typeof scope === "string" && scope.trim().length > 0
+        ? scope.trim()
+        : "unknown";
+    console.log(
+      JSON.stringify({
+        _aws: {
+          Timestamp: Date.now(),
+          CloudWatchMetrics: [
+            {
+              Namespace: METRIC_NAMESPACE_GOVERNANCE,
+              Dimensions: [[DIMENSION_SCOPE], []],
+              Metrics: [{ Name: METRIC_LEDGER_WRITE_ERROR, Unit: UNIT_COUNT }],
+            },
+          ],
+        },
+        [DIMENSION_SCOPE]: scopeValue,
+        [METRIC_LEDGER_WRITE_ERROR]: 1,
+      }),
+    );
+  } catch (emitErr) {
+    console.error("governance-ledger-writer: metric emit failed", emitErr);
+  }
+  return err;
 }
 
 function isBlank(value: unknown): boolean {
@@ -239,11 +299,17 @@ function sanitizeDetails(details: unknown, label: string): string {
   return json;
 }
 
+interface PreparedRow {
+  table: string;
+  findingId: string;
+  item: Record<string, unknown>;
+}
+
 /**
- * Writes one write-once GovernanceFinding row. Resolves to the findingId.
- * Throws LedgerWriteError on any validation or write failure (fail-closed).
+ * Validates `input` and builds the ledger item. Throws LedgerWriteError on a
+ * refused row or a missing table; writes nothing.
  */
-export async function writeAuditRow(input: AuditRowInput): Promise<string> {
+function prepareRow(input: AuditRowInput): PreparedRow {
   validate(input);
   const details =
     input.details === undefined
@@ -283,7 +349,11 @@ export async function writeAuditRow(input: AuditRowInput): Promise<string> {
   if (details !== undefined) {
     item.details = details;
   }
+  return { table, findingId, item };
+}
 
+async function putRow(input: AuditRowInput): Promise<string> {
+  const { table, findingId, item } = prepareRow(input);
   try {
     await docClient.send(
       new PutCommand({
@@ -300,6 +370,87 @@ export async function writeAuditRow(input: AuditRowInput): Promise<string> {
     );
   }
   return findingId;
+}
+
+/**
+ * Writes one write-once GovernanceFinding row. Resolves to the findingId.
+ * Throws LedgerWriteError on any validation or write failure (fail-closed)
+ * and counts it in the LedgerWriteError metric.
+ */
+export async function writeAuditRow(input: AuditRowInput): Promise<string> {
+  try {
+    return await putRow(input);
+  } catch (err: unknown) {
+    throw countLedgerFailure(err, input?.scope);
+  }
+}
+
+/**
+ * One item of a TransactWriteItems call that is not the ledger row: the
+ * mutation the decision stands for (an Update, Put, Delete or ConditionCheck
+ * in the DocumentClient shape).
+ */
+export type MutationItem = NonNullable<
+  TransactWriteCommandInput["TransactItems"]
+>[number];
+
+/**
+ * Commits a DynamoDB mutation and its ledger row in ONE TransactWriteItems
+ * call, so a failed ledger write leaves the mutation uncommitted (CIT-698).
+ * Resolves to the findingId.
+ *
+ * `mutation` is item 0 of the transaction and the ledger Put is item 1. If the
+ * mutation's own condition fails the call throws an Error named
+ * ConditionalCheckFailedException, which callers already handle for the plain
+ * write. Every other failure (the row refused, the ledger put rejected, any
+ * transaction error) throws LedgerWriteError, counts in the LedgerWriteError
+ * metric, and means nothing was committed. The mutation must name a different
+ * item from the ledger row (a transaction cannot touch one item twice).
+ */
+export async function commitWithAuditRow(
+  input: AuditRowInput,
+  mutation: MutationItem,
+): Promise<string> {
+  try {
+    const { table, findingId, item } = prepareRow(input);
+    try {
+      await docClient.send(
+        new TransactWriteCommand({
+          TransactItems: [
+            mutation,
+            {
+              Put: {
+                TableName: table,
+                Item: item,
+                ConditionExpression: "attribute_not_exists(findingId)",
+              },
+            },
+          ],
+        }),
+      );
+    } catch (err: unknown) {
+      const reasons = (err as { CancellationReasons?: { Code?: string }[] })
+        ?.CancellationReasons;
+      if (
+        err instanceof Error &&
+        err.name === "TransactionCanceledException" &&
+        reasons?.[0]?.Code === "ConditionalCheckFailed"
+      ) {
+        throw Object.assign(
+          new Error("The mutation's condition failed; nothing was committed"),
+          { name: "ConditionalCheckFailedException", cause: err },
+        );
+      }
+      throw new LedgerWriteError(
+        `Ledger audit row and decision not committed (scope=${input.scope}): ` +
+          (err instanceof Error ? err.message : String(err)),
+        err,
+      );
+    }
+    return findingId;
+  } catch (err: unknown) {
+    throw countLedgerFailure(err, input?.scope);
+  }
 }
 
 export interface DeleteAuditInput {
@@ -362,7 +513,11 @@ function validateDeleteAudit(input: DeleteAuditInput): void {
 export async function recordDeleteAudit(
   input: DeleteAuditInput,
 ): Promise<string> {
-  validateDeleteAudit(input);
+  try {
+    validateDeleteAudit(input);
+  } catch (err: unknown) {
+    throw countLedgerFailure(err, DELETE_SCOPE[input?.kind] ?? "unknown");
+  }
   const scope = DELETE_SCOPE[input.kind];
   const base = `Delete of ${input.kind} ${input.recordId} by ${input.actor.sub} (role: ${input.actor.role})`;
   return writeAuditRow({

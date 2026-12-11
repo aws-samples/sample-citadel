@@ -57,6 +57,7 @@ Telemetry
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
 - [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block)
+- [citadel-ledger-write-error](#citadel-ledger-write-error)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
@@ -1146,6 +1147,36 @@ The counter also counts agents that predate the cutoff. In `shadow` every dispat
 
 **Escalation.** Record the workflows and agents that would be refused. The platform on-call engineer decides between cutting releases and staying in `shadow`; the owner of the environment signs off the flip to `strict`.
 
+<a id="citadel-ledger-write-error"></a>
+
+## citadel-ledger-write-error
+
+**Symptom.** The sum of `Citadel/Governance LedgerWriteError` (no dimension) was 1 or more in a 5 minute period. A governance-ledger audit row could not be written. Every `LedgerWriteError` raised by `backend/src/utils/governance-ledger-writer.ts` counts, whether the row was refused (a blank field, an unconfigured `GOVERNANCE_LEDGER_TABLE`) or the write itself failed (throttling, an IAM or KMS error, a cancelled transaction). The metric is also published per `Scope` (the ledger scope, for example `workflow-publish-approval`), so the series by scope names the decision that was affected. Missing data does not breach: a platform with no failed ledger write emits nothing.
+
+What a failure did depends on the scope:
+
+- `workflow-publish-approval`, `org-enforcement-mode`, `org-trusted-accounts`: the change and its ledger row commit in one DynamoDB transaction. The caller got an error and **nothing was committed**: the workflow is still DRAFT, the organisation row is unchanged. The user can retry.
+- `registry-approval` (approve or reject of an agent, app or tool record): a `PENDING:` row is written before the registry transition. If that write failed, the transition was **not attempted** and the record is unchanged. If the later completed row failed, the transition **was applied** and the pending row (`details.phase` = `pending`) is the only ledger record of it; the caller saw success.
+- `app-delete`, `agent-delete`, `approval-policy-put`, `approval-policy-delete`, `user-role-assignment`, `datastore-delete-trust-refused`: the row is written before the change (the existing audit-first rule), so a failure stopped the change.
+- `app-publish-approval`, `workflow-unpublish`, `intake-privileged-mutation`: the row is still written after the change and CIT-698 did not move it. The metric counts the failure and the caller got an error, but the change may already be applied. Check the record.
+
+**First checks.**
+
+1. Find the scope: graph `LedgerWriteError` by `Scope` in namespace `Citadel/Governance`, or search the resolver log groups (Logs Insights over `/aws/lambda/*`) for `Ledger audit row not recorded` and `Ledger audit row and decision not committed`. The message names the scope and the underlying error.
+2. Read the underlying error. `GOVERNANCE_LEDGER_TABLE is not configured` is a deployment fault (the function environment lost the variable). `AccessDeniedException` or a KMS error means the function role cannot write the ledger table or use its key. `ProvisionedThroughputExceeded` or `ThrottlingException` is capacity. `TransactionCanceledException` with a reason on the second item is the ledger put failing inside a transaction.
+3. For `registry-approval`, find rows that stand alone: in the ledger, a row whose reason starts `PENDING:` with no later row for the same target whose `details.pendingFindingId` is that row's `findingId`. Open the record (agent, app or tool) and read its status. If it moved to the decided status, the completed row is missing; if it did not, the decision was not applied.
+
+**Likely causes.**
+
+- The ledger table is throttled or unavailable.
+- A role or key policy change removed `dynamodb:PutItem` on the ledger table or `kms:GenerateDataKey` on its key from a resolver.
+- `GOVERNANCE_LEDGER_TABLE` is missing from a function's environment after a deploy.
+- A caller sent a decision with no organisation, which the writer refuses.
+
+**Remediation.** Fix the cause (capacity, role, key policy or environment), then ask the user to repeat the change. A change refused for a ledger failure has no ledger row and no effect, so a retry is safe. For a `registry-approval` pending row with no completed row and an applied status, the pending row stands as the audit record; do not write a second row by hand (the ledger is write-once), and note the case in the incident. The alarm returns to OK after the next 5 minute period with no datapoint.
+
+**Escalation.** Record the scope, the error and the time window. If decisions were applied with only a pending row, tell the security owner, who decides whether the audit record needs a supplementary entry. A failing ledger blocks every human decision it guards, so treat a sustained alarm as an outage of approvals and publishing.
+
 <a id="citadel-apps-meta-reconciler"></a>
 
 ## citadel-apps-meta-reconciler
@@ -1182,7 +1213,7 @@ The counter also counts agents that predate the cutoff. In `shadow` every dispat
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block), [citadel-ledger-write-error](#citadel-ledger-write-error).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 

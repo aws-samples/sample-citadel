@@ -55,6 +55,12 @@ const mockWriteAuditRow = jest.fn();
 jest.mock("../../utils/governance-ledger-writer", () => ({
   ...jest.requireActual("../../utils/governance-ledger-writer"),
   writeAuditRow: (...args: unknown[]) => mockWriteAuditRow(...args),
+  // publishWorkflow commits its row with the status write (CIT-698); see the
+  // stub's header for what it stands in for.
+  commitWithAuditRow: (input: unknown, mutation: never) =>
+    jest
+      .requireActual("./fixtures/commit-with-audit-row-stub")
+      .commitViaSeparateCalls(mockWriteAuditRow)(input, mutation),
 }));
 
 import { handler } from "../workflow-resolver";

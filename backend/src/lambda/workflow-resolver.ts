@@ -32,7 +32,10 @@ import {
 } from "../utils/platform-admin-audit";
 import { assertAppOwner, assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  commitWithAuditRow,
+  writeAuditRow,
+} from "../utils/governance-ledger-writer";
 import {
   assertEnabledCatalogModel,
   ModelCatalogValidationError,
@@ -1184,29 +1187,47 @@ export async function publishWorkflow(
   // workflow.version. The write is conditional on that version, so an
   // updateWorkflow that swapped in an unvalidated definition in between makes
   // it fail instead of publishing (and ledgering) a definition nobody checked.
+  //
+  // Governance-ledger audit row (scope 'workflow-publish-approval'), committed
+  // in the SAME TransactWriteItems call as the status write (CIT-698): either
+  // the workflow is PUBLISHED and the row exists, or neither was written. A
+  // LedgerWriteError fails the mutation and nothing is committed. The tenant is
+  // the workflow row's own org (never client input); a blank org is refused by
+  // the writer before any write.
   const now = new Date().toISOString();
-  let result;
+  const nextVersion = workflow.version + 1;
   try {
-    result = await docClient.send(
-      new UpdateCommand({
-        TableName: WORKFLOWS_TABLE,
-        Key: { workflowId },
-        UpdateExpression:
-          "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
-        ConditionExpression: "#version = :validatedVersion",
-        ExpressionAttributeNames: {
-          "#status": "status",
-          "#updatedAt": "updatedAt",
-          "#version": "version",
+    await commitWithAuditRow(
+      {
+        scope: "workflow-publish-approval",
+        decision: "permit",
+        requestingAgent: "workflow-publish-approval",
+        targetAgent: workflowId,
+        reason: `Workflow ${workflowId} published by ${userId}`,
+        orgId: workflow.orgId ?? "",
+        decidedBy: userId,
+        workflowId,
+      },
+      {
+        Update: {
+          TableName: WORKFLOWS_TABLE,
+          Key: { workflowId },
+          UpdateExpression:
+            "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
+          ConditionExpression: "#version = :validatedVersion",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#updatedAt": "updatedAt",
+            "#version": "version",
+          },
+          ExpressionAttributeValues: {
+            ":status": "PUBLISHED",
+            ":updatedAt": now,
+            ":nextVersion": nextVersion,
+            ":validatedVersion": workflow.version,
+          },
         },
-        ExpressionAttributeValues: {
-          ":status": "PUBLISHED",
-          ":updatedAt": now,
-          ":nextVersion": workflow.version + 1,
-          ":validatedVersion": workflow.version,
-        },
-        ReturnValues: "ALL_NEW",
-      }),
+      },
     );
   } catch (error: unknown) {
     if (
@@ -1226,22 +1247,14 @@ export async function publishWorkflow(
     userId,
   });
 
-  // Governance-ledger audit row (scope 'workflow-publish-approval'). Written
-  // after the workflow is PUBLISHED, before the response. FAIL-CLOSED: a
-  // LedgerWriteError fails the mutation. The tenant is the workflow row's own
-  // org (never client input); a blank org is refused by the writer.
-  await writeAuditRow({
-    scope: "workflow-publish-approval",
-    decision: "permit",
-    requestingAgent: "workflow-publish-approval",
-    targetAgent: workflowId,
-    reason: `Workflow ${workflowId} published by ${userId}`,
-    orgId: workflow.orgId ?? "",
-    decidedBy: userId,
-    workflowId,
-  });
-
-  return result.Attributes;
+  // The transaction returns no item: the response is the row as read, with the
+  // three attributes the transaction set.
+  return {
+    ...workflow,
+    status: "PUBLISHED",
+    updatedAt: now,
+    version: nextVersion,
+  };
 }
 
 /**
