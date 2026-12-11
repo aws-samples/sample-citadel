@@ -358,7 +358,7 @@ Registration reuses `RegistryService.createResource('agent', ...)`, `validateMan
 - Store the `invocation` block in `customDescriptorContent`.
 - Start in `state = inactive` (DRAFT) until a sandbox test and governance attestation pass.
 
-Conflict policy (blocker #2): dedupe on `origin.sourceArn` first, then name. On collision, offer three choices — link (attach to the existing record), replace (update in place), or import-as-copy (name suffix). This reuses the same idempotency guard the Fabricator's `_find_existing_record_id` implements. Registration emits `agent.import.registered` (or `agent.import.failed`) on `citadel.backend`.
+Conflict policy (blocker #2): dedupe on `origin.sourceArn` first, then name. On collision, offer three choices — link (attach to the existing record), replace (update in place), or import-as-copy (name suffix). This reuses the same idempotency guard the Fabricator's `_find_existing_record_id` implements. Only a record the caller may change through `updateAgent` counts as a collision: it must be of kind agent (an app or tool record never matches, even for an admin), and another user's DRAFT matches only for an admin. A record that fails that rule is skipped as if absent, so it is never returned as `existingId`, linked or replaced, and the import goes on to create a new record (CIT-775). Registration emits `agent.import.registered` (or `agent.import.failed`) on `citadel.backend`.
 
 ## GraphQL Surface (Resolvers)
 

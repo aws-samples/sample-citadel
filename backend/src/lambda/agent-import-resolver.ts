@@ -48,6 +48,8 @@ import {
   hasRoleFromEvent,
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { resolveKind } from "../utils/citadel-kind";
+import { callerMayReadRecordById } from "../utils/record-visibility";
 import { probeReachability } from "../utils/reachability-probe";
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventTypes } from "../utils/events";
@@ -1540,18 +1542,50 @@ export async function importAgent(
       orgId,
     });
 
+  // CIT-775: a conflict match must be a record the caller may touch through the
+  // agent mutators, the same rules `updateAgent` applies: kind agent only (an app
+  // or tool record shares the registry with agents), and another user's DRAFT
+  // only for an admin. A record that fails the rule is skipped, so it is never
+  // returned as `existingId`, linked or replaced, and the import runs as if it
+  // were absent.
+  const callerMayMatch = async (rec: RegistryRecord): Promise<boolean> => {
+    if (resolveKind(rec) !== "agent") return false;
+    if (rec.status !== "DRAFT") return true;
+    const stored = registryService.deserializeCustomMetadata<
+      Record<string, unknown>
+    >(rec.customDescriptorContent ?? null, {});
+    return callerMayReadRecordById(event, {
+      status: rec.status,
+      orgId,
+      createdBy:
+        typeof stored.createdBy === "string" ? stored.createdBy : undefined,
+    });
+  };
+  const firstMatchable = async (
+    candidates: RegistryRecord[],
+  ): Promise<RegistryRecord | undefined> => {
+    for (const rec of candidates) {
+      if (await callerMayMatch(rec)) return rec;
+    }
+    return undefined;
+  };
+
   let match: RegistryRecord | undefined;
   let reason: ImportConflictReason | undefined;
 
   if (inputSourceArn) {
-    match = orgRecords.find(
-      (rec) =>
-        readMeta(registryService, rec).origin?.sourceArn === inputSourceArn,
+    match = await firstMatchable(
+      orgRecords.filter(
+        (rec) =>
+          readMeta(registryService, rec).origin?.sourceArn === inputSourceArn,
+      ),
     );
     if (match) reason = "sourceArn";
   }
   if (!match) {
-    const nameMatch = orgRecords.find((rec) => rec.name === name);
+    const nameMatch = await firstMatchable(
+      orgRecords.filter((rec) => rec.name === name),
+    );
     if (nameMatch) {
       match = nameMatch;
       reason = "name";

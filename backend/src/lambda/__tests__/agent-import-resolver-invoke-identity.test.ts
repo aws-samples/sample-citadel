@@ -48,6 +48,8 @@ const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
 jest.mock("../../utils/auth-event", () => ({
+  // CIT-775: the conflict match builds a viewer from the event.
+  deriveRoles: () => [] as string[],
   extractOrgFromEvent: (...a: unknown[]) => mockExtractOrgFromEvent(...a),
   isAdminFromEvent: (...a: unknown[]) => mockIsAdminFromEvent(...a),
   hasRoleFromEvent: (...a: unknown[]) => mockHasRoleFromEvent(...a),
@@ -384,6 +386,7 @@ describe.each([lambdaCase, bedrockCase])(
         recordId: "rec-old",
         name: "imported-agent",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           orgId: ORG,
           origin: { sourceArn: c.sourceArn(CUSTOMER) },
           invocation: {
