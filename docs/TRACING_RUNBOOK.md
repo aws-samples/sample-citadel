@@ -300,14 +300,25 @@ X-Ray annotations (searchable, `[A-Za-z0-9_]` keys):
 X-Ray metadata (non-searchable, full fidelity): namespace `trace_context` →
 the raw carried `traceContext` object.
 
+Where they are written (backend, `annotateFromCarried` in
+`backend/src/utils/trace-context.ts`): in Lambda the current segment is the
+SDK's facade, whose `addAnnotation`/`addMetadata` only log a warning, so the
+annotations and the metadata go to a subsegment named
+`citadel.carried-context` that the helper opens and closes itself (the same
+approach as `arbiter/common/tracing.py` `annotate_execution`). Nothing is
+written to the facade. When the current segment is a real segment or
+subsegment, it is annotated directly. The helper never throws into the
+handler.
+
 Structured-log fields (every line, both runtimes): `trace_id` (active
 segment Root, or the Lambda-injected `_X_AMZN_TRACE_ID` Root when no SDK
 segment is active), `correlationId`, `source_trace_id` (when a
 `traceContext` was carried in).
 
 These key literals are pinned by dedicated tests in both languages —
-`backend/src/utils/__tests__/trace-context.test.ts` (`addAnnotation`/
-`addMetadata` call assertions) and
+`backend/src/utils/__tests__/trace-context.test.ts` and
+`backend/src/utils/__tests__/trace-context-facade.test.ts` (`addAnnotation`/
+`addMetadata` call assertions; the second one also runs the real SDK facade) and
 `arbiter/common/__tests__/test_tracing.py` (`put_annotation`/
 `put_metadata` call assertions) — so a silent rename fails CI rather than
 silently breaking the waterfall-viewer story.
