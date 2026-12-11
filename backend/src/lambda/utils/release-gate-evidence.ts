@@ -109,6 +109,7 @@ export type EvidenceResolutionFailureReason =
   | "CROSS_ORG_POINTER"
   | "MISSING_BASELINE_RELEASE"
   | "CROSS_ORG_BASELINE_RELEASE"
+  | "EVIDENCE_NOT_FRESH"
   | "UNREADABLE_RECORD"
   | "SDK_ERROR";
 
@@ -360,6 +361,7 @@ async function resolveBaselineComparisonInput(
   orgId: string,
   agentTargetId: string,
   environment: EnvironmentLiteral,
+  candidate: AgentRelease,
 ): Promise<EvalComparisonRunInput | null> {
   const currentPointer = await getEnvironmentReleasePointer(
     orgId,
@@ -408,6 +410,21 @@ async function resolveBaselineComparisonInput(
     raise(
       "UNREADABLE_RECORD",
       `Baseline release ${currentPointer.releaseId} is missing evalEvidence.evalRunId`,
+    );
+  }
+
+  // CIT-766: a run compared with itself always passes, so a candidate whose
+  // config differs from the baseline's may not pin the baseline's own run.
+  // Equal digests (a re-cut of unchanged content) stay allowed. Covers
+  // releases cut before the cut-time rule (release-resolver.ts) existed.
+  if (
+    baselineRelease.evalEvidence.evalRunId ===
+      candidate.evalEvidence.evalRunId &&
+    baselineRelease.agentConfig?.digest !== candidate.agentConfig?.digest
+  ) {
+    raise(
+      "EVIDENCE_NOT_FRESH",
+      `Release ${candidate.releaseId} pins the same eval run as the baseline release ${currentPointer.releaseId} but has a different agent config digest; the run does not evaluate this content. Start a new eval run and cut a new release`,
     );
   }
 
@@ -461,6 +478,7 @@ export async function resolveReleaseGateEvidence(
       callerOrgId,
       release.agentTargetId,
       environment,
+      release,
     );
 
     const inputs: ReleaseGateInputs = {

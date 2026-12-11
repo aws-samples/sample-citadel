@@ -781,3 +781,105 @@ describe("resolveReleaseGateEvidence — comparison verdict is produced by compa
     }
   });
 });
+
+describe("resolveReleaseGateEvidence — CIT-766 a candidate may not reuse the baseline's run for different content", () => {
+  /** The baseline release pins the SAME run as the candidate. */
+  function mockBaselinePinningCandidateRun(baselineDigest: string): void {
+    mockFullHappyPath();
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-agent-releases-test",
+        Key: { releaseId: "release-baseline" },
+      })
+      .resolves({
+        Item: baselineRelease({
+          agentConfig: {
+            sourceId: "rec-1",
+            content: "{}",
+            digest: baselineDigest,
+          },
+          evalEvidence: {
+            evalRunId: "run-candidate",
+            evalSuiteId: "suite-1",
+            evalSuiteVersion: 1,
+          },
+        }),
+      });
+  }
+
+  function resolve(release: AgentRelease) {
+    return resolveReleaseGateEvidence(
+      release,
+      ENVIRONMENT,
+      ORG,
+      DEFAULT_PROMOTION_POLICY,
+      "2026-01-01T02:00:00.000Z",
+    );
+  }
+
+  test("same run, different config digests: NON-PASS EVIDENCE_NOT_FRESH", async () => {
+    mockBaselinePinningCandidateRun("digest-old");
+    const result = await resolve(
+      candidateRelease({
+        agentConfig: { sourceId: "rec-1", content: "{}", digest: "digest-new" },
+      }),
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("EVIDENCE_NOT_FRESH");
+    }
+  });
+
+  test("same run, same config digest (a re-cut of unchanged content): resolves", async () => {
+    mockBaselinePinningCandidateRun("digest-same");
+    const result = await resolve(
+      candidateRelease({
+        agentConfig: {
+          sourceId: "rec-1",
+          content: "{}",
+          digest: "digest-same",
+        },
+      }),
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  test("different runs with different digests are unchanged: resolves", async () => {
+    mockFullHappyPath();
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-agent-releases-test",
+        Key: { releaseId: "release-baseline" },
+      })
+      .resolves({
+        Item: baselineRelease({
+          agentConfig: {
+            sourceId: "rec-1",
+            content: "{}",
+            digest: "digest-old",
+          },
+        }),
+      });
+    const result = await resolve(
+      candidateRelease({
+        agentConfig: { sourceId: "rec-1", content: "{}", digest: "digest-new" },
+      }),
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  test("with no baseline the check does not apply", async () => {
+    mockFullHappyPath();
+    ddbMock
+      .on(GetCommand, {
+        TableName: "citadel-environment-release-pointers-test",
+      })
+      .resolves({ Item: undefined });
+    const result = await resolve(
+      candidateRelease({
+        agentConfig: { sourceId: "rec-1", content: "{}", digest: "digest-new" },
+      }),
+    );
+    expect(result.ok).toBe(true);
+  });
+});

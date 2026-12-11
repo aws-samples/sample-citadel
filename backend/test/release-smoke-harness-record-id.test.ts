@@ -69,6 +69,9 @@ const mockGetResource = jest.fn(async (_type: string, id: string) => {
     recordId: rec.recordId,
     name: rec.name,
     status: rec.status,
+    // An operator approved the record before the harness seeds its run
+    // (CIT-766: the cut refuses a run that started before the last change).
+    updatedAt: new Date("2020-01-01T00:00:00.000Z"),
     customDescriptorContent: JSON.stringify({ orgId: rec.orgId }),
   };
 });

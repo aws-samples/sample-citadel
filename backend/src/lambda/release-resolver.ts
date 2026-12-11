@@ -452,6 +452,25 @@ export async function cutAgentRelease(
     );
   }
 
+  // CIT-766: the eval run is the release's evidence, so it must have started
+  // after the record's content last changed. A run that began earlier
+  // evaluated other content (or no content change was ever evaluated). Both
+  // times must be readable; a missing or unparsable one refuses (fail closed).
+  // The error names no id. Before the snapshot, putRelease and the suite
+  // freeze, so a refused cut leaves nothing behind.
+  const recordUpdatedMs =
+    record.updatedAt === undefined ? NaN : new Date(record.updatedAt).getTime();
+  const runStartedMs = Date.parse(evalRun.startedAt);
+  if (
+    Number.isNaN(recordUpdatedMs) ||
+    Number.isNaN(runStartedMs) ||
+    runStartedMs < recordUpdatedMs
+  ) {
+    throw new Error(
+      "ValidationError: eval run did not start after the agent record's last change; start a new eval run for the current content (use a new idempotencyKey or agentTargetVersion, because a repeat start returns the old run) and cut again",
+    );
+  }
+
   // ---- Assembly: snapshot the mutable constituents, pin the frozen ones ----
   const agentConfigContent = record.customDescriptorContent ?? "{}";
   const constituents: AgentReleaseConstituents = {

@@ -69,6 +69,20 @@ and project checks again on the release they make live, so a release cut
 before these rules existed cannot be promoted unless it satisfies them. See
 [AGENT_RECORDS.md](AGENT_RECORDS.md#release-cuts-and-promotion-cit-639-cit-662).
 
+The eval run named by `evalRunId` must have started at or after the registry
+record's last change (`updatedAt`, CIT-766). A run that started earlier
+evaluated older content, so the cut is refused with a message that names no id.
+A record with no `updatedAt`, or a run with no readable start time, is refused
+too. After an edit, start a new run with a new `idempotencyKey` or
+`agentTargetVersion`: a repeat of the same start returns the old run. The check
+runs before the release is stored and before the suite is frozen, so a refused
+cut writes nothing. At promotion, the gate also refuses (`EVIDENCE_NOT_FRESH`,
+shown in the finding's `reasons`) a candidate that pins the same eval run as the
+environment's current release while its agent config digest differs; a re-cut
+of unchanged content (equal digest) is not affected. That second check covers
+releases cut before the cut-time rule; it does not look at older releases that
+are not the current baseline.
+
 ## 4. Promotion ladder (G1 — adjacency)
 
 Promotion is **strictly adjacent**: DEV → STAGING → PROD, one hop at a
@@ -318,7 +332,7 @@ Full-release (stable-pointer) automated rollback remains deferred (D4).
 | Symptom | Likely cause / action |
 |---|---|
 | `PromotionLadderError` | Predecessor env's current pointer ≠ this release. Promote the lower env first, or confirm you are not trying to rollback a superseded release. |
-| `ReleaseGateError` | Quality gate FAIL (regression, threshold, stale evidence) **or** a prod<staging monotonicity inversion. Inspect the ledger finding's `reasons`. |
+| `ReleaseGateError` | Quality gate FAIL (regression, threshold, stale evidence, or `EVIDENCE_NOT_FRESH`: the candidate pins the baseline's own run for different content) **or** a prod<staging monotonicity inversion. Inspect the ledger finding's `reasons`. |
 | `ReleaseApprovalRequiredError` | Strict mode; supply `approval: { approved: true }`. |
 | `ConcurrentPromotionError` | Two promotions raced; the loser's transaction (pointer + history) was atomically rejected. Reload and retry. |
 | Dangling pointer / unexpected release live | Read `environmentReleasePointerHistory` (§8) to reconstruct the move sequence. |
