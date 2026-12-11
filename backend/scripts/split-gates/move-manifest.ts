@@ -2743,6 +2743,28 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // now resolves the registry reference via SSM parameters instead of
   // Fn::ImportValue.
   AgentCodeResolverFunction720FFFB6: [
+    // CIT-759: the code bucket grant narrows from agents/* to the
+    // record-scoped keys agents/*/* (a key directly under agents/ belongs to
+    // no record). Rail 6 compares a satellite statement with the frozen
+    // baseline by exact resource string, so the narrower resource is listed
+    // here instead of regenerating the baseline.
+    {
+      effect: "Allow",
+      actions: [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:ListBucket",
+        "s3:PutObject",
+      ],
+      resources: [
+        "arn:aws:s3:::citadel-code-dev-000000000000-us-west-2",
+        "arn:aws:s3:::citadel-code-dev-000000000000-us-west-2/agents/*/*",
+      ],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
+    },
     // CIT-657 PR 4: assertRowOrg (utils/row-org-access.ts) reads the role-gate
     // mode parameter owned by BackendStack to stage the platform-admin write
     // confinement. Read-only, scoped to that one parameter.

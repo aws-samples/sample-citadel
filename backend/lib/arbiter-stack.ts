@@ -1393,7 +1393,10 @@ export class ArbiterStack extends cdk.Stack {
     grantOrgEnforcementRead(workerAgentWrapperLambda);
     props.agentEventBus.grantPutEventsTo(workerAgentWrapperLambda);
     props.agentConfigTable.grantReadData(workerAgentWrapperLambda);
-    props.codeBucket.grantRead(workerAgentWrapperLambda);
+    // Record-scoped agent code only: the worker loads agents/<recordId>/<file>
+    // from the key its record names, never a key directly under agents/
+    // (CIT-759).
+    props.codeBucket.grantRead(workerAgentWrapperLambda, "agents/*/*");
     credentialVenderLambda.grantInvoke(workerAgentWrapperLambda);
     // Smoke echo fixture (board task 10c3bf48 Slice 2 follow-up): the
     // seeded tool declares credentialMode: 'none', so the worker invokes
