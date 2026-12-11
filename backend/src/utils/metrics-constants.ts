@@ -193,3 +193,12 @@ export const DIMENSION_SITE = "Site";
 // over a soak window means strict refuses nothing that is in use.
 export const METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK =
   "PlatformAdminWriteWouldBlock";
+
+// ── Governance-ledger write failures (CIT-698) ───────────────────────────
+// Emitted by utils/governance-ledger-writer.ts (Count) on every
+// LedgerWriteError, under the dimension sets [Scope] and []. The
+// citadel-ledger-write-error alarm in lib/telemetry-stack.ts reads the
+// dimension-less set. Import these at both the emission and the alarm site.
+export const METRIC_NAMESPACE_GOVERNANCE = "Citadel/Governance";
+export const METRIC_LEDGER_WRITE_ERROR = "LedgerWriteError";
+export const DIMENSION_SCOPE = "Scope";

@@ -39,7 +39,11 @@ import {
   assertCallerMayAdministerOrg,
   extractUserIdFromEvent,
 } from "../utils/auth";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  commitWithAuditRow,
+  type AuditRowInput,
+  type MutationItem,
+} from "../utils/governance-ledger-writer";
 import { assertLiveAuthority } from "../utils/live-authz";
 import {
   issueOrgExternalId,
@@ -1034,6 +1038,55 @@ async function updateTagPolicy(
 const ENFORCEMENT_MODES = ["permissive", "shadow", "strict"] as const;
 
 /**
+ * Reads an ORGANISATION row with a consistent read. A missing row, or a
+ * reservation, tombstone or policy row that shares the table
+ * (`itemType` set), is "organization does not exist". Used by the two
+ * mutations below, which commit the change and its ledger row in one
+ * transaction and so cannot take the old row from an UpdateItem response.
+ */
+async function readOrganizationRow(
+  orgId: string,
+): Promise<Record<string, unknown>> {
+  const result = await docClient.send(
+    new GetCommand({
+      TableName: ORGANIZATIONS_TABLE,
+      Key: { orgId },
+      ConsistentRead: true,
+    }),
+  );
+  const item = result.Item as Record<string, unknown> | undefined;
+  if (!item || item.itemType !== undefined) {
+    throw new Error(`ValidationError: organization ${orgId} does not exist`);
+  }
+  return item;
+}
+
+/**
+ * Commits an organisation-row update and its ledger row in one transaction
+ * (CIT-698). The update's condition names the value that was read, so a row
+ * that changed since is a Conflict, never a ledger row that reports a stale
+ * "before". A LedgerWriteError means nothing was committed.
+ */
+async function commitOrganizationChange(
+  audit: AuditRowInput,
+  mutation: MutationItem,
+): Promise<void> {
+  try {
+    await commitWithAuditRow(audit, mutation);
+  } catch (error: unknown) {
+    if (
+      error instanceof Error &&
+      error.name === "ConditionalCheckFailedException"
+    ) {
+      throw new Error(
+        "Conflict: organization was modified concurrently. Please retry.",
+      );
+    }
+    throw error;
+  }
+}
+
+/**
  * Set or clear the organisation's enforcement-mode override. Admin-only (the
  * gate runs in the dispatch case). The override is read through
  * governance-flag.ts, which only ever TIGHTENS the deployment mode, so a
@@ -1048,16 +1101,17 @@ const ENFORCEMENT_MODES = ["permissive", "shadow", "strict"] as const;
  * (`attribute_not_exists(itemType)` excludes reservation, tombstone and
  * policy rows that share the table).
  *
- * The update returns the row as it was BEFORE the write (ALL_OLD), which gives
- * the exact `before` mode in one round trip. The response is rebuilt from the
- * old row plus the values just written.
+ * The row is read first (consistent read) to give the exact `before` mode and
+ * the organisation name; the update is conditioned on that mode, so a change
+ * made in between is a Conflict. The response is rebuilt from the row read
+ * plus the values just written.
  *
- * Audit: one governance-ledger row (scope 'org-enforcement-mode') is written
- * after the update, keyed by the organisation NAME (the tenancy key the ledger
- * visibility check compares). FAIL-CLOSED like the other ledger writers: a
- * LedgerWriteError fails the mutation. The change is already applied by then,
- * so the `enforcement_mode_set` log line (before, after, cutoff, actor) is
- * emitted first and a retry of the same call is idempotent.
+ * Audit: one governance-ledger row (scope 'org-enforcement-mode'), keyed by
+ * the organisation NAME (the tenancy key the ledger visibility check
+ * compares), is committed in the SAME TransactWriteItems call as the update
+ * (CIT-698). FAIL-CLOSED: a LedgerWriteError fails the mutation and the row is
+ * left as it was. The `enforcement_mode_set` log line (before, after, cutoff,
+ * actor) is written after the commit.
  */
 async function setOrganizationEnforcementMode(
   orgId: unknown,
@@ -1089,33 +1143,15 @@ async function setOrganizationEnforcementMode(
     values[":now"] = now;
   }
 
-  let oldAttrs: Record<string, unknown> | undefined;
-  try {
-    const result = await docClient.send(
-      new UpdateCommand({
-        TableName: ORGANIZATIONS_TABLE,
-        Key: { orgId },
-        UpdateExpression: updateExpression,
-        ConditionExpression:
-          "attribute_exists(orgId) AND attribute_not_exists(itemType)",
-        ...(Object.keys(values).length > 0
-          ? { ExpressionAttributeValues: values }
-          : {}),
-        ReturnValues: "ALL_OLD",
-      }),
-    );
-    oldAttrs = result.Attributes;
-  } catch (error: unknown) {
-    if (
-      error instanceof Error &&
-      error.name === "ConditionalCheckFailedException"
-    ) {
-      throw new Error(`ValidationError: organization ${orgId} does not exist`);
-    }
-    throw error;
-  }
+  // The organisation row as it stands: the ledger row needs the organisation
+  // NAME and the mode it is leaving. A TransactWriteItems call returns no old
+  // item, so the row is read with a consistent read and the update below is
+  // conditioned on the mode that was read.
+  const oldAttrs = await readOrganizationRow(orgId);
+  const prevMode = oldAttrs.enforcementMode as string | undefined;
+  if (prevMode !== undefined) values[":prevMode"] = prevMode;
 
-  const before = (oldAttrs?.enforcementMode as string | undefined) ?? null;
+  const before = prevMode ?? null;
   const after = clearing ? null : (mode as string);
   // The cutoff is only ever stamped on first entry to shadow/strict
   // (if_not_exists), so an existing value always wins over `now`.
@@ -1124,6 +1160,40 @@ async function setOrganizationEnforcementMode(
   const effectiveAt =
     oldCutoff ?? (after === "shadow" || after === "strict" ? now : null);
   const orgName = oldAttrs?.name as string;
+
+  // The change and its ledger row (scope 'org-enforcement-mode', keyed by the
+  // organisation NAME, the tenancy key the ledger visibility check compares)
+  // commit in ONE transaction (CIT-698): a LedgerWriteError fails the mutation
+  // and the row is left as it was. A retry of the same call is idempotent.
+  await commitOrganizationChange(
+    {
+      scope: "org-enforcement-mode",
+      decision: "permit",
+      requestingAgent: "org-enforcement-mode",
+      targetAgent: orgName,
+      reason:
+        `org ${orgName} enforcement mode ${before ?? "none"} -> ` +
+        `${after ?? "none"}; cutoff ${effectiveAt ?? "none"}; set by ${actor}`,
+      orgId: orgName,
+      decidedBy: actor,
+      workflowId: `AUDIT#org-enforcement-mode#${orgId}`,
+    },
+    {
+      Update: {
+        TableName: ORGANIZATIONS_TABLE,
+        Key: { orgId },
+        UpdateExpression: updateExpression,
+        ConditionExpression:
+          "attribute_exists(orgId) AND attribute_not_exists(itemType) AND " +
+          (prevMode === undefined
+            ? "attribute_not_exists(enforcementMode)"
+            : "enforcementMode = :prevMode"),
+        ...(Object.keys(values).length > 0
+          ? { ExpressionAttributeValues: values }
+          : {}),
+      },
+    },
+  );
 
   console.info(
     JSON.stringify({
@@ -1136,21 +1206,6 @@ async function setOrganizationEnforcementMode(
       actor,
     }),
   );
-
-  // orgId is the organisation NAME, not the row's UUID: the ledger's
-  // visibility check compares the caller's org name.
-  await writeAuditRow({
-    scope: "org-enforcement-mode",
-    decision: "permit",
-    requestingAgent: "org-enforcement-mode",
-    targetAgent: orgName,
-    reason:
-      `org ${orgName} enforcement mode ${before ?? "none"} -> ` +
-      `${after ?? "none"}; cutoff ${effectiveAt ?? "none"}; set by ${actor}`,
-    orgId: orgName,
-    decidedBy: actor,
-    workflowId: `AUDIT#org-enforcement-mode#${orgId}`,
-  });
 
   return {
     orgId,
@@ -1198,10 +1253,10 @@ async function setOrganizationTrustedAccounts(): Promise<never> {
  * ORGANISATION row, as setOrganizationEnforcementMode is.
  *
  * Audit: one governance-ledger row (scope 'org-trusted-accounts', the scope of
- * the mutation this replaces), keyed by the organisation NAME, written after
- * the update. FAIL-CLOSED like the other ledger writers: a LedgerWriteError
- * fails the mutation after the change has been applied and logged, so a retry
- * of the same call is idempotent.
+ * the mutation this replaces), keyed by the organisation NAME, committed in the
+ * SAME TransactWriteItems call as the update (CIT-698). FAIL-CLOSED: a
+ * LedgerWriteError fails the mutation and the allowlist is left as it was. The
+ * row is read first and the update is conditioned on the list that was read.
  */
 async function setOrganizationTrustedRoleArns(
   orgId: unknown,
@@ -1228,10 +1283,41 @@ async function setOrganizationTrustedRoleArns(
     );
   }
 
-  let oldAttrs: Record<string, unknown> | undefined;
-  try {
-    const result = await docClient.send(
-      new UpdateCommand({
+  // Read the row for the organisation NAME and the list it replaces (a
+  // transaction returns no old item); the update below is conditioned on the
+  // list that was read, so the ledger row's "before" is what was replaced.
+  const oldAttrs = await readOrganizationRow(orgId);
+  const prevList = oldAttrs[TRUSTED_ROLE_ARNS_ATTRIBUTE];
+  const before = normalizeRoleArns(prevList);
+  const orgName = oldAttrs?.name as string;
+
+  const trustedValues: Record<string, unknown> | undefined =
+    arns.length > 0 || prevList !== undefined
+      ? {
+          ...(arns.length > 0 ? { ":ids": arns } : {}),
+          ...(prevList === undefined ? {} : { ":prevValue": prevList }),
+        }
+      : undefined;
+
+  // The change and its ledger row (scope 'org-trusted-accounts', keyed by the
+  // organisation NAME) commit in ONE transaction (CIT-698): a LedgerWriteError
+  // fails the mutation and the allowlist is left as it was.
+  await commitOrganizationChange(
+    {
+      scope: "org-trusted-accounts",
+      decision: "permit",
+      requestingAgent: "org-trusted-accounts",
+      targetAgent: orgName,
+      reason:
+        `org ${orgName} trusted cross-account role ARNs ` +
+        `${before.length > 0 ? before.join(",") : "none"} -> ` +
+        `${arns.length > 0 ? arns.join(",") : "none"}; set by ${actor}`,
+      orgId: orgName,
+      decidedBy: actor,
+      workflowId: `AUDIT#org-trusted-accounts#${orgId}`,
+    },
+    {
+      Update: {
         TableName: ORGANIZATIONS_TABLE,
         Key: { orgId },
         UpdateExpression:
@@ -1239,26 +1325,17 @@ async function setOrganizationTrustedRoleArns(
             ? `REMOVE ${TRUSTED_ROLE_ARNS_ATTRIBUTE}`
             : `SET ${TRUSTED_ROLE_ARNS_ATTRIBUTE} = :ids`,
         ConditionExpression:
-          "attribute_exists(orgId) AND attribute_not_exists(itemType)",
-        ...(arns.length > 0
-          ? { ExpressionAttributeValues: { ":ids": arns } }
-          : {}),
-        ReturnValues: "ALL_OLD",
-      }),
-    );
-    oldAttrs = result.Attributes;
-  } catch (error: unknown) {
-    if (
-      error instanceof Error &&
-      error.name === "ConditionalCheckFailedException"
-    ) {
-      throw new Error(`ValidationError: organization ${orgId} does not exist`);
-    }
-    throw error;
-  }
-
-  const before = normalizeRoleArns(oldAttrs?.[TRUSTED_ROLE_ARNS_ATTRIBUTE]);
-  const orgName = oldAttrs?.name as string;
+          "attribute_exists(orgId) AND attribute_not_exists(itemType) AND " +
+          (prevList === undefined
+            ? `attribute_not_exists(${TRUSTED_ROLE_ARNS_ATTRIBUTE})`
+            : `${TRUSTED_ROLE_ARNS_ATTRIBUTE} = :prevValue`),
+        // DynamoDB refuses an empty ExpressionAttributeValues map.
+        ...(trustedValues === undefined
+          ? {}
+          : { ExpressionAttributeValues: trustedValues }),
+      },
+    },
+  );
 
   console.info(
     JSON.stringify({
@@ -1269,22 +1346,6 @@ async function setOrganizationTrustedRoleArns(
       actor,
     }),
   );
-
-  // orgId is the organisation NAME, not the row's UUID: the ledger's
-  // visibility check compares the caller's org name.
-  await writeAuditRow({
-    scope: "org-trusted-accounts",
-    decision: "permit",
-    requestingAgent: "org-trusted-accounts",
-    targetAgent: orgName,
-    reason:
-      `org ${orgName} trusted cross-account role ARNs ` +
-      `${before.length > 0 ? before.join(",") : "none"} -> ` +
-      `${arns.length > 0 ? arns.join(",") : "none"}; set by ${actor}`,
-    orgId: orgName,
-    decidedBy: actor,
-    workflowId: `AUDIT#org-trusted-accounts#${orgId}`,
-  });
 
   return {
     orgId,

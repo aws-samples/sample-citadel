@@ -37,7 +37,11 @@ import {
 import { ALL_ORGS as ALL_ORGS_ORG_ID } from "../utils/org-constants";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  beginPendingAudit,
+  completePendingAudit,
+  type PendingAudit,
+} from "../utils/pending-audit";
 import {
   CloudWatchClient,
   PutMetricDataCommand,
@@ -1413,6 +1417,26 @@ export async function updateToolConfigRegistry(
       event!.identity as Parameters<typeof getUserId>[0],
     );
 
+    // Governance-ledger audit row (scope 'registry-approval', CIT-698). The
+    // registry transition below is not a DynamoDB write, so it cannot share a
+    // transaction with the ledger row: a PENDING row is written BEFORE it
+    // (decideRecord's beforeApply hook, after the transition has been
+    // validated) and a completed row after it (utils/pending-audit.ts).
+    // FAIL-CLOSED: when the pending row cannot be written (LedgerWriteError)
+    // the transition is not attempted. The tenant is the tool record's own org
+    // (never client input); a blank org is refused by the writer before any
+    // write.
+    const decisionAudit = {
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.toolId,
+      orgId: preservedOrgId ?? "",
+      decidedBy,
+      workflowId: `AUDIT#registry-approval#tool#${input.toolId}`,
+    } as const;
+    let pendingAudit: PendingAudit | undefined;
+
     // Shared status-only helper — lifecycle validation, rejection-reason
     // check, and updateResourceStatus are all handled inside.
     const result = await decideRecord(registryService, {
@@ -1422,6 +1446,14 @@ export async function updateToolConfigRegistry(
       reason: input.statusReason,
       decidedBy,
       expectedStatus: currentStatus,
+      beforeApply: async () => {
+        pendingAudit = await beginPendingAudit({
+          ...decisionAudit,
+          reason:
+            `Tool ${input.toolId} ${input.status} by ${decidedBy}` +
+            (input.statusReason ? `: ${input.statusReason}` : ""),
+        });
+      },
     });
 
     // Persist decision metadata to DynamoDB (approval-cache pattern). This
@@ -1452,22 +1484,16 @@ export async function updateToolConfigRegistry(
       statusReason: result.statusReason || undefined,
     });
 
-    // Governance-ledger audit row (scope 'registry-approval'). Written after
-    // the registry transition and the decision metadata/projection above,
-    // before the response. FAIL-CLOSED: a LedgerWriteError fails the
-    // mutation. The tenant is the tool record's own org (never client
-    // input); a blank org is refused by the writer.
-    await writeAuditRow({
-      scope: "registry-approval",
-      decision: input.status === "APPROVED" ? "permit" : "deny",
-      requestingAgent: "registry-approval",
-      targetAgent: input.toolId,
+    // The completed ledger row, after the registry transition and the decision
+    // metadata/projection above. It never throws: the transition has been
+    // applied and the pending row written before it already names it, so a
+    // failed write is logged, counted (LedgerWriteError metric) and the
+    // decision stands.
+    await completePendingAudit(pendingAudit!, {
+      ...decisionAudit,
       reason:
         `Tool ${input.toolId} ${input.status} by ${decidedBy}` +
         (result.statusReason ? `: ${result.statusReason}` : ""),
-      orgId: preservedOrgId ?? "",
-      decidedBy,
-      workflowId: `AUDIT#registry-approval#tool#${input.toolId}`,
     });
 
     // Re-fetch for consistent return

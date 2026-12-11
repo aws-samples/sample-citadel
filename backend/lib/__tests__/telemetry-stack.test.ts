@@ -1139,8 +1139,10 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // (PlatformAdminCrossOrgWriteAlarm, CIT-657) pages on a platform admin's
     // write on another organisation's data, and the 15th
     // (ReleaseDispatchWouldBlockAlarm, CIT-734) pages when the release gate,
-    // in shadow, dispatched an agent that strict would have refused.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 15);
+    // in shadow, dispatched an agent that strict would have refused, and the
+    // 16th (LedgerWriteErrorAlarm, CIT-698) pages on a failed governance-
+    // ledger write.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 16);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1622,8 +1624,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm
     // + 1 live-membership-mode alarm + 1 deploy smoke failed alarm
     // + 1 platform-admin cross-organisation write alarm
-    // + 1 release-dispatch-would-block alarm.
-    expect(Object.keys(alarms)).toHaveLength(15);
+    // + 1 release-dispatch-would-block alarm
+    // + 1 ledger-write-error alarm.
+    expect(Object.keys(alarms)).toHaveLength(16);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1634,7 +1637,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9, live-membership-mode-unresolved and release-dispatch-would-block are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9, live-membership-mode-unresolved, release-dispatch-would-block and ledger-write-error are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1659,6 +1662,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     expect(byName["citadel-release-dispatch-would-block-test"]).toBe(
       "notBreaching",
     );
+    expect(byName["citadel-ledger-write-error-test"]).toBe("notBreaching");
   });
 
   test("metric strings for A1/A2 equal the imported pinned constants (pinned-contract guard)", () => {

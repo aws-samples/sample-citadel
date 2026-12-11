@@ -2714,6 +2714,13 @@ export interface DecideRecordInput {
   expectedStatus: string;
   /** Optional audit-trail discriminator so the decision row distinguishes agent/app/tool. */
   citadelKind?: CitadelKind;
+  /**
+   * Called after the transition and the rejection reason have been validated
+   * and BEFORE the registry write. The caller writes its pending ledger row
+   * here (CIT-698), so a decision the registry would refuse leaves no pending
+   * row. If it throws, nothing has been written and the error propagates.
+   */
+  beforeApply?: () => Promise<void>;
 }
 
 /**
@@ -2737,6 +2744,8 @@ export interface DecideRecordResult {
  * agent-config-resolver) to approve or reject a record. It:
  *   1. Validates the transition via REGISTRY_TRANSITIONS.
  *   2. Requires a non-empty reason when rejecting.
+ *   2b. Awaits the caller's optional `beforeApply` hook (the pending ledger
+ *      row), so a failure there stops the decision before any write.
  *   3. Calls `updateResourceStatus` — never `updateResource` — so the
  *      registry does not demote the record back to DRAFT (the root cause of
  *      the approval-status-first defect).
@@ -2768,6 +2777,8 @@ export async function decideRecord(
       "ValidationError: statusReason is required to reject a record",
     );
   }
+
+  await input.beforeApply?.();
 
   const decidedAt = new Date().toISOString();
   const statusReason = (input.reason ?? "").trim();

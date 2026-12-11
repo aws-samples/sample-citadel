@@ -42,6 +42,15 @@ jest.mock("../../utils/appsync", () => ({
 jest.mock("../../utils/governance-ledger-writer", () => ({
   ...jest.requireActual("../../utils/governance-ledger-writer"),
   writeAuditRow: jest.fn().mockResolvedValue("finding-1"),
+  // publishWorkflow commits its row with the status write (CIT-698); see the
+  // stub's header for what it stands in for.
+  commitWithAuditRow: (input: unknown, mutation: never) =>
+    jest
+      .requireActual("./fixtures/commit-with-audit-row-stub")
+      .commitViaSeparateCalls(() => Promise.resolve("finding-1"))(
+      input,
+      mutation,
+    ),
 }));
 
 import { handler } from "../workflow-resolver";
