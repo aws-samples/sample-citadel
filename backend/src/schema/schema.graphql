@@ -40,7 +40,7 @@ type Query {
   listApps(orgId: String!): AppConnection
   listAppWorkflows(appId: ID!): [Workflow!]
   getExecution(executionId: ID!): Execution
-  listExecutions(workflowId: ID!): ExecutionConnection
+  listExecutions(workflowId: ID!, limit: Int, nextToken: String): ExecutionConnection
   # CIT-030: Paginated list of executions with status awaiting_approval,
   # scoped to the caller's org (admin sees all orgs).
   listAwaitingApprovals(limit: Int, nextToken: String): ExecutionConnection!

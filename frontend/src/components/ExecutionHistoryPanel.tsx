@@ -80,6 +80,9 @@ function parseNodeResults(raw?: string): Record<string, NodeResult> {
   }
 }
 
+/** Executions requested per page; Load More fetches the next page with the returned token. */
+const PAGE_SIZE = 20;
+
 export function ExecutionHistoryPanel({ workflowId, isOpen, onClose }: ExecutionHistoryPanelProps) {
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [nextToken, setNextToken] = useState<string | null>(null);
@@ -87,10 +90,14 @@ export function ExecutionHistoryPanel({ workflowId, isOpen, onClose }: Execution
   const [expandedExec, setExpandedExec] = useState<string | null>(null);
   const [expandedNode, setExpandedNode] = useState<string | null>(null);
 
-  const fetchExecutions = useCallback(async (append = false) => {
+  const fetchExecutions = useCallback(async (token?: string) => {
+    const append = !!token;
     setLoading(true);
     try {
-      const result = await executionApiService.listExecutions(workflowId);
+      const result = await executionApiService.listExecutions(workflowId, {
+        limit: PAGE_SIZE,
+        ...(token ? { nextToken: token } : {}),
+      });
       const items: Execution[] = result.items ?? [];
       // Sort by startedAt descending
       items.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
@@ -112,7 +119,9 @@ export function ExecutionHistoryPanel({ workflowId, isOpen, onClose }: Execution
   }, [isOpen, fetchExecutions]);
 
   const handleLoadMore = async () => {
-    await fetchExecutions(true);
+    if (nextToken) {
+      await fetchExecutions(nextToken);
+    }
   };
 
   if (!isOpen) return null;
