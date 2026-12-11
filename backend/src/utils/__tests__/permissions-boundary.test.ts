@@ -155,7 +155,7 @@ describe.each(BOUNDARY_FAMILIES)("%s boundary document", (family) => {
 describe("agent boundary", () => {
   const doc = docOf("agent");
 
-  test("allows model invocation and assuming only this account's ds and int roles", () => {
+  test("allows model invocation and assuming only this account's ds roles", () => {
     const actions = allows(doc).flatMap((s) => s.Action);
     expect(actions.sort()).toEqual(
       [
@@ -167,17 +167,25 @@ describe("agent boundary", () => {
     const assume = allows(doc).find((s) => s.Action.includes("sts:AssumeRole"));
     expect(assume?.Resource).toEqual([
       `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`,
-      `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.integration}*`,
     ]);
   });
 
-  test("denies sts for every resource except those two role families", () => {
+  test("denies sts for every resource except the datastore role family", () => {
     const deny = denies(doc).find((s) => s.Sid.startsWith("DenyAssume"));
     expect(deny?.Action).toEqual(["sts:*"]);
     expect(deny?.NotResource).toEqual([
       `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
-      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
     ]);
+  });
+
+  test("an agent role cannot assume a citadel-int role (CIT-678)", () => {
+    expect(
+      boundaryPermits(
+        doc,
+        "sts:AssumeRole",
+        `arn:aws:iam::${ACCOUNT}:role/citadel-int-i1`,
+      ),
+    ).toBe(false);
   });
 
   test("an agent role cannot assume an agent role or another account's role", () => {

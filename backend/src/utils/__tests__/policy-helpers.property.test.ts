@@ -1,17 +1,15 @@
-// Feature: tool-integration-binding, Property 4: Agent Policies Include All Binding Scoped Roles
+// Feature: tool-integration-binding, Property 4: Agent Policies Include Only Datastore Scoped Roles
 import * as fc from "fast-check";
 import { computeAgentPolicies, AgentPermissions } from "../policy-helpers";
 import { PolicyManager } from "../policy-manager";
 
 /**
- * Property 4: Agent Policies Include All Binding Scoped Roles
+ * Property 4: Agent Policies Include Only Datastore Scoped Roles
  *
  * For any AgentPermissions object containing `integrations` and `dataStores` arrays,
- * `computeAgentPolicies` should produce policy statements that include `sts:AssumeRole`
- * for every `citadel-int-{integrationId}` and `citadel-ds-{dataStoreId}` role,
- * with no missing or extra role ARNs.
- *
- * Validates: Requirements 2.2, 2.3, 2.4
+ * `computeAgentPolicies` should produce `sts:AssumeRole` statements for every
+ * `citadel-ds-{dataStoreId}` role and for no other role. Nothing mints a
+ * `citadel-int-{integrationId}` role, so no grant names one (CIT-678).
  */
 
 describe("Policy Helpers - Property-Based Tests", () => {
@@ -21,94 +19,61 @@ describe("Policy Helpers - Property-Based Tests", () => {
   // Generator for non-empty alphanumeric IDs (realistic resource IDs)
   const resourceIdArb = fc.stringMatching(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,19}$/);
 
-  describe("Property 4: Agent Policies Include All Binding Scoped Roles", () => {
-    test("produces sts:AssumeRole for every integration and dataStore ID with no missing or extra ARNs", () => {
+  function assumeRoleArnsOf(permissions: AgentPermissions): string[] {
+    const arns: string[] = [];
+    for (const policy of computeAgentPolicies(
+      "test-agent",
+      permissions,
+      accountId,
+      region,
+    )) {
+      if (policy.actions.includes("sts:AssumeRole")) {
+        arns.push(...policy.resources);
+      }
+    }
+    return arns;
+  }
+
+  describe("Property 4: Agent Policies Include Only Datastore Scoped Roles", () => {
+    test("produces sts:AssumeRole for every dataStore ID and for no integration ID", () => {
       fc.assert(
         fc.property(
           fc.array(resourceIdArb, { minLength: 0, maxLength: 10 }),
           fc.array(resourceIdArb, { minLength: 0, maxLength: 10 }),
           (integrationIds, dataStoreIds) => {
-            const permissions: AgentPermissions = {
+            const assumeRoleArns = assumeRoleArnsOf({
               integrations: integrationIds,
               dataStores: dataStoreIds,
-            };
+            });
 
-            const policies = computeAgentPolicies(
-              "test-agent",
-              permissions,
-              accountId,
-              region,
-            );
-
-            // Collect all sts:AssumeRole resource ARNs from the output
-            const assumeRoleArns: string[] = [];
-            for (const policy of policies) {
-              if (policy.actions.includes("sts:AssumeRole")) {
-                assumeRoleArns.push(...policy.resources);
-              }
-            }
-
-            // Build expected ARNs for integrations
-            const expectedIntegrationArns = integrationIds.map(
-              (id) =>
-                `arn:aws:iam::${accountId}:role/${PolicyManager.getRoleName(id, "integration")}`,
-            );
-
-            // Build expected ARNs for data stores
             const expectedDataStoreArns = dataStoreIds.map(
               (id) =>
                 `arn:aws:iam::${accountId}:role/${PolicyManager.getRoleName(id, "datastore")}`,
             );
 
-            const allExpectedArns = [
-              ...expectedIntegrationArns,
-              ...expectedDataStoreArns,
-            ];
-
-            // Every expected ARN must be present (no missing)
-            for (const expectedArn of allExpectedArns) {
-              expect(assumeRoleArns).toContain(expectedArn);
+            expect(assumeRoleArns.sort()).toEqual(expectedDataStoreArns.sort());
+            for (const arn of assumeRoleArns) {
+              expect(arn).not.toContain("citadel-int-");
             }
-
-            // No extra ARNs beyond what's expected (no extra)
-            expect(assumeRoleArns.sort()).toEqual(allExpectedArns.sort());
           },
         ),
         { numRuns: 100 },
       );
     });
 
-    test("produces sts:AssumeRole for integrations only when dataStores is empty", () => {
+    test("produces no sts:AssumeRole statement for integrations only when dataStores is empty", () => {
       fc.assert(
         fc.property(
           fc.array(resourceIdArb, { minLength: 1, maxLength: 10 }),
           (integrationIds) => {
-            const permissions: AgentPermissions = {
-              integrations: integrationIds,
-              dataStores: [],
-            };
-
             const policies = computeAgentPolicies(
               "test-agent",
-              permissions,
+              { integrations: integrationIds, dataStores: [] },
               accountId,
               region,
             );
 
-            const assumeRoleArns: string[] = [];
-            for (const policy of policies) {
-              if (policy.actions.includes("sts:AssumeRole")) {
-                assumeRoleArns.push(...policy.resources);
-              }
-            }
-
-            // All ARNs should be integration roles only
-            for (const arn of assumeRoleArns) {
-              expect(arn).toContain("citadel-int-");
-            }
-
-            // Count must match
-            expect(assumeRoleArns).toHaveLength(integrationIds.length);
+            expect(policies).toEqual([]);
           },
         ),
         { numRuns: 100 },
@@ -120,31 +85,14 @@ describe("Policy Helpers - Property-Based Tests", () => {
         fc.property(
           fc.array(resourceIdArb, { minLength: 1, maxLength: 10 }),
           (dataStoreIds) => {
-            const permissions: AgentPermissions = {
+            const assumeRoleArns = assumeRoleArnsOf({
               integrations: [],
               dataStores: dataStoreIds,
-            };
+            });
 
-            const policies = computeAgentPolicies(
-              "test-agent",
-              permissions,
-              accountId,
-              region,
-            );
-
-            const assumeRoleArns: string[] = [];
-            for (const policy of policies) {
-              if (policy.actions.includes("sts:AssumeRole")) {
-                assumeRoleArns.push(...policy.resources);
-              }
-            }
-
-            // All ARNs should be datastore roles only
             for (const arn of assumeRoleArns) {
               expect(arn).toContain("citadel-ds-");
             }
-
-            // Count must match
             expect(assumeRoleArns).toHaveLength(dataStoreIds.length);
           },
         ),
@@ -152,47 +100,23 @@ describe("Policy Helpers - Property-Based Tests", () => {
       );
     });
 
-    test("combines both integration and dataStore roles in a single policy set", () => {
+    test("combining integrations with dataStores adds no integration role to the policy set", () => {
       fc.assert(
         fc.property(
           fc.array(resourceIdArb, { minLength: 1, maxLength: 5 }),
           fc.array(resourceIdArb, { minLength: 1, maxLength: 5 }),
           (integrationIds, dataStoreIds) => {
-            const permissions: AgentPermissions = {
+            const assumeRoleArns = assumeRoleArnsOf({
               integrations: integrationIds,
               dataStores: dataStoreIds,
-            };
+            });
 
-            const policies = computeAgentPolicies(
-              "test-agent",
-              permissions,
-              accountId,
-              region,
-            );
-
-            // Collect all sts:AssumeRole resource ARNs
-            const assumeRoleArns: string[] = [];
-            for (const policy of policies) {
-              if (policy.actions.includes("sts:AssumeRole")) {
-                assumeRoleArns.push(...policy.resources);
-              }
-            }
-
-            // Must have both integration and datastore ARNs
-            const integrationArns = assumeRoleArns.filter((arn) =>
-              arn.includes("citadel-int-"),
-            );
-            const dataStoreArns = assumeRoleArns.filter((arn) =>
-              arn.includes("citadel-ds-"),
-            );
-
-            expect(integrationArns).toHaveLength(integrationIds.length);
-            expect(dataStoreArns).toHaveLength(dataStoreIds.length);
-
-            // Total must be the sum
-            expect(assumeRoleArns).toHaveLength(
-              integrationIds.length + dataStoreIds.length,
-            );
+            expect(
+              assumeRoleArns.filter((arn) => arn.includes("citadel-int-")),
+            ).toHaveLength(0);
+            expect(
+              assumeRoleArns.filter((arn) => arn.includes("citadel-ds-")),
+            ).toHaveLength(dataStoreIds.length);
           },
         ),
         { numRuns: 100 },

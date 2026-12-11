@@ -312,3 +312,37 @@ class TestProcessToolRun:
         assert result["status"] == "success"
         assert isinstance(result["durationMs"], int)
         assert "error" not in result or result.get("error") is None
+
+
+class TestVendScopedCredentialsIntegrationOnly:
+    """CIT-678: no citadel-int-* role exists, so a tool with integration
+    bindings and no datastore binding has nothing to vend. It fails closed
+    before any vender call, with a reason that names the cause."""
+
+    def test_integration_only_tool_is_refused_without_calling_the_vender(self):
+        cfg = {
+            "toolId": "echo-tool",
+            "integrationBindings": [{"integrationId": "int-1", "integrationType": "http"}],
+        }
+        fake_index = MagicMock()
+        with patch.dict(sys.modules, {"index": fake_index}):
+            with pytest.raises(trh.CredentialVendError) as excinfo:
+                trh._vend_scoped_credentials(cfg, "org-a")
+        message = str(excinfo.value)
+        assert "integration" in message
+        assert "citadel-int" in message
+        assert "credentialMode" in message
+        fake_index.get_scoped_credentials.assert_not_called()
+
+    def test_tool_with_a_datastore_binding_still_vends(self):
+        cfg = {
+            "toolId": "echo-tool",
+            "integrationBindings": [{"integrationId": "int-1", "integrationType": "http"}],
+            "dataStoreBindings": [{"dataStoreId": "ds-1"}],
+        }
+        fake_index = MagicMock()
+        fake_index.get_scoped_credentials.return_value = {"accessKeyId": "a"}
+        with patch.dict(sys.modules, {"index": fake_index}):
+            creds = trh._vend_scoped_credentials(cfg, "org-a")
+        assert creds == {"accessKeyId": "a"}
+        fake_index.get_scoped_credentials.assert_called_once()

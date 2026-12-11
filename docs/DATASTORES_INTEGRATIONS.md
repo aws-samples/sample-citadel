@@ -283,7 +283,7 @@ The direction field lives on bindings, not on DataStore or Integration items. Th
 
 ### Scoped IAM Roles
 
-Each integration gets a dedicated IAM role: `citadel-int-{integrationId}`. When an agent runs a tool with integration bindings, the Worker_Wrapper aggregates all binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials.
+Each data store gets a dedicated IAM role: `citadel-ds-{dataStoreId}`. Integrations get no scoped role: nothing mints a `citadel-int-{integrationId}` role, and no agent role may assume one (CIT-678). When an agent runs a tool with data store bindings, the Worker_Wrapper aggregates the binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials. A tool with integration bindings and no data store binding gets no scoped credentials: the governed tool run refuses it with `CREDENTIAL_VEND_FAILED`, and the Credential Vender refuses an integration-only request. Set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets it today, so an operator edits the tool record.
 
 ### S3 Bucket Names and Ownership (CREATE_NEW)
 
@@ -476,7 +476,7 @@ It denies `sts:AssumeRole` on the matching roles to any caller outside the custo
 | Tool Run Resolver | `backend/src/lambda/tool-run-resolver.ts` | Governed tool execution via synchronous worker-wrapper invoke (`{kind:'tool-run'}`) |
 | Operations Registry | `backend/src/utils/operations-registry.ts` | Static mapping of types to operation descriptors |
 | Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (26 data store adapters + 10 integration adapters) |
-| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption; creates `citadel-int-{id}` IAM roles |
+| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption for the datastore, agent and eval scopes (no function mints `citadel-int-{id}` roles) |
 | policy-helpers | `backend/src/utils/policy-helpers.ts` | `computeIntegrationPolicies()` for per-integration scoped policies |
 | Credential Vender | `arbiter/workerWrapper/` | Scoped credential resolution for integration bindings |
 | Fabricator | `arbiter/fabricator/tools_config.py` | Directional code generation instructions for integration bindings |
@@ -578,7 +578,7 @@ AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. 
 2. The Worker_Wrapper loads the agent's tool configs from DynamoDB (using `BatchGetItem` for efficiency)
 3. It aggregates all `integrationBindings` from all tools, collecting unique `integrationId` values
 4. These are merged with agent-level `requiredPermissions.integrations`
-5. The Credential Vender generates `sts:AssumeRole` statements for each `citadel-int-{id}` role
+5. The Credential Vender generates `sts:AssumeRole` statements for each `citadel-ds-{id}` role; integration ids add no statement, and a request with no statement at all is refused
 6. The agent subprocess receives scoped temporary credentials
 
 ## Data Flows
@@ -653,10 +653,10 @@ User → IntegrationToolWizard
 SQS → Worker_Wrapper
   → Load agent config from DynamoDB
   → Load tool configs via BatchGetItem
-  → aggregate_tool_bindings() → { integrations: ["int-abc123"] }
+  → aggregate_tool_bindings() → { integrations: ["int-abc123"], dataStores: ["ds-abc123"] }
   → Merge with agent-level requiredPermissions
   → Credential Vender → computeAgentPolicies()
-      → sts:AssumeRole on arn:aws:iam::{account}:role/citadel-int-int-abc123
+      → sts:AssumeRole on arn:aws:iam::{account}:role/citadel-ds-ds-abc123 (none for the integration)
   → Agent subprocess runs with scoped credentials
 ```
 
@@ -669,7 +669,7 @@ SQS → Worker_Wrapper
 | DataStore Secrets Manager | `/citadel/datastores/{orgId}/{type}-{id}` | `/citadel/datastores/org-001/s3-ds-abc123` |
 | Integration Secrets Manager | `/citadel/integrations/{orgId}/{type}-{id}` | `/citadel/integrations/org-001/confluence-int-abc123` |
 | Scoped IAM role (datastore) | `citadel-ds-{dataStoreId}` | `citadel-ds-ds-abc123` |
-| Scoped IAM role (integration) | `citadel-int-{integrationId}` | `citadel-int-int-abc123` |
+| Scoped IAM role (integration) | none: no `citadel-int-{integrationId}` role is minted | |
 | Scoped IAM role (agent) | `citadel-agent-{agentId}` | `citadel-agent-agent-001` |
 | Health Monitor Lambda | `citadel-health-monitor-{env}` | `citadel-health-monitor-dev` |
 | Tool Run Resolver Lambda | `citadel-tool-run-resolver-{env}` | `citadel-tool-run-resolver-dev` |
@@ -870,8 +870,8 @@ Integration-related errors also use structured JSON:
   "agentId": "agent-001",
   "toolId": "search_confluence",
   "integrationId": "int-abc123",
-  "error": "Role citadel-int-int-abc123 does not exist",
-  "action": "skipped"
+  "error": "Vend refused: the declared permissions grant nothing...",
+  "action": "refused"
 }
 ```
 
@@ -903,7 +903,7 @@ All implementation follows strict Test-Driven Development (TDD). Property-based 
 - Direction Backward Compatibility (Integrations): Same file — Legacy integration bindings default to BIDIRECTIONAL
 - Operations Registry: Coverage for all SaaS types, lookup consistency, empty for unknown types (`backend/src/utils/__tests__/operations-registry.property.test.ts`)
 - Binding Aggregation: Worker_Wrapper collects all unique integration IDs (`arbiter/workerWrapper/__tests__/test_binding_aggregation_properties.py`)
-- Agent Policies: `computeAgentPolicies` includes `sts:AssumeRole` for all `citadel-int-{id}` roles (`backend/src/utils/__tests__/policy-helpers.property.test.ts`)
+- Agent Policies: `computeAgentPolicies` grants `sts:AssumeRole` on `citadel-ds-{id}` for every data store id and on no `citadel-int-{id}` role (`backend/src/utils/__tests__/policy-helpers.property.test.ts`)
 - Fabricator Persistence: `store_tool_config_dynamo` persists integration bindings correctly (`arbiter/fabricator/__tests__/test_tools_config_binding_properties.py`)
 
 ### Running Tests
@@ -981,7 +981,7 @@ arbiter/
 
 ### Security
 
-- **Least Privilege**: Scoped IAM roles per integration (`citadel-int-{id}`) and per data store (`citadel-ds-{id}`) grant only the permissions for declared operations. INPUT bindings get read-only permissions, OUTPUT get write-only, BIDIRECTIONAL gets both.
+- **Least Privilege**: Scoped IAM roles per data store (`citadel-ds-{id}`) grant only the permissions for declared operations. INPUT bindings get read-only permissions, OUTPUT get write-only, BIDIRECTIONAL gets both.
 - **Defense in Depth**: Usage and direction validated at GraphQL enum layer, resolver layer, and frontend TypeScript type. Binding fields validated at GraphQL enum layer, resolver layer, and frontend TypeScript type.
 
 ### Reliability

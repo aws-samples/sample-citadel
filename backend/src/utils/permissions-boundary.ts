@@ -292,7 +292,7 @@ function agentAllowStatements(
       ],
     },
     {
-      Sid: "AllowAssumeDatastoreAndIntegrationRoles",
+      Sid: "AllowAssumeDatastoreRoles",
       Effect: "Allow",
       Action: ["sts:AssumeRole"],
       Resource: agentAssumableRoleArns(acct),
@@ -300,12 +300,12 @@ function agentAllowStatements(
   ];
 }
 
-/** The only roles an agent role may assume: this account's ds and int roles. */
+/**
+ * The only roles an agent role may assume: this account's ds roles. No
+ * `citadel-int-*` role is ever minted, so none is allowed (CIT-678).
+ */
 function agentAssumableRoleArns(accountId: string): string[] {
-  return [
-    `arn:aws:iam::${accountId}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`,
-    `arn:aws:iam::${accountId}:role/${BOUNDARY_ROLE_PREFIX.integration}*`,
-  ];
+  return [`arn:aws:iam::${accountId}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`];
 }
 
 function integrationAllowStatements(
@@ -370,7 +370,7 @@ export function buildBoundaryDocument(
   ];
   if (family === "agent") {
     deny.push({
-      Sid: "DenyAssumeOutsideDatastoreAndIntegrationRoles",
+      Sid: "DenyAssumeOutsideDatastoreRoles",
       Effect: "Deny",
       Action: ["sts:*"],
       NotResource: agentAssumableRoleArns(ctx.accountId),

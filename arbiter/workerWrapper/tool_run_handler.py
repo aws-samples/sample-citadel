@@ -490,6 +490,16 @@ def _vend_scoped_credentials(tool_config: dict, org_id: str) -> dict:
     so there is exactly one credential-vending code path in this bundle."""
     import index as worker_index  # noqa: WPS433 — intentional lazy import
 
+    if tool_config.get("integrationBindings") and not tool_config.get("dataStoreBindings"):
+        # CIT-678: no citadel-int-* role exists, so integration bindings carry
+        # no AWS permission and an integration-only tool has nothing to vend.
+        raise CredentialVendError(
+            "integration-only tool cannot receive scoped credentials: "
+            "integrations have no scoped credential role (no citadel-int role "
+            "exists). Bind a datastore, or set credentialMode to 'none' for a "
+            "tool that needs no AWS credentials."
+        )
+
     required_permissions = {
         "integrations": [
             b.get("integrationId")
