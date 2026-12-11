@@ -65,16 +65,27 @@ function resolveServiceRoot(startDir: string): string {
 }
 const SERVICE_ROOT = resolveServiceRoot(__dirname);
 
+// The listed US commercial regions. `us-gov-*` and `cn-*` are other partitions.
+const US_COMMERCIAL_REGIONS = new Set([
+  "us-east-1",
+  "us-east-2",
+  "us-west-1",
+  "us-west-2",
+]);
+
 /**
- * Derive the Bedrock cross-region inference-profile prefix for a region.
+ * Inference-profile prefix for a LISTED region, else `undefined`.
  *
- * Mirrors arbiter/supervisor/index.py::_cross_region_prefix EXACTLY so the
- * TypeScript (CDK) and Python (runtime) sides stay consistent. The 'au.'
- * profile only exists in ap-southeast-2; every other region resolves to its
- * geographic code, defaulting to 'us' (valid in us-west-2).
+ * Mirrors arbiter/common/region.py::known_region_prefix EXACTLY so the
+ * TypeScript (CDK) and Python (runtime) sides stay consistent; both are tested
+ * against arbiter/common/__tests__/region-prefix-cases.json. `us` is returned
+ * only for a listed US commercial region: `us-gov-*`, `cn-*` and any region
+ * the table does not list return `undefined`, never `us`. The 'au.' profile
+ * only exists in ap-southeast-2; every other listed region resolves to its
+ * geographic code.
  */
-export function crossRegionPrefix(region: string): string {
-  if (region.startsWith("us-")) return "us";
+export function crossRegionPrefix(region: string): string | undefined {
+  if (US_COMMERCIAL_REGIONS.has(region)) return "us";
   if (region.startsWith("eu-")) return "eu";
   if (region === "ap-southeast-2") return "au";
   if (region.startsWith("ap-")) return "apac";
@@ -82,7 +93,15 @@ export function crossRegionPrefix(region: string): string {
   if (region.startsWith("ca-")) return "ca";
   if (region.startsWith("sa-")) return "sa";
   if (region.startsWith("af-")) return "af";
-  return "us";
+  return undefined;
+}
+
+/**
+ * Prefix for the bootstrap model ids this stack hands the runtimes: the listed
+ * prefix, else `global`. Mirrors arbiter/common/region.py::bootstrap_model_id.
+ */
+export function bootstrapModelPrefix(region: string): string {
+  return crossRegionPrefix(region) ?? "global";
 }
 
 export interface ServicesStackProps extends cdk.StackProps {
@@ -152,10 +171,27 @@ export class ServicesStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ServicesStackProps) {
     super(scope, id, props);
 
+    // CIT-708: a region the prefix table does not list (us-gov-*, cn-*, a new
+    // region) has no regional inference profile. The runtimes fall back to
+    // `global` profiles for it, never `us`. A token region cannot be judged.
+    if (
+      !cdk.Token.isUnresolved(this.region) &&
+      crossRegionPrefix(this.region) === undefined
+    ) {
+      cdk.Annotations.of(this).addWarningV2(
+        "citadel:unlisted-region-no-inference-prefix",
+        `Region ${this.region} has no known inference-profile prefix. The ` +
+          `bootstrap model ids use the "global" profile, and the model ` +
+          `resolver uses a catalog entry's global profile outside strict ` +
+          `data locality, so prompts may leave the region. Under strict data ` +
+          `locality the resolver rejects the region. It is never mapped to "us".`,
+      );
+    }
+
     // CIT-618: a model id whose inference-profile prefix does not match this
     // stack's region is not invokable here. Warn at synth, never throw: the
     // value may be a deliberate override.
-    const regionPrefix = crossRegionPrefix(this.region);
+    const regionPrefix = bootstrapModelPrefix(this.region);
     for (const variable of ["AGENT_MODEL", "EXTRACTION_MODEL"]) {
       const value = process.env[variable];
       if (!value) continue;
@@ -1285,10 +1321,10 @@ def handler(event, context):
           }),
           AGENT_MODEL:
             process.env.AGENT_MODEL ||
-            `${crossRegionPrefix(this.region)}.anthropic.claude-sonnet-4-6`,
+            `${bootstrapModelPrefix(this.region)}.anthropic.claude-sonnet-4-6`,
           EXTRACTION_MODEL:
             process.env.EXTRACTION_MODEL ||
-            `${crossRegionPrefix(this.region)}.anthropic.claude-haiku-4-5-20251001-v1:0`,
+            `${bootstrapModelPrefix(this.region)}.anthropic.claude-haiku-4-5-20251001-v1:0`,
           // LANGFUSE_SECRET_KEY / LANGFUSE_PUBLIC_KEY / LANGFUSE_BASE_URL
           // empty-string pins REMOVED (design §6, decision dc270923):
           // intent is ADOT observability ON (unifying Lambda + AgentCore

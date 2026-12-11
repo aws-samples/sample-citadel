@@ -2,7 +2,7 @@ import boto3
 import os
 from strands.models import BedrockModel
 from botocore.config import Config
-from region import cross_region_prefix, deployment_region
+from region import bootstrap_model_id, deployment_region
 from model_config_loader import load_intake_model_id
 
 # Force redeploy: model region fix 2026-06-09
@@ -11,7 +11,7 @@ SESSION_BUCKET = os.getenv('SESSION_BUCKET', '')
 KNOWLEDGE_BASE_ID = os.getenv('KNOWLEDGE_BASE_ID', '')
 
 _BASE_MODEL = os.getenv('AGENT_MODEL_BASE', 'anthropic.claude-sonnet-4-6')
-_FALLBACK_MODEL_ID = os.getenv('AGENT_MODEL') or f'{cross_region_prefix(AWS_REGION)}.{_BASE_MODEL}'
+_FALLBACK_MODEL_ID = os.getenv('AGENT_MODEL') or bootstrap_model_id(AWS_REGION, _BASE_MODEL)
 
 # QW-B: the model id used to be resolved right here at MODULE IMPORT — a
 # DynamoDB get_item on the model-config table plus a FULL Scan of the model
