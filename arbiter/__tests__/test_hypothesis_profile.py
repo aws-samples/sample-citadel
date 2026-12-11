@@ -5,6 +5,8 @@ when the replay is fast) when one example takes longer than 200 ms. The first
 call of a test is the slow one under load (imports, cold caches, a busy
 runner), so a test that is correct still fails. ``arbiter/conftest.py``
 registers and loads one profile that sets ``deadline=None`` and nothing else.
+It is compared with ``arbiter-baseline``, the profile that was active before it
+(hypothesis's ``ci`` profile on CI, ``default`` elsewhere).
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ from datetime import timedelta
 
 from hypothesis import given, settings, strategies as st
 
-_DEFAULT = settings.get_profile("default")
+_DEFAULT = settings.get_profile("arbiter-baseline")
 _slow_first_call_pending = {"value": True}
 
 

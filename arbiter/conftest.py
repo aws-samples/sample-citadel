@@ -56,7 +56,12 @@ _ARBITER_ROOT = os.path.dirname(__file__)
 # every per-test ``@settings`` stay as they are, and a test that sets its own
 # ``deadline`` keeps it. This conftest is the root for every ``arbiter/`` test
 # directory, so the profile is loaded before any of them is collected.
-settings.register_profile("arbiter", deadline=None)
+# The profile builds on whatever profile is active when this file loads: hypothesis
+# loads its own ``ci`` profile (no example database, derandomized) when it detects
+# CI, and ``default`` elsewhere. ``arbiter-baseline`` keeps that starting profile
+# so ``test_hypothesis_profile.py`` can check the two differ only by the deadline.
+settings.register_profile("arbiter-baseline", settings.default)
+settings.register_profile("arbiter", settings.default, deadline=None)
 settings.load_profile("arbiter")
 
 
