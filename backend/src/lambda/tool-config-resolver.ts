@@ -1449,6 +1449,10 @@ export async function updateToolConfigRegistry(
           ? input.dataStoreBindings
           : existingMeta.dataStoreBindings;
       const mergedMeta = registryService.serializeCustomMetadata({
+        // Server-stamped kind, re-written on every update: this rebuild keeps
+        // only the fields named here, so a stamp left out is a stamp lost (and
+        // a caller-supplied appId would then make the tool read as an app).
+        citadelKind: "tool" as const,
         categories:
           input.categories !== undefined
             ? input.categories
@@ -1520,6 +1524,8 @@ export async function updateToolConfigRegistry(
 
   // Merge custom metadata
   const updatedMeta = registryService.serializeCustomMetadata({
+    // Server-stamped kind, re-written on every update (see mergedMeta above).
+    citadelKind: "tool" as const,
     categories:
       input.categories !== undefined
         ? input.categories

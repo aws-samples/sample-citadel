@@ -18,6 +18,7 @@ import {
   inferKindFromParsed,
   inferKindFromShape,
   resolveKind,
+  resolveKindFromParsed,
   type CitadelKind,
 } from "../citadel-kind";
 
@@ -213,5 +214,81 @@ describe("explicit citadelKind wins over inference", () => {
     };
     expect(resolveKind(record)).toBe("app");
     expect(console.warn).toHaveBeenCalledTimes(1);
+  });
+});
+
+// CIT-760: the type gate of RegistryService.getResource / listResources reads
+// the kind through resolveKindFromParsed. The server's stamp decides; the shape
+// only answers for a record with no valid stamp.
+describe("resolveKindFromParsed (stamp first, shape as fallback)", () => {
+  test("an agent stamp with no manifest is an agent (the createAgentConfig descriptor)", () => {
+    expect(
+      resolveKindFromParsed({
+        citadelKind: "agent",
+        categories: [],
+        orgId: "o",
+      }),
+    ).toBe("agent");
+  });
+
+  test("a tool stamp with a top-level appId is a tool", () => {
+    expect(
+      resolveKindFromParsed({
+        citadelKind: "tool",
+        appId: "app-1",
+        config: "{}",
+      }),
+    ).toBe("tool");
+  });
+
+  test("an agent stamp with an app marker in the manifest is an agent", () => {
+    expect(
+      resolveKindFromParsed({
+        citadelKind: "agent",
+        manifest: { ...agentManifest, access: {} },
+      }),
+    ).toBe("agent");
+  });
+
+  test("an app stamp on an agent-shaped manifest is an app", () => {
+    expect(
+      resolveKindFromParsed({ citadelKind: "app", manifest: agentManifest }),
+    ).toBe("app");
+  });
+
+  test("a tool stamp on a manifest-bearing record is a tool", () => {
+    expect(
+      resolveKindFromParsed({ citadelKind: "tool", manifest: agentManifest }),
+    ).toBe("tool");
+  });
+
+  test.each([
+    ["an unknown stamp value", "bogus"],
+    ["a non-string stamp", 7],
+    ["a null stamp", null],
+    ["an empty stamp", ""],
+  ])("%s falls back to the shape (manifest: agent)", (_name, stamp) => {
+    expect(
+      resolveKindFromParsed({ citadelKind: stamp, manifest: agentManifest }),
+    ).toBe("agent");
+  });
+
+  test("an unknown stamp falls back to the shape (no manifest: tool)", () => {
+    expect(resolveKindFromParsed({ citadelKind: "bogus" })).toBe("tool");
+  });
+
+  test.each(cases)(
+    "with no stamp it matches inferKindFromParsed: $name",
+    ({ parsed, expected }) => {
+      expect(resolveKindFromParsed(parsed)).toBe(expected);
+    },
+  );
+
+  test("it does not log (it runs once per record on every read and list)", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    resolveKindFromParsed({ manifest: agentManifest });
+    resolveKindFromParsed({ categories: [] });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
