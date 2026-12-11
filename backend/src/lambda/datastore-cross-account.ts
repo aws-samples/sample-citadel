@@ -32,6 +32,19 @@ import {
 } from "../utils/external-id";
 
 /**
+ * CIT-731: the stored cross-account configuration (`crossAccountRoleArn`,
+ * `analysisRoleArn`) is not a valid one. A ValidationError for every caller
+ * that already handles one (same name, same message); delete and disconnect
+ * tell it apart from the organisation's external id being unavailable.
+ */
+export class InvalidCrossAccountConfigError extends ValidationError {
+  constructor(message: string) {
+    super(message);
+    Object.setPrototypeOf(this, InvalidCrossAccountConfigError.prototype);
+  }
+}
+
+/**
  * CIT-254 C12 + CIT-406: validate `config.crossAccountRoleArn` at mutation time
  * and return the external id every hop on this record presents.
  *
@@ -93,7 +106,7 @@ export async function validateCrossAccountConfig(
     if (e instanceof ArnRejectedError) {
       emitArnRefused("datastore-resolver");
     }
-    throw new ValidationError("Invalid resource reference");
+    throw new InvalidCrossAccountConfigError("Invalid resource reference");
   }
   assertAnalysisRole(config, crossAccountRoleArn, {
     platformAccountId,
@@ -119,10 +132,12 @@ function assertAnalysisRole(
   const analysis = config.analysisRoleArn;
   if (analysis === undefined || analysis === null || analysis === "") return;
   if (typeof analysis !== "string") {
-    throw new ValidationError("config.analysisRoleArn must be an IAM role ARN");
+    throw new InvalidCrossAccountConfigError(
+      "config.analysisRoleArn must be an IAM role ARN",
+    );
   }
   if (analysis.split(":")[4] !== crossAccountRoleArn.split(":")[4]) {
-    throw new ValidationError(
+    throw new InvalidCrossAccountConfigError(
       "config.analysisRoleArn must be an IAM role in the same account as config.crossAccountRoleArn",
     );
   }
@@ -132,8 +147,75 @@ function assertAnalysisRole(
     if (e instanceof ArnRejectedError) {
       emitArnRefused("datastore-resolver");
     }
-    throw new ValidationError("Invalid resource reference");
+    throw new InvalidCrossAccountConfigError("Invalid resource reference");
   }
+}
+
+/**
+ * CIT-731: `updateDataStore` validates `config.analysisRoleArn` with the check
+ * create and connect run, because the value is stored and later names the IAM
+ * client the trust guard reads the customer role's trust policy through. The
+ * customer role itself is pinned (CIT-652), so the account to compare against
+ * is the recorded one. A value on a store that has no cross-account role is
+ * refused too, since nothing reads it there; a legacy row may send back the
+ * value it already holds.
+ */
+export async function validateAnalysisRoleOnUpdate(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+  pm: PolicyManager,
+  org: string | undefined,
+): Promise<void> {
+  const analysis = updated.analysisRoleArn;
+  if (analysis === undefined || analysis === null || analysis === "") return;
+  if (typeof analysis !== "string") {
+    throw new InvalidCrossAccountConfigError(
+      "config.analysisRoleArn must be an IAM role ARN",
+    );
+  }
+  const crossAccountRoleArn = updated.crossAccountRoleArn;
+  const { accountId: platformAccountId } = await pm.getAccountContext();
+  if (
+    typeof crossAccountRoleArn !== "string" ||
+    crossAccountRoleArn === "" ||
+    isSameAccountIamArn(crossAccountRoleArn, platformAccountId)
+  ) {
+    if (analysis === recorded.analysisRoleArn) return;
+    throw new InvalidCrossAccountConfigError(
+      "config.analysisRoleArn applies only to a data store whose config.crossAccountRoleArn is in another account",
+    );
+  }
+  let externalId: string;
+  try {
+    externalId = await resolveHopExternalId({
+      org: org ?? "",
+      hop: "datastore",
+    });
+  } catch (e) {
+    if (e instanceof OrgExternalIdError) {
+      throw new ValidationError(e.message);
+    }
+    throw e;
+  }
+  assertAnalysisRole(updated, crossAccountRoleArn, {
+    platformAccountId,
+    externalId,
+  });
+}
+
+/**
+ * CIT-731: true when delete or disconnect must treat `error` the way it treats
+ * a trust-guard refusal: the stored cross-account configuration is invalid and
+ * the organisation enforces strict (so does an unreadable mode). Under any
+ * other mode the failure stays the warning it was.
+ */
+export async function isStrictConfigRefusal(
+  error: unknown,
+  org: string | undefined,
+): Promise<boolean> {
+  if (!(error instanceof InvalidCrossAccountConfigError)) return false;
+  const { isStrictForOrg } = await import("../utils/cross-account-trust-guard");
+  return isStrictForOrg(org);
 }
 
 /** Who is assuming the customer role, and how its trust policy is read. */

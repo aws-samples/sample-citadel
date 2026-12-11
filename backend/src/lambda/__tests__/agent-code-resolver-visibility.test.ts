@@ -18,6 +18,7 @@ import {
   GetRegistryRecordCommand,
 } from "@aws-sdk/client-agent-registry-control";
 import { mockClient } from "aws-sdk-client-mock";
+import { createHash } from "crypto";
 
 const mockRoleGateMode = jest.fn();
 jest.mock("../../utils/role-gate-mode", () => ({
@@ -37,6 +38,8 @@ const ORG_ID = "org-a";
 const OTHER_ORG = "org-b";
 const CREATOR_SUB = "creator-1";
 const SOURCE = "print('unreviewed source')";
+// A record is read only from the key and digest it names (CIT-750).
+const SOURCE_SHA256 = createHash("sha256").update(SOURCE).digest("hex");
 
 const developer = { sub: "dev-2", groups: ["developer"] };
 const creator = { sub: CREATOR_SUB, groups: ["developer"] };
@@ -69,6 +72,8 @@ function mockRecord(status: string, meta: Record<string, unknown> = {}): void {
           citadelKind: "agent",
           orgId: ORG_ID,
           createdBy: CREATOR_SUB,
+          codeKey: "agents/a1/my_agent.py",
+          codeSha256: SOURCE_SHA256,
           ...meta,
         }),
       },
@@ -105,7 +110,9 @@ describe("agent-code-resolver getAgentCode - by-id visibility (CIT-757)", () => 
       Item: { agentId: "a1", config: { filename: "my_agent.py" } },
     });
     s3Mock.on(GetObjectCommand).resolves({
-      Body: { transformToString: async () => SOURCE } as never,
+      Body: {
+        transformToByteArray: async () => new TextEncoder().encode(SOURCE),
+      } as never,
       VersionId: "v1",
     });
     jest.spyOn(console, "error").mockImplementation(() => {});

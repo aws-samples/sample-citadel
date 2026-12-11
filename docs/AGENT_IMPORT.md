@@ -74,7 +74,7 @@ In scope (as-built):
 
 ## Background: How Citadel Represents and Invokes Agents Today
 
-Citadel's agent storage is already substrate-neutral. An agent is a record in the AWS Bedrock AgentCore Registry, stored as a CUSTOM descriptor and wrapped by `RegistryService` (`backend/src/services/registry-service.ts`). An agent is distinguished from a tool purely by the presence of a `manifest` object inside `customDescriptorContent`. This neutrality is the foundation Import builds on: a foreign agent becomes just another descriptor record.
+Citadel's agent storage is already substrate-neutral. An agent is a record in the AWS Bedrock AgentCore Registry, stored as a CUSTOM descriptor and wrapped by `RegistryService` (`backend/src/services/registry-service.ts`). An agent is distinguished from a tool by the `citadelKind` stamp inside `customDescriptorContent`, with the presence of a `manifest` object as the fallback for a record that has no stamp (see [AGENT_RECORDS.md](AGENT_RECORDS.md#record-kind)). This neutrality is the foundation Import builds on: a foreign agent becomes just another descriptor record.
 
 Today the descriptor JSON has this shape:
 
@@ -1186,7 +1186,7 @@ Source files (real, current code):
 - `backend/src/utils/trust-path.ts` — `computeTrustPath`, `isCrossAccountRoleArn`, `assumeRoleCredentials`, `assumeAnalysisRoleClient`.
 - `backend/src/utils/reachability-probe.ts` — `probeReachability` + classification.
 - `backend/src/schema/schema.graphql` — the import mutations/queries and the `ImportAgentInput` / `ImportAgentResult` / `TestImportedAgentInput` / `ImportTestResult` / `ImportReachabilityResult` / `GatewayPublicationResult` / `Tier3ProposalResult` / `ProposedManifest` / `AgentCandidate` / `DiscoverAgentsInput` types.
-- `arbiter/fabricator/manifest_proposal.py` + `arbiter/fabricator/index.py` — `propose_agent_manifest` (Tier-3, descriptor-only, all-low confidence, secret-redacted) and `publish_manifest_event` (the `agent.import.manifest.{proposed,failed}` producer); `store_agent_config_registry` + `_find_existing_record_id` (idempotency guard).
+- `arbiter/fabricator/manifest_proposal.py` + `arbiter/fabricator/index.py` — `propose_agent_manifest` (Tier-3, descriptor-only, all-low confidence, secret-redacted, including secrets inside JSON-encoded string values up to 8 layers deep; a value wrapped deeper is replaced whole) and `publish_manifest_event` (the `agent.import.manifest.{proposed,failed}` producer); `store_agent_config_registry` + `_find_existing_record_id` (idempotency guard).
 - `backend/src/adapters/base.ts` — `ConnectorAdapter` interface (the pattern the Agent Source Adapter mirrors).
 - `frontend/src/components/ImportAgentWizard.tsx` + `frontend/src/components/Tier3ProposalPanel.tsx` — the 5-step Import Wizard and the Tier-3 proposal panel; `frontend/src/services/agentImportService.ts` + `frontend/src/types/agentImport.ts`.
 - `backend/src/utils/events.ts` — `EventTypes` constants (incl. `AGENT_IMPORT_*`) and EventBridge publishing.

@@ -44,8 +44,6 @@ _WILDCARD_UNIT = AuthorityUnit(
 )
 _GLOBAL_LAYER = ConstitutionalLayer(
     layer_id='global-constitution',
-    layer_type='global',
-    applies_to=[],
     rules=[
         {
             'field': 'audit.record_produced', 'operator': 'eq', 'value': True,

@@ -27,6 +27,11 @@ import {
 } from "../utils/auth-event";
 import { assertRowOrg } from "../utils/row-org-access";
 import {
+  decodeExecutionPageToken,
+  encodeExecutionPageToken,
+  resolveListExecutionsLimit,
+} from "./utils/execution-page-token";
+import {
   auditCrossOrg,
   type PlatformAdminAccess,
 } from "../utils/platform-admin-audit";
@@ -328,7 +333,12 @@ export const handler: AppSyncResolverHandler<
         return exec ? toApiExecution(exec) : null;
       }
       case "listExecutions":
-        return await listExecutions(args.workflowId, event);
+        return await listExecutions(
+          args.workflowId,
+          args.limit,
+          args.nextToken,
+          event,
+        );
       case "startExecution":
         return await startExecution(args.workflowId, args.input, userId, event);
       case "cancelExecution":
@@ -405,6 +415,8 @@ async function getExecution(
 
 async function listExecutions(
   workflowId: string,
+  limit: number | null | undefined,
+  nextToken: string | null | undefined,
   event: ExecutionResolverEvent,
 ): Promise<{ items: unknown[]; nextToken?: string }> {
   // Org filter (finding 2c262386): listExecutions previously ran the
@@ -437,6 +449,16 @@ async function listExecutions(
   // function's existing fail-closed contract for an org-less caller.
   await assertRowOrg(workflow as { orgId?: unknown }, event, "read");
 
+  // CIT-704: optional paging. No arguments keeps the old behaviour (one
+  // unbounded Query page). The token is bound to this workflow and to the
+  // caller's organisation; the checks run after the tenancy gate above and
+  // before the Query.
+  const pageLimit = resolveListExecutionsLimit(limit);
+  const callerOrgId = await extractOrgFromEvent(event);
+  const exclusiveStartKey = nextToken
+    ? decodeExecutionPageToken(nextToken, workflowId, callerOrgId)
+    : undefined;
+
   const result = await docClient.send(
     new QueryCommand({
       TableName: EXECUTIONS_TABLE,
@@ -446,6 +468,8 @@ async function listExecutions(
         ":workflowId": workflowId,
       },
       ScanIndexForward: false,
+      ...(pageLimit ? { Limit: pageLimit } : {}),
+      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
     }),
   );
 
@@ -454,7 +478,11 @@ async function listExecutions(
       toApiExecution(item as ExecutionRecord),
     ),
     nextToken: result.LastEvaluatedKey
-      ? JSON.stringify(result.LastEvaluatedKey)
+      ? encodeExecutionPageToken(
+          workflowId,
+          callerOrgId,
+          result.LastEvaluatedKey,
+        )
       : undefined,
   };
 }

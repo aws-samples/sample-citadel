@@ -180,7 +180,7 @@ export async function createADR(
     throw new Error("UnauthorizedError: adr:create permission required");
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(input.projectId, event);
+    await assertProjectOrgAccess(input.projectId, event, "write");
   }
   if (!input.decision) {
     throw new Error("ValidationError: decision is required");
@@ -300,7 +300,7 @@ export async function supersedeADR(
     );
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(oldAdr.projectId, event);
+    await assertProjectOrgAccess(oldAdr.projectId, event, "write");
   }
   // Guard: an already-SUPERSEDED ADR is terminal; it cannot be superseded
   // again even though LifecycleManager's same-state idempotence would
@@ -400,7 +400,7 @@ export async function reopenADR(
   // projectId) exists — a missing ADR has no project to reconcile against,
   // so it falls through to the existing audit-then-not-found path below.
   if (adr && event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Step 2: write audit row with authResult='PENDING' BEFORE the permission
@@ -545,7 +545,7 @@ export async function lockADR(
   const adr = await getADR(adrId);
   if (!adr) throw new Error(`ADR not found: ${adrId}`);
   if (event !== undefined) {
-    await assertProjectOrgAccess(adr.projectId, event);
+    await assertProjectOrgAccess(adr.projectId, event, "write");
   }
   if (adr.status === "LOCKED") return adr;
   adrLifecycle.validateTransition(adr.status, "LOCKED");

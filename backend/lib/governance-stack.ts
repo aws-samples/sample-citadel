@@ -41,6 +41,11 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+  roleGateParameterName,
+} from "./role-gate-mode";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
   releaseGateParameterName,
@@ -913,6 +918,11 @@ exports.handler = async (event) => {
         handler: "adr-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           ADRS_TABLE: props.adrsTable.tableName,
           ADR_REOPEN_ATTEMPTS_TABLE: props.adrReopenAttemptsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
@@ -931,6 +941,13 @@ exports.handler = async (event) => {
     );
 
     props.adrsTable.grantReadWriteData(adrResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(adrResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // CIT-688: the reopen-attempts table is an append-only audit log. The
     // resolver only puts an attempt row and then sets authResult and
     // transitionError on it (adr-resolver.ts reopenADR); it never reads
@@ -1067,6 +1084,11 @@ exports.handler = async (event) => {
         handler: "execspec-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           EXECUTION_SPECS_TABLE: props.executionSpecificationsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           // finding 2c262386: assertProjectOrgAccess reads PROJECTS_TABLE
@@ -1087,6 +1109,13 @@ exports.handler = async (event) => {
       execSpecResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(execSpecResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(execSpecResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // finding 2c262386: read-only grant for the project-org reconciliation
     // gate (assertProjectOrgAccess). Least privilege — no write access.
     props.projectsTable.grantReadData(execSpecResolverFunction);
@@ -2593,6 +2622,11 @@ exports.handler = async (event) => {
         handler: "interrogation-round-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           INTERROGATION_ROUNDS_TABLE: props.interrogationRoundsTable.tableName,
           GOVERNANCE_TRANSCRIPTS_BUCKET: governanceTranscriptsBucket.bucketName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
@@ -2622,6 +2656,13 @@ exports.handler = async (event) => {
       interrogationRoundResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(interrogationRoundResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(interrogationRoundResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // finding 2c262386: read-only grant for the project-org reconciliation
     // gate (assertProjectOrgAccess). Least privilege — no write access.
     props.projectsTable.grantReadData(interrogationRoundResolverFunction);
@@ -2766,6 +2807,11 @@ exports.handler = async (event) => {
         handler: "agent-design-assessment-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           AGENT_DESIGN_ASSESSMENTS_TABLE:
             props.agentDesignAssessmentsTable.tableName,
           PROJECTS_TABLE: props.projectsTable.tableName,
@@ -2790,6 +2836,13 @@ exports.handler = async (event) => {
       agentDesignAssessmentResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(agentDesignAssessmentResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(agentDesignAssessmentResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const agentDesignAssessmentDataSourceRole = new iam.Role(
       this,
@@ -2893,6 +2946,9 @@ exports.handler = async (event) => {
           INTERROGATION_ROUNDS_TABLE: props.interrogationRoundsTable.tableName,
           AGENT_DESIGN_ASSESSMENTS_TABLE:
             props.agentDesignAssessmentsTable.tableName,
+          // Platform-admin write confinement (CIT-657 PR 5): see the sibling
+          // governance resolvers. ENVIRONMENT (below) labels the metric.
+          ROLE_GATE_PARAMETER: roleGateParameterName(props.environment),
           ENVIRONMENT: props.environment,
           // finding 2c262386: assertProjectOrgAccess reads PROJECTS_TABLE
           // to reconcile the caller's org against the reviewed project
@@ -2910,6 +2966,13 @@ exports.handler = async (event) => {
 
     props.programReviewsTable.grantReadWriteData(programReviewResolverFunction);
     props.adrsTable.grantReadData(programReviewResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(programReviewResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     props.executionSpecificationsTable.grantReadData(
       programReviewResolverFunction,
     );

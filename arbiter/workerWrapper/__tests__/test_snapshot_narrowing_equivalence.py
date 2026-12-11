@@ -57,7 +57,7 @@ _UNIT = AuthorityUnit(
     risk_rating='low', registry_id='*GLOBAL*', revoked=False,
 )
 _LAYER = ConstitutionalLayer(
-    layer_id='global-constitution', layer_type='global', applies_to=[],
+    layer_id='global-constitution',
     rules=[
         {'field': 'audit.record_produced', 'operator': 'eq', 'value': True,
          'description': 'audit'},

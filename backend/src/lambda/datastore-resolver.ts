@@ -32,7 +32,9 @@ import {
 import {
   assumeStoreScopedRole,
   datastoreTrust,
+  isStrictConfigRefusal,
   isTrustRefusal,
+  validateAnalysisRoleOnUpdate,
   validateCrossAccountConfig,
 } from "./datastore-cross-account";
 import { computeTrustPath } from "../utils/trust-path";
@@ -1383,6 +1385,15 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
     pinCrossAccountRole(recordedConfig, parsedConfig);
+    // CIT-731: analysisRoleArn is stored and later names the client the trust
+    // guard reads the customer role through, so it gets the check create and
+    // connect run, before anything is written.
+    await validateAnalysisRoleOnUpdate(
+      recordedConfig,
+      parsedConfig,
+      policyManager,
+      existing.orgId as string | undefined,
+    );
     // CIT-456: a config change must still name a resource this organisation
     // owns. The resource keys are pinned above, so this re-proves ownership of
     // the recorded resource (and of any non-pinned resource key, e.g. an S3
@@ -1520,7 +1531,13 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
       org: existing.orgId as string | undefined,
     });
   } catch (error) {
-    if (isTrustRefusal(error)) {
+    // CIT-731: a stored cross-account configuration that fails validation
+    // (a row written before updates were checked) is a refusal under strict,
+    // like the guard's own.
+    if (
+      isTrustRefusal(error) ||
+      (await isStrictConfigRefusal(error, existing.orgId as string | undefined))
+    ) {
       hopRefused = true;
     } else {
       console.warn("Failed to assume scoped role for cleanup:", error);
@@ -1539,7 +1556,7 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
       requestingAgent: "datastore-resolver",
       targetAgent: dataStoreId,
       reason:
-        "trust guard refused the customer-role hop: customer-side disconnect skipped, " +
+        "trust guard refused the customer-role hop (or the stored cross-account configuration is invalid under strict): customer-side disconnect skipped, " +
         "platform-side clean-up (deprovision, secret, citadel-ds role, record) follows",
       orgId: existing.orgId as string,
       decidedBy: (event as AppSyncEvent).identity?.username || "system",
@@ -1638,7 +1655,7 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
   return {
     success: true,
     message: hopRefused
-      ? "Data store deleted. The customer-side disconnect was skipped because the trust guard refused the customer role."
+      ? "Data store deleted. The customer-side disconnect was skipped because the trust guard refused the customer role, or the stored cross-account configuration is invalid."
       : "Data store deleted successfully",
   };
 }
@@ -1846,7 +1863,15 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
         org: existing.orgId as string | undefined,
       });
     } catch (error) {
-      if (isTrustRefusal(error)) throw error;
+      if (
+        isTrustRefusal(error) ||
+        (await isStrictConfigRefusal(
+          error,
+          existing.orgId as string | undefined,
+        ))
+      ) {
+        throw error;
+      }
       console.warn("Failed to assume scoped role for disconnect:", error);
     }
 

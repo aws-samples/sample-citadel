@@ -35,8 +35,9 @@
  *    left the project's organization is denied
  *
  * Admin bypass is preserved via `isAdminFromEvent`, matching the sibling
- * helpers' convention: an admin passes the organisation comparison. Since
- * CIT-657 PR 2 the admin path reads the project first, like
+ * helpers' convention: an admin passes the organisation comparison for a READ
+ * (CIT-657 PR 5: a WRITE on another organisation's project is confined, see
+ * `access`). Since CIT-657 PR 2 the admin path reads the project first, like
  * assertProjectAccess, for two reasons: a project that does not exist now
  * fails for an admin exactly as it does for a member, and the project's
  * organisation is known, so an admin's use of another organisation's project
@@ -48,6 +49,7 @@ import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { getUserId } from "./appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
 import { projectAccessAllowed } from "./project-access-policy";
+import { adminWriteRefused } from "./platform-admin-confinement";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
@@ -82,15 +84,25 @@ interface ProjectOrgRow {
  * derived from the project's governance sub-resources (ADRs, exec specs,
  * rounds, assessments).
  *
- * `access` says what the caller does with the project, for the platform-admin
- * audit: an admin on another organisation's project is reported, as a write
- * unless the caller says it only reads. Returns the project's organisation
- * (undefined for a legacy org-less project).
+ * `access` says what the caller does with the project and is required, so the
+ * compiler lists every caller (CIT-657 PR 5). It decides what a PLATFORM ADMIN
+ * may do:
+ *   - "read": the admin passes and the use is audited
+ *     (platform-admin-audit.ts).
+ *   - "write": an admin writing a project of ANOTHER organisation is confined
+ *     to its own organisation, staged by the role-gate mode
+ *     (platform-admin-confinement.ts): strict refuses with
+ *     {@link ProjectOrgAccessError} before the caller's first write, shadow and
+ *     permissive allow it and record a would-block metric. An admin with no
+ *     organisation claim belongs to no organisation. A legacy project without
+ *     an organisation is not another organisation's.
+ * A non-admin caller is judged the same whatever `access` says. Returns the
+ * project's organisation (undefined for a legacy org-less project).
  */
 export async function assertProjectOrgAccess(
   projectId: string,
   event: unknown,
-  access: PlatformAdminAccess = "write",
+  access: PlatformAdminAccess,
 ): Promise<string | undefined> {
   const admin = isAdminFromEvent(event);
 
@@ -129,6 +141,16 @@ export async function assertProjectOrgAccess(
       : undefined;
 
   if (admin) {
+    if (
+      access === "write" &&
+      (await adminWriteRefused(
+        event,
+        "project-org-access#assertProjectOrgAccess",
+        projectOrg,
+      ))
+    ) {
+      throw new ProjectOrgAccessError();
+    }
     auditCrossOrg(
       event,
       "project-org-access#assertProjectOrgAccess",

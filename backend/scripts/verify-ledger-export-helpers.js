@@ -169,6 +169,57 @@ function incrementalTooYoung(watermarkEpoch, nowEpoch) {
   );
 }
 
+/**
+ * The `state` check: read the state parameter and require a pending export.
+ *
+ * One case is not a failure (CIT-727): the invocation finished the export that
+ * was pending (the watermark moved to that export's `toTime`) and the exporter
+ * then started none because the new watermark is under
+ * MIN_INCREMENTAL_WINDOW_SECONDS old. That is "nothing new to export": a pass
+ * that verified no export, flagged `value.nothingNew` so the caller stops.
+ * Every other missing pending export stays a failure, including a pending
+ * export that did not complete (the watermark did not move) and one the
+ * exporter should have started (the window had passed).
+ *
+ * `readState` returns what parseState returns. `before` is the parsed state
+ * read before the invocation, or null when it was not read.
+ *
+ * @returns {Promise<{status: "pass"|"fail", detail: string, value?: object}>}
+ */
+async function checkExportState({ readState, before, invoked, nowEpoch }) {
+  const parsed = await readState();
+  if (parsed.error) return { status: "fail", detail: parsed.error };
+  if (parsed.pending) {
+    return {
+      status: "pass",
+      detail: `pending ${parsed.pending.type ?? "export"} ${parsed.pending.arn}`,
+      value: parsed,
+    };
+  }
+  if (!invoked) {
+    return {
+      status: "fail",
+      detail:
+        "no pending export in the state parameter; run without --no-invoke to start one",
+    };
+  }
+  const finishedPending =
+    before?.pending &&
+    Number.isFinite(before.pending.toTime) &&
+    parsed.watermark === before.pending.toTime;
+  if (finishedPending && incrementalTooYoung(parsed.watermark, nowEpoch)) {
+    return {
+      status: "pass",
+      detail: `nothing new to export: the invocation finished the pending export ${before.pending.arn}, and the new watermark ${parsed.watermark} is ${nowEpoch - parsed.watermark}s old, under the ${MIN_INCREMENTAL_WINDOW_SECONDS}s the export function waits before an incremental export, so it started none; no export was verified, run again later`,
+      value: { ...parsed, nothingNew: true },
+    };
+  }
+  return {
+    status: "fail",
+    detail: "no pending export in the state parameter after the invocation",
+  };
+}
+
 /** `01764...-abcdef` out of `arn:aws:dynamodb:r:a:table/T/export/<id>`. */
 function exportIdFromArn(arn) {
   const match = /\/export\/([^/]+)$/.exec(arn ?? "");
@@ -620,6 +671,7 @@ module.exports = {
   checkRetention,
   checkDecryptProbe,
   checkSse,
+  checkExportState,
   checkSseAll,
   classifyListing,
   exitCodeFor,

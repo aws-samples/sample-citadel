@@ -618,7 +618,7 @@ export async function runProgramReview(
   // rounds, or agent design assessment — and BEFORE the PutCommand that
   // persists the review row.
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Fetch the four evidence sources in parallel. listInterrogationRounds

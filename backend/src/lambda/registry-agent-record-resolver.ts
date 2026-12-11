@@ -2077,7 +2077,7 @@ async function assertSourceProjectInCallerOrg(
   event: unknown,
 ): Promise<void> {
   try {
-    await assertProjectAccess(sourceProjectId, userId, event);
+    await assertProjectAccess(sourceProjectId, userId, event, "write");
   } catch (err) {
     if (err instanceof ProjectAccessDeniedError) {
       throw new Error(

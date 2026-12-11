@@ -21,7 +21,7 @@ try:
         METRIC_APPROVAL_POLICY_WOULD_BLOCK,
         METRIC_CONSTITUTION_TABLE_MISMATCH,
         METRIC_GOVERNANCE_OUTBOX_REJECTED,
-        METRIC_LEGACY_AGENT_KEY_FALLBACK,
+        METRIC_UNBOUND_AGENT_CODE_REFUSED,
         DIMENSION_GATE_REASON,
         METRIC_NAMESPACE,
         METRIC_TOOL_SPEC_GATE_REFUSED,
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover — Lambda bundle path before common is 
     METRIC_NAMESPACE = 'Citadel/Workflows'  # type: ignore[assignment]
     METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'  # type: ignore[assignment]
     METRIC_GOVERNANCE_OUTBOX_REJECTED = 'GovernanceOutboxRejected'  # type: ignore[assignment]
-    METRIC_LEGACY_AGENT_KEY_FALLBACK = 'LegacyAgentKeyFallback'  # type: ignore[assignment]
+    METRIC_UNBOUND_AGENT_CODE_REFUSED = 'UnboundAgentCodeRefused'  # type: ignore[assignment]
     METRIC_APPROVAL_POLICY_WOULD_BLOCK = 'ApprovalPolicyWouldBlock'  # type: ignore[assignment]
     GOVERNANCE_METRIC_NAMESPACE = 'Citadel/Governance'  # type: ignore[assignment]
     METRIC_CONSTITUTION_TABLE_MISMATCH = 'ConstitutionTableMismatch'  # type: ignore[assignment]

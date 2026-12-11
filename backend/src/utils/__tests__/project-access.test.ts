@@ -39,7 +39,7 @@ describe("assertProjectAccess", () => {
       .resolves({ Item: { owner: "other-user", organization: "org-foreign" } });
 
     await expect(
-      assertProjectAccess("foreign-proj", "user-1", {}),
+      assertProjectAccess("foreign-proj", "user-1", {}, "read"),
     ).resolves.toBeUndefined();
     // Project existence IS verified — GetCommand must have been called.
     expect(ddbMock.commandCalls(GetCommand)).toHaveLength(1);
@@ -50,7 +50,7 @@ describe("assertProjectAccess", () => {
     ddbMock.on(GetCommand).resolves({ Item: undefined });
 
     await expect(
-      assertProjectAccess("missing-proj", "user-1", {}),
+      assertProjectAccess("missing-proj", "user-1", {}, "read"),
     ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
@@ -59,7 +59,7 @@ describe("assertProjectAccess", () => {
     ddbMock.on(GetCommand).rejects(new Error("DDB unavailable"));
 
     await expect(
-      assertProjectAccess("some-proj", "user-1", {}),
+      assertProjectAccess("some-proj", "user-1", {}, "read"),
     ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
@@ -70,7 +70,7 @@ describe("assertProjectAccess", () => {
     extractOrgFromEventMock.mockResolvedValue("org-a");
 
     await expect(
-      assertProjectAccess("proj-1", "user-1", {}),
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
     ).resolves.toBeUndefined();
   });
 
@@ -80,9 +80,9 @@ describe("assertProjectAccess", () => {
       .resolves({ Item: { owner: "user-1", organization: "org-a" } });
     extractOrgFromEventMock.mockResolvedValue("org-b");
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
   test("denies an owner with no resolvable org on an org-scoped project", async () => {
@@ -91,9 +91,9 @@ describe("assertProjectAccess", () => {
       .resolves({ Item: { owner: "user-1", organization: "org-a" } });
     extractOrgFromEventMock.mockResolvedValue(null);
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
   test("allows the owner of a legacy org-less project", async () => {
@@ -101,7 +101,7 @@ describe("assertProjectAccess", () => {
     extractOrgFromEventMock.mockResolvedValue("org-b");
 
     await expect(
-      assertProjectAccess("proj-1", "user-1", {}),
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
     ).resolves.toBeUndefined();
   });
 
@@ -109,9 +109,9 @@ describe("assertProjectAccess", () => {
     ddbMock.on(GetCommand).resolves({ Item: { owner: "someone-else" } });
     extractOrgFromEventMock.mockResolvedValue("org-b");
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
   test("allows a caller in the same organization", async () => {
@@ -121,7 +121,7 @@ describe("assertProjectAccess", () => {
     extractOrgFromEventMock.mockResolvedValue("org-a");
 
     await expect(
-      assertProjectAccess("proj-1", "user-1", {}),
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
     ).resolves.toBeUndefined();
   });
 
@@ -132,7 +132,7 @@ describe("assertProjectAccess", () => {
     extractOrgFromEventMock.mockResolvedValue("org-attacker");
 
     await expect(
-      assertProjectAccess("victim-proj", "attacker", {}),
+      assertProjectAccess("victim-proj", "attacker", {}, "read"),
     ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
@@ -140,7 +140,7 @@ describe("assertProjectAccess", () => {
     ddbMock.on(GetCommand).resolves({ Item: undefined });
 
     await expect(
-      assertProjectAccess("missing-proj", "user-1", {}),
+      assertProjectAccess("missing-proj", "user-1", {}, "read"),
     ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
@@ -150,30 +150,30 @@ describe("assertProjectAccess", () => {
       .resolves({ Item: { owner: "someone-else", organization: "org-a" } });
     extractOrgFromEventMock.mockRejectedValue(new Error("Cognito unavailable"));
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
   test("fails closed when the DynamoDB lookup throws", async () => {
     ddbMock.on(GetCommand).rejects(new Error("DDB unavailable"));
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
   });
 
   test("fails closed when PROJECTS_TABLE is not configured", async () => {
     delete process.env.PROJECTS_TABLE;
 
-    await expect(assertProjectAccess("proj-1", "user-1", {})).rejects.toThrow(
-      ProjectAccessDeniedError,
-    );
+    await expect(
+      assertProjectAccess("proj-1", "user-1", {}, "read"),
+    ).rejects.toThrow(ProjectAccessDeniedError);
     expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
   });
 
   test("fails closed on an empty projectId", async () => {
-    await expect(assertProjectAccess("", "user-1", {})).rejects.toThrow(
+    await expect(assertProjectAccess("", "user-1", {}, "read")).rejects.toThrow(
       ProjectAccessDeniedError,
     );
     expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);

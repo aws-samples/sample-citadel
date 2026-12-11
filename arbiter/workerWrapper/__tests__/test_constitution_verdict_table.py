@@ -73,7 +73,7 @@ _UNIT_ALL = AuthorityUnit(
     registry_id='*GLOBAL*',
 )
 _LAYER = ConstitutionalLayer(
-    layer_id='global-constitution', layer_type='global',
+    layer_id='global-constitution',
     rules=[
         {'field': 'audit.record_produced', 'operator': 'eq', 'value': True,
          'description': _RULE_TEXT},
@@ -169,7 +169,7 @@ def _layers(draw):
         return []
     if kind == 1:
         return [ConstitutionalLayer(
-            layer_id='trace', layer_type='global',
+            layer_id='trace',
             rules=[{'field': 'trace_id', 'operator': 'exists', 'description': 'trace'}],
         )]
     return [_LAYER]
