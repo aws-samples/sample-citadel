@@ -42,8 +42,22 @@ import sys
 from unittest.mock import MagicMock
 
 import pytest
+from hypothesis import settings
 
 _ARBITER_ROOT = os.path.dirname(__file__)
+
+# ---------------------------------------------------------------------------
+# Hypothesis profile — no wall-clock deadline (CIT-764).
+# ---------------------------------------------------------------------------
+# hypothesis fails an example that takes more than 200 ms with
+# ``DeadlineExceeded``. Under load the first call of a correct test can take
+# that long, so the arbiter property tests failed at random. This is the only
+# setting the profile changes: ``max_examples``, the example database and
+# every per-test ``@settings`` stay as they are, and a test that sets its own
+# ``deadline`` keeps it. This conftest is the root for every ``arbiter/`` test
+# directory, so the profile is loaded before any of them is collected.
+settings.register_profile("arbiter", deadline=None)
+settings.load_profile("arbiter")
 
 
 # ---------------------------------------------------------------------------
