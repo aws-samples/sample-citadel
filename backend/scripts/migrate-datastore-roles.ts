@@ -10,10 +10,22 @@
  * (PutRolePolicy — a full-document upsert) and backfills resource tags
  * so the CDK `aws:ResourceTag` delete conditions are satisfied.
  *
- * Supported adapter types: S3, DYNAMODB, RDS_POSTGRESQL, RDS_MYSQL,
- * KNOWLEDGE_BASE.
+ * Supported adapter types: every AWS datastore adapter in the registry
+ * (MIGRATED_TYPES: S3, DYNAMODB, RDS, Aurora, Redshift, OpenSearch, Neptune,
+ * Timestream, ElastiCache, Keyspaces, DocumentDB, Lake Formation, S3 Tables,
+ * SageMaker, KNOWLEDGE_BASE). Snowflake, Databricks and the external types
+ * mint no AWS data-plane role and are not scanned.
  *
- * Dry-run by default. Pass --apply to write.
+ * Types whose resource this script does not tag (everything except DYNAMODB,
+ * RDS and KNOWLEDGE_BASE) also get a read-only ownership check: the adapter's
+ * own `preflight` runs with the caller's credentials, and a datastore it
+ * refuses is reported as `would fail closed` (CIT-489). The datastore
+ * resolver runs the same preflight on connect, update and test, so a resource
+ * without the organisation's `citadel:orgId` tag stops working once it runs.
+ * The script never writes those tags; the owner tags the resource.
+ *
+ * Dry-run by default and read-only: it is also the count of affected roles
+ * (per type, at the end). Pass --apply to write.
  * --data-store-id <id> to process a single row (canary mode).
  * Idempotent: a second run finds nothing to change.
  * Exit 0 clean, exit 1 on errors or conflicts.
@@ -111,8 +123,32 @@ const TAG_MANAGED_BY = "ManagedBy";
 // Supported types for this migration
 // ---------------------------------------------------------------------------
 
-const MIGRATED_TYPES = new Set([
+export const MIGRATED_TYPES = new Set([
   "S3",
+  "DYNAMODB",
+  "RDS_POSTGRESQL",
+  "RDS_MYSQL",
+  "AURORA_POSTGRESQL",
+  "AURORA_MYSQL",
+  "REDSHIFT",
+  "OPENSEARCH",
+  "NEPTUNE",
+  "TIMESTREAM",
+  "ELASTICACHE_REDIS",
+  "KEYSPACES",
+  "DOCUMENTDB",
+  "LAKE_FORMATION",
+  "S3_TABLES",
+  "SAGEMAKER_LAKEHOUSE",
+  "SAGEMAKER_FEATURE_STORE",
+  "KNOWLEDGE_BASE",
+]);
+
+/**
+ * Types whose resource tags this script writes itself (step 3). Every other
+ * migrated type gets the read-only ownership check instead.
+ */
+const SELF_TAGGED_TYPES = new Set([
   "DYNAMODB",
   "RDS_POSTGRESQL",
   "RDS_MYSQL",
@@ -140,6 +176,10 @@ export interface MigrationSummary {
   skipped: number;
   filtered: number;
   errors: number;
+  /** Datastores whose adapter preflight refused (would fail closed). */
+  preflightRefused: number;
+  /** Per datastore type: rows scanned and roles whose policy needs a change. */
+  byType: Record<string, { total: number; policyChanged: number }>;
 }
 
 export interface MigrationDeps {
@@ -162,18 +202,44 @@ export interface TagResult {
 // Policy analysis helpers
 // ---------------------------------------------------------------------------
 
+type PolicyDoc = {
+  Statement?: Array<{
+    Action?: string | string[];
+    Resource?: string | string[];
+  }>;
+} | null;
+
+function asArray(v: string | string[] | undefined): string[] {
+  if (v === undefined) return [];
+  return Array.isArray(v) ? v : [v];
+}
+
+/**
+ * True when the current inline policy is a pre-C3 provisioning policy
+ * (wildcard resource, Delete*, Create*, APIAccessAll) or grants anything
+ * the connect-only policy does not: an action or a resource outside the
+ * proposed statements (a wide data-plane grant such as table/* or
+ * collection/*).
+ */
 function policyNeedsMigration(
-  policyDoc: {
-    Statement?: Array<{ Action: string[]; Resource: string[] }>;
-  } | null,
+  policyDoc: PolicyDoc,
+  proposed: Array<{ actions: string[]; resources: string[] }>,
 ): boolean {
   if (!policyDoc?.Statement) return false;
+  const allowedActions = new Set(proposed.flatMap((p) => p.actions));
+  const allowedResources = new Set(proposed.flatMap((p) => p.resources));
   for (const stmt of policyDoc.Statement) {
+    const resources = asArray(stmt.Resource);
+    const actions = asArray(stmt.Action);
     // Check for wildcard resources
-    if (stmt.Resource?.includes("*")) return true;
+    if (resources.includes("*")) return true;
     // Check for destructive actions
-    for (const action of stmt.Action ?? []) {
+    for (const action of actions) {
       if (DESTRUCTIVE_PATTERN.test(action)) return true;
+      if (!allowedActions.has(action)) return true;
+    }
+    for (const resource of resources) {
+      if (!allowedResources.has(resource)) return true;
     }
   }
   return false;
@@ -435,6 +501,8 @@ export async function runMigration(
     skipped: 0,
     filtered: 0,
     errors: 0,
+    preflightRefused: 0,
+    byType: {},
   };
 
   // Build filter expression: supported types, excluding deleted/DELETING
@@ -522,9 +590,7 @@ export async function runMigration(
         // ---------------------------------------------------------------
         // 1. Policy resync: read current, compare, re-issue as connect-only
         // ---------------------------------------------------------------
-        let currentDoc: {
-          Statement?: Array<{ Action: string[]; Resource: string[] }>;
-        } | null = null;
+        let currentDoc: PolicyDoc = null;
         try {
           const resp = await iam.send(
             new GetRolePolicyCommand({
@@ -546,18 +612,65 @@ export async function runMigration(
         }
 
         // Build the connect-only policy from the adapter
-        const adapterType =
-          dsType === "RDS_POSTGRESQL" || dsType === "RDS_MYSQL"
-            ? dsType
-            : dsType;
-        const adapter = getAdapter(adapterType);
+        const adapter = getAdapter(dsType);
+
+        // Read-only ownership check (CIT-489): the resolver runs the adapter
+        // preflight on connect, update and test and refuses a resource that
+        // lacks the organisation's citadel:orgId tag. Types this script does
+        // not tag itself are checked here so the owner sees them first. The
+        // preflight also resolves identifiers (an OpenSearch collection name
+        // to its id) into the config the connect grant is built from, so it
+        // runs on a copy before requiredPolicies, as in the resolver.
+        let policyConfig = config;
+        if (!SELF_TAGGED_TYPES.has(dsType) && adapter.preflight) {
+          if (orgId) {
+            policyConfig = { ...config, dataStoreId: dsId, orgId };
+            try {
+              await adapter.preflight(policyConfig, {
+                dataStoreId: dsId,
+                orgId,
+                provisionMode: "CONNECT_EXISTING",
+                accountId,
+                region,
+              });
+              console.log(`    Ownership check passed`);
+            } catch {
+              // The adapter refusal is opaque by
+              // design; the outcome is counted and printed here.
+              console.log(
+                `    WOULD FAIL CLOSED: the ownership check refused ${dsId} ` +
+                  `(missing or foreign citadel:orgId tag, resource not found, ` +
+                  `or unreadable with these credentials)`,
+              );
+              summary.preflightRefused++;
+            }
+          } else {
+            console.log(`    SKIP ownership check: no orgId on row`);
+          }
+        }
+
         const connectPolicies = adapter.requiredPolicies(
-          config,
+          policyConfig,
           accountId,
           region,
         ).connect;
 
-        if (policyNeedsMigration(currentDoc)) {
+        if (connectPolicies.length === 0) {
+          console.log(
+            `    SKIP: no connect grant can be built from the config ` +
+              `(identifier missing or not verified); policy left unchanged`,
+          );
+          summary.skipped++;
+          continue;
+        }
+
+        const typeCounts = (summary.byType[dsType] ??= {
+          total: 0,
+          policyChanged: 0,
+        });
+        typeCounts.total++;
+
+        if (policyNeedsMigration(currentDoc, connectPolicies)) {
           const currentResources = (currentDoc?.Statement ?? []).flatMap(
             (s) => s.Resource ?? [],
           );
@@ -582,6 +695,7 @@ export async function runMigration(
             console.log(`    → Would call ensureRole (dry-run)`);
           }
           summary.policyChanged++;
+          typeCounts.policyChanged++;
         } else {
           console.log(`    Policy already connect-only — no change needed`);
           summary.policyAlreadyClean++;
@@ -647,12 +761,23 @@ export async function runMigration(
       `tag conflicts ${summary.tagConflict}, ` +
       `already tagged ${summary.tagAlreadyPresent}, ` +
       `skipped ${summary.skipped}, filtered ${summary.filtered}, ` +
+      `would fail closed ${summary.preflightRefused}, ` +
       `errors ${summary.errors}.`,
   );
 
-  if (summary.tagConflict > 0 || summary.errors > 0) {
+  console.log(`\nRoles ${apply ? "narrowed" : "to narrow"} by type:`);
+  for (const [type, c] of Object.entries(summary.byType).sort()) {
+    console.log(`  ${type}: ${c.policyChanged} of ${c.total}`);
+  }
+
+  if (
+    summary.tagConflict > 0 ||
+    summary.errors > 0 ||
+    summary.preflightRefused > 0
+  ) {
     console.log(
-      `\n⚠ ${summary.tagConflict} CONFLICT(s), ${summary.errors} ERROR(s) — review required.`,
+      `\n⚠ ${summary.tagConflict} CONFLICT(s), ${summary.errors} ERROR(s), ` +
+        `${summary.preflightRefused} would fail closed — review required.`,
     );
   }
 
@@ -710,6 +835,8 @@ async function main(): Promise<void> {
   const oss = new OpenSearchServerlessClient({ region });
   const pm = new PolicyManager();
   const { accountId } = await pm.getAccountContext();
+  // The adapters' platform clients take the region from the environment.
+  process.env.AWS_REGION = region;
 
   const summary = await runMigration(table, apply, dataStoreId, {
     ddb,
@@ -722,7 +849,11 @@ async function main(): Promise<void> {
     region,
   });
 
-  if (summary.tagConflict > 0 || summary.errors > 0) {
+  if (
+    summary.tagConflict > 0 ||
+    summary.errors > 0 ||
+    summary.preflightRefused > 0
+  ) {
     process.exit(1);
   }
 }
