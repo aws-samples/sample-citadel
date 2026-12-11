@@ -281,3 +281,31 @@ export async function callerMayReadRecordById(
   if (isOpenToOrganisation(record.status)) return true;
   return canReadRecordById(await viewerFromEvent(event), record);
 }
+
+/**
+ * By-id write gate for an AppSync resolver event (CIT-774): a write to a DRAFT
+ * record follows the by-id read rule, so only its creator or an admin may
+ * change it. A caller who fails gets `notFoundMessage` (the text the resolver
+ * gives for a missing record), so the record's existence does not leak, and
+ * nothing may be written. A record that is not DRAFT is not judged here: the
+ * caller's own role gate decides (an architect may still change an APPROVED
+ * agent, which returns it to DRAFT).
+ *
+ * Every by-id agent mutator calls this after its organisation check and kind
+ * guard; `agent-mutator-draft-guard.test.ts` fails when one does not. Fails
+ * closed on a missing event.
+ */
+export async function assertMayWriteRecordById(
+  event: unknown,
+  record: VisibleRecord,
+  notFoundMessage: string,
+): Promise<void> {
+  if (record.status !== "DRAFT") return;
+  if (
+    event === undefined ||
+    event === null ||
+    !(await callerMayReadRecordById(event, record))
+  ) {
+    throw new Error(notFoundMessage);
+  }
+}

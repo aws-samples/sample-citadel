@@ -33,6 +33,7 @@ import { assertRowOrg } from "../utils/row-org-access";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
 import {
+  assertMayWriteRecordById,
   callerMayReadRecordById,
   isRecordVisible,
   viewerFromEvent,
@@ -1360,10 +1361,10 @@ export async function updateAgentConfigRegistry(
   // gets the text of a missing record, so the record's existence does not leak
   // and nothing is written. A record that is not DRAFT keeps the CIT-640 role
   // gate below. Runs after the org gate and kind guard, before the role gate.
-  if (
-    event !== undefined &&
-    existing.status === "DRAFT" &&
-    !(await callerMayReadRecordById(event, {
+  // Every by-id agent mutator shares this helper (CIT-774).
+  await assertMayWriteRecordById(
+    event,
+    {
       status: existing.status,
       orgId: existingMeta.orgId,
       createdBy:
@@ -1371,10 +1372,9 @@ export async function updateAgentConfigRegistry(
           ? storedMeta.createdBy
           : undefined,
       orgUnknown: existingMeta.orgId === undefined,
-    }))
-  ) {
-    throw new Error(`Agent config not found: ${input.agentId}`);
-  }
+    },
+    `Agent config not found: ${input.agentId}`,
+  );
 
   // CIT-640 role gate, after the org gate and kind guard (so a cross-org
   // caller learns nothing) and before any trust-path or tag work. Deprecating
@@ -1911,6 +1911,20 @@ export async function deleteAgentConfigRegistry(
       throw new Error(`Agent config not found: ${agentId}`);
     }
 
+    // CIT-774: a DRAFT may be deleted only by its creator or an admin (the
+    // by-id read rule); anyone else gets the not-found text, and no audit row
+    // or delete follows.
+    await assertMayWriteRecordById(
+      event,
+      {
+        status: mapped.registryStatus ?? undefined,
+        orgId: mapped.orgId,
+        createdBy: mapped.createdBy,
+        orgUnknown: mapped.orgUnknown,
+      },
+      `Agent config not found: ${agentId}`,
+    );
+
     assertMayChangeAgent(agentId, event, "delete");
 
     if (isGatewayPublished(existing)) {
@@ -2051,6 +2065,20 @@ export async function publishAgentManifestRegistry(
   if (resolveKind(existing) !== "agent") {
     throw new Error(`Agent config not found: ${agentId}`);
   }
+
+  // CIT-774: a DRAFT may be changed only by its creator or an admin (the
+  // by-id read rule); anyone else gets the not-found text. Runs before the
+  // role gate, as in updateAgentConfigRegistry (CIT-767).
+  await assertMayWriteRecordById(
+    event,
+    {
+      status: mapped.registryStatus ?? undefined,
+      orgId: mapped.orgId,
+      createdBy: mapped.createdBy,
+      orgUnknown: mapped.orgUnknown,
+    },
+    `Agent config not found: ${agentId}`,
+  );
 
   if (
     !isAdminFromEvent(event) &&
@@ -2774,6 +2802,23 @@ async function deleteAgentConfig(
     if (kind !== undefined && kind !== "agent") {
       throw new Error(`Agent config not found: ${agentId}`);
     }
+
+    // CIT-774: the same creator-only DRAFT rule as the Registry path. A row
+    // with no registryStatus (a legacy row) is not DRAFT and is not judged.
+    await assertMayWriteRecordById(
+      event,
+      {
+        status:
+          typeof row.registryStatus === "string"
+            ? row.registryStatus
+            : undefined,
+        orgId: typeof row.orgId === "string" ? row.orgId : undefined,
+        createdBy:
+          typeof row.createdBy === "string" ? row.createdBy : undefined,
+        orgUnknown: typeof row.orgId !== "string",
+      },
+      `Agent config not found: ${agentId}`,
+    );
 
     assertMayChangeAgent(agentId, event, "delete");
 

@@ -47,8 +47,10 @@ const ADMIN = {
   "cognito:groups": ["admin"],
 };
 const SHARED_ORG = "All Organizations";
+// The architect who writes is the record's creator: a DRAFT is written by its
+// creator or an admin (CIT-774); these tests are about the code binding.
 const WRITER = {
-  sub: "writer-1",
+  sub: READER.sub,
   "custom:organization": ORG_ID,
   "cognito:groups": ["architect"],
 };
@@ -467,14 +469,14 @@ describe("agent-code-resolver — code binding (CIT-625)", () => {
     });
 
     test("the stamp keeps the record's other metadata", async () => {
-      mockRecord({ createdBy: "someone" });
+      mockRecord({ icon: "kept-icon" });
       s3Mock.on(PutObjectCommand).resolves({ VersionId: "v2" });
 
       await handler(updateEvent(CODE));
 
       expect(stampedMeta(0)).toMatchObject({
         ...BASE_META,
-        createdBy: "someone",
+        icon: "kept-icon",
       });
     });
 

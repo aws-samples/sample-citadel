@@ -174,8 +174,11 @@ load a draft they created.
 agent-kind check (CIT-757). A caller who may not read the record by id gets
 `Access denied: agent <id> not found`, the message the kind guard uses, so
 the source of another user's `DRAFT` or `PENDING_APPROVAL` agent is not served
-and the refusal does not reveal that the agent exists. `updateAgentCode` is
-unchanged: it keeps its architect role gate.
+and the refusal does not reveal that the agent exists. `updateAgentCode`
+keeps its architect role gate and applies the same rule to a `DRAFT` (CIT-774):
+only the creator or an admin replaces the code of a `DRAFT`, and any other
+caller gets the same `Access denied: agent <id> not found`. A record that is
+not `DRAFT` keeps the architect rule.
 
 Things deliberately NOT org-scoped: ADRs, ProgramReviews,
 ExecutionSpecifications, AgentDesignAssessments, AuthorityUnits, CaseLaw,

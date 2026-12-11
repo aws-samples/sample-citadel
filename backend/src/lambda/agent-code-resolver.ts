@@ -15,7 +15,10 @@ import {
   AgentCustomMetadata,
 } from "../services/registry-service";
 import { resolveKind } from "../utils/citadel-kind";
-import { callerMayReadRecordById } from "../utils/record-visibility";
+import {
+  assertMayWriteRecordById,
+  callerMayReadRecordById,
+} from "../utils/record-visibility";
 import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
@@ -350,7 +353,8 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
   // creator, an admin, or (for PENDING_APPROVAL) an architect, exactly as the
   // config read hides the record. Same message as the kind guard, so the
   // caller cannot tell a hidden agent from a missing one. The write path
-  // (updateAgentCode) keeps its architect role gate.
+  // (updateAgentCode) keeps its architect role gate and applies the DRAFT rule
+  // for writes (CIT-774).
   const mapped = getRegistryService().mapToAgentConfig(rec);
   if (
     !(await callerMayReadRecordById(event, {
@@ -488,6 +492,22 @@ async function updateAgentCode(args: UpdateAgentCodeArgs, event: unknown) {
   if (resolveKind(rec) !== "agent") {
     throw new Error(`Access denied: agent ${agentId} not found`);
   }
+
+  // CIT-774: a write by id follows the by-id read rule (CIT-757) for a DRAFT.
+  // Only its creator or an admin may replace the code of another user's DRAFT;
+  // anyone else gets the not-found text of getAgentCode and nothing is
+  // written. A record that is not DRAFT keeps the architect role gate above.
+  const mapped = getRegistryService().mapToAgentConfig(rec);
+  await assertMayWriteRecordById(
+    event,
+    {
+      status: mapped.registryStatus ?? undefined,
+      orgId: mapped.orgId,
+      createdBy: mapped.createdBy,
+      orgUnknown: mapped.orgUnknown,
+    },
+    `Access denied: agent ${agentId} not found`,
+  );
 
   try {
     // Get agent config from DynamoDB to retrieve filename

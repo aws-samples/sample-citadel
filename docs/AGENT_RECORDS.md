@@ -211,7 +211,14 @@ any other caller, an architect included, gets the text of a missing record
 (`Agent config not found`) and nothing is written. A `DRAFT` with no recorded
 creator can be changed by an admin or an architect of the organisation, not by
 other members. `updateToolConfig` on the Registry path applies the same rule to
-a `DRAFT` tool (`Tool config not found`). A record that is not `DRAFT` keeps the
+a `DRAFT` tool (`Tool config not found`). The other by-id agent writes apply the
+same rule to a `DRAFT` through one helper, `assertMayWriteRecordById`
+(CIT-774): `updateAgentCode` (`Access denied: agent <id> not found`),
+`publishAgentManifest` on the Registry path only, and `deleteAgentConfig` on the
+Registry path and on the legacy path (`Agent config not found`; a legacy row
+counts as `DRAFT` when its `registryStatus` says so). The legacy
+`publishAgentManifest` takes no event and has no organisation or role check; it
+is unchanged. A record that is not `DRAFT` keeps the
 role rule above. The role check reads the token's groups and is not staged by
 the role-gate mode. The legacy
 (non-Registry) update path is unchanged. `activateProjectAgents` and
