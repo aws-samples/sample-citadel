@@ -456,7 +456,9 @@ class TestConstitutionalLayerParsability:
 
 ECHO_AGENT_ID = "demo-echo-agent"
 ECHO_MODULE_FILENAME = "demo_echo_agent.py"
-ECHO_MODULE_S3_KEY = f"agents/{ECHO_MODULE_FILENAME}"
+# The module is written to its own scoped key. This run has no registry, so
+# the key is scoped by the agent name (the id the worker reads).
+ECHO_MODULE_S3_KEY = f"agents/{ECHO_AGENT_ID}/{ECHO_MODULE_FILENAME}"
 
 
 def _create_event():
@@ -527,7 +529,7 @@ class TestSeedEchoAgent:
         assert "worker" in echo.get("categories", [])
 
     def test_echo_module_uploaded_to_code_bucket_when_set(self):
-        """When AGENT_BUCKET_NAME is set, the module lands at agents/<filename>."""
+        """When AGENT_BUCKET_NAME is set, the module lands at its scoped key."""
         _table, mock_s3, _send, _items = self._run_create(bucket="citadel-code-bucket")
 
         assert mock_s3.put_object.called, "expected the echo module to be uploaded"

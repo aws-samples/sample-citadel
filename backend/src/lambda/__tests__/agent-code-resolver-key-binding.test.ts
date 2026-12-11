@@ -5,10 +5,11 @@
  * - Traversal filenames are refused with an opaque error.
  * - Sibling-record keys cannot be addressed.
  * - Basename-only filenames are accepted.
- * - Legacy fallback works for reads when scoped key is absent.
+ * - A read never falls back to a flat `agents/{basename}` key (CIT-750).
  * - Writes always go to the scoped key.
  * - CloudWatch metric is emitted on rejection.
  */
+import { createHash } from "crypto";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
   S3Client,
@@ -40,7 +41,18 @@ const WRITER_IDENTITY = {
   "cognito:groups": ["architect"],
 };
 
-function mockAuthorizedAgent(agentId: string): void {
+/** The binding a record names: its own scoped key and the digest of its code. */
+function boundTo(agentId: string, basename: string, code: string) {
+  return {
+    codeKey: `agents/${agentId}/${basename}`,
+    codeSha256: createHash("sha256").update(code, "utf8").digest("hex"),
+  };
+}
+
+function mockAuthorizedAgent(
+  agentId: string,
+  extraMeta: Record<string, unknown> = {},
+): void {
   // updateAgentCode returns an APPROVED agent to DRAFT before writing code.
   registryMock.on(UpdateRegistryRecordCommand).resolves({
     recordId: agentId,
@@ -59,6 +71,7 @@ function mockAuthorizedAgent(agentId: string): void {
           state: "active",
           manifest: { note: "marks record type=agent" },
           orgId: ORG_ID,
+          ...extraMeta,
         }),
       },
     },
@@ -164,7 +177,10 @@ describe("agent-code-resolver key binding (C10)", () => {
     test("a config filename pointing at another record's prefix is stripped to basename", async () => {
       // config.filename = "other-agent-id/stolen.py" — the basename "stolen.py"
       // is extracted and scoped under the calling agent's own prefix.
-      mockAuthorizedAgent("agent-a");
+      mockAuthorizedAgent(
+        "agent-a",
+        boundTo("agent-a", "stolen.py", "# agent-a's code"),
+      );
       dynamoMock.on(GetCommand).resolves({
         Item: {
           agentId: "agent-a",
@@ -215,7 +231,7 @@ describe("agent-code-resolver key binding (C10)", () => {
 
   describe("basename-only accepted", () => {
     test("simple Python filename resolves to scoped key", async () => {
-      mockAuthorizedAgent("a1");
+      mockAuthorizedAgent("a1", boundTo("a1", "my_agent.py", "# code"));
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "a1", config: { filename: "my_agent.py" } },
       });
@@ -234,7 +250,7 @@ describe("agent-code-resolver key binding (C10)", () => {
     });
 
     test("undefined filename defaults to {agentId}.py scoped key", async () => {
-      mockAuthorizedAgent("a1");
+      mockAuthorizedAgent("a1", boundTo("a1", "a1.py", "# code"));
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "a1", config: {} },
       });
@@ -254,11 +270,11 @@ describe("agent-code-resolver key binding (C10)", () => {
   });
 
   // -------------------------------------------------------------------------
-  // Legacy fallback behaviour
+  // No flat fallback (CIT-750)
   // -------------------------------------------------------------------------
 
-  describe("legacy fallback", () => {
-    test("getAgentCode falls back to legacy flat key when scoped key is absent", async () => {
+  describe("no flat fallback", () => {
+    test("getAgentCode on a record without a binding reads nothing, even when a flat object exists", async () => {
       mockAuthorizedAgent("seeded-agent");
       dynamoMock.on(GetCommand).resolves({
         Item: {
@@ -266,27 +282,18 @@ describe("agent-code-resolver key binding (C10)", () => {
           config: { filename: "demo_echo_agent.py" },
         },
       });
-
-      const noSuchKeyError = new Error("NoSuchKey");
-      noSuchKeyError.name = "NoSuchKey";
-
       s3Mock
-        .on(GetObjectCommand, {
-          Key: "agents/seeded-agent/demo_echo_agent.py",
-        })
-        .rejects(noSuchKeyError)
         .on(GetObjectCommand, { Key: "agents/demo_echo_agent.py" })
-        .resolves({
-          Body: s3Body("# seeded code"),
-          VersionId: "v-legacy",
-        });
+        .resolves({ Body: s3Body("# flat object"), VersionId: "v-legacy" });
+      jest.spyOn(console, "warn").mockImplementation(() => {});
 
       const result = (await handler(
         makeEvent("getAgentCode", { agentId: "seeded-agent" }, READER_IDENTITY),
-      )) as { code: string; version: string };
+      )) as { code: string; version: string | null };
 
-      expect(result.code).toBe("# seeded code");
-      expect(result.version).toBe("v-legacy");
+      expect(result.code).not.toContain("# flat object");
+      expect(result.version).toBeNull();
+      expect(s3Mock.commandCalls(GetObjectCommand)).toHaveLength(0);
     });
 
     test("updateAgentCode always writes to scoped key (never legacy)", async () => {
@@ -314,13 +321,10 @@ describe("agent-code-resolver key binding (C10)", () => {
       );
     });
 
-    test("returns default template when both scoped and legacy keys are missing", async () => {
+    test("returns the default template for a new record and makes no S3 call", async () => {
       mockAuthorizedAgent("brand-new");
       dynamoMock.on(GetCommand).resolves({});
-
-      const noSuchKeyError = new Error("NoSuchKey");
-      noSuchKeyError.name = "NoSuchKey";
-      s3Mock.on(GetObjectCommand).rejects(noSuchKeyError);
+      jest.spyOn(console, "warn").mockImplementation(() => {});
 
       const result = (await handler(
         makeEvent("getAgentCode", { agentId: "brand-new" }, READER_IDENTITY),
@@ -328,14 +332,7 @@ describe("agent-code-resolver key binding (C10)", () => {
 
       expect(result.code).toContain("def handler");
       expect(result.version).toBeNull();
-
-      // Should have tried scoped then legacy
-      const getCalls = s3Mock.commandCalls(GetObjectCommand);
-      expect(getCalls).toHaveLength(2);
-      expect(getCalls[0].args[0].input.Key).toBe(
-        "agents/brand-new/brand-new.py",
-      );
-      expect(getCalls[1].args[0].input.Key).toBe("agents/brand-new.py");
+      expect(s3Mock.commandCalls(GetObjectCommand)).toHaveLength(0);
     });
   });
 
@@ -348,7 +345,7 @@ describe("agent-code-resolver key binding (C10)", () => {
 
   describe("CIT-297/C10: raw config.filename residual is safe", () => {
     test("a subdirectory config.filename is stripped to basename before use as S3 key", async () => {
-      mockAuthorizedAgent("a1");
+      mockAuthorizedAgent("a1", boundTo("a1", "agent.py", "code"));
       dynamoMock.on(GetCommand).resolves({
         Item: {
           agentId: "a1",
