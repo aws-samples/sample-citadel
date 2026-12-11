@@ -591,8 +591,13 @@ mode, as before.
 The intake path sends its session id, which is the Project id, in
 `agent_input.projectId`. A Supervisor fabrication carries no Project id, and
 none is invented for it, so `strict` refuses it. The Supervisor drops any
-Project id or `grandfathered` key the model puts in its tool input, and the
-gate ignores `grandfathered` on a request with no Project id. The rules, the finding and
+Project id or `grandfathered` key the model puts in its tool input when the
+message goes to the fabricator queue, and the gate ignores `grandfathered` on a
+request with no Project id. The Supervisor picks the queue itself
+(CIT-772): the system `fabricator` agent goes to `FABRICATOR_QUEUE_URL`, every
+other agent to `WORKER_QUEUE_URL`, and an agent config's `action.target` is
+not used for routing (a mismatch is logged). With the variable unset the
+Supervisor sends nothing. The rules, the finding and
 the grants are in
 [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#56-fabrication-needs-a-project-id-cit-681-cit-714).
 

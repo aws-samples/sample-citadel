@@ -1570,6 +1570,19 @@ _FABRICATOR_UNTRUSTED_INPUT_KEYS = frozenset({
 })
 
 
+def _queue_url_for_agent(agent_name):
+    """The SQS queue the Supervisor sends ``agent_name``'s call to (CIT-772).
+
+    The server decides, never the agent's own config: an architect writes that
+    config, so its ``action.target`` is untrusted. The system ``fabricator``
+    agent goes to ``FABRICATOR_QUEUE_URL``; every other agent goes to
+    ``WORKER_QUEUE_URL``. Read at call time. Returns ``None`` when the needed
+    variable is unset or empty, and the caller refuses the dispatch.
+    """
+    name = 'FABRICATOR_QUEUE_URL' if agent_name == _FABRICATOR_AGENT_NAME else 'WORKER_QUEUE_URL'
+    return os.environ.get(name) or None
+
+
 def process_agent_call(agents_config, orchestration, agent_name, agent_input, agent_use_id, *, supervisor_usage=None):
     agent_config = next(
         (agent for agent in agents_config['agents'] if agent['name'] == agent_name), None)
@@ -1597,18 +1610,44 @@ def process_agent_call(agents_config, orchestration, agent_name, agent_input, ag
         )
         return
 
+    action = agent_config["action"]
+    action_type = action["type"]
+    target = action["target"]
+    if action_type == "sqs":
+        # CIT-772: the queue comes from the server, not from the agent's own
+        # config. Fail closed when it is not configured.
+        queue = _queue_url_for_agent(agent_name)
+        if queue is None:
+            logger.error(
+                "process_agent_call refused: no dispatch queue is configured "
+                "for agent %r (orchestration %r); nothing was sent.",
+                agent_name,
+                orchestration.get("orchestrationId"),
+            )
+            return
+        if target != queue:
+            logger.warning(
+                "agent %r config action.target does not match the server's "
+                "dispatch queue; using the server's queue (config target %.200r).",
+                agent_name,
+                target,
+            )
+        target = queue
+
     # CIT-681: the fabricator reads a Project id (and ``grandfathered``) from
     # agent_input. The model writes this input, so for the fabricator it must
     # not be able to supply them: a Supervisor fabrication carries no Project.
-    if agent_name == _FABRICATOR_AGENT_NAME and isinstance(agent_input, dict):
+    # CIT-772: strip by destination too, so the keys never reach the
+    # fabricator queue whatever the agent is called.
+    _fabricator_queue = os.environ.get('FABRICATOR_QUEUE_URL')
+    _to_fabricator = agent_name == _FABRICATOR_AGENT_NAME or (
+        action_type == "sqs" and bool(_fabricator_queue) and target == _fabricator_queue
+    )
+    if _to_fabricator and isinstance(agent_input, dict):
         agent_input = {
             k: v for k, v in agent_input.items()
             if k not in _FABRICATOR_UNTRUSTED_INPUT_KEYS
         }
-
-    action = agent_config["action"]
-    action_type = action["type"]
-    target = action["target"]
     payload = {
         "agent_input": agent_input,
         "orchestration_id": orchestration["orchestrationId"],
