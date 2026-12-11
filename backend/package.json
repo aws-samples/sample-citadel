@@ -30,6 +30,7 @@
     "backfill:registry-status": "ts-node scripts/backfill-registry-status.ts",
     "backfill:membership-roles": "ts-node scripts/backfill-membership-roles.ts",
     "backfill:worker-state-ttl": "ts-node scripts/backfill-worker-state-ttl.ts",
+    "apps:set-authorizer-ttl": "ts-node scripts/set-app-authorizer-ttl.ts",
     "agents:bind-flat-code": "ts-node scripts/bind-flat-agent-code.ts",
     "backfill:user-org-membership": "ts-node scripts/backfill-user-org-membership.ts",
     "datastores:scan-s3-tags": "ts-node --project tsconfig.scripts.json scripts/scan-s3-datastore-tags.ts",
