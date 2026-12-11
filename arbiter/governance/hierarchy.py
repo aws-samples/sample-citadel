@@ -55,9 +55,11 @@ from .models import (
 )
 from .policy_validation import (
     FAIL_CLOSED_KEY,
+    INERT_CONTRACT_CODES,
     UNKNOWN_PATTERN_KEY,
     parse_expiry,
     problem_code,
+    validate_contract,
     validate_case_law,
     validate_layer_rules,
     validate_rule,
@@ -406,8 +408,6 @@ def _unset_table_layers(
             layers.append(
                 ConstitutionalLayer(
                     layer_id=f"{_TABLE_UNSET_LAYER_PREFIX}{env_var}",
-                    layer_type="global",
-                    applies_to=["*"],
                     rules=[
                         {
                             "field": _TABLE_UNSET_PROBLEM,
@@ -478,7 +478,11 @@ def _authority_unit_from_item(
     )
 
 
-def _composition_contract_from_item(item: dict) -> CompositionContract | None:
+def _composition_contract_from_item(
+    item: dict,
+    enforcement_mode: str | None = None,
+    tally: PolicyTally | None = None,
+) -> CompositionContract | None:
     try:
         contract_id = item["contractId"]
         party_a = item["partyA"]
@@ -490,8 +494,20 @@ def _composition_contract_from_item(item: dict) -> CompositionContract | None:
             list(item.keys()),
         )
         return None
-    invariants = _maybe_json(item.get("invariants"), []) or []
-    stop_rights = _maybe_json(item.get("stopRights"), []) or []
+    problems = validate_contract(item)
+    fail_closed = False
+    if problems:
+        # A party that is not a non-empty string can never match a request
+        # (and a list party is unhashable): the row is inert in every mode.
+        inert = any(problem_code(p) in INERT_CONTRACT_CODES for p in problems)
+        _note_policy_defect(
+            "contract", contract_id, problems, enforcement_mode, tally, always_skip=inert
+        )
+        if inert:
+            return None
+        # Strict keeps the row and flags it. Dropping it would let the pair
+        # fall through to the single-domain permit.
+        fail_closed = enforcement_mode == "strict"
     try:
         conflict_resolution = ConflictResolution(
             item.get("conflictResolution", ConflictResolution.DEFAULT_DENY.value)
@@ -503,11 +519,10 @@ def _composition_contract_from_item(item: dict) -> CompositionContract | None:
         party_a=party_a,
         party_b=party_b,
         authority_precedence=item.get("authorityPrecedence", "none"),
-        invariants=list(invariants),
         conflict_resolution=conflict_resolution,
-        stop_rights=list(stop_rights),
         scope=_scope_from_item(item),
         escalation_path=item.get("escalationPath"),
+        fail_closed=fail_closed,
     )
 
 
@@ -604,7 +619,6 @@ def _constitutional_layer_from_item(
             list(item.keys()),
         )
         return None
-    applies_to = _maybe_json(item.get("appliesTo"), []) or []
     rules = list(_maybe_json(item.get("rules"), []) or [])
     blob_problems = validate_layer_rules(item.get("rules"))
     if blob_problems:
@@ -625,10 +639,7 @@ def _constitutional_layer_from_item(
         rules = checked
     return ConstitutionalLayer(
         layer_id=layer_id,
-        layer_type=item.get("layerType", "global"),
-        applies_to=list(applies_to),
         rules=list(rules),
-        parent_layer_id=item.get("parentLayerId"),
     )
 
 
@@ -651,15 +662,19 @@ def _load_authority_units(enforcement_mode: str | None = None) -> list[Authority
     return result
 
 
-def _load_composition_contracts() -> list[CompositionContract]:
+def _load_composition_contracts(
+    enforcement_mode: str | None = None,
+) -> list[CompositionContract]:
     items = _scan_table_by_env("COMPOSITION_CONTRACTS_TABLE")
     if items is None:
         return []
     result: list[CompositionContract] = []
+    tally: PolicyTally = {}
     for item in items:
-        contract = _composition_contract_from_item(item)
+        contract = _composition_contract_from_item(item, enforcement_mode, tally)
         if contract is not None:
             result.append(contract)
+    _flush_policy_tally(tally)
     return result
 
 
@@ -746,15 +761,16 @@ def project_for_requesting_agent(
       another action or a non-``tool:`` target;
     * every constitutional layer.
 
-    Everything else is dropped. Four fields that nothing in the engine or in
+    Everything else is dropped. Three fields that nothing in the engine or in
     the child's gates reads are blanked on the rows that stay: ``encoded_by``
-    (the adjudicator identity) and ``scope_of_applicability`` on case law,
-    ``delegation_source`` (the grantor's unit id) on units, and ``applies_to``
-    (agent ids and domain names) on constitutional layers. They are read by the
-    loader and the seed and admin tools only. The mode, the cutoff and the
-    layers' ids, types, rules and parents are unchanged. Like
-    ``_with_org_cutoff``, the cached state shared by every caller is never
-    mutated.
+    (the adjudicator identity) and ``scope_of_applicability`` on case law, and
+    ``delegation_source`` (the grantor's unit id) on units. They are read by the
+    loader and the seed and admin tools only. The contract fields ``invariants``
+    and ``stop_rights`` and the layer fields ``layer_type``, ``applies_to`` and
+    ``parent_layer_id`` are not loaded at all, so the snapshot never holds them
+    (CIT-687). The mode, the cutoff and the layers' ids and rules are
+    unchanged. Like ``_with_org_cutoff``, the cached state shared by every
+    caller is never mutated.
     """
     units = [
         replace(u, delegation_source=None)
@@ -794,9 +810,7 @@ def project_for_requesting_agent(
         composition_contracts=[
             c for c in state.composition_contracts if _contract_reachable(c)
         ],
-        constitutional_layers=[
-            replace(layer, applies_to=[]) for layer in state.constitutional_layers
-        ],
+        constitutional_layers=list(state.constitutional_layers),
         case_law=[
             replace(e, encoded_by="", scope_of_applicability={})
             for e in state.case_law
@@ -1474,7 +1488,7 @@ def load_governance_state(
     authority_units = _apply_registry_filter(
         _load_authority_units(enforcement_mode), registry_id
     )
-    composition_contracts = _load_composition_contracts()
+    composition_contracts = _load_composition_contracts(enforcement_mode)
     case_law = _load_case_law(enforcement_mode)
     constitutional_layers = _load_constitutional_layers(enforcement_mode)
     table_tally: PolicyTally = {}

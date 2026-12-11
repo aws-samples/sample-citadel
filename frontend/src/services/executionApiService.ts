@@ -46,8 +46,8 @@ const GET_EXECUTION = `
 `;
 
 const LIST_EXECUTIONS = `
-  query ListExecutions($workflowId: ID!) {
-    listExecutions(workflowId: $workflowId) {
+  query ListExecutions($workflowId: ID!, $limit: Int, $nextToken: String) {
+    listExecutions(workflowId: $workflowId, limit: $limit, nextToken: $nextToken) {
       items {
         executionId
         workflowId
@@ -220,10 +220,17 @@ class ExecutionApiService {
     return response.getExecution;
   }
 
-  async listExecutions(workflowId: string) {
+  async listExecutions(workflowId: string, options?: { limit?: number; nextToken?: string }) {
+    const variables: { workflowId: string; limit?: number; nextToken?: string } = { workflowId };
+    if (options?.limit !== undefined) {
+      variables.limit = options.limit;
+    }
+    if (options?.nextToken) {
+      variables.nextToken = options.nextToken;
+    }
     const response = await serverService.query<{ listExecutions: { items: any[]; nextToken: string | null } }>(
       LIST_EXECUTIONS,
-      { workflowId }
+      variables
     );
     return response.listExecutions;
   }

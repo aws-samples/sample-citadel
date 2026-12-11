@@ -1,10 +1,12 @@
 /**
- * Agent code binding in agent-code-resolver (CIT-625, Continuum 01a2484c4c92).
+ * Agent code binding in agent-code-resolver (CIT-625, CIT-750; Continuum
+ * 01a2484c4c92 and 01a25ce23522).
  *
- * A record the fabricator bound (it carries `codeSha256` and/or `codeKey`) is
- * read from its own scoped key only: no flat fallback, a foreign `codeKey` is
- * refused, and the object's digest must match. A legacy record (neither field)
- * keeps the flat fallback and emits the `LegacyAgentKeyFallback` metric.
+ * A record names its code with `codeKey` and `codeSha256`. A read serves it
+ * from the record's own scoped key only when it carries BOTH, `codeKey` equals
+ * that key and the object's digest matches. A record without both fails
+ * closed: nothing is read from S3 and in particular not the shared flat key
+ * `agents/{basename}`, whose basename is the creator's `config.filename`.
  * updateAgentCode re-stamps `codeKey` / `codeSha256` after the write.
  */
 import { createHash } from "crypto";
@@ -19,6 +21,7 @@ import {
   GetRegistryRecordCommand,
   UpdateRegistryRecordCommand,
 } from "@aws-sdk/client-agent-registry-control";
+import * as fc from "fast-check";
 import { mockClient } from "aws-sdk-client-mock";
 import { Readable } from "stream";
 import { sdkStreamMixin } from "@smithy/util-stream";
@@ -38,6 +41,12 @@ const SHA = createHash("sha256").update(CODE, "utf8").digest("hex");
 const SCOPED_KEY = `agents/${AGENT_ID}/my_agent.py`;
 const FLAT_KEY = "agents/my_agent.py";
 const READER = { sub: "reader-1", "custom:organization": ORG_ID };
+const ADMIN = {
+  sub: "admin-1",
+  "custom:organization": ORG_ID,
+  "cognito:groups": ["admin"],
+};
+const SHARED_ORG = "All Organizations";
 const WRITER = {
   sub: "writer-1",
   "custom:organization": ORG_ID,
@@ -84,11 +93,11 @@ function noSuchKey(): Error {
   return err;
 }
 
-const getEvent = (): HandlerEvent =>
+const getEvent = (identity: unknown = READER): HandlerEvent =>
   ({
     info: { fieldName: "getAgentCode" },
     arguments: { agentId: AGENT_ID },
-    identity: READER,
+    identity,
   }) as unknown as HandlerEvent;
 
 const updateEvent = (code: string): HandlerEvent =>
@@ -102,12 +111,6 @@ function requestedKeys(): string[] {
   return s3Mock
     .commandCalls(GetObjectCommand)
     .map((c) => c.args[0].input.Key as string);
-}
-
-function metricLines(spy: jest.SpyInstance, name: string): string[] {
-  return spy.mock.calls
-    .map((c) => String(c[0]))
-    .filter((line) => line.includes(`"${name}"`) && line.includes("_aws"));
 }
 
 describe("agent-code-resolver — code binding (CIT-625)", () => {
@@ -143,17 +146,6 @@ describe("agent-code-resolver — code binding (CIT-625)", () => {
       expect(requestedKeys()).toEqual([SCOPED_KEY]);
     });
 
-    test("digest alone (no codeKey) also binds the record", async () => {
-      mockRecord({ codeSha256: SHA });
-      s3Mock
-        .on(GetObjectCommand, { Key: SCOPED_KEY })
-        .resolves({ Body: body(CODE), VersionId: "v1" });
-
-      const result = (await handler(getEvent())) as { code: string };
-
-      expect(result.code).toBe(CODE);
-    });
-
     test("an uppercase digest in the metadata still matches", async () => {
       mockRecord({ codeSha256: SHA.toUpperCase(), codeKey: SCOPED_KEY });
       s3Mock
@@ -173,17 +165,6 @@ describe("agent-code-resolver — code binding (CIT-625)", () => {
       jest.spyOn(console, "error").mockImplementation(() => {});
 
       await expect(handler(getEvent())).rejects.toThrow(/integrity check/);
-    });
-
-    test("a malformed digest value fails closed instead of reading as legacy", async () => {
-      mockRecord({ codeSha256: 12345 });
-      s3Mock
-        .on(GetObjectCommand, { Key: SCOPED_KEY })
-        .resolves({ Body: body(CODE), VersionId: "v1" });
-      jest.spyOn(console, "error").mockImplementation(() => {});
-
-      await expect(handler(getEvent())).rejects.toThrow(/integrity check/);
-      expect(requestedKeys()).toEqual([SCOPED_KEY]);
     });
 
     test("a missing scoped object makes no flat read", async () => {
@@ -215,55 +196,236 @@ describe("agent-code-resolver — code binding (CIT-625)", () => {
       expect(requestedKeys()).toEqual([]);
     });
 
-    test("a bound record emits no legacy-fallback metric", async () => {
+    test("a bound record reads exactly one S3 object, its own", async () => {
       mockRecord({ codeSha256: SHA, codeKey: SCOPED_KEY });
       s3Mock
         .on(GetObjectCommand, { Key: SCOPED_KEY })
         .resolves({ Body: body(CODE), VersionId: "v1" });
-      const log = jest.spyOn(console, "log").mockImplementation(() => {});
 
       await handler(getEvent());
 
-      expect(metricLines(log, "LegacyAgentKeyFallback")).toEqual([]);
+      expect(requestedKeys()).toEqual([SCOPED_KEY]);
     });
   });
 
-  describe("getAgentCode on a legacy record (no digest, no key)", () => {
-    test("falls back to the flat key and emits LegacyAgentKeyFallback", async () => {
-      mockRecord({});
-      s3Mock.on(GetObjectCommand, { Key: SCOPED_KEY }).rejects(noSuchKey());
+  describe("getAgentCode on a record without a code key and digest", () => {
+    // The reproduced exploit (Continuum 01a25ce23522): a record in the
+    // caller's own organisation names another tenant's object through
+    // config.filename. The object sits at the shared flat key.
+    const VICTIM_FLAT_KEY = "agents/victim_billing_agent.py";
+
+    function victimFlatObject(): void {
+      dynamoMock.on(GetCommand).resolves({
+        Item: {
+          agentId: AGENT_ID,
+          config: { filename: "victim_billing_agent.py" },
+        },
+      });
       s3Mock
-        .on(GetObjectCommand, { Key: FLAT_KEY })
-        .resolves({ Body: body("# seeded"), VersionId: "v-legacy" });
-      const log = jest.spyOn(console, "log").mockImplementation(() => {});
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        .on(GetObjectCommand, { Key: VICTIM_FLAT_KEY })
+        .resolves({ Body: body("# VICTIM TENANT SOURCE"), VersionId: "v9" });
+    }
 
-      const result = (await handler(getEvent())) as { code: string };
+    test("does not return another tenant's flat object and reads nothing", async () => {
+      mockRecord({});
+      victimFlatObject();
+      jest.spyOn(console, "warn").mockImplementation(() => {});
 
-      expect(result.code).toBe("# seeded");
-      expect(requestedKeys()).toEqual([SCOPED_KEY, FLAT_KEY]);
-      const metrics = metricLines(log, "LegacyAgentKeyFallback");
-      expect(metrics).toHaveLength(1);
-      expect(JSON.parse(metrics[0])._aws.CloudWatchMetrics[0].Metrics).toEqual([
-        { Name: "LegacyAgentKeyFallback", Unit: "Count" },
-      ]);
-      expect(
-        warn.mock.calls.some((c) =>
-          String(c[0]).includes("legacy_code_key_fallback"),
-        ),
-      ).toBe(true);
+      const result = (await handler(getEvent())) as {
+        code: string;
+        version: string | null;
+      };
+
+      expect(result.code).not.toContain("VICTIM");
+      expect(result.code).toContain("Add your agent code here");
+      expect(result.version).toBeNull();
+      expect(requestedKeys()).toEqual([]);
     });
 
-    test("a scoped hit is not a fallback and emits no metric", async () => {
+    test("an unbound record's own scoped object is not read either", async () => {
       mockRecord({});
       s3Mock
         .on(GetObjectCommand, { Key: SCOPED_KEY })
-        .resolves({ Body: body("# scoped"), VersionId: "v1" });
-      const log = jest.spyOn(console, "log").mockImplementation(() => {});
+        .resolves({ Body: body("# scoped, unverified"), VersionId: "v1" });
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const result = (await handler(getEvent())) as { code: string };
+
+      expect(result.code).not.toContain("scoped, unverified");
+      expect(requestedKeys()).toEqual([]);
+    });
+
+    test("a platform-shared record without a binding is not read from the flat key", async () => {
+      mockRecord({ orgId: SHARED_ORG });
+      dynamoMock.on(GetCommand).resolves({
+        Item: { agentId: AGENT_ID, config: { filename: "demo_echo_agent.py" } },
+      });
+      s3Mock
+        .on(GetObjectCommand, { Key: "agents/demo_echo_agent.py" })
+        .resolves({ Body: body("# seeded"), VersionId: "v1" });
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      jest.spyOn(console, "log").mockImplementation(() => {});
+
+      const result = (await handler(getEvent(ADMIN))) as { code: string };
+
+      expect(result.code).not.toContain("# seeded");
+      expect(requestedKeys()).toEqual([]);
+    });
+
+    test.each([
+      ["digest only", { codeSha256: SHA }],
+      ["key only", { codeKey: SCOPED_KEY }],
+      ["a non-string digest", { codeSha256: 12345, codeKey: SCOPED_KEY }],
+      ["an empty digest", { codeSha256: "", codeKey: SCOPED_KEY }],
+      ["an empty key", { codeSha256: SHA, codeKey: "" }],
+    ])("%s is no binding: nothing is read", async (_label, meta) => {
+      mockRecord(meta);
+      s3Mock
+        .on(GetObjectCommand)
+        .resolves({ Body: body(CODE), VersionId: "v1" });
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const result = (await handler(getEvent())) as { code: string };
+
+      expect(result.code).toContain("Add your agent code here");
+      expect(requestedKeys()).toEqual([]);
+    });
+
+    test("the refusal is logged once with the record id", async () => {
+      mockRecord({});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
 
       await handler(getEvent());
 
-      expect(metricLines(log, "LegacyAgentKeyFallback")).toEqual([]);
+      const lines = warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((l) => l.includes("agent_code_unbound"));
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0])).toMatchObject({ agentId: AGENT_ID });
+    });
+
+    test("no S3 read targets a key outside the record's own, for any metadata", async () => {
+      const junk = fc.oneof(
+        fc.constant(undefined),
+        fc.constant(null),
+        fc.constant(""),
+        fc.string(),
+        fc.integer(),
+        fc.constant(SHA),
+        fc.constant(SCOPED_KEY),
+        fc.constant(FLAT_KEY),
+      );
+      await fc.assert(
+        fc.asyncProperty(
+          junk,
+          junk,
+          fc.constantFrom("my_agent.py", "victim.py", "sub/other.py"),
+          async (codeKey, codeSha256, filename) => {
+            registryMock.reset();
+            s3Mock.reset();
+            dynamoMock.reset();
+            dynamoMock.on(GetCommand).resolves({
+              Item: { agentId: AGENT_ID, config: { filename } },
+            });
+            mockRecord({ codeKey, codeSha256 });
+            s3Mock
+              .on(GetObjectCommand)
+              .resolves({ Body: body(CODE), VersionId: "v1" });
+            jest.spyOn(console, "warn").mockImplementation(() => {});
+            jest.spyOn(console, "log").mockImplementation(() => {});
+            jest.spyOn(console, "error").mockImplementation(() => {});
+
+            try {
+              await handler(getEvent());
+            } catch {
+              // a refusal is fine; only the keys that were read matter
+            }
+
+            const basename = filename.split("/").pop();
+            for (const key of requestedKeys()) {
+              expect(key).toBe(`agents/${AGENT_ID}/${basename}`);
+            }
+          },
+        ),
+        { numRuns: 60 },
+      );
+    });
+  });
+
+  describe("getAgentCode on a seeded record whose cache row names its code", () => {
+    test("reads the key and digest the config row carries", async () => {
+      mockRecord({ orgId: SHARED_ORG });
+      dynamoMock.on(GetCommand).resolves({
+        Item: {
+          agentId: AGENT_ID,
+          config: { filename: "my_agent.py" },
+          codeKey: SCOPED_KEY,
+          codeSha256: SHA,
+        },
+      });
+      s3Mock
+        .on(GetObjectCommand, { Key: SCOPED_KEY })
+        .resolves({ Body: body(CODE), VersionId: "v1" });
+      jest.spyOn(console, "log").mockImplementation(() => {});
+
+      const result = (await handler(getEvent(ADMIN))) as { code: string };
+
+      expect(result.code).toBe(CODE);
+      expect(requestedKeys()).toEqual([SCOPED_KEY]);
+    });
+
+    test("a row digest that does not match the object is refused", async () => {
+      mockRecord({ orgId: SHARED_ORG });
+      dynamoMock.on(GetCommand).resolves({
+        Item: {
+          agentId: AGENT_ID,
+          config: { filename: "my_agent.py" },
+          codeKey: SCOPED_KEY,
+          codeSha256: "0".repeat(64),
+        },
+      });
+      s3Mock
+        .on(GetObjectCommand, { Key: SCOPED_KEY })
+        .resolves({ Body: body(CODE), VersionId: "v1" });
+      jest.spyOn(console, "error").mockImplementation(() => {});
+      jest.spyOn(console, "log").mockImplementation(() => {});
+
+      await expect(handler(getEvent(ADMIN))).rejects.toThrow(/integrity check/);
+    });
+
+    test("a row codeKey naming another record's object is refused before any read", async () => {
+      mockRecord({});
+      dynamoMock.on(GetCommand).resolves({
+        Item: {
+          agentId: AGENT_ID,
+          config: { filename: "my_agent.py" },
+          codeKey: "agents/rec-other/my_agent.py",
+          codeSha256: SHA,
+        },
+      });
+      jest.spyOn(console, "log").mockImplementation(() => {});
+
+      await expect(handler(getEvent())).rejects.toThrow("Access denied");
+      expect(requestedKeys()).toEqual([]);
+    });
+
+    test("the registry metadata wins over the row when it names a binding", async () => {
+      mockRecord({ codeSha256: SHA, codeKey: SCOPED_KEY });
+      dynamoMock.on(GetCommand).resolves({
+        Item: {
+          agentId: AGENT_ID,
+          config: { filename: "my_agent.py" },
+          codeKey: SCOPED_KEY,
+          codeSha256: "0".repeat(64),
+        },
+      });
+      s3Mock
+        .on(GetObjectCommand, { Key: SCOPED_KEY })
+        .resolves({ Body: body(CODE), VersionId: "v1" });
+
+      const result = (await handler(getEvent())) as { code: string };
+
+      expect(result.code).toBe(CODE);
     });
   });
 

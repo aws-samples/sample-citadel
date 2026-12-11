@@ -163,7 +163,7 @@ describe('AgentBlueprints execution history', () => {
     await flush();
 
     // The panel fetched executions keyed by the active workflow.
-    expect(executionApiService.listExecutions).toHaveBeenCalledWith('wf-1');
+    expect(executionApiService.listExecutions).toHaveBeenCalledWith('wf-1', { limit: 20 });
     expect(screen.getByTestId('execution-history-panel')).toBeInTheDocument();
 
     const entry = screen.getByTestId('execution-entry-exec-1');

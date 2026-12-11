@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -20,9 +21,10 @@ AUTHORITY_UNITS_TABLE = os.environ.get('AUTHORITY_UNITS_TABLE')
 CONSTITUTIONAL_LAYERS_TABLE = os.environ.get('CONSTITUTIONAL_LAYERS_TABLE')
 
 # Deterministic identity for the runnable demo agent. The config's ``filename``
-# is the key the worker resolves the module from (it downloads
-# ``agents/<filename>`` from the agent code bucket into /tmp). The module of the
-# same basename is bundled alongside this handler and uploaded at seed time.
+# names the module the worker loads (it downloads the record's own
+# ``agents/<recordId>/<basename>`` from the agent code bucket into /tmp and
+# checks the row's ``codeSha256``). The module of the same basename is bundled
+# alongside this handler and uploaded at seed time.
 DEMO_ECHO_AGENT_ID = 'demo-echo-agent'
 DEMO_ECHO_MODULE_FILENAME = 'demo_echo_agent.py'
 DEMO_ECHO_DESCRIPTION = 'Demo agent that echoes its input back as output.'
@@ -177,6 +179,7 @@ def _write_canonical_and_pointer(
     description: str,
     categories: list,
     state: str = 'active',
+    module_filename: str = '',
 ):
     """Write a canonical recordId-keyed row + thin name-keyed pointer.
 
@@ -193,6 +196,10 @@ def _write_canonical_and_pointer(
     value the canonical row already holds is kept; a run never replaces a
     stored ``createdAt`` with nothing.
 
+    ``module_filename`` names the module bundled for the agent. The row then
+    carries ``codeKey`` and ``codeSha256`` for it (``_code_binding``), which
+    the worker requires to load the agent's code.
+
     Idempotent: plain ``put_item`` overwrites with identical data on re-run.
     When *record_info* is None (registry unavailable), falls back to the
     legacy name-keyed full-config row (the pre-canonical-row path).
@@ -207,6 +214,7 @@ def _write_canonical_and_pointer(
             'categories': categories,
             'orgId': ALL_ORGS,
         }
+        legacy_item.update(_code_binding(agent_id, module_filename))
         table.put_item(Item=legacy_item)
         return
 
@@ -246,6 +254,7 @@ def _write_canonical_and_pointer(
     canonical['registryRecordId'] = record_id
     if created_at is not None:
         canonical['createdAt'] = created_at
+    canonical.update(_code_binding(record_id, module_filename))
 
     table.put_item(Item=canonical)
     print(
@@ -268,39 +277,51 @@ def _write_canonical_and_pointer(
     print(f"Wrote thin pointer agentId={agent_id} → {record_id}")
 
 
-def _copy_s3_to_scoped_key(s3_client, bucket, module_filename, record_id):
-    """Ensure agents/{recordId}/{basename} exists in S3.
+def _scoped_module_key(binding_id, module_filename):
+    """The key a seeded agent's code is read from: agents/{id}/{basename}."""
+    return f'agents/{binding_id}/{os.path.basename(module_filename)}'
 
-    Copies from the legacy flat key ``agents/{basename}`` if the scoped
-    key does not exist yet (CopyObject from same bucket). Idempotent:
-    put_object with the same body is a no-op in effect.
+
+def _module_body(module_filename):
+    """The bytes of a module bundled next to this handler."""
+    with open(os.path.join(os.path.dirname(__file__), module_filename), 'rb') as fh:
+        return fh.read()
+
+
+def _code_binding(binding_id, module_filename):
+    """The ``codeKey`` and ``codeSha256`` a seeded row names (CIT-750).
+
+    The worker loads an agent only from the key its own record names and
+    verifies the digest, so a seeded row without both would fail closed.
+    ``binding_id`` is the registry record id, or the agent name when no
+    registry record exists (the worker reads ``agentId`` of the row it loads).
+    Empty for a row with no module (the fabricator).
     """
-    basename = os.path.basename(module_filename)
-    scoped_key = f'agents/{record_id}/{basename}'
-    legacy_key = f'agents/{basename}'
-    try:
-        s3_client.head_object(Bucket=bucket, Key=scoped_key)
-        print(f"Scoped key {scoped_key} already exists — skipping copy")
-    except ClientError as exc:
-        error_code = exc.response.get('Error', {}).get('Code', '')
-        if error_code in ('404', 'NoSuchKey'):
-            try:
-                s3_client.copy_object(
-                    Bucket=bucket,
-                    CopySource={'Bucket': bucket, 'Key': legacy_key},
-                    Key=scoped_key,
-                )
-                print(f"Copied {legacy_key} → {scoped_key}")
-            except ClientError as copy_exc:
-                print(
-                    f"WARNING: copy_object {legacy_key} → {scoped_key} "
-                    f"failed: {copy_exc} — scoped key not available"
-                )
-        else:
-            print(
-                f"WARNING: head_object {scoped_key} failed with "
-                f"{error_code} — skipping scoped-key check"
-            )
+    if not module_filename:
+        return {}
+    return {
+        'codeKey': _scoped_module_key(binding_id, module_filename),
+        'codeSha256': hashlib.sha256(_module_body(module_filename)).hexdigest(),
+    }
+
+
+def _binding_id(agent_id, record_info):
+    """The id a seeded agent's code key is scoped by (see ``_code_binding``)."""
+    record_id = record_info.get('recordId') if record_info else None
+    return record_id or agent_id
+
+
+def _put_scoped_module(s3_client, bucket, module_filename, binding_id, body):
+    """Write a seeded agent's module to its own scoped key.
+
+    Written on every run, so the object always has the bytes whose SHA-256 the
+    row names, whatever an earlier deploy left under the key. Nothing is
+    written under the shared flat ``agents/{basename}`` key: no reader loads
+    code from it.
+    """
+    key = _scoped_module_key(binding_id, module_filename)
+    s3_client.put_object(Bucket=bucket, Key=key, Body=body)
+    print(f"Uploaded {os.path.basename(module_filename)} to s3://{bucket}/{key}")
 
 
 def _seed_agent_registry_record(agent_id, description, module_filename, worker_queue_url, credential_mode=None):
@@ -646,6 +667,7 @@ def _seed_smoke_idempotency_agent(
         smoke_agent['config'],
         description=SMOKE_IDEMPOTENCY_DESCRIPTION,
         categories=smoke_agent['categories'],
+        module_filename=SMOKE_IDEMPOTENCY_MODULE_FILENAME,
     )
     print(
         f"Seeded agent: {SMOKE_IDEMPOTENCY_AGENT_ID} (smoke fixture) with "
@@ -660,27 +682,11 @@ def _seed_smoke_idempotency_agent(
         )
 
     if agent_bucket:
-        module_path = os.path.join(
-            os.path.dirname(__file__), SMOKE_IDEMPOTENCY_MODULE_FILENAME
+        _put_scoped_module(
+            boto3.client('s3'), agent_bucket, SMOKE_IDEMPOTENCY_MODULE_FILENAME,
+            _binding_id(SMOKE_IDEMPOTENCY_AGENT_ID, smoke_record),
+            _module_body(SMOKE_IDEMPOTENCY_MODULE_FILENAME),
         )
-        with open(module_path, 'rb') as module_file:
-            module_body = module_file.read()
-        s3 = boto3.client('s3')
-        s3.put_object(
-            Bucket=agent_bucket,
-            Key=f'agents/{SMOKE_IDEMPOTENCY_MODULE_FILENAME}',
-            Body=module_body,
-        )
-        print(
-            f"Uploaded smoke-idempotency module to "
-            f"s3://{agent_bucket}/agents/{SMOKE_IDEMPOTENCY_MODULE_FILENAME}"
-        )
-        # Copy to scoped key agents/{recordId}/{basename} for canonical dispatch.
-        if smoke_record and smoke_record.get('recordId'):
-            _copy_s3_to_scoped_key(
-                s3, agent_bucket, SMOKE_IDEMPOTENCY_MODULE_FILENAME,
-                smoke_record['recordId'],
-            )
     else:
         print(
             "WARNING: AGENT_BUCKET_NAME not set — skipping smoke-idempotency "
@@ -876,6 +882,7 @@ def handler(event, context):
             echo_agent['config'],
             description=DEMO_ECHO_DESCRIPTION,
             categories=echo_agent['categories'],
+            module_filename=DEMO_ECHO_MODULE_FILENAME,
         )
         print(f"Seeded agent: {DEMO_ECHO_AGENT_ID} with queue: {worker_queue_url}")
         seed_release(
@@ -887,37 +894,22 @@ def handler(event, context):
 
         registry_seeded = _registry_seeded(echo_record)
 
-        # Upload the echo module so the config's ``filename`` is genuinely
-        # reachable. The module is bundled next to this handler in the Lambda
-        # asset. Guarded on AGENT_BUCKET_NAME: an unset bucket (e.g. a partial
-        # deploy where the code bucket grant/env hasn't landed) logs a warning
-        # and skips the upload rather than failing the whole custom resource —
-        # the agent record is still seeded. put_object is idempotent: the same
-        # key + body simply overwrites.
+        # Upload the echo module to its own scoped key so the code key and
+        # digest on the row resolve to it. The module is bundled next to this
+        # handler in the Lambda asset. Guarded on AGENT_BUCKET_NAME: an unset
+        # bucket (e.g. a partial deploy where the code bucket grant/env hasn't
+        # landed) logs a warning and skips the upload rather than failing the
+        # whole custom resource — the agent record is still seeded. put_object
+        # is idempotent: the same key + body simply overwrites.
         agent_bucket = os.environ.get('AGENT_BUCKET_NAME')
+        s3 = None
         if agent_bucket:
-            module_path = os.path.join(
-                os.path.dirname(__file__), DEMO_ECHO_MODULE_FILENAME
-            )
-            with open(module_path, 'rb') as module_file:
-                module_body = module_file.read()
             s3 = boto3.client('s3')
-            s3.put_object(
-                Bucket=agent_bucket,
-                Key=f'agents/{DEMO_ECHO_MODULE_FILENAME}',
-                Body=module_body,
+            _put_scoped_module(
+                s3, agent_bucket, DEMO_ECHO_MODULE_FILENAME,
+                _binding_id(DEMO_ECHO_AGENT_ID, echo_record),
+                _module_body(DEMO_ECHO_MODULE_FILENAME),
             )
-            print(
-                f"Uploaded echo module to "
-                f"s3://{agent_bucket}/agents/{DEMO_ECHO_MODULE_FILENAME}"
-            )
-            # Copy to scoped key agents/{recordId}/{basename} for the
-            # canonical-row dispatch path.
-            if echo_record and echo_record.get('recordId'):
-                _copy_s3_to_scoped_key(
-                    s3, agent_bucket, DEMO_ECHO_MODULE_FILENAME,
-                    echo_record['recordId'],
-                )
         else:
             print(
                 "WARNING: AGENT_BUCKET_NAME not set — skipping echo module "
@@ -970,6 +962,7 @@ def handler(event, context):
             router_agent['config'],
             description=DEMO_ROUTER_DESCRIPTION,
             categories=router_agent['categories'],
+            module_filename=DEMO_ROUTER_MODULE_FILENAME,
         )
         print(f"Seeded agent: {DEMO_ROUTER_AGENT_ID} with queue: {worker_queue_url}")
         seed_release(
@@ -980,25 +973,11 @@ def handler(event, context):
         )
 
         if agent_bucket:
-            router_module_path = os.path.join(
-                os.path.dirname(__file__), DEMO_ROUTER_MODULE_FILENAME
+            _put_scoped_module(
+                s3, agent_bucket, DEMO_ROUTER_MODULE_FILENAME,
+                _binding_id(DEMO_ROUTER_AGENT_ID, router_record),
+                _module_body(DEMO_ROUTER_MODULE_FILENAME),
             )
-            with open(router_module_path, 'rb') as module_file:
-                router_module_body = module_file.read()
-            s3.put_object(
-                Bucket=agent_bucket,
-                Key=f'agents/{DEMO_ROUTER_MODULE_FILENAME}',
-                Body=router_module_body,
-            )
-            print(
-                f"Uploaded router module to "
-                f"s3://{agent_bucket}/agents/{DEMO_ROUTER_MODULE_FILENAME}"
-            )
-            if router_record and router_record.get('recordId'):
-                _copy_s3_to_scoped_key(
-                    s3, agent_bucket, DEMO_ROUTER_MODULE_FILENAME,
-                    router_record['recordId'],
-                )
         else:
             print(
                 "WARNING: AGENT_BUCKET_NAME not set — skipping router module "

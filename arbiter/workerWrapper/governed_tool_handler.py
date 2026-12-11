@@ -65,6 +65,7 @@ import dataclasses
 import json
 import logging
 import os
+import unicodedata
 from typing import Any
 
 # Import convention (DEPLOYED layout): the shared ``ArbiterCatalogLayer``
@@ -188,13 +189,34 @@ def _parse_denied_selectors_env() -> DeniedSelectors:
     return DeniedSelectors(entries=tuple(entries))
 
 
+def _name_cannot_be_a_tool_name(tool_name: Any) -> bool:
+    """CIT-763: whether ``tool_name`` cannot be a tool name.
+
+    True for a non-string, a name that is empty once folded, and a name with
+    a white-space, control, format (zero-width), separator, private-use or
+    unassigned character in it. ``fold_name`` strips only the white space at
+    either end, so ``'bash\\x00'`` would otherwise differ from the denied
+    ``'bash'`` and be permitted. Such a name is refused, never matched.
+    """
+    folded = fold_name(tool_name)
+    if not folded:
+        return True
+    return any(
+        ch.isspace() or unicodedata.category(ch)[0] in ('C', 'Z')
+        for ch in folded
+    )
+
+
 def _tool_is_denied(tool_name: str, denied_tools: set[str]) -> bool:
-    """Whether ``tool_name`` is on the deny list, ignoring case and the
-    hyphen / underscore difference on both sides (``fold_name``)."""
+    """Whether ``tool_name`` is refused: on the deny list, ignoring case, the
+    hyphen / underscore difference and surrounding white space on both sides
+    (``fold_name``), or not usable as a tool name at all (fail closed)."""
     if tool_name in denied_tools:
         return True
+    if _name_cannot_be_a_tool_name(tool_name):
+        return True
     folded = fold_name(tool_name)
-    return bool(folded) and any(fold_name(t) == folded for t in denied_tools)
+    return any(fold_name(t) == folded for t in denied_tools)
 
 
 def _selector_policy(

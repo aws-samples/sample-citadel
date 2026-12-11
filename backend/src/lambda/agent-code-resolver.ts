@@ -20,7 +20,7 @@ import {
   resolveRecordScopedAgentCodeKey,
   AgentCodeKeyError,
   emitAgentCodeKeyRefused,
-  emitLegacyAgentKeyFallback,
+  agentCodeBindingFromFields,
   readAgentCodeBinding,
   sha256Hex,
 } from "../utils/agent-code-key";
@@ -54,6 +54,16 @@ function getRegistryService(): RegistryService {
   }
   return _registryService;
 }
+
+/**
+ * The registry calls the two code-binding writers below make. The Lambda uses
+ * its own singleton; the owner-run script backend/scripts/bind-flat-agent-code.ts
+ * passes its own client, so it runs the same code as the editor's save.
+ */
+export type CodeBindingRegistry = Pick<
+  RegistryService,
+  "getResource" | "updateResource" | "serializeCustomMetadata"
+>;
 
 interface GetAgentCodeArgs {
   agentId: string;
@@ -164,9 +174,10 @@ const APPROVAL_INVALIDATED_BY_CODE_CHANGE = new Set([
  * never run unreviewed code (fail-closed). The converse failure (demoted,
  * then S3 write fails) leaves the old code under a DRAFT record, which is safe.
  */
-async function invalidateApprovalForCodeChange(
+export async function invalidateApprovalForCodeChange(
   agentId: string,
   record: RegistryRecord,
+  registryService: CodeBindingRegistry = getRegistryService(),
 ): Promise<void> {
   if (!APPROVAL_INVALIDATED_BY_CODE_CHANGE.has(record.status)) {
     return;
@@ -188,7 +199,6 @@ async function invalidateApprovalForCodeChange(
     );
   }
 
-  const registryService = getRegistryService();
   const updated = await registryService.updateResource("agent", agentId, {
     customMetadata: registryService.serializeCustomMetadata({
       ...(existingMeta as AgentCustomMetadata),
@@ -224,12 +234,12 @@ async function invalidateApprovalForCodeChange(
  * (including the `codeUpdatedAt` stamp invalidateApprovalForCodeChange just
  * wrote). A no-op when the record already carries these exact values.
  */
-async function stampCodeBinding(
+export async function stampCodeBinding(
   agentId: string,
   codeKey: string,
   codeSha256: string,
+  registryService: CodeBindingRegistry = getRegistryService(),
 ): Promise<void> {
-  const registryService = getRegistryService();
   const current = await registryService.getResource("agent", agentId);
   if (!current) {
     throw new Error(`cannot stamp code digest: agent ${agentId} not found`);
@@ -389,59 +399,32 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
       throw err;
     }
 
-    const binding = readAgentCodeBinding(rec.customDescriptorContent);
-
-    // Bound record (CIT-625): the fabricator copied this agent's code to its
-    // own key and stamped codeKey/codeSha256. Read that key only, verify the
-    // digest, and never fall back to the shared flat key.
-    if (binding.bound) {
-      if (binding.codeKey !== undefined && binding.codeKey !== keys.scopedKey) {
-        emitAgentCodeKeyRefused("getAgentCode");
-        throw new Error("Access denied");
-      }
-      try {
-        const s3Response = await s3Client.send(
-          new GetObjectCommand({
-            Bucket: AGENT_BUCKET_NAME,
-            Key: keys.scopedKey,
-          }),
-        );
-        const bytes = await s3Response.Body?.transformToByteArray();
-        if (
-          binding.codeSha256 !== undefined &&
-          sha256Hex(bytes ?? new Uint8Array()) !== binding.codeSha256
-        ) {
-          emitAgentCodeKeyRefused("getAgentCode.digest");
-          console.error(
-            JSON.stringify({
-              level: "ERROR",
-              action: "agent_code_digest_mismatch",
-              agentId,
-              key: keys.scopedKey,
-            }),
-          );
-          throw new Error("Agent code failed its integrity check");
-        }
-        const code = bytes ? Buffer.from(bytes).toString("utf-8") : "";
-
-        return {
+    // The record names its code (CIT-625, CIT-750): `codeKey` and `codeSha256`
+    // in its registry metadata, or on its config row for a seeded record,
+    // which the worker reads. A record that names neither pair has no code to
+    // serve. Nothing is read from S3 for it, and in particular not the shared
+    // flat key `agents/{basename}`: the basename comes from the creator's
+    // `config.filename`, so reading it would hand one tenant another tenant's
+    // pre-scoped object.
+    const binding =
+      readAgentCodeBinding(rec.customDescriptorContent) ??
+      agentCodeBindingFromFields(configResponse.Item);
+    if (!binding) {
+      console.warn(
+        JSON.stringify({
+          level: "WARN",
+          action: "agent_code_unbound",
           agentId,
-          code: code || "# Agent code not found\n",
-          version: s3Response.VersionId,
-          lastModified: s3Response.LastModified?.toISOString(),
-        };
-      } catch (error: unknown) {
-        if (error instanceof Error && error.name === "NoSuchKey") {
-          // The record's own object is absent: report no code. A bound record
-          // never reads the flat key.
-          return defaultAgentCode(agentId);
-        }
-        throw error;
-      }
+        }),
+      );
+      return defaultAgentCode(agentId);
     }
 
-    // Legacy record (no codeKey / codeSha256): try the scoped key first, then
-    // the legacy flat key for seeded and pre-scoped agents.
+    // Read the record's own key only, and only when the binding names it.
+    if (binding.codeKey !== keys.scopedKey) {
+      emitAgentCodeKeyRefused("getAgentCode");
+      throw new Error("Access denied");
+    }
     try {
       const s3Response = await s3Client.send(
         new GetObjectCommand({
@@ -449,7 +432,20 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
           Key: keys.scopedKey,
         }),
       );
-      const code = await s3Response.Body?.transformToString();
+      const bytes = await s3Response.Body?.transformToByteArray();
+      if (sha256Hex(bytes ?? new Uint8Array()) !== binding.codeSha256) {
+        emitAgentCodeKeyRefused("getAgentCode.digest");
+        console.error(
+          JSON.stringify({
+            level: "ERROR",
+            action: "agent_code_digest_mismatch",
+            agentId,
+            key: keys.scopedKey,
+          }),
+        );
+        throw new Error("Agent code failed its integrity check");
+      }
+      const code = bytes ? Buffer.from(bytes).toString("utf-8") : "";
 
       return {
         agentId,
@@ -459,42 +455,8 @@ async function getAgentCode(args: GetAgentCodeArgs, event: unknown) {
       };
     } catch (error: unknown) {
       if (error instanceof Error && error.name === "NoSuchKey") {
-        // Scoped key not found — try legacy flat key (seeder/pre-scoped agents).
-        console.warn(
-          JSON.stringify({
-            level: "WARN",
-            action: "legacy_code_key_fallback",
-            agentId,
-            scopedKey: keys.scopedKey,
-            legacyKey: keys.legacyKey,
-          }),
-        );
-        try {
-          const s3Response = await s3Client.send(
-            new GetObjectCommand({
-              Bucket: AGENT_BUCKET_NAME,
-              Key: keys.legacyKey,
-            }),
-          );
-          const code = await s3Response.Body?.transformToString();
-          emitLegacyAgentKeyFallback("getAgentCode");
-
-          return {
-            agentId,
-            code: code || "# Agent code not found\n",
-            version: s3Response.VersionId,
-            lastModified: s3Response.LastModified?.toISOString(),
-          };
-        } catch (legacyError: unknown) {
-          if (
-            legacyError instanceof Error &&
-            legacyError.name === "NoSuchKey"
-          ) {
-            // Neither scoped nor legacy key exists — return default code.
-            return defaultAgentCode(agentId);
-          }
-          throw legacyError;
-        }
+        // The record's own object is absent: report no code.
+        return defaultAgentCode(agentId);
       }
       throw error;
     }

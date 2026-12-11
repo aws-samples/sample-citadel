@@ -432,6 +432,51 @@ export function validateDataStoreBindings(
   }
 }
 
+/**
+ * CIT-702 (decision 34441a33, option A): a tool configuration may carry at
+ * most ONE external binding (an integration or a data store). The tool
+ * circuit breaker (arbiter/governance/tool_breaker_logic.py,
+ * resolve_breaker_target) resolves a tool to its first external binding only,
+ * so a second binding would never be isolated and its failures would open the
+ * breaker of the healthy first target. Counting rule matches the breaker: an
+ * entry counts when it is an object with a non-empty integrationId or
+ * dataStoreId.
+ */
+export const SINGLE_EXTERNAL_BINDING_RULE =
+  "a tool configuration may have at most one external binding (one integration or one data store), because the circuit breaker gates a tool on its first binding only";
+
+function countExternalBindings(
+  integrationBindings: unknown,
+  dataStoreBindings: unknown,
+): number {
+  const count = (list: unknown, idKey: string): number =>
+    Array.isArray(list)
+      ? list.filter(
+          (b) =>
+            b !== null &&
+            typeof b === "object" &&
+            !Array.isArray(b) &&
+            Boolean((b as Record<string, unknown>)[idKey]),
+        ).length
+      : 0;
+  return (
+    count(integrationBindings, "integrationId") +
+    count(dataStoreBindings, "dataStoreId")
+  );
+}
+
+export function assertSingleExternalBinding(
+  integrationBindings: unknown,
+  dataStoreBindings: unknown,
+): void {
+  const total = countExternalBindings(integrationBindings, dataStoreBindings);
+  if (total > 1) {
+    throw new Error(
+      `Validation error: ${SINGLE_EXTERNAL_BINDING_RULE}; got ${total}`,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Read-time binding sanitization
 // ---------------------------------------------------------------------------
@@ -1078,6 +1123,10 @@ export async function createToolConfigRegistry(
   if (input.dataStoreBindings && Array.isArray(input.dataStoreBindings)) {
     validateDataStoreBindings(input.dataStoreBindings);
   }
+  assertSingleExternalBinding(
+    input.integrationBindings,
+    input.dataStoreBindings,
+  );
 
   const registryService = getRegistryService();
 
@@ -1272,6 +1321,24 @@ export async function updateToolConfigRegistry(
   // missing/unresolvable org on either side.
   await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
+  // CIT-702: the bindings the record will carry after this update (input
+  // wins per field, as in the merge below) must hold at most one external
+  // binding. An update that does not touch bindings is not checked, so an
+  // existing multi-binding tool can still be deactivated or retagged.
+  if (
+    input.integrationBindings !== undefined ||
+    input.dataStoreBindings !== undefined
+  ) {
+    assertSingleExternalBinding(
+      input.integrationBindings !== undefined
+        ? input.integrationBindings
+        : existingMeta.integrationBindings,
+      input.dataStoreBindings !== undefined
+        ? input.dataStoreBindings
+        : existingMeta.dataStoreBindings,
+    );
+  }
+
   // Preserve existing orgId; fall back to caller for legacy records.
   // Never derive orgId from input — that field is backend-owned.
   const preservedOrgId =
@@ -1449,6 +1516,10 @@ export async function updateToolConfigRegistry(
           ? input.dataStoreBindings
           : existingMeta.dataStoreBindings;
       const mergedMeta = registryService.serializeCustomMetadata({
+        // Server-stamped kind, re-written on every update: this rebuild keeps
+        // only the fields named here, so a stamp left out is a stamp lost (and
+        // a caller-supplied appId would then make the tool read as an app).
+        citadelKind: "tool" as const,
         categories:
           input.categories !== undefined
             ? input.categories
@@ -1520,6 +1591,8 @@ export async function updateToolConfigRegistry(
 
   // Merge custom metadata
   const updatedMeta = registryService.serializeCustomMetadata({
+    // Server-stamped kind, re-written on every update (see mergedMeta above).
+    citadelKind: "tool" as const,
     categories:
       input.categories !== undefined
         ? input.categories
@@ -1915,6 +1988,10 @@ async function createToolConfig(
   if (input.dataStoreBindings && Array.isArray(input.dataStoreBindings)) {
     validateDataStoreBindings(input.dataStoreBindings);
   }
+  assertSingleExternalBinding(
+    input.integrationBindings,
+    input.dataStoreBindings,
+  );
 
   // Org scoping (finding 13065e38): ToolConfigMutationInput carries no
   // client-supplied orgId field at all, so there is no client value to
@@ -2006,6 +2083,24 @@ async function updateToolConfig(
   // gate (finding ca76d041) — fetch-then-verify, admin bypass, fail closed
   // on a missing/unresolvable org on either side.
   await assertRowOrg(existing, event, "write");
+
+  // CIT-702: the bindings the record will carry after this update (input
+  // wins per field, as in the merge below) must hold at most one external
+  // binding. An update that does not touch bindings is not checked, so an
+  // existing multi-binding tool can still be deactivated or retagged.
+  if (
+    input.integrationBindings !== undefined ||
+    input.dataStoreBindings !== undefined
+  ) {
+    assertSingleExternalBinding(
+      input.integrationBindings !== undefined
+        ? input.integrationBindings
+        : existing.integrationBindings,
+      input.dataStoreBindings !== undefined
+        ? input.dataStoreBindings
+        : existing.dataStoreBindings,
+    );
+  }
 
   // Validate bindings before persistence
   if (input.integrationBindings && Array.isArray(input.integrationBindings)) {

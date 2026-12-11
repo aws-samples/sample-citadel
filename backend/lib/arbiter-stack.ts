@@ -217,10 +217,10 @@ export { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
 // ---------------------------------------------------------------------------
 // The seed custom resource (SeedAgentConfigResource, below) uploads agent
 // module files from arbiter/seedConfig/ to the code bucket at
-// agents/<filename> — today demo_echo_agent.py AND smoke_idempotency_agent.py
-// (both ride this exact path), plus any future sibling module the seed handler
-// uploads. Historically the custom resource's ONLY change-detection input was
-// a hand-bumped `Version` string, so editing a module's SOURCE changed no
+// agents/<recordId>/<filename> — today demo_echo_agent.py, demo_router_agent.py
+// AND smoke_idempotency_agent.py (all ride this exact path), plus any future
+// sibling module the seed handler uploads. Historically the custom resource's
+// ONLY change-detection input was a hand-bumped `Version` string, so editing a module's SOURCE changed no
 // custom-resource property: CloudFormation reported the resource unchanged and
 // never re-invoked the handler, so a repository fix to a module never reached
 // S3 (the module stayed at whatever bytes were last uploaded). This is the

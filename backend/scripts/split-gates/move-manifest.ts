@@ -2625,7 +2625,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -2634,7 +2637,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:OrganisationTableF468D173:Arn",
         "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   ChatterPublisherFunction40B50CEA: [
@@ -2642,7 +2648,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:ProjectsAsyncDlq002366D5:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   ProjectProgressUpdater66E18062: [
@@ -2650,7 +2659,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:ProjectsAsyncDlq002366D5:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   AssessmentCompletionNotifierF2243F8D: [
@@ -2658,7 +2670,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:ProjectsAsyncDlq002366D5:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   DesignProgressNotifier61A5E671: [
@@ -2666,7 +2681,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:ProjectsAsyncDlq002366D5:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   AgentImportManifestResultHandlerAC7A0B8E: [
@@ -2674,7 +2692,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:RegistryAsyncDlq778E7865:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // E19 phase-1: agent-registry GA namespace migration + SSM resolution
     // (finding c6544456, finding 8b7ee8af, decision 06077146). Registry
@@ -2689,7 +2710,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   FabricationEventHandlerFunctionA425E3C0: [
@@ -2697,7 +2721,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["sqs:SendMessage"],
       resources: ["GETATT:RegistryAsyncDlq778E7865:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   // E19 phase-1: agent-code-resolver's org+role authz fix (a29f50b) + SSM
@@ -2725,7 +2752,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -2737,7 +2767,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // GSI sourceProjectId-index added to AgentConfigTable; CDK's
     // grantReadData includes the index ARN for existing grantees.
@@ -2759,7 +2792,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:AgentConfigTableE9BDF3BA:Arn",
         "JOIN::GETATT:AgentConfigTableE9BDF3BA:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
 
@@ -2797,7 +2833,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Tag-policy enforcement (CIT-042): read the caller's organisation
     // policy row (grantReadData on OrganisationTable, cross-stack
@@ -2815,7 +2854,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "dynamodb:Scan",
       ],
       resources: ["GETATT:OrganisationTableF468D173:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Tag-policy enforcement (CIT-042): governance enforcement mode. CDK
     // merges ssm:GetParameter grants into one statement — the pre-existing
@@ -2828,7 +2870,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // GSI sourceProjectId-index added to AgentConfigTable; CDK's
     // grantReadWriteData includes the index ARN for existing grantees.
@@ -2854,7 +2899,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:AgentConfigTableE9BDF3BA:Arn",
         "JOIN::GETATT:AgentConfigTableE9BDF3BA:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Explicit Deny on Project=Citadel-tagged functions and runtimes so the
     // import test/probe/describe calls cannot reach platform resources.
@@ -2863,7 +2911,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Deny",
       actions: ["lambda:InvokeFunction"],
       resources: ["arn:aws:lambda:*:000000000000:function:*"],
+      notActions: [],
+      notResources: [],
       conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
+      conditions: ['StringEquals:aws:ResourceTag/Project=["Citadel"]'],
     },
     {
       effect: "Deny",
@@ -2872,7 +2923,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:bedrock-agentcore:*:000000000000:runtime/*",
         "arn:aws:bedrock:*:000000000000:agent-alias/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
+      conditions: ['StringEquals:aws:ResourceTag/Project=["Citadel"]'],
     },
   ],
   // AgentImportManifestResultHandlerAC7A0B8E is merged into its existing
@@ -2896,7 +2950,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Governance-ledger audit row for app approve/reject decisions
     // (updateApp -> writeAuditRow, scope 'registry-approval'). Deliberately
@@ -2912,7 +2969,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-governance-ledger-dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // updateApp pushes publishAppStatusEvent over SigV4 (utils/appsync-publish.ts)
     // to drive the onAppStatusChange subscription. Single-field appsync:GraphQL
@@ -2925,7 +2985,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "JOIN::GETATT:AgenticAIApiABAE82BE:Arn/types/Mutation/fields/publishAppStatusEvent",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Organisation-id case matching (utils/org-identity.ts): the bind guard
     // lists the live organisation names to decide whether ids that differ
@@ -2937,7 +3000,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["dynamodb:Scan"],
       resources: ["GETATT:OrganisationTableF468D173:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Publish/attach approval gate reads the governance enforcement mode
     // (getGovernanceEnforce) — scoped ssm:GetParameter on the two rollout
@@ -2963,7 +3029,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // PR-349 approval-cache write fix: grantReadWriteData on agentConfigTable
     // (was grantReadData) so the decideRecord belt-and-braces path can write
@@ -3000,18 +3069,24 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "JOIN::GETATT:AppsTable172E1E77:Arn/index/*",
         "JOIN::GETATT:WorkflowsTable4E215008:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // PR-349 ApprovalCacheWriteFailed metric: cloudwatch:PutMetricData scoped
     // to the Citadel/Registry namespace via condition key. CDK emits the
-    // condition as part of the statement but rail 6 normalizes conditions
-    // away (conditionKeys: []), so the wildcard resource + action is what
-    // needs covering here.
+    // condition as part of the statement, and rail 6 compares it (CIT-692),
+    // so the namespace condition is recorded here: a satellite statement that
+    // drops it, or names another namespace, is not covered.
     {
       effect: "Allow",
       actions: ["cloudwatch:PutMetricData"],
       resources: ["*"],
-      conditionKeys: [],
+      notActions: [],
+      notResources: [],
+      conditionKeys: ["StringEquals:cloudwatch:namespace"],
+      conditions: ['StringEquals:cloudwatch:namespace=["Citadel/Registry"]'],
     },
     // Cross-org sourceProjectId check: createApp/updateApp call
     // assertProjectAccess, a single keyed lookup of the named project to
@@ -3030,7 +3105,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:ProjectsTableAA0A2089:Arn",
         "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // deleteApp (CIT-536) warns when executions of the app's workflows are
     // still running: one bounded Query per workflow on the WorkflowIndex GSI
@@ -3045,7 +3123,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "JOIN::GETATT:ExecutionsTableA2EE59C2:Arn/index/WorkflowIndex",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   RegistrySyncLambdaC145524B: [
@@ -3063,7 +3144,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Bug #199: registry-sync GA path added UpdateItem for both the agents
     // and tools cache tables, but the tools table grant was originally
@@ -3083,7 +3167,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-tools-dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // GSI sourceProjectId-index added to AgentConfigTable; CDK's
     // grantReadWriteData includes the index ARN for existing grantees.
@@ -3109,21 +3196,28 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:AgentConfigTableE9BDF3BA:Arn",
         "JOIN::GETATT:AgentConfigTableE9BDF3BA:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // Production evidence 2026-11-20T05:27Z: the sync role lacked
     // cloudwatch:PutMetricData, so emitSyncFailureMetric()'s
     // PutMetricDataCommand (Namespace: "RegistrySync") logged AccessDenied
     // on every DLQ-routed failure. PutMetricData has no resource-level
     // scoping (Resource must be "*"); the handler narrows the call to the
-    // RegistrySync namespace via a condition key, which rail 6 normalizes
-    // away (conditionKeys: []) the same way the Citadel/Registry
-    // PutMetricData statement above does.
+    // RegistrySync namespace via a condition key, recorded here the same way
+    // as for the Citadel/Registry PutMetricData statement above.
     {
       effect: "Allow",
       actions: ["cloudwatch:PutMetricData"],
       resources: ["*"],
-      conditionKeys: [],
+      notActions: [],
+      notResources: [],
+      conditionKeys: ["StringEquals:cloudwatch:namespace"],
+      conditions: [
+        'StringEquals:cloudwatch:namespace=["Citadel/RegistrySync","RegistrySync"]',
+      ],
     },
   ],
 
@@ -3162,7 +3256,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "dynamodb:Scan",
       ],
       resources: ["GETATT:OrganisationTableF468D173:Arn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -3171,7 +3268,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
 
@@ -3192,7 +3292,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "JOIN::arn:aws:bedrock:us-west-2:000000000000:knowledge-base/GETATT:SsmParameterValuecitadelknowledgebaseiddevC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // fix(documents): role gate (utils/write-gate.ts) on generateDocumentUploadUrl
     // and deleteDocument. Reads the enforcement-mode parameter owned by
@@ -3210,7 +3313,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-datasource-id-dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/knowledge-base-id-dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // CIT-551: the role gate reads the caller's live role: the live-membership
     // mode parameter (merged into the statement above) and dynamodb:GetItem on
@@ -3219,7 +3325,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       effect: "Allow",
       actions: ["dynamodb:GetItem"],
       resources: ["GETATT:UserOrgMembershipTable7D8BD3:BEArn"],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -3228,7 +3337,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // fix(projects): grantReadData on the projects table so
     // assertProjectAccess (project-access.ts) can reconcile the caller's
@@ -3249,7 +3361,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:ProjectsTableAA0A2089:Arn",
         "JOIN::GETATT:ProjectsTableAA0A2089:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   // fix(projects): grantReadData on the projects table so
@@ -3272,7 +3387,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:ProjectsTableAA0A2089:Arn",
         "JOIN::GETATT:ProjectsTableAA0A2089:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
   // fix(projects): grantReadData on the projects table so the project-access
@@ -3294,7 +3412,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:ProjectsTableAA0A2089:Arn",
         "JOIN::GETATT:ProjectsTableAA0A2089:Arn/index/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
 
@@ -3311,7 +3432,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       resources: [
         "JOIN::GETATT:AgenticAIApiABAE82BE:Arn/types/Mutation/fields/publishConversationMessage",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // assertAgentOrgAccess reads the agent record from the Registry and fails
     // closed, so the function needs the registry read grant: GetRegistryRecord
@@ -3324,7 +3448,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref",
         "JOIN::GETATT:SsmParameterValuecitadeldevregistryarnC96584B6F00A464EAD1953AFF4B05118Parameter:Ref/*",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     // fix(authz): role gate (utils/write-gate.ts, "project" category) on
     // sendMessage. Reads the enforcement-mode parameter owned by BackendStack,
@@ -3342,7 +3469,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -3351,7 +3481,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:OrganisationTableF468D173:Arn",
         "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
 
@@ -3370,7 +3503,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Allow",
@@ -3379,7 +3515,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
         "GETATT:OrganisationTableF468D173:Arn",
         "GETATT:UserOrgMembershipTable7D8BD3:BEArn",
       ],
+      notActions: [],
+      notResources: [],
       conditionKeys: [],
+      conditions: [],
     },
   ],
 };

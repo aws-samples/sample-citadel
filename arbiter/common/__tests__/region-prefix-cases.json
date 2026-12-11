@@ -1,0 +1,28 @@
+{
+  "comment": "Shared by arbiter/common/__tests__/test_unlisted_region.py and backend/test/services-stack.test.ts so the Python and TypeScript region tables cannot drift. prefix null = the region is not listed and must never map to an inference-profile prefix.",
+  "cases": [
+    { "region": "us-east-1", "prefix": "us" },
+    { "region": "us-east-2", "prefix": "us" },
+    { "region": "us-west-1", "prefix": "us" },
+    { "region": "us-west-2", "prefix": "us" },
+    { "region": "eu-west-1", "prefix": "eu" },
+    { "region": "eu-central-1", "prefix": "eu" },
+    { "region": "ap-southeast-2", "prefix": "au" },
+    { "region": "ap-southeast-1", "prefix": "apac" },
+    { "region": "ap-northeast-1", "prefix": "apac" },
+    { "region": "me-south-1", "prefix": "me" },
+    { "region": "ca-central-1", "prefix": "ca" },
+    { "region": "sa-east-1", "prefix": "sa" },
+    { "region": "af-south-1", "prefix": "af" },
+    { "region": "us-gov-west-1", "prefix": null },
+    { "region": "us-gov-east-1", "prefix": null },
+    { "region": "us-iso-east-1", "prefix": null },
+    { "region": "us-isob-east-1", "prefix": null },
+    { "region": "us-west-9", "prefix": null },
+    { "region": "cn-north-1", "prefix": null },
+    { "region": "cn-northwest-1", "prefix": null },
+    { "region": "xx-unknown-9", "prefix": null },
+    { "region": "mars-north-1", "prefix": null },
+    { "region": "", "prefix": null }
+  ]
+}

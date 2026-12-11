@@ -74,7 +74,7 @@ In scope (as-built):
 
 ## Background: How Citadel Represents and Invokes Agents Today
 
-Citadel's agent storage is already substrate-neutral. An agent is a record in the AWS Bedrock AgentCore Registry, stored as a CUSTOM descriptor and wrapped by `RegistryService` (`backend/src/services/registry-service.ts`). An agent is distinguished from a tool purely by the presence of a `manifest` object inside `customDescriptorContent`. This neutrality is the foundation Import builds on: a foreign agent becomes just another descriptor record.
+Citadel's agent storage is already substrate-neutral. An agent is a record in the AWS Bedrock AgentCore Registry, stored as a CUSTOM descriptor and wrapped by `RegistryService` (`backend/src/services/registry-service.ts`). An agent is distinguished from a tool by the `citadelKind` stamp inside `customDescriptorContent`, with the presence of a `manifest` object as the fallback for a record that has no stamp (see [AGENT_RECORDS.md](AGENT_RECORDS.md#record-kind)). This neutrality is the foundation Import builds on: a foreign agent becomes just another descriptor record.
 
 Today the descriptor JSON has this shape:
 
