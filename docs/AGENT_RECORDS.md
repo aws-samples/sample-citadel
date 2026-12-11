@@ -204,8 +204,16 @@ required when the call deprecates the agent (`state: "maintenance"`), and when
 the record's registry status is not `DRAFT` (`PENDING_APPROVAL`, `APPROVED`,
 `REJECTED` or `DEPRECATED`), including a call that carries no content, because
 a write to such a record demotes it or ends it. Any member of the organisation
-can still create a `DRAFT`, edit it and submit it for approval. The check reads
-the token's groups and is not staged by the role-gate mode. The legacy
+can still create a `DRAFT`. Only its creator or an admin can edit or submit it
+(CIT-767): after the organisation check and the kind check, the
+call applies the same rule as `getAgentConfig` (`callerMayReadRecordById`), and
+any other caller, an architect included, gets the text of a missing record
+(`Agent config not found`) and nothing is written. A `DRAFT` with no recorded
+creator can be changed by an admin or an architect of the organisation, not by
+other members. `updateToolConfig` on the Registry path applies the same rule to
+a `DRAFT` tool (`Tool config not found`). A record that is not `DRAFT` keeps the
+role rule above. The role check reads the token's groups and is not staged by
+the role-gate mode. The legacy
 (non-Registry) update path is unchanged. `activateProjectAgents` and
 `createAgentConfig` stay organisation-gated only (no role check). The AppSync
 `activateProjectAgents` call also filters the project's agent records by the

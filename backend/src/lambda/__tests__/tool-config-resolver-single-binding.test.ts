@@ -264,6 +264,8 @@ describe("createToolConfigRegistry / updateToolConfigRegistry (CIT-702)", () => 
       status: "DRAFT",
       customDescriptorContent: JSON.stringify({
         orgId: "org-a",
+        // CIT-767: makeEvent's caller created the stored DRAFT.
+        createdBy: "test-user",
         integrationBindings: [INT],
       }),
     });

@@ -101,8 +101,13 @@ jest.mock("../../utils/project-org-access", () => ({
 
 const ORG = "test-org-a";
 
+// CIT-767: a DRAFT is changed only by its creator or an admin, so every caller
+// here is the creator of the stored record (record() below).
+const CREATOR = "user-creator";
+
 const eventFor = (groups?: string[], org: string = ORG) => ({
   identity: {
+    sub: CREATOR,
     claims: {
       "custom:organization": org,
       ...(groups ? { "cognito:groups": groups } : {}),
@@ -131,6 +136,7 @@ const record = (
     icon: "",
     state: "active",
     orgId,
+    createdBy: CREATOR,
     ...extra,
   }),
 });

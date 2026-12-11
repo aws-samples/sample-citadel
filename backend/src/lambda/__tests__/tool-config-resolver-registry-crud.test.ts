@@ -973,15 +973,32 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
 
     // ─── finding adde5b79: submit-not-approve activation (tool parity) ─────
 
+    // CIT-767: only the creator or an admin may change a DRAFT, so these two
+    // tests act as the creator of the stored DRAFT.
+    const creatorEvent = {
+      identity: {
+        sub: "draft-creator",
+        claims: { "custom:organization": "test-org-a" },
+      },
+    };
+    const ownDraft = () => ({
+      ...existingRecord,
+      status: "DRAFT",
+      customDescriptorContent: JSON.stringify({
+        ...JSON.parse(existingRecord.customDescriptorContent as string),
+        createdBy: "draft-creator",
+      }),
+    });
+
     test("DRAFT + active → rejects with 'submit it for review first' (CIT-238: no silent submit)", async () => {
-      const draftRecord = { ...existingRecord, status: "DRAFT" };
+      const draftRecord = ownDraft();
       mockGetResource.mockResolvedValueOnce(draftRecord);
 
       await expect(
         updateToolConfigRegistry(
           { toolId: "tool-1", state: "active" },
           "unknown",
-          eventWithOrg,
+          creatorEvent,
         ),
       ).rejects.toThrow(/Tool is in DRAFT.*submit it for review first/);
 
@@ -1012,14 +1029,14 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
     });
 
     test("metadata is left untouched when DRAFT + active is rejected (no partial drift)", async () => {
-      const draftRecord = { ...existingRecord, status: "DRAFT" };
+      const draftRecord = ownDraft();
       mockGetResource.mockResolvedValue(draftRecord);
 
       await expect(
         updateToolConfigRegistry(
           { toolId: "tool-1", state: "active" },
           "unknown",
-          eventWithOrg,
+          creatorEvent,
         ),
       ).rejects.toThrow(/Tool is in DRAFT/);
 
