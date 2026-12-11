@@ -81,6 +81,13 @@ _SECRET_VALUE_PATTERNS = (
 
 _REDACTED = "[REDACTED]"
 
+# Bounds shared with the TypeScript sanitisers. A test reads
+# backend/src/utils/redact-json-string.ts and asserts both values are equal.
+# Most JSON.parse layers peeled off one string value to reach an object/array.
+MAX_JSON_STRING_UNWRAP_DEPTH = 8
+# Deepest nesting redact_signals visits; below it the value is replaced whole.
+MAX_REDACT_DEPTH = 64
+
 
 def sanitize_text(text: Any) -> str:
     """Redact secret-looking substrings from free text (used for log lines and
@@ -99,27 +106,137 @@ def _is_secret_key(key: Any) -> bool:
     return any(sub in lowered for sub in _SECRET_KEY_SUBSTRINGS)
 
 
-def redact_signals(value: Any) -> Any:
-    """Recursively redact secret values from ``signals``.
+# Sentinel: JSON text too deeply nested for the parser (fail closed).
+_UNREDACTABLE = object()
 
-    - A dict entry whose KEY looks secret has its value replaced wholesale.
-    - A string VALUE matching a credential pattern is replaced (even when the
-      key is innocuous), with any embedded match scrubbed.
-    - Other containers are walked; scalars pass through unchanged.
+
+def _nests_deeper_than(text: str, limit: int) -> bool:
+    """True when ``text`` opens more than ``limit`` objects or arrays at once.
+
+    One linear pass that follows JSON string quoting, so brackets inside a
+    string value do not count. It does not validate the document: it only
+    bounds the nesting before the parser runs, because the parser's own
+    recursion limit differs between Python builds and must not decide whether
+    a hostile value is replaced.
     """
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
+def _try_parse_json(text: str, max_nesting: int = MAX_REDACT_DEPTH) -> tuple[bool, Any]:
+    """``json.loads`` that reports failure as ``(False, None)`` instead of
+    raising. Text nested deeper than ``max_nesting`` is not parsed: it may hide
+    a secret below the depth the walker visits, so it is reported as a string
+    that cannot be redacted. So is text nested so deeply that the parser hits
+    the recursion limit. Any other parser refusal (a ``ValueError`` that is not
+    a syntax error, such as an over-long integer) is treated the same way."""
+    # Only text that can be a JSON document (it starts with a bracket, brace
+    # or quote) is bounded; prose that merely holds many brackets is not.
+    if text.lstrip()[:1] in ('[', '{', '"') and _nests_deeper_than(text, max_nesting):
+        return True, _UNREDACTABLE
+    try:
+        return True, json.loads(text)
+    except RecursionError:
+        return True, _UNREDACTABLE
+    except json.JSONDecodeError:
+        return False, None
+    except ValueError:
+        # Not a syntax error: the parser refused the document (for example an
+        # integer over the int-string digit limit). It may hide a secret, so
+        # fail closed.
+        return True, _UNREDACTABLE
+
+
+def _unwrap_and_redact(text: str, depth: int) -> str | None:
+    current = text
+    for layers in range(1, MAX_JSON_STRING_UNWRAP_DEPTH + 1):
+        ok, parsed = _try_parse_json(current, MAX_REDACT_DEPTH - depth)
+        if not ok:
+            return None
+        if parsed is _UNREDACTABLE:
+            return _REDACTED
+        if isinstance(parsed, str):
+            current = parsed
+            continue
+        if not isinstance(parsed, (dict, list)):
+            return None
+        encoded = json.dumps(_redact(parsed, depth + 1), ensure_ascii=False)
+        for _ in range(1, layers):
+            encoded = json.dumps(encoded, ensure_ascii=False)
+        return encoded
+    # Still wrapped after the bound: a string, object or array may hide a
+    # secret deeper than the bound allows us to look, so replace the value.
+    ok, parsed = _try_parse_json(current, MAX_REDACT_DEPTH - depth)
+    if ok and (parsed is _UNREDACTABLE or isinstance(parsed, (str, dict, list))):
+        return _REDACTED
+    return None
+
+
+def _redact_json_encoded_string(text: str, depth: int) -> str | None:
+    """Redact the JSON document inside a string value.
+
+    Returns the re-encoded, redacted string, ``_REDACTED`` when the value
+    cannot be redacted safely (wrapped beyond MAX_JSON_STRING_UNWRAP_DEPTH, or
+    any error while redacting), or ``None`` when ``text`` is not a
+    JSON-encoded object or array. Never raises (fail closed).
+    """
+    try:
+        return _unwrap_and_redact(text, depth)
+    except Exception:  # noqa: BLE001 - a value that cannot be redacted is dropped
+        logger.warning("redact_signals: JSON string value could not be redacted")
+        return _REDACTED
+
+
+def _redact(value: Any, depth: int) -> Any:
+    if depth >= MAX_REDACT_DEPTH and isinstance(value, (dict, list, str)):
+        return _REDACTED
     if isinstance(value, dict):
         out: dict[Any, Any] = {}
         for k, v in value.items():
             if _is_secret_key(k):
                 out[k] = _REDACTED
             else:
-                out[k] = redact_signals(v)
+                out[k] = _redact(v, depth + 1)
         return out
     if isinstance(value, list):
-        return [redact_signals(item) for item in value]
+        return [_redact(item, depth + 1) for item in value]
     if isinstance(value, str):
-        return sanitize_text(value)
+        unwrapped = _redact_json_encoded_string(value, depth)
+        return sanitize_text(value) if unwrapped is None else unwrapped
     return value
+
+
+def redact_signals(value: Any) -> Any:
+    """Recursively redact secret values from ``signals``.
+
+    - A dict entry whose KEY looks secret has its value replaced wholesale.
+    - A string VALUE matching a credential pattern is replaced (even when the
+      key is innocuous), with any embedded match scrubbed.
+    - A string VALUE that holds a JSON object or array (encoded up to
+      MAX_JSON_STRING_UNWRAP_DEPTH times) is unwrapped, redacted the same way
+      and encoded again; a value wrapped deeper is replaced whole.
+    - Anything nested deeper than MAX_REDACT_DEPTH is replaced whole.
+    - Other containers are walked; scalars pass through unchanged.
+    """
+    return _redact(value, 0)
 
 
 # ---------------------------------------------------------------------------
