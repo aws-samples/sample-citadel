@@ -27,9 +27,11 @@ from common.model_types import (
 )
 from common.region import UNLISTED_REGION_METRIC, bootstrap_model_id, known_region_prefix
 
-_CASES = json.load(
-    open(os.path.join(os.path.dirname(__file__), "region-prefix-cases.json"))
-)["cases"]
+with open(
+    os.path.join(os.path.dirname(__file__), "region-prefix-cases.json"),
+    encoding="utf-8",
+) as _cases_file:
+    _CASES = json.load(_cases_file)["cases"]
 _US_COMMERCIAL = {"us-east-1", "us-east-2", "us-west-1", "us-west-2"}
 _NON_STRICT = [LocalityMode.OFF, LocalityMode.REGIONAL_PREFERRED]
 _UNLISTED = [c["region"] for c in _CASES if c["prefix"] is None]

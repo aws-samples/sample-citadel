@@ -27,9 +27,11 @@ from common.model_types import (
     SlotRequirements,
 )
 
-_CASES = json.load(
-    open(os.path.join(os.path.dirname(__file__), "region-prefix-cases.json"))
-)["cases"]
+with open(
+    os.path.join(os.path.dirname(__file__), "region-prefix-cases.json"),
+    encoding="utf-8",
+) as _cases_file:
+    _CASES = json.load(_cases_file)["cases"]
 _UNLISTED = [c["region"] for c in _CASES if c["prefix"] is None]
 _LISTED = [c["region"] for c in _CASES if c["prefix"] is not None]
 _BOOTSTRAP = "global.provider.base"
