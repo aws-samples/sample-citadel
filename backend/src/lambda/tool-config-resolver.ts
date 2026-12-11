@@ -1321,6 +1321,23 @@ export async function updateToolConfigRegistry(
   // missing/unresolvable org on either side.
   await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
+  // CIT-767: a write by id follows the by-id read rule (CIT-738) for a DRAFT.
+  // Only the creator or an admin may change another user's DRAFT; anyone else
+  // gets the text of a missing record, so existence does not leak and nothing
+  // is written. A record that is not DRAFT is unchanged.
+  if (
+    event !== undefined &&
+    existing.status === "DRAFT" &&
+    !(await callerMayReadRecordById(event, {
+      status: existing.status,
+      orgId: existingMeta.orgId,
+      createdBy: existingMeta.createdBy,
+      orgUnknown: existingMeta.orgId === undefined,
+    }))
+  ) {
+    throw new Error(`Tool config not found: ${input.toolId}`);
+  }
+
   // CIT-702: the bindings the record will carry after this update (input
   // wins per field, as in the merge below) must hold at most one external
   // binding. An update that does not touch bindings is not checked, so an

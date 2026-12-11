@@ -187,8 +187,9 @@ const AGENT_CONFIG_TABLE = process.env.AGENT_CONFIG_TABLE!;
  *
  * CIT-640 extends it to updateAgentConfigRegistry for the destructive cases:
  * deprecating an agent, and changing any record whose registry status is not
- * DRAFT (see assertMayChangeAgent). Authoring and submitting a DRAFT stays
- * open to every member of the organisation.
+ * DRAFT (see assertMayChangeAgent). A DRAFT is not role-gated: any member may
+ * author one, but only its creator or an admin may change it (CIT-767, the
+ * by-id visibility check in updateAgentConfigRegistry).
  */
 const REQUIRED_WRITE_ROLE = "architect";
 
@@ -1350,13 +1351,34 @@ export async function updateAgentConfigRegistry(
     throw new Error(`Agent config not found: ${input.agentId}`);
   }
 
+  // CIT-767: a write by id follows the by-id read rule (CIT-738) for a DRAFT.
+  // Only the creator or an admin may change another user's DRAFT; anyone else
+  // gets the text of a missing record, so the record's existence does not leak
+  // and nothing is written. A record that is not DRAFT keeps the CIT-640 role
+  // gate below. Runs after the org gate and kind guard, before the role gate.
+  if (
+    event !== undefined &&
+    existing.status === "DRAFT" &&
+    !(await callerMayReadRecordById(event, {
+      status: existing.status,
+      orgId: existingMeta.orgId,
+      createdBy:
+        typeof storedMeta.createdBy === "string"
+          ? storedMeta.createdBy
+          : undefined,
+      orgUnknown: existingMeta.orgId === undefined,
+    }))
+  ) {
+    throw new Error(`Agent config not found: ${input.agentId}`);
+  }
+
   // CIT-640 role gate, after the org gate and kind guard (so a cross-org
   // caller learns nothing) and before any trust-path or tag work. Deprecating
   // is terminal, and a write to a record that is not DRAFT demotes or ends it
   // (APPROVED and REJECTED fall back to DRAFT on a content write, and a state
   // equal to the current status still reaches updateResource), so both need
-  // admin or architect, even when the call carries no content. A DRAFT stays
-  // open to every member of the organisation.
+  // admin or architect, even when the call carries no content. A DRAFT is not
+  // role-gated; the visibility rule above limits it to its creator or an admin.
   // A null or empty state means "no state change" (the same truthiness test
   // as desiredRegistryStatus below), so it never reaches toRegistryStatus.
   const isDeprecateRequest =

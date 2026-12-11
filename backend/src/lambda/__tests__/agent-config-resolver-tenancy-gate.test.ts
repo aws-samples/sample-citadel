@@ -483,17 +483,28 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
     // agent-config-resolver-update-role-gate.test.ts; these two pin the org
     // gate's same-org pass for a DRAFT (any member) and an APPROVED record
     // (architect).
-    test("same-org caller is allowed to edit a DRAFT record", async () => {
+    test("same-org caller who created the DRAFT is allowed to edit it", async () => {
+      // CIT-767: a DRAFT is changed only by its creator or an admin.
+      const base = recordWithOrg("agent-1", "test-org-a");
       const record = {
-        ...recordWithOrg("agent-1", "test-org-a"),
+        ...base,
         status: "DRAFT",
+        customDescriptorContent: JSON.stringify({
+          ...JSON.parse(base.customDescriptorContent as string),
+          createdBy: "user-creator",
+        }),
       };
       mockGetResource.mockResolvedValue(record);
       mockUpdateResource.mockResolvedValue(record);
 
       const result = await updateAgentConfigRegistry(
         { agentId: "agent-1", categories: ["x"] },
-        sameOrgEvent,
+        {
+          identity: {
+            sub: "user-creator",
+            claims: { "custom:organization": "test-org-a" },
+          },
+        },
       );
 
       expect(mockUpdateResource).toHaveBeenCalled();

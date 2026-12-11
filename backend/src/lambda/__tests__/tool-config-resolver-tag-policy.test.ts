@@ -124,6 +124,7 @@ jest.mock("../../utils/operations-registry", () => ({
 jest.mock("../../utils/record-visibility", () => ({
   isRecordVisible: jest.fn().mockReturnValue(true),
   viewerFromEvent: jest.fn(),
+  callerMayReadRecordById: jest.fn().mockResolvedValue(true),
 }));
 jest.mock("../../adapters/lifecycle", () => ({
   LifecycleManager: jest.fn().mockImplementation(() => ({
