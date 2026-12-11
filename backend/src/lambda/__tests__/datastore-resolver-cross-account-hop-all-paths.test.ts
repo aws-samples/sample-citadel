@@ -610,9 +610,17 @@ describe("CIT-731 updateDataStore validates config.analysisRoleArn", () => {
   const wrote = () => dynamoTypes().includes("Update");
   const storedConfig = () => {
     const call = mockDynamoSend.mock.calls
-      .map((c) => c[0] as { _type?: string; input?: any })
+      .map(
+        (c) =>
+          c[0] as {
+            _type?: string;
+            input?: { ExpressionAttributeValues?: Record<string, string> };
+          },
+      )
       .find((c) => c._type === "Update");
-    return JSON.parse(call?.input.ExpressionAttributeValues[":config"]);
+    return JSON.parse(
+      call?.input?.ExpressionAttributeValues?.[":config"] ?? "",
+    );
   };
 
   it.each([
