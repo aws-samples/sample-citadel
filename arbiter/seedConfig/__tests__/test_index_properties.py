@@ -358,8 +358,6 @@ class TestConstitutionalLayerParsability:
         # attrs the seed writes.
         return ConstitutionalLayer(
             layer_id=seed_dict["layerId"],
-            layer_type=seed_dict["layerType"],
-            applies_to=seed_dict["appliesTo"],
             rules=seed_dict["rules"],
         )
 

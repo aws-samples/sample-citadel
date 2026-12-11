@@ -476,13 +476,14 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **First checks.**
 
-1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`) or `table` for an unset table variable; `Reason` is the defect.
+1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`, `contract`) or `table` for an unset table variable; `Reason` is the defect.
 2. In the log group of the Supervisor, the worker wrapper or the step runner, filter on `governance_policy_invalid`. Each WARNING carries `policy_kind`, `policy_id` and `policy_reason`, and its `action` is `fail_closed`, `skipped` or `kept`.
 3. Match the reason to the row:
    - `expiry_not_numeric` (`unit`): the authority unit's `expiryTimestamp` is not a finite epoch-seconds number (text, a date string, NaN or infinity). Strict drops the unit, so the agent loses that authority. Write the expiry as epoch seconds, or remove the attribute for a unit that must not expire.
    - `rules_missing`, `rules_unparsable`, `rules_not_list` (`rule`): the constitutional layer has no `rules` attribute, or one that is not a JSON list. Strict denies every dispatch the other steps would permit. Write `rules` as a list; an explicit empty list means the layer has no rules.
    - `unknown_operator`, `missing_field`, `non_numeric_operand` (`rule`): fix the rule, or remove it.
    - `empty_pattern`, `unknown_pattern_key` (`case_law`): see [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+   - `unknown_conflict_resolution`, `invariants_not_list`, `invariants_unparsable`, `stop_rights_not_list`, `stop_rights_unparsable` (`contract`): the composition contract row holds a value the loader cannot use. Strict keeps the contract and denies every request it governs, with a reason that starts `composition_contract_invalid:`. Write `conflictResolution` as `halt_and_escalate`, `default_deny` or `precedence_resolution`, and `invariants` and `stopRights` as lists. `invalid_party_a` and `invalid_party_b` (`contract`): `partyA` or `partyB` is not a non-empty string; the loader skips the row in every mode, so correct or delete it.
    - `table_unset` (`table`): one of `AUTHORITY_UNITS_TABLE`, `COMPOSITION_CONTRACTS_TABLE`, `CASE_LAW_TABLE` or `CONSTITUTIONAL_LAYERS_TABLE` is missing on a function that evaluates governance. Strict refuses every dispatch from that function with a reason that ends in `policy_table_unset:<variable>`. Restore the variable on the function in the arbiter stack and redeploy.
 4. After correcting the row, the next state load (within 5 minutes, or at once with a new container) stops counting it.
 
