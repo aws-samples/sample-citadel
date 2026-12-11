@@ -449,6 +449,24 @@ Between steps 1 and 2 an existing `citadel-ds-*` role cannot have its policy rew
 
 `migrate-datastore-roles.ts` and `resync-datastore-roles.ts` call `ensureRole`, so with `--apply` they need `PERMISSIONS_BOUNDARY_ARN_DATASTORE` set to the `citadel-boundary-ds-<environment>` ARN.
 
+### Narrowing existing `citadel-ds-*` roles
+
+`ensureRole` rewrites a role's policy only when a datastore is connected again, so a role minted before the connect-only policies keeps its old grant until then. `migrate-datastore-roles.ts` rewrites it for every AWS datastore type in the registry (`MIGRATED_TYPES`: S3, DynamoDB, RDS, Aurora, Redshift, OpenSearch, Neptune, Timestream, ElastiCache, Keyspaces, DocumentDB, Lake Formation, S3 Tables, SageMaker and knowledge bases). Snowflake, Databricks and the external types have no AWS role and are not scanned.
+
+A role needs a rewrite when its policy holds a wildcard resource, a `Delete*`/`Create*`/`APIAccessAll` action, or any action or resource outside the adapter's connect policy (for example `cluster:*` where the connect policy names one cluster). A row whose config yields no connect grant (identifier missing or malformed) is skipped and its role is left unchanged.
+
+```bash
+cd backend
+npx ts-node --project tsconfig.scripts.json scripts/migrate-datastore-roles.ts \
+  --table <datastores-table> --region <region>                  # dry run: counts, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/migrate-datastore-roles.ts \
+  --table <datastores-table> --region <region> --apply          # needs PERMISSIONS_BOUNDARY_ARN_DATASTORE
+```
+
+The dry run is the count of affected roles: it reads policies and tags only, and ends with `Roles to narrow by type`. `--data-store-id <id>` limits a run to one datastore.
+
+For every type except DynamoDB, RDS and knowledge bases (whose tags the script writes), the script also runs the adapter's `preflight` read-only with the caller's credentials, the same check the datastore resolver runs on connect, update and test. A datastore it refuses is printed as `WOULD FAIL CLOSED` and counted; the script exits 1 when any exist. The usual cause is a resource without the organisation's `citadel:orgId` tag: tag it before the resolver runs against it, or the datastore stops connecting. The script never writes those tags. The refusal is opaque, so it also appears when the resource does not exist or the caller cannot read its tags.
+
 ### Defence in depth outside this repository
 
 An organisation SCP is a second layer, not a replacement: it cannot tell a role minted inside the allowed prefix from a legitimate one. For example, deny `iam:CreateRole` and `iam:PutRolePolicy` on `role/citadel-*` unless `iam:PermissionsBoundary` is one of the three `citadel-boundary-*` ARNs, and deny `iam:DeleteRolePermissionsBoundary` and `iam:PutRolePermissionsBoundary` for every principal except the deployment role.
