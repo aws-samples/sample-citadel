@@ -152,6 +152,31 @@ export function inferKindFromParsed(
   return "tool";
 }
 
+/**
+ * Kind of an already-parsed descriptor: the explicit `citadelKind` stamp when
+ * it is one of `agent` / `app` / `tool`, otherwise the shape inference
+ * (`inferKindFromParsed`). Silent, unlike `resolveKind`: it is the type gate
+ * of `RegistryService.getResource` and `listResources`, which run once per
+ * record on every read and list.
+ *
+ * The stamp is written only by server code at create time (each create path
+ * names a literal kind; no request field is copied into it) and is carried
+ * forward unchanged by every update. The shape is a fallback for records
+ * written before the stamp existed. Without this order a record that is valid
+ * by its stamp but has no `manifest` (the descriptor `createAgentConfig`
+ * writes) reads as a tool, and a tool that carries a top-level `appId` (a
+ * caller-supplied field on `createToolConfig`) reads as an app (CIT-760).
+ */
+export function resolveKindFromParsed(
+  parsed: Record<string, unknown>,
+): CitadelKind {
+  const stamp = parsed.citadelKind;
+  if (typeof stamp === "string" && VALID_KINDS.has(stamp)) {
+    return stamp as CitadelKind;
+  }
+  return inferKindFromParsed(parsed);
+}
+
 // ---------------------------------------------------------------------------
 // Resolved kind: explicit ?? inferred (with WARN)
 // ---------------------------------------------------------------------------

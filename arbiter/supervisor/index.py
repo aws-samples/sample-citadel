@@ -81,7 +81,7 @@ _arbiter_dir = os.path.dirname(_supervisor_dir)
 if _arbiter_dir not in sys.path:
     sys.path.insert(0, _arbiter_dir)
 
-from common.region import cross_region_prefix, deployment_region
+from common.region import bootstrap_model_id, deployment_region
 from model_config_loader import load_model_id
 
 # Shared usage-record schema/helpers (arbiter/common/usage.py). arbiter/ is
@@ -256,7 +256,7 @@ except ImportError as e:
 _REGION = deployment_region()
 MODEL_ID = load_model_id(
     region=_REGION,
-    fallback_model_id=f"{cross_region_prefix(_REGION)}.anthropic.claude-sonnet-4-6",
+    fallback_model_id=bootstrap_model_id(_REGION, 'anthropic.claude-sonnet-4-6'),
 )
 
 EVENT_BUS_NAME = os.environ.get('EVENT_BUS_NAME')

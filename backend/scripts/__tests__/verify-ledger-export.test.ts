@@ -4,6 +4,8 @@
  * synthetic ones.
  */
 
+import * as fs from "node:fs";
+import * as path from "node:path";
 import * as zlib from "node:zlib";
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -16,6 +18,7 @@ const {
   checkRetention,
   checkDecryptProbe,
   checkSse,
+  checkExportState,
   checkSseAll,
   classifyListing,
   exitCodeFor,
@@ -25,6 +28,7 @@ const {
   incrementalTooYoung,
   inspectExportObjects,
   kindFromType,
+  MIN_INCREMENTAL_WINDOW_SECONDS,
   parseArgs,
   parseLockConfiguration,
   parseManifestFiles,
@@ -872,5 +876,186 @@ describe("report classification", () => {
       exportArn: null,
       kind: null,
     });
+  });
+});
+
+// The state check after the invocation (CIT-727). The state parameter is read
+// through a stubbed reader: no AWS client, no network.
+describe("checkExportState", () => {
+  const NOW = 1_764_000_000;
+  const WINDOW = MIN_INCREMENTAL_WINDOW_SECONDS;
+  const PENDING_ARN = EXPORT_ARN;
+  const stateJson = (state: object) => JSON.stringify(state);
+  const reader = (...raws: string[]) => {
+    const calls: string[] = [];
+    const readState = jest.fn(async () => {
+      const raw = raws[Math.min(calls.length, raws.length - 1)];
+      calls.push(raw);
+      return parseState(raw);
+    });
+    return readState;
+  };
+  // State before the invocation: an INCREMENTAL export is pending.
+  const toTime = NOW - 5 * 60;
+  const beforeWithPending = parseState(
+    stateJson({
+      watermark: toTime - 6 * 3600,
+      pending: { arn: PENDING_ARN, type: "INCREMENTAL_EXPORT", toTime },
+    }),
+  );
+
+  it("reports nothing new to export when the invoke finished the pending export and the new watermark is inside the window", async () => {
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("pass");
+    expect(result.detail).toContain("nothing new to export");
+    expect(result.value.nothingNew).toBe(true);
+  });
+
+  it("names the window it read in the detail", async () => {
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.detail).toContain(`${WINDOW}s`);
+  });
+
+  it("still fails when the window has passed and the exporter started no export", async () => {
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: toTime + WINDOW,
+    });
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain("no pending export");
+    expect(result.detail).not.toContain("nothing new to export");
+  });
+
+  it("still fails when the pending export did not complete (watermark unchanged) even inside the window", async () => {
+    const unchanged = beforeWithPending.watermark;
+    const readState = reader(
+      stateJson({ watermark: unchanged, pending: null }),
+    );
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: unchanged + 60,
+    });
+    expect(result.status).toBe("fail");
+    expect(result.detail).not.toContain("nothing new to export");
+  });
+
+  it("still fails when nothing was pending before the invocation", async () => {
+    const before = parseState(stateJson({ watermark: toTime, pending: null }));
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("fail");
+    expect(result.detail).not.toContain("nothing new to export");
+  });
+
+  it("still fails when the state before could not be read", async () => {
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before: null,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("fail");
+  });
+
+  it("keeps the --no-invoke message when there is no pending export", async () => {
+    const readState = reader(stateJson({ watermark: toTime, pending: null }));
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: false,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("fail");
+    expect(result.detail).toContain("run without --no-invoke");
+  });
+
+  it("passes with the pending export when the exporter started one", async () => {
+    const readState = reader(
+      stateJson({
+        watermark: toTime,
+        pending: { arn: PENDING_ARN, type: "INCREMENTAL_EXPORT", toTime: NOW },
+      }),
+    );
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("pass");
+    expect(result.detail).toContain(PENDING_ARN);
+    expect(result.value.nothingNew).toBeUndefined();
+    expect(result.value.pending.arn).toBe(PENDING_ARN);
+  });
+
+  it("fails when the state parameter is unusable", async () => {
+    const readState = reader("not json");
+    const result = await checkExportState({
+      readState,
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    expect(result.status).toBe("fail");
+  });
+
+  it("a nothing-new report passes and exits 0, a real failure exits 1", async () => {
+    const ok = await checkExportState({
+      readState: reader(stateJson({ watermark: toTime, pending: null })),
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: NOW,
+    });
+    const bad = await checkExportState({
+      readState: reader(stateJson({ watermark: toTime, pending: null })),
+      before: beforeWithPending,
+      invoked: true,
+      nowEpoch: toTime + WINDOW,
+    });
+    const report = (c: { status: string; detail: string }) =>
+      buildReport({
+        environment: "dev",
+        exportArn: null,
+        kind: null,
+        checks: [{ name: "state", status: c.status, detail: c.detail }],
+      });
+    expect(exitCodeFor(report(ok))).toBe(0);
+    expect(exitCodeFor(report(bad))).toBe(1);
+  });
+});
+
+describe("the minimum incremental window", () => {
+  it("equals MIN_INCREMENTAL_WINDOW in the export function", () => {
+    const source = fs.readFileSync(
+      path.join(__dirname, "../../../arbiter/ledgerExport/index.py"),
+      "utf8",
+    );
+    const match =
+      /^MIN_INCREMENTAL_WINDOW\s*=\s*timedelta\(minutes=(\d+)\)/m.exec(source);
+    expect(match).not.toBeNull();
+    expect(MIN_INCREMENTAL_WINDOW_SECONDS).toBe(Number(match![1]) * 60);
   });
 });

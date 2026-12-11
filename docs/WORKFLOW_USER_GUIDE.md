@@ -284,6 +284,10 @@ The sheet refreshes live while the execution is still running.
 
 The History control on the canvas run-controls bar shows past executions of the workflow you are editing.
 
+The panel loads 20 executions at a time and shows **Load More** while more remain.
+
+To list a workflow's executions through the API, call `listExecutions` with the optional `limit` (1 to 100; larger values are capped at 100) and `nextToken` arguments. Without `limit`, the first call returns one DynamoDB query page (up to 1 MB). A page that has more after it carries a `nextToken`; pass it back unchanged for the next page. The token is opaque and is bound to the workflow and to your organisation: a token issued for another workflow or organisation, a malformed token, or a `limit` that is not a positive integer is refused with a `ValidationError`. A page can be empty while it still carries a `nextToken`, because DynamoDB returns a cursor whenever a page reaches its limit.
+
 ## Operator Notes
 
 ### Timeout watchdog

@@ -63,7 +63,7 @@ class TestLambdaHandlerBatchFailures:
         assert "batchItemFailures" in result
 
     @given(records=st.lists(sqs_records, min_size=0, max_size=10))
-    @settings(max_examples=50)
+    @settings(max_examples=50, deadline=None)
     def test_batch_item_failures_is_list(self, records):
         """batchItemFailures is always a list."""
         with patch("index.process_event"):

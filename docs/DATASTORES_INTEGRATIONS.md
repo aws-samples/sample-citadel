@@ -260,6 +260,8 @@ When a tool is created that uses an integration, the tool's `ToolConfig` include
 }
 ```
 
+A tool configuration may hold at most one external binding, counted across `integrationBindings` and `dataStoreBindings` together (one integration or one data store). The tool circuit breaker resolves a tool to its first external binding only (`arbiter/governance/tool_breaker_logic.py`), so `createToolConfig` and `updateToolConfig` refuse a configuration with a second one with a validation error that names this rule. An update is checked against the bindings the tool will hold afterwards (the bindings the request sends, and the stored ones for a list it leaves out), and only when the request sends a binding list; a stored tool that already has more than one binding is not rewritten, and an update that sends no binding list (for example a state change) still succeeds. The check lives in the resolver, so tools written by the Fabricator are not covered by it.
+
 Each binding declares:
 
 - Which integration the tool uses (`integrationId`)

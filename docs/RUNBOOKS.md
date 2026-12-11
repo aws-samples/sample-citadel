@@ -68,6 +68,7 @@ Procedures
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
+- [Binding unbound agent code](#binding-unbound-agent-code)
 - [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
 
 ## Shared Lambda error triage
@@ -290,6 +291,8 @@ What it proves, in order, each as a named check in the JSON report on stdout:
 
 The report is `{environment, exportArn, kind, checks: [{name, status, detail}], passed}`. Exit code 0 means every check passed, 1 that a check failed, 2 bad arguments, 3 skipped. The command only reads, apart from invoking the export function: it never deletes, puts or modifies an object, parameter or table.
 
+**Nothing new to export.** When the state parameter held a pending export before the invocation, the invocation finished it (the watermark moved to that export's end time) and the new watermark is under 15 minutes old, the export function starts no further export: it waits that long between incremental exports. The `state` check then passes with a detail that begins `nothing new to export`, the run ends there with exit code 0, and no export was verified. Run the command again at least 15 minutes after that watermark to see an export land. The 15 minutes are `MIN_INCREMENTAL_WINDOW` in the export function (`arbiter/ledgerExport/index.py`); the script holds the same value as `MIN_INCREMENTAL_WINDOW_SECONDS`, and a test fails when the two differ. Any other missing export still fails the `state` check with `no pending export in the state parameter after the invocation`: nothing was pending before the invocation, the pending export did not complete (the watermark did not move), or the 15 minutes had passed and the function still started none.
+
 Permissions the operator needs: `lambda:InvokeFunction` on the export function (not with `--no-invoke`), `ssm:GetParameter` on the state parameter, `dynamodb:DescribeExport` and `dynamodb:DescribeTable`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectRetention` and `s3:GetBucketObjectLockConfiguration` on the export bucket, `kms:Decrypt` on the export key, and `cloudformation:DescribeStacks`.
 
 Expected runtime: a few minutes for a small ledger, up to the timeout (25 minutes by default) for a large one, almost all of it spent waiting for DynamoDB. Run it once in a non-production environment before the first production deploy, once after that deploy, and with `--incremental` (at least 15 minutes after the first export completed) to see an incremental export land. If an export is already `IN_PROGRESS`, the run verifies that export instead of starting another.
@@ -473,13 +476,14 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **First checks.**
 
-1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`) or `table` for an unset table variable; `Reason` is the defect.
+1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`, `contract`) or `table` for an unset table variable; `Reason` is the defect.
 2. In the log group of the Supervisor, the worker wrapper or the step runner, filter on `governance_policy_invalid`. Each WARNING carries `policy_kind`, `policy_id` and `policy_reason`, and its `action` is `fail_closed`, `skipped` or `kept`.
 3. Match the reason to the row:
    - `expiry_not_numeric` (`unit`): the authority unit's `expiryTimestamp` is not a finite epoch-seconds number (text, a date string, NaN or infinity). Strict drops the unit, so the agent loses that authority. Write the expiry as epoch seconds, or remove the attribute for a unit that must not expire.
    - `rules_missing`, `rules_unparsable`, `rules_not_list` (`rule`): the constitutional layer has no `rules` attribute, or one that is not a JSON list. Strict denies every dispatch the other steps would permit. Write `rules` as a list; an explicit empty list means the layer has no rules.
    - `unknown_operator`, `missing_field`, `non_numeric_operand` (`rule`): fix the rule, or remove it.
    - `empty_pattern`, `unknown_pattern_key` (`case_law`): see [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+   - `unknown_conflict_resolution`, `invariants_not_list`, `invariants_unparsable`, `stop_rights_not_list`, `stop_rights_unparsable` (`contract`): the composition contract row holds a value the loader cannot use. Strict keeps the contract and denies every request it governs, with a reason that starts `composition_contract_invalid:`. Write `conflictResolution` as `halt_and_escalate`, `default_deny` or `precedence_resolution`, and `invariants` and `stopRights` as lists. `invalid_party_a` and `invalid_party_b` (`contract`): `partyA` or `partyB` is not a non-empty string; the loader skips the row in every mode, so correct or delete it.
    - `table_unset` (`table`): one of `AUTHORITY_UNITS_TABLE`, `COMPOSITION_CONTRACTS_TABLE`, `CASE_LAW_TABLE` or `CONSTITUTIONAL_LAYERS_TABLE` is missing on a function that evaluates governance. Strict refuses every dispatch from that function with a reason that ends in `policy_table_unset:<variable>`. Restore the variable on the function in the arbiter stack and redeploy.
 4. After correcting the row, the next state load (within 5 minutes, or at once with a new container) stops counting it.
 
@@ -1317,7 +1321,62 @@ Exit codes: 0 nothing left to do; 1 a failure (re-run, and read the `ERROR` line
 
 **Escalation.** A non-zero `failed` after a re-run goes to the platform on-call engineer. Record the environment, the counts and the first error line.
 
+<a id="binding-unbound-agent-code"></a>
+
+## Binding unbound agent code
+
+This is a one-time procedure per organisation, not an alarm. A tenant agent record made before code binding (CIT-625) does not carry both a `codeKey` and a `codeSha256` (one of them alone, or an empty value, counts as unbound). Its code sits in a file directly under `agents/` of the code bucket, a location that records of every organisation could read. CIT-750 makes such a record fail closed: the worker refuses it and the editor shows a placeholder. `backend/scripts/bind-flat-agent-code.ts` gives each such record its own copy at `agents/<recordId>/<basename>` and stamps that key and the copy's SHA-256 on the registry record ([AGENT_RECORDS.md, Agent Code Binding](AGENT_RECORDS.md#agent-code-binding)).
+
+**When.** In each environment that holds unbound tenant agents, once per organisation, by the platform owner, as soon as CIT-750 is deployed there or about to be: until a record is bound it fails closed. Never in a production environment: the script refuses an `--environment` that starts with `prod`. It also refuses a missing `--org` and the all-organisations sentinel.
+
+**Credentials.** The operator's principal needs `s3:GetObject` on the flat keys and `s3:PutObject` on `agents/<recordId>/*` in the code bucket (plus the KMS rights of the bucket's key, if it has one), registry get and update on the record, and `dynamodb:Scan` on `citadel-agents-<env>`. It needs no delete right and the script never deletes.
+
+**Dry run.** From `backend/`:
+
+```bash
+npm run agents:bind-flat-code -- --environment <env> --org <orgId> --region <region> \
+  --registry-id <registryId> --bucket <code bucket> --ledger <file>
+```
+
+The dry run reads the table, the flat objects and the registry records and writes nothing to AWS. The console shows a JSON summary with counts only; the ledger file lists each record with the digest it would stamp. `--registry-id` and `--bucket` can come from `REGISTRY_ID` and `AGENT_BUCKET_NAME`. The ledger is a local JSON file (mode 0600); each run appends a run object. If the table scan fails (for example, access denied), the console shows only that the scan failed; the cause is in the `fatal` field of that run in the ledger, so pass `--ledger` on a dry run too when you need it.
+
+| Count          | Meaning                                                                                                                                                                             |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scanned`      | Rows of the organisation read.                                                                                                                                                      |
+| `excluded`     | Rows left out: seeded rows, pointer rows and their targets, rows that already carry both a key and a digest.                                                                              |
+| `candidates`   | Unbound canonical rows.                                                                                                                                                             |
+| `wouldBind`    | Records `--apply` would bind (dry run).                                                                                                                                             |
+| `bound`        | Records bound (`--apply`).                                                                                                                                                          |
+| `notBindable`  | The row has no file name, or no object exists under `agents/<basename>`. There is no code to bind; the record is left alone.                                                        |
+| `skipped`      | See the `reason` in the ledger: the registry already holds the record bound, its status is not DRAFT, APPROVED or PENDING_APPROVAL, the target holds other bytes, or a read failed. |
+| `failed`       | A write step failed. The run stopped there.                                                                                                                                         |
+| `notAttempted` | Candidates after a failure.                                                                                                                                                         |
+
+Exit codes: 0 nothing left to do; 1 a failure, a read failure or a target that holds other bytes (read the ledger); 3 a dry run found records that `--apply` would bind.
+
+**Apply.** Add `--apply` (the ledger is then required):
+
+```bash
+npm run agents:bind-flat-code -- --environment <env> --org <orgId> --region <region> \
+  --registry-id <registryId> --bucket <code bucket> --ledger <file> --apply
+```
+
+For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes back to DRAFT through the function the editor's save uses, and the record is left alone if the registry still reports it approved; (ii) `agents/<basename>` is copied to `agents/<recordId>/<basename>` (a target with the same bytes needs no copy; a target with other bytes makes the script skip the record before step (i)); (iii) the SHA-256 of the copied object is stamped with the key on the registry record through the function the editor's save uses; (iv) the record is read back: DRAFT, with the key and digest as written. The script never deletes or changes a flat object and never writes the agents table; registry-sync mirrors the stamped record into the row. A record whose registry status is REJECTED or DEPRECATED is skipped.
+
+**If a run stops.** The first write failure stops the run and the ledger shows how far that record got (`steps`). Fix the cause and run the same command again: a record the registry already holds bound is skipped, and a DRAFT record with a copy and no stamp is finished. A dry run after a successful apply reports `wouldBind` 0.
+
+**What owners and approvers do afterwards.**
+
+1. The owner of each demoted agent resubmits it for approval. The registry approves it at once when auto-approval is on; otherwise it waits in PENDING_APPROVAL.
+2. An approver reads the code in the editor before approving. The flat location was shared, so the bytes were never reviewed as belonging to this record; the digest now pins them, and approval is the first time anyone reviews them as such.
+3. When every bound record is back in service and CIT-750 is deployed, the flat files under `agents/` that no record needs can be deleted by the owner. The script does not delete them. Seeded agents keep their flat files.
+
+**What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor.
+
+**Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
+
 <a id="failed-stack-delete"></a>
+
 ## Stack in ROLLBACK_COMPLETE or DELETE_FAILED
 
 This is a procedure, not an alarm. `./deploy.sh` stops with `<stack> is in ROLLBACK_COMPLETE (or DELETE_FAILED) and must be deleted before it can be deployed again` and exits non-zero. It has not deleted anything and has not started `cdk deploy` for that stack (CIT-707). A deploy that carries `--allow-deletions` still stops here; the two flags are separate ([DEPLOYMENT.md, Failed stacks](DEPLOYMENT.md#failed-stacks)).
