@@ -250,7 +250,7 @@ describe("computeAgentPolicies", () => {
     expect(stsPolicy!.resources[0]).toContain("citadel-ds-ds-abc");
   });
 
-  test("returns integration access policies when integrations declared", () => {
+  test("returns no policy when only integrations are declared (CIT-678)", () => {
     const policies = computeAgentPolicies(
       "agent-5",
       {
@@ -260,14 +260,10 @@ describe("computeAgentPolicies", () => {
       region,
     );
 
-    const stsPolicy = policies.find((p) =>
-      p.actions.includes("sts:AssumeRole"),
-    );
-    expect(stsPolicy).toBeDefined();
-    expect(stsPolicy!.resources[0]).toContain("citadel-int-int-xyz");
+    expect(policies).toEqual([]);
   });
 
-  test("combines model, datastore, and integration policies", () => {
+  test("combines model and datastore policies and adds none for integrations", () => {
     const policies = computeAgentPolicies(
       "agent-6",
       {
@@ -279,12 +275,16 @@ describe("computeAgentPolicies", () => {
       region,
     );
 
-    expect(policies.length).toBe(3);
+    expect(policies.length).toBe(2);
     expect(
       policies.find((p) => p.actions.includes("bedrock:InvokeModel")),
     ).toBeDefined();
-    expect(
-      policies.filter((p) => p.actions.includes("sts:AssumeRole")),
-    ).toHaveLength(2);
+    const assumed = policies.filter((p) =>
+      p.actions.includes("sts:AssumeRole"),
+    );
+    expect(assumed).toHaveLength(1);
+    expect(assumed[0].resources).toEqual([
+      `arn:aws:iam::${accountId}:role/citadel-ds-ds-1`,
+    ]);
   });
 });

@@ -72,7 +72,7 @@ When an agent is created (via the Fabricator or manually), its config in DynamoD
 |-------|------|--------|
 | `models` | `string[]` | Grants `bedrock:InvokeModel` scoped to the ARNs of those models, built from the model catalog. Each id must be an `enabled` catalog model (see below) |
 | `dataStores` | `string[]` | Grants `sts:AssumeRole` on the datastore's scoped role (`citadel-ds-{id}`) |
-| `integrations` | `string[]` | Grants `sts:AssumeRole` on the integration's scoped role (`citadel-int-{id}`) |
+| `integrations` | `string[]` | Grants nothing: no `citadel-int-{id}` role exists to assume. Each id is still checked against the request's organisation. A vend whose permissions produce no grant (for example integrations only) is refused (see below) |
 
 ### 2. Worker wrapper invokes the credential vender
 
@@ -127,7 +127,7 @@ The PolicyManager uses scoped prefixes to keep roles organized:
 | Scope | Role name pattern | Created by |
 |-------|-------------------|------------|
 | Datastore | `citadel-ds-{dataStoreId}` | Datastore resolver on connect/provision |
-| Integration | `citadel-int-{integrationId}` | Integration resolver (future) |
+| Integration | `citadel-int-{integrationId}` | Nothing: no function mints this role, and no agent role may assume it |
 | Agent | `citadel-agent-{agentId}` | Credential vender on agent execution |
 
 Each role gets a trust policy allowing the creating Lambda's execution role to assume it, and an inline policy with only the declared permissions.
@@ -137,7 +137,7 @@ Each role gets a trust policy allowing the creating Lambda's execution role to a
 Every `citadel-agent-*` role is created with the managed policy `citadel-boundary-agent-<environment>` as its permissions boundary. The boundary is a cap, not a grant: whatever inline policy an agent role carries (including an app's `PERMISSION#` rows, which the publish handler also writes onto an agent role), the role can do no more than:
 
 - `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on foundation models and this account's inference profiles;
-- `sts:AssumeRole` on this account's `citadel-ds-*` and `citadel-int-*` roles, which is how `dataStores` and `integrations` reach their data.
+- `sts:AssumeRole` on this account's `citadel-ds-*` roles, which is how `dataStores` reach their data. No `citadel-int-*` role is allowed (CIT-678): nothing mints one.
 
 It explicitly denies `iam:*`, `organizations:*` and `account:*`, and every `sts` action on any other resource, so an agent role cannot assume another agent role or a role in another account. `requiredPermissions` only declares models, data stores and integrations, all of which fit inside the cap; the cap matters for anything else that reaches an agent role's inline policy.
 
@@ -182,13 +182,11 @@ Returns:
   {
     "actions": ["sts:AssumeRole"],
     "resources": ["arn:aws:iam::123456789012:role/citadel-ds-ds-abc"]
-  },
-  {
-    "actions": ["sts:AssumeRole"],
-    "resources": ["arn:aws:iam::123456789012:role/citadel-int-int-xyz"]
   }
 ]
 ```
+
+`integrations: ['int-xyz']` adds no statement. When the declared permissions produce no statement at all (for example `integrations` alone), the credential vender refuses the vend with an error that says no integration credential role exists, and returns no credentials. A governed tool run whose tool has integration bindings and no data store binding is refused the same way, before the vender is called, with `CREDENTIAL_VEND_FAILED`; set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets `credentialMode` today, so an operator edits the tool record.
 
 ## Example: Restricting an Agent to a Single Model
 

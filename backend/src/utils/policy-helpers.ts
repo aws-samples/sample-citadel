@@ -140,16 +140,10 @@ export function computeAgentPolicies(
     });
   }
 
-  // 3. AssumeRole on integration scoped roles
-  if (permissions.integrations && permissions.integrations.length > 0) {
-    policies.push({
-      actions: ["sts:AssumeRole"],
-      resources: permissions.integrations.map(
-        (intId) =>
-          `arn:aws:iam::${accountId}:role/${PolicyManager.getRoleName(intId, "integration")}`,
-      ),
-    });
-  }
+  // Integrations get no AssumeRole grant (CIT-678): nothing mints a
+  // `citadel-int-*` role, so a grant on one would name a role that does not
+  // exist. `permissions.integrations` is still checked for org ownership by the
+  // credential vender; it adds no statement here.
 
   return policies;
 }

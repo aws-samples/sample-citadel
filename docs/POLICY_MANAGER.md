@@ -292,11 +292,11 @@ Integration adapters delegate to `computeIntegrationPolicies()` in `policy-helpe
 interface AgentPermissions {
   models?: string[];       // Bedrock model IDs → bedrock:InvokeModel
   dataStores?: string[];   // DataStore IDs → sts:AssumeRole on citadel-ds-<id>
-  integrations?: string[]; // Integration IDs → sts:AssumeRole on citadel-int-<id>
+  integrations?: string[]; // Integration IDs → no statement (no citadel-int role exists); org-checked only
 }
 ```
 
-This creates a permission chain: an agent's scoped role grants `sts:AssumeRole` on datastore and integration roles, which in turn grant access to the actual AWS resources. This is a deliberate two-hop design that ensures agents can only access resources they've been explicitly granted.
+This creates a permission chain: an agent's scoped role grants `sts:AssumeRole` on datastore roles, which in turn grant access to the actual AWS resources. Integrations add no statement (CIT-678): the credential vender refuses a vend whose permissions produce no statement, such as an integration-only request. This is a deliberate two-hop design that ensures agents can only access resources they've been explicitly granted.
 
 ---
 
@@ -413,7 +413,7 @@ Every role PolicyManager mints carries a permissions boundary. Without one, a La
 
 | Family | Allowed (cap) | Denied |
 |--------|---------------|--------|
-| `citadel-agent-*` | `bedrock:InvokeModel*` on foundation models and this account's inference profiles; `sts:AssumeRole` on this account's `citadel-ds-*` and `citadel-int-*` roles | `iam:*`, `organizations:*`, `account:*`; every `sts:*` on any resource except those two role families |
+| `citadel-agent-*` | `bedrock:InvokeModel*` on foundation models and this account's inference profiles; `sts:AssumeRole` on this account's `citadel-ds-*` roles | `iam:*`, `organizations:*`, `account:*`; every `sts:*` on any resource except the `citadel-ds-*` role family |
 | `citadel-ds-*` | the union of every adapter's `connect` policy, the S3 adapter's scoped `provision` policy and the Bedrock knowledge-base service role, on this account's resources in the stack region (S3 buckets and objects are account-neutral) | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
 | `citadel-int-*` | `secretsmanager:GetSecretValue`, `ssm:GetParameter`, `bedrock-agentcore:InvokeGatewayTarget` and `lambda:InvokeFunction` on this account's resources in the stack region | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
 
@@ -585,7 +585,7 @@ The `RequiredPolicies` interface splits policies into `provision` (create infras
 
 ### 6. Agent Permission Chaining
 
-Agent roles don't get direct resource permissions. Instead, they get `sts:AssumeRole` on the datastore/integration roles they declare. This creates a two-hop permission chain that reuses the existing scoped roles and avoids duplicating policy definitions.
+Agent roles don't get direct resource permissions. Instead, they get `sts:AssumeRole` on the datastore roles they declare; integrations add no statement (CIT-678). This creates a two-hop permission chain that reuses the existing scoped roles and avoids duplicating policy definitions.
 
 ---
 
