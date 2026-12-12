@@ -112,6 +112,7 @@ jest.mock("../../utils/record-visibility", () => ({
   isRecordVisible: jest.fn().mockReturnValue(true),
   viewerFromEvent: jest.fn(),
   callerMayReadRecordById: jest.fn().mockResolvedValue(true),
+  assertMayWriteRecordById: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../../utils/project-org-access", () => ({
   assertProjectOrgAccess: jest.fn(),
