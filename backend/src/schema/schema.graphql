@@ -909,7 +909,6 @@ input ImportAgentInput {
   invocationProtocol: String!
   invocationTarget: String!
   invocationAuthMode: String
-  invocationSecretRef: String
   # Optional custom request-header name for the resolved API_KEY secret (e.g.
   # "x-api-key"). Only meaningful for invocationAuthMode API_KEY; absent ⇒ the
   # secret is applied as `Authorization: <value>` (back-compat default).
@@ -917,8 +916,8 @@ input ImportAgentInput {
   # RAW secret value the caller may submit at import time. When present on a
   # record-creating import (CREATE/REPLACE/COPY) it is persisted to AWS Secrets
   # Manager and ONLY the resulting reference is stored on the Registry record
-  # (the raw value never touches the record or its logs). Takes precedence over
-  # invocationSecretRef, which is a pre-existing reference used as-is.
+  # (the raw value never touches the record or its logs). A caller never names
+  # a secret reference: there is no invocationSecretRef input (CIT-776).
   invocationSecret: String
   # Optional operator-supplied TARGET-account read-only ANALYSIS role ARN
   # (US-IMP Phase-2). When present it is stamped onto the persisted record's
@@ -964,7 +963,6 @@ input TestImportedAgentInput {
   invocationTarget: String!
   invocationAuthMode: String
   invocationAuthHeader: String
-  invocationSecretRef: String
   invocationSecret: String
   invocationMode: String
   region: String

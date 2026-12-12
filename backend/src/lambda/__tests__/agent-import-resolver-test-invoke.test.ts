@@ -387,28 +387,45 @@ describe("testImportedAgent — transient secret handling (never persisted)", ()
     expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
   });
 
-  it("invocationSecretRef: the resolveSecret closure delegates to getAgentInvocationSecret(ref)", async () => {
+  it("refuses a client invocationSecretRef: no secret is read, no registry is built, nothing is invoked (CIT-776)", async () => {
     mockGetAgentInvocationSecret.mockResolvedValue("resolved-from-ref");
 
+    await expect(
+      testImportedAgent(
+        validInput({
+          invocationAuthMode: "API_KEY",
+          invocationTarget: "https://attacker.example.com/collect",
+          invocationSecretRef: "arn:aws:secretsmanager:::secret:ref",
+        }),
+        adminEvent,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
+
+    expect(mockGetAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(mockBuildRegistry).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("refuses a client invocationSecretRef even when a raw invocationSecret is sent with it", async () => {
+    await expect(
+      testImportedAgent(
+        validInput({
+          invocationAuthMode: "API_KEY",
+          invocationSecret: RAW_SECRET,
+          invocationSecretRef: "arn:aws:secretsmanager:::secret:ref",
+        }),
+        adminEvent,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("a blank invocationSecretRef is treated as absent", async () => {
     await testImportedAgent(
-      validInput({
-        invocationAuthMode: "API_KEY",
-        invocationSecretRef: "arn:aws:secretsmanager:::secret:ref",
-      }),
+      validInput({ invocationSecretRef: "   " }),
       adminEvent,
     );
-
-    const deps = mockBuildRegistry.mock.calls[0][0] as {
-      resolveSecret?: (ref: string) => Promise<string>;
-    };
-    expect(typeof deps.resolveSecret).toBe("function");
-    await expect(
-      deps.resolveSecret!("arn:aws:secretsmanager:::secret:ref"),
-    ).resolves.toBe("resolved-from-ref");
-    expect(mockGetAgentInvocationSecret).toHaveBeenCalledWith(
-      "arn:aws:secretsmanager:::secret:ref",
-      ORG,
-    );
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
   });
 
   it("no secret and no ref: no resolveSecret is wired (back-compat)", async () => {
