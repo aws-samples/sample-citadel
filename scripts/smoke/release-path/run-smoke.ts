@@ -29,6 +29,15 @@
  * design on every successful promotion, which is the bounded, monitored
  * growth this fixture's README documents (one row, monotonic version),
  * not unbounded accumulation.
+ *
+ * ONE PROMOTION (CIT-777, decision D5 B): the harness promotes only when the
+ * fixture agent has no DEV pointer. A later run finds the pointer, checks that
+ * it names this run's release for this agent and organisation, says it did not
+ * promote, and moves nothing. The pointer therefore stays at version 1 and
+ * there is no repeat promotion: the second promotion of a release has a
+ * baseline, and the real gate then compares the two runs case by case and
+ * refuses with NOTHING_TO_COMPARE because the seeded run has no case results.
+ * What this leaves unproved is listed in README.md ("What a run proves").
  */
 
 import { appsyncRequest } from "./appsync-client";
@@ -71,6 +80,22 @@ const PROMOTE_POINTER = /* GraphQL */ `
   }
 `;
 
+/**
+ * The approval a promotion carries. Under strict governance mode (the
+ * environment's /citadel/governance/enforce/dev) promoteEnvironmentReleasePointer
+ * refuses a promotion without `approval: { approved: true }`
+ * (validatePromotionApproval), and in shadow and permissive mode it records the
+ * approval it is given. The harness promotes only its own fixture agent's
+ * throwaway release into DEV, and says so in the justification, which the
+ * ledger keeps with the decision. It decides nothing else: the quality gate
+ * runs before the approval and is not touched.
+ */
+const SMOKE_PROMOTION_APPROVAL = {
+  approved: true,
+  justification:
+    "release-path smoke harness: the fixture agent's throwaway release, DEV only",
+} as const;
+
 const GET_CURRENT_POINTER = /* GraphQL */ `
   query GetCurrentPointer(
     $agentTargetId: ID!
@@ -80,6 +105,8 @@ const GET_CURRENT_POINTER = /* GraphQL */ `
       agentTargetId: $agentTargetId
       environment: $environment
     ) {
+      orgId
+      agentTargetId
       releaseId
       previousReleaseId
       version
@@ -202,23 +229,66 @@ async function cutReleaseTwiceAndAssertIdempotent(
   return firstReleaseId;
 }
 
-async function promoteAndAssert(
-  agentTargetId: string,
+interface CurrentPointer {
+  orgId: string;
+  agentTargetId: string;
+  releaseId: string;
+  previousReleaseId: string | null;
+  version: number;
+}
+
+/**
+ * Promotes the fixture's release into DEV once, or finds that it is there.
+ *
+ * - No DEV pointer: the first-release path. One promotion, with the approval
+ *   strict mode asks for; the pointer must come back on this release at
+ *   version 1 with no previous release.
+ * - A DEV pointer: nothing is promoted. A second promotion has a baseline, and
+ *   the gate would compare the run with itself case by case (NOTHING_TO_COMPARE
+ *   for the seeded run). The pointer must belong to this organisation and this
+ *   agent and name the release this run cut, which is content-addressed and so
+ *   the same on every run; anything else stops the run, because the harness
+ *   never moves a pointer that has a baseline and the dispatch check that
+ *   follows needs this release to be the resolved one.
+ */
+async function promoteOnceAndAssert(
+  arranged: ArrangeResult,
   releaseId: string,
 ): Promise<void> {
   const token = await cognitoAuth();
+  const { agentTargetId, callerOrgId } = arranged;
 
   const before = await appsyncRequest<{
-    getCurrentEnvironmentReleasePointer: {
-      releaseId: string;
-      previousReleaseId: string | null;
-      version: number;
-    } | null;
+    getCurrentEnvironmentReleasePointer: CurrentPointer | null;
   }>(token, GET_CURRENT_POINTER, {
     agentTargetId,
     environment: SENTINEL_ENVIRONMENT,
   });
-  const versionBefore = before.getCurrentEnvironmentReleasePointer?.version ?? 0;
+  const current = before.getCurrentEnvironmentReleasePointer;
+
+  if (current) {
+    if (current.orgId !== callerOrgId || current.agentTargetId !== agentTargetId) {
+      throw new Error(
+        `the ${SENTINEL_ENVIRONMENT} pointer belongs to another organisation or agent ` +
+          `than the fixture's (organisation ${current.orgId}, agent ${current.agentTargetId}); ` +
+          `the harness moves nothing.`,
+      );
+    }
+    if (current.releaseId !== releaseId) {
+      throw new Error(
+        `the ${SENTINEL_ENVIRONMENT} pointer (releaseId=${current.releaseId}, ` +
+          `version ${current.version}) does not name the release this run cut ` +
+          `(releaseId=${releaseId}). The harness does not promote over a baseline ` +
+          `(the gate would compare runs case by case; RUNBOOK.md step 1e), and it ` +
+          `does not move a pointer it did not set.`,
+      );
+    }
+    console.log(
+      `[run-smoke] ${SENTINEL_ENVIRONMENT} pointer already names this run's release ` +
+        `(releaseId=${current.releaseId}, version ${current.version}): did not promote.`,
+    );
+    return;
+  }
 
   const promoted = await appsyncRequest<{
     promoteEnvironmentReleasePointer: PromotePointerResult;
@@ -227,6 +297,7 @@ async function promoteAndAssert(
       agentTargetId,
       environment: SENTINEL_ENVIRONMENT,
       releaseId,
+      approval: SMOKE_PROMOTION_APPROVAL,
     },
   });
   const pointer = promoted.promoteEnvironmentReleasePointer;
@@ -237,62 +308,22 @@ async function promoteAndAssert(
         `(${pointer.releaseId}) != cut releaseId (${releaseId})`,
     );
   }
-  if (pointer.version !== versionBefore + 1) {
+  if (pointer.version !== 1) {
     throw new Error(
-      `promoteEnvironmentReleasePointer invariant failed: version did not ` +
-        `increment by exactly 1 (before=${versionBefore}, after=${pointer.version})`,
+      `promoteEnvironmentReleasePointer invariant failed: the first promotion ` +
+        `of an empty pointer must give version 1 (after=${pointer.version})`,
     );
   }
-  if (
-    before.getCurrentEnvironmentReleasePointer &&
-    pointer.previousReleaseId !== before.getCurrentEnvironmentReleasePointer.releaseId
-  ) {
+  if (pointer.previousReleaseId !== null) {
     throw new Error(
-      `promoteEnvironmentReleasePointer invariant failed: previousReleaseId ` +
-        `(${pointer.previousReleaseId}) does not match the pre-promotion ` +
-        `releaseId (${before.getCurrentEnvironmentReleasePointer.releaseId})`,
+      `promoteEnvironmentReleasePointer invariant failed: the first promotion ` +
+        `has no previous release (previousReleaseId=${pointer.previousReleaseId})`,
     );
   }
 
   console.log(
     `[run-smoke] promoteEnvironmentReleasePointer verified: releaseId=${pointer.releaseId}, ` +
-      `version ${versionBefore} -> ${pointer.version}, previousReleaseId=${pointer.previousReleaseId}.`,
-  );
-
-  // Re-running the promotion against the SAME already-current release is
-  // still a version-incrementing write (this table is deliberately
-  // mutable, unlike AgentReleasesTable) — assert it converges to a
-  // BOUNDED single row (one pointer per org/agent/environment), not that
-  // the version stays fixed. See README.md's "one release row forever,
-  // pointer row grows only its version" explanation.
-  const reproted = await appsyncRequest<{
-    promoteEnvironmentReleasePointer: PromotePointerResult;
-  }>(token, PROMOTE_POINTER, {
-    input: {
-      agentTargetId,
-      environment: SENTINEL_ENVIRONMENT,
-      releaseId,
-    },
-  });
-  if (reproted.promoteEnvironmentReleasePointer.releaseId !== releaseId) {
-    throw new Error(
-      "re-promotion invariant failed: releaseId changed on a repeat promotion " +
-        "to the same release",
-    );
-  }
-  if (
-    reproted.promoteEnvironmentReleasePointer.version !==
-    pointer.version + 1
-  ) {
-    throw new Error(
-      "re-promotion invariant failed: version did not increment by exactly 1 " +
-        "on the repeat promotion",
-    );
-  }
-  console.log(
-    `[run-smoke] repeat promotion converges: still exactly one pointer row ` +
-      `for (org, agentTargetId, environment), version now ` +
-      `${reproted.promoteEnvironmentReleasePointer.version}.`,
+      `version 0 -> ${pointer.version}, previousReleaseId=${pointer.previousReleaseId}.`,
   );
 }
 
@@ -307,7 +338,7 @@ async function main(): Promise<void> {
   console.log(
     "[run-smoke] promoting environment release pointer via AppSync promoteEnvironmentReleasePointer...",
   );
-  await promoteAndAssert(arranged.agentTargetId, releaseId);
+  await promoteOnceAndAssert(arranged, releaseId);
 
   console.log(
     `[run-smoke] DONE. releaseId=${releaseId} agentTargetId=${arranged.agentTargetId} ` +

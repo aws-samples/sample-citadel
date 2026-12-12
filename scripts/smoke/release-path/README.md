@@ -7,8 +7,9 @@ Proves three real code paths run end to end in a dev deployment:
 3. `resolve_release` (arbiter/governance/release_resolution.py) — the dispatch-side read
 
 It arranges the *prerequisites* these two mutations only ever READ (all but
-two, its project and its agent's registry record, which an operator creates once
-and the harness only reads), then
+four, the fixture organisation, its project, its agent's registry record and the
+organisation's promotion policy, which an operator creates once and the harness
+only reads), then
 exercises the mutations themselves for real through AppSync, then asserts
 dispatch resolution sees the promoted release, in a **non-blocking**
 governance mode. See [`RUNBOOK.md`](RUNBOOK.md) in this directory for how to run it; this file
@@ -19,7 +20,9 @@ explains what it does and why it is safe to run repeatedly.
 | File | Purpose |
 |---|---|
 | `fixtures.ts` | Sentinel constants + idempotent arrange. It READS the operator-created Project and registry record (found by name; the record must be APPROVED, and its registry-assigned recordId is the agentTargetId; RUNBOOK.md, step 1d) and stops before any write when either is missing or unapproved. It creates the APPROVED exec spec (create, submit, approve; the payload it sends is a JSON string literal holding `{"marker":"SMOKE-RELEASE-FIXTURE-EXEC-SPEC"}`, because `execspec-resolver.ts` accepts only a string `structuredPayload` and AppSync parses an AWSJSON value before the resolver sees it), the throwaway FROZEN eval suite + case and the COMPLETED eval run, then runs post-arrange invariant assertions. |
-| `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
+| `promotion-policy-preflight.ts`, `promotion-policy-ddb.ts` | The read-only preflight of the promotion policy (CIT-777). `arrange()` calls it after the registry-record checks and before its first write; it reads the fixture organisation's `PromotionPolicyConfig` row (one `GetItem`, in its own module so the test replaces it by path) and stops, naming RUNBOOK.md step 1e, unless `allowNoBaselineOnAbsoluteFloors` is `true` for DEV. It reads the field the way the backend's `resolvePromotionPolicy` does; a backend test compares the two. |
+| `organisation-preflight.ts`, `organisation-ddb.ts` | The read-only preflight of the fixture organisation (CIT-805). `arrange()` calls it first, before any AppSync call; it reads the name reservation `NAME#SMOKE-RELEASE-FIXTURE-ORG` from `ORGANIZATIONS_TABLE` (one `GetItem`) and stops, naming `createOrganization` and RUNBOOK.md step 1b, when it is absent or tombstoned. It decides as the backend's `assertOrgNameExists` does; a backend test compares the two. |
+| `eval-runs-ddb.ts` | The one direct DynamoDB write (the seeded COMPLETED eval run, with synthetic `scoreAggregates` that clear the default floors), in its own module so the test replaces it by path whichever `node_modules` the harness resolves. |
 | `env.ts` | Reads operator-provisioned identity/config from the environment, and refuses a sign-in whose ID token has no organisation claim or whose groups do not cover the roles the steps need (`architect`, or `admin`). Never provisions anything itself. |
 | `appsync-client.ts` | Minimal `fetch`-based AppSync GraphQL client (no new SDK dependency). |
 | `run-smoke.ts` | Exercises the real `cutAgentRelease` then `promoteEnvironmentReleasePointer` through AppSync, asserting each stage and its idempotency. |
@@ -69,9 +72,37 @@ names the row and points at step 1d. The cost is that `createProject` and
 `createAgentConfig` are not smoked; the cut, the promotion and the dispatch
 read still go through the real resolvers.
 
-The stacks are `citadel-<stack>-<env>`. The three tables the harness touches
+A third prerequisite is set once by an operator and only read by the harness
+(CIT-777, RUNBOOK.md step 1e): the fixture organisation's promotion policy. The
+fixture agent has no baseline in DEV, so under the default policy the release
+quality gate refuses its first promotion with `NO_BASELINE` and
+`NO_BASELINE_BOOTSTRAP_DISABLED` (the run of 2026-12-11). The first-release path
+that `docs/RELEASE_RUNBOOK.md` (section 12) documents is
+`allowNoBaselineOnAbsoluteFloors = true`. Writing it needs `setPromotionPolicy`,
+which needs `admin` or `org-admin` of the caller's own organisation, and the
+fixture user is an `architect` and keeps that role. So an operator makes the
+call once, for `SMOKE-RELEASE-FIXTURE-ORG` and `DEV` only, and the harness
+preflights it: it reads the row with the operator's AWS credentials, which is
+why `PROMOTION_POLICY_CONFIG_TABLE` is a required variable, and stops before any
+write, naming step 1e, when the policy is missing or the gate could not read it
+(any policy field of the wrong type in the policy or an override). The harness
+gains no write and no privilege. It sends `approval: { approved: true }` with
+its one promotion, because strict governance mode asks for one; the quality
+gate runs first and is unchanged. It promotes only when the fixture agent has
+no DEV pointer, and never twice (decision D5 B, 2026-12-14): a second promotion
+has a baseline, and the gate then refuses it with `NOTHING_TO_COMPARE`, because
+the seeded run has no case results. "What a run proves" below lists what the
+smoke no longer covers.
+
+The organisation is read the same way (CIT-805, RUNBOOK.md step 1b): the
+harness reads the name reservation that `createOrganization` writes, with the
+operator's AWS credentials (`ORGANIZATIONS_TABLE`), and stops before any AppSync
+call when there is none. It never creates an organisation.
+
+The stacks are `citadel-<stack>-<env>`. The five tables the harness touches
 (`citadel-eval-runs-<env>`, `citadel-environment-release-pointers-<env>`,
-`citadel-agent-releases-<env>`) are all in `citadel-backend-<env>` and have
+`citadel-agent-releases-<env>`, and the read-only
+`citadel-promotion-policy-config-<env>` and `citadel-organisations-<env>`) are all in `citadel-backend-<env>` and have
 fixed names. The harness reads no stack name, so there is nothing to configure
 for that; only the table names and `AWS_REGION` come from the environment.
 
@@ -112,8 +143,9 @@ directly (never guessed):
 - `promoteEnvironmentReleasePointer` needs `release:promote` permission
   (same `architect`/`admin` grantee set), a non-empty caller org, and a
   target release that exists and belongs to that org — `run-smoke.ts`
-  reads the current pointer first (to report the pre-promotion state) but
-  never re-implements the optimistic-lock check itself; the store's
+  reads the current pointer first and promotes only when there is none (a
+  later run checks that the pointer names its release and promotes nothing),
+  and never re-implements the optimistic-lock check itself; the store's
   `ConditionExpression` is the actual enforcement.
 - `resolve_release` is a pure two-GetItem read
   (`EnvironmentReleasePointersTable` then `AgentReleasesTable`) that never
@@ -156,20 +188,46 @@ structurally no way for this harness to produce a second
 `SENTINEL_*` constants in this directory.
 
 `EnvironmentReleasePointersTable` is the one row that is *intentionally*
-mutable (it is the cursor, not the audit record): every successful
-promotion increments its `version` by exactly 1 via the
+mutable (it is the cursor, not the audit record). The harness writes it once:
+the first run moves it from nothing to `version` 1 through the
 optimistic-lock `ConditionExpression`, and `run-smoke.ts` asserts that
-increment explicitly. Re-running this harness therefore converges to
+version, the release and that there is no previous release. A later run only
+reads it, asserts that it names this run's release for this organisation and
+agent, and promotes nothing. Re-running this harness therefore leaves
 **exactly one pointer row** (keyed by
-`(SENTINEL_ORG, <the agent's registry recordId>#DEV)`) whose `version` grows by 1
-per run — bounded, monotonic growth of a single row's counter, not
-row accumulation.
+`(SENTINEL_ORG, <the agent's registry recordId>#DEV)`) at `version` 1.
 
 `EvalSuitesTable`/`EvalCasesTable`/`ExecutionSpecificationsTable` rows are
 found-by-sentinel-name-if-present, so those stay at one row each too (see `fixtures.ts`'s module doc for why these ids
 can't be pinned deterministically the way the release/eval-run ids can,
 and how "create-if-absent" is implemented as "list, match by sentinel
 name, create only if absent" instead).
+
+## What a run proves
+
+A run proves, in a deployment: the cut through the real resolver, idempotent
+across two calls; the first-release promotion under the operator's policy, the
+scores of the seeded run and the strict-mode approval, ending with the DEV
+pointer at `version` 1 and no previous release; and, on a later run, that the
+pointer still names this run's release. `assert_dispatch_resolves.py` then
+proves the read side.
+
+Since decision D5 B (2026-12-14) a run no longer proves:
+
+- **A promotion with a baseline.** The gate's baseline path and its
+  case-by-case comparison are not exercised. A second promotion of the
+  fixture's release would compare the seeded run with itself, and the seeded
+  run has no case results, so the real gate refuses it with
+  `NOTHING_TO_COMPARE`. That verdict means no case is present in both the
+  baseline run and the candidate run (`hasGenuineEvidence` in
+  `eval-comparison.ts`); the comparison's minimum sample of 10 is a separate,
+  per-dimension rule and is not what refuses it. A backend test pins the
+  refusal. The baseline path stays covered by the gate's own unit tests
+  (`release-gate.test.ts`, `eval-comparison.test.ts`), not by the smoke.
+- **Repeat convergence.** That a second promotion leaves one pointer row with
+  its version raised by 1 is not tested; the pointer stays at version 1.
+- **A pointer move.** The harness never moves a pointer that exists, and a
+  pointer that names another release stops the run.
 
 ## Never weakens the release-store choke point
 

@@ -48,6 +48,8 @@ const SET_ENV: Record<string, string> = {
   EVAL_RUNS_TABLE: "t1",
   SMOKE_GOVERNANCE_TRANSCRIPTS_BUCKET_NAME: "b1",
   ENVIRONMENT_RELEASE_POINTERS_TABLE: "t2",
+  PROMOTION_POLICY_CONFIG_TABLE: "t3",
+  ORGANIZATIONS_TABLE: "t4",
 };
 
 describe("release-path smoke preflight: the token's roles must cover every step (CIT-749)", () => {
