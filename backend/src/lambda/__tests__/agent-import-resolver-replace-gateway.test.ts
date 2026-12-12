@@ -72,6 +72,8 @@ const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
 jest.mock("../../utils/auth-event", () => ({
+  // CIT-775: the conflict match builds a viewer from the event.
+  deriveRoles: () => [] as string[],
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrgFromEvent(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdminFromEvent(...args),
   hasRoleFromEvent: (...args: unknown[]) => mockHasRoleFromEvent(...args),

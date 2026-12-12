@@ -70,7 +70,11 @@ jest.mock("../../services/registry-service", () => {
 const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
+// CIT-775: the conflict match applies the by-id visibility rule, which builds a
+// viewer from the event (roles come from deriveRoles).
+const mockDeriveRoles = jest.fn((..._args: unknown[]): string[] => []);
 jest.mock("../../utils/auth-event", () => ({
+  deriveRoles: (...args: unknown[]) => mockDeriveRoles(...args),
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrgFromEvent(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdminFromEvent(...args),
   hasRoleFromEvent: (...args: unknown[]) => mockHasRoleFromEvent(...args),
@@ -300,16 +304,21 @@ function existingRecord(opts: {
   name: string;
   sourceArn?: string;
   orgId?: string;
+  status?: string;
+  createdBy?: string;
+  kind?: "agent" | "app";
 }) {
   return {
     recordId: opts.recordId,
     name: opts.name,
     description: '{"name":"' + opts.name + '"}',
-    status: "DRAFT",
+    status: opts.status ?? "DRAFT",
     customDescriptorContent: JSON.stringify({
       orgId: opts.orgId ?? ORG,
       manifest: {},
       origin: { sourceArn: opts.sourceArn, ownership: "external" },
+      ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
+      ...(opts.kind ? { citadelKind: opts.kind } : {}),
     }),
     createdAt: new Date("2026-01-01"),
     updatedAt: new Date("2026-01-01"),
@@ -339,6 +348,7 @@ beforeEach(() => {
   // authorized caller set these explicitly.
   mockIsAdminFromEvent.mockReturnValue(false);
   mockHasRoleFromEvent.mockReturnValue(false);
+  mockDeriveRoles.mockReturnValue([]);
   mockListResourcesChecked.mockResolvedValue({
     items: [],
     partial: false,
@@ -740,6 +750,191 @@ describe("importAgent — conflict resolution", () => {
     expect(mockCreateResource.mock.calls[0][1]).toBe(
       "PaymentsAgent (imported copy)",
     );
+  });
+});
+
+// ── importAgent: conflict match visibility (CIT-775) ─────────────────────
+// The conflict match must be a record the caller may touch through the agent
+// mutators: kind agent only, and another user's DRAFT only for an admin. A match
+// that fails the rule counts as no match, so it is never returned (existingId),
+// linked or replaced.
+describe("importAgent — conflict match visibility (CIT-775)", () => {
+  const callerEvent = {
+    identity: { claims: { "custom:organization": ORG }, sub: "user-1" },
+  };
+  const listOf = (...items: unknown[]) =>
+    mockListResourcesChecked.mockResolvedValue({
+      items,
+      partial: false,
+      droppedCount: 0,
+      throttled: false,
+    });
+  // A non-admin architect who has to supply an invoke role (CIT-477).
+  const asArchitect = () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    mockDeriveRoles.mockReturnValue(["architect"]);
+  };
+  const architectInput = (overrides: Overrides = {}) =>
+    crossAccountInput({
+      name: "PaymentsAgent",
+      origin: {
+        sourceArn: CROSS_ACCOUNT_RUNTIME_ARN,
+        substrate: "agentcore_runtime",
+        discoveredAt: "2026-06-26T00:00:00.000Z",
+        ownership: "external",
+      },
+      ...overrides,
+    });
+  const othersDraft = (extra: Record<string, unknown> = {}) =>
+    existingRecord({
+      recordId: "rec-hidden",
+      name: "PaymentsAgent",
+      sourceArn: CROSS_ACCOUNT_RUNTIME_ARN,
+      status: "DRAFT",
+      createdBy: "user-2",
+      kind: "agent",
+      ...extra,
+    });
+
+  beforeEach(() => {
+    mockCreateResource.mockImplementation(async (_t: string, id: string) =>
+      existingRecord({ recordId: "rec-new", name: id }),
+    );
+  });
+
+  it("does not overwrite another user's DRAFT agent on replace", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    await importAgent(architectInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not return another user's DRAFT agent on link", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    const result = await importAgent(
+      architectInput({ onConflict: "link" }),
+      callerEvent,
+    );
+
+    expect(mockMapToAgentConfig).not.toHaveBeenCalledWith(
+      expect.objectContaining({ recordId: "rec-hidden" }),
+    );
+    expect(result).not.toEqual(
+      expect.objectContaining({ agentId: "rec-hidden" }),
+    );
+  });
+
+  it("returns no existingId for another user's DRAFT agent", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    const result = await importAgent(architectInput(), callerEvent);
+
+    expect(result).not.toHaveProperty("conflict");
+    expect(result).not.toHaveProperty("existingId");
+  });
+
+  it("treats a hidden source-ARN match like a name match: no match", async () => {
+    asArchitect();
+    listOf(othersDraft({ name: "SomethingElse" }));
+
+    const result = await importAgent(architectInput(), callerEvent);
+
+    expect(result).not.toHaveProperty("existingId");
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a visible name match when the source-ARN match is hidden", async () => {
+    asArchitect();
+    listOf(
+      othersDraft({ name: "SomethingElse" }),
+      existingRecord({
+        recordId: "rec-visible",
+        name: "PaymentsAgent",
+        sourceArn: "arn:other",
+        status: "APPROVED",
+        createdBy: "user-2",
+        kind: "agent",
+      }),
+    );
+
+    const result = (await importAgent(
+      architectInput(),
+      callerEvent,
+    )) as ImportConflictResult;
+
+    expect(result.existingId).toBe("rec-visible");
+    expect(result.reason).toBe("name");
+  });
+
+  it.each(["replace", "link", undefined])(
+    "never matches an app record, even for an admin (onConflict=%s)",
+    async (onConflict) => {
+      mockIsAdminFromEvent.mockReturnValue(true);
+      mockDeriveRoles.mockReturnValue(["admin"]);
+      listOf(
+        existingRecord({
+          recordId: "rec-app",
+          name: "PaymentsAgent",
+          sourceArn: SOURCE_ARN,
+          status: "APPROVED",
+          kind: "app",
+        }),
+      );
+
+      const result = await importAgent(
+        validInput(onConflict ? { onConflict } : {}),
+        callerEvent,
+      );
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(result).not.toHaveProperty("existingId");
+      expect(mockMapToAgentConfig).not.toHaveBeenCalledWith(
+        expect.objectContaining({ recordId: "rec-app" }),
+      );
+    },
+  );
+
+  it("still replaces the caller's own DRAFT agent", async () => {
+    asArchitect();
+    const own = othersDraft({ createdBy: "user-1" });
+    listOf(own);
+    mockUpdateResource.mockResolvedValue(own);
+
+    await importAgent(architectInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    expect(mockUpdateResource.mock.calls[0][1]).toBe("rec-hidden");
+  });
+
+  it("still links another user's APPROVED agent", async () => {
+    asArchitect();
+    const approved = othersDraft({ status: "APPROVED" });
+    listOf(approved);
+
+    await importAgent(architectInput({ onConflict: "link" }), callerEvent);
+
+    expect(mockMapToAgentConfig).toHaveBeenCalledWith(approved);
+    expect(mockCreateResource).not.toHaveBeenCalled();
+  });
+
+  it("lets an admin replace another user's DRAFT agent", async () => {
+    mockIsAdminFromEvent.mockReturnValue(true);
+    mockDeriveRoles.mockReturnValue(["admin"]);
+    const draft = othersDraft({ sourceArn: SOURCE_ARN });
+    listOf(draft);
+    mockUpdateResource.mockResolvedValue(draft);
+
+    await importAgent(validInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    expect(mockUpdateResource.mock.calls[0][1]).toBe("rec-hidden");
   });
 });
 
