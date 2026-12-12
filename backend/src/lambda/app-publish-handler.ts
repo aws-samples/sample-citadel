@@ -61,6 +61,7 @@ import { REGISTRY_STATUS_FIELD } from "./approval-cache-fields";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { resolveInvokeThrottle } from "../utils/app-api-throttle";
+import { APP_AUTHORIZER_RESULT_TTL_SECONDS } from "../utils/app-authorizer-ttl";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -452,7 +453,7 @@ export async function provisionApiGateway(
         AuthorizerUri: `arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${authorizerFnArn}/invocations`,
         IdentitySource: ["$request.header.x-api-key"],
         Name: `${apiName}-authorizer`,
-        AuthorizerResultTtlInSeconds: 300,
+        AuthorizerResultTtlInSeconds: APP_AUTHORIZER_RESULT_TTL_SECONDS,
         AuthorizerPayloadFormatVersion: "2.0",
         EnableSimpleResponses: true,
       }),

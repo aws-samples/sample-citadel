@@ -79,6 +79,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { PolicyManager } from "../../utils/policy-manager";
 import * as apiKeyHash from "../../utils/api-key-hash";
 import { hashApiKey, HASH_ALG } from "../../utils/api-key-hash";
+import { APP_AUTHORIZER_RESULT_TTL_SECONDS } from "../../utils/app-authorizer-ttl";
 
 // ── Owner-gate fixture (finding 13a58234) ───────────────────
 
@@ -748,7 +749,7 @@ describe("provisionApiGateway", () => {
     expect(apiGwMock.commandCalls(DeleteApiCommand)).toHaveLength(0);
   });
 
-  test("configures Lambda authorizer with 300s cache TTL", async () => {
+  test("configures the Lambda authorizer with no result cache (CIT-773)", async () => {
     await provisionApiGateway(
       "app-1",
       "dev",
@@ -760,7 +761,10 @@ describe("provisionApiGateway", () => {
     const authCall = apiGwMock.commandCalls(CreateAuthorizerCommand)[0];
     const input = authCall.args[0].input;
     expect(input.AuthorizerType).toBe("REQUEST");
-    expect(input.AuthorizerResultTtlInSeconds).toBe(300);
+    expect(input.AuthorizerResultTtlInSeconds).toBe(0);
+    expect(input.AuthorizerResultTtlInSeconds).toBe(
+      APP_AUTHORIZER_RESULT_TTL_SECONDS,
+    );
     expect(input.IdentitySource).toEqual(["$request.header.x-api-key"]);
   });
 
