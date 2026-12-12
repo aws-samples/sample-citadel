@@ -205,9 +205,11 @@ export { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
 // ---------------------------------------------------------------------------
 // Python bundling image — imported from ./runtime-constants.ts
 // ---------------------------------------------------------------------------
-// PYTHON_RUNTIME and PYTHON_BUILD_IMAGE are derived from a single constant
-// so the Lambda runtime and the bundling image can never diverge.  Uses the
-// official Lambda base image (public.ecr.aws/lambda/python:3.15) because
+// PYTHON_RUNTIME names the Lambda runtime.  The bundling image's tag is a
+// literal in backend/lib/python-build-image/Dockerfile (so Dependabot can
+// bump it), and backend/lib/__tests__/runtime-constants.test.ts fails when
+// it differs from PYTHON_RUNTIME, so the two cannot diverge unnoticed.  Uses
+// the official Lambda base image (public.ecr.aws/lambda/python:3.15) because
 // the SAM build image does not exist for 3.15 yet.  The previous fallback
 // to the 3.14 SAM image caused a pydantic_core C-extension ABI mismatch
 // (#525 regression).
