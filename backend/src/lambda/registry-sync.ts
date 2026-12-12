@@ -1420,7 +1420,19 @@ export function extractOrgIdFromRecord(
 export async function syncNameKeyedRow(
   tableName: string,
   registryRecordId: string,
-  record: { name?: string; status?: string; recordId?: string; orgId?: string },
+  record: {
+    name?: string;
+    status?: string;
+    recordId?: string;
+    orgId?: string;
+    /**
+     * The registry record's own `updatedAt`. When present the write is ordered
+     * by it (CIT-780): an older record version never replaces a newer one on
+     * the name-keyed row. Callers without a record version (an approval
+     * decision) leave it out and write unconditionally, as before.
+     */
+    updatedAt?: Date;
+  },
   decidedBy?: string,
 ): Promise<void> {
   const nameKey =
@@ -1436,7 +1448,8 @@ export async function syncNameKeyedRow(
       new GetCommand({
         TableName: tableName,
         Key: { agentId: nameKey },
-        ProjectionExpression: "agentId, orgId, registryRecordId",
+        ProjectionExpression:
+          "agentId, orgId, registryRecordId, registryRecordUpdatedAt",
       }),
     );
     existing = result.Item as Record<string, unknown> | undefined;
@@ -1512,6 +1525,20 @@ export async function syncNameKeyedRow(
     return;
   }
 
+  const version =
+    record.updatedAt instanceof Date &&
+    !Number.isNaN(record.updatedAt.getTime())
+      ? record.updatedAt.toISOString()
+      : undefined;
+  const heldVersion = existing.registryRecordUpdatedAt;
+  if (version && typeof heldVersion === "string" && heldVersion > version) {
+    console.log(
+      `syncNameKeyedRow: name-key "${nameKey}" already current ` +
+        `(row version ${heldVersion} is newer than ${version}), skipping`,
+    );
+    return;
+  }
+
   const now = new Date().toISOString();
   const names: Record<string, string> = {
     "#agentId": "agentId",
@@ -1550,7 +1577,22 @@ export async function syncNameKeyedRow(
   orgConditionParts.push("#orgId = :allOrgs");
   values[":allOrgs"] = ALL_ORGS;
 
-  const conditionExpression = `attribute_exists(#agentId) AND (${orgConditionParts.join(" OR ")})`;
+  // Record-version ordering (CIT-780): two invocations that interleave must
+  // not leave the older record version on the row the dispatch gate reads.
+  const setClauses: string[] = [];
+  const versionCondition = applyRecordVersionOrdering(
+    record,
+    "live",
+    "nk",
+    names,
+    values,
+    setClauses,
+  );
+  if (versionCondition) updateExpr += `, ${setClauses.join(", ")}`;
+
+  const conditionExpression =
+    `attribute_exists(#agentId) AND (${orgConditionParts.join(" OR ")})` +
+    (versionCondition ? ` AND (${versionCondition})` : "");
 
   try {
     await docClient.send(
@@ -1571,6 +1613,33 @@ export async function syncNameKeyedRow(
       err instanceof Error &&
       err.name === "ConditionalCheckFailedException"
     ) {
+      if (versionCondition) {
+        // The condition also holds the version rule. A refusal for that
+        // reason means the row is already current, not a name-key collision.
+        const reread = await docClient
+          .send(
+            new GetCommand({
+              TableName: tableName,
+              Key: { agentId: nameKey },
+              ProjectionExpression: "registryRecordUpdatedAt",
+            }),
+          )
+          .catch((rereadErr: unknown) => {
+            console.error(
+              `syncNameKeyedRow: re-read of name-key "${nameKey}" failed:`,
+              rereadErr,
+            );
+            return undefined;
+          });
+        const nowHeld = reread?.Item?.registryRecordUpdatedAt;
+        if (version && typeof nowHeld === "string" && nowHeld > version) {
+          console.log(
+            `syncNameKeyedRow: name-key "${nameKey}" already current ` +
+              `(row version ${nowHeld} is newer than ${version}), skipping`,
+          );
+          return;
+        }
+      }
       // Row was deleted between Get and Update, or org mismatch (race).
       console.warn(
         `syncNameKeyedRow: conditional check failed for name-key "${nameKey}" ` +
@@ -1621,6 +1690,88 @@ async function emitNameKeyCollisionMetric(
   } catch (metricErr) {
     console.error("Failed to emit NameKeyCollision metric:", metricErr);
   }
+}
+
+/** Row attribute holding the registry record's own `updatedAt` (ISO, ms). */
+const REGISTRY_RECORD_UPDATED_AT = "registryRecordUpdatedAt";
+
+/**
+ * Orders live GA writes by the registry record's own `updatedAt`, which has
+ * millisecond resolution, instead of by the EventBridge `time`, which has
+ * one-second resolution (CIT-780). Adds the attribute to the SET clauses and
+ * returns the ConditionExpression that refuses a write whose record version
+ * is older than the version the row already holds. An equal version passes,
+ * so a replay stays idempotent. Returns undefined, and writes nothing, when
+ * there is no event (offline resync) or the record carries no `updatedAt`.
+ * A row without the attribute (written before this field) always passes.
+ */
+function applyRecordVersionOrdering(
+  record: { updatedAt?: Date },
+  eventTime: string | undefined,
+  prefix: string,
+  names: Record<string, string>,
+  values: Record<string, unknown>,
+  setClauses: string[],
+): string | undefined {
+  if (!eventTime || !(record.updatedAt instanceof Date)) return undefined;
+  if (Number.isNaN(record.updatedAt.getTime())) return undefined;
+  const nameKey = `#${prefix}${REGISTRY_RECORD_UPDATED_AT}`;
+  const valueKey = `:${prefix}${REGISTRY_RECORD_UPDATED_AT}`;
+  names[nameKey] = REGISTRY_RECORD_UPDATED_AT;
+  values[valueKey] = record.updatedAt.toISOString();
+  setClauses.push(`${nameKey} = ${valueKey}`);
+  return `attribute_not_exists(${nameKey}) OR ${nameKey} <= ${valueKey}`;
+}
+
+/** What the stale-event guard reads from the row. */
+interface StaleGuardRow {
+  lastRegistryEventAt?: string;
+  registryRecordUpdatedAt?: string;
+  registryStatus?: string;
+}
+
+/**
+ * Decides whether a hydrated GA event must be skipped. Returns the reason, or
+ * undefined when the event is to be applied.
+ *
+ * - An event from an earlier second than the row's `lastRegistryEventAt` is
+ *   stale (a DLQ redrive must not regress a newer state).
+ * - An event of the same second is NOT stale by time alone: EventBridge time
+ *   has one-second resolution, so the second of two events in one second is
+ *   not older than the first. It is skipped only when the row already holds
+ *   this record version and status (a replay), or a newer record version.
+ * - A hydrated record older than the version the row holds is skipped
+ *   whatever the event time.
+ */
+export function staleGaEventReason(
+  eventTime: string,
+  row: StaleGuardRow | undefined,
+  record: RegistryRecord,
+): string | undefined {
+  if (!row) return undefined;
+  const { lastRegistryEventAt: last } = row;
+  if (last && eventTime < last) {
+    return `event.time=${eventTime} < lastRegistryEventAt=${last}`;
+  }
+  const version =
+    record.updatedAt instanceof Date &&
+    !Number.isNaN(record.updatedAt.getTime())
+      ? record.updatedAt.toISOString()
+      : undefined;
+  const held = row.registryRecordUpdatedAt;
+  if (version && held && version < held) {
+    return `hydrated record version ${version} is older than the row's ${held}`;
+  }
+  if (
+    last &&
+    eventTime === last &&
+    version &&
+    held === version &&
+    row.registryStatus === record.status
+  ) {
+    return `event.time=${eventTime} replays a record version the row already holds`;
+  }
+  return undefined;
 }
 
 /**
@@ -1730,6 +1881,14 @@ export async function syncSeederOwnedRow(
     setClauses.push("#decidedAt = :decidedAt");
   }
 
+  const condition = applyRecordVersionOrdering(
+    record,
+    eventTime,
+    "",
+    names,
+    values,
+    setClauses,
+  );
   await docClient.send(
     new UpdateCommand({
       TableName: tableName,
@@ -1739,6 +1898,7 @@ export async function syncSeederOwnedRow(
         (removeConfigStatus ? " REMOVE #configStatus" : ""),
       ExpressionAttributeNames: names,
       ExpressionAttributeValues: values,
+      ...(condition ? { ConditionExpression: condition } : {}),
     }),
   );
   console.log(
@@ -1968,6 +2128,14 @@ export async function handleGaUpsert(
     setClauses.push("#lastRegistryEventAt = :lastRegistryEventAt");
   }
 
+  const versionCondition = applyRecordVersionOrdering(
+    record,
+    eventTime,
+    "",
+    names,
+    values,
+    setClauses,
+  );
   const params: UpdateCommandInput = {
     TableName: tableName,
     Key: getKeyForResource(resourceType, resourceId),
@@ -1976,6 +2144,7 @@ export async function handleGaUpsert(
       (clearConfigStatus ? " REMOVE #configStatus" : ""),
     ExpressionAttributeNames: names,
     ExpressionAttributeValues: values,
+    ...(versionCondition ? { ConditionExpression: versionCondition } : {}),
   };
 
   await docClient.send(new UpdateCommand(params));
@@ -1995,6 +2164,14 @@ export async function handleGaUpsert(
       eventTime,
     );
   } catch (err) {
+    // A newer record version landed since the merge above: stop here so the
+    // caller does not push this older version to the name-keyed row.
+    if (
+      err instanceof Error &&
+      err.name === "ConditionalCheckFailedException"
+    ) {
+      throw err;
+    }
     console.error(
       `handleGaUpsert: projection row write failed for ${resourceType} "${resourceId}" (best-effort):`,
       err,
@@ -2140,6 +2317,15 @@ export async function writeProjectionRow(
     }
   }
 
+  const projCondition = applyRecordVersionOrdering(
+    record,
+    eventTime,
+    "p_",
+    projNames,
+    projValues,
+    projClauses,
+  );
+
   await docClient.send(
     new UpdateCommand({
       TableName: tableName,
@@ -2149,6 +2335,7 @@ export async function writeProjectionRow(
         (projRemoves.length > 0 ? ` REMOVE ${projRemoves.join(", ")}` : ""),
       ExpressionAttributeNames: projNames,
       ExpressionAttributeValues: projValues,
+      ...(projCondition ? { ConditionExpression: projCondition } : {}),
     }),
   );
 }
@@ -2565,9 +2752,14 @@ async function handleGaEvent(event: RegistryEvent): Promise<void> {
   }
 
   // -----------------------------------------------------------------------
-  // Stale-event guard: if this event's `time` is older than the row's
-  // `lastRegistryEventAt`, skip the write. This prevents DLQ redrives from
-  // regressing a newer state (e.g. APPROVED back to PENDING_APPROVAL).
+  // Stale-event guard (CIT-780). EventBridge `time` has one-second
+  // resolution, so two events in the same second are not ordered by it: only
+  // an event from an EARLIER second is stale. Within a second the decision
+  // comes from the registry record itself: the record was just hydrated live,
+  // so it is applied unless the row already holds this record version (a
+  // replay) or a newer one. The write repeats the version check as a
+  // ConditionExpression, so two invocations that interleave cannot leave the
+  // older record version on the row.
   // -----------------------------------------------------------------------
   const eventTime = event.time;
   if (eventTime) {
@@ -2577,15 +2769,18 @@ async function handleGaEvent(event: RegistryEvent): Promise<void> {
         new GetCommand({
           TableName: tableName,
           Key: { [keyAttr]: registryRecordId },
-          ProjectionExpression: "lastRegistryEventAt",
+          ProjectionExpression:
+            "lastRegistryEventAt, registryRecordUpdatedAt, registryStatus",
         }),
       );
-      const lastEventAt = existing.Item?.lastRegistryEventAt as
-        string | undefined;
-      if (lastEventAt && eventTime <= lastEventAt) {
+      const reason = staleGaEventReason(
+        eventTime,
+        existing.Item as StaleGuardRow | undefined,
+        record,
+      );
+      if (reason) {
         console.log(
-          `Stale GA event for ${resourceType} "${registryRecordId}": ` +
-            `event.time=${eventTime} <= lastRegistryEventAt=${lastEventAt}, skipping`,
+          `Stale GA event for ${resourceType} "${registryRecordId}": ${reason}, skipping`,
         );
         return;
       }
@@ -2617,6 +2812,8 @@ async function handleGaEvent(event: RegistryEvent): Promise<void> {
       // Extract orgId from the record's descriptor metadata so
       // syncNameKeyedRow can enforce the cross-org guard (C16).
       const gaOrgId = extractOrgIdFromRecord(record);
+      // `...record` carries `updatedAt`, so the name-keyed write is ordered
+      // by the record version like the other live writes (CIT-780).
       await syncNameKeyedRow(tableName, registryRecordId, {
         ...record,
         orgId: gaOrgId,
