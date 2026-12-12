@@ -700,6 +700,38 @@ describe("ArbiterStack — handler env-var parity (deployment contract)", () => 
   });
 
   // -----------------------------------------------------------------
+  // CIT-772: the Supervisor chooses the dispatch queue from its own
+  // environment instead of the agent's config, so the function must carry
+  // both queue URLs, each the same queue the seed function is given, and the
+  // two must differ.
+  // -----------------------------------------------------------------
+  test("supervisor carries the worker and fabricator queue URLs", () => {
+    const envOf = (prefix: string): Record<string, unknown> => {
+      const fns = template.findResources("AWS::Lambda::Function");
+      const match = Object.entries(fns).find(([id]) => id.startsWith(prefix));
+      expect(match).toBeDefined();
+      return (
+        (
+          match![1] as {
+            Properties?: {
+              Environment?: { Variables?: Record<string, unknown> };
+            };
+          }
+        ).Properties?.Environment?.Variables ?? {}
+      );
+    };
+    const supervisor = envOf("SupervisorAgent");
+    const seed = envOf("SeedAgentConfigFunction");
+    expect(supervisor.WORKER_QUEUE_URL).toBeDefined();
+    expect(supervisor.FABRICATOR_QUEUE_URL).toBeDefined();
+    expect(supervisor.WORKER_QUEUE_URL).toEqual(seed.WORKER_QUEUE_URL);
+    expect(supervisor.FABRICATOR_QUEUE_URL).toEqual(seed.FABRICATOR_QUEUE_URL);
+    expect(supervisor.WORKER_QUEUE_URL).not.toEqual(
+      supervisor.FABRICATOR_QUEUE_URL,
+    );
+  });
+
+  // -----------------------------------------------------------------
   // CIT-632: the supervisor reads its loop bounds from the function env at
   // call time. The values must match the DEFAULT_SUPERVISOR_* constants in
   // arbiter/supervisor/index.py, so a deployed function behaves like the

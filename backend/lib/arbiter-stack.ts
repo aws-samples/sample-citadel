@@ -2015,6 +2015,18 @@ export class ArbiterStack extends cdk.Stack {
         resources: [workerAgentQueue.queueArn, fabricatorQueue.queueArn],
       }),
     );
+    // CIT-772: the Supervisor picks the dispatch queue itself (the system
+    // fabricator agent -> the fabricator queue, every other agent -> the
+    // worker queue) instead of trusting the agent config's action.target.
+    // Added here because the fabricator queue is created after the Supervisor.
+    supervisorLambda.addEnvironment(
+      "WORKER_QUEUE_URL",
+      workerAgentQueue.queueUrl,
+    );
+    supervisorLambda.addEnvironment(
+      "FABRICATOR_QUEUE_URL",
+      fabricatorQueue.queueUrl,
+    );
 
     // Governance enforcement-mode: hierarchy.py reads the SSM parameters
     // /citadel/governance/enforce/{env} and /citadel/governance/effective_at/{env}
