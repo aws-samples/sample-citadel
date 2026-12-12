@@ -295,10 +295,24 @@ The pointer is read for the **dispatch organisation** and the agent's
 would be refused: those whose row `createdAt` is at or after the
 `/citadel/governance/effective_at/{ENVIRONMENT}` cutoff, or missing, and that
 have no pointer for the organisation and environment in
-`EnvironmentReleasePointersTable`. Promote a release for each, or accept the
-refusal. Under `shadow` every dispatch without a pointer counts as
-`would_block` in the release-dispatch metric, grandfathered or not, so rely on
-the count above, not on that metric, to size the effect.
+`EnvironmentReleasePointersTable`. Run, from `backend/`:
+
+```bash
+npm run release-gate:count-refusals -- --env <env> --region <region>
+```
+
+It prints one `[FINDING]` line per agent and a summary (`would be refused`).
+It reads one SSM parameter, scans `citadel-agents-<env>` and does a GetItem per
+at-risk agent on `citadel-environment-release-pointers-<env>`; it writes
+nothing (no `--apply`). A seeded platform agent is looked up under the
+all-organisations scope (section 19). It uses the deployment cutoff, so an
+organisation with its own cutoff override is not covered. If the cutoff is
+absent, empty, `__EMPTY__` (the seeded value) or not an ISO-8601 timestamp, the gate
+grandfathers nobody under `shadow` or `strict`; the count then grandfathers no
+agent and prints `cutoff unusable (<value>)`. Promote a release for
+each listed agent, or accept the refusal. Under `shadow` every dispatch without
+a pointer counts as `would_block` in the release-dispatch metric, grandfathered
+or not, so rely on the count above, not on that metric, to size the effect.
 
 The same count sizes the flip of `/citadel/governance/release-gate/{env}` to
 `strict`.

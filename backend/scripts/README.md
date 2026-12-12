@@ -289,6 +289,33 @@ Output is one `[FINDING] integrationId=... type=... organisation=...` line per
 row and a count by type; credentials, configuration and secret ARNs are never
 printed. Exit code 1 when any row has an unknown type, else 0.
 
+## count-release-gate-refusals
+
+Read-only count (CIT-732). There is no `--apply`, and the script imports no
+write command. It lists the agents a `strict` release gate would refuse: rows
+whose `createdAt` is at or after the `/citadel/governance/effective_at/<env>`
+cutoff, or missing, with no release pointer for their organisation and the
+environment (docs/RELEASE_RUNBOOK.md section 11). A seeded platform agent
+(`orgId` = `All Organizations`) is looked up under that scope. Thin name-keyed
+rows (`_canonicalRecordId`) are skipped. Run it before flipping the gate to
+`strict`.
+
+```bash
+npm run release-gate:count-refusals -- --env <env> --region <region>
+```
+
+Flags: `--env` (required), `--agents-table` and `--pointers-table` (override
+`citadel-agents-<env>` and `citadel-environment-release-pointers-<env>`),
+`--region` (see Region requirement). Permissions: `ssm:GetParameter`,
+`dynamodb:Scan` on the agents table, `dynamodb:GetItem` on the pointers table.
+
+Output is one `[FINDING] agentId=... name=... organisation=... createdAt=...`
+line per agent and a summary. The deployment cutoff is used; an
+organisation-specific cutoff override is not covered. When the cutoff is absent,
+empty, `__EMPTY__` or not an ISO-8601 timestamp, the gate grandfathers nobody
+under `shadow` or `strict`, so the script grandfathers no row either and prints
+`cutoff unusable (<value>)`. Exit code 1 only when a read failed.
+
 ## report-projects-without-assessment
 
 Read-only report (CIT-735). There is no `--apply`, and the script imports no
