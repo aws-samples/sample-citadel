@@ -36,6 +36,7 @@
     "datastores:scan-s3-tags": "ts-node --project tsconfig.scripts.json scripts/scan-s3-datastore-tags.ts",
     "report:projects-without-assessment": "ts-node --project tsconfig.scripts.json scripts/report-projects-without-assessment.ts",
     "integrations:scan-types": "ts-node --project tsconfig.scripts.json scripts/scan-integration-types.ts",
+    "release-gate:count-refusals": "ts-node --project tsconfig.scripts.json scripts/count-release-gate-refusals.ts",
     "organizations:scan-trusted-accounts": "ts-node --project tsconfig.scripts.json scripts/scan-trusted-account-entries.ts",
     "audit:cognito-custom-attributes": "ts-node scripts/audit-cognito-custom-attributes.ts",
     "smoke": "node scripts/smoke/deployed-smoke.mjs",
