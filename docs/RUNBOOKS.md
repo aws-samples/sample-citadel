@@ -1158,6 +1158,7 @@ What a failure did depends on the scope:
 - `workflow-publish-approval`, `org-enforcement-mode`, `org-trusted-accounts`: the change and its ledger row commit in one DynamoDB transaction. The caller got an error and **nothing was committed**: the workflow is still DRAFT, the organisation row is unchanged. The user can retry.
 - `registry-approval` (approve or reject of an agent, app or tool record): a `PENDING:` row is written before the registry transition. If that write failed, the transition was **not attempted** and the record is unchanged. If the later completed row failed, the transition **was applied** and the pending row (`details.phase` = `pending`) is the only ledger record of it; the caller saw success.
 - `app-delete`, `agent-delete`, `approval-policy-put`, `approval-policy-delete`, `user-role-assignment`, `datastore-delete-trust-refused`: the row is written before the change (the existing audit-first rule), so a failure stopped the change.
+- `capability-call` (a capability broker call): the admitted row commits with the call's daily counter before the capability runs. A failure means the call was refused with a 503 and **nothing ran**; a refusal row that failed to write also answers 503. The caller can retry.
 - `app-publish-approval`, `workflow-unpublish`, `intake-privileged-mutation`: the row is still written after the change and CIT-698 did not move it. The metric counts the failure and the caller got an error, but the change may already be applied. Check the record.
 
 **First checks.**
