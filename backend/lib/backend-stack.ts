@@ -1864,6 +1864,13 @@ export class BackendStack extends cdk.Stack {
           // a redeploy if a future runtime SSM read is wired in P3.A.
           OAUTH_DEFAULT_RETURN_URL: oauthReturnUrlValue,
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
+          // CIT-782: PolicyManager sets this boundary on the citadel-int-*
+          // role it mints for an AWS_LAMBDA integration.
+          ...boundaryEnvironment(
+            ["integration"],
+            this.account,
+            props.environment,
+          ),
           // Tag-policy enforcement at create time (CIT-674).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
           // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
@@ -2047,14 +2054,28 @@ export class BackendStack extends cdk.Stack {
     // re-fetch the live value via the AWS SDK without a redeploy.
     oauthReturnUrlParam.grantRead(integrationResolverFunction);
 
-    // The integration resolver mints no IAM role (it never calls
-    // PolicyManager.ensureRole), so it holds no citadel-int-* minting grant
-    // and is told no boundary ARN (CIT-595). The managed IntegrationRoleBoundary
-    // policy stays: PolicyManager's integration scope and
-    // scripts/attach-permissions-boundaries.ts still name it.
+    // The integration resolver mints the citadel-int-<id> role of an AWS_LAMBDA
+    // integration that names a capability broker (CIT-782): create or write a
+    // role only under the integration boundary, and manage (read, tag, delete)
+    // citadel-int-* roles, which it needs to put a role back when an update or
+    // a create fails. The boundary allows lambda:InvokeFunctionUrl on
+    // citadel-cap-* functions only, so the role can reach nothing else.
+    for (const statement of roleMintingStatements({
+      family: "integration",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      integrationResolverFunction.addToRolePolicy(statement);
+    }
 
-    // The resolver holds no sts:AssumeRole on citadel-int-* either (CIT-643):
-    // no code mints such a role and the resolver never calls PolicyManager.
+    // The resolver holds no sts:AssumeRole on citadel-int-* (CIT-643): it
+    // never assumes the roles it mints, and nothing else in this stack does.
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2104,6 +2125,16 @@ export class BackendStack extends cdk.Stack {
         resources: [
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/integrations/*`,
         ],
+      }),
+    );
+    // CIT-782: deleting an AWS_LAMBDA integration deletes its citadel-int-<id>
+    // role (the policy first, then the role). Delete only: this handler cannot
+    // create a role or write a policy.
+    gatewayRegistrationHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["iam:DeleteRole", "iam:DeleteRolePolicy"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-int-*`],
       }),
     );
     gatewayRegistrationHandler.addToRolePolicy(

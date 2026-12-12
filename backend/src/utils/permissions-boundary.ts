@@ -301,8 +301,9 @@ function agentAllowStatements(
 }
 
 /**
- * The only roles an agent role may assume: this account's ds roles. No
- * `citadel-int-*` role is ever minted, so none is allowed (CIT-678).
+ * The only roles an agent role may assume: this account's ds roles. The
+ * `citadel-int-*` roles that CIT-782 mints are not assumed by an agent role,
+ * so none is allowed here (CIT-678).
  */
 function agentAssumableRoleArns(accountId: string): string[] {
   return [`arn:aws:iam::${accountId}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`];
@@ -338,6 +339,14 @@ function integrationAllowStatements(
       Effect: "Allow",
       Action: ["lambda:InvokeFunction"],
       Resource: [`arn:aws:lambda:${region}:${acct}:function:*`],
+    },
+    {
+      // The one role an AWS_LAMBDA integration is minted (CIT-782) may call a
+      // platform capability broker's function URL, and no other function's.
+      Sid: "AllowCapabilityBrokerUrlInvoke",
+      Effect: "Allow",
+      Action: ["lambda:InvokeFunctionUrl"],
+      Resource: [`arn:aws:lambda:${region}:${acct}:function:citadel-cap-*`],
     },
   ];
 }

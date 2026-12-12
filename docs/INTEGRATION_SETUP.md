@@ -277,6 +277,8 @@ Execute custom business logic via Lambda functions as MCP tools.
 **Required IAM Permissions:**
 - `lambda:InvokeFunction` - To invoke the Lambda function
 
+**Capability brokers:** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), Citadel also creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
+
 **Troubleshooting:**
 - **Error: "Invalid Lambda ARN format"** - Ensure your Lambda ARN follows the format: `arn:aws:lambda:region:account:function:function-name`
 - **Error: "Execution role lacks necessary permissions"** - Add `lambda:InvokeFunction` permission to the execution role
