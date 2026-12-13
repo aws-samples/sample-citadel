@@ -29,11 +29,11 @@ import math
 import time
 import zipfile
 
-import defusedxml  # noqa: F401  (openpyxl switches to it when it is installed)
 import openpyxl
 import pdfplumber
 from openpyxl.xml import DEFUSEDXML
 
+# openpyxl imports defusedxml itself when it is installed; refuse to load without it.
 if not DEFUSEDXML:  # pragma: no cover - the layer always ships defusedxml
     raise ImportError("openpyxl is not using defusedxml")
 

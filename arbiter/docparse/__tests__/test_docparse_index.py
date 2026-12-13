@@ -370,7 +370,8 @@ def test_handler_never_raises_whatever_the_parser_does(monkeypatch):
 
 
 def test_the_module_imports_nothing_that_can_reach_the_network_or_aws():
-    source = open(dp.__file__, encoding="utf-8").read()
+    with open(dp.__file__, encoding="utf-8") as handle:
+        source = handle.read()
 
     for forbidden in ("boto3", "botocore", "requests", "urllib", "socket", "subprocess", "eval(", "exec("):
         assert forbidden not in source
