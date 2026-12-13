@@ -79,6 +79,7 @@ class TestConsentGranted:
                 "p_key": "sess-1",
                 "s_key": "consent#activate_agents",
                 "ttl": int(time.time()) + 600,
+                "grantedBy": "user-1",
             }
         }
         # Should not raise
@@ -90,6 +91,7 @@ class TestConsentGranted:
                 "p_key": "sess-1",
                 "s_key": "consent#activate_agents",
                 "ttl": int(time.time()) + 600,
+                "grantedBy": "user-1",
             }
         }
         handle = require_consent("sess-1", "activate_agents")
@@ -97,7 +99,9 @@ class TestConsentGranted:
         mock_table.delete_item.assert_not_called()
         consume_consent(handle)
         mock_table.delete_item.assert_called_once_with(
-            Key={"p_key": "sess-1", "s_key": "consent#activate_agents"}
+            Key={"p_key": "sess-1", "s_key": "consent#activate_agents"},
+            ConditionExpression="grantedBy = :u",
+            ExpressionAttributeValues={":u": "user-1"},
         )
 
     def test_consent_is_single_use(self, mock_table):
@@ -107,6 +111,7 @@ class TestConsentGranted:
                 "p_key": "sess-1",
                 "s_key": "consent#activate_agents",
                 "ttl": int(time.time()) + 600,
+                "grantedBy": "user-1",
             }
         }
         mock_table.get_item.return_value = valid_item
@@ -155,3 +160,105 @@ class TestAllPrivilegedActions:
         mock_table.get_item.return_value = {}
         with pytest.raises(ConsentRequired):
             require_consent("sess-1", action)
+
+
+def _row(action, granted_by="user-1", ttl_offset=600, **extra):
+    item = {
+        "p_key": "sess-1",
+        "s_key": f"consent#{action}",
+        "ttl": int(time.time()) + ttl_offset,
+    }
+    if granted_by is not None:
+        item["grantedBy"] = granted_by
+    item.update(extra)
+    return {"Item": item}
+
+
+def _bind(user_id):
+    request_context.bind_request({
+        "session_id": "sess-1",
+        "sessionAttributes": {"userId": user_id, "org": "org-1"},
+    })
+
+
+class TestConsentBoundToGrantor:
+    """A consent row is redeemed and consumed only by the user who granted it."""
+
+    @pytest.mark.parametrize("action", sorted(PRIVILEGED_ACTIONS))
+    def test_other_user_cannot_redeem(self, action, mock_table):
+        mock_table.get_item.return_value = _row(action, granted_by="architect-1")
+        _bind("developer-1")
+        with pytest.raises(ConsentRequired, match="other_user") as exc:
+            require_consent("sess-1", action)
+        assert exc.value.reason == "other_user"
+
+    @pytest.mark.parametrize("action", sorted(PRIVILEGED_ACTIONS))
+    def test_grantor_can_redeem(self, action, mock_table):
+        mock_table.get_item.return_value = _row(action, granted_by="architect-1")
+        _bind("architect-1")
+        handle = require_consent("sess-1", action)
+        assert handle.user_id == "architect-1"
+
+    def test_row_without_grantor_is_refused(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by=None)
+        with pytest.raises(ConsentRequired, match="no_grantor"):
+            require_consent("sess-1", "activate_agents")
+
+    def test_row_with_empty_grantor_is_refused(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="")
+        _bind("")
+        with pytest.raises(ConsentRequired, match="no_grantor"):
+            require_consent("sess-1", "activate_agents")
+
+    def test_turn_without_user_is_refused(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="user-1")
+        _bind("")
+        with pytest.raises(ConsentRequired, match="no_grantor"):
+            require_consent("sess-1", "activate_agents")
+
+    def test_call_outside_request_scope_is_refused(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="user-1")
+        request_context.clear()
+        with pytest.raises(ConsentRequired, match="no_grantor"):
+            require_consent("sess-1", "activate_agents")
+
+    def test_expiry_is_reported_before_the_grantor_check(self, mock_table):
+        mock_table.get_item.return_value = _row(
+            "activate_agents", granted_by="architect-1", ttl_offset=-60,
+        )
+        _bind("developer-1")
+        with pytest.raises(ConsentRequired, match="expired"):
+            require_consent("sess-1", "activate_agents")
+
+    def test_consume_by_another_user_is_a_refusal(self, mock_table):
+        from botocore.exceptions import ClientError
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="architect-1")
+        _bind("architect-1")
+        handle = require_consent("sess-1", "activate_agents")
+        mock_table.delete_item.side_effect = ClientError(
+            {"Error": {"Code": "ConditionalCheckFailedException", "Message": "x"}},
+            "DeleteItem",
+        )
+        with pytest.raises(ConsentRequired, match="other_user"):
+            consume_consent(handle)
+
+    def test_consume_other_error_stays_consume_failed(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="user-1")
+        handle = require_consent("sess-1", "activate_agents")
+        mock_table.delete_item.side_effect = RuntimeError("ddb down")
+        with pytest.raises(ConsentRequired, match="consume_failed"):
+            consume_consent(handle)
+
+    def test_consume_sends_the_grantor_condition(self, mock_table):
+        mock_table.get_item.return_value = _row("activate_agents", granted_by="user-1")
+        handle = require_consent("sess-1", "activate_agents")
+        consume_consent(handle)
+        kwargs = mock_table.delete_item.call_args.kwargs
+        assert kwargs["ConditionExpression"] == "grantedBy = :u"
+        assert kwargs["ExpressionAttributeValues"] == {":u": "user-1"}
+
+    def test_consume_with_a_handle_without_user_never_deletes(self, mock_table):
+        from tools.consent import ConsentHandle
+        with pytest.raises(ConsentRequired, match="no_grantor"):
+            consume_consent(ConsentHandle(session_id="sess-1", action="activate_agents"))
+        mock_table.delete_item.assert_not_called()
