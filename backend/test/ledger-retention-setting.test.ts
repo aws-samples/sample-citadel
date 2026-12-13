@@ -65,6 +65,8 @@ const NODE_WRITERS: Record<string, string[]> = {
   arbiter: [
     "tool-approval-resolver.handler",
     "approval-policy-resolver.handler",
+    // CIT-785: every capability broker writes a ledger row per call.
+    "cap-http-broker.handler",
   ],
 };
 
