@@ -77,7 +77,9 @@ def world(monkeypatch):
         ]),
         'releases': {
             ('rel-seed',): {'releaseId': 'rel-seed', 'orgId': ALL_ORGS},
-            ('rel-own',): {'releaseId': 'rel-own', 'orgId': 'org-a'},
+            ('rel-own',): {
+                'releaseId': 'rel-own', 'orgId': 'org-a', 'agentTargetId': RECORD_ID,
+            },
         },
         'fake-agents': {},
     }

@@ -429,6 +429,30 @@ rejected record to `DRAFT`.
 tool records. The `/approvals` page lists both record types. A dedicated
 tools approval surface in the UI is a follow-up (tracked as a follow-up).
 
+**How the agents-table row follows the registry (CIT-780).** `registry-sync`
+hydrates the record from the registry for every state-change event, so the row
+holds the record's state at hydration time, not the state the event names. An
+event whose EventBridge `time` is from an earlier second than the row's
+`lastRegistryEventAt` is skipped. EventBridge time has one-second resolution,
+so an event of the same second is not skipped on time alone: it is applied
+unless the row already holds the same record version and status (a replay,
+which writes nothing). Every live write of `registry-sync` (the id-keyed merge
+upsert, the projection row, the seeder-owned row and the name-keyed row that the
+dispatch gate reads) also carries the record's own `updatedAt` as
+`registryRecordUpdatedAt` and refuses, with a DynamoDB condition, to replace a
+newer record version with an older one, so two invocations that interleave
+cannot leave the older state on either row. The approval decision path
+(`decideRecord`) writes the name-keyed row without a record version and is not
+ordered this way. A row written before this
+attribute existed has none and accepts the next event. Rows that fell behind
+before the fix are listed by the read-only
+`npm run report:registry-status-drift -- --table <agents table> --registry-id <id> --region <region>`
+(see `backend/scripts/README.md`). The owner-run `backfill-list-projection.ts
+--apply` repairs a row keyed by the record id. A row keyed by the agent name
+is repaired by the owner-run `reconcile-approval-cache.ts --apply`, which
+copies the approval fields from the record-id row, so run it after that row is
+current. Any later registry event for the record also repairs both rows.
+
 **Dispatch-time consequence.** In strict enforcement mode, the workload-
 identity gate (Decision #6, engine position 3) refuses dispatch to any
 record that is not `APPROVED`. In shadow mode the gate logs the refusal

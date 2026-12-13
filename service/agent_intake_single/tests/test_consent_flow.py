@@ -74,6 +74,7 @@ def _valid_consent_item(session_id: str, action: str, ttl_offset: int = 600) -> 
             "p_key": session_id,
             "s_key": f"consent#{action}",
             "ttl": int(time.time()) + ttl_offset,
+            "grantedBy": "user-1",
         }
     }
 
@@ -112,7 +113,9 @@ class TestConsumeConsent:
         handle = require_consent("sess-1", "activate_agents")
         consume_consent(handle)
         mock_table.delete_item.assert_called_once_with(
-            Key={"p_key": "sess-1", "s_key": "consent#activate_agents"}
+            Key={"p_key": "sess-1", "s_key": "consent#activate_agents"},
+            ConditionExpression="grantedBy = :u",
+            ExpressionAttributeValues={":u": "user-1"},
         )
 
     def test_second_require_after_consume_fails(self, mock_table):
@@ -242,6 +245,33 @@ class TestConfirmUsesStoredPlan:
         from tools.fabricate import confirm_fabrication_plan
         result = confirm_fabrication_plan(plan_id="nonexistent")
         assert "Error" in result or "not found" in result.lower() or "expired" in result.lower()
+
+    def test_other_users_turn_cannot_redeem_the_architects_consent(
+        self, _patch_confirm, mock_table, monkeypatch,
+    ):
+        """An architect's unconsumed grant must not queue jobs for a developer."""
+        fab = _patch_confirm
+        monkeypatch.setattr(fab, "require_consent", require_consent)
+        monkeypatch.setattr(fab, "consume_consent", consume_consent)
+        sent = mock.MagicMock()
+        monkeypatch.setattr(fab, "_send_to_fabricator", sent)
+        self._stored_plans["plan-abc"] = [
+            {"name": "test-agent", "action": "build", "reason": "new", "spec": "s"},
+        ]
+        item = _valid_consent_item("sess-1", "confirm_fabrication_plan")
+        item["Item"]["grantedBy"] = "architect-1"
+        mock_table.get_item.return_value = item
+        request_context.bind_request({
+            "session_id": "sess-1",
+            "sessionAttributes": {"userId": "developer-1", "org": "org-1"},
+        })
+
+        from tools.fabricate import confirm_fabrication_plan
+        result = json.loads(confirm_fabrication_plan(plan_id="plan-abc"))
+
+        assert result["status"] == "consent_required"
+        sent.assert_not_called()
+        mock_table.delete_item.assert_not_called()
 
     def test_confirm_does_not_accept_plan_json_arg(self):
         """confirm_fabrication_plan does NOT take a plan_json argument."""

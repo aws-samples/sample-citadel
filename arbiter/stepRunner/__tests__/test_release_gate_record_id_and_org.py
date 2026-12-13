@@ -179,7 +179,9 @@ def pointer_tables(monkeypatch):
                 'releaseId': 'rel-1',
             },
         },
-        'releases': {('rel-1',): {'releaseId': 'rel-1', 'orgId': 'org-a'}},
+        'releases': {
+            ('rel-1',): {'releaseId': 'rel-1', 'orgId': 'org-a', 'agentTargetId': RECORD_ID},
+        },
     }
     rr_module = sys.modules[executor.resolve_release.__module__]
     monkeypatch.setattr(rr_module, '_get_resource', lambda: _Resource(tables))

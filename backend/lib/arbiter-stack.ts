@@ -28,6 +28,8 @@ import {
 } from "aws-cdk-lib/aws-s3";
 import { resolveLedgerExportConfig } from "./ledger-export-config";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import { CapabilityBroker, CapabilityCountersTable } from "./capability-broker";
+import { HTTP_CAPABILITY } from "../src/capabilities/http/constants";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
@@ -5327,6 +5329,52 @@ export class ArbiterStack extends cdk.Stack {
     governanceGraphSnapshotSchedule.addTarget(
       new targets.LambdaFunction(governanceGraphSnapshotFn),
     );
+
+    // ============================================================
+    // Capability brokers (CIT-783 framework, CIT-785 cap-http)
+    // ============================================================
+    //
+    // One counters table for every broker, and the HTTP broker
+    // citadel-cap-http-<env> behind an AWS_IAM function URL. The framework role
+    // holds Query on IntegrationIdIndex, UpdateItem on the counters table and
+    // PutItem on the ledger table, and nothing else. The HTTP broker adds one
+    // grant: it reads the credential of an endpoint, and only a secret named
+    // /citadel/integrations/<org>/cap-http/<name>. The organisation segment
+    // cannot be pinned in IAM (one role serves every organisation), so the
+    // handler pins it to the caller's own organisation before it asks
+    // (src/capabilities/http/endpoints.ts). The stack sits here, not in the
+    // backend stack: the backend template is removals-only under the split
+    // gates, and this stack already owns the ledger table the brokers write.
+    const capabilityCounters = new CapabilityCountersTable(
+      this,
+      "CapabilityCounters",
+      { environment: props.environment },
+    );
+    const capHttpBroker = new CapabilityBroker(this, "CapHttpBroker", {
+      environment: props.environment,
+      capability: HTTP_CAPABILITY,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      handler: "cap-http-broker.handler",
+      countersTable: capabilityCounters.table,
+      integrationsTableName: `citadel-integrations-${props.environment}`,
+      governanceLedgerTableName: `citadel-governance-ledger-${props.environment}`,
+    });
+    // The handler pins a registered secret to this account and region.
+    capHttpBroker.function.addEnvironment("ACCOUNT_ID", this.account);
+    capHttpBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [
+          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*/cap-http/*`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "CapHttpBrokerUrl", {
+      value: capHttpBroker.functionUrl.url,
+      description:
+        "Function URL of the cap-http broker (AWS_IAM; reach it by assuming the citadel-int-<id> role of an AWS_LAMBDA integration that names this function).",
+    });
 
     // ============================================================
     // Wave 4.E.A.2 — on-change snapshot Lambda (DDB streams → snapshot)
