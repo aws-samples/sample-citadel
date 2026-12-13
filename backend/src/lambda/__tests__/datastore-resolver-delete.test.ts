@@ -289,10 +289,8 @@ describe("deleteDataStore - infrastructure cleanup", () => {
 
       await expect(invokeDelete("ds-fail")).rejects.toThrow();
 
-      const values = sent("Update")[0].input.ExpressionAttributeValues as Record<
-        string,
-        unknown
-      >;
+      const values = sent("Update")[0].input
+        .ExpressionAttributeValues as Record<string, unknown>;
       expect(String(values[":errorMessage"])).not.toContain("hunter2");
     });
 
@@ -323,7 +321,11 @@ describe("deleteDataStore - infrastructure cleanup", () => {
       expect(result.success).toBe(true);
       expect(mockAdapter.deprovision).toHaveBeenCalledTimes(2);
       expect(mockSecretsSend).toHaveBeenCalledTimes(1);
-      expect(mockPolicyManager.deleteRole).toHaveBeenCalledTimes(1);
+      // The store's own role, and the read-only twin of an S3 store (CIT-787).
+      expect(mockPolicyManager.deleteRole.mock.calls).toEqual([
+        ["ds-fail", "datastore"],
+        ["ro-ds-fail", "datastore"],
+      ]);
       expect(sent("Delete")).toHaveLength(1);
     });
   });

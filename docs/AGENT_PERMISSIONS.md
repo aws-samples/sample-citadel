@@ -364,6 +364,7 @@ The helper imports only modules the validator allows in agent code, because agen
 | `backend/src/capabilities/` | Capability broker framework: identity, integration lookup, counters, `createCapabilityBroker` |
 | `backend/lib/capability-broker.ts` | CDK constructs for a broker and the shared counters table |
 | `backend/src/capabilities/docparse/`, `backend/lib/docparse-capability.ts`, `arbiter/docparse/` | `cap-docparse` (see [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md)) |
+| `backend/src/utils/ds-read-twin.ts`, `backend/scripts/backfill-datastore-read-twins.ts` | The read-only twin role `citadel-ds-ro-<id>` of an S3 data store, which `cap-docparse` reads through (see [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md#how-the-object-is-read)) |
 | `backend/src/capabilities/__tests__/` and `backend/test/capability-broker.test.ts` | Framework and template tests |
 | `backend/src/capabilities/http/` | `cap-http`: registered endpoints and paths (`endpoints.ts`), address check (`ip-guard.ts`), pinned HTTPS transport (`transport.ts`), the capability (`handler.ts`), DNS and Secrets Manager (`deps.ts`) |
 | `backend/src/lambda/cap-http-broker.ts` | Entry of the `cap-http` broker |

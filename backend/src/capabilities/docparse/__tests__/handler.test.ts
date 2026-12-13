@@ -45,6 +45,7 @@ function ds(
     bucket,
     type: "S3",
     status: "CONNECTED",
+    crossAccount: false,
     ...over,
   };
 }
@@ -263,6 +264,44 @@ describe("the object must belong to the caller's organisation", () => {
       },
       MAX_OBJECT_BYTES,
     );
+  });
+
+  test("a store with a customer-account role is refused before the read: its twin role does not exist", async () => {
+    const f = fakes({
+      table: [ds("ds-c1", ORG_A, "citadel-acme-docs", { crossAccount: true })],
+    });
+    expect(await refusal(f, { source: SOURCE })).toEqual({
+      status: 422,
+      code: "cross_account_store",
+    });
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.parse).not.toHaveBeenCalled();
+    expect(f.ocr).not.toHaveBeenCalled();
+  });
+
+  test("a customer-account store of another organisation gets the organisation refusal, even if the lookup returns it, so the answer tells nothing", async () => {
+    const f = fakes();
+    f.find.mockResolvedValue([
+      ds("ds-c2", ORG_B, "citadel-beta-docs", { crossAccount: true }),
+    ]);
+    expect(
+      await refusal(f, { source: "s3://citadel-beta-docs/x.pdf" }),
+    ).toEqual({ status: 403, code: "source_not_in_organisation" });
+    expect(f.read).not.toHaveBeenCalled();
+  });
+
+  test("when one of two stores that name the bucket is a customer-account store the request is refused, never read through the other", async () => {
+    const f = fakes({
+      table: [
+        ds("ds-a1", ORG_A, "citadel-acme-docs"),
+        ds("ds-a2", ORG_A, "citadel-acme-docs", { crossAccount: true }),
+      ],
+    });
+    expect(await refusal(f, { source: SOURCE })).toEqual({
+      status: 422,
+      code: "cross_account_store",
+    });
+    expect(f.read).not.toHaveBeenCalled();
   });
 
   test("when two datastores of the organisation name the bucket the smaller id is used", async () => {

@@ -126,12 +126,47 @@ describe("findDataStores", () => {
       type: "S3",
       status: "CONNECTED",
       bucket: "citadel-docs",
+      crossAccount: false,
     });
     const input = ddb.commandCalls(QueryCommand)[0].args[0].input;
     expect(input.TableName).toBe("citadel-datastores-test");
     expect(input.IndexName).toBe("OrgIndex");
     expect(input.KeyConditionExpression).toBe("orgId = :org");
     expect(input.ExpressionAttributeValues).toEqual({ ":org": "org-a" });
+  });
+
+  test("marks a store that names a customer-account role, whatever the value", async () => {
+    ddb.on(QueryCommand).resolves({
+      Items: [
+        {
+          ...row("ds-1", "org-a", "citadel-docs"),
+          config: JSON.stringify({
+            bucketName: "citadel-docs",
+            crossAccountRoleArn: "arn:aws:iam::999988887777:role/customer",
+          }),
+        },
+        {
+          ...row("ds-2", "org-a", "citadel-docs"),
+          config: JSON.stringify({
+            bucketName: "citadel-docs",
+            crossAccountRoleArn: "x",
+          }),
+        },
+        {
+          ...row("ds-3", "org-a", "citadel-docs"),
+          config: JSON.stringify({
+            bucketName: "citadel-docs",
+            crossAccountRoleArn: "",
+          }),
+        },
+      ],
+    });
+    const out = await findDataStores("org-a", "citadel-docs");
+    expect(out.map((r) => [r.dataStoreId, r.crossAccount])).toEqual([
+      ["ds-1", true],
+      ["ds-2", true],
+      ["ds-3", false],
+    ]);
   });
 
   test("follows pages until the listing ends", async () => {
@@ -334,12 +369,37 @@ describe("ocr", () => {
 });
 
 describe("defaultDocparseDeps", () => {
-  test("has no object reader until the credential path to the data store roles exists", () => {
+  test("has no object reader while DOCPARSE_ACCOUNT_ID is not set, and has the other four", () => {
+    delete process.env.DOCPARSE_ACCOUNT_ID;
     const deps = defaultDocparseDeps();
     expect(deps.reader).toBeUndefined();
     expect(typeof deps.findDataStores).toBe("function");
     expect(typeof deps.parse).toBe("function");
     expect(typeof deps.takeOcrPage).toBe("function");
     expect(typeof deps.ocr).toBe("function");
+  });
+});
+
+describe("defaultDocparseDeps: the object reader", () => {
+  test("is not configured, so every request is answered not_configured, until the account id is set", () => {
+    delete process.env.DOCPARSE_ACCOUNT_ID;
+    expect(defaultDocparseDeps().reader).toBeUndefined();
+  });
+
+  test("is the twin-role reader once the account id is set", () => {
+    process.env.DOCPARSE_ACCOUNT_ID = "123456789012";
+    try {
+      expect(typeof defaultDocparseDeps().reader?.read).toBe("function");
+    } finally {
+      delete process.env.DOCPARSE_ACCOUNT_ID;
+    }
+  });
+
+  test("a value that is not a 12-digit account id leaves the reader unconfigured", () => {
+    for (const bad of ["", "abc", "1234", "123456789012 ", "../x"]) {
+      process.env.DOCPARSE_ACCOUNT_ID = bad;
+      expect(defaultDocparseDeps().reader).toBeUndefined();
+    }
+    delete process.env.DOCPARSE_ACCOUNT_ID;
   });
 });
