@@ -20,7 +20,11 @@ import {
   PutCommand,
   ScanCommand,
 } from "@aws-sdk/lib-dynamodb";
-import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import {
+  CrossOrgAccessError,
+  extractOrgFromEvent,
+  isAdminFromEvent,
+} from "../utils/auth-event";
 import {
   assertCallerMayAdministerOrg,
   isAdminTierRole,
@@ -102,6 +106,8 @@ function invalidateGroupCache(username: string): void {
   groupCache.delete(username);
 }
 
+const TARGET_HAS_NO_SUB = "TargetHasNoSubError";
+
 /**
  * Resolves a target user's Cognito `sub` (the membership-table key) and
  * current `custom:organization` attribute. Throws when `sub` cannot be
@@ -117,9 +123,11 @@ async function requireTarget(
   const attrs = user?.UserAttributes ?? [];
   const sub = attrs.find((a) => a.Name === "sub")?.Value;
   if (!sub) {
-    throw new Error(
+    const err = new Error(
       `Cannot revoke sessions: Cognito user ${userId} has no sub attribute`,
     );
+    err.name = TARGET_HAS_NO_SUB;
+    throw err;
   }
   return {
     sub,
@@ -190,7 +198,9 @@ async function readTargetMembershipOrg(
  *    caller's, or which has no membership row;
  *  - a target that currently holds `admin` or `org-admin`;
  *  - a granted or removed role at or above the org-admin tier.
- * The refusal for a foreign organisation is the generic CrossOrgAccessError.
+ * The refusal for a foreign organisation is the generic CrossOrgAccessError,
+ * and so is the refusal for an unknown target or one with no `sub` (CIT-800),
+ * so the error never says whether an email is an account on the platform.
  */
 async function authoriseOrgAdminTarget(
   event: UserManagementResolverEvent,
@@ -202,7 +212,24 @@ async function authoriseOrgAdminTarget(
   if (opts.roleOperation && userId === callerUsername) {
     throw new Error("Organisation administrators cannot change their own role");
   }
-  const target = await requireTarget(userId);
+  // CIT-800: until the target's organisation is confirmed as the caller's,
+  // an unknown user, a user with no `sub` and a user of another organisation
+  // must all draw the same refusal, or the error tells an org-admin whether an
+  // email is an account anywhere on the platform. The real reason is logged.
+  let target: { sub: string; organization?: string };
+  try {
+    target = await requireTarget(userId);
+  } catch (err: unknown) {
+    const name = err && typeof err === "object" ? (err as Error).name : "";
+    if (name === "UserNotFoundException" || name === TARGET_HAS_NO_SUB) {
+      redactingLogger.info(
+        "Org-admin target refused as cross-organisation:",
+        name,
+      );
+      throw new CrossOrgAccessError();
+    }
+    throw err;
+  }
   const callerSub = event.identity?.sub || event.identity?.claims?.sub;
   if (opts.roleOperation && callerSub && target.sub === callerSub) {
     throw new Error("Organisation administrators cannot change their own role");
