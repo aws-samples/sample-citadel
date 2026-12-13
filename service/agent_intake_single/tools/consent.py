@@ -22,6 +22,13 @@ Record shape in SESSION_MEMORY_TABLE:
     PK (p_key): <session_id>
     SK (s_key): "consent#<action>"
     ttl:        <epoch seconds, +10 minutes from grant>
+    grantedBy:  <Cognito sub of the user who clicked, written by the backend>
+
+A row is redeemed and consumed only by the user who granted it: every member
+of a project shares one session, so the session key alone does not say who
+clicked. The user comes from the request-bound identity
+(``request_context.current_session().user_id``). A row without a grantor, and
+a turn without a user, are refused.
 """
 import json
 import logging
@@ -30,7 +37,9 @@ import time
 from dataclasses import dataclass
 
 import boto3
+from botocore.exceptions import ClientError
 
+import request_context
 from region import deployment_region
 
 logger = logging.getLogger(__name__)
@@ -79,6 +88,15 @@ class ConsentHandle:
     """
     session_id: str
     action: str
+    user_id: str = ""
+
+
+def _current_user_id() -> str:
+    """The user of the bound turn, or "" outside a request or without a user."""
+    try:
+        return request_context.current_session().user_id or ""
+    except RuntimeError:
+        return ""
 
 
 def _get_table_name() -> str:
@@ -100,8 +118,9 @@ def require_consent(session_id: str, action: str) -> ConsentHandle:
     the consent stays valid and the user can retry without clicking again.
 
     Raises ``ConsentRequired`` if the action is not in the server-defined
-    ACTION_CATALOGUE, or if the DDB record is absent, expired, or for a
-    different session/action.
+    ACTION_CATALOGUE, or if the DDB record is absent, expired, for a
+    different session/action, has no grantor (``no_grantor``), or was granted
+    by another user than the one of this turn (``other_user``).
     """
     if action not in ACTION_CATALOGUE:
         raise ConsentRequired(action, reason="unknown_action")
@@ -136,20 +155,51 @@ def require_consent(session_id: str, action: str) -> ConsentHandle:
             logger.warning("consent cleanup of expired record failed session=%s", session_id)
         raise ConsentRequired(action, reason="expired")
 
+    # Only the user who granted may redeem. A missing grantor or a turn without
+    # a user fails closed.
+    user_id = _current_user_id()
+    granted_by = item.get("grantedBy")
+    if not user_id or not isinstance(granted_by, str) or not granted_by:
+        raise ConsentRequired(action, reason="no_grantor")
+    if granted_by != user_id:
+        logger.warning(
+            "consent redeem by another user refused session=%s action=%s",
+            session_id, action,
+        )
+        raise ConsentRequired(action, reason="other_user")
+
     # Valid — return a handle; do NOT delete yet.
-    return ConsentHandle(session_id=session_id, action=action)
+    return ConsentHandle(session_id=session_id, action=action, user_id=user_id)
 
 
 def consume_consent(handle: ConsentHandle) -> None:
     """Delete the consent record after the privileged work has succeeded.
 
     This is the one-shot gate: once consumed, a second successful call to
-    the same tool needs a new grant from the user.
+    the same tool needs a new grant from the user. The delete is conditional
+    on ``grantedBy`` equal to the handle's user, so another user cannot burn
+    a grant; a failed condition is a refusal.
     """
+    if not handle.user_id:
+        raise ConsentRequired(handle.action, reason="no_grantor")
     key = {"p_key": handle.session_id, "s_key": f"consent#{handle.action}"}
     try:
-        _table().delete_item(Key=key)
-    except Exception:
+        _table().delete_item(
+            Key=key,
+            ConditionExpression="grantedBy = :u",
+            ExpressionAttributeValues={":u": handle.user_id},
+        )
+    except Exception as exc:
+        code = (
+            exc.response.get("Error", {}).get("Code")
+            if isinstance(exc, ClientError) else None
+        )
+        if code == "ConditionalCheckFailedException":
+            logger.warning(
+                "consent consume refused session=%s action=%s",
+                handle.session_id, handle.action,
+            )
+            raise ConsentRequired(handle.action, reason="other_user")
         logger.exception(
             "consent consume delete_item failed session=%s action=%s",
             handle.session_id, handle.action,

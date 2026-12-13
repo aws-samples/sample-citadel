@@ -80,7 +80,7 @@ def consent_table(monkeypatch):
     table = mock.MagicMock()
     table.get_item.return_value = {"Item": {
         "p_key": "sess-1", "s_key": "consent#import_blueprint_to_app",
-        "ttl": int(time.time()) + 600,
+        "ttl": int(time.time()) + 600, "grantedBy": "user-1",
     }}
     monkeypatch.setenv("SESSION_MEMORY_TABLE", "test-session-memory")
     monkeypatch.setattr(consent_module, "_table", lambda: table)
@@ -179,7 +179,9 @@ def test_already_done_with_consent_reissues_once_and_consumes_consent(execute, m
     assert result["ok"] is True
     assert result["status"] == "already_done"
     consent_table.delete_item.assert_called_once_with(
-        Key={"p_key": "sess-1", "s_key": "consent#import_blueprint_to_app"}
+        Key={"p_key": "sess-1", "s_key": "consent#import_blueprint_to_app"},
+        ConditionExpression="grantedBy = :u",
+        ExpressionAttributeValues={":u": "user-1"},
     )
 
 
