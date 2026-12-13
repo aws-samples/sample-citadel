@@ -284,6 +284,24 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 
 `systemPromptAddition` is appended to the agent's system prompt before dispatch, capped at `WORKER_MAX_PROMPT_ADDITION_CHARS` (the arbiter stack does not set the variable, so deployed environments use the default of 4000); oversized values are skipped with a warning, never truncated. The supervisor path's `DENIED_TOOLS` denial list is not populated on the workflow path. Scoped credentials from the credential vender are passed only into the child subprocess environment — the parent Lambda's environment is never modified.
 
+## Capability brokers
+
+A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783). It holds no broker yet: no function in any stack is built from it, the role minter (CIT-782) and the agent-side helper (CIT-784) are separate work, and until they land nothing can call one.
+
+`createCapabilityBroker` (`backend/src/capabilities/broker.ts`) wraps a capability's `handle` function in five steps. Each one refuses on failure, and the caller gets only a status code and a short code.
+
+1. **Identity** (`identity.ts`). The caller is the SigV4 identity the function URL verified, read from `requestContext.authorizer.iam.userArn`. Only an assumed role named `citadel-int-<lowercase uuid>` of the broker's own account and partition resolves; an unsigned call, a user, another role family, another account and a near-miss name are refused with the same opaque 403. The payload, headers, query string and session name are never read as identity.
+2. **Integration** (`integration-store.ts`). The integration id is looked up on `IntegrationIdIndex`. The row must be an `AWS_LAMBDA` integration whose `config.lambdaArn` names this broker (same partition, account and function name), in status `CONFIGURED`, `TESTED` or `CONNECTED`, with one organisation on which its key and its `orgId` agree. The organisation always comes from this row. One integration per agent gives per-agent limits and attribution, because session names are chosen by the caller.
+3. **Admission** (`counters.ts`, `governance-ledger-writer.ts`). A one-minute window counter and a UTC-day counter, per capability and integration, are raised with conditional updates on `citadel-capability-counters-{env}` (key `pk`, `ttl` prunes it). The day counter and the call's ledger row commit in one transaction, so a call is admitted only when its row is written. A call over a cap writes a `deny` row and answers 429 (`rate_limited` or `daily_cap`). A failed lookup, counter or ledger write answers 503 and nothing runs.
+4. **Request**. The body (256 KiB by default) must be a JSON object. The keys `integrationId`, `orgId`, `organizationId`, `organisationId` and `__proto__` are removed before the capability sees it.
+5. **Capability**. `handle(ctx, request)` runs with `ctx.integrationId`, `ctx.orgId` and `ctx.config` taken from steps 1 and 2. A `CapabilityError(status, code)` is passed on as is; any other error answers 502 `capability_failed` without its message.
+
+Every call that reaches step 3 leaves one `capability-call` ledger row ([GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#human-approval-and-intake-audit-rows)). A call refused in step 1 or 2 has no organisation to file a row under, so it leaves a log line with the reason (never the caller ARN).
+
+Limits to know. The identity is trustworthy only because the function URL is the only way in: a principal that holds `lambda:InvokeFunction` on a broker can hand it a forged request context. The construct adds no invoke permission of any kind (no `AWS::Lambda::Permission`), and the integration role policy (CIT-782) must grant `lambda:InvokeFunctionUrl` on `citadel-cap-*` and not `lambda:InvokeFunction`. The index is eventually consistent, so an integration deleted a moment ago can still resolve until its role is gone (CIT-782). A call that passes the minute counter and then fails the day counter keeps its minute slot. A failed capability keeps its day slot and its `permit` row, which records that the call was admitted, not how it ended.
+
+`CapabilityBroker` and `CapabilityCountersTable` (`backend/lib/capability-broker.ts`) provision a broker named `citadel-cap-{capability}-{env}` and the counters table. The broker role holds `dynamodb:Query` on `IntegrationIdIndex` only, `dynamodb:UpdateItem` on the counters table and `dynamodb:PutItem` on the governance ledger table, each on one resource, plus the standard Lambda log policy, and nothing else until a capability adds its own grant. `backend/test/capability-broker.test.ts` reads these grants and the `AWS_IAM` auth type from the synthesised template.
+
 ## File Locations
 
 | File | Purpose |
@@ -301,3 +319,6 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 | `backend/src/lambda/workflow-progress-fanout.ts` | Progress fan-out to AppSync |
 | `backend/src/lambda/seed-blueprints/index.ts` | Seed blueprint loader |
 | `backend/lib/backend-stack.ts` | CDK infrastructure for the resolvers, fan-out, and blueprint seeding |
+| `backend/src/capabilities/` | Capability broker framework: identity, integration lookup, counters, `createCapabilityBroker` |
+| `backend/lib/capability-broker.ts` | CDK constructs for a broker and the shared counters table |
+| `backend/src/capabilities/__tests__/` and `backend/test/capability-broker.test.ts` | Framework and template tests |
