@@ -48,6 +48,7 @@ import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { getUserId } from "./appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import { assertLiveAuthorityOnce } from "./live-authz-event";
 import { projectAccessAllowed } from "./project-access-policy";
 import { adminWriteRefused } from "./platform-admin-confinement";
 import {
@@ -139,6 +140,19 @@ export async function assertProjectOrgAccess(
     typeof project.organization === "string" && project.organization.length > 0
       ? project.organization
       : undefined;
+
+  // CIT-801: the admin group and the organisation are the token's; the live
+  // membership row must still agree, for every caller, an owner of a legacy
+  // org-less project included.
+  try {
+    await assertLiveAuthorityOnce(event);
+  } catch (err) {
+    console.error("assertProjectOrgAccess: live authority refused", {
+      projectId,
+      err,
+    });
+    throw new ProjectOrgAccessError();
+  }
 
   if (admin) {
     if (

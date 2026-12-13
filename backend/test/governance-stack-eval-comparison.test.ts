@@ -468,7 +468,7 @@ describe("GovernanceStack — eval-comparison wiring (CIT-105)", () => {
       expect(resourceJson).not.toMatch(/replaypackagebucket\*"(?!.*eval-)/);
     });
 
-    test("env vars on EvalComparisonResolverFunction are unchanged by the read path (still exactly the pre-existing seven table vars + event bus)", () => {
+    test("env vars on EvalComparisonResolverFunction are unchanged by the read path (the pre-existing seven table vars + event bus, plus the live-membership pair of CIT-801)", () => {
       const fns = template.findResources("AWS::Lambda::Function", {
         Properties: {
           Handler: "eval-comparison-resolver.handler",
@@ -491,6 +491,8 @@ describe("GovernanceStack — eval-comparison wiring (CIT-105)", () => {
           "EVAL_RUN_CASE_RESULTS_TABLE",
           "EVAL_SUITES_TABLE",
           "EVENT_BUS_NAME",
+          "LIVE_MEMBERSHIP_PARAMETER",
+          "USER_ORG_MEMBERSHIP_TABLE",
         ].sort(),
       );
     });

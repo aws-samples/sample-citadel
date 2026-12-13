@@ -62,6 +62,7 @@ import {
   NONE_SUBSCRIPTION_REQUEST_VTL,
 } from "./subscription-invalidation";
 import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
+import { wireLiveMembershipReads } from "./live-membership";
 
 export interface GovernanceStackProps extends cdk.StackProps {
   environment: string;
@@ -164,6 +165,7 @@ export class GovernanceStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: GovernanceStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
     const accessLogsBucket = props.accessLogsBucket;
 
     // Runtime guard backing the type-level `alarmTopic: sns.ITopic`

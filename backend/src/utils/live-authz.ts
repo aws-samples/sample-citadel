@@ -7,8 +7,12 @@
  *     (`LiveAuthzDenied`, namespace Citadel/Authz) but the call proceeds.
  *   - strict: the same, then the call is refused.
  * Pass `{ mode: "strict" }` to bypass the parameter.
+ *
+ * Imports the read-only check (live-authz-read.ts), not live-authz-core.ts:
+ * the shared tenancy primitives reach this file (live-authz-event.ts), and
+ * the watermark writer in the core must stay out of their closure.
  */
-import { checkLiveAuthority, LiveAuthzReason } from "./live-authz-core";
+import { checkLiveAuthority, LiveAuthzReason } from "./live-authz-read";
 import {
   getLiveMembershipMode,
   LiveMembershipMode,

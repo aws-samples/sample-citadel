@@ -50,6 +50,7 @@ import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { resolveAlarmThresholds } from "./alarm-thresholds";
 import { SLO_SUBSYSTEMS, sloCompositeName } from "./slo-subsystems";
+import { wireLiveMembershipReads } from "./live-membership";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -257,6 +258,7 @@ export class TelemetryStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: TelemetryStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // --- Cost ledger table -------------------------------------------------
     // PK = ORG#<orgId> (unknown -> ORG#UNKNOWN), SK = <capturedAt>#<eventId>:<callIndex>.
