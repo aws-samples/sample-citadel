@@ -2579,6 +2579,49 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
 ];
 
 /**
+ * CIT-801: the live-membership check of the shared tenancy and admin
+ * primitives (utils/live-authz-event.ts) reads two things per call, and
+ * lib/live-membership.ts wireLiveMembershipReads grants exactly these to each
+ * handler in LIVE_MEMBERSHIP_READ_HANDLERS: ssm:GetParameter on the one
+ * live-membership mode parameter, and dynamodb:GetItem on the
+ * UserOrgMembership table (the table ARN only: no Scan, Query, BatchGetItem
+ * or index/* resource, because the check reads one row by `sub`). The
+ * satellite stacks hold no reference to the table, so the grant names it by
+ * its convention-derived ARN (userOrgMembershipTableName), which synthesises
+ * to a plain string here, not a GETATT. Every entry below that uses these
+ * two constants is a CIT-801 grant and nothing wider.
+ */
+const CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN =
+  "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/live-membership/dev";
+const CIT801_USER_ORG_MEMBERSHIP_TABLE_ARN =
+  "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-user-org-membership-dev";
+
+/** CIT-801 table read: one statement, GetItem on the table ARN only. */
+const CIT801_MEMBERSHIP_GET_ITEM: NormalizedPolicyStatement = {
+  effect: "Allow",
+  actions: ["dynamodb:GetItem"],
+  resources: [CIT801_USER_ORG_MEMBERSHIP_TABLE_ARN],
+  notActions: [],
+  notResources: [],
+  conditionKeys: [],
+  conditions: [],
+};
+
+/**
+ * CIT-801 mode-parameter read, for a function whose only ssm:GetParameter
+ * resource is the live-membership parameter.
+ */
+const CIT801_LIVE_MEMBERSHIP_SSM_READ: NormalizedPolicyStatement = {
+  effect: "Allow",
+  actions: ["ssm:GetParameter"],
+  resources: [CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN],
+  notActions: [],
+  notResources: [],
+  conditionKeys: [],
+  conditions: [],
+};
+
+/**
  * CIT-125 slice A — per-satellite-Lambda allowed ADDED policy statements
  * for rail 6. Each of the 6 moved Lambdas below (4 in citadel-projects-dev,
  * 2 in citadel-registry-dev) gained exactly one new statement this slice:
@@ -2688,6 +2731,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     },
   ],
   AgentImportManifestResultHandlerAC7A0B8E: [
+    // CIT-801: the live-membership check (utils/live-authz-event.ts), via
+    // wireLiveMembershipReads in lib/live-membership.ts.
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: ["sqs:SendMessage"],
@@ -2743,6 +2790,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // now resolves the registry reference via SSM parameters instead of
   // Fn::ImportValue.
   AgentCodeResolverFunction720FFFB6: [
+    // CIT-801: the live-membership check reads one membership row by `sub`
+    // (utils/live-authz-event.ts), via wireLiveMembershipReads in
+    // lib/live-membership.ts.
+    CIT801_MEMBERSHIP_GET_ITEM,
     // CIT-759: the code bucket grant narrows from agents/* to the
     // record-scoped keys agents/*/* (a key directly under agents/ belongs to
     // no record). Rail 6 compares a satellite statement with the frozen
@@ -2768,10 +2819,14 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // CIT-657 PR 4: assertRowOrg (utils/row-org-access.ts) reads the role-gate
     // mode parameter owned by BackendStack to stage the platform-admin write
     // confinement. Read-only, scoped to that one parameter.
+    // CIT-801: plus the live-membership mode parameter (CDK merges it into
+    // this statement); the table read is the CIT801_MEMBERSHIP_GET_ITEM
+    // statement at the top of this array.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN,
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
       ],
       notActions: [],
@@ -2840,6 +2895,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // run split:gates` run, not hand-typed.
   // ═══════════════════════════════════════════════════════════════════════
   AgentImportResolverFunctionE5B20F94: [
+    // CIT-801: the live-membership check reads one membership row by `sub`
+    // (utils/live-authz-event.ts), via wireLiveMembershipReads in
+    // lib/live-membership.ts.
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: [
@@ -2884,10 +2943,14 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // Tag-policy enforcement (CIT-042): governance enforcement mode. CDK
     // merges ssm:GetParameter grants into one statement — the pre-existing
     // gateway-id param is included alongside the two new governance params.
+    // CIT-801: plus the live-membership mode parameter (CDK merges it into
+    // this statement); the table read is the CIT801_MEMBERSHIP_GET_ITEM
+    // statement at the top of this array.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN,
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/gateway-id-dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
@@ -3152,6 +3215,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     },
   ],
   RegistrySyncLambdaC145524B: [
+    // CIT-801: the live-membership check (utils/live-authz-event.ts), via
+    // wireLiveMembershipReads in lib/live-membership.ts.
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: [
@@ -3265,6 +3332,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // caller's organisation policy row and the governance enforcement mode.
   // Confirmed via a live `npm run split:gates` run, not hand-typed.
   FabricatorRequestResolverFunctionBCCF3ABD: [
+    // CIT-801: the live-membership check reads one membership row by `sub`
+    // (utils/live-authz-event.ts), via wireLiveMembershipReads in
+    // lib/live-membership.ts.
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: [
@@ -3283,10 +3354,14 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
       conditions: [],
     },
+    // CIT-801: plus the live-membership mode parameter (CDK merges it into
+    // this statement); the table read is the CIT801_MEMBERSHIP_GET_ITEM
+    // statement at the top of this array.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN,
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",
       ],
@@ -3295,6 +3370,17 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
       conditions: [],
     },
+  ],
+
+  // CIT-801: the two satellite functions that had no allowed-added statement
+  // before. Each gets the live-membership check's two reads and nothing else.
+  GenerateReportUrlFunction63D5CCD0: [
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
+  ],
+  FabricatorQueueResolverFunctionE2D38CA8: [
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
   ],
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -3393,6 +3479,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // assertProjectAccess (project-access.ts) can reconcile the caller's
   // tenancy — without this the resolver fails closed with "Access denied".
   DocumentResolverFunctionADF84905: [
+    // CIT-801: the live-membership check (utils/live-authz-event.ts), via
+    // wireLiveMembershipReads in lib/live-membership.ts.
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: [
@@ -3418,6 +3508,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   // fix(projects): grantReadData on the projects table so the project-access
   // gate in the assessment-progress resolver can read the project row.
   AssessmentProgressResolverFunctionC05492C6: [
+    // CIT-801: the live-membership check (utils/live-authz-event.ts), via
+    // wireLiveMembershipReads in lib/live-membership.ts.
+    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
       actions: [
