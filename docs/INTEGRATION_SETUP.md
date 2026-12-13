@@ -281,6 +281,8 @@ Execute custom business logic via Lambda functions as MCP tools.
 
 **HTTP broker:** an integration whose Lambda Function ARN names `citadel-cap-http-<environment>` also carries `config.endpoints`, the list of HTTPS APIs its agents may call: a base URL, the allowed methods and, optionally, the Secrets Manager secret that holds the credential. The secret must be named `/citadel/integrations/<orgId>/cap-http/<name>` and hold `{"value": "<header value>"}`. The agent names an endpoint and a path, never a URL, and the broker refuses private, metadata and redirected targets. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-http-broker-cap-http-cit-785).
 
+**Document broker:** an integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` needs no configuration keys. The broker reads a document of an S3 data store of the organisation, once its object reader is wired, which it is not yet. See [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md).
+
 **Troubleshooting:**
 - **Error: "Invalid Lambda ARN format"** - Ensure your Lambda ARN follows the format: `arn:aws:lambda:region:account:function:function-name`
 - **Error: "Execution role lacks necessary permissions"** - Add `lambda:InvokeFunction` permission to the execution role

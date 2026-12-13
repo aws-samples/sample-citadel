@@ -65,6 +65,7 @@ import {
 } from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 import { wireLiveMembershipReads } from "./live-membership";
+import { DocparseCapability } from "./docparse-capability";
 
 // ---------------------------------------------------------------------------
 // CIT-305: PythonFunction factory that skips Docker under the flag.
@@ -5350,6 +5351,11 @@ export class ArbiterStack extends cdk.Stack {
       "CapabilityCounters",
       { environment: props.environment },
     );
+    new DocparseCapability(this, "CapDocparse", {
+      environment: props.environment,
+      arbiterRoot: ARBITER_ROOT,
+      countersTable: capabilityCounters.table,
+    });
     const capHttpBroker = new CapabilityBroker(this, "CapHttpBroker", {
       environment: props.environment,
       capability: HTTP_CAPABILITY,
