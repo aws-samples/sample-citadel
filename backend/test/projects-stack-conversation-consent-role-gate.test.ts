@@ -205,6 +205,8 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
     "intake-consent-resolver.handler",
     // CIT-584: updateAgentStatus runs the gate (project kind, CIT-599).
     "agent-resolver.handler",
+    // CIT-657 PR 7: a platform admin's chatter subscribe reads the mode.
+    "chatter-subscription-authorizer.handler",
   ];
 
   test.each(HANDLERS)(

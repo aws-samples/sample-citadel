@@ -25,7 +25,7 @@ describe("TelemetryStack — cost query surface (pass 1: API + authorizer + budg
     });
   });
 
-  test("declares all 9 costHttpApi routes (4 cost-query + 3 waterfall trace viewer + 2 replay package)", () => {
+  test("declares all 8 costHttpApi routes (4 cost-query + 2 waterfall trace viewer + 2 replay package; the raw trace id route was removed in CIT-657 PR 7)", () => {
     const routes = template.findResources("AWS::ApiGatewayV2::Route");
     const routeKeys = Object.values(routes)
       .map((r: any) => r.Properties.RouteKey)
@@ -38,7 +38,6 @@ describe("TelemetryStack — cost query surface (pass 1: API + authorizer + budg
         "PUT /budgets/{scope}",
         "GET /traces/by-execution/{executionId}",
         "GET /traces/by-conversation/{conversationId}",
-        "GET /traces/{traceId}",
         "GET /replay/by-execution/{executionId}",
         "GET /replay/by-conversation/{conversationId}",
       ].sort(),

@@ -61,6 +61,10 @@ import {
   wireLiveMembershipReads,
 } from "./live-membership";
 import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
+import {
   USER_SUB_INVALIDATION_FILTER_VTL,
   invalidateUserSubscriptionsResponseVTL,
 } from "./subscription-invalidation";
@@ -864,6 +868,12 @@ export class ProjectsStack extends cdk.Stack {
           // Cognito; USER_ORG_MEMBERSHIP_TABLE replaces the AdminGetUser
           // grant below.
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 7): an
+          // admin's subscribe to another organisation's chatter reads the
+          // role-gate mode (owned by BackendStack, referenced by
+          // deterministic name). ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -883,6 +893,11 @@ export class ProjectsStack extends cdk.Stack {
     props.userOrgMembershipTable.grantReadData(
       chatterSubscriptionAuthorizerFunction,
     );
+    grantRoleGateModeRead(chatterSubscriptionAuthorizerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const chatterSubscriptionAuthorizerDataSource = makeLambdaDataSource(
       "ChatterSubscriptionAuthorizer",

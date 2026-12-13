@@ -146,7 +146,7 @@ it the `spans` viewer shows an empty trace rather than an error.
    `telemetry-stack.ts`, this step is a full stack deploy, not merely an
    env-var change.
 4. **Verify** the waterfall viewer against a live execution/conversation
-   trace and the admin raw-trace-id route; confirm `status`/`linkedBy`
+   trace; confirm `status`/`linkedBy`
    behave as documented below and that AgentCore agent spans (once the
    runtime grants + ADOT wiring below are live) appear in the same viewer.
 5. **Reversible**: set `TRACE_BACKEND` back to `xray` instantly if the
@@ -478,7 +478,7 @@ copy — see H6 caveat above for why it's not `arbiter/common/tracing`),
 > ("Waterfall Trace Viewer" design). Pass 1 (backend query surface) landed in
 > `2c89844`; pass 2 (frontend viewer + deep-links) is this change.
 
-The waterfall viewer surfaces the annotation contract above through three
+The waterfall viewer surfaces the annotation contract above through two
 read-only HTTP routes added to the **existing** `costHttpApi` (same Cognito
 JWT authorizer, same CORS/access-log stage as the cost API — see
 `docs/OBSERVABILITY.md` for the `aws_cost_api_url` reuse rationale):
@@ -486,26 +486,40 @@ JWT authorizer, same CORS/access-log stage as the cost API — see
 ```
 GET /traces/by-execution/{executionId}       # ownership-gated
 GET /traces/by-conversation/{conversationId} # ownership-gated (→ project → org)
-GET /traces/{traceId}                        # admin-only
 ```
+
+The third route of the original design, `GET /traces/{traceId}` (a raw trace id,
+admin-only, returning any organisation's trace), was removed in CIT-657 PR 7
+(decision 1bdd694c P6 B). The API no longer has the route, and the handler
+answers 404 to that route key.
 
 ### Authorization matrix
 
-| Route | Non-admin, own org | Non-admin, other org | Admin |
+| Route | Caller, own org | Non-admin, other org | Platform admin, other org |
 |---|---|---|---|
-| `GET /traces/by-execution/{id}` | 200 (org == execution.orgId) | 403 | 200 (any) |
-| `GET /traces/by-conversation/{id}` | 200 (org == project.orgId) | 403 | 200 (any) |
-| `GET /traces/{traceId}` | **403** | **403** | 200 |
+| `GET /traces/by-execution/{id}` | 200 (org == execution.orgId) | 403 | 403 under role-gate mode `strict`; 200 under `shadow` or `permissive`, counted |
+| `GET /traces/by-conversation/{id}` | 200 (org == project.orgId) | 403 | 403 under role-gate mode `strict`; 200 under `shadow` or `permissive`, counted |
 | unknown execution/conversation id | 404 | 404 | 404 |
-| missing `custom:organization` claim | 403 | 403 | (admin still 403 on by-* if no claim; 200 on traceId) |
+| missing `custom:organization` claim | 403 | 403 | 403 (an admin with no organisation claim reads no trace) |
+
+Another organisation's trace is tenant content. Since CIT-657 PR 7 a platform
+admin's read of it is confined like a write (decisions 1bdd694c P2 B and
+67cfcecc P7 B): the handler asks `adminContentReadRefusedHttp`
+(`backend/src/utils/platform-admin-confinement.ts`), which reads the role-gate
+mode (`/citadel/authz/role-gate/<ENV>`). `strict` answers 403 before any X-Ray
+or Logs Insights call; `shadow` and `permissive` allow the read, emit one
+`PlatformAdminContentReadWouldBlock` metric (namespace `Citadel/Authz`,
+dimension `Site`) and audit it as `Access=content-read`; an unreadable mode
+reads as `strict`. `TraceQueryHandler` has `ROLE_GATE_PARAMETER`, `ENVIRONMENT`
+and `ssm:GetParameter` on that one parameter for this.
 
 An `executionId` or `conversationId` resolves to an owning org in our own
 DynamoDB (executions row carries `orgId` directly; conversations resolve via
 `projectId` → the projects table) and that org is checked **before any X-Ray
 call is issued** — mirroring the cost API's `resolveScopedOrg` /
 `isAdminFromHttpEvent` discipline. A raw trace id has no such org entry key,
-so `/traces/{traceId}` is admin-only, matching the governance
-counterfactual/decision-trace precedent for account-wide reads.
+so a route keyed by one could not be checked before the X-Ray call; it was
+removed instead of kept admin-only.
 
 ### Query window
 
@@ -516,8 +530,7 @@ window may not be wider than 24 hours; any other value answers `400` before a
 backend call is made. The check runs after the ownership gate, so a request for
 another organisation's execution still answers `403`. The cap bounds the data
 the `spans` backend scans in the shared `aws/spans` log group per request.
-`GET /traces/{traceId}` ignores `from` and `to` and always uses the 6 hour
-default. The constant is `MAX_WINDOW_MS` in `backend/src/lambda/trace-query-handler.ts`.
+The constant is `MAX_WINDOW_MS` in `backend/src/lambda/trace-query-handler.ts`.
 
 ### RESIDUAL-RISK STATEMENT
 
@@ -558,12 +571,13 @@ content. Concretely:
   / `spans-waterfall.ts`) **allowlists** fields onto the response (id, name,
   times, http.status, error/fault/throttle, namespace, our annotation keys) and
   **drops raw `metadata`/`sql`/`aws.*` bags** by default so an accidental
-  payload in metadata is not surfaced; (3) admin-only raw trace-id keeps the
-  unscoped lookup behind the highest gate.
+  payload in metadata is not surfaced; (3) there is no raw trace-id lookup
+  (removed in CIT-657 PR 7), so no query is unscoped.
 
 Security posture summary (one line for docs/PR): *Entry-key ownership check
-(execution/conversation → org) for all users; account-wide raw trace-id
-admin-only; X-Ray IAM is unavoidably `Resource:*` (nag-suppressed with
+(execution/conversation → org) for all users, a platform admin included
+(confined to its own organisation under the role-gate mode `strict`); no raw
+trace-id route; X-Ray IAM is unavoidably `Resource:*` (nag-suppressed with
 justification), and the `spans` backend's `logs:GetQueryResults`/`StopQuery`
 carry the same unavoidable `Resource:*` posture (its `logs:StartQuery` IS
 scoped to the `aws/spans` log-group ARN); trace/span bodies are infra-level
@@ -608,9 +622,8 @@ residual-risk statement above before merging.
 `frontend/src/services/traceService.ts` calls these routes (Bearer idToken,
 reuses `aws_cost_api_url` — see `docs/OBSERVABILITY.md`). The viewer page
 (`frontend/src/pages/Observability.tsx`) is reached via "View trace" deep
-links from an execution detail sheet or a project conversation, or — for
-admins only — a raw trace-id lookup input, consistent with the
-admin-only gate on `/traces/{traceId}` above.
+links from an execution detail sheet or a project conversation. It has no
+raw trace-id input; a 403 renders the "Not authorized" state.
 
 
 ## Durable execution resume & the exactly-once limit (decision O7)

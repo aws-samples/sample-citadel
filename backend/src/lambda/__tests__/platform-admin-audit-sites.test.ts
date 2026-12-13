@@ -333,12 +333,14 @@ describe("subscription connect: chatter-subscription-authorizer", () => {
   const ask = (who: object, orgId: string) =>
     call(chatterAuthorizer, appsync("onChatter", { orgId }, who));
 
-  test("an org-a admin subscribing to org-b emits one read metric", async () => {
+  // Tenant content: the audit records a content-read (CIT-657 PR 7). The
+  // role-gate mode is shadow here, so the subscribe passes.
+  test("an org-a admin subscribing to org-b emits one content-read metric", async () => {
     await expect(ask(adminA, "org-b")).resolves.toBeNull();
     expect(metrics()).toEqual([
       expect.objectContaining({
         Site: "chatter-subscription-authorizer#handler",
-        Access: "read",
+        Access: "content-read",
       }),
     ]);
   });

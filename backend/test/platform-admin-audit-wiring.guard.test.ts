@@ -24,7 +24,7 @@ interface FixtureRow {
   readonly file: string;
   readonly function: string;
   readonly group: string;
-  readonly access: "read" | "write" | "read+write";
+  readonly access: "read" | "content-read" | "write" | "read+write";
   readonly planSite?: number;
 }
 
@@ -72,7 +72,7 @@ interface AuditCall {
   readonly enclosing: string;
   readonly callee: string;
   readonly site: string | undefined;
-  readonly access: "read" | "write" | undefined;
+  readonly access: "read" | "content-read" | "write" | undefined;
   readonly accessIsLiteral: boolean;
 }
 
@@ -118,7 +118,7 @@ export function findAuditCalls(fileName: string, text: string): AuditCall[] {
         access:
           fixed ??
           (accessArg && ts.isStringLiteralLike(accessArg)
-            ? (accessArg.text as "read" | "write")
+            ? (accessArg.text as "read" | "content-read" | "write")
             : undefined),
         accessIsLiteral:
           fixed !== undefined ||

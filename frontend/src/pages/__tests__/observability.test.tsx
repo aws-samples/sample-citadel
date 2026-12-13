@@ -1,8 +1,8 @@
 /**
- * Observability page tests — route renders from deep-link params, and the
- * admin-only raw-trace-id input is hidden for non-admin users (design §1:
- * /traces/{traceId} has no org entry key, so it must never be exposed to
- * non-admins even as a UI affordance).
+ * Observability page tests — route renders from deep-link params. The raw
+ * trace id input and route were removed in CIT-657 PR 7 (a raw trace id has no
+ * org entry key): no input is rendered for anyone, and a `traceId` deep link
+ * fetches nothing.
  */
 import '@testing-library/jest-dom';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
@@ -19,7 +19,6 @@ jest.mock('../../services/traceService', () => ({
     isAvailable: jest.fn(),
     getByExecution: jest.fn(),
     getByConversation: jest.fn(),
-    getByTraceId: jest.fn(),
   },
 }));
 
@@ -106,7 +105,8 @@ describe('Observability page', () => {
     await waitFor(() => expect(traceService.getByConversation).toHaveBeenCalledWith('proj-1'));
   });
 
-  it('hides the admin-only raw-trace-id input for a non-admin user', async () => {
+  it('renders no raw-trace-id input, for an admin either (the route was removed)', async () => {
+    (useOrganization as jest.Mock).mockReturnValue({ isAdmin: true });
     (traceService.getByExecution as jest.Mock).mockResolvedValue({
       available: true,
       data: { query: { kind: 'execution', id: 'exec-1' }, status: 'ready', traces: [] },
@@ -118,17 +118,14 @@ describe('Observability page', () => {
     expect(screen.queryByLabelText(/raw trace id/i)).not.toBeInTheDocument();
   });
 
-  it('shows the admin-only raw-trace-id input for an admin user', async () => {
+  it('a traceId deep link is not a trace kind: nothing is fetched', async () => {
     (useOrganization as jest.Mock).mockReturnValue({ isAdmin: true });
-    (traceService.getByExecution as jest.Mock).mockResolvedValue({
-      available: true,
-      data: { query: { kind: 'execution', id: 'exec-1' }, status: 'ready', traces: [] },
-    });
 
-    renderAt('/observability/trace/execution/exec-1');
+    renderAt('/observability/trace/traceId/1-abc-def');
 
-    await waitFor(() => expect(traceService.getByExecution).toHaveBeenCalled());
-    expect(screen.getByLabelText(/raw trace id/i)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByLabelText(/raw trace id/i)).not.toBeInTheDocument());
+    expect(traceService.getByExecution).not.toHaveBeenCalled();
+    expect(traceService.getByConversation).not.toHaveBeenCalled();
   });
 
   it('renders the unauthorized state on a 403', async () => {

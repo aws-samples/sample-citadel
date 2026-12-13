@@ -8,7 +8,8 @@
  *
  *   GET /traces/by-execution/{executionId}       (ownership-gated)
  *   GET /traces/by-conversation/{conversationId} (ownership-gated)
- *   GET /traces/{traceId}                        (admin-only)
+ *
+ * (The raw trace id route `GET /traces/{traceId}` was removed in CIT-657 PR 7.)
  *
  * Like `costService`, this is a raw HTTP API behind a Cognito JWT authorizer
  * — the Bearer idToken must be attached explicitly on every call via
@@ -20,9 +21,9 @@
  * `costService`'s unconfigured behavior exactly.
  *
  * Honest 403 handling: a 403 response is NOT thrown as a generic error.
- * The backend's ownership gate (design §1) legitimately denies non-admins
- * on other orgs' executions/conversations, and always denies non-admins on
- * the raw trace-id route. The UI needs to render an explicit "unauthorized"
+ * The backend's ownership gate (design §1) legitimately denies callers on
+ * other orgs' executions/conversations (a platform admin included, under the
+ * role-gate mode `strict`, CIT-657 PR 7). The UI needs to render an explicit "unauthorized"
  * state rather than a generic error banner, so a 403 is surfaced as
  * `{ available: true, unauthorized: true, reason }`. All other non-2xx
  * responses (400/404/500) still throw, same as `costService`.
@@ -33,7 +34,7 @@ import serverService from './server';
 
 // ---- Types (mirror backend/src/lambda/trace-query-handler.ts response shapes, design §2) ----
 
-export type TraceQueryKind = 'execution' | 'conversation' | 'traceId';
+export type TraceQueryKind = 'execution' | 'conversation';
 export type TraceWaterfallStatus = 'ready' | 'indexing' | 'empty';
 export type TraceSpanStatus = 'ok' | 'error' | 'fault' | 'throttle';
 
@@ -221,7 +222,7 @@ async function guarded<T>(fn: () => Promise<T>): Promise<TraceResult<T>> {
 export const traceService = {
   isAvailable: isTraceServiceAvailable,
 
-  /** Ownership-gated: 200 when the caller's org owns the execution (or caller is admin), 403 otherwise. */
+  /** Ownership-gated: 200 when the caller's org owns the execution, 403 otherwise (a platform admin too, for another organisation's, under strict). */
   async getByExecution(
     executionId: string,
     from?: string,
@@ -234,7 +235,7 @@ export const traceService = {
     );
   },
 
-  /** Ownership-gated (conversation → project → org): 200 when the caller's org owns the conversation (or caller is admin), 403 otherwise. */
+  /** Ownership-gated (conversation → project → org): 200 when the caller's org owns the conversation, 403 otherwise (a platform admin too, for another organisation's, under strict). */
   async getByConversation(
     conversationId: string,
     from?: string,
@@ -247,18 +248,6 @@ export const traceService = {
     );
   },
 
-  /** Admin-only (no org entry key exists for a raw trace id): always 403 for non-admins. */
-  async getByTraceId(
-    traceId: string,
-    from?: string,
-    to?: string,
-  ): Promise<TraceResult<TraceWaterfallResponse>> {
-    return guarded(() =>
-      request<TraceWaterfallResponse>(
-        `/traces/${encodeURIComponent(traceId)}${buildQueryString({ from, to })}`,
-      ),
-    );
-  },
 };
 
 export default traceService;
