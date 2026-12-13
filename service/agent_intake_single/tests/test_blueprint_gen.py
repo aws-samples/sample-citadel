@@ -227,6 +227,74 @@ def test_steps_payload_uses_the_same_human_labels(snake_deps, marker_store):
     ]
 
 
+# --- node names carry no markdown emphasis (CIT-802) --------------------------
+#
+# Design documents write a table cell or a heading in bold. The label map used
+# to take that text verbatim, so a published blueprint had nodes named
+# '**Arbiter Agent**'. The label is the text without its emphasis markers.
+
+BOLD_TD2 = (
+    "## Agent Definitions\n"
+    "### **Invoice Intake Classifier Agent**\nClassifies incoming invoices.\n"
+)
+BOLD_PLAN = (
+    "| Agent | Action | Status |\n"
+    "|---|---|---|\n"
+    "| **Invoice Intake Classifier Agent** | Build | Built |\n"
+    "| **Payment Matching Agent** | Build | Built |\n"
+    "| `Unused Code Name` | Build | Built |\n"
+)
+
+
+@pytest.mark.parametrize(
+    "candidate, expected",
+    [
+        ("**Arbiter Agent**", "Arbiter Agent"),
+        ("__Arbiter Agent__", "Arbiter Agent"),
+        ("*Arbiter Agent*", "Arbiter Agent"),
+        ("`Arbiter Agent`", "Arbiter Agent"),
+        ("***Arbiter Agent***", "Arbiter Agent"),
+        ("**Arbiter** Agent", "Arbiter Agent"),
+        ("Arbiter Agent", "Arbiter Agent"),
+        ("snake_case_name", "snake_case_name"),
+        ("2 * 3 Agent", "2 * 3 Agent"),
+    ],
+)
+def test_strip_markdown_emphasis(candidate, expected):
+    assert postfab._strip_markdown_emphasis(candidate) == expected
+
+
+def test_design_label_map_stores_labels_without_emphasis():
+    labels = postfab._design_label_map(BOLD_TD2, BOLD_PLAN)
+
+    assert labels["invoice_intake_classifier_agent"] == "Invoice Intake Classifier Agent"
+    assert labels["payment_matching_agent"] == "Payment Matching Agent"
+    assert labels["unused_code_name"] == "Unused Code Name"
+    assert all("*" not in v and "`" not in v for v in labels.values())
+
+
+def test_bold_design_labels_give_node_names_without_asterisks(snake_deps, marker_store, monkeypatch):
+    monkeypatch.setattr(postfab, "s3_get",
+                        lambda key: BOLD_TD2 if "td_2" in key else BOLD_PLAN)
+
+    postfab.generate_process_blueprint()
+
+    definition = _captured_definition(snake_deps)
+    names_by_id = {n["id"]: n["name"] for n in definition["nodes"]}
+    assert names_by_id["rec-a"] == "Invoice Intake Classifier Agent"
+    assert names_by_id["rec-b"] == "Payment Matching Agent"
+    assert all("*" not in n["name"] for n in definition["nodes"])
+
+
+def test_bold_design_labels_give_steps_without_asterisks(snake_deps, marker_store, monkeypatch):
+    monkeypatch.setattr(postfab, "s3_get",
+                        lambda key: BOLD_TD2 if "td_2" in key else BOLD_PLAN)
+
+    result = json.loads(postfab.generate_process_blueprint())
+
+    assert all("*" not in step for step in result["steps"])
+
+
 def test_nodes_never_use_placeholders_or_names(deps, marker_store):
     postfab.generate_process_blueprint()
 

@@ -179,6 +179,17 @@ export function normalizeWorkflowDefinition(
 }
 
 /**
+ * A stored node name without the markdown bold markers an older generator
+ * wrote around it ('**Arbiter Agent**'). Only a leading and a trailing `**`
+ * go; a `**` inside the name stays. An empty result falls back to the
+ * catalog name in the caller's chain.
+ */
+function stripStrayBold(name: string | undefined): string | undefined {
+  if (typeof name !== 'string') return name;
+  return name.replace(/^\s*\*\*/, '').replace(/\*\*\s*$/, '').trim();
+}
+
+/**
  * Deserializes a workflow from JSON to ReactFlow nodes and edges
  * 
  * @param workflowJson - JSON string or WorkflowDefinition object
@@ -287,7 +298,7 @@ export async function deserializeWorkflow(
           // human-readable step name, while catalog configs for fabricated
           // agents hold snake_case fabricator ids (and a catalog miss would
           // otherwise surface the raw registry recordId).
-          label: nodeDef.name || (agentConfig as any).name || agentConfig.config?.name || nodeDef.agentId,
+          label: stripStrayBold(nodeDef.name) || (agentConfig as any).name || agentConfig.config?.name || nodeDef.agentId,
           icon: agentConfig.config?.icon,
           configuration: nodeDef.configuration,
           inputCount: 1,

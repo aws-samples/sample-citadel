@@ -1246,6 +1246,30 @@ def _agent_label_key(name: str) -> str:
     return _AGENT_KEY_NORMALIZER.sub("_", name.lower()).strip("_")
 
 
+_EMPHASIS_BOLD = re.compile(r"\*\*(.+?)\*\*")
+_EMPHASIS_WRAPPERS = ("__", "*", "`")
+
+
+def _strip_markdown_emphasis(text: str) -> str:
+    """The text without markdown emphasis markers.
+
+    A design document writes a heading or a table cell in bold ('**Arbiter
+    Agent**'); the marker is formatting, not part of the name. Removes bold
+    pairs ('**x**', also inside the text), then a marker pair that wraps the
+    whole text ('__x__', '*x*', '`x`'). A lone '*' or an underscore inside a
+    word is not emphasis and stays.
+    """
+    out = _EMPHASIS_BOLD.sub(r"\1", text.strip())
+    previous = None
+    while previous != out:
+        previous = out
+        for marker in _EMPHASIS_WRAPPERS:
+            size = len(marker)
+            if len(out) > 2 * size and out.startswith(marker) and out.endswith(marker):
+                out = out[size:-size].strip()
+    return out
+
+
 def _design_label_map(*documents: str) -> dict[str, str]:
     """Candidate human labels from the design docs, keyed by normalized name.
 
@@ -1266,6 +1290,8 @@ def _design_label_map(*documents: str) -> dict[str, str]:
                 first = cells[0] if cells else ""
                 if first and first != "Agent" and not set(first) <= _TABLE_SEPARATOR_CHARS:
                     candidate = first
+            if candidate:
+                candidate = _strip_markdown_emphasis(candidate)
             if candidate:
                 key = _agent_label_key(candidate)
                 if key and key not in labels:

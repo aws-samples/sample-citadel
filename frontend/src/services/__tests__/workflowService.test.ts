@@ -240,6 +240,60 @@ describe('deserializeWorkflow — node label prefers the definition name', () =>
     expect(nodes[0].data.label).toBe('Order Intake');
   });
 
+  describe('stray markdown asterisks in a stored name (CIT-802)', () => {
+    const labelFor = async (name: string) => {
+      const { nodes } = await deserializeWorkflow(
+        JSON.stringify({
+          ...namedNodeDefinition,
+          nodes: [{ ...namedNodeDefinition.nodes[0], name }],
+        }),
+        fabricatedCatalog,
+      );
+      return nodes[0].data.label;
+    };
+
+    it('strips a leading and trailing ** from the label', async () => {
+      expect(await labelFor('**Arbiter Agent**')).toBe('Arbiter Agent');
+    });
+
+    it('keeps a ** inside the name', async () => {
+      expect(await labelFor('Order **Intake** Agent')).toBe('Order **Intake** Agent');
+    });
+
+    it('strips a leading ** that has no trailing one', async () => {
+      expect(await labelFor('**Order Intake')).toBe('Order Intake');
+    });
+
+    it('falls back to the catalog chain when the name is only asterisks', async () => {
+      expect(await labelFor('****')).toBe('ap_order_intake_agent_v1');
+    });
+
+    it('leaves a plain name as it is', async () => {
+      expect(await labelFor('Order Intake')).toBe('Order Intake');
+    });
+
+    it('strips the asterisks when the agent is missing from the catalog (placeholder node)', async () => {
+      const { nodes } = await deserializeWorkflow(
+        JSON.stringify({
+          nodes: [
+            {
+              id: 'gone',
+              agentId: 'gone',
+              name: '**Arbiter Agent**',
+              position: { x: 0, y: 0 },
+              configuration: {},
+            },
+          ],
+          edges: [],
+        }),
+        new Map(),
+        undefined,
+        { lenient: true },
+      );
+      expect(nodes[0].data.label).toBe('Arbiter Agent');
+    });
+  });
+
   it('falls back to the catalog chain when the definition has no name', async () => {
     const { nodes: legacy } = await deserializeWorkflow(
       JSON.stringify(bareEchoDemoDefinition),

@@ -249,6 +249,28 @@ them):
 - **CREATE_FAILED** — Record creation failed on the Registry side.
 - **UPDATE_FAILED** — A content update failed on the Registry side.
 
+### The `state` that agent reads return (CIT-802)
+
+`AgentConfig.state` is the GraphQL enum `AgentState` (`active`, `inactive`,
+`maintenance`) and is non-null, so a stored value outside the enum would make
+AppSync answer `null` for that list element. `agent-config-resolver` therefore
+maps the state of every element that `listAgentConfigs`, `getAgentConfig` and
+`searchAgentConfigs` return, whichever source it came from (the agents-table
+projection, the Registry, or a legacy row):
+
+- an enum value is kept;
+- an absent state stays `active`, as before;
+- `pending`, which `registry-sync` stores for a `PENDING_APPROVAL` record, is
+  served as `active`, the state the Registry path gives that status;
+- any other value is served as `inactive` (not runnable). The resolver logs
+  `agent_state_unmapped` and counts it in the `AgentStateUnmapped` metric
+  (namespace `Citadel/Resolvers`, dimension `Environment`).
+
+A blank `orgId` is served as an empty string and a missing `config` as `{}`,
+for the same reason. The frontend agent service also skips a `null` list
+element, logs the count, and the Agent Catalog and the canvas palette show a
+notice with that count.
+
 ### Deactivate vs Archive (decision 3d5843e9, supersedes a3fb5542)
 
 **Deactivation of registry-backed records is not supported**. The Registry
