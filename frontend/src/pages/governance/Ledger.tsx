@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Copy, Link2, FileText, Layers, Trash2, Workflow } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { PageContainer } from '../../components/PageContainer';
 import { GovernanceBreadcrumbs } from '../../components/governance/GovernanceBreadcrumbs';
 import { Button } from '../../components/ui/button';
@@ -49,6 +49,52 @@ type DecisionFilter = 'all' | 'permit' | 'deny' | 'escalate' | 'halt';
 type RangeFilter = '24h' | '7d' | '30d' | 'custom';
 
 const PAGE_SIZE = 50;
+
+/**
+ * The Ledger opens with the same window as the Mismatch heatmap (7 days), so
+ * a finding the heatmap counts is on the Ledger the same day it appears.
+ */
+const DEFAULT_RANGE: RangeFilter = '7d';
+
+const DECISION_FILTERS: readonly DecisionFilter[] = [
+  'all',
+  'permit',
+  'deny',
+  'escalate',
+  'halt',
+];
+
+interface OpeningWindow {
+  sinceTs: number;
+  untilTs: number | null;
+  decision: DecisionFilter;
+}
+
+/**
+ * Read the window of the heatmap cell that was clicked from the query string
+ * (`?sinceTs=&untilTs=&decision=`, written by the Mismatch heatmap). Returns
+ * null, so the page opens with its default window, when `sinceTs` is missing
+ * or not a positive integer, or `untilTs` is present but not an integer after
+ * it. An unknown `decision` is read as `all`.
+ */
+function parseOpeningWindow(params: URLSearchParams): OpeningWindow | null {
+  const intParam = (name: string): number | null => {
+    const raw = params.get(name);
+    return raw !== null && /^\d+$/.test(raw) ? Number(raw) : null;
+  };
+  const sinceTs = intParam('sinceTs');
+  if (sinceTs === null || sinceTs <= 0) return null;
+  const untilTs = intParam('untilTs');
+  if (params.has('untilTs') && (untilTs === null || untilTs <= sinceTs)) {
+    return null;
+  }
+  const decisionRaw = params.get('decision') as DecisionFilter | null;
+  const decision =
+    decisionRaw !== null && DECISION_FILTERS.includes(decisionRaw)
+      ? decisionRaw
+      : 'all';
+  return { sinceTs, untilTs, decision };
+}
 
 /**
  * Convert a `<input type="datetime-local">` value (e.g. "2026-05-18T09:30")
@@ -249,12 +295,29 @@ function FindingDetailSheet({ finding, open, onOpenChange }: FindingDetailSheetP
 }
 
 export function GovernanceLedger() {
-  const [decision, setDecision] = useState<DecisionFilter>('all');
+  // The window of the heatmap cell that was clicked, read once when the page
+  // opens. Without one the page opens with the heatmap's own window.
+  const [searchParams] = useSearchParams();
+  const [openingWindow] = useState<OpeningWindow | null>(() =>
+    parseOpeningWindow(searchParams)
+  );
+
+  const [decision, setDecision] = useState<DecisionFilter>(
+    openingWindow?.decision ?? 'all'
+  );
   const [workflowId, setWorkflowId] = useState<string>('');
   const [workflowIdInput, setWorkflowIdInput] = useState<string>('');
-  const [range, setRange] = useState<RangeFilter>('24h');
-  const [customFrom, setCustomFrom] = useState<string>('');
-  const [customTo, setCustomTo] = useState<string>('');
+  const [range, setRange] = useState<RangeFilter>(
+    openingWindow ? 'custom' : DEFAULT_RANGE
+  );
+  const [customFrom, setCustomFrom] = useState<string>(
+    openingWindow ? dateToLocalDatetime(new Date(openingWindow.sinceTs * 1000)) : ''
+  );
+  const [customTo, setCustomTo] = useState<string>(
+    openingWindow?.untilTs
+      ? dateToLocalDatetime(new Date(openingWindow.untilTs * 1000))
+      : ''
+  );
 
   const [items, setItems] = useState<GovernanceFinding[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
