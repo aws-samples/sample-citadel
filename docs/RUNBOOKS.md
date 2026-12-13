@@ -1102,7 +1102,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 ## citadel-platform-admin-cross-org-write
 
-**Symptom.** The sum of `Citadel/Authz PlatformAdminCrossOrgAccess` with dimension `Access` = `write` was 1 or more in a 5 minute period. A platform admin (Cognito group `admin`) changed, or started a change to, a row or project of an organisation other than its own. The platform admin tier may do this today (ADR 0003, group (c); `docs/RISK_REGISTER.md` RR-08), and the alarm is the audit signal that makes each use visible. Reads use the same metric with `Access` = `read` and do not alarm. Missing data does not breach: a platform where no admin writes across organisations emits nothing.
+**Symptom.** The sum of `Citadel/Authz PlatformAdminCrossOrgAccess` with dimension `Access` = `write` was 1 or more in a 5 minute period. A platform admin (Cognito group `admin`) changed, or started a change to, a row or project of an organisation other than its own. Since CIT-657 PRs 4 to 6 the role-gate mode `strict` refuses such a write before it happens and emits no `PlatformAdminCrossOrgAccess` metric for it, so under `strict` this alarm firing means a write path the confinement does not cover: open a finding with the `site`. Under `shadow` or `permissive` the write goes through, `PlatformAdminWriteWouldBlock` counts it too, and this alarm is the audit signal that makes each use visible (ADR 0003, group (c); `docs/RISK_REGISTER.md` RR-08). Reads use the same metric with `Access` = `read` and do not alarm. Missing data does not breach: a platform where no admin writes across organisations emits nothing.
 
 **First checks.**
 
@@ -1375,7 +1375,7 @@ The dry run reads the table, the flat objects and the registry records and write
 | Count          | Meaning                                                                                                                                                                             |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `scanned`      | Rows of the organisation read.                                                                                                                                                      |
-| `excluded`     | Rows left out: seeded rows, pointer rows and their targets, rows that already carry both a key and a digest.                                                                              |
+| `excluded`     | Rows left out: seeded rows, pointer rows and their targets, rows that already carry both a key and a digest.                                                                        |
 | `candidates`   | Unbound canonical rows.                                                                                                                                                             |
 | `wouldBind`    | Records `--apply` would bind (dry run).                                                                                                                                             |
 | `bound`        | Records bound (`--apply`).                                                                                                                                                          |

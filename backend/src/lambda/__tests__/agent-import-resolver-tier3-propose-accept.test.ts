@@ -164,6 +164,13 @@ jest.mock("@aws-sdk/client-sqs", () => ({
     .mockImplementation((input: unknown) => ({ input })),
 }));
 
+// The platform-admin write confinement (CIT-657 PR 6) has its own suite
+// (agent-import-resolver-admin-write-confinement.test.ts); these tests use an
+// auth-event fake that does not carry the claim readers it needs.
+jest.mock("../../utils/platform-admin-confinement", () => ({
+  adminWriteRefused: jest.fn().mockResolvedValue(false),
+}));
+
 import {
   proposeAgentManifestTier3,
   acceptProposedManifestTier3,

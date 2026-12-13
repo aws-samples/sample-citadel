@@ -95,6 +95,7 @@ import {
   requireCallerOrg,
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { publishAppStatusEvent as publishAppStatusSubscription } from "../utils/appsync-publish";
 import {
   RegistryService,
@@ -2290,7 +2291,13 @@ async function assertPublishStateOwnerOnly(
   event: unknown,
 ): Promise<void> {
   if (input.status === undefined) return;
-  if (await callerMeetsManifestRole(record, event, "owner")) return;
+  if (
+    await callerMeetsManifestRole(record, event, "owner", {
+      platformDecision: isPlatformDecisionOnly(input),
+    })
+  ) {
+    return;
+  }
 
   const ownerDenied = new Error(
     `Access denied: requires owner role for app ${input.appId} to change its publish state`,
@@ -2319,6 +2326,25 @@ async function assertPublishStateOwnerOnly(
   }
 }
 
+/**
+ * A status-only approve or reject is the platform's decision, not an edit by
+ * an editor of the organisation (the preflight of updateApp admits it for an
+ * admin only), so it is not confined to the admin's own organisation (CIT-657
+ * PR 6; approvals stay platform-wide, ADR 0003 group (b)). Any content field
+ * in the same request keeps the confinement.
+ */
+function isPlatformDecisionOnly(input: UpdateAppInput): boolean {
+  return (
+    input.status !== undefined &&
+    DECISION_STATUSES.has(input.status) &&
+    input.orgId === undefined &&
+    input.name === undefined &&
+    input.description === undefined &&
+    input.routingConfig === undefined &&
+    input.sourceProjectId === undefined
+  );
+}
+
 async function updateApp(
   input: UpdateAppInput,
   userId: string,
@@ -2334,7 +2360,9 @@ async function updateApp(
   // map, not the ACCESS# DDB rows). Content edits, status transitions, and
   // decisions below all flow through this single write path, so gating here
   // covers the entire function.
-  await assertManifestAccess(input.appId, existing, event, "editor");
+  await assertManifestAccess(input.appId, existing, event, "editor", {
+    platformDecision: isPlatformDecisionOnly(input),
+  });
 
   // Every check between the read and the write lives here so the write path
   // can re-run it against the record read under the app's write lock (see
@@ -3852,6 +3880,15 @@ async function setAppAuthConfig(
 }
 
 /**
+ * `platformDecision`: the request is a status-only approve or reject, which
+ * the platform admin decides for every organisation (ADR 0003 group (b)), so
+ * the admin's own-organisation confinement does not apply to it.
+ */
+interface ManifestAccessOptions {
+  platformDecision?: boolean;
+}
+
+/**
  * Shared manifest-access gate (finding 8b0e32a7 / CRE item 4, generalized
  * for finding 8f8fd119). Originally `assertManifestOwnerAccess` — hardcoded
  * to 'owner' for grantAppAccess/revokeAppAccess. Parameterised on
@@ -3884,7 +3921,9 @@ async function setAppAuthConfig(
  * Fails closed: any missing identity, missing app, or Cognito lookup
  * failure (via extractOrgFromEvent) results in a thrown "Access denied"
  * BEFORE any manifest read is used to authorize a write. Admin group
- * bypasses. Same-org membership alone is NOT sufficient — the caller must
+ * bypasses the role check; its write on another organisation's app is
+ * confined to the admin's own organisation (CIT-657 PR 6, staged by the
+ * role-gate mode), except a status-only approve or reject. Same-org membership alone is NOT sufficient — the caller must
  * hold `requiredRole` (or higher) in the manifest's `access` map, or (for
  * apps created before the owner-gate fix, whose manifests never had an
  * owner entry populated) be the app's recorded `createdBy` — see the
@@ -3895,8 +3934,9 @@ export async function assertManifestAccess(
   record: RegistryRecord,
   event: unknown,
   requiredRole: "viewer" | "editor" | "owner",
+  options?: ManifestAccessOptions,
 ): Promise<void> {
-  if (!(await callerMeetsManifestRole(record, event, requiredRole))) {
+  if (!(await callerMeetsManifestRole(record, event, requiredRole, options))) {
     throw new Error(
       `Access denied: requires ${requiredRole} role for app ${appId}`,
     );
@@ -3915,9 +3955,23 @@ async function callerMeetsManifestRole(
   record: RegistryRecord,
   event: unknown,
   requiredRole: "viewer" | "editor" | "owner",
+  options?: ManifestAccessOptions,
 ): Promise<boolean> {
   if (isAdminFromEvent(event)) {
-    // A viewer-role check guards a read; editor and owner guard a write.
+    // A viewer-role check guards a read; editor and owner guard a write. A
+    // platform admin's write on another organisation's app is confined to the
+    // admin's own organisation (CIT-657 PR 6), staged by the role-gate mode.
+    if (
+      requiredRole !== "viewer" &&
+      !options?.platformDecision &&
+      (await adminWriteRefused(
+        event,
+        "registry-agent-record-resolver#callerMeetsManifestRole",
+        () => readManifest(record).orgId,
+      ))
+    ) {
+      return false;
+    }
     auditCrossOrg(
       event,
       "registry-agent-record-resolver#callerMeetsManifestRole",

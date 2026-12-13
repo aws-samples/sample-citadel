@@ -12,6 +12,7 @@ import {
 } from "@aws-sdk/client-eventbridge";
 import { getUserId } from "../utils/appsync";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { assertWriteAllowed } from "../utils/write-gate";
 
@@ -208,6 +209,16 @@ async function updateAgentStatus(
     if (!userOrg || projectResult.Item.organization !== userOrg) {
       throw new Error("Access denied");
     }
+  } else if (
+    // A platform admin's write is confined to its own organisation (CIT-657
+    // PR 6), staged by the role-gate mode; refused before the PutItem.
+    await adminWriteRefused(
+      event,
+      "agent-resolver#updateAgentStatus",
+      projectResult.Item.organization,
+    )
+  ) {
+    throw new Error("Access denied");
   }
   auditCrossOrg(
     event,

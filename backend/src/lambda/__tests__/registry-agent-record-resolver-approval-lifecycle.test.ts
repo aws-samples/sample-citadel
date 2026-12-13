@@ -98,7 +98,12 @@ function makeEvent(
     identity: admin
       ? {
           sub: "admin-1",
-          claims: { sub: "admin-1", "custom:role": "admin" },
+          claims: {
+            sub: "admin-1",
+            "custom:role": "admin",
+            // The app's organisation: an admin writes its own organisation (CIT-657 PR 6).
+            "custom:organization": "org-1",
+          },
           "custom:role": "admin",
           "cognito:groups": ["admin"],
         }
@@ -216,6 +221,68 @@ describe("registry-agent-record-resolver — approval lifecycle gate", () => {
       )) as Record<string, unknown>;
 
       expect(result.status).toBe(next);
+    });
+  });
+
+  // CIT-657 PR 6: an admin's write on another organisation's app is confined
+  // (role-gate mode strict when unset), but approve and reject stay
+  // platform-wide: they are the platform's decision (ADR 0003, group (b)).
+  describe("platform-wide approvals under the admin write confinement", () => {
+    const otherOrgAdmin = (input: Record<string, unknown>) => {
+      const event = makeEvent("updateApp", { input }, true) as unknown as {
+        identity: { claims: Record<string, unknown> };
+      };
+      event.identity.claims["custom:organization"] = "org-2";
+      return event as unknown as HandlerEvent;
+    };
+
+    it("an admin of org-2 approves a PENDING_APPROVAL app of org-1", async () => {
+      seedApp("PENDING_APPROVAL", 1);
+      const result = (await invokeHandler(
+        otherOrgAdmin({ appId: "app-1", status: "APPROVED", version: 1 }),
+      )) as Record<string, unknown>;
+      expect(result.status).toBe("APPROVED");
+    });
+
+    it("an admin of org-2 rejects a PENDING_APPROVAL app of org-1", async () => {
+      seedApp("PENDING_APPROVAL", 1);
+      const result = (await invokeHandler(
+        otherOrgAdmin({
+          appId: "app-1",
+          status: "REJECTED",
+          statusReason: "does not meet policy",
+          version: 1,
+        }),
+      )) as Record<string, unknown>;
+      expect(result.status).toBe("REJECTED");
+    });
+
+    it("an admin of org-2 cannot rename an app of org-1 in the same request as a decision", async () => {
+      seedApp("PENDING_APPROVAL", 1);
+      await expect(
+        invokeHandler(
+          otherOrgAdmin({
+            appId: "app-1",
+            status: "APPROVED",
+            name: "Renamed",
+            version: 1,
+          }),
+        ),
+      ).rejects.toThrow("Access denied: requires editor role for app app-1");
+      const persisted = await getMockRegistryService().getResource(
+        "agent",
+        "app-1",
+      );
+      expect(persisted?.status).toBe("PENDING_APPROVAL");
+    });
+
+    it("an admin of org-2 cannot edit an app of org-1", async () => {
+      seedApp("DRAFT", 1);
+      await expect(
+        invokeHandler(
+          otherOrgAdmin({ appId: "app-1", name: "Renamed", version: 1 }),
+        ),
+      ).rejects.toThrow("Access denied: requires editor role for app app-1");
     });
   });
 

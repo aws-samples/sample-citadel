@@ -54,6 +54,10 @@ import { readLiveMembershipRole, type LiveRoleLookup } from "./live-authz-read";
 import { getLiveMembershipMode } from "./live-membership-mode";
 import { selectMembershipRole } from "./membership-role";
 import { auditCrossOrg } from "./platform-admin-audit";
+import {
+  adminWriteRefused,
+  UNREADABLE_TARGET_ORG,
+} from "./platform-admin-confinement";
 import { assertProjectAccess } from "./project-access";
 import { getRoleGateMode, ROLE_GATE_METRIC_NAMESPACE } from "./role-gate-mode";
 import { callerMeetsAppRole, readAppManifest } from "./app-manifest-access";
@@ -162,23 +166,30 @@ async function evaluateProject(
 }
 
 /**
- * Platform-admin audit for an app the admin writes to (CIT-657). The admin
- * branch skips the app's ACL, so the app's organisation is not known there:
- * read the record for the audit only. Never changes the decision, never throws.
+ * A platform admin's write to an app skips the app's ACL, so the app's
+ * organisation is not known there. Read the record, refuse a write on another
+ * organisation's app (CIT-657 PR 6: confined to the admin's own organisation,
+ * staged by the role-gate mode) and audit the use. Returns true when the write
+ * must be refused. A record that cannot be read has no known organisation, so
+ * strict refuses it; a missing record has nothing to confine. Never throws.
  */
-async function auditAdminAppWrite(
+async function confineAdminAppWrite(
   event: unknown,
   site: string,
   appId: string,
-): Promise<void> {
+): Promise<boolean> {
+  let orgId: unknown;
   try {
     const record = await getRegistryService().getResource("agent", appId);
-    auditCrossOrg(event, site, "write", () =>
-      record ? readAppManifest(record).orgId : undefined,
-    );
+    orgId = record ? readAppManifest(record).orgId : undefined;
   } catch (err) {
-    console.error("write-gate: admin audit app lookup failed", { appId, err });
+    console.error("write-gate: admin app lookup failed", { appId, err });
+    orgId = UNREADABLE_TARGET_ORG;
   }
+  if (await adminWriteRefused(event, site, orgId)) return true;
+  if (orgId !== UNREADABLE_TARGET_ORG)
+    auditCrossOrg(event, site, "write", orgId);
+  return false;
 }
 
 async function evaluateWorkflow(
@@ -192,8 +203,18 @@ async function evaluateWorkflow(
     return checkPermission(event, permission, `${row.action} a workflow`);
   }
   if (isAdminFromEvent(event)) {
-    await auditAdminAppWrite(event, "write-gate#evaluateWorkflow", row.appId);
-    return null;
+    return (await confineAdminAppWrite(
+      event,
+      "write-gate#evaluateWorkflow",
+      row.appId,
+    ))
+      ? {
+          reason: "platform_admin_other_organisation",
+          error: new Error(
+            `Access denied: app ${row.appId} belongs to another organization`,
+          ),
+        }
+      : null;
   }
 
   const appId = row.appId;
@@ -234,7 +255,11 @@ export async function assertAppOwner(
   event: unknown,
 ): Promise<void> {
   if (isAdminFromEvent(event)) {
-    await auditAdminAppWrite(event, "write-gate#assertAppOwner", appId);
+    if (await confineAdminAppWrite(event, "write-gate#assertAppOwner", appId)) {
+      throw new Error(
+        `Access denied: app ${appId} belongs to another organization`,
+      );
+    }
     return;
   }
   const denied = new Error(

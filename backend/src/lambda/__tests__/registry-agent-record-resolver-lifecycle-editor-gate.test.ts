@@ -465,7 +465,7 @@ describe("registry-agent-record-resolver — lifecycle editor gate: legitimate p
         makeEvent(
           "updateApp",
           { input: { appId: APP_ID, version: 1, name: "Admin Renamed" } },
-          { userId: "admin-1", orgId: "unrelated-org", groups: ["admin"] },
+          { userId: "admin-1", orgId: APP_ORG, groups: ["admin"] },
         ),
       ),
     ).resolves.toBeDefined();

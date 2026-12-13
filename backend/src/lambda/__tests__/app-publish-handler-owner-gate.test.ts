@@ -405,7 +405,9 @@ describe("app-publish-handler — owner gate (finding 13a58234)", () => {
       seedApp({ status: "ACTIVE", access: {}, createdBy: null });
       const event = makeEvent("publishApp", {
         userId: ATTACKER_ID,
-        orgId: OTHER_ORG,
+        // An admin writes its own organisation (CIT-657 PR 6); another
+        // organisation's app is covered by the admin write confinement suite.
+        orgId: APP_ORG,
         groups: ["admin"],
       });
 
@@ -556,7 +558,9 @@ describe("app-publish-handler — owner gate (finding 13a58234)", () => {
       seedApp({ status: "PUBLISHED", access: {}, createdBy: null });
       const event = makeEvent("unpublishApp", {
         userId: ATTACKER_ID,
-        orgId: OTHER_ORG,
+        // An admin writes its own organisation (CIT-657 PR 6); another
+        // organisation's app is covered by the admin write confinement suite.
+        orgId: APP_ORG,
         groups: ["admin"],
       });
 

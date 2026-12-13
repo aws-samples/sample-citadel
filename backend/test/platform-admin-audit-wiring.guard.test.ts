@@ -41,7 +41,7 @@ const AUDIT_CALLEES: Record<string, "read" | "write" | undefined> = {
   auditCrossOrg: undefined,
   auditCrossOrgHttp: undefined,
   auditAdminSubscription: "read",
-  auditAdminAppWrite: "write",
+  confineAdminAppWrite: "write",
 };
 
 /** Group (c) sites whose own function cannot audit, and why. */
@@ -204,7 +204,7 @@ describe("CIT-657 every group (c) site audits its use", () => {
         (c) =>
           c.site === undefined &&
           // the two local wrappers pass their `site` parameter through
-          !["auditAdminSubscription", "auditAdminAppWrite"].includes(
+          !["auditAdminSubscription", "confineAdminAppWrite"].includes(
             c.enclosing,
           ),
       )
