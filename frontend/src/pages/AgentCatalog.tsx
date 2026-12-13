@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo } from 'react';
 import { Filter, BarChart3, Palette, Code, FileText, Eye, Briefcase, Download, Save, Bot, Users } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
-import { agentConfigService, AgentConfig } from '../services/agentConfigService';
+import { agentConfigService, AgentConfig, AgentConfigList } from '../services/agentConfigService';
+import { SkippedAgentsNotice } from '../components/SkippedAgentsNotice';
 import { AgentDetails } from '../components/AgentDetails';
 import { CreateAgentWizard } from '../components/CreateAgentWizard';
 import { AgentCard } from '../components/AgentCard';
@@ -42,6 +43,8 @@ export function AgentCatalog() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  // Null list elements the agent service skipped (CIT-802).
+  const [skippedCount, setSkippedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isFabricationTrayOpen, setIsFabricationTrayOpen] = useState(false);
@@ -71,6 +74,7 @@ export function AgentCatalog() {
       console.debug('First agent config:', data[0]?.config);
       console.debug('First agent config type:', typeof data[0]?.config);
       setAgents(data);
+      setSkippedCount((data as AgentConfigList).skippedCount ?? 0);
     } catch (err: any) {
       console.error('Failed to load agents:', err);
       setError(err.message || 'Failed to load agents');
@@ -427,6 +431,8 @@ export function AgentCatalog() {
             <p className="text-destructive">{error}</p>
           </div>
         )}
+
+        <SkippedAgentsNotice count={skippedCount} />
 
         {/* Loading State */}
         {loading ? (

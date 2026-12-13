@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, memo } from 'react';
-import { AgentConfig, agentConfigService } from '../services/agentConfigService';
+import { AgentConfig, AgentConfigList, agentConfigService } from '../services/agentConfigService';
+import { SkippedAgentsNotice } from './SkippedAgentsNotice';
 import { AgentTrayItem } from './AgentTrayItem';
 import { Card } from './ui/card';
 import { Input } from './ui/input';
@@ -16,6 +17,8 @@ type TabType = 'active' | 'inactive';
 
 export const AgentTray = memo(function AgentTray({ onDragStart }: AgentTrayProps) {
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  // Null list elements the agent service skipped (CIT-802).
+  const [skippedCount, setSkippedCount] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -29,6 +32,7 @@ export const AgentTray = memo(function AgentTray({ onDragStart }: AgentTrayProps
       setError(null);
       const fetchedAgents = await agentConfigService.listAgentConfigs();
       setAgents(fetchedAgents);
+      setSkippedCount((fetchedAgents as AgentConfigList).skippedCount ?? 0);
       
       // Show success toast if agents loaded (only on retry, not initial load)
       if (fetchedAgents.length > 0 && error) {
@@ -193,6 +197,8 @@ export const AgentTray = memo(function AgentTray({ onDragStart }: AgentTrayProps
             </span>
           </Button>
         </Card>
+
+        <SkippedAgentsNotice count={skippedCount} className="bg-amber-500/10 border border-amber-500/50 rounded-lg p-2 mb-3 text-xs text-foreground" />
         
         {/* Search Input */}
         <Input

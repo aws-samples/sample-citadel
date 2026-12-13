@@ -396,6 +396,87 @@ function parseConfigOrThrow(
   return parsed as Record<string, unknown>;
 }
 
+/** The values of the GraphQL enum `AgentState` (schema.graphql). */
+const AGENT_STATE_ENUM = ["active", "inactive", "maintenance"] as const;
+type AgentStateEnum = (typeof AGENT_STATE_ENUM)[number];
+
+/**
+ * Maps a stored agent state to a value of the GraphQL enum `AgentState`.
+ *
+ * - an enum value is kept;
+ * - an absent state (undefined, null, "") keeps the long-standing default
+ *   `active` of the legacy rows;
+ * - `pending`, which registry-sync stores for a PENDING_APPROVAL record, is
+ *   served as `active`, the state the registry path gives that status
+ *   (RegistryService.toInternalState);
+ * - any other value is not known: it is served as `inactive` (not runnable),
+ *   logged and counted, never passed through. AppSync would otherwise null
+ *   the whole element, because `AgentConfig.state` is `AgentState!`.
+ */
+export function toSchemaAgentState(
+  stored: unknown,
+  agentId?: unknown,
+): AgentStateEnum {
+  if (stored === undefined || stored === null || stored === "") {
+    return "active";
+  }
+  if (
+    typeof stored === "string" &&
+    (AGENT_STATE_ENUM as readonly string[]).includes(stored)
+  ) {
+    return stored as AgentStateEnum;
+  }
+  if (stored === "pending") return "active";
+  const env = process.env.ENVIRONMENT || "unknown";
+  console.warn(
+    JSON.stringify({
+      msg: "agent_state_unmapped",
+      agentId: typeof agentId === "string" ? agentId : undefined,
+      stored: String(
+        typeof stored === "object" ? JSON.stringify(stored) : stored,
+      ).slice(0, 64),
+      servedAs: "inactive",
+    }),
+  );
+  emitMetrics({
+    namespace: "Citadel/Resolvers",
+    dimensions: { Environment: env },
+    metrics: [{ name: "AgentStateUnmapped", value: 1, unit: "Count" }],
+  });
+  return "inactive";
+}
+
+/**
+ * Makes one AgentConfig safe to hand to AppSync: `state` is a value of the
+ * enum and the other non-null fields (`agentId`, `orgId`, `config`) are
+ * present. Returns null for an element without an agentId, which has no
+ * identity to serve. A blank orgId is served as "" (the same as the
+ * system-shared marker); the caller's org filter has run before this point.
+ */
+function toSchemaSafeAgentConfig(
+  agent: AgentConfig | null | undefined,
+): AgentConfig | null {
+  if (!agent || typeof agent !== "object") return null;
+  if (typeof agent.agentId !== "string" || agent.agentId.length === 0) {
+    console.warn(JSON.stringify({ msg: "agent_row_without_id_skipped" }));
+    return null;
+  }
+  return {
+    ...agent,
+    orgId: typeof agent.orgId === "string" ? agent.orgId : "",
+    config: toAwsJsonConfig(agent.config, agent.agentId),
+    state: toSchemaAgentState(agent.state, agent.agentId),
+  };
+}
+
+function toSchemaSafeAgentConfigList(
+  agents: (AgentConfig | null | undefined)[],
+): AgentConfig[] {
+  return agents
+    .map(toSchemaSafeAgentConfig)
+    .filter((a): a is AgentConfig => a !== null);
+}
+
 export const handler = async (
   event: AgentConfigResolverEvent,
   context?: LambdaContextLike,
@@ -409,17 +490,21 @@ export const handler = async (
 
     switch (fieldName) {
       case "listAgentConfigs":
-        return registryEnabled
-          ? await listAgentConfigsRegistry(event, context)
-          : await listAgentConfigs();
+        return toSchemaSafeAgentConfigList(
+          registryEnabled
+            ? await listAgentConfigsRegistry(event, context)
+            : await listAgentConfigs(),
+        );
 
       case "getAgentConfig":
-        return registryEnabled
-          ? await getAgentConfigRegistry(
-              event.arguments.agentId as string,
-              event,
-            )
-          : await getAgentConfig(event.arguments.agentId as string);
+        return toSchemaSafeAgentConfig(
+          registryEnabled
+            ? await getAgentConfigRegistry(
+                event.arguments.agentId as string,
+                event,
+              )
+            : await getAgentConfig(event.arguments.agentId as string),
+        );
 
       case "createAgentConfig":
         return registryEnabled
@@ -462,9 +547,11 @@ export const handler = async (
             );
 
       case "searchAgentConfigs":
-        return await searchAgentConfigsRegistry(
-          event.arguments.query as string,
-          event,
+        return toSchemaSafeAgentConfigList(
+          await searchAgentConfigsRegistry(
+            event.arguments.query as string,
+            event,
+          ),
         );
 
       case "listPendingApprovals":
