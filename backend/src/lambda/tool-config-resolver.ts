@@ -1799,6 +1799,21 @@ export async function deleteToolConfigRegistry(
   await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
   try {
+    // CIT-799: remove the tools-table projection row and the `decision#` side
+    // row BEFORE the registry record. The record is the only thing that lets a
+    // retry pass assertRowOrg above, so a row delete that fails after the
+    // record is gone would leave an orphan no API call can remove. A failed
+    // row delete throws here, leaves the record in place and reports failure.
+    // Without these deletes a deleted tool stays listed, testTool runs it via
+    // the legacy-table fallback and the worker keeps merging its bindings.
+    for (const rowKey of [toolId, `decision#${toolId}`]) {
+      await docClient.send(
+        new DeleteCommand({
+          TableName: TOOLS_CONFIG_TABLE,
+          Key: { toolId: rowKey },
+        }),
+      );
+    }
     await registryService.deleteResource("tool", toolId);
     return {
       success: true,
