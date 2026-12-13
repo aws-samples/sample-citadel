@@ -46,6 +46,12 @@ Subprocess isolation eliminates all of these risks:
 - The parent retains its original Lambda IAM role credentials throughout, so post-processing (EventBridge events) always works.
 - Even if the agent code reads `os.environ` in the subprocess, it only sees the scoped credentials — never the parent Lambda's ambient permissions.
 
+## Network access of agent code
+
+The subprocess isolates credentials and the process, not the network. The agent child runs in the execution environment of the worker function, so it has the function's network. The worker function (`citadel-worker-wrapper-<env>`) is not attached to a VPC (`backend/test/arbiter-stack-worker-network.test.ts` pins this), which means the default Lambda network with outbound internet access, and no code in the worker restricts it. The code validator refuses `socket`, `urllib.request`, `urllib3`, `httpx`, `smtplib` and `imaplib`, but it allows `requests` and `boto3`, so agent code can reach any host: with `requests`, or with a `boto3` client given another `endpoint_url`. The scoped credentials limit what the child can do in AWS; they do not limit where it can send data.
+
+This is recorded as RR-17 in [RISK_REGISTER.md](RISK_REGISTER.md). To read the live network path of a deployed worker (read-only: `lambda get-function-configuration` and `ec2 describe-*` calls), run `node scripts/report-worker-egress.mjs --function citadel-worker-wrapper-<env>` with credentials that may make those calls. It reports `open`, `closed` or `unknown` from the function's subnets, route tables and security groups (egress to a restricted public range, a prefix list or another group, or a route that is not the default route, gives `unknown`, to be checked by hand); it counts TCP egress on any port (agent code can use any port), reads `$LATEST` only, and does not look at UDP or ICMP egress, network ACLs, a network firewall, a DNS firewall, an egress proxy or the VPC settings of a published version or alias. A `::/0` route through an internet gateway counts only when the function has `Ipv6AllowedForDualStack` set; a `0.0.0.0/0` route through one never does, because a Lambda interface has no public IPv4 address.
+
 ## How It Works
 
 ### 1. Agent config declares permissions
