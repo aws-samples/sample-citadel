@@ -286,7 +286,7 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 
 ## Capability brokers
 
-A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the one broker built on it so far, `cap-http` (CIT-785). The role minter (CIT-782) is merged; the agent-side helper (CIT-784) is separate work, so no agent code can call a broker yet.
+A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the one broker built on it so far, `cap-http` (CIT-785). The role minter is CIT-782; the agent-side helper (CIT-784) is described below.
 
 `createCapabilityBroker` (`backend/src/capabilities/broker.ts`) wraps a capability's `handle` function in five steps. Each one refuses on failure, and the caller gets only a status code and a short code.
 
@@ -336,6 +336,14 @@ The answer is `{ status, headers: { contentType, etag, lastModified, retryAfter 
 
 Limits to know. The IAM grant of the broker role is `secretsmanager:GetSecretValue` on `/citadel/integrations/*/cap-http/*` in this account and region: IAM cannot name the organisation, because one role serves every organisation, so the organisation is pinned in the handler before the secret is requested, and a secret named under another organisation's `cap-http/` path is refused (`backend/src/capabilities/http/endpoints.ts`). Whoever can update an integration can change its endpoints, as with any configuration; the broker only holds each call to what is registered at that moment. The credential goes to the registered host and to no other. The broker does not stop agent code from opening its own connections: `requests` is still on the code validator's allowlist, and whether the worker has direct internet egress is the open question of CIT-781. Until that is closed, the broker limits what goes through it and nothing else. Registered hosts must be public: an endpoint behind a private address is refused by design.
 
+### Calling a broker from agent code (CIT-784)
+
+Agent code calls a broker through `common.capabilities` (`arbiter/common/capabilities.py`), the only module under `common` that the code validator allows besides `common.ddb_marshalling`. `call_capability(role_arn, function_url, request, timeout=30)` assumes the integration role, signs one POST with SigV4 (service `lambda`), and returns the broker's JSON answer. The caller passes the role and the URL; the module reads no environment variable.
+
+It is not a general signed HTTP client. Each of these is refused with a `CapabilityCallError` (a short `code`, plus the broker's `status` when there was an answer) before the first STS or HTTP call: a role that is not `citadel-int-<lowercase uuid>`; a URL that is not exactly `https://<32 lowercase letters or digits>.lambda-url.<region>.on.aws/` (no other scheme, host, port, user, path, query or fragment); a request that is not a JSON object with string keys, or is over 256 KiB (the broker's own limit); a timeout outside 0 to 300 seconds. Redirects are not followed and an answer over 6 MiB is refused. An error carries no credential and no response body: a failed role assumption and a transport failure get fixed codes, and a broker error keeps its own code only when it is a short lower-case token.
+
+The helper imports only modules the validator allows in agent code, because agent code can reach every name the module binds. The validator itself is unchanged apart from the one entry `common.capabilities`: `urllib.request`, `smtplib`, `imaplib`, `open` and the rest of `common` are still refused. Tests: `arbiter/common/__tests__/test_capabilities.py` and `arbiter/fabricator/__tests__/test_code_validation_capabilities.py`.
+
 ## File Locations
 
 | File | Purpose |
@@ -359,3 +367,4 @@ Limits to know. The IAM grant of the broker role is `secretsmanager:GetSecretVal
 | `backend/src/capabilities/http/` | `cap-http`: registered endpoints and paths (`endpoints.ts`), address check (`ip-guard.ts`), pinned HTTPS transport (`transport.ts`), the capability (`handler.ts`), DNS and Secrets Manager (`deps.ts`) |
 | `backend/src/lambda/cap-http-broker.ts` | Entry of the `cap-http` broker |
 | `backend/src/capabilities/http/__tests__/`, `backend/src/lambda/__tests__/cap-http-broker.test.ts` and `backend/test/cap-http-broker-stack.test.ts` | `cap-http` unit, end-to-end (faked) and template tests |
+| `arbiter/common/capabilities.py` | Agent-side helper: assume the integration role, sign and POST to a broker |
