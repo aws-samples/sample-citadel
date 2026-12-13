@@ -256,6 +256,70 @@ describe("datastore and integration boundaries", () => {
   });
 });
 
+describe("integration boundary and capability brokers (CIT-782)", () => {
+  const broker = `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-http-dev`;
+
+  test("the integration boundary allows lambda:InvokeFunctionUrl on a citadel-cap function", () => {
+    expect(
+      boundaryPermits(docOf("integration"), "lambda:InvokeFunctionUrl", broker),
+    ).toBe(true);
+  });
+
+  test.each([
+    [
+      "a customer function",
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "a function of another account",
+      `arn:aws:lambda:${REGION}:999999999999:function:citadel-cap-http-dev`,
+    ],
+    [
+      "a function of another region",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:citadel-cap-http-dev`,
+    ],
+    [
+      "a name that only contains the prefix",
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:x-citadel-cap-http-dev`,
+    ],
+  ])(
+    "the integration boundary refuses lambda:InvokeFunctionUrl on %s",
+    (_l, arn) => {
+      expect(
+        boundaryPermits(docOf("integration"), "lambda:InvokeFunctionUrl", arn),
+      ).toBe(false);
+    },
+  );
+
+  test("lambda:InvokeFunctionUrl is allowed by exactly one statement, and only on citadel-cap-*", () => {
+    const urlStatements = allows(docOf("integration")).filter((s) =>
+      s.Action.some((a) => /InvokeFunctionUrl|^lambda:\*$|^\*$/.test(a)),
+    );
+    expect(urlStatements).toHaveLength(1);
+    expect(urlStatements[0].Action).toEqual(["lambda:InvokeFunctionUrl"]);
+    expect(urlStatements[0].Resource).toEqual([
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-*`,
+    ]);
+  });
+
+  test.each(["agent", "datastore"] as const)(
+    "the %s boundary allows no lambda action",
+    (family) => {
+      expect(
+        boundaryPermits(docOf(family), "lambda:InvokeFunctionUrl", broker),
+      ).toBe(false);
+      expect(
+        boundaryPermits(docOf(family), "lambda:InvokeFunction", broker),
+      ).toBe(false);
+    },
+  );
+
+  test("the integration boundary still denies every sts action and the control plane", () => {
+    const sids = denies(docOf("integration")).map((s) => s.Sid);
+    expect(sids).toEqual(["DenyControlPlane", "DenyAllRoleAssumption"]);
+  });
+});
+
 describe("datastore boundary covers every adapter policy that is minted onto a role", () => {
   const doc = docOf("datastore");
 

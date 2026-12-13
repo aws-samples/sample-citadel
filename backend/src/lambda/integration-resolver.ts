@@ -64,6 +64,14 @@ import {
   updateGatewayTarget,
 } from "../utils/gateway-target-manager";
 import { PermissionError } from "./adapters/errors";
+import { PolicyManager } from "../utils/policy-manager";
+import {
+  capabilityBrokerArn,
+  mintIntegrationRole,
+  removeIntegrationRole,
+  syncIntegrationRole,
+  type BrokerContext,
+} from "../utils/integration-role";
 import {
   parseAndEnforceUrl,
   emitUrlRefused,
@@ -74,6 +82,7 @@ const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const secretsManager = new SecretsManagerClient({});
 const ssm = new SSMClient({});
 const eventBridge = new EventBridgeClient({});
+const policyManager = new PolicyManager();
 
 const INTEGRATIONS_TABLE = process.env.INTEGRATIONS_TABLE!;
 const ENVIRONMENT = process.env.ENVIRONMENT || "dev";
@@ -89,6 +98,15 @@ const AGENTCORE_INTEGRATION_TYPES = new Set([
   "AWS_SMITHY",
   "MCP_SERVER",
 ]);
+
+/**
+ * Where this stack's capability brokers live (CIT-782). An AWS_LAMBDA
+ * integration gets a `citadel-int-<id>` role only when its `lambdaArn` names
+ * a broker in this account, region and environment.
+ */
+function brokerContext(): BrokerContext {
+  return { accountId: ACCOUNT_ID, region: REGION, environment: ENVIRONMENT };
+}
 
 function isAgentCoreType(integrationType: string): boolean {
   return AGENTCORE_INTEGRATION_TYPES.has(integrationType);
@@ -651,8 +669,30 @@ async function createIntegration(
   let agentCoreCallbackUrl: string | undefined;
   let secretArn: string | undefined;
   let ssmParameterPrefix: string | undefined;
+  let roleMinted = false;
 
   try {
+    // 0. An AWS_LAMBDA integration that names a capability broker gets its
+    //    citadel-int-<id> role first (CIT-782). A create that cannot get the
+    //    role is refused before any secret, parameter or row exists.
+    if (input.integrationType === "AWS_LAMBDA") {
+      // Mark the role as possibly existing before the mint: CreateRole can
+      // succeed and PutRolePolicy fail, which would leave an empty role.
+      // Removing a role that does not exist is success.
+      roleMinted =
+        capabilityBrokerArn(input.config.lambdaArn, brokerContext()) !==
+        undefined;
+      await mintIntegrationRole(
+        policyManager,
+        {
+          integrationId,
+          orgId: input.orgId,
+          lambdaArn: input.config.lambdaArn,
+        },
+        brokerContext(),
+      );
+    }
+
     // 1. Store credentials in Secrets Manager (and configuration in SSM).
     const stored = await storeCredentials(
       input.integrationType,
@@ -798,6 +838,23 @@ async function createIntegration(
       integrationType: input.integrationType,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (roleMinted) {
+      // The role is named after an id that no row will ever hold: remove it.
+      try {
+        await removeIntegrationRole(policyManager, integrationId);
+      } catch (cleanupErr) {
+        console.warn(
+          "Failed to remove the integration role after a failed create:",
+          {
+            integrationId,
+            error:
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : String(cleanupErr),
+          },
+        );
+      }
+    }
     throw error;
   }
 }
@@ -1574,6 +1631,10 @@ async function updateIntegration(
         integration.config.email = input.credentials.email;
       }
 
+      if (integration.integrationType === "AWS_LAMBDA") {
+        await moveLambdaRole(integration, previousRow, compensations);
+      }
+
       for (const paramName of spec.configuration.ssmParameters) {
         const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
           g[1].toUpperCase(),
@@ -1659,6 +1720,34 @@ async function updateIntegration(
 }
 
 /**
+ * Keep the role of an AWS_LAMBDA integration on the function its row names
+ * (CIT-782). When an update changes `lambdaArn`, the role is rewritten to the
+ * new broker, or removed when the new function is not a broker, so the old
+ * broker is never callable through a row that no longer names it. The undo is
+ * registered first: both directions are safe to repeat.
+ */
+async function moveLambdaRole(
+  integration: IntegrationRow,
+  previousRow: IntegrationRow,
+  compensations: CompensationStep[],
+): Promise<void> {
+  const before = previousRow.config?.lambdaArn;
+  const after = integration.config?.lambdaArn;
+  if (before === after) return;
+  const roleFor = (lambdaArn: unknown) => ({
+    integrationId: integration.integrationId,
+    orgId: integration.orgId,
+    lambdaArn,
+  });
+  compensations.push({
+    step: "integration role",
+    undo: () =>
+      syncIntegrationRole(policyManager, roleFor(before), brokerContext()),
+  });
+  await syncIntegrationRole(policyManager, roleFor(after), brokerContext());
+}
+
+/**
  * Re-derive an integration's provider binding and gateway target from its
  * stored row and secret (CIT-600). It is the repair for an update that
  * reported a partial failure, and is safe to run again: the credential
@@ -1683,6 +1772,20 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
 
   if (!getConnectorSpec(integration.integrationType)) {
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
+  }
+
+  // The role of an AWS_LAMBDA integration follows its row (CIT-782): this
+  // repairs one that a partly failed update left on the wrong broker.
+  if (integration.integrationType === "AWS_LAMBDA") {
+    await syncIntegrationRole(
+      policyManager,
+      {
+        integrationId: integration.integrationId,
+        orgId: integration.orgId,
+        lambdaArn: integration.config?.lambdaArn,
+      },
+      brokerContext(),
+    );
   }
 
   const stored = await secretsManager.send(

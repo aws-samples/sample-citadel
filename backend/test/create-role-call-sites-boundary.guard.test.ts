@@ -194,7 +194,7 @@ describe("CIT-557 every runtime role creation passes a permissions boundary", ()
     expect(missing).toEqual([]);
   });
 
-  test("the only callers of PolicyManager.ensureRole are the three known Lambdas and the two operator re-issue scripts", () => {
+  test("the only callers of PolicyManager.ensureRole are the three known Lambdas, the integration-role helper (CIT-782) and the two operator re-issue scripts", () => {
     const callers = files
       .filter((f) => /\.ensureRole\(/.test(fs.readFileSync(f, "utf8")))
       .map((f) => path.relative(backend, f))
@@ -206,6 +206,8 @@ describe("CIT-557 every runtime role creation passes a permissions boundary", ()
         "src/lambda/agent-credential-vender.ts",
         "src/lambda/app-publish-handler.ts",
         "src/lambda/datastore-resolver.ts",
+        // The integration resolver mints through this helper (CIT-782).
+        "src/utils/integration-role.ts",
       ].sort(),
     );
   });

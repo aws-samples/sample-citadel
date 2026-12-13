@@ -283,7 +283,7 @@ The direction field lives on bindings, not on DataStore or Integration items. Th
 
 ### Scoped IAM Roles
 
-Each data store gets a dedicated IAM role: `citadel-ds-{dataStoreId}`. Integrations get no scoped role: nothing mints a `citadel-int-{integrationId}` role, and no agent role may assume one (CIT-678). When an agent runs a tool with data store bindings, the Worker_Wrapper aggregates the binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials. A tool with integration bindings and no data store binding gets no scoped credentials: the governed tool run refuses it with `CREDENTIAL_VEND_FAILED`, and the Credential Vender refuses an integration-only request. Set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets it today, so an operator edits the tool record.
+Each data store gets a dedicated IAM role: `citadel-ds-{dataStoreId}`. Only an `AWS_LAMBDA` integration that names a capability broker gets a scoped role, `citadel-int-{integrationId}` (CIT-782): it may invoke that one broker's function URL, is deleted with the integration, and no agent role may assume it (CIT-678). Every other integration has no role. When an agent runs a tool with data store bindings, the Worker_Wrapper aggregates the binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials. A tool with integration bindings and no data store binding gets no scoped credentials: the governed tool run refuses it with `CREDENTIAL_VEND_FAILED`, and the Credential Vender refuses an integration-only request. Set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets it today, so an operator edits the tool record.
 
 ### S3 Bucket Names and Ownership (CREATE_NEW)
 
@@ -476,7 +476,7 @@ It denies `sts:AssumeRole` on the matching roles to any caller outside the custo
 | Tool Run Resolver | `backend/src/lambda/tool-run-resolver.ts` | Governed tool execution via synchronous worker-wrapper invoke (`{kind:'tool-run'}`) |
 | Operations Registry | `backend/src/utils/operations-registry.ts` | Static mapping of types to operation descriptors |
 | Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (26 data store adapters + 10 integration adapters) |
-| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption for the datastore, agent and eval scopes (no function mints `citadel-int-{id}` roles) |
+| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption for the datastore, agent, eval and integration scopes (only the integration resolver mints `citadel-int-{id}` roles, and only for a capability broker) |
 | policy-helpers | `backend/src/utils/policy-helpers.ts` | `computeIntegrationPolicies()` for per-integration scoped policies |
 | Credential Vender | `arbiter/workerWrapper/` | Scoped credential resolution for integration bindings |
 | Fabricator | `arbiter/fabricator/tools_config.py` | Directional code generation instructions for integration bindings |
@@ -669,7 +669,7 @@ SQS → Worker_Wrapper
 | DataStore Secrets Manager | `/citadel/datastores/{orgId}/{type}-{id}` | `/citadel/datastores/org-001/s3-ds-abc123` |
 | Integration Secrets Manager | `/citadel/integrations/{orgId}/{type}-{id}` | `/citadel/integrations/org-001/confluence-int-abc123` |
 | Scoped IAM role (datastore) | `citadel-ds-{dataStoreId}` | `citadel-ds-ds-abc123` |
-| Scoped IAM role (integration) | none: no `citadel-int-{integrationId}` role is minted | |
+| Scoped IAM role (integration) | `citadel-int-{integrationId}`, only for an `AWS_LAMBDA` integration that names a capability broker | |
 | Scoped IAM role (agent) | `citadel-agent-{agentId}` | `citadel-agent-agent-001` |
 | Health Monitor Lambda | `citadel-health-monitor-{env}` | `citadel-health-monitor-dev` |
 | Tool Run Resolver Lambda | `citadel-tool-run-resolver-{env}` | `citadel-tool-run-resolver-dev` |

@@ -48,6 +48,8 @@ import {
   GetSecretValueCommand,
 } from "@aws-sdk/client-secrets-manager";
 import { IdempotencyGuard } from "../utils/idempotency";
+import { PolicyManager } from "../utils/policy-manager";
+import { removeIntegrationRole } from "../utils/integration-role";
 import { getConnectorSpec } from "../utils/connector-registry";
 import {
   buildLambdaTargetPayload,
@@ -68,6 +70,8 @@ const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const bedrockAgentCore = new BedrockAgentCoreControlClient({});
 const ssm = new SSMClient({});
 const secretsManager = new SecretsManagerClient({});
+// Only deleteRole runs here: this handler holds no role-minting grant.
+const policyManager = new PolicyManager();
 const idempotencyGuard = new IdempotencyGuard(process.env.IDEMPOTENCY_TABLE!);
 
 const ENVIRONMENT = process.env.ENVIRONMENT || "dev";
@@ -756,10 +760,34 @@ async function handleDisconnect(detail: IntegrationEvent): Promise<void> {
     }
   }
 
+  // 4b. Delete the citadel-int-<id> role of an AWS_LAMBDA integration
+  // (CIT-782). The stored type decides; the event's type is used only when the
+  // row is already gone. A role that is already gone is success. Any other
+  // failure is remembered like the provider's: the row stays and the event is
+  // retried, so the role never outlives the integration it was minted for.
+  let roleError: unknown;
+  const integrationType =
+    integration?.integrationType ?? detail.integrationType;
+  if (integrationType === "AWS_LAMBDA") {
+    try {
+      await removeIntegrationRole(policyManager, detail.integrationId);
+      console.log("Integration role deleted:", detail.integrationId);
+    } catch (error: unknown) {
+      roleError = error;
+      console.error("Failed to delete integration role — row kept for retry", {
+        integrationId: detail.integrationId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   // Provider delete failed: keep the row (DELETING) so the retry and the DLQ
-  // alarm apply. Steps 3 and 4 have run.
+  // alarm apply. Steps 3, 4 and 4b have run.
   if (providerError !== undefined) {
     throw providerError;
+  }
+  if (roleError !== undefined) {
+    throw roleError;
   }
 
   // 5. Delete the DDB row last (best-effort).

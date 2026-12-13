@@ -2,9 +2,11 @@
  * CIT-557: every grant that lets a Lambda mint IAM roles is conditioned on the
  * family's permissions boundary.
  *
- * Three stacks hold such grants (BackendStack: the datastore resolver;
- * ArbiterStack: credential vender and worker wrapper; GatewayStack: publish
- * handler). No function mints citadel-int-* roles (CIT-595). The test synthesises each one and reads the real policy
+ * Three stacks hold such grants (BackendStack: the datastore resolver and the
+ * integration resolver; ArbiterStack: credential vender and worker wrapper;
+ * GatewayStack: publish handler). The integration resolver is the only
+ * function that mints citadel-int-* roles (CIT-782, which reverses CIT-595's
+ * "no function mints them"). The test synthesises each one and reads the real policy
  * documents, so a grant written by hand, by a helper or by a CDK `grant*`
  * call is judged by what CloudFormation receives. A second check scans the
  * CDK sources so a stack this test does not synthesise cannot add a raw grant.
@@ -108,6 +110,30 @@ function allStatements(template: Template): CfnStatement[] {
   }
   return out;
 }
+
+/**
+ * Every statement with the logical id of the policy resource that holds it, so
+ * a test can say which function a grant belongs to.
+ */
+function allStatementsWithOwner(
+  template: Template,
+): Array<{ owner: string; statement: CfnStatement }> {
+  const resources = template.toJSON().Resources as Record<string, CfnResource>;
+  const out: Array<{ owner: string; statement: CfnStatement }> = [];
+  for (const [owner, r] of Object.entries(resources)) {
+    if (r.Type === "AWS::IAM::Policy" || r.Type === "AWS::IAM::ManagedPolicy") {
+      for (const statement of r.Properties?.PolicyDocument?.Statement ?? []) {
+        out.push({ owner, statement });
+      }
+    }
+  }
+  return out;
+}
+
+const INTEGRATION_RESOLVER_POLICY =
+  "IntegrationResolverFunctionServiceRoleDefaultPolicy";
+const GATEWAY_REGISTRATION_POLICY =
+  "GatewayRegistrationHandlerServiceRoleDefaultPolicy";
 
 /** An Allow statement that creates a role or writes a role's policy. */
 function isMintingStatement(stmt: CfnStatement): boolean {
@@ -239,7 +265,7 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
     stacks = [createBackendStack(), createArbiterStack(), createGatewayStack()];
   });
 
-  test("the three stacks hold role-minting grants for the agent and datastore families only", () => {
+  test("the three stacks hold role-minting grants for the agent, datastore and integration families", () => {
     const families = new Set<BoundaryFamily>();
     let count = 0;
     for (const { template } of stacks) {
@@ -251,23 +277,103 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
         }
       }
     }
-    // vender, worker wrapper, publish handler, datastore resolver
-    expect(count).toBeGreaterThanOrEqual(4);
-    // No Lambda mints a citadel-int-* role (CIT-595): the integration resolver
-    // never calls PolicyManager.ensureRole, so a grant for that family would
-    // be unused authority.
-    expect([...families].sort()).toEqual(["agent", "datastore"]);
+    // vender, worker wrapper, publish handler, datastore resolver,
+    // integration resolver
+    expect(count).toBeGreaterThanOrEqual(5);
+    // The integration resolver mints citadel-int-* roles for AWS_LAMBDA
+    // integrations that name a capability broker (CIT-782).
+    expect([...families].sort()).toEqual(["agent", "datastore", "integration"]);
   });
 
-  test("no function holds an allow on role creation or role policy writes for citadel-int-* roles", () => {
+  test("only the integration resolver holds an allow on role creation or role policy writes for citadel-int-* roles", () => {
+    const owners: string[] = [];
     for (const { template } of stacks) {
-      const offenders = allStatements(template)
-        .filter(isMintingStatement)
-        .filter((s) =>
-          resourcesOf(s).some((r) => familyOfResource(r) === "integration"),
-        );
-      expect(offenders).toEqual([]);
+      for (const { owner, statement } of allStatementsWithOwner(template)) {
+        if (
+          isMintingStatement(statement) &&
+          resourcesOf(statement).some(
+            (r) => familyOfResource(r) === "integration",
+          )
+        ) {
+          owners.push(owner);
+        }
+      }
     }
+    expect(owners).toHaveLength(1);
+    expect(owners[0]).toContain(INTEGRATION_RESOLVER_POLICY);
+  });
+
+  test("the integration resolver may mint only citadel-int-* roles, under the integration boundary", () => {
+    const backend = stacks.find((s) => s.label === "BackendStack")!;
+    const minting = allStatementsWithOwner(backend.template).filter(
+      ({ owner, statement }) =>
+        owner.includes(INTEGRATION_RESOLVER_POLICY) &&
+        isMintingStatement(statement),
+    );
+    expect(minting).toHaveLength(1);
+    const { statement } = minting[0];
+    expect(actionsOf(statement).sort()).toEqual([
+      "iam:CreateRole",
+      "iam:PutRolePolicy",
+    ]);
+    expect(resourcesOf(statement)).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
+    ]);
+    expect(statement.Condition?.StringEquals?.["iam:PermissionsBoundary"]).toBe(
+      boundaryPolicyArn("integration", ACCOUNT, ENVIRONMENT),
+    );
+  });
+
+  test("the integration resolver allows no other IAM action than minting and the management of citadel-int-* roles", () => {
+    const backend = stacks.find((s) => s.label === "BackendStack")!;
+    const iamActions = new Map<string, string[]>();
+    for (const { owner, statement } of allStatementsWithOwner(
+      backend.template,
+    )) {
+      if (!owner.includes(INTEGRATION_RESOLVER_POLICY)) continue;
+      if (statement.Effect !== "Allow") continue;
+      for (const a of actionsOf(statement).filter((x) =>
+        x.startsWith("iam:"),
+      )) {
+        iamActions.set(a, [
+          ...(iamActions.get(a) ?? []),
+          ...resourcesOf(statement),
+        ]);
+      }
+    }
+    expect([...iamActions.keys()].sort()).toEqual([
+      "iam:CreateRole",
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+      "iam:GetRole",
+      "iam:PutRolePolicy",
+      "iam:TagRole",
+    ]);
+    for (const resources of iamActions.values()) {
+      expect([...new Set(resources)]).toEqual([
+        `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
+      ]);
+    }
+  });
+
+  test("the gateway registration handler can delete citadel-int-* roles and cannot create or change one", () => {
+    const backend = stacks.find((s) => s.label === "BackendStack")!;
+    const iamStatements = allStatementsWithOwner(backend.template).filter(
+      ({ owner, statement }) =>
+        owner.includes(GATEWAY_REGISTRATION_POLICY) &&
+        actionsOf(statement).some((a) => a.startsWith("iam:")),
+    );
+    expect(iamStatements).toHaveLength(1);
+    const { statement } = iamStatements[0];
+    expect(statement.Effect).toBe("Allow");
+    expect(actionsOf(statement).sort()).toEqual([
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+    ]);
+    expect(resourcesOf(statement)).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
+    ]);
+    expect(isMintingStatement(statement)).toBe(false);
   });
 
   test("every minting statement names one family's roles and requires that family's boundary", () => {
@@ -365,6 +471,7 @@ describe("CIT-557 functions that mint roles are told their boundary ARN", () => 
   // vender), so it is not listed.
   const minters: Array<[string, string, BoundaryFamily[]]> = [
     ["BackendStack", "datastore-resolver.handler", ["datastore"]],
+    ["BackendStack", "integration-resolver.handler", ["integration"]],
     ["ArbiterStack", "agent-credential-vender.handler", ["agent"]],
     ["GatewayStack", "app-publish-handler.handler", ["agent"]],
   ];

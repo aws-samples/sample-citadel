@@ -140,9 +140,10 @@ export function computeAgentPolicies(
     });
   }
 
-  // Integrations get no AssumeRole grant (CIT-678): nothing mints a
-  // `citadel-int-*` role, so a grant on one would name a role that does not
-  // exist. `permissions.integrations` is still checked for org ownership by the
+  // Integrations get no AssumeRole grant (CIT-678): no agent role may assume a
+  // `citadel-int-*` role (the roles CIT-782 mints are for capability brokers),
+  // so a grant on one would name a role the agent must not use.
+  // `permissions.integrations` is still checked for org ownership by the
   // credential vender; it adds no statement here.
 
   return policies;

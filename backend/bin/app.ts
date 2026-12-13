@@ -1198,6 +1198,10 @@ if (app.node.tryGetContext("nag") !== "false") {
     [arbiterStack, "WorkerAgentWrapper", ["agent"]],
     [arbiterStack, "GovernanceUiResolverFn", ["agent", "ds", "int"]],
     [backendStack, "DataStoreResolverFunction", ["ds"]],
+    // CIT-782: the integration resolver mints and manages citadel-int-* roles
+    // and the gateway registration handler deletes them.
+    [backendStack, "IntegrationResolverFunction", ["int"]],
+    [backendStack, "GatewayRegistrationHandler", ["int"]],
     [gatewayStack, "AppPublishHandler", ["agent"]],
     [servicesStack, "HealthMonitorFunction", ["ds"]],
   ];
