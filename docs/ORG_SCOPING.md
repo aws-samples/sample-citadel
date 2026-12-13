@@ -340,7 +340,10 @@ org-scoped gate denies. Two windows follow from this:
 
 - **Already-issued tokens stay valid** until they expire (access/ID tokens:
   1 hour by default) or the user is signed out with `AdminUserGlobalSignOut`.
-  Their existing claim keeps working; nothing is re-evaluated mid-token.
+  Their existing claim keeps working. The shared tenancy primitives compare it
+  with the live membership row, staged by the live-membership mode (CIT-801,
+  [TENANCY.md](TENANCY.md#live-membership-check-in-the-shared-primitives-cit-801)),
+  and a path that reads the claim directly is not re-evaluated mid-token.
 - **Freshly minted tokens reflect the membership table at mint time.** If a
   user has no row (pre-existing user before the backfill has run), the new
   token carries no org claim and the user is locked out of org-scoped data

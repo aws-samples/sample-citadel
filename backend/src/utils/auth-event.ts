@@ -26,6 +26,7 @@
  * utils/org-membership.ts and reads the UserOrgMembership table.
  */
 
+import { assertLiveAuthorityOnce } from "./live-authz-event";
 import { auditCrossOrg } from "./platform-admin-audit";
 
 /**
@@ -57,7 +58,11 @@ function readClaim(event: unknown, name: string): string | undefined {
 
 /**
  * Extracts the caller's organization from the `custom:organization` JWT
- * CLAIM — and ONLY the claim.
+ * CLAIM — and ONLY the claim, after checking the token against the live
+ * membership row (CIT-801, utils/live-authz-event.ts): in strict mode a
+ * caller moved to another organisation, removed, or holding a token issued
+ * before `revokedBefore` is refused with `LiveAuthorityError`; shadow records
+ * the denial and returns the claim.
  *
  * The claim is minted server-side by the pre-token-generation trigger
  * (backend/src/lambda/pre-token-generation.ts) from the UserOrgMembership
@@ -74,11 +79,13 @@ function readClaim(event: unknown, name: string): string | undefined {
  * or "allow through" — every row-access gate in this file fails closed.
  *
  * Remains `async` so the ~40 existing call sites (`await
- * extractOrgFromEvent(event)`) are unaffected.
+ * extractOrgFromEvent(event)`) are unaffected; they now also reject with
+ * `LiveAuthorityError` in strict mode.
  */
 export async function extractOrgFromEvent(
   event: unknown,
 ): Promise<string | null> {
+  await assertLiveAuthorityOnce(event);
   return callerOrgClaim(event);
 }
 
@@ -331,6 +338,7 @@ export async function resolveScopedOrgFromEvent(
   requestedOrgId?: string,
 ): Promise<{ orgId: string } | null> {
   if (isAdminFromEvent(event)) {
+    await assertLiveAuthorityOnce(event);
     if (requestedOrgId) {
       auditCrossOrg(
         event,
@@ -364,6 +372,7 @@ export async function canCallerSeeRow(
   event: unknown,
 ): Promise<boolean> {
   if (isAdminFromEvent(event)) {
+    await assertLiveAuthorityOnce(event);
     auditCrossOrg(event, "auth-event#canCallerSeeRow", "read", row?.orgId);
     return true;
   }

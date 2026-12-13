@@ -121,14 +121,29 @@ describe("ServicesStack — testTool cutover to the worker wrapper", () => {
     const statements = policies[policyIds[0]].Properties.PolicyDocument
       .Statement as Array<Record<string, unknown>>;
 
-    // Exactly 4 statements: no silent scope widening.
-    expect(statements).toHaveLength(4);
+    // Exactly 6 statements: no silent scope widening. Two of them are the
+    // live-membership check of the shared tenancy primitives (CIT-801): one
+    // parameter read and GetItem on the membership table, asserted below.
+    expect(statements).toHaveLength(6);
 
     const byAction = (action: string) =>
       statements.find((s) => {
         const a = s.Action;
         return Array.isArray(a) ? a.includes(action) : a === action;
       });
+
+    // CIT-801: the live membership check reads one parameter and one row.
+    expect(
+      statements.filter((s) => s.Action === "ssm:GetParameter"),
+    ).toEqual([
+      {
+        Effect: "Allow",
+        Action: "ssm:GetParameter",
+        Resource: expect.stringMatching(
+          /parameter\/citadel\/authz\/live-membership\/test$/,
+        ),
+      },
+    ]);
 
     // lambda:InvokeFunction scoped to exactly the worker wrapper ARN.
     expect(byAction("lambda:InvokeFunction")).toMatchObject({
@@ -148,13 +163,12 @@ describe("ServicesStack — testTool cutover to the worker wrapper", () => {
     expect(Array.isArray(registryStmt?.Resource)).toBe(true);
     expect((registryStmt?.Resource as unknown[]).length).toBe(2);
 
-    // Legacy DynamoDB fallback read.
-    expect(byAction("dynamodb:GetItem")).toMatchObject({
-      Effect: "Allow",
-      Action: "dynamodb:GetItem",
-      Resource:
-        "arn:aws:dynamodb:us-west-2:123456789012:table/citadel-tools-test",
-    });
+    // Legacy DynamoDB fallback read, and the membership row (CIT-801).
+    const getItems = statements.filter((s) => s.Action === "dynamodb:GetItem");
+    expect(getItems.map((s) => s.Resource).sort()).toEqual([
+      "arn:aws:dynamodb:us-west-2:123456789012:table/citadel-tools-test",
+      expect.stringMatching(/table\/citadel-user-org-membership-test$/),
+    ]);
 
     // X-Ray write, granted by `tracing: lambda.Tracing.ACTIVE` (CDK-native,
     // auto-attaches the un-scopable Put*/GetSampling* statement).

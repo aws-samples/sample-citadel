@@ -33,6 +33,7 @@ import {
   AGENTS_TABLE_GSI_NAME,
   WORKFLOWS_TABLE_ORG_STATUS_INDEX,
 } from "./backend-stack";
+import { wireLiveMembershipReads } from "./live-membership";
 
 /**
  * Resolve the repo-root `service/` directory regardless of whether this
@@ -170,6 +171,7 @@ export class ServicesStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: ServicesStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // CIT-708: a region the prefix table does not list (us-gov-*, cn-*, a new
     // region) has no regional inference profile. The runtimes fall back to

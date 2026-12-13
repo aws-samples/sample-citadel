@@ -101,6 +101,7 @@ import { REGISTRY_GENERATION } from "./registry-generation";
 import {
   grantLiveRoleRead,
   liveMembershipParameterName,
+  wireLiveMembershipReads,
 } from "./live-membership";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
@@ -141,6 +142,7 @@ export interface RegistryStackProps extends cdk.StackProps {
 export class RegistryStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: RegistryStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     const registryId = ssm.StringParameter.valueForStringParameter(
       this,

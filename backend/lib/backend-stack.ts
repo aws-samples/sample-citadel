@@ -38,7 +38,7 @@ import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
-import { grantLiveRoleRead } from "./live-membership";
+import { grantLiveRoleRead, wireLiveMembershipReads } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
   roleGateParameterName as roleGateName,
@@ -264,6 +264,7 @@ export class BackendStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // CIT-557: one managed permissions boundary per minted-role family. This
     // is the stack deployed first, so the policies exist before any later

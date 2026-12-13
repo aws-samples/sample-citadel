@@ -62,6 +62,7 @@ import {
   roleMintingStatements,
 } from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
+import { wireLiveMembershipReads } from "./live-membership";
 
 // ---------------------------------------------------------------------------
 // CIT-305: PythonFunction factory that skips Docker under the flag.
@@ -458,6 +459,7 @@ export class ArbiterStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: ArbiterStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // ----------------------------------------------------------------
     // Approval-gate deployment toggles — env → context → default

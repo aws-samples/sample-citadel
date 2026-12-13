@@ -7,6 +7,11 @@
  * ledger write is observed as a cancelled transaction: no status write, no
  * event, and a LedgerWriteError metric.
  */
+// CIT-801: the tenancy primitives read the live membership row; these events
+// carry no session, so the check is not the subject here.
+jest.mock("../../utils/live-authz-event", () => ({
+  assertLiveAuthorityOnce: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../utils/write-gate", () => ({
   assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
 }));
