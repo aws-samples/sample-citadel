@@ -336,6 +336,29 @@ Permissions: `dynamodb:Scan` on both tables. Output is
 `organization` is listed under `(no organisation)`), and `--verbose` adds
 `projectId=...` lines. Exit code 1 only when the report failed.
 
+## report-registry-status-drift
+
+Read-only report (CIT-780). There is no `--apply`, and the script imports no
+write command. It scans the agents table and, for each row that has a registry
+record, compares the row's `registryStatus` with the status the registry holds
+(`GetRegistryRecord`, one call at a time). A row behind the registry is one the
+old same-second stale-event guard left on an earlier status, for example
+`PENDING_APPROVAL` after the approval.
+
+```bash
+npm run report:registry-status-drift -- --table <agents table> --registry-id <id> --region <region>
+```
+
+Permissions: `dynamodb:Scan` on the table and `GetRegistryRecord` on the
+registry. Output is `agentId=<id> row=<status> registry=<status>` per row
+behind and a summary (rows checked, legacy rows skipped, records not in the
+registry, lookup errors). A row keyed by the record id is repaired by the
+owner-run `backfill-list-projection.ts --apply`. A row keyed by the agent name
+is repaired by the owner-run `reconcile-approval-cache.ts --apply`, which
+copies the approval fields from the record-id row, so run it after that row is
+current. Any later registry event for the record also repairs both rows. Exit
+code 1 only when a lookup failed.
+
 ## scan-trusted-account-entries
 
 Read-only scan (CIT-651). There is no `--apply`, and the script imports no write command. The per-organisation cross-account allowlist used to hold whole accounts (`trustedCrossAccountIds`) and now exempts exact role ARNs (`trustedCrossAccountRoleArns`); a stored account entry exempts nothing, so roles in a previously listed account are inspected again at deploy, and under strict an unsafe one is refused until it is fixed or registered by ARN. The scan lists, for each organisation that still stores account entries, those accounts and the cross-account role ARNs its data stores (`config.crossAccountRoleArn` only; the guard never decides on a data store's analysis role) and imported agents (`invocation.roleArn`, `invocation.analysisRoleArn`) use in them, so an administrator can register them in Team, Manage Organizations, Trusted Roles. Run it before the deploy that carries CIT-651, and keep its output: registering needs the new mutation or panel, which exist only after that deploy, and under strict a data store whose `crossAccountRoleArn` is in a previously listed account is refused from the deploy until it is registered (see `docs/DATASTORES_INTEGRATIONS.md`).
