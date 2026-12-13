@@ -634,10 +634,9 @@ export function GovernanceMismatches() {
       params.set('sinceTs', String(cell.bucketStart));
       params.set('untilTs', String(cell.bucketStart + report.bucketSeconds));
       params.set('decision', cell.dominantDecision);
-      // TODO(wave-2.D): Ledger.tsx does not yet read these query params on
-      // mount — the navigation lands on /governance/ledger with the URL
-      // bar carrying the filters but the page itself defaults to its own
-      // 24h decision=all view. Wire up Ledger.tsx to honour this in 2.D.
+      // Ledger.tsx reads these on open: it shows the clicked cell's window
+      // (sinceTs..untilTs) and decision. Without them it opens with the
+      // heatmap's own default window of 7 days.
       navigate(`/governance/ledger?${params.toString()}`);
     },
     [report, navigate],

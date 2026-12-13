@@ -454,6 +454,70 @@ function visibleCursorKey(
   return rebuilt;
 }
 
+/**
+ * Upper bound on DynamoDB pages read for one `listGovernanceFindings` call.
+ * Each page evaluates up to `limit` rows (at most 200), so a call reads at
+ * most 20 x 200 rows before it hands back a cursor and lets the caller ask
+ * for more.
+ */
+const FILTERED_READ_MAX_PAGES = 20;
+
+type LedgerPage = {
+  Items?: DdbRow[];
+  LastEvaluatedKey?: Record<string, unknown>;
+};
+
+/**
+ * Fill a page after filtering. DynamoDB applies `Limit` to the rows it
+ * evaluates and the FilterExpression afterwards, so a filtered read of
+ * `limit` rows can return fewer matches than exist (even none) while it
+ * reports a cursor. When a filter is present, keep reading from the
+ * returned key until `limit` rows matched, the data ends, or
+ * FILTERED_READ_MAX_PAGES pages were read; the cursor then resumes where
+ * the last row handed back ends. Without a filter one page is read, as
+ * before.
+ *
+ * A page can carry more matches than the room left. The surplus is cut
+ * and the cursor is rebuilt from the last row kept (`keyOfRow`), so no row
+ * is skipped or repeated. When `keyOfRow` cannot build a key, the whole
+ * page is kept with DynamoDB's own key: a few rows over the limit, none
+ * lost.
+ */
+async function readFilteredPages(opts: {
+  limit: number;
+  startKey: Record<string, unknown> | undefined;
+  filtered: boolean;
+  send: (startKey: Record<string, unknown> | undefined) => Promise<LedgerPage>;
+  keyOfRow: (row: DdbRow) => Record<string, unknown> | undefined;
+}): Promise<LedgerPage> {
+  const items: DdbRow[] = [];
+  let startKey = opts.startKey;
+  let lastKey: Record<string, unknown> | undefined;
+  for (let pages = 1; ; pages++) {
+    const page = await opts.send(startKey);
+    const rows = page.Items ?? [];
+    const room = opts.limit - items.length;
+    if (opts.filtered && rows.length > room && room > 0) {
+      const keptKey = opts.keyOfRow(rows[room - 1]);
+      if (keptKey) {
+        items.push(...rows.slice(0, room));
+        return { Items: items, LastEvaluatedKey: keptKey };
+      }
+    }
+    items.push(...rows);
+    lastKey = page.LastEvaluatedKey;
+    if (
+      !opts.filtered ||
+      !lastKey ||
+      items.length >= opts.limit ||
+      pages >= FILTERED_READ_MAX_PAGES
+    ) {
+      return { Items: items, LastEvaluatedKey: lastKey };
+    }
+    startKey = lastKey;
+  }
+}
+
 function clampLimit(raw: number | null | undefined): number {
   if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
     return DEFAULT_LIMIT;
@@ -542,20 +606,35 @@ async function listGovernanceFindings(
       expressionAttributeValues[":decision"] = args.decision;
     }
 
-    const cmd = new QueryCommand({
-      TableName: tableName,
-      IndexName: "workflow-index",
-      KeyConditionExpression: keyConditionExpression,
-      ExpressionAttributeValues: expressionAttributeValues,
-      ...(Object.keys(expressionAttributeNames).length > 0
-        ? { ExpressionAttributeNames: expressionAttributeNames }
-        : {}),
-      ...(filterExpression ? { FilterExpression: filterExpression } : {}),
-      Limit: limit,
-      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    const workflowId = args.workflowId;
+    result = await readFilteredPages({
+      limit,
+      startKey: exclusiveStartKey,
+      filtered: filterExpression !== undefined,
+      send: (startKey) =>
+        dynamodb.send(
+          new QueryCommand({
+            TableName: tableName,
+            IndexName: "workflow-index",
+            KeyConditionExpression: keyConditionExpression,
+            ExpressionAttributeValues: expressionAttributeValues,
+            ...(Object.keys(expressionAttributeNames).length > 0
+              ? { ExpressionAttributeNames: expressionAttributeNames }
+              : {}),
+            ...(filterExpression ? { FilterExpression: filterExpression } : {}),
+            Limit: limit,
+            ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+          }),
+        ),
+      keyOfRow: (row) =>
+        row.findingId === undefined || row.timestamp === undefined
+          ? undefined
+          : {
+              findingId: row.findingId,
+              workflowId,
+              timestamp: row.timestamp,
+            },
     });
-
-    result = await dynamodb.send(cmd);
 
     if (!isAdmin) {
       const rows = result.Items ?? [];
@@ -590,20 +669,28 @@ async function listGovernanceFindings(
       expressionAttributeValues[":since"] = args.sinceTs;
     }
 
-    const cmd = new ScanCommand({
-      TableName: tableName,
-      Limit: limit,
-      ...(filterClauses.length > 0
-        ? {
-            FilterExpression: filterClauses.join(" AND "),
-            ExpressionAttributeNames: expressionAttributeNames,
-            ExpressionAttributeValues: expressionAttributeValues,
-          }
-        : {}),
-      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    result = await readFilteredPages({
+      limit,
+      startKey: exclusiveStartKey,
+      filtered: filterClauses.length > 0,
+      send: (startKey) =>
+        dynamodb.send(
+          new ScanCommand({
+            TableName: tableName,
+            Limit: limit,
+            ...(filterClauses.length > 0
+              ? {
+                  FilterExpression: filterClauses.join(" AND "),
+                  ExpressionAttributeNames: expressionAttributeNames,
+                  ExpressionAttributeValues: expressionAttributeValues,
+                }
+              : {}),
+            ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+          }),
+        ),
+      keyOfRow: (row) =>
+        row.findingId === undefined ? undefined : { findingId: row.findingId },
     });
-
-    result = await dynamodb.send(cmd);
   } else {
     // Non-admin org-index Query path (decisions 7b3f4fe2 / 2dd461f6,
     // slice 3). Deliberately NOT filter-after-Scan: a Scan's
@@ -629,22 +716,37 @@ async function listGovernanceFindings(
       expressionAttributeValues[":since"] = args.sinceTs;
     }
 
-    const cmd = new QueryCommand({
-      TableName: tableName,
-      IndexName: "org-index",
-      KeyConditionExpression: "orgId = :orgId",
-      ExpressionAttributeValues: expressionAttributeValues,
-      ...(Object.keys(expressionAttributeNames).length > 0
-        ? { ExpressionAttributeNames: expressionAttributeNames }
-        : {}),
-      ...(filterClauses.length > 0
-        ? { FilterExpression: filterClauses.join(" AND ") }
-        : {}),
-      Limit: limit,
-      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+    result = await readFilteredPages({
+      limit,
+      startKey: exclusiveStartKey,
+      filtered: filterClauses.length > 0,
+      send: (startKey) =>
+        dynamodb.send(
+          new QueryCommand({
+            TableName: tableName,
+            IndexName: "org-index",
+            KeyConditionExpression: "orgId = :orgId",
+            ExpressionAttributeValues: expressionAttributeValues,
+            ...(Object.keys(expressionAttributeNames).length > 0
+              ? { ExpressionAttributeNames: expressionAttributeNames }
+              : {}),
+            ...(filterClauses.length > 0
+              ? { FilterExpression: filterClauses.join(" AND ") }
+              : {}),
+            Limit: limit,
+            ...(startKey ? { ExclusiveStartKey: startKey } : {}),
+          }),
+        ),
+      // The key is built from the server-derived org, never from row data.
+      keyOfRow: (row) =>
+        row.findingId === undefined || row.timestamp === undefined
+          ? undefined
+          : {
+              findingId: row.findingId,
+              orgId: callerOrgId,
+              timestamp: row.timestamp,
+            },
     });
-
-    result = await dynamodb.send(cmd);
   }
 
   if (!(args.workflowId && !isAdmin)) {

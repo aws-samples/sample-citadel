@@ -5,6 +5,8 @@
  *   1. Selecting `custom` reveals two date inputs.
  *   2. Setting from/to triggers a fetch with the correct `sinceTs`.
  *   3. from > to renders an inline error and prevents the fetch.
+ *   4. The page opens with the heatmap's 7-day window, or with the window
+ *      of the heatmap cell that was clicked (CIT-803).
  *
  * The shadcn `Select` is mocked with a context-driven button so jsdom
  * (which has no pointer-event support for the Radix portal) can drive
@@ -15,8 +17,12 @@ import React from 'react';
 import { render, screen, waitFor, act, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 
+// `mockSearch` is the query string the page opens with (the heatmap's cell
+// click navigates to /governance/ledger?sinceTs=...). Tests set it before render.
+let mockSearch = '';
 jest.mock('react-router-dom', () => ({
   useNavigate: () => jest.fn(),
+  useSearchParams: () => [new URLSearchParams(mockSearch), jest.fn()],
 }));
 
 jest.mock('../../components/PageContainer', () => ({
@@ -145,7 +151,7 @@ describe('GovernanceLedger custom date range', () => {
       expect(governanceService.listGovernanceFindings).toHaveBeenCalled();
     });
 
-    // Default range is 24h — no date inputs yet.
+    // Default range is 7d — no date inputs yet.
     expect(screen.queryByTestId('ledger-custom-from')).toBeNull();
     expect(screen.queryByTestId('ledger-custom-to')).toBeNull();
 
@@ -223,6 +229,105 @@ describe('GovernanceLedger custom date range', () => {
 
     expect(screen.getByTestId('ledger-custom-error')).toBeInTheDocument();
     expect(governanceService.listGovernanceFindings).not.toHaveBeenCalled();
+  });
+});
+
+function firstFetchArgs() {
+  const calls = (governanceService.listGovernanceFindings as jest.Mock).mock.calls;
+  return calls[0][0];
+}
+
+describe('GovernanceLedger opening window (agrees with the heatmap)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSearch = '';
+    (governanceService.listGovernanceFindings as jest.Mock).mockResolvedValue({
+      items: [],
+      nextCursor: null,
+    });
+  });
+
+  async function open() {
+    await act(async () => {
+      render(React.createElement(GovernanceLedger));
+    });
+    await waitFor(() => {
+      expect(governanceService.listGovernanceFindings).toHaveBeenCalled();
+    });
+  }
+
+  it('defaults to the heatmap window of 7 days, not 24 hours', async () => {
+    const before = Math.floor(Date.now() / 1000);
+    await open();
+
+    const { sinceTs, decision } = firstFetchArgs();
+    expect(decision).toBeNull();
+    expect(sinceTs).toBeGreaterThanOrEqual(before - 7 * 86_400);
+    expect(sinceTs).toBeLessThanOrEqual(before - 7 * 86_400 + 5);
+    const sevenDays = screen
+      .getAllByRole('option')
+      .find((el) => el.textContent === 'Last 7d');
+    expect(sevenDays?.getAttribute('data-active')).toBe('true');
+  });
+
+  it('opens with the window and decision of the clicked heatmap cell', async () => {
+    const since = 1_797_000_000 - (1_797_000_000 % 3600);
+    mockSearch = `sinceTs=${since}&untilTs=${since + 3600}&decision=deny`;
+
+    await open();
+
+    const args = firstFetchArgs();
+    expect(args.sinceTs).toBe(since);
+    expect(args.decision).toBe('deny');
+    // The window is shown in the custom range pickers, to the minute.
+    const from = screen.getByTestId('ledger-custom-from') as HTMLInputElement;
+    const to = screen.getByTestId('ledger-custom-to') as HTMLInputElement;
+    expect(Math.floor(new Date(from.value).getTime() / 1000)).toBe(since);
+    expect(Math.floor(new Date(to.value).getTime() / 1000)).toBe(since + 3600);
+  });
+
+  it('hides rows after the clicked cell window', async () => {
+    const since = 1_797_000_000 - (1_797_000_000 % 3600);
+    mockSearch = `sinceTs=${since}&untilTs=${since + 3600}&decision=deny`;
+    (governanceService.listGovernanceFindings as jest.Mock).mockResolvedValue({
+      items: [
+        finding({ findingId: 'in-window', requestingAgent: 'agent-in-window', decision: 'deny', timestamp: since + 60 }),
+        finding({ findingId: 'after-window', requestingAgent: 'agent-after-window', decision: 'deny', timestamp: since + 7200 }),
+      ],
+      nextCursor: null,
+    });
+
+    await open();
+
+    await waitFor(() => {
+      expect(screen.getByText(/agent-in-window/)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/agent-after-window/)).toBeNull();
+  });
+
+  it('keeps the cell window and reads an unknown decision as all', async () => {
+    mockSearch = 'sinceTs=1797000000&untilTs=1797003600&decision=bogus';
+
+    await open();
+
+    const args = firstFetchArgs();
+    expect(args.sinceTs).toBe(1797000000);
+    expect(args.decision).toBeNull();
+  });
+
+  it.each([
+    ['a non-numeric sinceTs', 'sinceTs=abc&untilTs=10&decision=deny'],
+    ['an until before since', 'sinceTs=2000&untilTs=1000'],
+  ])('falls back to the 7-day default for %s', async (_label, query) => {
+    mockSearch = query;
+    const before = Math.floor(Date.now() / 1000);
+
+    await open();
+
+    const { sinceTs, decision } = firstFetchArgs();
+    expect(decision).toBeNull();
+    expect(sinceTs).toBeGreaterThanOrEqual(before - 7 * 86_400);
+    expect(screen.queryByTestId('ledger-custom-from')).toBeNull();
   });
 });
 
