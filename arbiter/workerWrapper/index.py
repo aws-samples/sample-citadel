@@ -3500,6 +3500,14 @@ def process_event(event, context, message_attributes=None):
     try:
         policy_result = evaluate_supervisor_path_policies(
             agent_id=agent_name,
+            # CIT-796: policies are written by registry record id. The loaded
+            # item carries it as ``agentId`` after a pointer is followed, and
+            # as ``_canonicalRecordId`` on the pointer itself.
+            agent_ids={
+                alias
+                for alias in (agent.get('agentId'), agent.get('_canonicalRecordId'))
+                if isinstance(alias, str) and alias.strip()
+            },
             declared_tools=config.get('tools') or [],
             org_id=org_id,
             workflow_id=orchestration_id,
