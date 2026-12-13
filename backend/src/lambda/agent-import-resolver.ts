@@ -48,6 +48,7 @@ import {
   hasRoleFromEvent,
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { resolveKind } from "../utils/citadel-kind";
 import { callerMayReadRecordById } from "../utils/record-visibility";
 import { probeReachability } from "../utils/reachability-probe";
@@ -1922,6 +1923,16 @@ export async function attestAgentImport(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${agentId}`);
     }
+  } else if (
+    // A platform admin gets an organisation check only (CIT-657 PR 6,
+    // decision 67cfcecc P4 B), staged by the role-gate mode.
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#attestAgentImport",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${agentId}`);
   }
   auditCrossOrg(
     event,
@@ -2053,6 +2064,14 @@ export async function probeImportReachability(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#probeImportReachability",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,
@@ -2213,6 +2232,14 @@ async function loadImportForGatewayOp(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#loadImportForGatewayOp",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,
@@ -3237,6 +3264,14 @@ export async function acceptProposedManifestTier3(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#acceptProposedManifestTier3",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,

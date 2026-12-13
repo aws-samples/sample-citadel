@@ -12,6 +12,10 @@ import {
 } from "./permissions-boundaries";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import {
   APP_API_INVOKE_BURST_LIMIT_ENV,
@@ -159,6 +163,13 @@ export class GatewayStack extends cdk.Stack {
         // shared assertManifestAccess (registry-agent-record-resolver.ts).
         REGISTRY_ID: registryId,
         REGISTRY_GENERATION,
+        // Platform-admin write confinement (CIT-657 PR 6): the owner gate
+        // reads the role-gate mode (owned by BackendStack, referenced by
+        // deterministic name) when an admin publishes another organisation's
+        // app. ENVIRONMENT (above) labels the metric. Unset, the mode
+        // resolves to strict.
+        ROLE_GATE_PARAMETER: roleGateModeEnvironment(props.environment)
+          .ROLE_GATE_PARAMETER,
         // Legacy agents table lookup (getLegacyAgentRow) — without this,
         // every bound agent unresolved in the Registry silently fails the
         // publish approval-gate check instead of falling back correctly.
@@ -220,6 +231,13 @@ export class GatewayStack extends cdk.Stack {
 
     // eventBus put events to publish handler
     props.eventBus.grantPutEventsTo(this.publishHandler);
+    // Platform-admin write confinement (CIT-657 PR 6): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(this.publishHandler, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // idempotencyTable read/write to publish handler
     props.idempotencyTable.grantReadWriteData(this.publishHandler);

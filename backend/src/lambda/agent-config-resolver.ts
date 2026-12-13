@@ -24,11 +24,13 @@ import type {
   ListPendingApprovalsOptions,
 } from "../services/registry-service";
 import {
+  callerOrgClaim,
   extractOrgFromEvent,
   isAdminFromEvent,
   hasRoleFromEvent,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { assertRowOrg } from "../utils/row-org-access";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
@@ -66,7 +68,7 @@ import {
   type TrustPathResult,
 } from "../utils/trust-path";
 import { emitMetrics } from "../utils/emf";
-import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { auditCrossOrg, foreignOrgs } from "../utils/platform-admin-audit";
 import { assumeInspectedAnalysisClient } from "../utils/cross-account-trust-guard";
 import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
 import {
@@ -577,7 +579,13 @@ export const handler = async (
         const callerOrg = isAdminFromEvent(event)
           ? undefined
           : await requireCallerOrg(event, "AgentConfigResolver");
-        return await activateProjectAgents(projectId, callerOrg);
+        return await activateProjectAgents(
+          projectId,
+          callerOrg,
+          callerOrg === undefined
+            ? { event, site: "agent-config-resolver#handler" }
+            : undefined,
+        );
       }
 
       default:
@@ -2361,6 +2369,7 @@ function _extractSourceProjectId(
 export async function findProjectAgentRecords(
   projectId: string,
   orgId?: string,
+  adminWrite?: { event: unknown; site: string },
 ): Promise<RegistryRecord[]> {
   const registryService = getRegistryService();
 
@@ -2388,7 +2397,7 @@ export async function findProjectAgentRecords(
   // or absent orgId row passed through to any caller. Route through the
   // shared fail-closed helper instead, and stop hard-coding the ALL_ORGS
   // literal.
-  const candidates = gsiItems.filter((item) => {
+  let candidates = gsiItems.filter((item) => {
     if (!item.registryRecordId) return false;
     if (orgId !== undefined) {
       const rowOrgId = typeof item.orgId === "string" ? item.orgId : undefined;
@@ -2399,6 +2408,28 @@ export async function findProjectAgentRecords(
     }
     return true;
   });
+
+  // A platform admin is not filtered by organisation, but its write is
+  // confined to its own organisation (CIT-657 PR 6), staged by the role-gate
+  // mode: strict drops the records of other organisations, shadow and
+  // permissive keep them and record a would-block. A record without an
+  // organisation is not another organisation's.
+  if (adminWrite) {
+    const callerOrg = callerOrgClaim(adminWrite.event);
+    const isForeign = (item: Record<string, unknown>): boolean =>
+      foreignOrgs(callerOrg, item.orgId).length > 0;
+    const foreign = candidates.filter(isForeign);
+    if (
+      foreign.length > 0 &&
+      (await adminWriteRefused(
+        adminWrite.event,
+        adminWrite.site,
+        foreign.map((item) => item.orgId),
+      ))
+    ) {
+      candidates = candidates.filter((item) => !isForeign(item));
+    }
+  }
 
   // ── Step 3: Targeted getResource for each candidate's full record ────────
   // Kind gate: the GSI has no record-kind filter, and getResource('agent', id)
@@ -2476,6 +2507,7 @@ export async function findProjectAgentRecords(
 export async function activateProjectAgents(
   projectId: string,
   orgId?: string,
+  adminWrite?: { event: unknown; site: string },
 ): Promise<ActivateAgentsResult> {
   const registryService = getRegistryService();
   const result: ActivateAgentsResult = {
@@ -2488,7 +2520,7 @@ export async function activateProjectAgents(
 
   let records: RegistryRecord[];
   try {
-    records = await findProjectAgentRecords(projectId, orgId);
+    records = await findProjectAgentRecords(projectId, orgId, adminWrite);
   } catch (err) {
     if (err instanceof RegistryThrottledError) {
       return {

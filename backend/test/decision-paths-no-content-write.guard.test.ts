@@ -96,7 +96,12 @@ function makeEvent(
     identity: admin
       ? {
           sub: "admin-1",
-          claims: { sub: "admin-1", "custom:role": "admin" },
+          claims: {
+            sub: "admin-1",
+            "custom:role": "admin",
+            // The app's organisation: an admin writes its own organisation (CIT-657 PR 6).
+            "custom:organization": "org-1",
+          },
           "custom:role": "admin",
           "cognito:groups": ["admin"],
         }

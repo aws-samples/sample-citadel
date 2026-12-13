@@ -101,6 +101,7 @@ ALLOWED_MODULES = frozenset(
         "strands_tools",
         "requests",
         "common.ddb_marshalling",
+        "common.capabilities",
         # data handling and text
         "json",
         "base64",
