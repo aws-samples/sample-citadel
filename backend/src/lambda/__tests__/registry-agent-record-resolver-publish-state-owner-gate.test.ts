@@ -250,7 +250,7 @@ describe("updateApp — publish state is owner-only", () => {
         invokeHandler(
           makeEvent(
             { input: { appId: APP_ID, status: "PUBLISHED" } },
-            { userId: "admin-1", orgId: "unrelated-org", groups: ["admin"] },
+            { userId: "admin-1", orgId: APP_ORG, groups: ["admin"] },
           ),
         ),
       ).resolves.toBeDefined();

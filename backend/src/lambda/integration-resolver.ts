@@ -47,6 +47,7 @@ import {
 } from "../utils/auth-event";
 import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { hasPermission } from "../utils/auth";
 import { redactAuth } from "../utils/redact-auth";
 import {
@@ -600,6 +601,18 @@ async function createIntegration(
         "Access denied: orgId does not match caller's organization",
       );
     }
+  } else if (
+    // A platform admin creates only for its own organisation (CIT-657 PR 6),
+    // staged by the role-gate mode; refused before any write.
+    await adminWriteRefused(
+      event,
+      "integration-resolver#createIntegration",
+      input.orgId,
+    )
+  ) {
+    throw new Error(
+      "Access denied: orgId does not match caller's organization",
+    );
   }
   auditCrossOrg(
     event,

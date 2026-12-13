@@ -198,16 +198,35 @@ describe("assertWriteAllowed", () => {
       ).rejects.toThrow("requires editor role for app app-1");
     });
 
-    test("app-bound: admin bypasses the app ACL; the record is read for the audit only and a failed read does not deny", async () => {
+    test("app-bound: admin bypasses the app ACL of an app of its own organisation; a failed read is refused under strict (CIT-657 PR 6)", async () => {
       jest.spyOn(console, "error").mockImplementation(() => undefined);
-      getResourceMock.mockRejectedValue(new Error("registry down"));
+      const orgAdmin = {
+        info: { fieldName: "someField" },
+        identity: {
+          sub: "user-1",
+          claims: {
+            "cognito:groups": ["admin"],
+            "custom:organization": "org-1",
+          },
+        },
+      };
+      getResourceMock.mockResolvedValue(
+        manifestRecord({ orgId: "org-1", access: {} }),
+      );
       await expect(
-        assertWriteAllowed("workflow", ev(["admin"]), {
+        assertWriteAllowed("workflow", orgAdmin, {
           action: "update",
           appId: "app-1",
         }),
       ).resolves.toBeUndefined();
-      expect(getResourceMock).toHaveBeenCalledTimes(1);
+      getResourceMock.mockRejectedValue(new Error("registry down"));
+      await expect(
+        assertWriteAllowed("workflow", orgAdmin, {
+          action: "update",
+          appId: "app-1",
+        }),
+      ).rejects.toThrow("Access denied");
+      expect(getResourceMock).toHaveBeenCalledTimes(2);
     });
 
     test("app-bound: a registry lookup failure is a denial", async () => {
@@ -811,12 +830,23 @@ describe("assertAppOwner", () => {
     );
   });
 
-  test("lets an admin through; the record is read for the audit only and a failed read does not deny", async () => {
+  test("lets an admin of the app's organisation through without an owner entry; an unreadable record is refused (CIT-657 PR 6)", async () => {
     jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const orgAdmin = {
+      info: { fieldName: "someField" },
+      identity: {
+        sub: "user-1",
+        claims: { "cognito:groups": ["admin"], "custom:organization": "org-1" },
+      },
+    };
+    getResourceMock.mockResolvedValue(
+      manifestRecord({ orgId: "org-1", access: {} }),
+    );
+    await expect(assertAppOwner("app-1", orgAdmin)).resolves.toBeUndefined();
     getResourceMock.mockRejectedValue(new Error("registry down"));
-    await expect(
-      assertAppOwner("app-1", ev(["admin"])),
-    ).resolves.toBeUndefined();
-    expect(getResourceMock).toHaveBeenCalledTimes(1);
+    await expect(assertAppOwner("app-1", orgAdmin)).rejects.toThrow(
+      "Access denied",
+    );
+    expect(getResourceMock).toHaveBeenCalledTimes(2);
   });
 });

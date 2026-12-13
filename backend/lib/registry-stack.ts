@@ -97,6 +97,10 @@ import { buildImportDiscoveryPolicy } from "../src/utils/agent-import-policy";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import {
   grantLiveRoleRead,
@@ -375,7 +379,12 @@ export class RegistryStack extends cdk.Stack {
           // Tag-policy enforcement: reads the caller's organisation policy row
           // and the governance enforcement mode.
           ORGANIZATIONS_TABLE: props.organisationTable.tableName,
-          ENVIRONMENT: props.environment,
+          // Platform-admin write confinement (CIT-657 PR 6): the import
+          // write sites read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) when an admin writes to another
+          // organisation's import. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           // Legacy window for the test-invoke / probe adapter path
           // (utils/import-invoke-identity.ts); unset by default.
           ...importInvokeLegacyCutoffEnv(this),
@@ -389,6 +398,13 @@ export class RegistryStack extends cdk.Stack {
     );
 
     props.agentEventBus.grantPutEventsTo(agentImportResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 6): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(agentImportResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // Cross-account hops this function runs: each assumes a customer role with
     // the organisation's external id, so its role is a trust policy principal.

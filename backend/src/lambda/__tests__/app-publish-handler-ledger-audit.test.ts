@@ -40,7 +40,9 @@ import {
   EventBridgeClient,
   PutEventsCommand,
 } from "@aws-sdk/client-eventbridge";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import { mockClient } from "aws-sdk-client-mock";
+import { __resetRoleGateModeForTest } from "../../utils/role-gate-mode";
 
 import {
   seedMockRegistry,
@@ -53,6 +55,7 @@ const apiGwMock = mockClient(ApiGatewayV2Client);
 const cwLogsMock = mockClient(CloudWatchLogsClient);
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const ebMock = mockClient(EventBridgeClient);
+const ssmMock = mockClient(SSMClient);
 
 jest.mock("../../services/registry-service", () => {
   const { getMockRegistryService } = jest.requireActual(
@@ -262,7 +265,13 @@ describe("app-publish-handler — app-publish-approval ledger audit row", () => 
     );
   });
 
-  test("an admin publishing from another org stamps the APP's org, not the admin's", async () => {
+  test("an admin publishing from another org stamps the APP's org, not the admin's (role-gate mode shadow: strict refuses it, CIT-657 PR 6)", async () => {
+    process.env.ROLE_GATE_PARAMETER = "/citadel/authz/role-gate/test";
+    __resetRoleGateModeForTest();
+    ssmMock.reset();
+    ssmMock
+      .on(GetParameterCommand)
+      .resolves({ Parameter: { Value: "shadow" } });
     seedApp({ status: "ACTIVE", access: {}, createdBy: null });
 
     await handler(
@@ -274,6 +283,32 @@ describe("app-publish-handler — app-publish-approval ledger audit row", () => 
     );
 
     expect(mockWriteAuditRow.mock.calls[0][0].orgId).toBe(APP_ORG);
+    delete process.env.ROLE_GATE_PARAMETER;
+    __resetRoleGateModeForTest();
+  });
+
+  test("strict: an admin of another org is refused before any ledger row (CIT-657 PR 6)", async () => {
+    process.env.ROLE_GATE_PARAMETER = "/citadel/authz/role-gate/test";
+    __resetRoleGateModeForTest();
+    ssmMock.reset();
+    ssmMock
+      .on(GetParameterCommand)
+      .resolves({ Parameter: { Value: "strict" } });
+    seedApp({ status: "ACTIVE", access: {}, createdBy: null });
+
+    await expect(
+      handler(
+        makeEvent("publishApp", {
+          userId: ATTACKER_ID,
+          orgId: OTHER_ORG,
+          groups: ["admin"],
+        }),
+      ),
+    ).rejects.toThrow("Access denied: requires owner role");
+
+    expect(mockWriteAuditRow).not.toHaveBeenCalled();
+    delete process.env.ROLE_GATE_PARAMETER;
+    __resetRoleGateModeForTest();
   });
 
   test("the row is written only after the status update and event emission", async () => {

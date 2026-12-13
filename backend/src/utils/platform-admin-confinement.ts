@@ -28,6 +28,13 @@ import { auditWriteWouldBlock, foreignOrgs } from "./platform-admin-audit";
 import { getRoleGateMode } from "./role-gate-mode";
 
 /**
+ * Target for a write whose row cannot be read, so its organisation is unknown
+ * (a registry read that failed). It names no organisation of the caller's, so
+ * strict refuses the write and shadow and permissive record a would-block.
+ */
+export const UNREADABLE_TARGET_ORG = "(unreadable)";
+
+/**
  * Whether a platform-admin write on `target` must be refused. The caller has
  * already established that the caller is a platform admin. `target` is the
  * organisation of the row, an array of them, or a function returning either

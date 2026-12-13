@@ -2884,10 +2884,15 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // Tag-policy enforcement (CIT-042): governance enforcement mode. CDK
     // merges ssm:GetParameter grants into one statement — the pre-existing
     // gateway-id param is included alongside the two new governance params.
+    // CIT-657 PR 6: the import write sites read the role-gate mode
+    // (utils/platform-admin-confinement.ts), so the same statement gains the
+    // role-gate parameter (read-only, that one parameter). Confirmed via
+    // `bash scripts/split-gates.sh dev`.
     {
       effect: "Allow",
       actions: ["ssm:GetParameter"],
       resources: [
+        "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/gateway-id-dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/effective_at/dev",
         "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/governance/enforce/dev",

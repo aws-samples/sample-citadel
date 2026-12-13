@@ -24,8 +24,9 @@
  * read is kept and audited; a cross-organisation write is confined to the
  * caller's own organisation in PR 4, 5 or 6. `confined` marks a site whose
  * write path is confined (PR 4: assertRowOrg and the sites that close through
- * it; PR 5: assertProjectAccess and assertProjectOrgAccess); `confine-pr6` is
- * not yet.
+ * it; PR 5: assertProjectAccess and assertProjectOrgAccess; PR 6: the
+ * resolver-local sites). No group (c) write site is left unconfined, and the
+ * guard fails on any other decision for one.
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -36,12 +37,7 @@ type Marker = (typeof MARKERS)[number];
 
 const GROUPS = ["a", "b", "c"] as const;
 const ACCESS = ["read", "write", "read+write"] as const;
-const DECISIONS = [
-  "keep",
-  "keep-and-audit",
-  "confined",
-  "confine-pr6",
-] as const;
+const DECISIONS = ["keep", "keep-and-audit", "confined"] as const;
 
 interface FixtureRow {
   readonly file: string;
@@ -509,9 +505,9 @@ describe("CIT-657 the guard fails on drift, naming file and function", () => {
   });
 });
 
-/** A site whose write path is confined, or is to be confined in PR 5 or 6. */
+/** A site whose write path is confined (PRs 4 to 6). */
 function isConfineDecision(decision: string): boolean {
-  return decision === "confined" || decision.startsWith("confine-pr");
+  return decision === "confined";
 }
 
 describe("CIT-657 the fixture is well formed and follows Option 3", () => {
@@ -561,7 +557,7 @@ describe("CIT-657 the fixture is well formed and follows Option 3", () => {
     expect(wrong.map((r) => `${r.file} ${r.function}`)).toEqual([]);
   });
 
-  test("a cross-organisation write, or a gate with write callers, is confined in PR 4, 5 or 6", () => {
+  test("a cross-organisation write, or a gate with write callers, is confined (PRs 4 to 6)", () => {
     const wrong = fixture.sites.filter(
       (r) =>
         r.group === "c" &&
@@ -595,12 +591,33 @@ describe("CIT-657 the fixture is well formed and follows Option 3", () => {
     ).toBe("confined");
   });
 
-  test("the sites the write paths of assertRowOrg (PR 4) and of the project helpers (PR 5) close are confined (plan sites 1, 4, 5, 31, 32, 35, 36)", () => {
+  test("the confined sites are the write paths of assertRowOrg (PR 4), of the project helpers (PR 5) and the resolver-local writes (PR 6)", () => {
     const confined = fixture.sites
       .filter((r) => r.decision === "confined")
       .map((r) => r.planSite)
       .sort((x, y) => (x ?? 0) - (y ?? 0));
-    expect(confined).toEqual([1, 4, 5, 31, 32, 35, 36]);
+    expect(confined).toEqual([
+      1, 4, 5, 8, 18, 24, 31, 32, 35, 36, 38, 39, 40, 41, 42, 43, 44,
+    ]);
+  });
+
+  test("the sites left as reads are the group (c) rows of access read; the tenant content reads are named as a follow-up", () => {
+    const left = fixture.sites.filter(
+      (r) => r.group === "c" && r.decision !== "confined",
+    );
+    expect(left.every((r) => r.access === "read")).toBe(true);
+    const followUp = left
+      .filter((r) => /follow-up row/.test(r.note ?? ""))
+      .map((r) => r.planSite)
+      .sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(followUp).toEqual([11, 46, 47]);
+    const readersOfConfined = fixture.sites
+      .filter(
+        (r) => r.decision === "confined" && /follow-up row/.test(r.note ?? ""),
+      )
+      .map((r) => r.planSite)
+      .sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(readersOfConfined).toEqual([35, 36]);
   });
 
   test("the classification totals are 97 sites: 5 in (a), 45 in (b), 47 in (c)", () => {
