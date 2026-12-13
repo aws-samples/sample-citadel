@@ -83,8 +83,8 @@ export async function checkLiveAuthority(
   const iat = epochSeconds(identityOf(event).claims?.iat);
   if (iat === undefined) return deny("iat_missing");
 
-  const table = process.env.USER_ORG_MEMBERSHIP_TABLE;
-  if (!table) {
+  const membershipTable = process.env.USER_ORG_MEMBERSHIP_TABLE;
+  if (!membershipTable) {
     console.error("live-authz: USER_ORG_MEMBERSHIP_TABLE is not configured");
     return deny("liveauthz_lookup_failed");
   }
@@ -93,7 +93,7 @@ export async function checkLiveAuthority(
   try {
     const res = await docClient.send(
       new GetCommand({
-        TableName: table,
+        TableName: membershipTable,
         Key: { sub },
         ProjectionExpression: "orgName, revokedBefore",
         ConsistentRead: true,
@@ -149,8 +149,8 @@ export async function readLiveMembershipRole(
   const sub = nonEmptyString(readClaim(event, "sub"));
   if (!sub) return { ok: false, reason: "sub_missing" };
 
-  const table = process.env.USER_ORG_MEMBERSHIP_TABLE;
-  if (!table) {
+  const membershipTable = process.env.USER_ORG_MEMBERSHIP_TABLE;
+  if (!membershipTable) {
     console.error("live-authz: USER_ORG_MEMBERSHIP_TABLE is not configured");
     return { ok: false, reason: "lookup_failed" };
   }
@@ -159,7 +159,7 @@ export async function readLiveMembershipRole(
   try {
     const res = await docClient.send(
       new GetCommand({
-        TableName: table,
+        TableName: membershipTable,
         Key: { sub },
         // `sub` is always on a row, so a row without a role still comes back
         // as an Item and is told apart from no row at all. `role` is a

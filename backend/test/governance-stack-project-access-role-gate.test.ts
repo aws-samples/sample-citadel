@@ -325,15 +325,21 @@ describe("GovernanceStack — project-access write confinement wiring (CIT-657 P
   );
 
   test.each(FUNCTIONS)(
-    "%s may read the role-gate parameter only (one ssm:GetParameter statement)",
+    "%s may read the role-gate and live-membership parameters only (two ssm:GetParameter statements)",
     (handler) => {
       const { roleRef } = lambdaByHandler(handler);
       const statements = ssmStatementsOf(roleRef);
-      expect(statements).toHaveLength(1);
-      expect(statements[0]).toEqual({
+      expect(statements).toHaveLength(2);
+      expect(statements).toContainEqual({
         Action: "ssm:GetParameter",
         Effect: "Allow",
         Resource: PARAM_ARN,
+      });
+      // CIT-801: the live check of the shared tenancy primitives.
+      expect(statements).toContainEqual({
+        Action: "ssm:GetParameter",
+        Effect: "Allow",
+        Resource: PARAM_ARN.replace("role-gate", "live-membership"),
       });
     },
   );

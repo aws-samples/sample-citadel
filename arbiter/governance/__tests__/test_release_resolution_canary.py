@@ -98,7 +98,7 @@ def test_canary_key_below_threshold_resolves_candidate(
     _wire(
         monkeypatch,
         _canary_pointer(5000),  # orch-42 bucket 1817 < 5000 -> candidate
-        {"rel-stable": {"releaseId": "rel-stable"}, "rel-candidate": {"releaseId": "rel-candidate"}},
+        {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}, "rel-candidate": {"releaseId": "rel-candidate", "agentTargetId": "agent-1"}},
     )
     result = resolve_release(
         org_id="org-1",
@@ -109,7 +109,7 @@ def test_canary_key_below_threshold_resolves_candidate(
     assert result.status == ReleaseResolutionStatus.RESOLVED
     assert result.arm == "candidate"
     assert result.resolved_release_id == "rel-candidate"
-    assert result.release == {"releaseId": "rel-candidate"}
+    assert result.release == {"releaseId": "rel-candidate", "agentTargetId": "agent-1"}
 
 
 def test_canary_key_above_threshold_resolves_stable(
@@ -118,7 +118,7 @@ def test_canary_key_above_threshold_resolves_stable(
     _wire(
         monkeypatch,
         _canary_pointer(1000),  # orch-42 bucket 1817 >= 1000 -> stable
-        {"rel-stable": {"releaseId": "rel-stable"}, "rel-candidate": {"releaseId": "rel-candidate"}},
+        {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}, "rel-candidate": {"releaseId": "rel-candidate", "agentTargetId": "agent-1"}},
     )
     result = resolve_release(
         org_id="org-1",
@@ -137,7 +137,7 @@ def test_canary_present_but_no_stickiness_key_resolves_stable(
     _wire(
         monkeypatch,
         _canary_pointer(5000),
-        {"rel-stable": {"releaseId": "rel-stable"}},
+        {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}},
     )
     # No key threaded -> safe stable arm, never candidate.
     result = resolve_release(
@@ -156,7 +156,7 @@ def test_no_canary_is_backward_compatible_stable(
         "agentTargetId_environment": "agent-1#PROD",
         "releaseId": "rel-stable",
     }
-    _wire(monkeypatch, pointer, {"rel-stable": {"releaseId": "rel-stable"}})
+    _wire(monkeypatch, pointer, {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}})
     result = resolve_release(
         org_id="org-1",
         agent_target_id="agent-1",
@@ -174,7 +174,7 @@ def test_dangling_candidate_is_lookup_failed(
     _wire(
         monkeypatch,
         _canary_pointer(5000),  # -> candidate arm
-        {"rel-stable": {"releaseId": "rel-stable"}},  # candidate row MISSING
+        {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}},  # candidate row MISSING
     )
     result = resolve_release(
         org_id="org-1",
@@ -194,7 +194,7 @@ def test_malformed_canary_degrades_to_stable(
         "releaseId": "rel-stable",
         "canary": {"candidateReleaseId": "rel-candidate"},  # missing salt/percent
     }
-    _wire(monkeypatch, pointer, {"rel-stable": {"releaseId": "rel-stable"}})
+    _wire(monkeypatch, pointer, {"rel-stable": {"releaseId": "rel-stable", "agentTargetId": "agent-1"}})
     result = resolve_release(
         org_id="org-1",
         agent_target_id="agent-1",

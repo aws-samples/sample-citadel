@@ -40,15 +40,19 @@ def _with_approval_fields(config: dict, item: dict) -> dict:
     off whatever cache item it is given; the config dict IS that cache item
     at the supervisor choke point, so both fields must survive the
     scan/get_item -> config-dict projection this module already performs.
-    Additive only — never overwrites an existing key of the same name on
-    ``config`` itself (there is none today), and absent on the raw item
-    simply means absent on the config (resolve_record_approval already
-    treats a missing 'registryStatus' key as MISSING_STATUS, not a crash).
+    ``registryStatus``, ``createdAt``, ``orgId`` and ``agentId`` are governance
+    fields: the row's value always wins over a key of the same name inside the
+    config JSON, which is caller-written. A field absent on the raw item is
+    absent on the config (resolve_record_approval already treats a missing
+    'registryStatus' key as MISSING_STATUS, not a crash).
     """
-    # Carry the row's agentId (never overriding one the config declares) so
-    # tool-spec validation warnings can name the offending record.
+    # The row's agentId is the registry record id that the release gate keys
+    # its pointer lookup on and that tool-spec validation warnings name. A
+    # config must never choose it (CIT-797); a row without one leaves none.
     if 'agentId' in item:
-        config.setdefault('agentId', item['agentId'])
+        config['agentId'] = item['agentId']
+    else:
+        config.pop('agentId', None)
     if 'registryStatus' in item:
         config['registryStatus'] = item['registryStatus']
     if 'createdAt' in item:

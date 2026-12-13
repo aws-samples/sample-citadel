@@ -58,6 +58,7 @@ import { describeAlarm } from "./runbook-links";
 import {
   grantLiveRoleRead,
   liveMembershipParameterName,
+  wireLiveMembershipReads,
 } from "./live-membership";
 import {
   USER_SUB_INVALIDATION_FILTER_VTL,
@@ -98,6 +99,7 @@ export interface ProjectsStackProps extends cdk.StackProps {
 export class ProjectsStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ProjectsStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // These literals match the CDK L2 defaults for
     // appsync.MappingTemplate.lambdaRequest() / lambdaResult() exactly

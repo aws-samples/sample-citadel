@@ -12,6 +12,7 @@ import {
   extractOrgFromEvent,
   isAdminFromEvent,
 } from "./auth-event";
+import { assertLiveAuthorityOnce } from "./live-authz-event";
 import { adminWriteRefused } from "./platform-admin-confinement";
 import {
   auditCrossOrg,
@@ -53,6 +54,8 @@ export async function assertRowOrg(
   access: PlatformAdminAccess,
 ): Promise<void> {
   if (isAdminFromEvent(event)) {
+    // CIT-801: the admin group is the token's; the live row must still agree.
+    await assertLiveAuthorityOnce(event);
     if (
       access === "write" &&
       (await adminWriteRefused(

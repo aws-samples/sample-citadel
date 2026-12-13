@@ -128,18 +128,52 @@ def _candidate_tools(declared: Iterable[Any], policies: Iterable[Any]) -> list[s
     return list(seen)
 
 
-def _applicable_blocking(policies: list[Any], agent_id: str, org_id: str) -> list[Any]:
+def _alias_set(agent_id: str, agent_ids: Iterable[Any] | None) -> frozenset[str]:
+    """Every id this agent is known by: the dispatch name the child runs under
+    (``agent_id``) plus its registry record ids.  Blank and non-string values
+    and ``*`` are dropped, so an alias can never widen a policy."""
+    aliases = {agent_id}
+    for alias in agent_ids or ():
+        if isinstance(alias, str) and alias.strip():
+            aliases.add(alias)
+    aliases.discard(WILDCARD)
+    return frozenset(aliases)
+
+
+def _under_dispatch_id(policy: Any, agent_id: str) -> Any:
+    """The policy with an agent selector that names one of this agent's other
+    ids rewritten to ``agent_id``, the id the child runs under (CIT-796).  The
+    child compares each delivered selector with that id by equality, so a
+    selector that kept the record id would never match there.  ``*`` and a
+    selector already equal to ``agent_id`` come back unchanged."""
+    if policy.selector.agent_id in (WILDCARD, agent_id):
+        return policy
+    return dataclasses.replace(
+        policy,
+        selector=dataclasses.replace(policy.selector, agent_id=agent_id),
+    )
+
+
+def _applicable_blocking(
+    policies: list[Any],
+    agent_id: str,
+    org_id: str,
+    aliases: frozenset[str] | None = None,
+) -> list[Any]:
     """Enabled ``deny`` / ``require_approval`` policies of this organisation
-    whose agent selector covers ``agent_id``, strongest first."""
+    whose agent selector is ``*`` or one of the agent's ids (``aliases``;
+    ``agent_id`` alone when none are given), strongest first.  A selector that
+    names another id of the agent is returned under ``agent_id``."""
     from governance.approval_policy import specificity
 
+    ids = aliases if aliases else frozenset({agent_id})
     found = [
-        policy
+        _under_dispatch_id(policy, agent_id)
         for policy in policies
         if policy.enabled
         and policy.action in _BLOCKING_ACTIONS
         and not (org_id and policy.org_id and policy.org_id != org_id)
-        and policy.selector.agent_id in (WILDCARD, agent_id)
+        and (policy.selector.agent_id == WILDCARD or policy.selector.agent_id in ids)
     ]
     return sorted(
         found,
@@ -153,7 +187,11 @@ def _applicable_blocking(policies: list[Any], agent_id: str, org_id: str) -> lis
 
 
 def _strongest_blocking_match(
-    policies: list[Any], agent_id: str, tool: str, org_id: str
+    policies: list[Any],
+    agent_id: str,
+    tool: str,
+    org_id: str,
+    aliases: frozenset[str] | None = None,
 ) -> Any | None:
     """The most specific enabled ``deny``/``require_approval`` policy that covers
     ``tool`` for this agent, with argument conditions treated as satisfied."""
@@ -170,7 +208,7 @@ def _strongest_blocking_match(
         args=None,
         org_id=org_id,
     )
-    for policy in _applicable_blocking(policies, agent_id, org_id):
+    for policy in _applicable_blocking(policies, agent_id, org_id, aliases):
         loosened = dataclasses.replace(policy.selector, arg_match=())
         if selector_matches(loosened, context):
             return policy
@@ -228,8 +266,15 @@ def evaluate_supervisor_path_policies(
     write_finding_fn: Callable[[Any], None] | None = None,
     emit_would_block_fn: Callable[[int], None] | None = None,
     declared_only: bool = False,
+    agent_ids: Iterable[str] | None = None,
 ) -> SupervisorPolicyResult:
     """Apply the organisation's approval policies to one supervisor dispatch.
+
+    ``agent_id`` is the id the child runs under (the dispatch name).
+    ``agent_ids`` are the agent's other ids, normally its registry record id
+    (CIT-796): a policy applies when its ``selector.agentId`` is ``*``,
+    ``agent_id`` or one of them.  Policies are written by record id, and the
+    selectors delivered to the child are rewritten to ``agent_id``.
 
     ``enabled`` is the caller's ``APPROVAL_POLICIES_TABLE`` check, the same
     condition the node path uses.  Raises :class:`SupervisorPolicyUnavailable`
@@ -276,6 +321,7 @@ def evaluate_supervisor_path_policies(
     if rejected:
         logger.error('approval policy rows rejected as malformed: %d', rejected)
 
+    aliases = _alias_set(agent_id, agent_ids)
     matches: list[PolicyMatch] = []
     if declared_only:
         candidates = list(
@@ -286,13 +332,13 @@ def evaluate_supervisor_path_policies(
     else:
         candidates = _candidate_tools(declared_tools, policies)
     for tool in candidates:
-        winner = _strongest_blocking_match(policies, agent_id, tool, org)
+        winner = _strongest_blocking_match(policies, agent_id, tool, org, aliases)
         if winner is not None:
             matches.append(
                 PolicyMatch(tool, winner.policy_id, winner.version, winner.action)
             )
 
-    applicable = _applicable_blocking(policies, agent_id, org)
+    applicable = _applicable_blocking(policies, agent_id, org, aliases)
     matched_ids = {m.policy_id for m in matches}
     # Policies no declared or exactly named tool accounts for: they can only
     # bite at call time, in the child.

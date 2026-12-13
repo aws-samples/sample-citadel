@@ -16,6 +16,7 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import { assertLiveAuthorityOnce } from "./live-authz-event";
 import { projectAccessAllowed } from "./project-access-policy";
 import { adminWriteRefused } from "./platform-admin-confinement";
 import {
@@ -113,6 +114,16 @@ export async function assertProjectAccess(
   // Admin: cross-org READS of EXISTING projects pass and are audited; a WRITE
   // on another organisation's project is confined (CIT-657 PR 5).
   if (isAdminFromEvent(event)) {
+    // CIT-801: the admin group is the token's; the live row must still agree.
+    try {
+      await assertLiveAuthorityOnce(event);
+    } catch (err) {
+      console.error("assertProjectAccess: live authority refused", {
+        projectId,
+        err,
+      });
+      throw new ProjectAccessDeniedError("Access denied");
+    }
     if (
       access === "write" &&
       (await adminWriteRefused(

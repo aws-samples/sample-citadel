@@ -34,6 +34,11 @@ const mockDeserializeCustomMetadata = jest.fn(
   },
 );
 
+// CIT-801: the tenancy primitives read the live membership row; these events
+// carry no session, so the check is not the subject here.
+jest.mock("../../utils/live-authz-event", () => ({
+  assertLiveAuthorityOnce: jest.fn().mockResolvedValue(undefined),
+}));
 jest.mock("../../services/registry-service", () => {
   const MockRegistryService = jest.fn().mockImplementation(() => ({
     listResources: jest.fn(),
