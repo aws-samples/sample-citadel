@@ -286,7 +286,7 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 
 ## Capability brokers
 
-A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783). It holds no broker yet: no function in any stack is built from it, the role minter (CIT-782) and the agent-side helper (CIT-784) are separate work, and until they land nothing can call one.
+A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the one broker built on it so far, `cap-http` (CIT-785). The role minter (CIT-782) is merged; the agent-side helper (CIT-784) is separate work, so no agent code can call a broker yet.
 
 `createCapabilityBroker` (`backend/src/capabilities/broker.ts`) wraps a capability's `handle` function in five steps. Each one refuses on failure, and the caller gets only a status code and a short code.
 
@@ -300,7 +300,41 @@ Every call that reaches step 3 leaves one `capability-call` ledger row ([GOVERNA
 
 Limits to know. The identity is trustworthy only because the function URL is the only way in: a principal that holds `lambda:InvokeFunction` on a broker can hand it a forged request context. The construct adds no invoke permission of any kind (no `AWS::Lambda::Permission`), and the integration role policy (CIT-782) must grant `lambda:InvokeFunctionUrl` on `citadel-cap-*` and not `lambda:InvokeFunction`. The index is eventually consistent, so an integration deleted a moment ago can still resolve until its role is gone (CIT-782). A call that passes the minute counter and then fails the day counter keeps its minute slot. A failed capability keeps its day slot and its `permit` row, which records that the call was admitted, not how it ended.
 
-`CapabilityBroker` and `CapabilityCountersTable` (`backend/lib/capability-broker.ts`) provision a broker named `citadel-cap-{capability}-{env}` and the counters table. The broker role holds `dynamodb:Query` on `IntegrationIdIndex` only, `dynamodb:UpdateItem` on the counters table and `dynamodb:PutItem` on the governance ledger table, each on one resource, plus the standard Lambda log policy, and nothing else until a capability adds its own grant. `backend/test/capability-broker.test.ts` reads these grants and the `AWS_IAM` auth type from the synthesised template.
+`CapabilityBroker` and `CapabilityCountersTable` (`backend/lib/capability-broker.ts`) provision a broker named `citadel-cap-{capability}-{env}` and the counters table. The broker role holds `dynamodb:Query` on `IntegrationIdIndex` only, `dynamodb:UpdateItem` on the counters table and `dynamodb:PutItem` on the governance ledger table, each on one resource, plus the standard Lambda log policy, and nothing else until a capability adds its own grant. `backend/test/capability-broker.test.ts` reads these grants and the `AWS_IAM` auth type from the synthesised template. The arbiter stack builds the counters table and the `cap-http` broker (the backend template is removals-only under the split gates, and the arbiter stack owns the ledger table the brokers write).
+
+### The HTTP broker (`cap-http`, CIT-785)
+
+`citadel-cap-http-{env}` (`backend/src/lambda/cap-http-broker.ts`; logic in `backend/src/capabilities/http/`) lets an agent call an HTTPS API that the operator registered on the agent's integration. The agent sends `{ endpoint, method?, path, query?, headers?, body? }`: a registered name and a path. There is no field for a URL, a host, a port or a scheme, and any other key is refused with 400.
+
+The operator registers endpoints in the integration's configuration and keeps the credential in a secret:
+
+```json
+{
+  "endpoints": {
+    "billing": {
+      "baseUrl": "https://api.example.com/v1",
+      "methods": ["GET", "POST"],
+      "secretArn": "arn:aws:secretsmanager:<region>:<account>:secret:/citadel/integrations/<orgId>/cap-http/billing-XXXXXX",
+      "authHeader": "Authorization"
+    }
+  }
+}
+```
+
+`secretArn` and `authHeader` are optional (the header defaults to `Authorization`). The secret's `SecretString` is a JSON object `{"value": "<the whole header value>"}`; a secret without a string `value` is refused, so a connector's credentials (`apiToken` and the like) cannot be sent by naming them.
+
+Each call runs these checks in order. A refusal in steps 1 to 3 happens before any DNS lookup, any AWS call and any connection; step 4 refuses after the lookup and before the secret is read and before any connection:
+
+1. **Request**: only the keys above, `method` one of `GET HEAD POST PUT PATCH DELETE` (default `GET`), headers limited to `accept`, `accept-language` and `content-type`, a body only on `POST`, `PUT` and `PATCH`.
+2. **Registration**: the endpoint is registered on this integration (own properties only), and the registration is safe on every call: `https://` with a DNS name (an IP literal, `localhost`, a trailing dot, a port, credentials, a query or a fragment is refused), a base path with no `.` or `..` segment even percent-encoded, a method list, an auth header that is not one of the request's own framing headers, and a secret that is in this region and account and named `/citadel/integrations/<this organisation>/cap-http/<name>`. The text is checked as written, not as a URL parser would normalise it.
+3. **Method and path**: the method is one the endpoint lists (405 otherwise); the path starts with `/`, has no `//`, no `?`, `#`, backslash, space or control character, and no dot segment or encoded separator; the query is a flat object of strings, numbers and booleans.
+4. **Target**: the registered host is resolved by the broker and every address of the answer must be public unicast. A private, loopback, link-local (instance metadata `169.254.169.254`, container credentials `169.254.170.2`), carrier-grade NAT, multicast, reserved or documentation IPv4 address refuses the call, and so does any IPv6 address outside `2000::/3` or inside a special-purpose block, and any IPv4-mapped, NAT64, 6to4 or Teredo form. One bad address in the answer refuses the whole answer. The answer is 403 `target_blocked`.
+5. **Credential**: the secret is read and its value is put in the registered header. The value is printable ASCII, up to 4096 characters, and is never returned or logged.
+6. **Request**: the connection goes to the address that was checked (the socket's lookup returns only that address), with the certificate verified against the registered host name, TLS 1.2 or later and port 443. A 3xx answer is refused with 502 `redirect_refused` and its `Location` is not followed or shown. The request is cut off after 10 seconds (504 `upstream_timeout`) and the response after 1 MiB (502 `response_too_large`).
+
+The answer is `{ status, headers: { contentType, etag, lastModified, retryAfter }, bodyEncoding: "utf8" | "base64", body }`. An upstream 4xx or 5xx is returned as data, not as an error. No cookie or other response header reaches the agent. The caps are per integration: 60 calls a minute and 5000 a day (framework step 3).
+
+Limits to know. The IAM grant of the broker role is `secretsmanager:GetSecretValue` on `/citadel/integrations/*/cap-http/*` in this account and region: IAM cannot name the organisation, because one role serves every organisation, so the organisation is pinned in the handler before the secret is requested, and a secret named under another organisation's `cap-http/` path is refused (`backend/src/capabilities/http/endpoints.ts`). Whoever can update an integration can change its endpoints, as with any configuration; the broker only holds each call to what is registered at that moment. The credential goes to the registered host and to no other. The broker does not stop agent code from opening its own connections: `requests` is still on the code validator's allowlist, and whether the worker has direct internet egress is the open question of CIT-781. Until that is closed, the broker limits what goes through it and nothing else. Registered hosts must be public: an endpoint behind a private address is refused by design.
 
 ## File Locations
 
@@ -322,3 +356,6 @@ Limits to know. The identity is trustworthy only because the function URL is the
 | `backend/src/capabilities/` | Capability broker framework: identity, integration lookup, counters, `createCapabilityBroker` |
 | `backend/lib/capability-broker.ts` | CDK constructs for a broker and the shared counters table |
 | `backend/src/capabilities/__tests__/` and `backend/test/capability-broker.test.ts` | Framework and template tests |
+| `backend/src/capabilities/http/` | `cap-http`: registered endpoints and paths (`endpoints.ts`), address check (`ip-guard.ts`), pinned HTTPS transport (`transport.ts`), the capability (`handler.ts`), DNS and Secrets Manager (`deps.ts`) |
+| `backend/src/lambda/cap-http-broker.ts` | Entry of the `cap-http` broker |
+| `backend/src/capabilities/http/__tests__/`, `backend/src/lambda/__tests__/cap-http-broker.test.ts` and `backend/test/cap-http-broker-stack.test.ts` | `cap-http` unit, end-to-end (faked) and template tests |
