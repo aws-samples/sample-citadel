@@ -24,7 +24,8 @@ interface FixtureRow {
   readonly file: string;
   readonly function: string;
   readonly group: string;
-  readonly access: "read" | "content-read" | "write" | "read+write";
+  readonly access:
+    "read" | "content-read" | "write" | "read+write" | "content-read+write";
   readonly planSite?: number;
 }
 
@@ -272,7 +273,10 @@ describe("CIT-657 every group (c) site audits its use", () => {
     for (const call of allCalls) {
       const row = call.site ? rows.get(call.site) : undefined;
       if (!row) continue;
-      if (row.access === "read+write") continue; // the caller decides
+      // The caller decides (a shared gate, the project helpers).
+      if (row.access === "read+write" || row.access === "content-read+write") {
+        continue;
+      }
       if (!call.accessIsLiteral) {
         problems.push(`${call.site}: access is not a literal`);
       } else if (call.access !== row.access) {

@@ -69,7 +69,7 @@ describe("project-subscription-authorizer", () => {
         "my-proj",
         "user-123",
         expect.anything(),
-        "read",
+        "content-read",
       );
     });
   });
@@ -129,7 +129,7 @@ describe("project-subscription-authorizer", () => {
         "my-missing-proj",
         "user-123",
         expect.anything(),
-        "read",
+        "content-read",
       );
     });
   });

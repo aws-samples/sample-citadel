@@ -695,6 +695,12 @@ export class ProjectsStack extends cdk.Stack {
           SESSION_BUCKET: `citadel-sessions-${props.environment}-${this.account}-${this.region}`,
           PDF_GENERATOR_FUNCTION: `citadel-pdf-generator-${props.environment}`,
           PROJECTS_TABLE: props.projectsTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 8): the
+          // project helpers read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) for an admin's use of another
+          // organisation's project. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.minutes(6), // PDF generation can take up to 5 min
         logGroup: new logs.LogGroup(this, "DocumentResolverFunctionLogs", {
@@ -705,6 +711,11 @@ export class ProjectsStack extends cdk.Stack {
     );
 
     props.projectsTable.grantReadData(documentResolverFunction);
+    grantRoleGateModeRead(documentResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     const sessionBucketArn = `arn:aws:s3:::citadel-sessions-${props.environment}-${this.account}-${this.region}`;
     documentResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
@@ -1188,6 +1199,12 @@ $util.toJson($ctx.result)`;
         environment: {
           SESSION_MEMORY_TABLE: sessionMemoryTableName,
           PROJECTS_TABLE: props.projectsTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 8): the
+          // project helpers read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) for an admin's use of another
+          // organisation's project. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1210,6 +1227,11 @@ $util.toJson($ctx.result)`;
     );
     // Project-access gate (assertProjectAccess) reads the project row.
     props.projectsTable.grantReadData(assessmentProgressResolverFunction);
+    grantRoleGateModeRead(assessmentProgressResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const assessmentProgressLambdaDataSource = makeLambdaDataSource(
       "AssessmentProgress",
@@ -1417,6 +1439,12 @@ $util.toJson($ctx.result)`;
           // mirrors the chatter authorizer: always strict, reads the
           // membership row directly rather than Cognito.
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 8): the
+          // project helpers read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) for an admin's use of another
+          // organisation's project. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1436,6 +1464,11 @@ $util.toJson($ctx.result)`;
     props.userOrgMembershipTable.grantReadData(
       designProgressSubscriptionAuthorizerFunction,
     );
+    grantRoleGateModeRead(designProgressSubscriptionAuthorizerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const designProgressSubscriptionAuthorizerDataSource = makeLambdaDataSource(
       "DesignProgressSubscriptionAuthorizer",
@@ -1486,6 +1519,12 @@ $util.toJson($ctx.result)`,
           // mirrors the chatter authorizer: always strict, reads the
           // membership row directly rather than Cognito.
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 8): the
+          // project helpers read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) for an admin's use of another
+          // organisation's project. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1503,6 +1542,11 @@ $util.toJson($ctx.result)`,
     props.userOrgMembershipTable.grantReadData(
       projectSubscriptionAuthorizerFunction,
     );
+    grantRoleGateModeRead(projectSubscriptionAuthorizerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const projectSubscriptionAuthorizerDataSource = makeLambdaDataSource(
       "ProjectSubscriptionAuthorizer",
@@ -1555,6 +1599,12 @@ $util.toJson($ctx.result)`;
         environment: {
           SESSION_BUCKET: sessionBucketName,
           PROJECTS_TABLE: props.projectsTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 8): the
+          // project helpers read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) for an admin's use of another
+          // organisation's project. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "GenerateReportUrlFunctionLogs", {
@@ -1575,6 +1625,11 @@ $util.toJson($ctx.result)`;
       }),
     );
     props.projectsTable.grantReadData(generateReportUrlFunction);
+    grantRoleGateModeRead(generateReportUrlFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const generateReportUrlDataSource = makeLambdaDataSource(
       "GenerateReportUrl",
