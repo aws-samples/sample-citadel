@@ -271,6 +271,22 @@ def _resolve_in_scope(
             error=f"dangling pointer: releaseId {resolved_release_id!r} has no matching release row",
         )
 
+    # A release is cut for one agent target, and the write side refuses a
+    # pointer to any other (assertReleaseBelongsToAgent). A row in the
+    # organisation's scope that names another agent, or none, is not the release
+    # of the agent asked about (CIT-797). The seed scope is exempt: the seeder
+    # writes its pointer under the record id and under the friendly name, but
+    # the release under the record id only, and it checks the sentinel org below.
+    if scope != "seed" and release_item.get("agentTargetId") != agent_target_id:
+        return ReleaseResolution(
+            status=ReleaseResolutionStatus.LOOKUP_FAILED,
+            error=(
+                f"release {resolved_release_id!r} was cut for a different agent "
+                "than the one being resolved"
+            ),
+            scope=scope,
+        )
+
     if scope == "seed" and release_item.get("orgId") != SEED_SCOPE_ORG_ID:
         return ReleaseResolution(
             status=ReleaseResolutionStatus.LOOKUP_FAILED,

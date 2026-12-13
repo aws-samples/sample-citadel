@@ -62,7 +62,7 @@ def _pointer(org, release_id, target=AGENT, env=ENV, **extra):
 
 
 def _release(release_id, org):
-    return (release_id,), {"releaseId": release_id, "orgId": org}
+    return (release_id,), {"releaseId": release_id, "orgId": org, "agentTargetId": AGENT}
 
 
 @pytest.fixture(autouse=True)

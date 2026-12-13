@@ -166,7 +166,9 @@ def tables(monkeypatch):
         "pointers": dict([_pointer(ALL_ORGS, "rel-seed")]),
         "releases": {
             ("rel-seed",): {"releaseId": "rel-seed", "orgId": ALL_ORGS},
-            ("rel-own",): {"releaseId": "rel-own", "orgId": "org-a"},
+            ("rel-own",): {
+                "releaseId": "rel-own", "orgId": "org-a", "agentTargetId": RECORD_ID,
+            },
         },
     }
     rr_module = sys.modules[supervisor_mod.resolve_release.__module__]
