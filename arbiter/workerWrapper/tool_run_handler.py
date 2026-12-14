@@ -209,18 +209,19 @@ def _invoke_lambda_binding(binding: dict, inputs: Any, credentials: dict | None)
 
 
 def _invoke_http_binding(binding: dict, inputs: Any, credentials: dict | None) -> Any:
-    """Signed/authed HTTPS call to the binding's declared URL. Credentials
-    (when present) are forwarded as a bearer-style header — the egress
-    control and Secrets-Manager-backed auth this mirrors lives on the
-    agent-import HTTP adapter (``backend/src/adapters/agent-source/
-    http-endpoint-adapter.ts``); this executor is the worker-side
-    equivalent for a single registry-tool binding, not a reimplementation
-    of that adapter's full auth-mode matrix."""
+    """POST the tool input as JSON to the binding's declared URL.
+
+    ``credentials`` (scoped STS creds from credential vending) is accepted
+    for signature parity with the other ``_invoke_*_binding`` executors but
+    is never sent: the binding URL is not checked, so any AWS credential
+    part put on this request (the session token as a bearer header
+    included) would reach whatever host the binding names, and again after
+    a redirect. The request carries only ``Content-Type``. The auth the
+    agent-import HTTP adapter offers (``backend/src/adapters/agent-source/
+    http-endpoint-adapter.ts``) is not reimplemented here."""
     import urllib.request
 
     headers = {"Content-Type": "application/json"}
-    if credentials and credentials.get("sessionToken"):
-        headers["Authorization"] = f"Bearer {credentials['sessionToken']}"
     req = urllib.request.Request(
         binding["url"],
         data=json.dumps(inputs).encode("utf-8"),
