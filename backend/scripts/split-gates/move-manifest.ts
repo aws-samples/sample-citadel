@@ -2622,6 +2622,26 @@ const CIT801_LIVE_MEMBERSHIP_SSM_READ: NormalizedPolicyStatement = {
 };
 
 /**
+ * CIT-657 PR 8 mode-parameter read, for a read-only project function that the
+ * project helpers (utils/project-access.ts) made read the role-gate mode: its
+ * one ssm:GetParameter statement now lists the live-membership and the
+ * role-gate parameters (CDK merges them), and nothing else.
+ */
+const CIT657_PR8_ROLE_GATE_AND_LIVE_MEMBERSHIP_SSM_READ: NormalizedPolicyStatement =
+  {
+    effect: "Allow",
+    actions: ["ssm:GetParameter"],
+    resources: [
+      CIT801_LIVE_MEMBERSHIP_PARAMETER_ARN,
+      "arn:aws:ssm:us-west-2:000000000000:parameter/citadel/authz/role-gate/dev",
+    ],
+    notActions: [],
+    notResources: [],
+    conditionKeys: [],
+    conditions: [],
+  };
+
+/**
  * CIT-125 slice A — per-satellite-Lambda allowed ADDED policy statements
  * for rail 6. Each of the 6 moved Lambdas below (4 in citadel-projects-dev,
  * 2 in citadel-registry-dev) gained exactly one new statement this slice:
@@ -3379,8 +3399,10 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
 
   // CIT-801: the two satellite functions that had no allowed-added statement
   // before. Each gets the live-membership check's two reads and nothing else.
+  // CIT-657 PR 8: plus the role-gate mode parameter, merged into the same
+  // statement (assertProjectAccess, access "content-read").
   GenerateReportUrlFunction63D5CCD0: [
-    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    CIT657_PR8_ROLE_GATE_AND_LIVE_MEMBERSHIP_SSM_READ,
     CIT801_MEMBERSHIP_GET_ITEM,
   ],
   FabricatorQueueResolverFunctionE2D38CA8: [
@@ -3486,7 +3508,9 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   DocumentResolverFunctionADF84905: [
     // CIT-801: the live-membership check (utils/live-authz-event.ts), via
     // wireLiveMembershipReads in lib/live-membership.ts.
-    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    // CIT-657 PR 8: plus the role-gate mode parameter, merged into the same
+    // statement (assertProjectAccess, access "content-read").
+    CIT657_PR8_ROLE_GATE_AND_LIVE_MEMBERSHIP_SSM_READ,
     CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",
@@ -3515,7 +3539,9 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
   AssessmentProgressResolverFunctionC05492C6: [
     // CIT-801: the live-membership check (utils/live-authz-event.ts), via
     // wireLiveMembershipReads in lib/live-membership.ts.
-    CIT801_LIVE_MEMBERSHIP_SSM_READ,
+    // CIT-657 PR 8: plus the role-gate mode parameter, merged into the same
+    // statement (assertProjectAccess, access "content-read").
+    CIT657_PR8_ROLE_GATE_AND_LIVE_MEMBERSHIP_SSM_READ,
     CIT801_MEMBERSHIP_GET_ITEM,
     {
       effect: "Allow",

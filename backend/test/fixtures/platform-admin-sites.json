@@ -1,5 +1,5 @@
 {
-  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does (read, content-read for a read of tenant content, write); read+write for a shared gate whose callers differ. decision: keep, keep-and-audit (a cross-organisation metadata read), or confined (the write path and the tenant content reads are confined to the caller's own organisation: PR 4, PR 5, PR 6 and PR 7). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
+  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does (read, content-read for a read of tenant content, write); read+write for a shared gate whose callers differ; content-read+write for the two project helpers, whose callers read tenant content or write (they have no plain read caller). decision: keep, keep-and-audit (a cross-organisation metadata read), or confined (the write path and the tenant content reads are confined to the caller's own organisation: PR 4, PR 5, PR 6, PR 7 and PR 8). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
   "derivedAt": "origin/main 11117637, 2026-12-07",
   "sites": [
     {
@@ -900,10 +900,10 @@
       "marker": "isAdminFromEvent",
       "count": 1,
       "group": "c",
-      "access": "read+write",
+      "access": "content-read+write",
       "decision": "confined",
       "planSite": 35,
-      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content (conversations, documents, report links, transcripts) and stay open until the next PR confines them (decision 1bdd694c P2 B: a follow-up row, not done in CIT-657 PR 7)"
+      "note": "required access argument, \"content-read\" or \"write\" (no plain read); a write on another organisation's project is confined (CIT-657 PR 5), and so is a read of its tenant content (conversations, documents, report links, transcripts, ADRs, specifications, event streams: CIT-657 PR 8, decisions 1bdd694c P2 B and 67cfcecc P7 B)"
     },
     {
       "file": "backend/src/utils/project-org-access.ts",
@@ -911,10 +911,10 @@
       "marker": "isAdminFromEvent",
       "count": 1,
       "group": "c",
-      "access": "read+write",
+      "access": "content-read+write",
       "decision": "confined",
       "planSite": 36,
-      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content (conversations, documents, report links, transcripts) and stay open until the next PR confines them (decision 1bdd694c P2 B: a follow-up row, not done in CIT-657 PR 7)"
+      "note": "required access argument, \"content-read\" or \"write\" (no plain read); a write on another organisation's project is confined (CIT-657 PR 5), and so is a read of its tenant content (conversations, documents, report links, transcripts, ADRs, specifications, event streams: CIT-657 PR 8, decisions 1bdd694c P2 B and 67cfcecc P7 B)"
     },
     {
       "file": "backend/src/utils/record-visibility.ts",

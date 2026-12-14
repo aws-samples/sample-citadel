@@ -59,7 +59,7 @@ describe("generate-report-url", () => {
       "proj-1",
       "user-123",
       expect.anything(),
-      "read",
+      "content-read",
     );
     expect(result.url).toBe("https://signed-url.example.com/report.pdf");
     expect(result.expiresIn).toBe(3600);
@@ -134,7 +134,7 @@ describe("generate-report-url", () => {
         "victim-proj",
         "user-123",
         expect.anything(),
-        "read",
+        "content-read",
       );
       expect(getSignedUrl).toHaveBeenCalledTimes(0);
       expect(dynamoMock.commandCalls(GetCommand)).toHaveLength(0);

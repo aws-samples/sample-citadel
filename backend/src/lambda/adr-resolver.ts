@@ -246,7 +246,7 @@ export async function getADR(
   );
   const adr = (res.Item as ADR | undefined) ?? null;
   if (adr && event !== undefined) {
-    await assertProjectOrgAccess(adr.projectId, event, "read");
+    await assertProjectOrgAccess(adr.projectId, event, "content-read");
   }
   return adr;
 }
@@ -261,7 +261,7 @@ export async function listADRsForProject(
   event?: unknown,
 ): Promise<ADR[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   const res = await docClient.send(
     new QueryCommand({

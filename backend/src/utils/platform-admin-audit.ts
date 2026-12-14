@@ -69,6 +69,15 @@ export type PlatformAdminAccess = "read" | "write";
  */
 export type PlatformAdminAuditAccess = PlatformAdminAccess | "content-read";
 
+/**
+ * What a caller of the two project helpers (`assertProjectAccess`,
+ * `assertProjectOrgAccess`) says it does with a Project. There is no plain
+ * `read`: every read caller of a Project reaches tenant content, so a platform
+ * admin's read of another organisation's Project is confined like a write
+ * (CIT-657 PR 8, decisions 1bdd694c P2 B and 67cfcecc P7 B).
+ */
+export type ProjectAccess = Exclude<PlatformAdminAuditAccess, "read">;
+
 /** What was already reported for one event, so one call is one report. */
 const reported = new WeakMap<object, Set<string>>();
 

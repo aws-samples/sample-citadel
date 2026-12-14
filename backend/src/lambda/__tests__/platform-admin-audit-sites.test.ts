@@ -276,23 +276,28 @@ describe("helper, read and write: row-org-access assertRowOrg", () => {
 });
 
 describe("project helper: utils/project-access assertProjectAccess", () => {
-  test("an org-a admin on an org-b project emits one metric; a missing project still fails for an admin", async () => {
+  test("an org-a admin on an org-b project emits one Access=content-read metric (shadow mode); a missing project still fails for an admin", async () => {
     dynamoMock
       .on(GetCommand, { Key: { id: "proj-b" } })
       .resolves({ Item: { id: "proj-b", owner: "o", organization: "org-b" } });
     dynamoMock.on(GetCommand, { Key: { id: "nope" } }).resolves({});
     const event = appsync("x", {}, adminA);
 
-    await assertProjectAccess("proj-b", "admin-1", event, "read");
+    await assertProjectAccess("proj-b", "admin-1", event, "content-read");
     expect(metrics()).toEqual([
       expect.objectContaining({
         Site: "project-access#assertProjectAccess",
-        Access: "read",
+        Access: "content-read",
       }),
     ]);
 
     await expect(
-      assertProjectAccess("nope", "admin-1", appsync("x", {}, adminA)),
+      assertProjectAccess(
+        "nope",
+        "admin-1",
+        appsync("x", {}, adminA),
+        "content-read",
+      ),
     ).rejects.toThrow("Access denied");
   });
 });

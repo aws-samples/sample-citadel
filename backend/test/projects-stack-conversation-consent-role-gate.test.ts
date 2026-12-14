@@ -32,7 +32,7 @@ import { ProjectsStack } from "../lib/projects-stack";
 
 type Json = Record<string, unknown>;
 
-describe("ProjectsStack — role gate wiring for the conversation and intake-consent resolvers", () => {
+describe("ProjectsStack — role gate wiring for the resolvers that gate or confine", () => {
   const account = "123456789012";
   const region = "us-east-1";
   const PARAM_NAME = "/citadel/authz/role-gate/test";
@@ -207,6 +207,14 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
     "agent-resolver.handler",
     // CIT-657 PR 7: a platform admin's chatter subscribe reads the mode.
     "chatter-subscription-authorizer.handler",
+    // CIT-657 PR 8: a platform admin's read of project content reads the
+    // mode (assertProjectAccess, access "content-read"), so these five
+    // read-only handlers are wired as the writers are.
+    "document-resolver.handler",
+    "assessment-progress-resolver.handler",
+    "design-progress-subscription-authorizer.handler",
+    "project-subscription-authorizer.handler",
+    "generate-report-url.handler",
   ];
 
   test.each(HANDLERS)(
@@ -216,6 +224,16 @@ describe("ProjectsStack — role gate wiring for the conversation and intake-con
         (functionByHandler(handler).Properties as Json).Environment as Json
       ).Variables as Json;
       expect(env.ROLE_GATE_PARAMETER).toBe(PARAM_NAME);
+    },
+  );
+
+  test.each(HANDLERS)(
+    "%s has ENVIRONMENT set (the metric dimension)",
+    (handler) => {
+      const env = (
+        (functionByHandler(handler).Properties as Json).Environment as Json
+      ).Variables as Json;
+      expect(env.ENVIRONMENT).toBe("test");
     },
   );
 

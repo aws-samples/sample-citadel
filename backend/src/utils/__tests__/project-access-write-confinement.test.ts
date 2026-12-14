@@ -1,6 +1,7 @@
 /**
  * CIT-657 (PR 5 of 6): `assertProjectAccess` and `assertProjectOrgAccess` take
- * a required `access: "read" | "write"`, and a platform admin's WRITE on a
+ * a required `access` ("write" here; PR 8 added "content-read", see
+ * project-access-content-read-confinement.test.ts), and a platform admin's WRITE on a
  * Project of another organisation is confined to the admin's own organisation,
  * staged under the role-gate mode (decision 67cfcecc, P7 B), through
  * platform-admin-confinement.ts:
@@ -11,7 +12,7 @@
  *   unreadable  the mode resolves to strict, so refused
  *
  * An admin with no organisation claim belongs to no organisation, so it cannot
- * write an organisation-owned Project. Reads stay and are audited. A legacy
+ * write an organisation-owned Project. A legacy
  * Project without an organisation is not another organisation's. Non-admin
  * callers are judged as before whatever `access` says.
  */
@@ -79,7 +80,7 @@ type Helper = {
   call: (
     projectId: string,
     event: unknown,
-    access: "read" | "write",
+    access: "write",
   ) => Promise<unknown>;
 };
 
@@ -186,34 +187,6 @@ describe.each(HELPERS)("$name: platform-admin write confinement", (h) => {
     });
   });
 
-  describe("reads stay and are audited", () => {
-    test("passes an admin reading a project of another organisation, audited as read", async () => {
-      await expect(
-        h.call("proj-b", admin("org-a"), "read"),
-      ).resolves.not.toThrow();
-      const hits = emitted("PlatformAdminCrossOrgAccess");
-      expect(hits).toHaveLength(1);
-      expect(hits[0].Access).toBe("read");
-      expect(hits[0].Site).toBe(h.site);
-    });
-
-    test("a read does not read the mode", async () => {
-      await h.call("proj-b", admin("org-a"), "read");
-      expect(modeReads()).toBe(0);
-    });
-
-    test("an admin without an organisation claim may still read another organisation's project", async () => {
-      await expect(h.call("proj-b", admin(), "read")).resolves.not.toThrow();
-    });
-
-    test("a read does not depend on an unreadable mode", async () => {
-      setMode(new Error("ssm down"));
-      await expect(
-        h.call("proj-b", admin("org-a"), "read"),
-      ).resolves.not.toThrow();
-    });
-  });
-
   describe.each(["shadow", "permissive"])("%s", (mode) => {
     beforeEach(() => setMode(mode));
 
@@ -259,7 +232,7 @@ describe("non-admin callers are judged the same whatever access says", () => {
     },
   });
 
-  test.each(["read", "write"] as const)(
+  test.each(["write"] as const)(
     "assertProjectAccess: a member of the project's organisation passes (%s)",
     async (access) => {
       await expect(
@@ -268,7 +241,7 @@ describe("non-admin callers are judged the same whatever access says", () => {
     },
   );
 
-  test.each(["read", "write"] as const)(
+  test.each(["write"] as const)(
     "assertProjectAccess: a member of another organisation is refused (%s)",
     async (access) => {
       await expect(
@@ -277,7 +250,7 @@ describe("non-admin callers are judged the same whatever access says", () => {
     },
   );
 
-  test.each(["read", "write"] as const)(
+  test.each(["write"] as const)(
     "assertProjectOrgAccess: a member of the project's organisation passes (%s)",
     async (access) => {
       await expect(
@@ -286,7 +259,7 @@ describe("non-admin callers are judged the same whatever access says", () => {
     },
   );
 
-  test.each(["read", "write"] as const)(
+  test.each(["write"] as const)(
     "assertProjectOrgAccess: a member of another organisation is refused (%s)",
     async (access) => {
       await expect(
@@ -308,12 +281,6 @@ describe("assertProjectOrgAccess still returns the project's organisation to an 
     await expect(
       assertProjectOrgAccess("proj-a", admin("org-a"), "write"),
     ).resolves.toBe("org-a");
-  });
-
-  test("a read of another organisation's project returns its organisation", async () => {
-    await expect(
-      assertProjectOrgAccess("proj-b", admin("org-a"), "read"),
-    ).resolves.toBe("org-b");
   });
 });
 
@@ -339,6 +306,6 @@ describe("access is a required argument (the compiler lists every caller)", () =
     expect(p?.name.getText()).toBe("access");
     expect(p?.questionToken).toBeUndefined();
     expect(p?.initializer).toBeUndefined();
-    expect(p?.type?.getText()).toBe("PlatformAdminAccess");
+    expect(p?.type?.getText()).toBe("ProjectAccess");
   });
 });
