@@ -1,4 +1,3 @@
-
 import atexit
 import contextlib
 import json
@@ -2571,14 +2570,19 @@ def _extract_worker_trace_context(event, message_attributes):
         pass
     return extract_carried(event)
 
-# (executionId, nodeId, callKey, decidedAt) of every node-scope approval this
-# process already consumed (CIT-606). ``decidedAt`` is part of the key because a
-# re-approval writes a fresh decision, which must be usable exactly once more.
+# (executionId, nodeId, callKey, armedAt) of every node-scope approval this
+# process already consumed (CIT-606). ``armedAt`` (``rearmedAt`` when the grant
+# was re-armed, else ``decidedAt``) is part of the key because a re-approval or
+# a re-arm arms the grant again, and it must be usable exactly once more.
 _CONSUMED_TOOL_APPROVALS: set = set()
 
 
 def _consume_tool_approval(
-    table, execution_id: str, node_id: str, call_key: str, decided_at,
+    table,
+    execution_id: str,
+    node_id: str,
+    call_key: str,
+    armed_at,
 ) -> bool:
     """Consume a node-scope tool approval exactly once (CIT-606).
 
@@ -2592,7 +2596,7 @@ def _consume_tool_approval(
     closed). The write touches only ``nodeResults``, inside the worker's
     existing attribute-scoped ``dynamodb:UpdateItem`` grant.
     """
-    memo = (execution_id, node_id, call_key, str(decided_at))
+    memo = (execution_id, node_id, call_key, str(armed_at))
     if memo in _CONSUMED_TOOL_APPROVALS:
         print(json.dumps({
             'level': 'INFO', 'component': 'WorkerWrapper',
@@ -2698,8 +2702,16 @@ def _read_approved_tool_calls(execution_id: str, node_id: str) -> list[str]:
                         'executionId': execution_id, 'nodeId': node_id, 'callKey': call_key,
                     }))
                     continue
-                decided_at = entry.get('decidedAt') if isinstance(entry, dict) else None
-                if _consume_tool_approval(table, execution_id, node_id, call_key, decided_at):
+                # The moment this grant was last armed: a re-arm (CIT-808) keeps
+                # the first approver's decidedAt and sets rearmedAt instead.
+                armed_at = (
+                    (entry.get('rearmedAt') or entry.get('decidedAt'))
+                    if isinstance(entry, dict)
+                    else None
+                )
+                if _consume_tool_approval(
+                    table, execution_id, node_id, call_key, armed_at
+                ):
                     keys.append(call_key)
         if isinstance(exec_approvals, dict):
             keys.extend(exec_approvals)

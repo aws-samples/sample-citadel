@@ -82,9 +82,9 @@ def _park(calls, **kw):
     )
 
 
-def _approve(t):
+def _approve(t, decider=DECIDER):
     token = _row(t)['approvalRequests']['n0']['resumeToken']
-    return executor.approve_execution(EXEC_ID, 'n0', token, DECIDER, ORG)
+    return executor.approve_execution(EXEC_ID, 'n0', token, decider, ORG)
 
 
 def _set_running(t):
@@ -342,7 +342,9 @@ class TestReApprovalClearsConsumption:
         assert 'consumedAt' not in approvals[KA]
         assert 'consumedAt' not in approvals[KB]
         assert approvals[KB]['toolName'] == 'tool_b'
-        assert approvals[KB]['decidedAt'] == approvals[KA]['decidedAt']
+        # CIT-808: the sibling keeps its own decision; the re-arm is recorded
+        # beside it, stamped with the approval that triggered it.
+        assert approvals[KB]['rearmedAt'] == approvals[KA]['decidedAt']
 
     def test_approving_a_call_that_was_never_consumed_keeps_the_original_entry(self, table):
         _park([_call(KA, 'tool_a')])
@@ -354,3 +356,78 @@ class TestReApprovalClearsConsumption:
         assert _approve(table)
 
         assert _row(table)['nodeResults']['n0']['toolApprovals'][KA] == original
+
+
+class TestRearmKeepsTheOriginalApproval:
+    """CIT-808: approving one call re-arms the consumed siblings of the node, and
+    the re-arm must not rewrite who approved them or hide that it happened."""
+
+    def _two_rounds(self, t):
+        """alice approves X(KA), it runs (consumed); Y(KB) parks; bob approves Y."""
+        _park([_call(KA, 'tool_a')])
+        assert _approve(t, 'alice')
+        t.update_item(
+            Key={'executionId': EXEC_ID},
+            UpdateExpression='SET nodeResults.n0.toolApprovals.#k.consumedAt = :n',
+            ExpressionAttributeNames={'#k': KA},
+            ExpressionAttributeValues={':n': '2026-12-04T10:30:00Z'},
+        )
+        _set_running(t)
+        _park([_call(KB, 'tool_b', 'tu-2')])
+        assert _approve(t, 'bob')
+
+    def test_a_rearmed_sibling_keeps_the_first_approver(self, table):
+        self._two_rounds(table)
+        entry = _row(table)['nodeResults']['n0']['toolApprovals'][KA]
+        assert entry['decidedBy'] == 'alice'
+
+    def test_a_rearmed_sibling_names_who_rearmed_it(self, table):
+        self._two_rounds(table)
+        approvals = _row(table)['nodeResults']['n0']['toolApprovals']
+        assert approvals[KA]['rearmedBy'] == 'bob'
+        assert approvals[KA]['rearmedAt'] == approvals[KB]['decidedAt']
+        assert 'consumedAt' not in approvals[KA]
+
+    def test_the_call_the_approver_decided_is_attributed_to_them(self, table):
+        self._two_rounds(table)
+        entry = _row(table)['nodeResults']['n0']['toolApprovals'][KB]
+        assert entry['decidedBy'] == 'bob'
+        assert 'rearmedBy' not in entry
+
+    def test_the_request_lists_the_rearmed_call(self, table):
+        self._two_rounds(table)
+        record = _row(table)['approvalRequests']['n0']
+        assert [c['callKey'] for c in record['rearmedCalls']] == [KA]
+        assert record['rearmedCalls'][0]['toolName'] == 'tool_a'
+        assert record['rearmedCalls'][0]['decidedBy'] == 'alice'
+
+    def test_a_sibling_that_was_never_consumed_is_not_rearmed_or_listed(self, table):
+        _park([_call(KA, 'tool_a')])
+        assert _approve(table, 'alice')
+        original = _row(table)['nodeResults']['n0']['toolApprovals'][KA]
+        _set_running(table)
+        _park([_call(KB, 'tool_b', 'tu-2')])
+        assert _approve(table, 'bob')
+
+        row = _row(table)
+        assert row['nodeResults']['n0']['toolApprovals'][KA] == original
+        assert 'rearmedCalls' not in row['approvalRequests']['n0']
+
+    def test_a_call_re_approved_by_a_human_is_attributed_to_that_human(self, table):
+        _park([_call(KA, 'tool_a')])
+        assert _approve(table, 'alice')
+        table.update_item(
+            Key={'executionId': EXEC_ID},
+            UpdateExpression='SET nodeResults.n0.toolApprovals.#k.consumedAt = :n',
+            ExpressionAttributeNames={'#k': KA},
+            ExpressionAttributeValues={':n': '2026-12-04T10:30:00Z'},
+        )
+        _set_running(table)
+        _park([_call(KA, 'tool_a', 'tu-3')])
+        assert _approve(table, 'bob')
+
+        row = _row(table)
+        entry = row['nodeResults']['n0']['toolApprovals'][KA]
+        assert entry['decidedBy'] == 'bob'
+        assert 'rearmedBy' not in entry
+        assert 'rearmedCalls' not in row['approvalRequests']['n0']
