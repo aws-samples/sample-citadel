@@ -56,6 +56,13 @@ import type { DimensionName } from "./eval-scoring";
  * reused verbatim rather than inventing a new cap. */
 export const MAX_CONSTITUENT_DIFF_BYTES = 256 * 1024;
 
+/** Cost cap for the line diff: the LCS table holds (n+1)*(m+1) cells,
+ * so a prompt of many short lines would exhaust a Lambda long before
+ * the byte cap above is applied to the result (CIT-820). A pair whose
+ * table would exceed this many cells (about 2000 lines each) gets the
+ * truncated summary instead of a line diff. */
+export const MAX_LINE_DIFF_CELLS = 4_000_000;
+
 export type ReleaseDiffConstituentKind =
   | "agentConfig"
   | "prompt"
@@ -243,6 +250,30 @@ export function diffLines(before: string, after: string): LineDiffEntry[] {
   return entries;
 }
 
+/** True when a line diff of these two texts stays inside both caps:
+ * the two texts together fit MAX_CONSTITUENT_DIFF_BYTES and the LCS
+ * table has at most MAX_LINE_DIFF_CELLS cells. Checked before
+ * diffLines allocates anything. */
+function lineDiffAffordable(before: string, after: string): boolean {
+  if (
+    Buffer.byteLength(before, "utf8") + Buffer.byteLength(after, "utf8") >
+    MAX_CONSTITUENT_DIFF_BYTES
+  ) {
+    return false;
+  }
+  return (
+    (countLines(before) + 1) * (countLines(after) + 1) <= MAX_LINE_DIFF_CELLS
+  );
+}
+
+function countLines(text: string): number {
+  let lines = 1;
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+    lines++;
+  }
+  return lines;
+}
+
 function byteLength(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 }
@@ -253,13 +284,16 @@ function byteLength(value: unknown): number {
  * set truncated=true. Never throws — a diff must never fail because a
  * constituent is large (task spec: "approval must never fail because a
  * diff is large"). */
-function applyTruncation(change: ReleaseDiffChange): ReleaseDiffChange {
+function applyTruncation(
+  change: ReleaseDiffChange,
+  forceTruncate = false,
+): ReleaseDiffChange {
   const payloadBytes = byteLength({
     before: change.before,
     after: change.after,
     lineDiff: change.lineDiff,
   });
-  if (payloadBytes <= MAX_CONSTITUENT_DIFF_BYTES) {
+  if (!forceTruncate && payloadBytes <= MAX_CONSTITUENT_DIFF_BYTES) {
     return change;
   }
   const summary = (value: unknown): unknown => {
@@ -293,13 +327,19 @@ function diffAgentConfig(
   after: ContentSnapshot,
 ): ReleaseDiffChange | null {
   if (contentSnapshotEqual(before, after)) return null;
-  return applyTruncation({
-    kind: "agentConfig",
-    key: "agentConfig",
-    before,
-    after,
-    lineDiff: diffLines(before.content, after.content),
-  });
+  const affordable = lineDiffAffordable(before.content, after.content);
+  return applyTruncation(
+    {
+      kind: "agentConfig",
+      key: "agentConfig",
+      before,
+      after,
+      ...(affordable
+        ? { lineDiff: diffLines(before.content, after.content) }
+        : {}),
+    },
+    !affordable,
+  );
 }
 
 function diffPrompts(
@@ -315,18 +355,25 @@ function diffPrompts(
     const b = before?.[name];
     const a = after?.[name];
     if (contentSnapshotEqual(b, a)) continue;
+    const affordable =
+      b === undefined || a === undefined
+        ? true
+        : lineDiffAffordable(b.content, a.content);
     changes.push(
-      applyTruncation({
-        kind: "prompt",
-        key: name,
-        before: b,
-        after: a,
-        // lineDiff only makes sense when both sides exist — a wholesale
-        // add/remove has no meaningful before-vs-after text to diff.
-        ...(b !== undefined && a !== undefined
-          ? { lineDiff: diffLines(b.content, a.content) }
-          : {}),
-      }),
+      applyTruncation(
+        {
+          kind: "prompt",
+          key: name,
+          before: b,
+          after: a,
+          // lineDiff only makes sense when both sides exist — a wholesale
+          // add/remove has no meaningful before-vs-after text to diff.
+          ...(b !== undefined && a !== undefined && affordable
+            ? { lineDiff: diffLines(b.content, a.content) }
+            : {}),
+        },
+        !affordable,
+      ),
     );
   }
   return changes.sort((x, y) => x.key.localeCompare(y.key));
