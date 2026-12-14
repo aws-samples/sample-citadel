@@ -56,6 +56,7 @@ Telemetry
 - [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
+- [citadel-model-prices-stale](#citadel-model-prices-stale)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
@@ -1131,6 +1132,36 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the drift percentage, the unmatched models, and the catalog fix applied. The platform on-call engineer fixes the catalog; the cost owner decides whether published cost figures need correction.
 
+<a id="citadel-model-prices-stale"></a>
+
+## citadel-model-prices-stale
+
+This alarm treats missing data as breaching. Absence of the metric is the failure.
+
+**Symptom.** `Citadel/CostReconciler ModelPricesRefreshed` (sum per day) was below 1 for 3 consecutive days. The daily model-catalog sync (`ModelCatalogSyncFunction`) publishes one datapoint, the number of catalog rows it priced from the AWS Price List API, after every run that read the API and wrote the catalog. A run whose price step failed publishes nothing and leaves every price as it was, so the catalog keeps its last prices and nothing is guessed. The prices drift from the AWS price list, and a new model stays on its flagged placeholder. A run that read the API but priced no model publishes 0 and counts as well. A new environment, and a deploy that first creates the alarm, start with no datapoint, so the alarm is in ALARM from its first evaluation until the first successful run (within 24 hours); that is expected and clears by itself.
+
+**First checks.**
+
+1. Open the log group of `ModelCatalogSyncFunction` and find the line `[model-catalog-sync] price step skipped (<reason>)` of the last runs. The run's summary line, `[model-catalog-sync] summary:`, carries `"pricing":{"status":"failed","reason":"<reason>"}` or `"pricing":{"status":"ok","priced":<n>,"stale":<n>}`.
+2. Read the reason: `client_error` (the call failed: look at the message, for example `AccessDeniedException` or a throttling error), `empty` (the API answered with no items for the region), `call_cap` (more than 30 calls were needed), `timeout` (a call took over 15 seconds or the step used its 90 seconds), `no_region` (the function has no `AWS_REGION`).
+3. If the status is `ok` with `"priced":0`, the API answered and no model matched: check the join (a Bedrock model name that no longer equals the API's `model` attribute) and the alias file.
+4. Check that the schedule rule `ModelCatalogSyncRule` is enabled and that the function was invoked at all (`filter @type = "START"`); a function that times out or fails before the price step also publishes nothing. Failed runs also land in `citadel-backend-async-dlq`.
+
+**Likely causes.**
+
+- The role lost `pricing:GetProducts` (a deploy changed the policy) or a service control policy denies the Price List API. The endpoint is `us-east-1`, so a policy that limits regions must allow `pricing:GetProducts` there.
+- The Price List API is slow or throttled, or egress to its endpoint is blocked.
+- The region has more price items than 30 calls of 100 can read (`call_cap`): the cap is `MAX_PRICE_LIST_CALLS` in `backend/src/lambda/utils/aws-price-list.ts`.
+- AWS changed item attributes (for example the feature or token-kind text), so no item passes the plain on-demand filter and every model is reported without a match.
+
+**Remediation.**
+
+1. Fix the cause the log names. A code change (the cap, the filter, an alias) goes through the release path.
+2. After the fix, run `syncModelCatalog` once (the admin mutation) or wait for the next scheduled run, and confirm a `ModelPricesRefreshed` datapoint of 1 or more and `"pricing":{"status":"ok"}` in the log.
+3. In the meantime nothing needs to be edited by hand: every row keeps its last price. A row that must be corrected now can be set by an operator (`pricingSource: operator`), which the sync never changes. Do not edit a price to silence the alarm.
+
+**Escalation.** Record the failure reason, the number of days without a refresh and the fix. The platform on-call engineer fixes the grant, the schedule or the code; the cost owner decides whether cost figures for the gap need a note. See [MODEL_SELECTION.md](MODEL_SELECTION.md#price-list-api).
+
 <a id="citadel-role-gate-mode-unresolved"></a>
 
 ## citadel-role-gate-mode-unresolved
@@ -1317,7 +1348,7 @@ What a failure did depends on the scope:
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
-   - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
+   - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high), [citadel-model-prices-stale](#citadel-model-prices-stale).
    - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block), [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block), [citadel-ledger-write-error](#citadel-ledger-write-error).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.

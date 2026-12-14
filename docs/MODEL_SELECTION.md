@@ -100,52 +100,54 @@ Partition key: `modelKey` (a slug derived from the Bedrock model id).
 
 ### Pricing metadata
 
-Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the dated price table the owner supplies ([Price table](#price-table), preferred), else the sync's `PLACEHOLDER_PRICING_PER_MILLION` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
+Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the daily sync's price step from the AWS Price List API ([Price List API](#price-list-api), preferred), else the sync's `PLACEHOLDER_PRICING_PER_MILLION` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
 
 | Field | Type | Notes |
 |-------|------|-------|
 | `inputPer1kTokens` | Number | Price per 1000 input tokens (not per million) |
 | `outputPer1kTokens` | Number | Price per 1000 output tokens (not per million) |
 | `currency` | String | ISO 4217 code, e.g. `USD` |
-| `pricingSource` | String | `table` \| `placeholder` \| `operator`; `seed` and `synced_default` are legacy values the sync corrects (below) |
-| `pricingUpdatedAt` | String | ISO 8601 timestamp of the last pricing write; for a `table` price, the table's `asOf` date (`YYYY-MM-DD`) |
+| `pricingSource` | String | `aws_price_list` \| `aws_price_list_stale` \| `placeholder` \| `operator`; `seed` and `synced_default` are legacy values the sync corrects (below) |
+| `pricingUpdatedAt` | String | ISO 8601 timestamp of the last pricing write; for an `aws_price_list` price, the run of the sync that read it from the API; an `aws_price_list_stale` row keeps the time of its last confirmed price |
 
-**Merge order: operator > table > placeholder.** `model-catalog-sync.ts` prices a row that has no pricing yet from the price table when it lists the model, else from the provider placeholder. A row whose `pricingSource` is `placeholder` or `table` is rewritten from the table when the table lists the model (a newer table replaces an older one on the next sync); when the table does not list it, the row keeps what it has. A row with any other usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every sync: an `operator` price, a priced row with no `pricingSource`, a hand-edited legacy row. The one exception is the correction below. Newly-discovered rows and the deployment seed get `pricingSource: 'table'` when the table lists the model and `'placeholder'` otherwise.
+**Merge order: operator > AWS Price List > placeholder.** `model-catalog-sync.ts` prices a row that has no pricing yet from the Price List API when the API prices the model uniquely, else from the provider placeholder. A row whose `pricingSource` is `placeholder` is rewritten from the API when the API prices the model uniquely; otherwise it keeps what it has. A row whose source is `aws_price_list` or `aws_price_list_stale` takes the API's current price when the model matches; when the API answered but the model has no match, several matches or a refused item, the row keeps its last price and its source becomes `aws_price_list_stale`; when the price step failed, the row is not touched. A row with any other usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every sync: an `operator` price, a priced row with no `pricingSource`, a hand-edited legacy row, a row with an unknown source. The one exception is the correction below. Newly-discovered rows and the deployment seed get `pricingSource: 'aws_price_list'` when the API prices the model (the seed never reads the API, so it always gets `'placeholder'`) and `'placeholder'` otherwise.
 
-**Placeholder prices.** No default price has a dated source. The sync overlay lists the figures per million tokens and stores them divided by 1000 in the per-1k fields (3 and 15 USD per million for `anthropic` are stored as 0.003 and 0.015). Every price the sync or the seed writes carries `pricingSource: 'placeholder'`. The cost-ledger writer copies the source onto each priced ledger row, and the cost API reports a priced row whose source is not `operator` (or is missing) as placeholder priced ([COST_QUERY.md](./COST_QUERY.md)). A model the price table does not list keeps its placeholder and stays flagged.
+**Placeholder prices.** No default price has a dated source. The sync overlay lists the figures per million tokens and stores them divided by 1000 in the per-1k fields (3 and 15 USD per million for `anthropic` are stored as 0.003 and 0.015). Every price the sync or the seed writes carries `pricingSource: 'placeholder'`. The cost-ledger writer copies the source onto each priced ledger row, and the cost API reports a priced row whose source is not `operator` or `aws_price_list` (or is missing) as placeholder priced ([COST_QUERY.md](./COST_QUERY.md)). A model the API does not price uniquely keeps its placeholder and stays flagged.
 
-**One-time correction of old rows (CIT-709).** Until CIT-709 the sync and the seed stored those per-million figures in the per-1k fields, so every cost estimate and budget evaluation from them was 1,000 times too high. The next scheduled sync after the deploy rewrites such a row itself: when `pricingSource` is `synced_default` or `seed` and the three pricing fields equal exactly what the old sync stored for the row's provider, it sets the per-1k figures, `pricingSource: 'placeholder'` and a new `pricingUpdatedAt`. When the price table lists the row's model, the rewrite sets the table price directly. The rewrite covers rows Bedrock no longer lists (corrected to the placeholder only; the table is not applied to a deprecated row), and it runs once per row because the new source no longer matches. A row with a legacy source and any other value (edited by hand) and every `operator` row are left alone; the first of those is logged and still reported as placeholder priced. Ledger rows already written keep their recorded costs; they are not recomputed.
+**One-time correction of old rows (CIT-709).** Until CIT-709 the sync and the seed stored those per-million figures in the per-1k fields, so every cost estimate and budget evaluation from them was 1,000 times too high. The next scheduled sync after the deploy rewrites such a row itself: when `pricingSource` is `synced_default` or `seed` and the three pricing fields equal exactly what the old sync stored for the row's provider, it sets the per-1k figures, `pricingSource: 'placeholder'` and a new `pricingUpdatedAt`. When the API prices the row's model, the rewrite sets the API price directly. The rewrite covers rows Bedrock no longer lists (corrected to the placeholder only; the API is not applied to a deprecated row), and it runs once per row because the new source no longer matches. A row with a legacy source and any other value (edited by hand) and every `operator` row are left alone; the first of those is logged and still reported as placeholder priced. Ledger rows already written keep their recorded costs; they are not recomputed.
 
-**No mutation added this story.** `listModelCatalog` passes pricing fields through verbatim (interface passthrough only — `ModelCatalogEntry` in `model-config-resolver.ts` was extended with the five optional fields above). An operator-facing `updateModelPricing` mutation to edit pricing directly through the GraphQL API is a **deferred follow-up**; until it lands, pricing is set by the price table, the seed, the sync overlay, or a direct edit of the catalog row.
+**No mutation added this story.** `listModelCatalog` passes pricing fields through verbatim (interface passthrough only — `ModelCatalogEntry` in `model-config-resolver.ts` was extended with the five optional fields above). An operator-facing `updateModelPricing` mutation to edit pricing directly through the GraphQL API is a **deferred follow-up**; until it lands, pricing is set by the Price List step, the seed, the sync overlay, or a direct edit of the catalog row.
 
-#### Price table
+#### Price List API
 
-The owner supplies a dated table of model prices; the repo keeps it in `backend/src/data/model-prices.json` (schema and loader: `backend/src/lambda/utils/model-price-table.ts`). The sync and the seed bundle it, so reading it makes no AWS call. The table ships empty, so until the owner supplies prices every price stays a flagged placeholder.
+The owner decided on 2026-12-14 that model prices come from the AWS Price List Query API, read by the daily catalog sync. The dated table of CIT-779 (`model-prices.json` and its loader) is removed; nothing in the repo holds a price.
 
-```json
-{
-  "schemaVersion": 1,
-  "asOf": "2026-12-01",
-  "source": "Owner price sheet, December 2026",
-  "currency": "USD",
-  "models": [
-    { "modelKey": "anthropic-claude-sonnet-5", "inputPerMillion": 3, "outputPerMillion": 15 }
-  ],
-  "providers": [
-    { "provider": "mistral ai", "inputPerMillion": 2, "outputPerMillion": 6 }
-  ]
-}
-```
+**How the sync prices a model** (`backend/src/lambda/utils/aws-price-list.ts`, `model-price-aliases.ts`, `model-price-step.ts`; called from `model-catalog-sync.ts` after the Bedrock list calls and before any catalog write, so the on-demand `syncModelCatalog` run refreshes prices too):
 
-- `asOf` is the day the prices were true (`YYYY-MM-DD`, not in the future). `source` says where they came from. Both are required once the table has an entry. `currency` is one code for the whole file.
-- Prices are per million tokens, as the provider sheets state them; the catalog stores them per 1k tokens.
-- `models` entries are keyed by catalog `modelKey` (lowercase slug, for example `anthropic-claude-sonnet-5`). A `providers` entry prices every model of that provider that has no `models` entry. A model entry wins over a provider entry. A model the table does not name, directly or through its provider, keeps the flagged placeholder.
-- `provider` must equal the catalog row's `provider` value: the Bedrock provider name in lower case, which can contain spaces (`mistral ai`, `ai21 labs`, `stability ai`). It is 1 to 100 characters, lower case, with no leading or trailing space and no control character; a name such as `Mistral AI` is refused. When you are unsure of a provider's name, use a `models` entry (`modelKey`), which always works.
-- Unknown fields, duplicate keys, negative or non-numeric prices and a malformed date make the table invalid. An invalid table is logged as an error by the sync and read as empty, so every price stays a placeholder; the unit test `model-price-table.test.ts` fails on an invalid shipped file, so CI rejects it.
-- A table whose `asOf` is older than 180 days is still used, and the sync logs one warning per run.
-- Rows priced from the table carry `pricingSource: 'table'` and `pricingUpdatedAt` equal to `asOf`. The cost API does not count `table` rows as placeholder priced ([COST_QUERY.md](./COST_QUERY.md)), so the placeholder chip disappears for them.
+1. **Read.** `pricing:GetProducts` for the function's own region (`regionCode` equal to the Lambda's `AWS_REGION`) under three service codes: `AmazonBedrock`, `AmazonBedrockFoundationModels` and `AmazonBedrockService`. The Price List endpoint is not in the catalog's region: the API answers only from a few regions, so the client is pinned to `us-east-1` in code and the read is a cross-region call. It is bounded: pages of 100 items, at most 30 calls over all service codes, a 15 second timeout on every call, and a 90 second cap on the whole step (the function's own timeout is 5 minutes). Past a cap the step stops and the Bedrock work finishes.
+2. **Join.** The model name Bedrock reports (`modelName`) must equal the item's `model` attribute, ignoring case and surrounding spaces. A model whose name differs in the API has an entry in the repo's alias map, `backend/src/data/model-price-aliases.json` (`{ "modelKey", "model", "variant"? }`; it holds no price). Nothing is matched by similarity: a name that is neither equal nor aliased finds no item.
+3. **Which items count.** Only plain on-demand input and output token prices: feature `On-demand Inference`, `inferenceType` exactly `Input tokens` or `Output tokens`. Flex, priority, batch, prompt cache, ultrafast, long-context, provisioned-throughput and customisation items are left out, as are items for other regions.
+4. **Standard or global.** For some models the API lists a standard price and a price for the global cross-region profile; a catalog row stores one price per model, whatever profile served the call. The default is the standard price. An alias entry with `"variant": "global"` selects the global one.
+5. **Exactly one.** A model is priced only when its input kind and its output kind each have exactly one item for the wanted variant. No item, several items, or one refused item gives no price. The same item from two service codes counts as several.
+6. **Strict numbers.** An item's price must be a plain decimal string (digits and one optional point: no sign, exponent, spaces, `NaN` or `Infinity`), in USD alone, with one price dimension and one offer term, in the unit `1K tokens` or `1M tokens`. Anything else is a refused item and the model gets no price. Zero is allowed; a negative number is not. The cost reader applies the same rule to a catalog row: a price that is not a finite number of 0 or more is unusable and the call is written unpriced.
 
-**To update the prices:** the owner sends the new table; edit `backend/src/data/model-prices.json` (new `asOf` and `source`), run the backend tests, and merge. After the next deploy the daily sync rewrites every row whose source is `table` or `placeholder` and whose model the table lists. Ledger rows already written keep the price they were costed with. Removing an entry does not revert a row: it keeps its last dated price; to change it, give the model a new entry. A price set by an operator (`pricingSource: 'operator'`) is never changed by the table.
+**What a row shows.**
+
+| API answer for the model | Row without an API price | Row with an API price |
+|---|---|---|
+| One price per kind | `aws_price_list`, the API's per-1k figures, dated to the run | refreshed, `aws_price_list` |
+| No item, several items or a refused item | keeps its placeholder (`placeholder`), flagged by the cost API | keeps its last price, `aws_price_list_stale`, reported by the cost API as placeholder priced until a match returns |
+| The price step failed | as above, nothing touched | nothing touched |
+
+A model without a price shows the placeholder flag as before. No model shows a guessed number.
+
+**Failure.** An API error, an empty answer, the call cap or the time cap fails the price step as a whole. No price row is touched (a new row gets the flagged placeholder), the run publishes no refresh metric, and the reason (`client_error`, `empty`, `call_cap`, `timeout`, `no_region`) is logged and returned in the run's `pricing` summary. The rest of the sync finishes. Each run that read the API publishes `Citadel/CostReconciler ModelPricesRefreshed` (Count: rows priced from the API, dimension `Environment`) after the catalog writes. The alarm `citadel-model-prices-stale` fires when three one-day periods in a row have no such datapoint with a sum of at least 1 ([RUNBOOKS.md](./RUNBOOKS.md#citadel-model-prices-stale)); because missing data breaches, a new alarm stays in ALARM until the first successful run.
+
+**Grant.** The sync role holds `pricing:GetProducts` on `*` and nothing else from `pricing:`. The Price List actions have no resource-level permission and no condition key, so the resource cannot be narrowed; the action is held to the one read the sync calls, and the endpoint region is fixed in code. The cdk-nag acknowledgement is in `backend/lib/backend-stack.ts` and the row is RR-23 in [RISK_REGISTER.md](./RISK_REGISTER.md). `cloudwatch:PutMetricData` is limited to the `Citadel/CostReconciler` namespace.
+
+**First population after a deploy.** No new invoke path exists. Prices appear on the next run of `ModelCatalogSyncRule` (within 24 hours of the previous run) or when an admin runs the `syncModelCatalog` mutation. Check it in the function's log (`[model-catalog-sync] summary:` carries `"pricing":{"status":"ok","priced":<n>,"stale":<n>}`), in the `ModelPricesRefreshed` datapoint, and in the cost API's `placeholderPricedRows` count falling.
+
+**To price a model whose API name differs:** add an alias entry (`modelKey`, the API's `model` value, optionally `variant`) to `backend/src/data/model-price-aliases.json`, run the backend tests, and merge. The file is validated when the sync loads it; an invalid file is logged and read as empty, and the unit test `model-price-aliases.test.ts` fails on an invalid shipped file. To fix a price by hand, set `pricingSource: 'operator'` on the catalog row; the sync never changes an operator price.
 
 **Unpriced policy.** The cost-ledger writer never fabricates a price: a model absent from the catalog, or present without a complete pricing set, produces `priced:false` with null cost fields rather than a guessed value — see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#pricing-resolution-per-row) for the full policy.
 
@@ -413,10 +415,12 @@ Each run:
 
 **Permissions.** The sync function is granted read-only Bedrock discovery
 (`ListFoundationModels`, `ListInferenceProfiles`, `GetFoundationModel`,
-`GetInferenceProfile`), read/write on the catalog table, and put-events on the
-bus. The Bedrock actions are on `*` (account/region-level enumeration APIs, with
-a documented cdk-nag suppression) and are strictly read-only — the sync never
-mutates Bedrock.
+`GetInferenceProfile`), read/write on the catalog table, put-events on the
+bus, `pricing:GetProducts` and `cloudwatch:PutMetricData` limited to the
+`Citadel/CostReconciler` namespace. The Bedrock and pricing actions are on `*`
+(account/region-level enumeration and public price reads, with a documented
+cdk-nag suppression) and are strictly read-only — the sync never mutates
+Bedrock.
 
 **Seed baseline.** A CloudFormation custom resource
 (`backend/src/lambda/seed-model-catalog/index.ts`) writes one baseline catalog

@@ -13,6 +13,8 @@ import {
   ListFoundationModelsCommand,
   ListInferenceProfilesCommand,
 } from "@aws-sdk/client-bedrock";
+import { CloudWatchClient } from "@aws-sdk/client-cloudwatch";
+import { PricingClient } from "@aws-sdk/client-pricing";
 import {
   DynamoDBDocumentClient,
   ScanCommand,
@@ -27,6 +29,11 @@ jest.mock("../../utils/events", () => {
 
 const bedrockMock = mockClient(BedrockClient);
 const ddbMock = mockClient(DynamoDBDocumentClient);
+// The price step (CIT-816) has its own tests. Here the SDK clients it would use
+// are mocked so that no run of this file can reach AWS; the mocked pricing
+// client answers nothing, so the price step fails and leaves prices as they are.
+mockClient(PricingClient);
+mockClient(CloudWatchClient);
 
 let syncModelCatalog: typeof import("../model-catalog-sync").syncModelCatalog;
 
@@ -204,8 +211,17 @@ describe("CIT-709 one-time correction of rows an older sync wrote", () => {
 
   test("the sync summary keeps its shape", async () => {
     const result = await syncModelCatalog();
+    // The published summary keeps its five fields; the returned value adds the
+    // price step's outcome (CIT-816).
     expect(Object.keys(result).sort()).toEqual(
-      ["deprecated", "discovered", "syncedAt", "total", "updated"].sort(),
+      [
+        "deprecated",
+        "discovered",
+        "pricing",
+        "syncedAt",
+        "total",
+        "updated",
+      ].sort(),
     );
   });
 });

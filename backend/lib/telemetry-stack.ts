@@ -46,6 +46,11 @@ import {
   METRIC_DRIFT_DELTA,
   DIMENSION_ENVIRONMENT_EVAL,
 } from "../src/utils/eval-metrics-constants";
+import {
+  METRIC_MODEL_PRICES_REFRESHED,
+  MODEL_PRICE_METRIC_DIMENSION_ENVIRONMENT,
+  MODEL_PRICE_METRIC_NAMESPACE,
+} from "../src/utils/model-price-metrics-constants";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
@@ -2580,6 +2585,46 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-816 — model-prices-stale: the daily model-catalog sync (BackendStack)
+    // publishes ModelPricesRefreshed (Count: catalog rows priced from the AWS
+    // Price List API) once per run that read the API and wrote the catalog. A
+    // failed price step (API error, empty answer, call cap or time budget)
+    // publishes nothing and leaves every price as it was, so absence IS the
+    // failure: three empty one-day periods in a row, missing data BREACHING
+    // (like A5). The sync runs every 24 hours, so one missed run does not page.
+    const modelPricesStaleAlarm = new cloudwatch.Alarm(
+      this,
+      "ModelPricesStaleAlarm",
+      {
+        alarmName: `citadel-model-prices-stale-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: MODEL_PRICE_METRIC_NAMESPACE,
+          metricName: METRIC_MODEL_PRICES_REFRESHED,
+          dimensionsMap: {
+            [MODEL_PRICE_METRIC_DIMENSION_ENVIRONMENT]: props.environment,
+          },
+          statistic: "Sum",
+          period: cdk.Duration.days(1),
+        }),
+        threshold: 1,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 3,
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+        alarmDescription: describeAlarm(
+          "The daily model-catalog sync has not refreshed model prices from " +
+            "the AWS Price List API for 3 days: absence IS the failure. The " +
+            "last prices stay in the catalog. Read the ModelCatalogSyncFunction " +
+            "log for the price step's reason (client_error, empty, call_cap, " +
+            "timeout, no_region), then follow the runbook.",
+          "citadel-model-prices-stale",
+        ),
+      },
+    );
+    modelPricesStaleAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // A8 — role-gate-mode-unresolved: the role gate (src/utils/role-gate-mode.ts)
     // fails closed to 'strict' when /citadel/authz/role-gate/<env> cannot be
     // read, and emits one Citadel/Authz RoleGateModeUnresolved (Count,
@@ -3006,6 +3051,7 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-deploy-smoke-failed": deploySmokeFailedAlarm,
       "citadel-cost-reconciler-stalled": reconcilerStalledAlarm,
       "citadel-cost-drift-high": costDriftHighAlarm,
+      "citadel-model-prices-stale": modelPricesStaleAlarm,
       "citadel-eval-drift": evalDriftAlarm,
       "citadel-role-gate-mode-unresolved": roleGateModeUnresolvedAlarm,
       "citadel-live-membership-mode-unresolved":

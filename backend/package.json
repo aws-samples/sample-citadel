@@ -72,6 +72,7 @@
     "@aws-sdk/client-lambda": "^3.1189.0",
     "@aws-sdk/client-neptune": "^3.1189.0",
     "@aws-sdk/client-opensearchserverless": "^3.1189.0",
+    "@aws-sdk/client-pricing": "^3.1189.0",
     "@aws-sdk/client-rds": "^3.1189.0",
     "@aws-sdk/client-redshift": "^3.1189.0",
     "@aws-sdk/client-resource-groups-tagging-api": "^3.1189.0",

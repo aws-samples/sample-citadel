@@ -44,7 +44,12 @@ interface ModelCatalogEntry {
   outputPer1kTokens?: number;
   currency?: string;
   pricingSource?:
-    "placeholder" | "table" | "seed" | "synced_default" | "operator";
+    | "placeholder"
+    | "aws_price_list"
+    | "aws_price_list_stale"
+    | "seed"
+    | "synced_default"
+    | "operator";
   pricingUpdatedAt?: string;
 }
 

@@ -261,13 +261,27 @@ describe("placeholder-priced rows (CIT-709)", () => {
     expect(result.placeholderPricedCount).toBe(1);
   });
 
-  test("a row priced from the dated owner table is not placeholder priced (CIT-779)", () => {
+  test("a row priced from the AWS Price List API is not placeholder priced (CIT-816)", () => {
     const rows = [
-      row({ pricingSource: "table" }),
+      row({ pricingSource: "aws_price_list" }),
       row({ pricingSource: "placeholder" }),
       row({ pricingSource: "operator" }),
     ];
     expect(aggregateSummary(rows, "app").placeholderPricedRows).toBe(1);
     expect(aggregateSeries(rows, "day").placeholderPricedCount).toBe(1);
+  });
+
+  test("a row priced from an API price the sync could not confirm is still reported (CIT-816)", () => {
+    const rows = [
+      row({ pricingSource: "aws_price_list_stale" }),
+      row({ pricingSource: "aws_price_list" }),
+    ];
+    expect(aggregateSummary(rows, "app").placeholderPricedRows).toBe(1);
+    expect(aggregateSeries(rows, "day").placeholderPricedCount).toBe(1);
+  });
+
+  test("the retired table source (CIT-779) is reported like any unknown source", () => {
+    const rows = [row({ pricingSource: "table" })];
+    expect(aggregateSummary(rows, "app").placeholderPricedRows).toBe(1);
   });
 });
