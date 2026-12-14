@@ -16,6 +16,11 @@ import * as https from "https";
 import * as url from "url";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
+import {
+  loadModelPriceTable,
+  tablePriceFor,
+  type ModelPriceTable,
+} from "../utils/model-price-table";
 import type {
   CloudFormationCustomResourceEvent,
   CloudFormationCustomResourceHandler,
@@ -27,30 +32,48 @@ const docClient = DynamoDBDocumentClient.from(dynamoClient);
 const MODEL_CATALOG_TABLE = process.env.MODEL_CATALOG_TABLE!;
 const MODEL_CONFIG_TABLE = process.env.MODEL_CONFIG_TABLE!;
 
-/** Baseline catalog entry — the default invokable model. Operators may edit later. */
-export const SEED_MODEL_CATALOG_ITEM = {
-  modelKey: "anthropic-claude-sonnet-5",
-  provider: "anthropic",
-  baseModelId: "anthropic.claude-sonnet-5",
-  status: "enabled",
-  modality: "text",
-  invocationMode: "converse",
-  supportsTools: true,
-  supportsSystemPrompt: true,
-  supportsStreaming: true,
-  regionProfiles: {
-    us: "us.anthropic.claude-sonnet-5",
-    global: "global.anthropic.claude-sonnet-5",
-  },
-  // Placeholder pricing, per 1k tokens (CIT-709): 3 and 15 USD per million.
-  // It has no dated source, so pricingSource is "placeholder" and the cost
-  // API reports it. Operators may correct it via the catalog row.
-  inputPer1kTokens: 0.003,
-  outputPer1kTokens: 0.015,
-  currency: "USD",
-  pricingSource: "placeholder",
-  pricingUpdatedAt: new Date().toISOString(),
-};
+/**
+ * Baseline catalog entry — the default invokable model. Operators may edit later.
+ *
+ * Pricing, per 1k tokens: the owner's dated price table when it lists this
+ * model (pricingSource "table", dated asOf, CIT-779); otherwise the placeholder
+ * (CIT-709): 3 and 15 USD per million, no dated source, so pricingSource is
+ * "placeholder" and the cost API reports it. The put is conditional, so a row an
+ * operator already priced is never overwritten.
+ */
+export function buildSeedModelCatalogItem(table: ModelPriceTable, now: string) {
+  const base = {
+    modelKey: "anthropic-claude-sonnet-5",
+    provider: "anthropic",
+    baseModelId: "anthropic.claude-sonnet-5",
+    status: "enabled",
+    modality: "text",
+    invocationMode: "converse",
+    supportsTools: true,
+    supportsSystemPrompt: true,
+    supportsStreaming: true,
+    regionProfiles: {
+      us: "us.anthropic.claude-sonnet-5",
+      global: "global.anthropic.claude-sonnet-5",
+    },
+  };
+  const fromTable = tablePriceFor(table, base.modelKey, base.provider);
+  return {
+    ...base,
+    ...(fromTable ?? {
+      inputPer1kTokens: 0.003,
+      outputPer1kTokens: 0.015,
+      currency: "USD",
+      pricingSource: "placeholder",
+      pricingUpdatedAt: now,
+    }),
+  };
+}
+
+export const SEED_MODEL_CATALOG_ITEM = buildSeedModelCatalogItem(
+  loadModelPriceTable(),
+  new Date().toISOString(),
+);
 
 /** Baseline platform config entry — resolved defaults. Operators may edit later. */
 export const SEED_MODEL_CONFIG_ITEM = {

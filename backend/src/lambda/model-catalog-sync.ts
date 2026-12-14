@@ -25,6 +25,12 @@ import {
   PutCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { publishEvent, createProjectEvent, EventTypes } from "../utils/events";
+import {
+  loadModelPriceTable,
+  tablePriceFor,
+  TABLE_PRICING_SOURCE,
+  type ModelPriceTable,
+} from "./utils/model-price-table";
 
 const bedrock = new BedrockClient({});
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
@@ -142,7 +148,8 @@ function toPer1k(p: PerMillionPricing): ProviderPricing {
  * cost API reports it. They are never an operator price: they are applied
  * ONLY when a catalog row has no pricing yet (see the preserve-like-status
  * merge below), and an operator-set price is never overwritten by a sync.
- * A dated per-model price table replaces them (follow-up row).
+ * A dated price table the owner supplies (utils/model-price-table.ts, CIT-779)
+ * replaces them for the models it lists.
  */
 const PLACEHOLDER_PRICING_PER_MILLION: Record<string, PerMillionPricing> = {
   anthropic: { inputPerMillion: 3, outputPerMillion: 15, currency: "USD" },
@@ -180,28 +187,52 @@ function hasPricing(entry: Record<string, unknown>): boolean {
 }
 
 /**
- * Additive pricing fields to merge onto a row that has NO pricing yet.
- * Returns an empty object when the row is already priced (operator or a
- * prior sync), except for the one-time correction of legacy per-million
- * figures (see legacyPricingCorrection). The caller spreads this after the
- * operator/existing fields so preservation is a no-op-if-present merge,
- * exactly like `status`.
+ * Pricing fields to merge onto a catalog row. Order of precedence:
+ * operator > table > placeholder.
+ *
+ * - A row with no pricing gets the table's price for the model, else the
+ *   flagged provider placeholder.
+ * - A row whose source is `table` or `placeholder` gets the table's price
+ *   when the table lists the model (a newer table replaces an older one); when
+ *   it does not, the row keeps what it has.
+ * - A row with a legacy source (`synced_default`, `seed`) and exactly the
+ *   figures the old writer stored is corrected (see legacyPricingCorrection),
+ *   and goes straight to the table's price when the table lists the model.
+ * - Every other priced row (an `operator` price, a priced row with no source,
+ *   an unknown source) is left alone.
+ *
+ * The caller spreads the result after the existing fields, so an empty object
+ * preserves the row exactly like `status`.
  */
 function pricingOverlayFor(
+  modelKey: string,
   provider: string,
   existing: Record<string, unknown> | undefined,
   now: string,
+  table: ModelPriceTable,
 ): Partial<
   ProviderPricing & { pricingSource: string; pricingUpdatedAt: string }
 > {
-  if (existing && hasPricing(existing)) {
-    return legacyPricingCorrection(provider, existing, now);
+  const fromTable = tablePriceFor(table, modelKey, provider);
+  if (!existing || !hasPricing(existing)) {
+    return (
+      fromTable ?? {
+        ...toPer1k(placeholderPerMillionFor(provider)),
+        pricingSource: PLACEHOLDER_PRICING_SOURCE,
+        pricingUpdatedAt: now,
+      }
+    );
   }
-  return {
-    ...toPer1k(placeholderPerMillionFor(provider)),
-    pricingSource: PLACEHOLDER_PRICING_SOURCE,
-    pricingUpdatedAt: now,
-  };
+  const source = existing.pricingSource;
+  if (
+    source === TABLE_PRICING_SOURCE ||
+    source === PLACEHOLDER_PRICING_SOURCE
+  ) {
+    return fromTable ?? {};
+  }
+  const correction = legacyPricingCorrection(provider, existing, now);
+  if (Object.keys(correction).length > 0 && fromTable) return fromTable;
+  return correction;
 }
 
 /**
@@ -270,6 +301,7 @@ export async function syncModelCatalog(): Promise<{
   syncedAt: string;
 }> {
   const now = new Date().toISOString();
+  const priceTable = loadModelPriceTable();
 
   // 1. Foundation models — a single, non-paginated list call.
   const fmResp = await bedrock.send(new ListFoundationModelsCommand({}));
@@ -361,7 +393,13 @@ export async function syncModelCatalog(): Promise<{
 
     const existing = existingByKey[key];
     if (!existing) {
-      const pricingOverlay = pricingOverlayFor(provider, undefined, now);
+      const pricingOverlay = pricingOverlayFor(
+        key,
+        provider,
+        undefined,
+        now,
+        priceTable,
+      );
       await docClient.send(
         new PutCommand({
           TableName: CATALOG_TABLE,
@@ -377,7 +415,13 @@ export async function syncModelCatalog(): Promise<{
     } else {
       // Refresh API-derived metadata but PRESERVE the operator-owned status
       // and any pricing already present (operator-set or from a prior sync).
-      const pricingOverlay = pricingOverlayFor(provider, existing, now);
+      const pricingOverlay = pricingOverlayFor(
+        key,
+        provider,
+        existing,
+        now,
+        priceTable,
+      );
       await docClient.send(
         new PutCommand({
           TableName: CATALOG_TABLE,
