@@ -173,6 +173,60 @@ function pinImmutableResourceKeys(
 }
 
 /**
+ * CIT-807: the endpoint fields of a store whose adapter sends the stored
+ * credential to the address its config names. They are fixed when the store
+ * is created, so an update cannot aim the stored token or password at a server
+ * the caller runs. Changing one means deleting the data store and creating it
+ * again, as for `crossAccountRoleArn` (CIT-652).
+ */
+const ENDPOINT_CONFIG_KEYS: Record<string, readonly string[]> = {
+  DATABRICKS: ["host", "httpPath"],
+  SNOWFLAKE: ["accountIdentifier", "warehouse", "database"],
+};
+const EXTERNAL_ENDPOINT_CONFIG_KEYS = ["host", "port", "baseUrl"] as const;
+/** Keys whose value is a host name: compared without case and padding. */
+const HOST_VALUED_KEYS = new Set(["host", "accountIdentifier"]);
+
+function endpointKeysFor(type: string): readonly string[] {
+  if (type.startsWith("EXTERNAL_")) return EXTERNAL_ENDPOINT_CONFIG_KEYS;
+  return ENDPOINT_CONFIG_KEYS[type] ?? [];
+}
+
+/**
+ * Pin the endpoint keys of an updated config to the recorded values: an
+ * omitted key keeps its recorded value, a key present with a different value
+ * is rejected. A host that differs only in case or padding is the same host
+ * and keeps the recorded spelling; a trailing dot is a different value.
+ */
+function pinEndpointKeys(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+  type: string,
+): void {
+  const canonical = (key: string, value: unknown): string => {
+    const text = String(value).trim();
+    return HOST_VALUED_KEYS.has(key) ? text.toLowerCase() : text;
+  };
+  for (const key of endpointKeysFor(type)) {
+    const recordedValue = recorded[key];
+    if (recordedValue === undefined) continue;
+    if (updated[key] === undefined) {
+      updated[key] = recordedValue;
+    } else if (
+      updated[key] === null ||
+      canonical(key, updated[key]) !== canonical(key, recordedValue)
+    ) {
+      throw new ValidationError(
+        `Config field "${key}" cannot be changed after the data store is created. ` +
+          "To use a different endpoint, delete the data store and create it again.",
+      );
+    } else {
+      updated[key] = recordedValue;
+    }
+  }
+}
+
+/**
  * CIT-652: `config.crossAccountRoleArn` is fixed when the data store is
  * created. Delete, disconnect and connect act through that role, and an update
  * is not validated against it, so changing, adding or removing it would
@@ -1385,6 +1439,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
     pinCrossAccountRole(recordedConfig, parsedConfig);
+    pinEndpointKeys(recordedConfig, parsedConfig, existing.type);
     // CIT-731: analysisRoleArn is stored and later names the client the trust
     // guard reads the customer role through, so it gets the check create and
     // connect run, before anything is written.
