@@ -447,11 +447,17 @@ ordered this way. A row written before this
 attribute existed has none and accepts the next event. Rows that fell behind
 before the fix are listed by the read-only
 `npm run report:registry-status-drift -- --table <agents table> --registry-id <id> --region <region>`
-(see `backend/scripts/README.md`). The owner-run `backfill-list-projection.ts
---apply` repairs a row keyed by the record id. A row keyed by the agent name
-is repaired by the owner-run `reconcile-approval-cache.ts --apply`, which
-copies the approval fields from the record-id row, so run it after that row is
-current. Any later registry event for the record also repairs both rows.
+(see `backend/scripts/README.md`). A row keyed by the record id is repaired, one
+record at a time, by the owner-run `backfill-list-projection.ts --record-id
+<id> --apply` (dry run by default). It writes through the same merge
+`registry-sync` uses, so the row keeps its code binding. The whole-table
+`backfill-list-projection.ts --apply` replaces each row with an item built from
+the registry record, which carries no `codeKey`, `codeSha256` or
+`lastRegistryEventAt`, so it is not a repair for a lagging row. A row keyed by
+the agent name is repaired by the owner-run `reconcile-approval-cache.ts
+--apply`, which copies the approval fields from the record-id row, so run it
+after that row is current. Any later registry event for the record also
+repairs both rows.
 
 **Dispatch-time consequence.** In strict enforcement mode, the workload-
 identity gate (Decision #6, engine position 3) refuses dispatch to any

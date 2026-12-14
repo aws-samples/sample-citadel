@@ -123,7 +123,7 @@ describe('AppSidebar — org-admin navigation (CIT-567)', () => {
     mockIsOrgAdmin = false;
   });
 
-  it('shows Team and Governance but hides Model Config, Approvals and the raw trace entry', () => {
+  it('shows Team and Governance but hides Model Config and Approvals', () => {
     mockIsAdmin = false;
     mockIsOrgAdmin = true;
     renderSidebar();
@@ -132,8 +132,16 @@ describe('AppSidebar — org-admin navigation (CIT-567)', () => {
     expect(screen.getByText('Governance')).toBeInTheDocument();
     expect(screen.queryByText('Model Config')).not.toBeInTheDocument();
     expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
-    expect(screen.queryByText('Raw trace ID (admin)')).not.toBeInTheDocument();
     expect(mockListPendingApprovals).not.toHaveBeenCalled();
+  });
+
+  it('has no raw trace id entry for a platform admin either (the route was removed in CIT-657 PR 7)', () => {
+    mockIsAdmin = true;
+    mockIsOrgAdmin = false;
+    renderSidebar();
+
+    expect(screen.getByText('Observability')).toBeInTheDocument();
+    expect(screen.queryByText('Raw trace ID (admin)')).not.toBeInTheDocument();
   });
 
   it('keeps Model Config for a platform admin', () => {

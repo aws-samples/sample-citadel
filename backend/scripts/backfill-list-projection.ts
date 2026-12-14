@@ -21,6 +21,20 @@
  * --apply:             writes projection rows to DynamoDB.
  * --delay-ms:          delay between GetRegistryRecord calls (default 250ms).
  * --limit:             max records to process (0 = unlimited, default 0).
+ *
+ * One lagging row (CIT-806):
+ *   npx ts-node --project tsconfig.scripts.json scripts/backfill-list-projection.ts \
+ *     --registry-id <id> --table-agents <agents-table> --record-id <recordId> \
+ *     --region <region> [--apply]
+ *
+ * --record-id names exactly one agent record (12 letters or digits). The run
+ * reads only that record, and writes only that row, through registry-sync's
+ * `handleGaUpsert` (an UpdateItem merge). The whole-table path above replaces
+ * each row with a PutItem, which carries no codeKey, codeSha256 or
+ * lastRegistryEventAt, so it is not used here. A record that is not in the
+ * registry, is not an agent, or whose row is seeder-owned is refused before
+ * any write. Dry run is the default. --limit and --seeded-names cannot be
+ * combined with it.
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -34,8 +48,16 @@ import {
   type RegistryRecord,
 } from "../src/services/registry-service";
 import { resolveKind } from "../src/utils/citadel-kind";
-import { readRegistrySequentially } from "./lib/registry-sequential-reader";
-import { buildFullToolConfig } from "../src/lambda/registry-sync";
+import {
+  hydrateRecord,
+  readRegistrySequentially,
+} from "./lib/registry-sequential-reader";
+import {
+  buildAgentProjectionRow,
+  buildFullToolConfig,
+  buildGaMergeFields,
+  handleGaUpsert,
+} from "../src/lambda/registry-sync";
 import { ensureAgentCacheRowContract } from "../src/utils/agent-config-contract";
 import {
   isSeederOwnedRow,
@@ -49,7 +71,24 @@ import { resolveRegionOrExit } from "./lib/resolve-region";
 // ---------------------------------------------------------------------------
 
 const USAGE =
-  "Usage: --registry-id <id> --table-agents <table> --table-tools <table> [--apply] [--dry-run] [--delay-ms N] [--limit N] [--seeded-names name1,name2]";
+  "Usage: --registry-id <id> --table-agents <table> --table-tools <table> [--apply] [--dry-run] [--delay-ms N] [--limit N] [--seeded-names name1,name2]\n" +
+  "   or: --registry-id <id> --table-agents <table> --record-id <recordId> [--apply] [--dry-run]";
+
+/** A registry record id: exactly 12 letters or digits. Never a name, list or pattern. */
+const RECORD_ID_PATTERN = /^[A-Za-z0-9]{12}$/;
+
+/** A refusal of the record selector; the run ends before any write. */
+export class RecordSelectorError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RecordSelectorError";
+  }
+}
+
+function failUsage(message: string): never {
+  console.error(`${message}\n${USAGE}`);
+  process.exit(1);
+}
 
 const KNOWN_FLAGS = new Set([
   "--registry-id",
@@ -60,6 +99,7 @@ const KNOWN_FLAGS = new Set([
   "--delay-ms",
   "--limit",
   "--seeded-names",
+  "--record-id",
 ]);
 
 export function parseArgs(argv: string[]): {
@@ -70,6 +110,7 @@ export function parseArgs(argv: string[]): {
   delayMs: number;
   limit: number;
   seededNames: string[] | null;
+  recordId: string | null;
 } {
   let registryId = "";
   let tableAgents = "";
@@ -78,6 +119,7 @@ export function parseArgs(argv: string[]): {
   let delayMs = 250;
   let limit = 0;
   let seededNames: string[] | null = null;
+  let recordId: string | null = null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -111,10 +153,27 @@ export function parseArgs(argv: string[]): {
       case "--seeded-names":
         seededNames = argv[++i].split(",").map((n) => n.trim());
         break;
+      case "--record-id": {
+        if (recordId !== null) {
+          failUsage("--record-id was given twice: name exactly one record");
+        }
+        const value = argv[++i];
+        if (value === undefined || !RECORD_ID_PATTERN.test(value)) {
+          failUsage(
+            "--record-id needs exactly one registry record id (12 letters or digits)",
+          );
+        }
+        recordId = value;
+        break;
+      }
     }
   }
 
-  if (!registryId || !tableAgents || !tableTools) {
+  if (recordId !== null && (limit !== 0 || seededNames !== null)) {
+    failUsage("--record-id cannot be combined with --limit or --seeded-names");
+  }
+  // A single-record repair writes the agents table only.
+  if (!registryId || !tableAgents || (recordId === null && !tableTools)) {
     console.error(USAGE);
     process.exit(1);
   }
@@ -126,6 +185,7 @@ export function parseArgs(argv: string[]): {
     delayMs,
     limit,
     seededNames,
+    recordId,
   };
 }
 
@@ -493,6 +553,213 @@ export async function runProjectionBackfill(
   return counters;
 }
 
+// ---------------------------------------------------------------------------
+// One record (CIT-806)
+// ---------------------------------------------------------------------------
+
+export interface SingleRecordOptions {
+  registryId: string;
+  tableAgents: string;
+  recordId: string;
+  dryRun: boolean;
+  region?: string;
+  /** Time stamped as lastRegistryEventAt; default now, to the second like EventBridge. */
+  eventTime?: string;
+}
+
+export interface SingleRecordResult {
+  outcome: "dry-run" | "written";
+  rowExisted: boolean;
+  /** Attributes the write sets to a value the row does not hold now (config is not compared). */
+  changedFields: string[];
+}
+
+/** Attributes printed with their before and after values (no content). */
+const SHOWN_FIELDS = [
+  "registryStatus",
+  "state",
+  "lastRegistryEventAt",
+  "registryRecordUpdatedAt",
+] as const;
+
+/** The code binding the worker reads from the row; a repair must keep it. */
+const CODE_BINDING_FIELDS = ["codeKey", "codeSha256"] as const;
+
+async function readAgentRow(
+  docClient: DynamoDBDocumentClient,
+  tableName: string,
+  agentId: string,
+): Promise<Record<string, unknown> | null> {
+  const out = await docClient.send(
+    new GetCommand({
+      TableName: tableName,
+      Key: { agentId },
+      ConsistentRead: true,
+    }),
+  );
+  return (out.Item as Record<string, unknown> | undefined) ?? null;
+}
+
+/**
+ * Refuses a row the seeder owns: one stamped createdBy=seedConfig, or one a
+ * pointer row names (the seeder keys a pointer by the agent name and points
+ * `_canonicalRecordId` at the record id). Those rows keep their own merge path.
+ */
+async function assertNotSeederOwned(
+  docClient: DynamoDBDocumentClient,
+  tableName: string,
+  record: RegistryRecord,
+  existing: Record<string, unknown> | null,
+): Promise<void> {
+  const refusal = `row ${record.recordId} is seeder-owned: this selector does not write it`;
+  if (existing && isSeederOwnedRow(existing)) {
+    throw new RecordSelectorError(refusal);
+  }
+  const pointerKeys = new Set<string>();
+  if (record.name) {
+    pointerKeys.add(record.name);
+    pointerKeys.add(record.name.toLowerCase().replace(/\s+/g, "-"));
+  }
+  pointerKeys.delete(record.recordId);
+  for (const key of pointerKeys) {
+    const out = await docClient.send(
+      new GetCommand({
+        TableName: tableName,
+        Key: { agentId: key },
+        ProjectionExpression: "#c",
+        ExpressionAttributeNames: { "#c": "_canonicalRecordId" },
+      }),
+    );
+    if (out.Item?._canonicalRecordId === record.recordId) {
+      throw new RecordSelectorError(refusal);
+    }
+  }
+}
+
+function plannedAgentFields(
+  record: RegistryRecord,
+  existing: Record<string, unknown> | null,
+  eventTime: string,
+): Record<string, unknown> {
+  const planned: Record<string, unknown> = {
+    ...buildGaMergeFields("agent", record, existing),
+    ...buildAgentProjectionRow(record),
+    lastRegistryEventAt: eventTime,
+  };
+  if (record.updatedAt instanceof Date && !isNaN(record.updatedAt.getTime())) {
+    planned.registryRecordUpdatedAt = record.updatedAt.toISOString();
+  }
+  // The write keeps a hand-fixed config when the record carries none; the
+  // preview does not model that, so it does not compare config.
+  delete planned.config;
+  return planned;
+}
+
+/**
+ * Repairs the agents-table row of ONE agent record by the same merge
+ * registry-sync applies to a live event (`handleGaUpsert`). Reads only that
+ * record and that row. Every refusal happens before the first write.
+ */
+export async function runSingleRecordRepair(
+  opts: SingleRecordOptions,
+): Promise<SingleRecordResult> {
+  const { registryId, tableAgents, recordId, dryRun } = opts;
+  if (!RECORD_ID_PATTERN.test(recordId)) {
+    throw new RecordSelectorError(
+      "a record id is exactly 12 letters or digits",
+    );
+  }
+  const region = opts.region ?? process.env.AWS_REGION;
+  if (!region) {
+    throw new Error("Region required: pass --region or set AWS_REGION");
+  }
+  console.log(
+    `Repair one agents row: registry=${registryId} agents=${tableAgents} record=${recordId} dryRun=${dryRun}`,
+  );
+
+  const registryService = new RegistryService({ registryId, region });
+  let record: RegistryRecord;
+  try {
+    ({ record } = (await hydrateRecord(registryService, recordId))!);
+  } catch (err) {
+    if ((err as { name?: string })?.name === "ResourceNotFoundException") {
+      throw new RecordSelectorError(
+        `record ${recordId} is not in the registry`,
+      );
+    }
+    throw err;
+  }
+  if (record.recordId !== recordId) {
+    throw new RecordSelectorError(
+      `the registry answered with record ${record.recordId}, not ${recordId}`,
+    );
+  }
+  const kind = resolveKind(record);
+  if (kind !== "agent") {
+    throw new RecordSelectorError(
+      `record ${recordId} is not an agent record (kind=${kind})`,
+    );
+  }
+
+  const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  const existing = await readAgentRow(docClient, tableAgents, recordId);
+  await assertNotSeederOwned(docClient, tableAgents, record, existing);
+
+  const eventTime =
+    opts.eventTime ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const planned = plannedAgentFields(record, existing, eventTime);
+  const changedFields = Object.keys(planned)
+    .filter(
+      (k) =>
+        planned[k] !== undefined &&
+        JSON.stringify(planned[k]) !== JSON.stringify(existing?.[k]),
+    )
+    .sort();
+
+  const prefix = dryRun ? "[DRY-RUN] Would write" : "Writing";
+  console.log(
+    `${prefix} agents row ${recordId} (${record.name}): ${existing ? "row exists" : "row absent, would be created"}`,
+  );
+  for (const f of SHOWN_FIELDS) {
+    if (changedFields.includes(f)) {
+      console.log(`  ${f}: ${existing?.[f] ?? "(absent)"} -> ${planned[f]}`);
+    }
+  }
+  console.log(`  fields set to a different value: ${changedFields.join(", ")}`);
+  for (const f of CODE_BINDING_FIELDS) {
+    if (existing?.[f] !== undefined) {
+      console.log(`  ${f}: kept (the merge never removes it)`);
+    }
+  }
+  console.log(
+    "  A name-keyed row, if one exists, is repaired by reconcile-approval-cache.ts afterwards.",
+  );
+
+  if (dryRun) {
+    return { outcome: "dry-run", rowExisted: existing !== null, changedFields };
+  }
+
+  await handleGaUpsert(tableAgents, "agent", recordId, record, eventTime);
+
+  // handleGaUpsert skips a record it does not project, and its projection
+  // write is best-effort: read the row back before saying it is repaired.
+  const after = await readAgentRow(docClient, tableAgents, recordId);
+  if (!after || after.registryStatus !== record.status) {
+    throw new Error(
+      `row ${recordId} still holds registryStatus=${after?.registryStatus ?? "(no row)"}, the registry holds ${record.status}`,
+    );
+  }
+  for (const f of CODE_BINDING_FIELDS) {
+    if (existing?.[f] !== undefined && after[f] === undefined) {
+      throw new Error(`row ${recordId} lost ${f} in the repair`);
+    }
+  }
+  console.log(
+    `Repaired agents row ${recordId}: registryStatus=${record.status}`,
+  );
+  return { outcome: "written", rowExisted: existing !== null, changedFields };
+}
+
 async function main(): Promise<void> {
   const { region, rest } = resolveRegionOrExit(process.argv.slice(2));
   const {
@@ -503,7 +770,30 @@ async function main(): Promise<void> {
     delayMs,
     limit,
     seededNames,
+    recordId,
   } = parseArgs(rest);
+
+  if (recordId !== null) {
+    // registry-sync builds its own DynamoDB client; it reads the region from
+    // the environment when it first sends, so make --region the one it uses.
+    process.env.AWS_REGION = region;
+    try {
+      await runSingleRecordRepair({
+        registryId,
+        tableAgents,
+        recordId,
+        dryRun,
+        region,
+      });
+    } catch (err) {
+      if (err instanceof RecordSelectorError) {
+        console.error(`Refused: ${err.message}`);
+        process.exit(1);
+      }
+      throw err;
+    }
+    return;
+  }
 
   const counters = await runProjectionBackfill(
     registryId,

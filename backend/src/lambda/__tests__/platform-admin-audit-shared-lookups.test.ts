@@ -319,19 +319,33 @@ describe("CIT-657 PR 4: strict refuses the write operations of the shared lookup
   );
 });
 
-describe("document-upload-resolver: listing and status are reads", () => {
+describe("document-upload-resolver: listing and status are content reads (CIT-657 PR 8)", () => {
   beforeEach(seedRows);
 
   test.each([
     ["listProjectDocuments", { projectId: "proj-1" }],
     ["getDocumentIngestionStatus", { projectId: "proj-1", documentKey: "k" }],
   ])(
-    "an org-a admin on an org-b project via %s (%j) emits one read metric",
+    "an org-a admin on an org-b project via %s (%j) emits one content-read metric (shadow)",
     async (fieldName, args) => {
       await run(documentResolver, appsync(fieldName, args, adminA));
       const seen = metrics();
       expect(seen).toHaveLength(1);
-      expect(seen[0].Access).toBe("read");
+      expect(seen[0].Access).toBe("content-read");
+    },
+  );
+
+  test.each([
+    ["listProjectDocuments", { projectId: "proj-1" }],
+    ["getDocumentIngestionStatus", { projectId: "proj-1", documentKey: "k" }],
+  ])(
+    "strict refuses an org-a admin on an org-b project via %s (%j), with no cross-organisation use recorded",
+    async (fieldName, args) => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      await expect(
+        call(documentResolver, appsync(fieldName, args, adminA)),
+      ).rejects.toThrow("Access denied");
+      expect(metrics()).toHaveLength(0);
     },
   );
 

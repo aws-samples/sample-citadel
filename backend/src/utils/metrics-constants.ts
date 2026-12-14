@@ -193,6 +193,12 @@ export const DIMENSION_SITE = "Site";
 // over a soak window means strict refuses nothing that is in use.
 export const METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK =
   "PlatformAdminWriteWouldBlock";
+// The same for a platform-admin read of another organisation's tenant content
+// (conversations, documents, report links, transcripts, chatter, traces;
+// CIT-657 PR 7). No alarm reads it: it is the soak signal for flipping the
+// role gate to strict.
+export const METRIC_PLATFORM_ADMIN_CONTENT_READ_WOULD_BLOCK =
+  "PlatformAdminContentReadWouldBlock";
 
 // ── Governance-ledger write failures (CIT-698) ───────────────────────────
 // Emitted by utils/governance-ledger-writer.ts (Count) on every

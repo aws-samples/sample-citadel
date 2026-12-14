@@ -352,12 +352,53 @@ npm run report:registry-status-drift -- --table <agents table> --registry-id <id
 Permissions: `dynamodb:Scan` on the table and `GetRegistryRecord` on the
 registry. Output is `agentId=<id> row=<status> registry=<status>` per row
 behind and a summary (rows checked, legacy rows skipped, records not in the
-registry, lookup errors). A row keyed by the record id is repaired by the
-owner-run `backfill-list-projection.ts --apply`. A row keyed by the agent name
-is repaired by the owner-run `reconcile-approval-cache.ts --apply`, which
-copies the approval fields from the record-id row, so run it after that row is
-current. Any later registry event for the record also repairs both rows. Exit
-code 1 only when a lookup failed.
+registry, lookup errors). A row keyed by the record id is repaired, one record
+at a time, by the owner-run `backfill-list-projection.ts --record-id <id>`
+(next section); do not repair it with the whole-table `--apply`. A row keyed by
+the agent name is repaired by the owner-run `reconcile-approval-cache.ts
+--apply`, which copies the approval fields from the record-id row, so run it
+after that row is current. Any later registry event for the record also
+repairs both rows. Exit code 1 only when a lookup failed.
+
+## backfill-list-projection --record-id (CIT-806)
+
+Repairs the agents-table row of ONE agent record that lags the registry, the
+way `registry-sync` would have if its event had not been dropped. It calls
+`registry-sync`'s `handleGaUpsert`, an UpdateItem merge that sets the status,
+state, `lastRegistryEventAt` and `registryRecordUpdatedAt` and never removes
+`codeKey` or `codeSha256`, the code binding the worker reads from this row.
+
+Do not use the whole-table `backfill-list-projection.ts --apply` for this. It
+replaces each row (except a seeder-owned one) with a PutItem built from the
+registry record. That item carries no `codeKey`, `codeSha256` or
+`lastRegistryEventAt`, so a bound agent loses its binding and the worker
+refuses it until a later registry event writes the row again.
+
+```bash
+# dry run (the default): reads the record and the row, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/backfill-list-projection.ts \
+  --registry-id <id> --table-agents <agents table> --record-id <recordId> --region <region>
+# the same, writing the one row
+npx ts-node --project tsconfig.scripts.json scripts/backfill-list-projection.ts \
+  --registry-id <id> --table-agents <agents table> --record-id <recordId> --region <region> --apply
+```
+
+`--record-id` takes exactly one registry record id (12 letters or digits). A
+missing value, a second `--record-id`, a list, a wildcard, a name, and a
+combination with `--limit` or `--seeded-names` are refused. The run refuses,
+before any write, a record that is not in the registry, is not an agent record,
+or whose row is seeder-owned (a `createdBy=seedConfig` row, or one a seeder
+pointer row names). `--table-tools` is not needed and no tools row is touched.
+
+Before `--apply`, save the row (`aws dynamodb get-item` on the agents table with
+key `agentId`); putting that document back undoes the repair. The dry run prints
+the status fields it would change and the names of the other attributes it
+sets. After `--apply` the script reads the row back and exits 1 if the row
+still holds another status or lost its code binding. Run
+`report:registry-status-drift` afterwards to confirm no row is behind. A row
+keyed by the agent name, if one exists, is repaired by
+`reconcile-approval-cache.ts`. Permissions: read on the registry record, and
+`dynamodb:GetItem` and `dynamodb:UpdateItem` on the agents table.
 
 ## scan-trusted-account-entries
 

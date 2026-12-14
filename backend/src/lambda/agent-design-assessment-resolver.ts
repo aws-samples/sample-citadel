@@ -316,7 +316,7 @@ export async function getAgentDesignAssessment(
   );
   const row = (res.Item as AgentDesignAssessment | undefined) ?? null;
   if (row && event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   return row;
 }

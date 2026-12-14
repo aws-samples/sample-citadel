@@ -956,6 +956,49 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     expect(joined).toContain("logs:getqueryresults");
   });
 
+  test("TraceQueryHandler reads the role-gate mode: ROLE_GATE_PARAMETER and ENVIRONMENT are set (CIT-657 PR 7)", () => {
+    const { template } = buildStack();
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "trace-query-handler.handler",
+      Environment: {
+        Variables: Match.objectLike({
+          ROLE_GATE_PARAMETER: "/citadel/authz/role-gate/test",
+          ENVIRONMENT: "test",
+        }),
+      },
+    });
+  });
+
+  test("TraceQueryHandler role may read the role-gate mode parameter, and its only SSM action is GetParameter (CIT-657 PR 7)", () => {
+    const { template } = buildStack();
+    const ssmResources: string[] = [];
+    for (const resource of Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    )) {
+      if (
+        !JSON.stringify(resource.Properties?.Roles ?? []).includes(
+          "TraceQueryHandler",
+        )
+      ) {
+        continue;
+      }
+      for (const stmt of resource.Properties?.PolicyDocument?.Statement ?? []) {
+        const actions: string[] = Array.isArray(stmt.Action)
+          ? stmt.Action
+          : [stmt.Action];
+        if (actions.some((a) => a.startsWith("ssm:"))) {
+          expect(actions).toEqual(["ssm:GetParameter"]);
+          ssmResources.push(JSON.stringify(stmt.Resource));
+        }
+      }
+    }
+    expect(
+      ssmResources.filter((r) =>
+        r.includes("parameter/citadel/authz/role-gate/test"),
+      ),
+    ).toHaveLength(1);
+  });
+
   test("TraceQueryHandler Lambda has a TRACE_BACKEND environment variable defaulting to xray when unset", () => {
     const originalTraceBackend = process.env.TRACE_BACKEND;
     delete process.env.TRACE_BACKEND;
@@ -1022,7 +1065,7 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     }
   });
 
-  test("3 trace routes are wired on the existing costHttpApi, all with the JWT authorizer", () => {
+  test("2 trace routes are wired on the existing costHttpApi, all with the JWT authorizer", () => {
     const { template } = buildStack();
     const routes = template.findResources("AWS::ApiGatewayV2::Route");
     const routeKeys = Object.values(routes).map((r) => r.Properties?.RouteKey);
@@ -1030,9 +1073,13 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
       expect.arrayContaining([
         "GET /traces/by-execution/{executionId}",
         "GET /traces/by-conversation/{conversationId}",
-        "GET /traces/{traceId}",
       ]),
     );
+    // The raw trace id route was removed (CIT-657 PR 7, decision 1bdd694c P6 B).
+    expect(routeKeys).not.toContain("GET /traces/{traceId}");
+    expect(
+      routeKeys.filter((k) => String(k).startsWith("GET /traces")),
+    ).toHaveLength(2);
 
     const traceRoutes = Object.values(routes).filter((r) =>
       String(r.Properties?.RouteKey ?? "").startsWith("GET /traces"),
@@ -1068,12 +1115,10 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     const byConvTarget = targetForRoute(
       "GET /traces/by-conversation/{conversationId}",
     );
-    const rawTraceTarget = targetForRoute("GET /traces/{traceId}");
     const summaryTarget = targetForRoute("GET /cost/summary");
 
-    // All 3 trace routes share one integration target (the TraceQueryHandler).
+    // Both trace routes share one integration target (the TraceQueryHandler).
     expect(byExecTarget).toBe(byConvTarget);
-    expect(byExecTarget).toBe(rawTraceTarget);
     // And that target differs from the cost query integration.
     expect(byExecTarget).not.toBe(summaryTarget);
     void integrations;

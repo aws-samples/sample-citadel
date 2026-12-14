@@ -1,6 +1,7 @@
 import { AppSyncResolverEvent } from "aws-lambda";
 import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminContentReadRefused } from "../utils/platform-admin-confinement";
 import { checkLiveAuthority } from "../utils/live-authz-core";
 
 /**
@@ -20,8 +21,12 @@ import { checkLiveAuthority } from "../utils/live-authz-core";
  * the requested `orgId` does not belong to the caller.
  *
  * Rule: `event.arguments.orgId` must equal the caller's server-derived org
- * (`extractOrgFromEvent`), UNLESS the caller is an admin
- * (`isAdminFromEvent`), which bypasses the org comparison. Fails closed —
+ * (`extractOrgFromEvent`). A platform admin (`isAdminFromEvent`) is judged by
+ * the content-read confinement (CIT-657 PR 7, decisions 1bdd694c P2 B and
+ * 67cfcecc P7 B): chatter is tenant content, so under the role-gate mode
+ * `strict` an admin may subscribe only to its own organisation's streams (an
+ * admin with no organisation claim to none), and `shadow` and `permissive`
+ * allow it and count `PlatformAdminContentReadWouldBlock`. Fails closed —
  * a caller with no resolvable org is refused, not waved through.
  *
  * CIT-463: ALSO runs the live membership check (utils/live-authz-core.ts) —
@@ -58,9 +63,9 @@ type SubscriptionAuthEvent = AppSyncResolverEvent<OnChatterArguments>;
 export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
   const requestedOrgId = event.arguments?.orgId;
 
-  // The org comparison is skipped for an admin (they may watch any org), but
-  // the live check below is not: a demoted admin's stale token still carries
-  // the admin group, and only the revocation watermark refuses it.
+  // An admin's org comparison is the content-read confinement below, and the
+  // live check after it still runs: a demoted admin's stale token still
+  // carries the admin group, and only the revocation watermark refuses it.
   if (!isAdminFromEvent(event)) {
     const callerOrgId = await extractOrgFromEvent(event);
 
@@ -73,10 +78,19 @@ export const handler = async (event: SubscriptionAuthEvent): Promise<null> => {
       throw new CrossOrgSubscriptionError();
     }
   } else {
+    if (
+      await adminContentReadRefused(
+        event,
+        "chatter-subscription-authorizer#handler",
+        requestedOrgId,
+      )
+    ) {
+      throw new CrossOrgSubscriptionError();
+    }
     auditCrossOrg(
       event,
       "chatter-subscription-authorizer#handler",
-      "read",
+      "content-read",
       requestedOrgId,
     );
   }

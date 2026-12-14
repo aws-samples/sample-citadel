@@ -51,6 +51,10 @@ import { describeAlarm } from "./runbook-links";
 import { resolveAlarmThresholds } from "./alarm-thresholds";
 import { SLO_SUBSYSTEMS, sloCompositeName } from "./slo-subsystems";
 import { wireLiveMembershipReads } from "./live-membership";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -790,7 +794,7 @@ export class TelemetryStack extends cdk.Stack {
     // NEVER a write action, NEVER xray:Put* (invariant 3). Ownership
     // (execution/conversation -> org)
     // is checked in-Lambda BEFORE any X-Ray call (invariant 1); the raw
-    // /traces/{traceId} route is admin-only (invariant 2) — see
+    // /traces/{traceId} route no longer exists (CIT-657 PR 7) — see
     // trace-query-handler.ts.
     const traceBackend = resolveTraceBackend();
     this.traceQueryHandlerFunction = new lambda.Function(
@@ -807,7 +811,12 @@ export class TelemetryStack extends cdk.Stack {
           EXECUTIONS_TABLE: props.executionsTable.tableName,
           CONVERSATIONS_TABLE: props.conversationsTable.tableName,
           PROJECTS_TABLE: props.projectsTable.tableName,
-          ENVIRONMENT: props.environment,
+          // ENVIRONMENT also labels the metric dimension in utils/emf.ts.
+          // ROLE_GATE_PARAMETER (CIT-657 PR 7): a platform admin's read of
+          // another organisation's trace reads the role-gate mode (owned by
+          // BackendStack, referenced by deterministic name). Unset, the mode
+          // resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           // Dual-backend dispatch (design §3 "SIMPLEST safe option"):
           // defaults to `xray` until an operator flips this to `spans`,
           // once Transaction Search is enabled account-wide. The IAM grant
@@ -830,6 +839,12 @@ export class TelemetryStack extends cdk.Stack {
     props.executionsTable.grantReadData(this.traceQueryHandlerFunction);
     props.conversationsTable.grantReadData(this.traceQueryHandlerFunction);
     props.projectsTable.grantReadData(this.traceQueryHandlerFunction);
+    // CIT-657 PR 7: read the role-gate mode parameter only.
+    grantRoleGateModeRead(this.traceQueryHandlerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // --- Trace-read grant, selected by TRACE_BACKEND ----------------------
     // The grant follows the backend flag: the role holds EXACTLY the read
@@ -859,8 +874,8 @@ export class TelemetryStack extends cdk.Stack {
               "no resource-level IAM scoping for either, so Resource:* is " +
               "unavoidable. Authorization for this handler is enforced " +
               "in-Lambda via entry-key ownership (execution/conversation -> " +
-              "org) checked BEFORE any X-Ray call, plus an admin-only gate " +
-              "on the raw trace-id route. The role holds no xray:Put* and " +
+              "org) checked BEFORE any X-Ray call; there is no raw trace-id " +
+              "route (removed in CIT-657 PR 7). The role holds no xray:Put* and " +
               "no other write action. Selected only when TRACE_BACKEND is " +
               "xray (the default); see docs/TRACING_RUNBOOK.md.",
             appliesTo: ["Resource::*"],
@@ -913,8 +928,8 @@ export class TelemetryStack extends cdk.Stack {
               "scoping) is separately scoped to the aws/spans log-group ARN. " +
               "Authorization for this handler is enforced in-Lambda via " +
               "entry-key ownership (execution/conversation -> org) checked " +
-              "BEFORE any query is issued, plus an admin-only gate on the " +
-              "raw trace-id route. These are the only Resource:* grants on " +
+              "BEFORE any query is issued; there is no raw trace-id route " +
+              "(removed in CIT-657 PR 7). These are the only Resource:* grants on " +
               "this role when TRACE_BACKEND is spans (the xray read grant " +
               "is selected only for the xray backend — see " +
               "docs/TRACING_RUNBOOK.md). The above is scoped to a single " +
@@ -1052,10 +1067,11 @@ export class TelemetryStack extends cdk.Stack {
     });
 
     // Waterfall trace viewer routes (pass 1) — same costHttpApi, same JWT
-    // authorizer, new TraceQueryHandler integration. All 3 routes are
-    // GET-only; the handler itself enforces ownership/admin gating
-    // in-Lambda (design §1) — the authorizer only proves WHO is calling,
-    // not WHAT org/trace they may see.
+    // authorizer, new TraceQueryHandler integration. Both routes are
+    // GET-only; the handler itself enforces ownership gating in-Lambda
+    // (design §1) — the authorizer only proves WHO is calling, not WHAT
+    // org/trace they may see. The raw trace id route `/traces/{traceId}` was
+    // removed in CIT-657 PR 7 (decision 1bdd694c P6 B).
     const traceQueryIntegration =
       new apigatewayv2Integrations.HttpLambdaIntegration(
         "TraceQueryIntegration",
@@ -1070,12 +1086,6 @@ export class TelemetryStack extends cdk.Stack {
     });
     this.costHttpApi.addRoutes({
       path: "/traces/by-conversation/{conversationId}",
-      methods: [apigatewayv2.HttpMethod.GET],
-      integration: traceQueryIntegration,
-      authorizer: costJwtAuthorizer,
-    });
-    this.costHttpApi.addRoutes({
-      path: "/traces/{traceId}",
       methods: [apigatewayv2.HttpMethod.GET],
       integration: traceQueryIntegration,
       authorizer: costJwtAuthorizer,
