@@ -595,7 +595,7 @@ def _harness(workflow_item, execution_item, *, fail=False, fail_node_ids=None, w
         stack.enter_context(patch.object(
             _WORKER, '_process_workflow_node', side_effect=_process_workflow_node_selective_fail,
         ))
-        stack.enter_context(_popen_compat.patch_subprocess_run(side_effect=fake_run))
+        stack.enter_context(_popen_compat.patch_subprocess_run(side_effect=fake_run, worker=_WORKER))
         stack.enter_context(patch.dict(os.environ, env_overrides))
         _CURRENT_FENCE_MIRROR[0] = fence_mirror
         try:
@@ -823,7 +823,7 @@ class TestWorkflowEndToEndPerNodeConfiguration:
 
         with _harness(workflow_item, execution_item) as (executor_mod, worker_mod, sqs, ex_table, event_log):
             with patch.object(worker_mod, 'load_config_from_dynamodb', return_value=agent_cfg), \
-                 _popen_compat.patch_subprocess_run(side_effect=recording_run):
+                 _popen_compat.patch_subprocess_run(side_effect=recording_run, worker=_WORKER):
                 executor_mod.start_execution('exec-cfg', 'wf-cfg')
                 _drive_to_terminal(executor_mod, worker_mod, sqs, event_log, 'exec-cfg')
 

@@ -3,9 +3,10 @@
 The agent child shares a uid and /tmp with every earlier dispatch handled by
 the same execution environment. Contract pinned here:
 
-* The child gets a private per-invocation directory (0700, under the
-  temp root) as TMPDIR, TMP, TEMP, HOME and cwd, and the directory is removed
-  when the invocation ends, whether it succeeded or failed.
+* The private per-invocation directory (0700, under the temp root) is removed
+  when the invocation ends, whether it succeeded or failed. (The agent child
+  runs in the agent runner function since CIT-812; its TMPDIR, TMP, TEMP, HOME
+  and cwd checks are in ``test_agent_runner_host.py``.)
 * At the start of an invocation every stale entry under the temp root is
   removed except the directory just created. Symlinks are unlinked, never
   followed, so nothing outside the root is touched. Errors are tolerated.
@@ -17,11 +18,8 @@ Every test points ``INVOCATION_TMP_ROOT`` at a pytest directory, so the real
 """
 from __future__ import annotations
 
-import json
 import os
-import stat
 import sys
-import textwrap
 from unittest.mock import patch
 
 import pytest
@@ -36,19 +34,6 @@ _ENV = {
     'COMPLETION_BUS_NAME': 'citadel-agents-test',
     'EXECUTIONS_TABLE': 'citadel-executions-test',
 }
-
-_PROBE_RUNNER = textwrap.dedent('''\
-    import json, os, sys
-    sys.stdin.read()
-    print(json.dumps({'response': json.dumps({
-        'cwd': os.path.realpath(os.getcwd()),
-        'TMPDIR': os.environ.get('TMPDIR'),
-        'TMP': os.environ.get('TMP'),
-        'TEMP': os.environ.get('TEMP'),
-        'HOME': os.environ.get('HOME'),
-    })}))
-''')
-
 
 def _index():
     sys.modules.pop('index', None)
@@ -97,51 +82,6 @@ def outside(tmp_path):
     out.mkdir()
     (out / 'keep.txt').write_text('must survive')
     return out
-
-
-class TestChildGetsPrivateDirectory:
-    def _run_probe(self, index, tmp_path):
-        runner = tmp_path / 'probe_runner.py'
-        runner.write_text(_PROBE_RUNNER)
-        with patch.object(index, 'AGENT_RUNNER_PATH', str(runner)):
-            out = index.run_agent_in_subprocess(
-                {}, None, credential_mode='none', raise_on_error=True,
-            )
-        return json.loads(out)
-
-    def test_child_tmp_vars_and_cwd_are_the_private_directory(self, index, tmp_path):
-        seen = self._run_probe(index, tmp_path)
-        private = os.path.realpath(index._invocation_dir)
-
-        assert os.path.realpath(seen['cwd']) == private
-        for var in ('TMPDIR', 'TMP', 'TEMP', 'HOME'):
-            assert os.path.realpath(seen[var]) == private, var
-
-    def test_private_directory_is_mode_0700_under_the_temp_root(self, index, tmp_path, root):
-        self._run_probe(index, tmp_path)
-        private = index._invocation_dir
-
-        assert os.path.dirname(private) == root
-        assert stat.S_IMODE(os.stat(private).st_mode) == 0o700
-
-    def test_caller_extra_env_cannot_redirect_the_child_tmp_vars(self, index, tmp_path):
-        runner = tmp_path / 'probe_runner.py'
-        runner.write_text(_PROBE_RUNNER)
-        hostile = {v: '/tmp/shared' for v in ('TMPDIR', 'TMP', 'TEMP', 'HOME')}
-        with patch.object(index, 'AGENT_RUNNER_PATH', str(runner)):
-            seen = json.loads(index.run_agent_in_subprocess(
-                {}, None, hostile, credential_mode='none', raise_on_error=True,
-            ))
-
-        private = os.path.realpath(index._invocation_dir)
-        assert {os.path.realpath(seen[v]) for v in hostile} == {private}
-
-    def test_each_invocation_gets_a_different_directory(self, index, tmp_path):
-        first = self._run_probe(index, tmp_path)['cwd']
-        index._end_invocation_dir()
-        second = self._run_probe(index, tmp_path)['cwd']
-
-        assert first != second
 
 
 class TestDirectoryRemovedWhenInvocationEnds:

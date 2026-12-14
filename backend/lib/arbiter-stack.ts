@@ -1714,6 +1714,66 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    // Agent runner (CIT-812, decision D8 option C). The worker above holds the
+    // broad execution role and runs NO agent code. The agent child runs in this
+    // function, which the worker invokes synchronously with the request, the
+    // scoped credentials it vended and the files the child needs (see
+    // arbiter/workerWrapper/agent_runner_host.py). Its execution role is the
+    // default one the construct creates: CloudWatch Logs through
+    // AWSLambdaBasicExecutionRole and, from the tracing aspect, X-Ray. It is
+    // given NO other grant, no environment variable and no trigger, so agent
+    // code that reads this function's environment or memory finds nothing it
+    // can use against the platform. Do not add a grant here without an owner
+    // decision: arbiter-stack-agent-runner.test.ts fails on any data, identity,
+    // lambda or event permission.
+    //
+    // Same code asset and layer as the worker (the child runs agent_runner.py
+    // and its siblings), handler in agent_runner_host.py. No reserved
+    // concurrency is set: the cap is an owner decision (it takes from the
+    // account's unreserved pool).
+    const agentRunnerLambda = makePythonFunction(this, "AgentRunner", {
+      functionName: `citadel-agent-runner-${props.environment}`,
+      runtime: PYTHON_RUNTIME,
+      architecture: LAMBDA_ARCHITECTURE,
+      entry: path.join(ARBITER_ROOT, "workerWrapper"),
+      index: "agent_runner_host.py",
+      handler: "lambda_handler",
+      layers: [catalogLayer],
+      bundling: pythonBundlingOverrides({
+        assetHashType: cdk.AssetHashType.SOURCE,
+        commandHooks: stripLayerPackagesHook,
+        assetExcludes: [...PYTHON_ASSET_EXCLUDES],
+      }),
+      timeout: cdk.Duration.minutes(15),
+      memorySize: 1024,
+    });
+    // The only principal that may invoke the runner, on exactly its ARN (no
+    // `:*` qualifier wildcard; the worker invokes it by name). No resource
+    // policy is added for anyone else.
+    //
+    // A separate managed policy, not `grantInvoke` / `addToRolePolicy`: the
+    // worker's inline policy is already close to the size at which the
+    // construct library starts merging statements, and one more statement made
+    // it merge the single-action PutItem grants that
+    // arbiter-stack-step-runner.test.ts pins as distinct. Managed policies do
+    // not count towards the role's inline policy limit.
+    new iam.ManagedPolicy(this, "WorkerInvokeAgentRunnerPolicy", {
+      description:
+        "Lets the worker function invoke the agent runner function, and nothing else.",
+      statements: [
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["lambda:InvokeFunction"],
+          resources: [agentRunnerLambda.functionArn],
+        }),
+      ],
+      roles: [workerAgentWrapperLambda.role!],
+    });
+    workerAgentWrapperLambda.addEnvironment(
+      "AGENT_RUNNER_FUNCTION",
+      agentRunnerLambda.functionName,
+    );
+
     workerAgentWrapperLambda.addEventSource(
       new SqsEventSource(workerAgentQueue, {
         batchSize: 1, // Process one message at a time

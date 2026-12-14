@@ -81,24 +81,6 @@ def _remove_invocation_dir():
 class TestStrayProcessSweepGating:
     """The sweep must never look at, or signal, processes on a dev/CI machine."""
 
-    def test_spawn_sweeps_before_and_after_the_child(self):
-        index = _index()
-        calls = []
-        with patch.object(index, 'sweep_stray_processes',
-                          side_effect=lambda **kw: calls.append('sweep') or 0):
-            real_popen = index.subprocess.Popen
-
-            def _popen(*a, **kw):
-                calls.append('popen')
-                return real_popen(*a, **kw)
-
-            with patch.object(index.subprocess, 'Popen', side_effect=_popen):
-                index._spawn_agent_child(
-                    [sys.executable, '-c', 'pass'], '', dict(os.environ), timeout=20,
-                )
-
-        assert calls == ['sweep', 'popen', 'sweep']
-
     @pytest.mark.parametrize('env', [
         {},
         {'AWS_LAMBDA_FUNCTION_NAME': 'fn'},
