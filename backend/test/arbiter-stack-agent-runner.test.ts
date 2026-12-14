@@ -19,6 +19,7 @@ import * as events from "aws-cdk-lib/aws-events";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as appsync from "aws-cdk-lib/aws-appsync";
 import { Bucket } from "aws-cdk-lib/aws-s3";
+import * as fs from "fs";
 import * as path from "path";
 import {
   scaffoldBackendAssetDirs,
@@ -252,8 +253,112 @@ describe("ArbiterStack — agent runner function", () => {
     expect(fn.Properties.VpcConfig).toBeUndefined();
   });
 
-  test("the runner has no reserved concurrency until the owner decides the cap", () => {
+  // CIT-814 (decision D12, option A): cap, alarm, and no automatic retry.
+  test("the runner reserves 10 concurrent executions", () => {
     const fn = resources("AWS::Lambda::Function")[runnerLogicalId];
-    expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+    expect(fn.Properties.ReservedConcurrentExecutions).toBe(10);
+  });
+
+  test("the worker queue event source runs at most 8 workers at once, the worker is not reserved", () => {
+    const mappings = Object.values(
+      resources("AWS::Lambda::EventSourceMapping"),
+    ).filter((m) =>
+      JSON.stringify(m.Properties.FunctionName).includes(workerLogicalId),
+    );
+    expect(mappings).toHaveLength(1);
+    expect(mappings[0].Properties.BatchSize).toBe(1);
+    expect(mappings[0].Properties.ScalingConfig).toEqual({
+      MaximumConcurrency: 8,
+    });
+    const worker = resources("AWS::Lambda::Function")[workerLogicalId];
+    expect(worker.Properties.ReservedConcurrentExecutions).toBeUndefined();
+  });
+
+  describe("runner alarms", () => {
+    const alarmNamed = (name: string): Json => {
+      const found = Object.values(resources("AWS::CloudWatch::Alarm")).find(
+        (a) => a.Properties.AlarmName === name,
+      );
+      if (!found) throw new Error(`no alarm named ${name}`);
+      return found.Properties;
+    };
+
+    test.each([
+      ["citadel-agent-runner-errors-test", "Errors", 3],
+      ["citadel-agent-runner-throttles-test", "Throttles", 1],
+    ])(
+      "%s watches the runner's %s at >= %d in 5 minutes",
+      (name, metric, n) => {
+        const a = alarmNamed(name);
+        expect(a.Namespace).toBe("AWS/Lambda");
+        expect(a.MetricName).toBe(metric);
+        expect(a.Statistic).toBe("Sum");
+        expect(a.Period).toBe(300);
+        expect(a.EvaluationPeriods).toBe(1);
+        expect(a.Threshold).toBe(n);
+        expect(a.ComparisonOperator).toBe("GreaterThanOrEqualToThreshold");
+        expect(a.TreatMissingData).toBe("notBreaching");
+        expect(a.Dimensions).toEqual([
+          { Name: "FunctionName", Value: { Ref: runnerLogicalId } },
+        ]);
+      },
+    );
+
+    test.each([
+      ["citadel-agent-runner-errors-test", "citadel-agent-runner-errors"],
+      ["citadel-agent-runner-throttles-test", "citadel-agent-runner-throttles"],
+    ])(
+      "%s has an alarm action and a runbook link to an existing section",
+      (name, anchor) => {
+        const a = alarmNamed(name);
+        expect((a.AlarmActions ?? []).length).toBeGreaterThan(0);
+        expect(String(a.AlarmDescription)).toContain(`RUNBOOKS.md#${anchor}`);
+        const doc = fs.readFileSync(
+          path.join(__dirname, "..", "..", "docs", "RUNBOOKS.md"),
+          "utf8",
+        );
+        expect(doc).toContain(`<a id="${anchor}"></a>`);
+      },
+    );
+  });
+});
+
+describe("runner docs (CIT-814)", () => {
+  const read = (f: string): string =>
+    fs.readFileSync(path.join(__dirname, "..", "..", "docs", f), "utf8");
+
+  test("RUNBOOKS.md no longer tells the operator to raise a reserved concurrency the worker does not have", () => {
+    const doc = read("RUNBOOKS.md");
+    expect(doc).not.toContain(
+      "check the worker agent wrapper's `Throttles` and `ConcurrentExecutions` against its reserved concurrency",
+    );
+    expect(doc).not.toContain(
+      "Raise reserved concurrency on the worker agent wrapper.",
+    );
+  });
+
+  test("the runner runbook sections say AgentRunnerUnavailable is not retried and may double-run", () => {
+    const doc = read("RUNBOOKS.md");
+    const start = doc.indexOf('<a id="citadel-agent-runner-errors"></a>');
+    expect(start).toBeGreaterThan(-1);
+    const section = doc.slice(start, start + 4000);
+    expect(section).toContain("AgentRunnerUnavailable");
+    expect(section).toContain("retryableErrors");
+    expect(section).toMatch(/twice|double/);
+  });
+
+  test("AGENT_PERMISSIONS.md states the cap and that AgentRunnerUnavailable is not retried", () => {
+    const doc = read("AGENT_PERMISSIONS.md");
+    expect(doc).toContain("reserved concurrency of 10");
+    expect(doc).toContain("`AgentRunnerUnavailable` is not retried");
+  });
+
+  test("the dashboard throttle search names the worker function that exists", () => {
+    const src = fs.readFileSync(
+      path.join(__dirname, "..", "lib", "telemetry-stack.ts"),
+      "utf8",
+    );
+    expect(src).not.toContain("citadel-worker-agent-wrapper-");
+    expect(src).toContain("citadel-worker-wrapper-${props.environment}");
   });
 });
