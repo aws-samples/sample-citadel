@@ -93,12 +93,16 @@ export interface NavigationVisibility {
   loading: boolean;
 }
 
-/** The one role filter, unchanged from before the grouping. */
+/**
+ * The one role filter. An adminOnly item is drawn only once the profile has
+ * loaded and the caller is a platform admin (CIT-811): while it loads, the role
+ * is not known, so the item is left out instead of shown and then removed.
+ */
 export function isNavigationItemVisible(
   item: NavigationItem,
   { isAdmin, isOrgAdmin, loading }: NavigationVisibility,
 ): boolean {
-  return (!item.adminOnly || loading || isAdmin) && !(item.platformOnly && isOrgAdmin);
+  return (!item.adminOnly || (!loading && isAdmin)) && !(item.platformOnly && isOrgAdmin);
 }
 
 /** The items a caller sees; a group with no visible item is left out. */

@@ -100,14 +100,14 @@ describe('AppSidebar — Approvals entry', () => {
     expect(mockListPendingApprovals).not.toHaveBeenCalled();
   });
 
-  it('keeps Approvals visible while loading and does not fetch pending count', () => {
+  it('does not render Approvals while loading and does not fetch pending count', () => {
     mockIsAdmin = false;
     mockLoading = true;
 
     renderSidebar();
 
-    // Approvals entry is shown during loading (not hidden prematurely)
-    expect(screen.getByText('Approvals')).toBeInTheDocument();
+    // Approvals entry is not drawn until the profile has loaded (CIT-811)
+    expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
     // Pending-count fetch should not fire while still loading
     expect(mockListPendingApprovals).not.toHaveBeenCalled();
   });

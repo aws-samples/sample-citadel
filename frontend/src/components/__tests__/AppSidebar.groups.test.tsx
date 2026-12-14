@@ -74,12 +74,13 @@ const ALL_PATHS = [
 ];
 
 // What each role saw before the grouping (the old flat list and its filter:
-// adminOnly shown to a platform admin and while loading; platformOnly hidden from org-admin).
+// adminOnly shown to a platform admin; platformOnly hidden from org-admin). While the profile
+// loads, adminOnly items are not drawn (CIT-811).
 const VISIBLE_BEFORE: Record<Role, string[]> = {
   admin: ALL_PATHS,
   'org-admin': ALL_PATHS.filter((p) => p !== '/model-config' && p !== '/approvals'),
   developer: ALL_PATHS.filter((p) => p !== '/approvals'),
-  loading: ALL_PATHS,
+  loading: ALL_PATHS.filter((p) => p !== '/approvals'),
 };
 
 function tree(route = '/dashboard', defaultOpen = true, props: Partial<React.ComponentProps<typeof AppSidebar>> = {}) {
@@ -182,10 +183,11 @@ describe('what each role sees is what it saw before the grouping', () => {
     expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
   });
 
-  it('keeps Approvals shown while the profile loads, as before (no new hiding)', () => {
+  it('does not draw Approvals while the profile loads (CIT-811)', () => {
     mockRole = 'loading';
     renderSidebar();
-    expect(screen.getByRole('link', { name: 'Approvals' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Approvals' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Approvals')).not.toBeInTheDocument();
   });
 
   it('shows all three group headers to every role, because every role sees at least one item in each', () => {
@@ -223,6 +225,11 @@ describe('getVisibleNavigation', () => {
   it('shows the whole group to a platform admin', () => {
     const v = getVisibleNavigation({ isAdmin: true, isOrgAdmin: false, loading: false }, hiddenOnly, []);
     expect(v.groups.map((g) => g.id)).toEqual(['hidden', 'mixed']);
+  });
+
+  it('does not show an adminOnly item while loading, even when the caller is flagged admin', () => {
+    expect(getVisibleNavigation({ isAdmin: false, isOrgAdmin: false, loading: true }, hiddenOnly, []).groups.map((g) => g.id)).toEqual(['mixed']);
+    expect(getVisibleNavigation({ isAdmin: true, isOrgAdmin: false, loading: true }, hiddenOnly, []).groups.map((g) => g.id)).toEqual(['mixed']);
   });
 
   it('hides a platformOnly item from an org-admin even when it is also adminOnly', () => {
