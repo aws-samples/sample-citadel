@@ -28,6 +28,12 @@ const mockDeserializeCustomMetadata = jest.fn(
 const mockMapToAgentConfig = jest.fn((record: { recordId: string }) => ({
   agentId: record.recordId,
 }));
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
     getRegistryId: () => "test-registry",

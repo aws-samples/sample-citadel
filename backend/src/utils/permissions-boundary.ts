@@ -1,8 +1,9 @@
 /**
  * Permissions boundaries for the IAM roles PolicyManager mints (CIT-557).
  *
- * Three role families are minted at runtime: `citadel-agent-*`, `citadel-ds-*`
- * and `citadel-int-*`. Each family has one managed boundary policy that caps
+ * Four role families are minted at runtime: `citadel-agent-*`, `citadel-ds-*`,
+ * `citadel-int-*` and `citadel-imp-*` (the per-import invoke roles of CIT-218).
+ * Each family has one managed boundary policy that caps
  * the most any role in the family can ever do, whatever inline policy a
  * Lambda attaches to it. The Lambdas that mint roles may only create a role,
  * or write to its policy, when the role carries its family's boundary (see
@@ -13,12 +14,13 @@
  * definition of the names, the ARNs and the boundary documents.
  */
 
-export type BoundaryFamily = "agent" | "datastore" | "integration";
+export type BoundaryFamily = "agent" | "datastore" | "integration" | "import";
 
 export const BOUNDARY_FAMILIES: readonly BoundaryFamily[] = [
   "agent",
   "datastore",
   "integration",
+  "import",
 ];
 
 /** Role-name prefix of each family, as PolicyManager.getRoleName builds it. */
@@ -26,6 +28,7 @@ export const BOUNDARY_ROLE_PREFIX: Record<BoundaryFamily, string> = {
   agent: "citadel-agent-",
   datastore: "citadel-ds-",
   integration: "citadel-int-",
+  import: "citadel-imp-",
 };
 
 /** Short name of each family inside a boundary policy name. */
@@ -33,6 +36,7 @@ const BOUNDARY_POLICY_SHORT: Record<BoundaryFamily, string> = {
   agent: "agent",
   datastore: "ds",
   integration: "int",
+  import: "imp",
 };
 
 /** Lambda environment variable that carries each family's boundary ARN. */
@@ -40,6 +44,7 @@ export const BOUNDARY_ARN_ENV_VAR: Record<BoundaryFamily, string> = {
   agent: "PERMISSIONS_BOUNDARY_ARN_AGENT",
   datastore: "PERMISSIONS_BOUNDARY_ARN_DATASTORE",
   integration: "PERMISSIONS_BOUNDARY_ARN_INTEGRATION",
+  import: "PERMISSIONS_BOUNDARY_ARN_IMPORT",
 };
 
 /** IAM actions that put a policy on, or create, a role. Each needs the condition. */
@@ -111,6 +116,8 @@ export function boundaryFamilyForScope(
       return "datastore";
     case "integration":
       return "integration";
+    case "import":
+      return "import";
     default:
       return undefined;
   }
@@ -136,6 +143,7 @@ export interface BoundaryStatement {
   readonly Action: string[];
   readonly Resource?: string[];
   readonly NotResource?: string[];
+  readonly Condition?: Record<string, Record<string, string>>;
 }
 
 export interface BoundaryDocument {
@@ -352,6 +360,63 @@ function integrationAllowStatements(
 }
 
 /**
+ * What a per-import invoke role (CIT-218) may ever do: invoke one AgentCore
+ * runtime, Lambda function or Bedrock agent alias of THIS account. The inline
+ * policy of each role names exactly one target; the boundary is the ceiling
+ * that holds even if a policy were written wider. The Deny keeps every
+ * Citadel-owned function, runtime and agent (all carry Project=Citadel) out
+ * of reach, so an import can never be pointed at the platform itself.
+ */
+function importAllowStatements(
+  ctx: BoundaryDocumentContext,
+): BoundaryStatement[] {
+  const acct = ctx.accountId;
+  return [
+    {
+      Sid: "AllowImportedLambdaInvoke",
+      Effect: "Allow",
+      Action: ["lambda:InvokeFunction"],
+      Resource: [`arn:aws:lambda:*:${acct}:function:*`],
+    },
+    {
+      Sid: "AllowImportedAgentCoreInvoke",
+      Effect: "Allow",
+      Action: ["bedrock-agentcore:InvokeAgentRuntime"],
+      Resource: [`arn:aws:bedrock-agentcore:*:${acct}:runtime/*`],
+    },
+    {
+      Sid: "AllowImportedBedrockAgentInvoke",
+      Effect: "Allow",
+      Action: ["bedrock:InvokeAgent"],
+      Resource: [`arn:aws:bedrock:*:${acct}:agent-alias/*`],
+    },
+  ];
+}
+
+function importDenyStatements(
+  ctx: BoundaryDocumentContext,
+): BoundaryStatement[] {
+  const acct = ctx.accountId;
+  return [
+    {
+      Sid: "DenyInvokeOfPlatformResources",
+      Effect: "Deny",
+      Action: [
+        "lambda:InvokeFunction",
+        "bedrock-agentcore:InvokeAgentRuntime",
+        "bedrock:InvokeAgent",
+      ],
+      Resource: [
+        `arn:aws:lambda:*:${acct}:function:*`,
+        `arn:aws:bedrock-agentcore:*:${acct}:runtime/*`,
+        `arn:aws:bedrock:*:${acct}:agent-alias/*`,
+      ],
+      Condition: { StringEquals: { "aws:ResourceTag/Project": "Citadel" } },
+    },
+  ];
+}
+
+/**
  * The boundary document of a family. A boundary never grants anything: a role
  * can do only what its own policy allows AND this document allows. Beyond the
  * allow list (which names actions, never `*` or `service:*`), every family
@@ -367,7 +432,9 @@ export function buildBoundaryDocument(
       ? agentAllowStatements(ctx)
       : family === "datastore"
         ? datastoreAllowStatements(ctx)
-        : integrationAllowStatements(ctx);
+        : family === "import"
+          ? importAllowStatements(ctx)
+          : integrationAllowStatements(ctx);
 
   const deny: BoundaryStatement[] = [
     {
@@ -392,6 +459,8 @@ export function buildBoundaryDocument(
       Resource: ["*"],
     });
   }
+
+  if (family === "import") deny.push(...importDenyStatements(ctx));
 
   return { Version: "2012-10-17", Statement: [...allow, ...deny] };
 }

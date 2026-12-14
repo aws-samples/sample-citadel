@@ -239,6 +239,11 @@ export class BackendStack extends cdk.Stack {
   public readonly programReviewsTable: dynamodb.Table;
   public readonly adrReopenAttemptsTable: dynamodb.Table;
   public readonly registryArn: string;
+  /**
+   * Role of the agent message handler. The invoke role of an approved
+   * platform-account import trusts it (CIT-218); RegistryStack mints the roles.
+   */
+  public agentMessageHandlerRoleArn!: string;
   public readonly registryId: string;
   // Exposed for TelemetryStack (pass-1 cost ledger): the writer Lambda needs
   // read access to model pricing metadata (pass-2 cost computation).
@@ -1571,6 +1576,17 @@ export class BackendStack extends cdk.Stack {
     // getGovernanceEnforce defaults to 'shadow' internally, so a missing
     // parameter or denied read can never hard-fail an activation.
     this.agentEventBus.grantPutEventsTo(agentConfigResolverFunction);
+
+    // CIT-218: deleting an imported agent deletes its citadel-imp-<id> invoke
+    // role (the policy first, then the role). Delete only: this function cannot
+    // create a role, write a policy or assume one.
+    agentConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["iam:DeleteRole", "iam:DeleteRolePolicy"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
+      }),
+    );
 
     // CIT-244: ListSource metric emission (best-effort). PutMetricData has no
     // resource-level scoping, so Resource must be "*"; the
@@ -3089,8 +3105,9 @@ export class BackendStack extends cdk.Stack {
     // scoped to the cross-account IAM role namespace (arn:aws:iam::*:role/*).
     // The runtime confused-deputy control is the externalId threaded into the
     // AssumeRole call — the target role must trust Citadel under sts:ExternalId.
-    // Same-account invokes never assume. The role/* wildcard is suppressed
-    // (AwsSolutions-IAM5) in bin/app.ts. The Null condition makes the
+    // A same-account record assumes only its own citadel-imp-* role (below,
+    // CIT-218). The role/* wildcard is suppressed (AwsSolutions-IAM5) in
+    // bin/app.ts. The Null condition makes the
     // externalId an IAM-enforced requirement: an AssumeRole without
     // sts:ExternalId is denied at the STS layer.
     agentMessageHandlerFunction.addToRolePolicy(
@@ -3104,20 +3121,36 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // CIT-218: an administrator-approved platform-account import is invoked
+    // under its own citadel-imp-<id> role, which names that one target. The
+    // handler assumes only roles of that family; the role's trust policy names
+    // this handler, and the permissions boundary caps what any of them can do.
+    // The external-id Null condition above does not apply: the role is in this
+    // account and is not operator-supplied.
+    agentMessageHandlerFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["sts:AssumeRole"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
+      }),
+    );
+    this.agentMessageHandlerRoleArn = agentMessageHandlerFunction.role!.roleArn;
+
     // Grant permissions to invoke Bedrock AgentCore Runtime (CIT-689).
     // The handler's only Bedrock call is InvokeAgentRuntimeCommand
     // (agent-message-handler.ts sendMessageToAgentCore, plus the imported
     // AgentCore adapter), so that is the only action granted. The handler
     // never calls InvokeModel, and "bedrock-agentcore:InvokeAgent" is not an
-    // AgentCore action. The runtime ARN comes from SSM or from an imported
-    // agent's record and is unknown at synth time, so the grant is pinned to
-    // runtime ARNs of THIS account in any region (an imported same-account
-    // runtime can live in another region; the account segment cannot be
-    // widened). An IAM wildcard also matches the runtime-endpoint segment
-    // the DEFAULT qualifier adds. Cross-account runtimes are reached by
-    // assuming the operator's invoke role (the sts:AssumeRole statement
-    // above), not through this statement. The runtime/* wildcard is
-    // suppressed in bin/app.ts with this reasoning.
+    // AgentCore action. The runtime ARN of the platform's own agents comes
+    // from SSM and is unknown at synth time, so the grant is pinned to
+    // runtime ARNs of THIS account in any region (the account segment cannot
+    // be widened). An IAM wildcard also matches the runtime-endpoint segment
+    // the DEFAULT qualifier adds. Imported runtimes do not use this grant
+    // (CIT-218): a cross-account runtime is reached by assuming the
+    // operator's invoke role, and an approved same-account runtime by
+    // assuming its own citadel-imp-* role (the two sts:AssumeRole statements
+    // above). The runtime/* wildcard is suppressed in bin/app.ts with this
+    // reasoning.
     agentMessageHandlerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,

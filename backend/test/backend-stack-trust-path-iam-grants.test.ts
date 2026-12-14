@@ -104,15 +104,23 @@ describe("BackendStack — agent-config-resolver IAM inspection grants", () => {
     },
   );
 
-  test("no IAM write or PassRole action is granted to the resolver", () => {
-    const writes = statements
-      .flatMap(actionsOf)
-      .filter(
-        (a) =>
-          a.startsWith("iam:") &&
-          !/^iam:(Get|List)[A-Za-z]*$/.test(a) &&
-          a !== "iam:SimulatePrincipalPolicy",
-      );
-    expect(writes).toEqual([]);
+  test("no IAM write or PassRole action is granted to the resolver, except deleting citadel-imp-* invoke roles (CIT-218)", () => {
+    const isWrite = (a: string) =>
+      a.startsWith("iam:") &&
+      !/^iam:(Get|List)[A-Za-z]*$/.test(a) &&
+      a !== "iam:SimulatePrincipalPolicy";
+    const writes = statements.flatMap(actionsOf).filter(isWrite);
+    // The one write: removing the invoke role of an imported agent together
+    // with the record. No create, no policy write, no PassRole.
+    expect([...new Set(writes)].sort()).toEqual([
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+    ]);
+    const deleteResources = statements
+      .filter((s) => s.Effect === "Allow" && actionsOf(s).some(isWrite))
+      .flatMap(resourcesOf);
+    expect(deleteResources).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+    ]);
   });
 });

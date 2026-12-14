@@ -31,6 +31,7 @@ const POLICY_CONSTRUCT_ID: Record<BoundaryFamily, string> = {
   agent: "AgentRoleBoundary",
   datastore: "DatastoreRoleBoundary",
   integration: "IntegrationRoleBoundary",
+  import: "ImportRoleBoundary",
 };
 
 /** The managed boundary policy of each role family. */

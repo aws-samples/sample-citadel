@@ -21,3 +21,5 @@ process.env.PERMISSIONS_BOUNDARY_ARN_DATASTORE ??=
   "arn:aws:iam::123456789012:policy/citadel-boundary-ds-test";
 process.env.PERMISSIONS_BOUNDARY_ARN_INTEGRATION ??=
   "arn:aws:iam::123456789012:policy/citadel-boundary-int-test";
+process.env.PERMISSIONS_BOUNDARY_ARN_IMPORT ??=
+  "arn:aws:iam::123456789012:policy/citadel-boundary-imp-test";

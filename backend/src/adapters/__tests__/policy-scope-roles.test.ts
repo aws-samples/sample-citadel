@@ -24,15 +24,22 @@ describe("PolicyManager role naming for CDK IAM grants", () => {
     expect(name).toMatch(/^citadel-agent-/);
   });
 
+  test("import roles match pattern citadel-imp-* (CIT-218)", () => {
+    const name = PolicyManager.getRoleName("any-id", "import");
+    expect(name).toMatch(/^citadel-imp-/);
+  });
+
   test("all scopes produce distinct prefixes", () => {
     const ds = PolicyManager.getRoleName("x", "datastore");
     const int = PolicyManager.getRoleName("x", "integration");
     const agent = PolicyManager.getRoleName("x", "agent");
+    const imp = PolicyManager.getRoleName("x", "import");
     const prefixes = new Set([
       ds.split("x")[0],
       int.split("x")[0],
       agent.split("x")[0],
+      imp.split("x")[0],
     ]);
-    expect(prefixes.size).toBe(3);
+    expect(prefixes.size).toBe(4);
   });
 });

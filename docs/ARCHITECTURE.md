@@ -321,6 +321,7 @@ The `PolicyManager` creates dedicated IAM roles per resource:
 |-------|-------------|------------|
 | Datastore | `citadel-ds-{dataStoreId}` | Datastore resolver on connect/provision |
 | Integration | `citadel-int-{integrationId}` | The integration resolver, for an `AWS_LAMBDA` integration that names a capability broker; the gateway registration handler deletes it. No function holds `sts:AssumeRole` on `citadel-int-*` |
+| Import | `citadel-imp-{recordId}` | The import resolver, for an imported agent whose platform-account target an administrator approved (CIT-218); the agent configuration resolver deletes it with the record. The message handler assumes it to invoke that one target |
 | Agent | `citadel-agent-{agentId}` | Credential vender on agent execution |
 | App | `citadel-agent-{appId}` | App resolver on publish |
 

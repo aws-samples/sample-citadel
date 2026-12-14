@@ -108,10 +108,20 @@ import {
   wireLiveMembershipReads,
 } from "./live-membership";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import {
+  boundaryEnvironment,
+  roleMintingStatements,
+} from "./permissions-boundaries";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 
 export interface RegistryStackProps extends cdk.StackProps {
   environment: string;
+  /**
+   * Role of the agent message handler, trusted by the invoke role of every
+   * approved platform-account import (CIT-218). Optional so stack fixtures
+   * that predate it keep synthesizing; bin/app.ts always passes it.
+   */
+  agentMessageHandlerRoleArn?: string;
   appSyncApi: appsync.GraphqlApi;
   agentEventBus: events.IEventBus;
   appsTable: dynamodb.ITable;
@@ -375,6 +385,16 @@ export class RegistryStack extends cdk.Stack {
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           AUTHORITY_UNITS_TABLE: `citadel-authority-units-${props.environment}`,
           ACCOUNT_ID: this.account,
+          // CIT-218: PolicyManager sets this boundary on the citadel-imp-* role
+          // it mints for an approved platform-account import, and the message
+          // handler (which invokes imports) is trusted by every such role.
+          ...boundaryEnvironment(["import"], this.account, props.environment),
+          ...(props.agentMessageHandlerRoleArn
+            ? {
+                IMPORT_INVOKE_TRUSTED_ROLE_ARNS:
+                  props.agentMessageHandlerRoleArn,
+              }
+            : {}),
           FABRICATOR_QUEUE_URL: `https://sqs.${this.region}.amazonaws.com/${this.account}/citadel-fabricator-queue-${props.environment}`,
           ADRS_TABLE: props.adrsTable.tableName,
           GATEWAY_ID_PARAM: `/citadel/gateway-id-${props.environment}`,
@@ -453,81 +473,36 @@ export class RegistryStack extends cdk.Stack {
         ],
       }),
     );
-    // Invoke grants for imported-agent dry-runs (CIT-176 scoping).
-    //
-    // Targets are operator-supplied per import and unknowable at synth
-    // time, so the resource segment is wildcard WITHIN this account
-    // (function:*, execute-api:*, runtime/*, agent-alias/*). Split into
-    // two statements so each pair carries its own condition set:
-    //
-    //   (1) lambda:InvokeFunction + execute-api:Invoke — pinned to this
-    //       account via aws:ResourceAccount as defense-in-depth (a
-    //       confused-deputy cannot redirect invoke traffic out-of-account
-    //       even if the ARN pattern were ever broadened). Tag-based
-    //       conditions are not feasible because operator-owned functions
-    //       do not carry Citadel-managed tags; this is the tightest
-    //       feasible scope for external agent invocations.
-    //
-    //   (2) bedrock-agentcore:InvokeAgentRuntime + bedrock:InvokeAgent —
-    //       already account-scoped by the ARN pattern; no additional
-    //       condition needed (Bedrock resources are Citadel-managed).
+    // Invoke grants for imported agents (CIT-218). The resolver holds NO invoke
+    // action of its own: the account-wide allows on function:*, execute-api:*,
+    // runtime/* and agent-alias/* (and the Project=Citadel deny that narrowed
+    // them) are gone. An approved platform-account import is invoked under its
+    // own citadel-imp-<id> role, minted when the record is written and scoped
+    // to that one target; a test or probe mints a short-lived one. The role may
+    // be created only under the import permissions boundary, which allows the
+    // three invoke actions in this account and denies Project=Citadel
+    // resources. Cross-account targets are reached by assuming the operator's
+    // role (the sts:AssumeRole statement below).
+    for (const statement of roleMintingStatements({
+      family: "import",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      agentImportResolverFunction.addToRolePolicy(statement);
+    }
+    // The resolver assumes the roles it mints (test and probe) and nothing
+    // else of this family; the same-account assume needs no external id.
     agentImportResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["lambda:InvokeFunction", "execute-api:Invoke"],
-        resources: [
-          `arn:aws:lambda:*:${this.account}:function:*`,
-          `arn:aws:execute-api:*:${this.account}:*`,
-        ],
-        conditions: {
-          StringEquals: { "aws:ResourceAccount": this.account },
-        },
-      }),
-    );
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ],
-        resources: [
-          `arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`,
-          `arn:aws:bedrock:*:${this.account}:agent-alias/*`,
-        ],
-      }),
-    );
-    // Same-account import test/probe/describe run under THIS role, and the
-    // Allow grants above are account-wide wildcards. An explicit Deny keeps the
-    // role away from Citadel's own functions and runtimes: every Citadel
-    // resource carries Project=Citadel (bin/app.ts `Tags.of(app)`), and an
-    // explicit Deny wins over any Allow. Operator-owned targets, which do not
-    // carry that tag, stay reachable. Split by service so each statement keeps
-    // its own action family, like the Allow statements.
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.DENY,
-        actions: ["lambda:InvokeFunction"],
-        resources: [`arn:aws:lambda:*:${this.account}:function:*`],
-        conditions: {
-          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
-        },
-      }),
-    );
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.DENY,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ],
-        resources: [
-          `arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`,
-          `arn:aws:bedrock:*:${this.account}:agent-alias/*`,
-        ],
-        conditions: {
-          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
-        },
+        actions: ["sts:AssumeRole"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
       }),
     );
     agentImportResolverFunction.addToRolePolicy(

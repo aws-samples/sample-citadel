@@ -80,6 +80,15 @@ import {
   stampPlatformTargetApproval,
 } from "../utils/import-invoke-identity";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { PolicyManager } from "../utils/policy-manager";
+import {
+  importRoleContextFromEnv,
+  mintImportInvokeRole,
+  syncImportInvokeRole,
+  usesPlatformInvokeRole,
+  withEphemeralImportInvokeCredentials,
+  type ImportRoleContext,
+} from "../utils/import-invoke-role";
 import { assumeInspectedCredentials } from "../utils/cross-account-trust-guard";
 import type { CrossAccountHop } from "../utils/cross-account-hops";
 import {
@@ -1357,6 +1366,31 @@ async function describeAgentCandidate(
   return JSON.stringify(descriptor);
 }
 
+// ─── Per-import invoke roles (CIT-218) ───────────────────────────────────────
+
+let importRolePolicyManager: PolicyManager | undefined;
+
+/** One PolicyManager per Lambda container, built on first use. */
+function getImportRolePolicyManager(): PolicyManager {
+  importRolePolicyManager ??= new PolicyManager();
+  return importRolePolicyManager;
+}
+
+/**
+ * The account and region the invoke roles are minted for. Throws when the
+ * deployment does not know its own account: a platform-approved target cannot
+ * have been approved without it, so this never fires for a valid record.
+ */
+function requireImportRoleContext(): ImportRoleContext {
+  const ctx = importRoleContextFromEnv();
+  if (!ctx) {
+    throw new Error(
+      "ACCOUNT_ID is not set: cannot create the invoke role of an imported agent",
+    );
+  }
+  return ctx;
+}
+
 /**
  * Registers an externally-owned agent into the Registry, resolving collisions
  * against existing records in the caller's organization.
@@ -1763,6 +1797,40 @@ export async function importAgent(
     // TODO(agent-import): invoke-side secretRef resolution is a follow-up
   };
 
+  // CIT-218: a record that may invoke a platform-account target with the
+  // platform identity gets its own invoke role, scoped to that one target.
+  // Written after the record (the record id names the role); a failure removes
+  // the record again so no import exists that cannot be invoked.
+  const mintInvokeRoleForNewRecord = async (
+    recordId: string,
+  ): Promise<void> => {
+    const ctx = importRoleContextFromEnv();
+    if (!ctx || !usesPlatformInvokeRole(invocation, ctx)) return;
+    try {
+      await mintImportInvokeRole(
+        getImportRolePolicyManager(),
+        { roleId: recordId, orgId, invocation },
+        ctx,
+      );
+    } catch (err) {
+      console.error(
+        "agent-import-resolver: invoke role mint failed; removing the new record",
+        err,
+      );
+      try {
+        await registryService.deleteResource("agent", recordId);
+      } catch (cleanupErr) {
+        console.error(
+          "agent-import-resolver: could not remove the record after a failed role mint",
+          cleanupErr,
+        );
+      }
+      throw new Error(
+        "Failed to create the invoke role of the imported agent; the import was not saved",
+      );
+    }
+  };
+
   if (match && reason) {
     // Conflict detected but no resolution chosen → ask the caller to pick.
     if (!onConflict) {
@@ -1802,23 +1870,58 @@ export async function importAgent(
       }
       await ensureInvocationSecretStored();
       const adrId = await createImportAdrBestEffort();
-      const replaced = await registryService.updateResource(
-        "agent",
-        match.recordId,
-        {
-          name,
-          description: buildConfigDescription(
+      // CIT-218: the role follows the record's new target (or goes, when the
+      // replacement is not a platform-account target). Done before the write so
+      // a refusal changes nothing; undone if the write itself fails.
+      const priorInvocation = readMeta(registryService, match).invocation;
+      const roleCtx = importRoleContextFromEnv();
+      const roleNeeded =
+        roleCtx !== undefined &&
+        (usesPlatformInvokeRole(invocation, roleCtx) ||
+          usesPlatformInvokeRole(priorInvocation, roleCtx));
+      if (roleNeeded) {
+        await syncImportInvokeRole(
+          getImportRolePolicyManager(),
+          { roleId: match.recordId, orgId, invocation },
+          requireImportRoleContext(),
+        );
+      }
+      let replaced: RegistryRecord;
+      try {
+        replaced = await registryService.updateResource(
+          "agent",
+          match.recordId,
+          {
             name,
-            manifest,
-            invocation,
-            origin,
-          ),
-          customMetadata: await buildStampedCustomMetadata(
-            adrId,
-            carriedPublication,
-          ),
-        },
-      );
+            description: buildConfigDescription(
+              name,
+              manifest,
+              invocation,
+              origin,
+            ),
+            customMetadata: await buildStampedCustomMetadata(
+              adrId,
+              carriedPublication,
+            ),
+          },
+        );
+      } catch (err) {
+        if (roleNeeded && priorInvocation) {
+          try {
+            await syncImportInvokeRole(
+              getImportRolePolicyManager(),
+              { roleId: match.recordId, orgId, invocation: priorInvocation },
+              requireImportRoleContext(),
+            );
+          } catch (restoreErr) {
+            console.error(
+              "agent-import-resolver: could not restore the invoke role after a failed replace",
+              restoreErr,
+            );
+          }
+        }
+        throw err;
+      }
       const config = registryService.mapToAgentConfig(replaced);
       await grantAuthorityBestEffort(replaced.recordId);
       await emitRegistered(config);
@@ -1840,6 +1943,7 @@ export async function importAgent(
         ),
         customMetadata: await buildStampedCustomMetadata(adrId),
       });
+      await mintInvokeRoleForNewRecord(copied.recordId);
       const config = registryService.mapToAgentConfig(copied);
       await grantAuthorityBestEffort(copied.recordId);
       await emitRegistered(config);
@@ -1856,6 +1960,7 @@ export async function importAgent(
     description: buildConfigDescription(name, manifest, invocation, origin),
     customMetadata: await buildStampedCustomMetadata(adrId),
   });
+  await mintInvokeRoleForNewRecord(created.recordId);
   const config = registryService.mapToAgentConfig(created);
   await grantAuthorityBestEffort(created.recordId);
   await emitRegistered(config);
@@ -2756,19 +2861,44 @@ export async function testImportedAgent(
     // with the assumed credentials; otherwise it is the current same-account
     // registry. A cross-account assume failure THROWS and is caught below as a
     // normal { ok:false, error } result (never a thrown 500).
-    const registry = await buildInvokeRegistryFor(
-      descriptor.invocation,
-      resolveSecret,
-      callerOrgId,
-    );
-    const adapter = registry.resolve(descriptor.invocation.protocol);
-    const resp = await adapter.invoke(
-      {
-        prompt: asNonEmptyString(flat.prompt) ?? "ping",
-        sessionId: `import-test-${uuidv4()}`,
-      },
-      descriptor,
-    );
+    const invokeCandidate = async (
+      registry: ReturnType<typeof buildDefaultAgentSourceRegistry>,
+    ) =>
+      registry.resolve(descriptor.invocation.protocol).invoke(
+        {
+          prompt: asNonEmptyString(flat.prompt) ?? "ping",
+          sessionId: `import-test-${uuidv4()}`,
+        },
+        descriptor,
+      );
+    // CIT-218: an approved platform-account target is invoked under a role
+    // minted for this one test and scoped to this one target, never under the
+    // Lambda's own identity. The role is deleted when the call returns.
+    const platformCtx = importRoleContextFromEnv();
+    const resp =
+      platformCtx && usesPlatformInvokeRole(descriptor.invocation, platformCtx)
+        ? await withEphemeralImportInvokeCredentials(
+            getImportRolePolicyManager(),
+            {
+              orgId: callerOrgId ?? "",
+              invocation: descriptor.invocation,
+            },
+            platformCtx,
+            (credentialProvider) =>
+              invokeCandidate(
+                buildDefaultAgentSourceRegistry({
+                  resolveSecret,
+                  credentialProvider,
+                }),
+              ),
+          )
+        : await invokeCandidate(
+            await buildInvokeRegistryFor(
+              descriptor.invocation,
+              resolveSecret,
+              callerOrgId,
+            ),
+          );
     // The candidate is an UNTRUSTED foreign agent — neutralize injection markers
     // in its output before it re-enters our flow / reaches the caller.
     const sanitized = sanitizeUntrustedAgentOutput(resp.output);
@@ -2972,14 +3102,33 @@ export async function probeAgentCandidate(
   try {
     // The dry-run reuses the registry built above (assumed credentials when a
     // cross-account role was supplied), so it signs as the same identity.
-    const invokeAdapter = probeRegistry.resolve(probeInvocation.protocol);
-    const resp = await invokeAdapter.invoke(
-      {
-        prompt: asNonEmptyString(flat.prompt) ?? PROBE_PROMPT,
-        sessionId: `import-probe-${uuidv4()}`,
-      },
-      invokeDescriptor,
-    );
+    const dryRun = (registry: typeof probeRegistry) =>
+      registry.resolve(probeInvocation.protocol).invoke(
+        {
+          prompt: asNonEmptyString(flat.prompt) ?? PROBE_PROMPT,
+          sessionId: `import-probe-${uuidv4()}`,
+        },
+        invokeDescriptor,
+      );
+    // CIT-218: the describe above reads the target's configuration under this
+    // Lambda's identity; the invoke of an approved platform-account target runs
+    // under a role minted for this one probe and scoped to this one target.
+    const platformCtx = importRoleContextFromEnv();
+    const resp =
+      platformCtx && usesPlatformInvokeRole(probeInvocation, platformCtx)
+        ? await withEphemeralImportInvokeCredentials(
+            getImportRolePolicyManager(),
+            { orgId: callerOrgId ?? "", invocation: probeInvocation },
+            platformCtx,
+            (credentialProvider) =>
+              dryRun(
+                buildDefaultAgentSourceRegistry({
+                  resolveSecret,
+                  credentialProvider,
+                }),
+              ),
+          )
+        : await dryRun(probeRegistry);
     // The candidate is an UNTRUSTED foreign agent — neutralize injection markers
     // in its output BEFORE it is merged into / returned from the descriptor.
     const sanitized = sanitizeUntrustedAgentOutput(resp.output);

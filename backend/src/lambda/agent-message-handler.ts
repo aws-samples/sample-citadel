@@ -41,6 +41,12 @@ import type {
 import { buildDefaultAgentSourceRegistry } from "../adapters/agent-source/registry-factory";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
 import { isHttpSigv4Invocation } from "../utils/import-invoke-identity";
+import { PolicyManager } from "../utils/policy-manager";
+import {
+  importRoleContextFromEnv,
+  usesPlatformInvokeRole,
+  vendImportInvokeCredentials,
+} from "../utils/import-invoke-role";
 import { hydrateInvocationExternalId } from "../utils/invocation-external-id";
 import { ALL_ORGS } from "../utils/org-constants";
 import {
@@ -114,6 +120,14 @@ function buildImportRegistry(
   });
 }
 
+let importRolePolicyManager: PolicyManager | undefined;
+
+/** One PolicyManager per Lambda container, built on first use. */
+function getImportRolePolicyManager(): PolicyManager {
+  importRolePolicyManager ??= new PolicyManager();
+  return importRolePolicyManager;
+}
+
 /**
  * Choose the adapter registry for an imported invocation.
  *
@@ -125,8 +139,12 @@ function buildImportRegistry(
  * own identity, which would invoke with the wrong account's credentials. The
  * assumed credentials are NEVER logged.
  *
- * SAME-ACCOUNT (or no roleArn): return the cached default registry — the
- * handler's own identity, byte-identical to today.
+ * PLATFORM-ACCOUNT TARGET approved by an administrator at import (CIT-218):
+ * assume the record's own `citadel-imp-<id>` role, which names that one target,
+ * and build the registry with those credentials. A failed assume THROWS.
+ *
+ * ANY OTHER SAME-ACCOUNT record (or no roleArn): the default registry — the
+ * handler's own identity.
  */
 async function resolveImportRegistry(
   invocation: AgentInvocationBlock,
@@ -142,6 +160,36 @@ async function resolveImportRegistry(
     (isCrossAccountRoleArn(roleArn, process.env.ACCOUNT_ID) ||
       isHttpSigv4Invocation(invocation));
   if (!assumeRole) {
+    // CIT-218: an approved platform-account target is invoked under the
+    // record's own role, scoped to that one target. An assume that fails
+    // throws: the handler identity holds no invoke grant for imports, and must
+    // never be used in place of the role.
+    const roleCtx = importRoleContextFromEnv();
+    if (roleCtx && usesPlatformInvokeRole(invocation, roleCtx)) {
+      let roleCredentials: InvokeCredentials;
+      try {
+        roleCredentials = await vendImportInvokeCredentials(
+          getImportRolePolicyManager(),
+          agentId,
+          roleCtx,
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(
+          JSON.stringify({
+            level: "error",
+            msg: "import-dispatch: invoke-role assume failed; not falling back to handler identity",
+            agentId,
+            protocol: invocation.protocol,
+            ...describeError(error),
+          }),
+        );
+        throw new Error(
+          `Invoke-role assume failed for imported agent ${agentId}: ${message}`,
+        );
+      }
+      return buildImportRegistry(roleCredentials, recordOrgId);
+    }
     // Same-account path: rebuild per-invocation so org-scoping is applied.
     return buildImportRegistry(undefined, recordOrgId);
   }

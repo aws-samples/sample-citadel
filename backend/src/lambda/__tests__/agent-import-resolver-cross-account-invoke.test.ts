@@ -38,6 +38,13 @@ const mockDeserializeCustomMetadata = jest.fn(
 const mockMapToAgentConfig = jest.fn((record: { recordId: string }) => ({
   agentId: record.recordId,
 }));
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+import { FAKE_ROLE_CREDENTIALS } from "./fixtures/import-invoke-role-mock";
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
     getRegistryId: () => "test-registry",
@@ -381,7 +388,7 @@ describe("testImportedAgent — cross-account invoke", () => {
     errorSpy.mockRestore();
   });
 
-  it("SAME-ACCOUNT roleArn: does NOT vend; registry built WITHOUT a credentialProvider (unchanged)", async () => {
+  it("SAME-ACCOUNT roleArn: does NOT vend the cross-account role; the platform target is invoked under its own test role (CIT-218)", async () => {
     const res = await testImportedAgent(
       crossInput({
         invocationRoleArn: SAME_ROLE,
@@ -395,12 +402,12 @@ describe("testImportedAgent — cross-account invoke", () => {
     const deps = mockBuildRegistry.mock.calls[0][0] as {
       credentialProvider?: unknown;
     };
-    expect(deps.credentialProvider).toBeUndefined();
+    expect(deps.credentialProvider).toEqual(FAKE_ROLE_CREDENTIALS);
     expect(res.ok).toBe(true);
     expect(mockInvoke).toHaveBeenCalledTimes(1);
   });
 
-  it("NO roleArn: does NOT vend; registry built WITHOUT a credentialProvider (back-compat)", async () => {
+  it("NO roleArn: does NOT vend the cross-account role; the platform target is invoked under its own test role (CIT-218)", async () => {
     const res = await testImportedAgent(
       crossInput({
         invocationRoleArn: undefined,
@@ -414,7 +421,7 @@ describe("testImportedAgent — cross-account invoke", () => {
     const deps = mockBuildRegistry.mock.calls[0][0] as {
       credentialProvider?: unknown;
     };
-    expect(deps.credentialProvider).toBeUndefined();
+    expect(deps.credentialProvider).toEqual(FAKE_ROLE_CREDENTIALS);
     expect(res.ok).toBe(true);
   });
 

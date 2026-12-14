@@ -41,6 +41,12 @@ const mockMapToAgentConfig = jest.fn(
   }),
 );
 
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => {
   class _RegistryThrottledError extends Error {
     retryAfterMs: number;

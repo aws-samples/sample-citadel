@@ -64,10 +64,10 @@ The flow is always the same regardless of scope:
 A discriminated union that controls the role name prefix and logically separates IAM roles by resource type:
 
 ```typescript
-type PolicyScope = 'datastore' | 'integration' | 'agent';
+type PolicyScope = 'datastore' | 'integration' | 'agent' | 'eval' | 'import';
 ```
 
-Each scope gets its own prefix so that CDK wildcard grants (`arn:aws:iam::*:role/citadel-ds-*`) can be scoped per Lambda function. This means the datastore resolver Lambda can only manage `citadel-ds-*` roles, the agent credential vender and publish handler only `citadel-agent-*` roles, and so on. Only the integration resolver mints `citadel-int-*` roles (CIT-782), and the gateway registration handler deletes them.
+Each scope gets its own prefix so that CDK wildcard grants (`arn:aws:iam::*:role/citadel-ds-*`) can be scoped per Lambda function. This means the datastore resolver Lambda can only manage `citadel-ds-*` roles, the agent credential vender and publish handler only `citadel-agent-*` roles, and so on. Only the integration resolver mints `citadel-int-*` roles (CIT-782), and the gateway registration handler deletes them. Only the import resolver mints `citadel-imp-*` roles (CIT-218), and the agent configuration resolver deletes them.
 
 ### PolicyStatement
 
@@ -120,7 +120,9 @@ interface ScopedCredentials {
 | `backend/src/lambda/agent-credential-vender.ts` | Uses PolicyManager for agent scope |
 | `backend/src/adapters/integration/base-integration-adapter.ts` | Delegates to `computeIntegrationPolicies()` |
 | `backend/src/lambda/adapters/*.ts` | 20+ concrete adapters, each implementing `requiredPolicies()` |
-| `backend/lib/backend-stack.ts` | CDK grants for `citadel-ds-*` roles, and for `citadel-int-*` roles (mint and manage for the integration resolver, delete for the gateway registration handler) |
+| `backend/src/utils/import-invoke-role.ts` | The per-import invoke role (CIT-218): its policy, mint, delete, assume and the short-lived test role |
+| `backend/lib/backend-stack.ts` | CDK grants for `citadel-ds-*` roles, for `citadel-int-*` roles (mint and manage for the integration resolver, delete for the gateway registration handler) and for `citadel-imp-*` roles (delete for the agent configuration resolver, assume for the message handler) |
+| `backend/lib/registry-stack.ts` | CDK grants for `citadel-imp-*` roles: mint, manage and assume for the import resolver (CIT-218) |
 | `backend/lib/arbiter-stack.ts` | CDK grants for `citadel-agent-*` roles |
 
 ---
@@ -210,6 +212,7 @@ The `scope` parameter was added after the initial datastore-only implementation.
 | `datastore` | `citadel-ds-` | `citadel-ds-a1b2c3d4-...` | `arn:aws:iam::<account>:role/citadel-ds-*` |
 | `integration` | `citadel-int-` | `citadel-int-e5f6g7h8-...` | `arn:aws:iam::<account>:role/citadel-int-*` |
 | `agent` | `citadel-agent-` | `citadel-agent-i9j0k1l2-...` | `arn:aws:iam::<account>:role/citadel-agent-*` |
+| `import` | `citadel-imp-` | `citadel-imp-<recordId>` | `arn:aws:iam::<account>:role/citadel-imp-*` |
 
 The datastore family also holds two kinds of role that are not tenant-assumable: the transient `citadel-ds-prov-<dataStoreId>` (see [Transient Provisioner Role](#transient-provisioner-role)) and the read-only `citadel-ds-ro-<dataStoreId>` (see [Read-Only Twin Role](#read-only-twin-role)). Both match the `citadel-ds-*` grants and carry the datastore permissions boundary.
 
@@ -312,6 +315,19 @@ A capability broker is a platform Lambda named `citadel-cap-<name>-<environment>
 - **Update.** When an update changes `lambdaArn`, the role is rewritten to the new broker, or deleted when the new function is not a broker, before the row is written. A failed update puts the previous role back. `reconcileIntegration` repeats the same sync, so it repairs a role that a partly failed update left behind.
 - **Delete.** `deleteIntegration` emits `integration.disconnect.requested`; the gateway registration handler deletes the role (policy, then role) after the secret and the parameters and before the row. A role that is already gone is success; any other failure keeps the row and the event is retried. `disconnectIntegration` (keep resources) leaves the role.
 - **What it does not do.** No agent role may assume `citadel-int-*` and no function holds `sts:AssumeRole` on it, so these roles are not yet usable by an agent. The broker that reads the role name from a signed request is built separately.
+
+### Import Invoke Roles (CIT-218)
+
+An administrator may import an AgentCore runtime, a Lambda function or a Bedrock agent of the platform account. The record carries a server-stamped approval of exactly that target (`invocation.platformTargetApproval`). The import resolver mints that record's role through `backend/src/utils/import-invoke-role.ts`:
+
+- **Which records get a role.** Only a record of protocol `AGENTCORE_RUNTIME`, `LAMBDA_INVOKE` or `BEDROCK_AGENT` whose approval is valid for its current target in this account. A cross-account record (invoked by assuming the customer's role), an `HTTP_ENDPOINT` or `MCP` record, and a record with no approval get none, and their import makes no IAM call. The target must be one concrete resource of this account in the `aws` partition; a wildcard or a path segment is refused.
+- **The role.** `citadel-imp-<recordId>`, created under the import permissions boundary and tagged `citadel:org` and `citadel:import`. The record id is the Registry's, never a client's. The inline policy is one statement: `bedrock-agentcore:InvokeAgentRuntime` on the runtime and its `runtime-endpoint/*`, `lambda:InvokeFunction` on the function and `:*` (versions and aliases), or `bedrock:InvokeAgent` on the one agent alias (`TSTALIASID` when the handle has none).
+- **Trust.** The minting import resolver and the agent message handler (named by `IMPORT_INVOKE_TRUSTED_ROLE_ARNS`). Never an agent role: PolicyManager refuses one for every scope but `agent`.
+- **Create, replace, delete.** `importAgent` mints after the record write, and removes the record again if the role cannot be made. A replace brings the role to the new target (or deletes it when the replacement is a cross-account record) before the write, and puts the old one back if the write fails. `deleteAgentConfig` deletes the role before the record, and keeps the record when the delete fails.
+- **Invoke.** The message handler and a test or probe assume the role and give the credentials to the adapter, which reads them as vended credentials. A test or probe of a candidate that has no record yet uses a `citadel-imp-t-<uuid>` role that exists for that one call and is deleted after it; a failed delete leaves one unused role pinned to one target, and the mint script lists it.
+- **Functions.** The import resolver holds the conditioned minting grant (`iam:CreateRole` and `iam:PutRolePolicy` only with the import boundary), `iam:GetRole`, `iam:TagRole`, `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-imp-*`, and `sts:AssumeRole` on `role/citadel-imp-*` with no external id (the role is in this account). The message handler holds `sts:AssumeRole` on `role/citadel-imp-*` and no IAM action. The agent configuration resolver holds `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-imp-*` and cannot create or assume one. `backend/test/registry-stack-import-invoke-scoping.test.ts` and `backend/test/backend-stack-import-invoke-roles.test.ts` pin these.
+- **What was removed.** The import resolver's account-wide `lambda:InvokeFunction` and `execute-api:Invoke` on `function:*` and `execute-api:*`, its `bedrock-agentcore:InvokeAgentRuntime` on `runtime/*` and `bedrock:InvokeAgent` on `agent-alias/*`, and the `Project=Citadel` Deny that narrowed them. The boundary now carries that Deny. The message handler keeps its `bedrock-agentcore:InvokeAgentRuntime` on `runtime/*` for the platform's own agents, which it reads from SSM.
+- **Existing imports.** `backend/scripts/mint-import-invoke-roles.ts` (dry run by default; `--apply` writes; `--record-id` is the canary) makes the missing role of each existing approved record and lists unneeded `citadel-imp-*` roles. It never deletes a role and never changes a trust policy. It needs `--registry-id`, `--resolver-role-arn` and `--handler-role-arn`, `AWS_REGION`, and with `--apply` `PERMISSIONS_BOUNDARY_ARN_IMPORT`. The operator is not put in any trust policy.
 
 ### Agent Policies
 
@@ -416,8 +432,10 @@ Which function holds which family:
 | `backend-stack.ts` | datastore resolver | `citadel-ds-*` |
 | `arbiter-stack.ts` | agent credential vender, worker wrapper | `citadel-agent-*` |
 | `gateway-stack.ts` | app publish handler | `citadel-agent-*` |
+| `registry-stack.ts` | import resolver (mint, manage, assume) | `citadel-imp-*` |
+| `backend-stack.ts` | agent configuration resolver (delete only), agent message handler (assume only) | `citadel-imp-*` |
 
-The functions that run PolicyManager (the three TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`). The integration resolver is the one function that mints `citadel-int-*` roles (CIT-782), so it holds the conditioned minting grant (`iam:CreateRole` and `iam:PutRolePolicy` only with the integration boundary), the management actions `iam:GetRole`, `iam:TagRole`, `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-int-*` (it undoes a role when an update or a create fails), and `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`. The gateway registration handler holds `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-int-*` and nothing that creates or changes a role: it deletes the role when `deleteIntegration` tears the integration down. `backend/test/minting-grants-permissions-boundary.guard.test.ts` pins both grants. No function holds `sts:AssumeRole` on `citadel-int-*` (the grant was removed in CIT-643 and nothing assumes these roles), and `backend/test/backend-stack-cross-account-assume-external-id.test.ts` fails if any function in the synthesised backend template gets an Allow for `sts:AssumeRole` on `role/citadel-int-*`.
+The functions that run PolicyManager (the three TypeScript ones; the Python worker wrapper holds the grant but never mints) also get the family's boundary ARN as an environment variable (`PERMISSIONS_BOUNDARY_ARN_AGENT`, `PERMISSIONS_BOUNDARY_ARN_DATASTORE`). The integration resolver is the one function that mints `citadel-int-*` roles (CIT-782), so it holds the conditioned minting grant (`iam:CreateRole` and `iam:PutRolePolicy` only with the integration boundary), the management actions `iam:GetRole`, `iam:TagRole`, `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-int-*` (it undoes a role when an update or a create fails), and `PERMISSIONS_BOUNDARY_ARN_INTEGRATION`. The gateway registration handler holds `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-int-*` and nothing that creates or changes a role: it deletes the role when `deleteIntegration` tears the integration down. `backend/test/minting-grants-permissions-boundary.guard.test.ts` pins both grants. The import resolver is the one function that mints `citadel-imp-*` roles (CIT-218): it holds the same three statements for the import boundary (the conditioned `iam:CreateRole` and `iam:PutRolePolicy`, the management actions `iam:GetRole`, `iam:TagRole`, `iam:DeleteRole` and `iam:DeleteRolePolicy` on `role/citadel-imp-*`, and the tamper deny) and `PERMISSIONS_BOUNDARY_ARN_IMPORT`. No function holds `sts:AssumeRole` on `citadel-int-*` (the grant was removed in CIT-643 and nothing assumes these roles), and `backend/test/backend-stack-cross-account-assume-external-id.test.ts` fails if any function in the synthesised backend template gets an Allow for `sts:AssumeRole` on `role/citadel-int-*`.
 
 ### 2. STS Permissions
 
@@ -438,13 +456,14 @@ Every role PolicyManager mints carries a permissions boundary. Without one, a La
 
 ### One boundary per family
 
-`citadel-boundary-<agent|ds|int>-<environment>` is a managed policy created in `BackendStack` (the stack deployed first), one for each role family. The documents are built by `buildBoundaryDocument()` in `backend/src/utils/permissions-boundary.ts`, sized from what each family is given today:
+`citadel-boundary-<agent|ds|int|imp>-<environment>` is a managed policy created in `BackendStack` (the stack deployed first), one for each role family. The documents are built by `buildBoundaryDocument()` in `backend/src/utils/permissions-boundary.ts`, sized from what each family is given today:
 
 | Family | Allowed (cap) | Denied |
 |--------|---------------|--------|
 | `citadel-agent-*` | `bedrock:InvokeModel*` on foundation models and this account's inference profiles; `sts:AssumeRole` on this account's `citadel-ds-*` roles | `iam:*`, `organizations:*`, `account:*`; every `sts:*` on any resource except the `citadel-ds-*` role family |
 | `citadel-ds-*` | the union of every adapter's `connect` policy, the S3 adapter's scoped `provision` policy and the Bedrock knowledge-base service role, on this account's resources in the stack region (S3 buckets and objects are account-neutral) | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
 | `citadel-int-*` | `secretsmanager:GetSecretValue`, `ssm:GetParameter`, `bedrock-agentcore:InvokeGatewayTarget` and `lambda:InvokeFunction` on this account's resources in the stack region; `lambda:InvokeFunctionUrl` on this account's `citadel-cap-*` functions in the stack region and on no other function | `iam:*`, `organizations:*`, `account:*`, `sts:*` |
+| `citadel-imp-*` | `lambda:InvokeFunction`, `bedrock-agentcore:InvokeAgentRuntime` and `bedrock:InvokeAgent` on this account's functions, runtimes and agent aliases in any region | `iam:*`, `organizations:*`, `account:*`, `sts:*`; the same three invokes on every resource tagged `Project=Citadel` |
 
 No Allow statement names `*` or a `service:*` action, none is open on `Resource: *`, and every allowed ARN names this account, an S3 bucket or a foundation model. A boundary never grants anything: a role can do only what its own policy and its boundary both allow. `src/utils/__tests__/permissions-boundary.test.ts` walks the adapter registry and fails when an adapter asks for an action or resource outside the datastore boundary, so a new adapter cannot ship a policy its role would be denied.
 
@@ -458,7 +477,7 @@ Things the cap changes:
 
 Roles minted before this change have no boundary, and the conditioned grants refuse `PutRolePolicy` on a role without one. `ensureRole` writes the policy of an existing role on every call, so the order matters:
 
-1. Deploy the backend stack alone (`./deploy.sh citadel-backend-<env>`). It creates the three boundary policies and the datastore and integration grants.
+1. Deploy the backend stack alone (`./deploy.sh citadel-backend-<env>`). It creates the four boundary policies and the datastore, integration and import grants.
 2. Run the attach script immediately (dry run first):
 
    ```bash
@@ -721,7 +740,7 @@ myLambda.addToRolePolicy(
 );
 ```
 
-If the Lambda mints a role that is not in one of the three families' boundaries, extend the boundary document first (`buildBoundaryDocument()`); the new role's policy is capped by it.
+If the Lambda mints a role that is not in one of the four families' boundaries, extend the boundary document first (`buildBoundaryDocument()`); the new role's policy is capped by it.
 
 ### Step 4: Register in the Unified Registry (if adding an adapter)
 
