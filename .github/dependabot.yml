@@ -87,6 +87,7 @@ updates:
       - /arbiter/eval_judge
       - /arbiter/fabricator
       - /arbiter/layers/common
+      - /arbiter/layers/docparse
       - /arbiter/stepRunner
       - /arbiter/supervisor
       - /arbiter/workerWrapper

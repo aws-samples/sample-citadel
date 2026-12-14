@@ -15,7 +15,6 @@ import {
   Shield,
   SlidersHorizontal,
   Waypoints,
-  KeyRound,
   ClipboardCheck,
 } from 'lucide-react';
 import { useOrganization } from '../contexts/OrganizationContext';
@@ -31,9 +30,6 @@ import {
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarMenuSub,
-  SidebarMenuSubButton,
-  SidebarMenuSubItem,
 } from './ui/sidebar';
 import {
   DropdownMenu,
@@ -153,16 +149,6 @@ export function AppSidebar({ activeItem = 'dashboard', onNavigate }: AppSidebarP
                         </Badge>
                       )}
                     </SidebarMenuButton>
-                    {item.id === 'observability' && isAdmin && (
-                      <SidebarMenuSub>
-                        <SidebarMenuSubItem>
-                          <SidebarMenuSubButton onClick={() => onNavigate?.('observability')}>
-                            <KeyRound className="size-3" />
-                            <span>Raw trace ID (admin)</span>
-                          </SidebarMenuSubButton>
-                        </SidebarMenuSubItem>
-                      </SidebarMenuSub>
-                    )}
                   </SidebarMenuItem>
                 );
               })}

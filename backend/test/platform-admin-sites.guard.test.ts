@@ -21,12 +21,18 @@
  *
  * Decisions follow the owner's choice of Option 3, "read across, write home"
  * (docs/adr/0003-org-admin-tier.md, addendum 2026-12-07): a cross-organisation
- * read is kept and audited; a cross-organisation write is confined to the
- * caller's own organisation in PR 4, 5 or 6. `confined` marks a site whose
- * write path is confined (PR 4: assertRowOrg and the sites that close through
- * it; PR 5: assertProjectAccess and assertProjectOrgAccess; PR 6: the
- * resolver-local sites). No group (c) write site is left unconfined, and the
- * guard fails on any other decision for one.
+ * metadata read is kept and audited; a cross-organisation write is confined to
+ * the caller's own organisation in PR 4, 5 or 6; a read of tenant content
+ * (access `content-read`: the chatter connect and the two trace routes, and
+ * the read callers of the two project helpers, access `content-read+write`) is
+ * confined in PR 7 and PR 8 (decision 1bdd694c P2 B). `confined` marks a site
+ * whose write path or content reads are confined (PR 4: assertRowOrg and the
+ * sites that close through it; PR 5: assertProjectAccess and
+ * assertProjectOrgAccess writes; PR 6: the resolver-local sites; PR 7: the
+ * chatter and trace sites; PR 8: the project helpers' content reads). No group
+ * (c) write or content-read site is left unconfined, no row defers a
+ * confinement, and the guard fails on any other decision for one. What stays
+ * open by design is the audited metadata read (access `read`).
  */
 import * as fs from "fs";
 import * as path from "path";
@@ -36,7 +42,13 @@ const MARKERS = ["isAdminFromEvent", "isAdminFromHttpEvent"] as const;
 type Marker = (typeof MARKERS)[number];
 
 const GROUPS = ["a", "b", "c"] as const;
-const ACCESS = ["read", "write", "read+write"] as const;
+const ACCESS = [
+  "read",
+  "content-read",
+  "write",
+  "read+write",
+  "content-read+write",
+] as const;
 const DECISIONS = ["keep", "keep-and-audit", "confined"] as const;
 
 interface FixtureRow {
@@ -505,7 +517,7 @@ describe("CIT-657 the guard fails on drift, naming file and function", () => {
   });
 });
 
-/** A site whose write path is confined (PRs 4 to 6). */
+/** A site whose write path or tenant content reads are confined (PRs 4 to 7). */
 function isConfineDecision(decision: string): boolean {
   return decision === "confined";
 }
@@ -591,41 +603,74 @@ describe("CIT-657 the fixture is well formed and follows Option 3", () => {
     ).toBe("confined");
   });
 
-  test("the confined sites are the write paths of assertRowOrg (PR 4), of the project helpers (PR 5) and the resolver-local writes (PR 6)", () => {
+  test("the confined sites are the write paths of assertRowOrg (PR 4), of the project helpers (PR 5), the resolver-local writes (PR 6) and the tenant content reads (PR 7)", () => {
     const confined = fixture.sites
       .filter((r) => r.decision === "confined")
       .map((r) => r.planSite)
       .sort((x, y) => (x ?? 0) - (y ?? 0));
     expect(confined).toEqual([
-      1, 4, 5, 8, 18, 24, 31, 32, 35, 36, 38, 39, 40, 41, 42, 43, 44,
+      1, 4, 5, 8, 11, 18, 24, 31, 32, 35, 36, 38, 39, 40, 41, 42, 43, 44, 46,
+      47,
     ]);
   });
 
-  test("the sites left as reads are the group (c) rows of access read; the tenant content reads are named as a follow-up", () => {
+  test("the sites left open are metadata reads: the group (c) rows that are not confined are of access read", () => {
     const left = fixture.sites.filter(
       (r) => r.group === "c" && r.decision !== "confined",
     );
+    expect(left.length).toBeGreaterThan(0);
     expect(left.every((r) => r.access === "read")).toBe(true);
-    const followUp = left
-      .filter((r) => /follow-up row/.test(r.note ?? ""))
-      .map((r) => r.planSite)
-      .sort((x, y) => (x ?? 0) - (y ?? 0));
-    expect(followUp).toEqual([11, 46, 47]);
-    const readersOfConfined = fixture.sites
-      .filter(
-        (r) => r.decision === "confined" && /follow-up row/.test(r.note ?? ""),
-      )
-      .map((r) => r.planSite)
-      .sort((x, y) => (x ?? 0) - (y ?? 0));
-    expect(readersOfConfined).toEqual([35, 36]);
   });
 
-  test("the classification totals are 97 sites: 5 in (a), 45 in (b), 47 in (c)", () => {
+  test("a read of tenant content is confined (CIT-657 PR 7 and PR 8): the chatter connect, both trace routes and the project helpers' read callers", () => {
+    const content = fixture.sites
+      .filter((r) => r.access.startsWith("content-read"))
+      .map((r) => r.planSite)
+      .sort((x, y) => (x ?? 0) - (y ?? 0));
+    expect(content).toEqual([11, 35, 36, 46, 47]);
+    expect(
+      fixture.sites.filter(
+        (r) => r.access.startsWith("content-read") && r.decision !== "confined",
+      ),
+    ).toEqual([]);
+  });
+
+  test("the project helpers are of access content-read+write: they have no plain read caller left (CIT-657 PR 8)", () => {
+    const helpers = fixture.sites.filter(
+      (r) => r.planSite === 35 || r.planSite === 36,
+    );
+    expect(helpers.map((r) => r.access)).toEqual([
+      "content-read+write",
+      "content-read+write",
+    ]);
+  });
+
+  test("no row defers a confinement: the fixture has no open site (CIT-657 PR 8)", () => {
+    const open = fixture.sites.filter((r) =>
+      /follow-up row|stay open until|until the next PR|deferred/i.test(
+        r.note ?? "",
+      ),
+    );
+    expect(open.map((r) => `${r.file} ${r.function}`)).toEqual([]);
+    const unconfined = fixture.sites.filter(
+      (r) =>
+        r.group === "c" && r.access !== "read" && r.decision !== "confined",
+    );
+    expect(unconfined.map((r) => `${r.file} ${r.function}`)).toEqual([]);
+  });
+
+  test("the raw trace id route has no row: it was removed (decision 1bdd694c P6 B)", () => {
+    expect(
+      fixture.sites.filter((r) => r.function === "handleRawTraceId"),
+    ).toEqual([]);
+  });
+
+  test("the classification totals are 96 sites: 5 in (a), 44 in (b), 47 in (c)", () => {
     const total = (group: string): number =>
       fixture.sites
         .filter((r) => r.group === group)
         .reduce((n, r) => n + r.count, 0);
-    expect([total("a"), total("b"), total("c")]).toEqual([5, 45, 47]);
+    expect([total("a"), total("b"), total("c")]).toEqual([5, 44, 47]);
   });
 
   test("the 47 cross-organisation sites carry plan site numbers 1 to 47", () => {
@@ -643,14 +688,14 @@ describe("CIT-657 every platform-admin call site in backend/src is classified", 
     expect(problems).toEqual([]);
   });
 
-  test("the scan sees the call sites the plan counted (89 and 6, plus the two audit helpers of PR 2)", () => {
+  test("the scan sees the call sites left after PR 7: 90 of isAdminFromEvent and 6 of isAdminFromHttpEvent (the plan counted 89 and 6; PR 2 added the two audit helpers; PR 7 removed the raw trace id route)", () => {
     const scan = scanRepository();
     const calls = (marker: Marker): number =>
       scan.sites
         .filter((s) => s.marker === marker)
         .reduce((n, s) => n + s.count, 0);
     expect([calls("isAdminFromEvent"), calls("isAdminFromHttpEvent")]).toEqual([
-      90, 7,
+      90, 6,
     ]);
   });
 });

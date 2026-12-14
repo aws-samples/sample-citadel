@@ -235,7 +235,7 @@ export async function getExecutionSpecification(
   );
   const spec = (res.Item as ExecutionSpecification | undefined) ?? null;
   if (spec && event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event, "read");
+    await assertProjectOrgAccess(spec.projectId, event, "content-read");
   }
   return spec;
 }
@@ -245,7 +245,7 @@ export async function listExecutionSpecifications(
   event?: unknown,
 ): Promise<ExecutionSpecification[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   const res = await docClient.send(
     new QueryCommand({

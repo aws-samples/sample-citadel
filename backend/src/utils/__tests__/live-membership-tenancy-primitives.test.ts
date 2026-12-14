@@ -286,14 +286,14 @@ describe("assertProjectAccess", () => {
   test("a non-admin moved to another organisation is denied in strict", async () => {
     checkMock.mockResolvedValue(MOVED);
     await expect(
-      assertProjectAccess("p1", "user-1", eventOf(), "read"),
+      assertProjectAccess("p1", "user-1", eventOf(), "content-read"),
     ).rejects.toBeInstanceOf(ProjectAccessDeniedError);
   });
 
   test("a revoked admin is denied for read and write in strict", async () => {
     checkMock.mockResolvedValue(REVOKED);
     await expect(
-      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "read"),
+      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "content-read"),
     ).rejects.toBeInstanceOf(ProjectAccessDeniedError);
     await expect(
       assertProjectAccess("p1", "user-1", eventOf(["admin"]), "write"),
@@ -302,7 +302,7 @@ describe("assertProjectAccess", () => {
 
   test("an admin the row confirms is allowed", async () => {
     await expect(
-      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "read"),
+      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "content-read"),
     ).resolves.toBeUndefined();
   });
 
@@ -310,13 +310,18 @@ describe("assertProjectAccess", () => {
     modeMock.mockResolvedValue("shadow");
     checkMock.mockResolvedValue(REVOKED);
     await expect(
-      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "read"),
+      assertProjectAccess("p1", "user-1", eventOf(["admin"]), "content-read"),
     ).resolves.toBeUndefined();
     expect(emitMetricsMock).toHaveBeenCalledTimes(1);
   });
 
   test("the row is read once for the admin branch", async () => {
-    await assertProjectAccess("p1", "user-1", eventOf(["admin"]), "read");
+    await assertProjectAccess(
+      "p1",
+      "user-1",
+      eventOf(["admin"]),
+      "content-read",
+    );
     expect(checkMock).toHaveBeenCalledTimes(1);
   });
 });
@@ -331,20 +336,20 @@ describe("assertProjectOrgAccess", () => {
   test("a revoked admin is refused in strict", async () => {
     checkMock.mockResolvedValue(REVOKED);
     await expect(
-      assertProjectOrgAccess("p1", eventOf(["admin"]), "read"),
+      assertProjectOrgAccess("p1", eventOf(["admin"]), "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
   test("a non-admin moved to another organisation is refused in strict", async () => {
     checkMock.mockResolvedValue(MOVED);
     await expect(
-      assertProjectOrgAccess("p1", eventOf(), "read"),
+      assertProjectOrgAccess("p1", eventOf(), "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
   test("an admin the row confirms passes", async () => {
     await expect(
-      assertProjectOrgAccess("p1", eventOf(["admin"]), "read"),
+      assertProjectOrgAccess("p1", eventOf(["admin"]), "content-read"),
     ).resolves.toBe("org-a");
   });
 });

@@ -66,6 +66,7 @@ import {
 } from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
 import { wireLiveMembershipReads } from "./live-membership";
+import { DocparseCapability } from "./docparse-capability";
 
 // ---------------------------------------------------------------------------
 // CIT-305: PythonFunction factory that skips Docker under the flag.
@@ -5351,6 +5352,11 @@ export class ArbiterStack extends cdk.Stack {
       "CapabilityCounters",
       { environment: props.environment },
     );
+    new DocparseCapability(this, "CapDocparse", {
+      environment: props.environment,
+      arbiterRoot: ARBITER_ROOT,
+      countersTable: capabilityCounters.table,
+    });
     // CIT-786: the mail broker; with no CAP_MAIL_FROM_ADDRESS it holds no SES grant.
     new CapMailBroker(this, "CapMailBroker", {
       environment: props.environment,

@@ -1,15 +1,16 @@
 /**
- * Tests for trace-query-handler.ts — the 3-route waterfall trace viewer
+ * Tests for trace-query-handler.ts — the 2-route waterfall trace viewer
  * Lambda (design §1 "Authorization matrix", §2 "Routes",
- * §2 "status freshness semantics").
+ * §2 "status freshness semantics"). The raw trace id route was removed in
+ * CIT-657 PR 7 (decision 1bdd694c P6 B).
  *
  * AUTHORIZATION PROPERTY TESTS (binding, invariant 1 + 2):
  *   - same-org non-admin -> 200
  *   - cross-org non-admin -> 403, asserted BEFORE any X-Ray call (spy proves
  *     zero X-Ray SDK invocations on the 403 path)
- *   - admin cross-org -> 200
- *   - non-admin /traces/{traceId} -> 403 always (no ownership path exists)
- *   - admin /traces/{traceId} -> 200
+ *   - admin cross-org -> 403 under the role-gate mode strict, 200 and a
+ *     would-block count under shadow (CIT-657 PR 7)
+ *   - /traces/{traceId} -> 404 for everyone, no X-Ray call
  *   - indexing vs empty freshness logic
  */
 import { mockClient } from "aws-sdk-client-mock";
@@ -24,9 +25,12 @@ import {
   StartQueryCommand,
   GetQueryResultsCommand,
 } from "@aws-sdk/client-cloudwatch-logs";
+import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
 import type { APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
+import { __resetRoleGateModeForTest } from "../../utils/role-gate-mode";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
+const ssmMock = mockClient(SSMClient);
 const xrayMock = mockClient(XRayClient);
 const logsMock = mockClient(CloudWatchLogsClient);
 
@@ -34,6 +38,9 @@ beforeEach(() => {
   ddbMock.reset();
   xrayMock.reset();
   logsMock.reset();
+  ssmMock.reset();
+  process.env.ROLE_GATE_PARAMETER = "/citadel/authz/role-gate/test";
+  __resetRoleGateModeForTest();
   process.env.EXECUTIONS_TABLE = "executions-test";
   process.env.CONVERSATIONS_TABLE = "conversations-test";
   process.env.PROJECTS_TABLE = "projects-test";
@@ -116,28 +123,28 @@ describe("GET /traces/by-execution/{executionId} — ownership authorization", (
     expect(xrayMock.calls()).toHaveLength(0);
   });
 
-  test("admin cross-org -> 200 (admin may view any org's execution trace)", async () => {
+  test("admin of the owning organisation -> 200 (no mode read)", async () => {
     ddbMock.on(GetCommand).resolves({
       Item: {
         executionId: "exec-3",
-        orgId: "org-OTHER",
+        orgId: "org-1",
         completedAt: recentIso(5),
       },
     });
     xrayMock.on(GetTraceSummariesCommand).resolves({ TraceSummaries: [] });
 
-    const event = makeEvent(
-      "GET /traces/by-execution/{executionId}",
-      { executionId: "exec-3" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
+    const res = await handler(
+      makeEvent(
+        "GET /traces/by-execution/{executionId}",
+        { executionId: "exec-3" },
+        {
+          "custom:organization": "org-1",
+          "cognito:groups": ["admin"],
+        },
+      ),
     );
-
-    const res = await handler(event);
     expect(res.statusCode).toBe(200);
+    expect(ssmMock.commandCalls(GetParameterCommand)).toHaveLength(0);
   });
 
   test("missing custom:organization claim -> 403 before any X-Ray call", async () => {
@@ -199,49 +206,6 @@ describe("GET /traces/by-conversation/{conversationId} — ownership via project
     const res = await handler(event);
     expect(res.statusCode).toBe(403);
     expect(xrayMock.calls()).toHaveLength(0);
-  });
-});
-
-describe("GET /traces/{traceId} — admin-only (invariant 2)", () => {
-  test("non-admin -> 403 always, regardless of org, no X-Ray call", async () => {
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-000000000000000000000001" },
-      { "custom:organization": "org-1" },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(403);
-    expect(xrayMock.calls()).toHaveLength(0);
-    expect(ddbMock.calls()).toHaveLength(0);
-  });
-
-  test("admin -> 200, X-Ray IS called", async () => {
-    xrayMock.on(BatchGetTracesCommand).resolves({ Traces: [] });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-000000000000000000000001" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    expect(xrayMock.calls().length).toBeGreaterThan(0);
-  });
-
-  test("admin missing org claim -> still 403 (org claim is required on every route)", async () => {
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-000000000000000000000001" },
-      { "custom:role": "admin", "cognito:groups": ["admin"] },
-    );
-    const res = await handler(event);
-    expect(res.statusCode).toBe(403);
   });
 });
 
@@ -320,6 +284,132 @@ describe("indexing vs empty freshness logic (design §2 status semantics)", () =
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body!);
     expect(body.status).toBe("ready");
+  });
+});
+
+describe("GET /traces/{traceId} — removed (CIT-657 PR 7, decision 1bdd694c P6 B)", () => {
+  test.each([
+    ["non-admin", { "custom:organization": "org-1" }],
+    ["admin", { "custom:organization": "org-1", "cognito:groups": ["admin"] }],
+  ])("%s -> 404, no X-Ray, DynamoDB or Logs call", async (_who, claims) => {
+    const res = await handler(
+      makeEvent(
+        "GET /traces/{traceId}",
+        { traceId: "1-5f84c7c1-000000000000000000000001" },
+        claims,
+      ),
+    );
+    expect(res.statusCode).toBe(404);
+    expect(xrayMock.calls()).toHaveLength(0);
+    expect(logsMock.calls()).toHaveLength(0);
+    expect(ddbMock.calls()).toHaveLength(0);
+  });
+});
+
+describe("platform-admin content-read confinement of the entry-key routes (CIT-657 PR 7)", () => {
+  const ADMIN_ORG_A = {
+    "custom:organization": "org-a",
+    "cognito:groups": ["admin"],
+  };
+  const ROUTES = [
+    {
+      name: "by-execution",
+      routeKey: "GET /traces/by-execution/{executionId}",
+      params: { executionId: "exec-b" },
+      site: "trace-query-handler#handleByExecution",
+      row: {
+        executionId: "exec-b",
+        orgId: "org-b",
+        completedAt: recentIso(5),
+      },
+    },
+    {
+      name: "by-conversation",
+      routeKey: "GET /traces/by-conversation/{conversationId}",
+      params: { conversationId: "proj-b" },
+      site: "trace-query-handler#handleByConversation",
+      row: { id: "proj-b", orgId: "org-b", updatedAt: recentIso(5) },
+    },
+  ];
+
+  function setMode(mode: string | Error): void {
+    ssmMock.reset();
+    if (mode instanceof Error) {
+      ssmMock.on(GetParameterCommand).rejects(mode);
+    } else {
+      ssmMock.on(GetParameterCommand).resolves({ Parameter: { Value: mode } });
+    }
+  }
+
+  let logSpy: jest.SpyInstance;
+  const emitted = (metric: string): Record<string, unknown>[] =>
+    logSpy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.startsWith("{") && l.includes(`"${metric}"`))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+  beforeEach(() => {
+    logSpy = jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    xrayMock.on(GetTraceSummariesCommand).resolves({ TraceSummaries: [] });
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  describe.each(ROUTES)("$name", (r) => {
+    const call = (claims: Record<string, unknown> = ADMIN_ORG_A) => {
+      ddbMock.on(GetCommand).resolves({ Item: r.row });
+      return handler(makeEvent(r.routeKey, r.params, claims));
+    };
+
+    test("strict: an admin of another organisation -> 403 before any X-Ray call", async () => {
+      setMode("strict");
+      const res = await call();
+      expect(res.statusCode).toBe(403);
+      expect(xrayMock.calls()).toHaveLength(0);
+      expect(emitted("PlatformAdminCrossOrgAccess")).toHaveLength(0);
+    });
+
+    test("an unreadable mode reads strict -> 403", async () => {
+      setMode(new Error("ssm down"));
+      expect((await call()).statusCode).toBe(403);
+      expect(xrayMock.calls()).toHaveLength(0);
+    });
+
+    test("shadow: an admin of another organisation -> 200, counted as would-block and audited as content-read", async () => {
+      setMode("shadow");
+      const res = await call();
+      expect(res.statusCode).toBe(200);
+      const wouldBlock = emitted("PlatformAdminContentReadWouldBlock");
+      expect(wouldBlock).toHaveLength(1);
+      expect(wouldBlock[0].Site).toBe(r.site);
+      const used = emitted("PlatformAdminCrossOrgAccess");
+      expect(used).toHaveLength(1);
+      expect(used[0].Access).toBe("content-read");
+    });
+
+    test("permissive behaves like shadow", async () => {
+      setMode("permissive");
+      expect((await call()).statusCode).toBe(200);
+      expect(emitted("PlatformAdminContentReadWouldBlock")).toHaveLength(1);
+    });
+
+    test("a member of the owning organisation -> 200, no mode read, no audit", async () => {
+      setMode("strict");
+      const res = await call({ "custom:organization": "org-b" });
+      expect(res.statusCode).toBe(200);
+      expect(ssmMock.commandCalls(GetParameterCommand)).toHaveLength(0);
+      expect(emitted("PlatformAdminCrossOrgAccess")).toHaveLength(0);
+    });
+
+    test("an admin of the owning organisation -> 200 under strict", async () => {
+      setMode("strict");
+      const res = await call({
+        "custom:organization": "org-b",
+        "cognito:groups": ["admin"],
+      });
+      expect(res.statusCode).toBe(200);
+    });
   });
 });
 
@@ -704,115 +794,6 @@ describe("TRACE_BACKEND=spans dispatch (design §3 dual-backend, §1 query mecha
       'filter `attributes.run_id` = "run-22222222-2222-2222-2222-222222222222"',
     );
   });
-
-  test("TRACE_BACKEND=spans, admin raw traceId route with an X-Ray-format id normalizes to 32-hex before querying aws/spans (finding a3d8a2ea #9)", async () => {
-    process.env.TRACE_BACKEND = "spans";
-    logsMock.on(StartQueryCommand).resolves({ queryId: "q-h8" });
-    logsMock.on(GetQueryResultsCommand).resolves({
-      status: "Complete",
-      results: [
-        [
-          {
-            field: "@message",
-            value: JSON.stringify({
-              traceId: "5f84c7c1000000000000000000000002",
-              spanId: "root-2",
-              name: "root-op-2",
-              startTimeUnixNano: 1000000000000,
-              endTimeUnixNano: 1001000000000,
-            }),
-          },
-        ],
-      ],
-    });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-000000000000000000000002" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.status).toBe("ready");
-    expect(body.traces).toHaveLength(1);
-    expect(xrayMock.calls()).toHaveLength(0);
-
-    const startCall = logsMock
-      .calls()
-      .find((c) => c.args[0] instanceof StartQueryCommand);
-    expect(startCall).toBeDefined();
-    const input = (startCall!.args[0] as StartQueryCommand).input;
-    // Normalized to plain 32-hex — no `1-` prefix, no dash separators.
-    expect(input.queryString).toContain(
-      'filter traceId = "5f84c7c1000000000000000000000002"',
-    );
-    expect(input.queryString).not.toContain("1-5f84c7c1");
-  });
-
-  test("TRACE_BACKEND=spans, admin raw traceId route with an already-32-hex id passes it through unchanged (finding a3d8a2ea #9, both formats)", async () => {
-    process.env.TRACE_BACKEND = "spans";
-    logsMock.on(StartQueryCommand).resolves({ queryId: "q-h8b" });
-    logsMock.on(GetQueryResultsCommand).resolves({
-      status: "Complete",
-      results: [
-        [
-          {
-            field: "@message",
-            value: JSON.stringify({
-              traceId: "6a7e5de027c150316d0ff197004e14b1",
-              spanId: "021348f2ab124f06",
-              name: "root-op-3",
-              startTimeUnixNano: 1000000000000,
-              endTimeUnixNano: 1001000000000,
-            }),
-          },
-        ],
-      ],
-    });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "6a7e5de027c150316d0ff197004e14b1" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.traces).toHaveLength(1);
-
-    const startCall = logsMock
-      .calls()
-      .find((c) => c.args[0] instanceof StartQueryCommand);
-    const input = (startCall!.args[0] as StartQueryCommand).input;
-    expect(input.queryString).toContain(
-      'filter traceId = "6a7e5de027c150316d0ff197004e14b1"',
-    );
-  });
-
-  test("TRACE_BACKEND=spans, non-admin raw traceId route -> still 403, zero Logs Insights calls (invariant 2 unchanged)", async () => {
-    process.env.TRACE_BACKEND = "spans";
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-000000000000000000000003" },
-      { "custom:organization": "org-1" },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(403);
-    expect(logsMock.calls()).toHaveLength(0);
-  });
 });
 
 describe("route param validation (400 arms) + non-Error throw path", () => {
@@ -836,21 +817,6 @@ describe("route param validation (400 arms) + non-Error throw path", () => {
     const res = await handler(event);
     expect(res.statusCode).toBe(400);
     expect(JSON.parse(res.body!).error).toBe("conversationId is required");
-  });
-
-  test("raw traceId route with no traceId path param -> 400", async () => {
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      {},
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-    const res = await handler(event);
-    expect(res.statusCode).toBe(400);
-    expect(JSON.parse(res.body!).error).toBe("traceId is required");
   });
 
   test("by-conversation with missing org claim -> 403 before any DDB/X-Ray call", async () => {
@@ -1039,55 +1005,6 @@ describe("X-Ray path — remaining freshness/window/response arms", () => {
     // The binding assertion: no unsafe FilterExpression was ever built/sent.
     expect(xrayMock.calls()).toHaveLength(0);
   });
-
-  test("admin raw traceId route (xray) with a returned trace -> status:ready", async () => {
-    xrayMock.on(BatchGetTracesCommand).resolves({
-      Traces: [{ Id: "1-5f84c7c1-00000000000000000000000b", Segments: [] }],
-    });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-00000000000000000000000b" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    expect(JSON.parse(res.body!).status).toBe("ready");
-  });
-
-  test("admin raw traceId route (xray) with NO Traces key in response AND no queryStringParameters at all -> empty, never throws", async () => {
-    xrayMock.on(BatchGetTracesCommand).resolves({});
-
-    // Built inline (not via makeEvent) so queryStringParameters is truly
-    // absent — exercises the `queryStringParameters ?? {}` fallback arm.
-    const event = {
-      routeKey: "GET /traces/{traceId}",
-      pathParameters: { traceId: "1-5f84c7c1-00000000000000000000000c" },
-      requestContext: {
-        authorizer: {
-          jwt: {
-            claims: {
-              "custom:organization": "org-1",
-              "custom:role": "admin",
-              "cognito:groups": ["admin"],
-            },
-            scopes: null,
-          },
-        },
-      },
-    } as unknown as APIGatewayProxyEventV2WithJWTAuthorizer;
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.status).toBe("empty");
-    expect(body.traces).toEqual([]);
-  });
 });
 
 describe("TRACE_BACKEND=spans — defensive filter rejects, failed-status mapping, poll-env defaults, truncated, includeMetadata", () => {
@@ -1144,53 +1061,6 @@ describe("TRACE_BACKEND=spans — defensive filter rejects, failed-status mappin
     expect(body.query.runId).toBe('run-"not allowlisted');
     expect(body.traces).toEqual([]);
     expect(logsMock.calls()).toHaveLength(0);
-  });
-
-  test("spans: admin raw traceId route with non-allowlisted traceId -> defensive 200 empty, ZERO Logs Insights calls", async () => {
-    process.env.TRACE_BACKEND = "spans";
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: 'bad"trace|id' },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.status).toBe("empty");
-    expect(body.traces).toEqual([]);
-    expect(body.truncated).toBe(false);
-    expect(body.meta).toEqual({ traceCount: 0, spanCount: 0, estimate: false });
-    expect(logsMock.calls()).toHaveLength(0);
-  });
-
-  test("spans: admin raw traceId route, query Complete with zero rows -> status:empty", async () => {
-    process.env.TRACE_BACKEND = "spans";
-    logsMock.on(StartQueryCommand).resolves({ queryId: "q-raw-empty" });
-    logsMock
-      .on(GetQueryResultsCommand)
-      .resolves({ status: "Complete", results: [] });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-00000000000000000000000d" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.status).toBe("empty");
-    expect(body.traces).toEqual([]);
   });
 
   test("spans: query FAILED terminal status + fresh entry -> freshness-window fallback -> status:indexing (design §1 failed mapping)", async () => {
@@ -1428,32 +1298,6 @@ describe("TRACE_BACKEND=spans — defensive filter rejects, failed-status mappin
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body!);
     expect(body.traces[0].spans[0].metadata).toBeUndefined();
-  });
-
-  test("spans: admin raw traceId route honors includeMetadata=1 (raw-route gating arm)", async () => {
-    process.env.TRACE_BACKEND = "spans";
-    logsMock.on(StartQueryCommand).resolves({ queryId: "q-meta-4" });
-    logsMock
-      .on(GetQueryResultsCommand)
-      .resolves({ status: "Complete", results: [metadataRow] });
-
-    const event = makeEvent(
-      "GET /traces/{traceId}",
-      { traceId: "1-5f84c7c1-00000000000000000000000f" },
-      {
-        "custom:organization": "org-1",
-        "custom:role": "admin",
-        "cognito:groups": ["admin"],
-      },
-      { includeMetadata: "1" },
-    );
-
-    const res = await handler(event);
-    expect(res.statusCode).toBe(200);
-    const body = JSON.parse(res.body!);
-    expect(body.traces[0].spans[0].metadata).toEqual({
-      "attributes.custom.stage": "prod",
-    });
   });
 });
 

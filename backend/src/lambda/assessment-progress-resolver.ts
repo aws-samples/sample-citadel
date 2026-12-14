@@ -21,7 +21,7 @@ export const handler = async (event: {
     sessionId,
     getUserId(event.identity),
     event,
-    "read",
+    "content-read",
   );
   const dimensions = ["technical", "business", "commercial", "governance"];
 

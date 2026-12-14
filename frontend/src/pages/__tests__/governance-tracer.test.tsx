@@ -1251,7 +1251,7 @@ describe('GovernanceTracer — runtime trace link', () => {
     (traceService.isAvailable as jest.Mock).mockReturnValue(true);
   });
 
-  it('enables "View runtime trace" linking by traceId when present and caller is admin', async () => {
+  it('offers no link to a raw trace id, an admin included (the route was removed in CIT-657 PR 7)', async () => {
     setMockIsAdmin(true);
     (governanceService.getDecisionTrace as jest.Mock).mockResolvedValue(
       makeTrace({
@@ -1264,13 +1264,12 @@ describe('GovernanceTracer — runtime trace link', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('tracer-view-runtime-trace')).toBeInTheDocument();
+      expect(screen.getByTestId('tracer-runtime-trace-id-copyable')).toHaveTextContent(
+        '1-5f2f0000-abcdef0123456789abcdef01',
+      );
     });
-
-    fireEvent.click(screen.getByTestId('tracer-view-runtime-trace'));
-    expect(mockNavigate).toHaveBeenCalledWith(
-      '/observability/trace/traceId/1-5f2f0000-abcdef0123456789abcdef01',
-    );
+    expect(screen.queryByTestId('tracer-view-runtime-trace')).toBeNull();
+    expect(mockNavigate).not.toHaveBeenCalledWith(expect.stringContaining('/traceId/'));
   });
 
   it('disables "View runtime trace" with predates-stamping copy when traceId is absent', async () => {
@@ -1297,7 +1296,7 @@ describe('GovernanceTracer — runtime trace link', () => {
     expect(screen.getByTestId('tracer-view-execution-trace-fallback')).toBeInTheDocument();
   });
 
-  it('shows a copyable id + admin note for a non-admin when traceId is present, plus the by-execution fallback', async () => {
+  it('shows a copyable id for a non-admin when traceId is present, plus the by-execution fallback', async () => {
     setMockIsAdmin(false);
     (governanceService.getDecisionTrace as jest.Mock).mockResolvedValue(
       makeTrace({
@@ -1313,13 +1312,13 @@ describe('GovernanceTracer — runtime trace link', () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('tracer-runtime-trace-nonadmin')).toBeInTheDocument();
+      expect(screen.getByTestId('tracer-runtime-trace-with-id')).toBeInTheDocument();
     });
     expect(screen.getByTestId('tracer-runtime-trace-id-copyable')).toHaveTextContent(
       '1-5f2f0000-abcdef0123456789abcdef01',
     );
     expect(screen.getByTestId('tracer-view-execution-trace-fallback')).toBeInTheDocument();
-    // Primary admin-only button must not render for a non-admin.
+    // No primary button to a raw trace id renders.
     expect(screen.queryByTestId('tracer-view-runtime-trace')).toBeNull();
   });
 
@@ -1340,6 +1339,6 @@ describe('GovernanceTracer — runtime trace link', () => {
     });
     expect(screen.queryByTestId('tracer-view-runtime-trace')).toBeNull();
     expect(screen.queryByTestId('tracer-runtime-trace-predates-stamping')).toBeNull();
-    expect(screen.queryByTestId('tracer-runtime-trace-nonadmin')).toBeNull();
+    expect(screen.queryByTestId('tracer-runtime-trace-with-id')).toBeNull();
   });
 });

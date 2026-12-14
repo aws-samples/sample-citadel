@@ -57,7 +57,7 @@ State is event-driven and eventually consistent: EventBridge carries `citadel.*`
 - IAM trust-path and drift analysis, decision tracing, mismatch heatmaps, escalation ledgers, and rollout-readiness checks — surfaced in dedicated governance UI views.
 - Progressive enforcement modes — `permissive` (telemetry only) → `shadow` (block-in-logs) → `strict` (hard block) — with grandfathering so existing projects aren't broken by newly introduced gates.
 
-**Access Control.** App-level RBAC (owner/editor/viewer) integrated with Cognito groups, plus platform roles (admin, organisation admin, project manager, architect, developer). The organisation admin (`org-admin`) manages the users and settings of one organisation; the platform `admin` acts across organisations.
+**Access Control.** App-level RBAC (owner/editor/viewer) integrated with Cognito groups, plus platform roles (admin, organisation admin, project manager, architect, developer). The organisation admin (`org-admin`) manages the users and settings of one organisation; the platform `admin` reads metadata across organisations (audited), while its writes, and its reads of tenant content (project content, chatter and traces), are confined to its own organisation when the role-gate mode is `strict`.
 
 **Security by construction.** Least-privilege IAM via a central PolicyManager, KMS encryption at rest (including SSE-KMS-enforced transcript buckets that deny non-KMS writes), TLS in transit, field-scoped AppSync grants, input validation and credential redaction at the resolver boundary, and cdk-nag checks in the build.
 
@@ -130,6 +130,7 @@ Prerequisites: AWS CLI, Node.js 26+, Python 3.15, CDK 2.100+, and Finch (or Dock
 - **[docs/WORKFLOW_USER_GUIDE.md](docs/WORKFLOW_USER_GUIDE.md)** - End-to-end workflow guide (blueprints, canvas, publish, run, inspect)
 - **[docs/DATASTORES_INTEGRATIONS.md](docs/DATASTORES_INTEGRATIONS.md)** - Datastore and integration subsystem
 - **[docs/AGENT_PERMISSIONS.md](docs/AGENT_PERMISSIONS.md)** - Agent scoped credentials
+- **[docs/DOCUMENT_BROKER.md](docs/DOCUMENT_BROKER.md)** - Document broker (cap-docparse): text and values of PDFs, images and workbooks of the organisation's S3 data stores
 - **[docs/GOVERNANCE_POLICY_MODEL.md](docs/GOVERNANCE_POLICY_MODEL.md)** - Governance engine policy model: entities, evaluation order, decision values, enforcement modes, ledger evidence, known fail-open behaviours
 - **[docs/MODEL_SELECTION.md](docs/MODEL_SELECTION.md)** - Configurable per-agent model selection (catalog sync, runtime resolution, operator UI)
 - **[docs/POLICY_MANAGER.md](docs/POLICY_MANAGER.md)** - IAM policy management

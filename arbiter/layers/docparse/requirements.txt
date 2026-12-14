@@ -1,0 +1,20 @@
+# Layer of the document parser Lambda (CIT-787): xlsx and PDF text extraction.
+# Every version was resolved with pip from PyPI (pip-audit: no known
+# vulnerabilities at the time of the change), not typed from memory.
+# Licences: openpyxl MIT, pdfplumber MIT, pdfminer.six MIT, pypdfium2
+# BSD-3-Clause/Apache-2.0, pillow MIT-CMU, defusedxml PSF, et_xmlfile MIT,
+# cryptography Apache-2.0/BSD-3-Clause, cffi MIT-0, charset-normalizer MIT,
+# pycparser BSD-3-Clause.
+openpyxl==3.1.5
+pdfplumber==0.11.11
+# openpyxl uses defusedxml when it is installed, which turns off entity
+# expansion in the workbook XML. The parser refuses to run without it.
+defusedxml==0.7.1
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==51.0.1
+et_xmlfile==2.0.0
+pdfminer.six==20260107
+pillow==13.0.0
+pycparser==3.12
+pypdfium2==5.15.2

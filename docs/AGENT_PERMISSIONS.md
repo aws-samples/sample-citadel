@@ -286,7 +286,7 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 
 ## Capability brokers
 
-A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the brokers built on it: `cap-http` (CIT-785) and `cap-mail` ([CAP_MAIL.md](CAP_MAIL.md), CIT-786). The role minter is CIT-782; the agent-side helper (CIT-784) is described below.
+A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the brokers built on it: `cap-http` (CIT-785), `cap-mail` ([CAP_MAIL.md](CAP_MAIL.md), CIT-786) and the document broker `cap-docparse` ([DOCUMENT_BROKER.md](DOCUMENT_BROKER.md), CIT-787). The role minter is CIT-782; the agent-side helper (CIT-784) is described below.
 
 `createCapabilityBroker` (`backend/src/capabilities/broker.ts`) wraps a capability's `handle` function in five steps. Each one refuses on failure, and the caller gets only a status code and a short code.
 
@@ -363,6 +363,7 @@ The helper imports only modules the validator allows in agent code, because agen
 | `backend/lib/backend-stack.ts` | CDK infrastructure for the resolvers, fan-out, and blueprint seeding |
 | `backend/src/capabilities/` | Capability broker framework: identity, integration lookup, counters, `createCapabilityBroker` |
 | `backend/lib/capability-broker.ts` | CDK constructs for a broker and the shared counters table |
+| `backend/src/capabilities/docparse/`, `backend/lib/docparse-capability.ts`, `arbiter/docparse/` | `cap-docparse` (see [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md)) |
 | `backend/src/capabilities/__tests__/` and `backend/test/capability-broker.test.ts` | Framework and template tests |
 | `backend/src/capabilities/mail/` | `cap-mail` ([CAP_MAIL.md](CAP_MAIL.md)): addresses and allowlist, the capability, SES and the sender |
 | `backend/src/capabilities/http/` | `cap-http`: registered endpoints and paths (`endpoints.ts`), address check (`ip-guard.ts`), pinned HTTPS transport (`transport.ts`), the capability (`handler.ts`), DNS and Secrets Manager (`deps.ts`) |
