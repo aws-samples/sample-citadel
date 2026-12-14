@@ -73,7 +73,8 @@ User request (via EventBridge or SQS)
   → Worker Wrapper (workerWrapper/index.py)
       → Loads agent config + tool configs from DynamoDB
       → Calls Credential Vender Lambda for scoped IAM credentials
-      → Spawns isolated subprocess (agent_runner.py) with scoped creds
+      → Invokes the agent runner function (agent_runner_host.py) with scoped creds;
+        its subprocess (agent_runner.py) runs the agent code
       → Publishes completion event to EventBridge
   → Fabricator (fabricator/index.py)
       → Uses Bedrock to generate Python tool/agent code
@@ -145,8 +146,9 @@ Worker Wrapper receives task from SQS
       → PolicyManager.assumeScopedRole(agentId, accountId, 'agent')
           → STS AssumeRole with retry + exponential backoff
           → Returns temporary credentials (1-hour session)
-  → Worker Wrapper spawns subprocess with scoped creds in child env
-  → Parent process retains original Lambda IAM role (never modified)
+  → Worker Wrapper invokes the agent runner function with the scoped creds
+  → Agent runner starts the subprocess with scoped creds in child env only
+  → Worker keeps its Lambda IAM role and sends none of it to the runner
 ```
 
 ## DynamoDB Tables
@@ -207,9 +209,9 @@ This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesS
 
 All 26 datastore types and 10 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
 
-### Subprocess Isolation
+### Agent Runner Isolation
 
-Worker agents run user-uploaded Python code in an isolated subprocess (`subprocess.run(env=child_env)`). Scoped credentials are passed only to the child process environment — the parent Lambda's `os.environ` is never modified. This prevents credential exfiltration, cross-agent leakage, and cleanup fragility.
+Worker agents run user-uploaded Python code in a subprocess (`subprocess.Popen(env=child_env)`) of a separate function, the agent runner (`citadel-agent-runner-<env>`), not of the worker. The worker holds the broad execution role and sends the runner only the request, the scoped credentials and its configuration without credentials. The runner's execution role holds no data permissions, so agent code that reads its parent's environment or memory finds nothing to use against the platform. Scoped credentials are passed only to the child process environment. This prevents credential exfiltration, cross-agent leakage, and cleanup fragility, and it removes the need for the process hardening the Lambda sandbox refuses (CIT-812). See [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md).
 
 ### Circuit Breaker
 

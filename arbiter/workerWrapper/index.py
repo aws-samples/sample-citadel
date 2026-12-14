@@ -1,4 +1,5 @@
 import atexit
+import base64
 import contextlib
 import json
 import os
@@ -60,17 +61,17 @@ from credential_guard import (
     NO_REQUIRED_PERMISSIONS,
     VEND_FAILED,
     VEND_REFUSED,
-    ParentHardeningError,
     build_agent_credential_env,
-    harden_parent_process,
+    scrub_ambient_aws_env,
 )
 
-# Make this process non-dumpable at import, before any credential is read or
-# any agent child exists: the agent child runs under the same uid and would
-# otherwise read this process's AWS credentials from /proc/<ppid>/environ (or
-# ptrace it). Fails closed (ParentHardeningError aborts module init). It is
-# re-applied immediately before every spawn in ``_spawn_agent_child``.
-harden_parent_process()
+# Agent code never runs in this process tree. The worker holds the broad
+# execution role; the agent child runs in the agent runner function
+# (``agent_runner_host``), whose role holds no data permissions. The earlier
+# control here, ``prctl(PR_SET_DUMPABLE, 0)`` at import (commit ff1f1249), is
+# refused by the Lambda sandbox with errno 1, so the worker could not start
+# (CIT-812).
+import agent_runner_host
 
 import emf_metrics
 from supervisor_path_policy import (
@@ -201,7 +202,6 @@ CONFIG_TABLE = os.environ.get('AGENT_CONFIG_TABLE')
 TOOLS_CONFIG_TABLE = os.environ.get('TOOLS_CONFIG_TABLE')
 EXECUTION_SPECS_TABLE = os.environ.get('EXECUTION_SPECS_TABLE')
 CREDENTIAL_VENDER_FUNCTION = os.environ.get('CREDENTIAL_VENDER_FUNCTION')
-AGENT_RUNNER_PATH = os.path.join(os.path.dirname(__file__), 'agent_runner.py')
 
 # ---------------------------------------------------------------------------
 # Record-approval second layer (defence in depth), CIT-041 PR2.
@@ -1934,66 +1934,184 @@ def _drain_governance_outbox(
     return None
 
 
-def _kill_process_group(pgid) -> None:
-    """SIGKILL the agent child's whole process group; tolerate it being gone.
+# ---------------------------------------------------------------------------
+# Agent runner function (CIT-812)
+#
+# The agent child runs in ``citadel-agent-runner-<env>``, a function whose
+# execution role holds no data permissions. This process sends it the run and
+# reads back the child's exit status, output and queued governance findings.
+# ---------------------------------------------------------------------------
+AGENT_RUNNER_FUNCTION_ENV = 'AGENT_RUNNER_FUNCTION'
+# The child's own time limit (the function's limit is 15 minutes).
+AGENT_RUNNER_TIMEOUT_SECONDS = 840
+# A synchronous invoke accepts 6 MB; keep headroom for the envelope.
+AGENT_RUNNER_MAX_REQUEST_BYTES = 5_500_000
+# The invoke may run for the whole function time limit; never retry it, since
+# a retry would run the agent twice.
+AGENT_RUNNER_READ_TIMEOUT_SECONDS = 905
+_agent_runner_client = None
 
-    The child is its own session/group leader (``start_new_session=True``), so
-    its pgid equals its pid. The kernel never reuses a pid while a group with
-    that id still has members, so any surviving grandchild is still reachable
-    here; if none survive the group is gone and ``ProcessLookupError`` is
-    expected and ignored.
-    """
-    if not isinstance(pgid, int) or pgid <= 1 or pgid == os.getpgrp():
-        return  # never signal init, an invalid id, or our own group
+
+def _agent_runner_function_name() -> str:
+    name = os.environ.get(AGENT_RUNNER_FUNCTION_ENV)
+    if not name:
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_not_configured'}))
+        raise AgentExecutionError(
+            'AgentRunnerNotConfigured',
+            f'{AGENT_RUNNER_FUNCTION_ENV} is not set; agent code is never run in the worker process',
+        )
+    return name
+
+
+def _get_agent_runner_client():
+    """Lazily construct the Lambda client used to invoke the agent runner."""
+    global _agent_runner_client
+    if _agent_runner_client is None:
+        from botocore.config import Config
+        _agent_runner_client = boto3.client('lambda', config=Config(
+            connect_timeout=10,
+            read_timeout=AGENT_RUNNER_READ_TIMEOUT_SECONDS,
+            retries={'max_attempts': 1, 'mode': 'standard'},
+        ))
+    return _agent_runner_client
+
+
+def _read_file_b64(path, *, what: str) -> str | None:
+    """Base64 of a local file, or None (logged) when it cannot be read."""
+    if not path:
+        return None
     try:
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass  # intentional-empty-catch: group already gone, nothing to kill
+        with open(path, 'rb') as fh:
+            return base64.b64encode(fh.read()).decode('ascii')
+    except OSError as exc:
+        print(json.dumps({'level': 'WARN', 'component': 'WorkerWrapper',
+                          'action': f'{what}_unreadable', 'error': type(exc).__name__}))
+        return None
 
 
-def _spawn_agent_child(argv, runner_input, child_env, *, timeout, cwd=None):
-    """Run the agent child and return a ``subprocess.CompletedProcess``.
+def _build_agent_runner_payload(request, scoped_credentials, extra_env, credential_mode) -> bytes:
+    """The serialised request to the agent runner function.
 
-    * Re-asserts parent hardening immediately before the spawn. A failure
-      raises ``ParentHardeningError`` and NOTHING is spawned: an agent is
-      never started while this process is dumpable.
-    * The child runs in a new session, and its process group is SIGKILLed in
-      ``finally`` on every exit path (normal exit, timeout, error), so a
-      daemonised grandchild cannot outlive the invocation and linger in the
-      warm execution environment into the next one.
-    * A timeout kills the child, drains its pipes and re-raises
-      ``subprocess.TimeoutExpired``, as ``subprocess.run`` did.
-    * ``cwd`` is the child's working directory (the per-invocation private
-      directory on the dispatch path).
+    ``baseEnv`` is this process's environment with every ambient AWS
+    credential key removed, so the runner can give the child the same
+    application configuration the child had before. The worker's own
+    credentials are never sent.
     """
-    harden_parent_process()
-    sweep_stray_processes()  # nothing from an earlier dispatch survives into this one
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=child_env,
-        cwd=cwd,
-        start_new_session=True,
+    scoped = None
+    if credential_mode == 'scoped':
+        scoped = {key: scoped_credentials[key]
+                  for key in ('accessKeyId', 'secretAccessKey', 'sessionToken')}
+    event = {
+        'version': agent_runner_host.CONTRACT_VERSION,
+        'credentialMode': credential_mode,
+        'scopedCredentials': scoped,
+        'baseEnv': scrub_ambient_aws_env(os.environ.copy()),
+        'extraEnv': extra_env,
+        'request': request,
+        'moduleSource': _read_file_b64(loaded_module_path(), what='agent_module'),
+        'governanceSnapshot': _read_file_b64(
+            extra_env.get(agent_runner_host.SNAPSHOT_FILE_ENV), what='governance_snapshot'),
+        'wantOutbox': bool(extra_env.get(agent_runner_host.FINDINGS_OUTBOX_ENV)),
+        'timeoutSeconds': AGENT_RUNNER_TIMEOUT_SECONDS,
+    }
+    body = json.dumps(event).encode('utf-8')
+    if len(body) > AGENT_RUNNER_MAX_REQUEST_BYTES:
+        raise AgentExecutionError(
+            'AgentRunnerPayloadTooLarge',
+            f'run of {len(body)} bytes exceeds the {AGENT_RUNNER_MAX_REQUEST_BYTES} byte invoke limit',
+        )
+    return body
+
+
+def _invoke_agent_runner(payload: bytes) -> dict:
+    """Invoke the agent runner function once and return its parsed result.
+
+    Never retried. Failure text names the error type only: the payload holds
+    credentials and is never echoed.
+    """
+    name = _agent_runner_function_name()
+    started = time.monotonic()
+    try:
+        response = _get_agent_runner_client().invoke(
+            FunctionName=name, InvocationType='RequestResponse', Payload=payload,
+        )
+        raw = response['Payload'].read()
+    except Exception as exc:  # noqa: BLE001 — any transport failure fails the run
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_invoke_failed', 'error': type(exc).__name__}))
+        raise AgentExecutionError(
+            'AgentRunnerUnavailable',
+            f'agent runner function could not be invoked ({type(exc).__name__})',
+        ) from None
+    try:
+        body = json.loads(raw)
+    except (TypeError, ValueError):
+        raise AgentExecutionError(
+            'AgentRunnerBadResponse', 'agent runner function returned a body that is not JSON',
+        ) from None
+    if response.get('FunctionError'):
+        error_type = body.get('errorType') if isinstance(body, dict) else None
+        error_message = body.get('errorMessage') if isinstance(body, dict) else None
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'agent_runner_function_error', 'errorType': error_type}))
+        raise AgentExecutionError(
+            'AgentRunnerError',
+            f'agent runner function failed: {error_type}: {str(error_message)[:300]}',
+        )
+    print(json.dumps({'level': 'INFO', 'component': 'WorkerWrapper', 'action': 'agent_runner_invoked',
+                      'requestBytes': len(payload), 'durationMs': int((time.monotonic() - started) * 1000)}))
+    return body
+
+
+def _validate_agent_runner_result(result) -> None:
+    """Refuse a response that is not the version-1 shape the worker relies on."""
+    ok = (
+        isinstance(result, dict)
+        and result.get('version') == agent_runner_host.CONTRACT_VERSION
+        and isinstance(result.get('returncode'), int) and not isinstance(result.get('returncode'), bool)
+        and isinstance(result.get('timedOut'), bool)
+        and isinstance(result.get('stdout'), str)
+        and isinstance(result.get('stderr'), str)
+        and (result.get('outbox') is None or isinstance(result.get('outbox'), str))
     )
+    if not ok:
+        raise AgentExecutionError(
+            'AgentRunnerBadResponse', 'agent runner function returned an unexpected response shape',
+        )
+
+
+def _store_runner_outbox(path: str, encoded: str) -> None:
+    """Write the findings the child queued, byte for byte, into the file the
+    parent drains. The drain decodes it strictly, as it did when the child
+    wrote the file itself."""
     try:
-        try:
-            stdout, stderr = proc.communicate(input=runner_input, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            proc.kill()
-            exc.stdout, exc.stderr = proc.communicate()
-            raise
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-    finally:
-        _kill_process_group(proc.pid)
-        sweep_stray_processes()  # setsid() escapees are outside the group kill
+        data = base64.b64decode(encoded, validate=True)
+        with open(path, 'wb') as fh:
+            fh.write(data)
+    except ValueError:
+        raise AgentExecutionError(
+            'AgentRunnerBadResponse', 'agent runner function returned an outbox that is not base64',
+        ) from None
+    except OSError as exc:
+        print(json.dumps({'level': 'ERROR', 'component': 'WorkerWrapper',
+                          'action': 'governance_outbox_store_failed', 'error': type(exc).__name__}))
+        raise AgentExecutionError(
+            'LedgerWriteError',
+            'audit_write_failed: governance findings from the agent runner could not be stored',
+        ) from None
 
 
 def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extra_env: dict | None = None, *, raise_on_error: bool = False, usage_sink: list | None = None, awaiting_sink: list | None = None, credential_mode: str) -> str:
     """
-    Execute the agent code in an isolated subprocess.
+    Run the agent code in the agent runner function and return its answer.
+
+    The worker never runs agent code. It sends the request, the scoped
+    credentials and the files the child needs to the agent runner function
+    (``agent_runner_host``), whose execution role holds no data permissions,
+    and interprets the child's output exactly as it did when the child ran
+    here (CIT-812: the earlier hardening of this process was refused by the
+    Lambda sandbox, so the worker could not start).
 
     PR-4 (owner decision 5750aeec: FAIL CLOSED, no grandfathering) deletes
     the former ambient-inherit branch entirely (finding 9ef192d1's
@@ -2038,68 +2156,47 @@ def run_agent_in_subprocess(request: dict, scoped_credentials: dict | None, extr
     ``awaitingApproval`` and the sanitised calls are appended to the sink, so
     the signal recorded inside the child reaches the caller.
     """
-    # Build the child's environment: scrub every ambient AWS credential env
-    # var from the inherited parent env, then inject exactly the credential
-    # material ``credential_mode`` calls for (raises CredentialRefusal on a
-    # scoped-mode request with no usable credentials — see docstring above).
-    child_env = build_agent_credential_env(
-        os.environ.copy(), scoped_credentials, credential_mode=credential_mode,
-    )
+
+    # Refuse before anything is sent: a scoped-mode request with no usable
+    # credentials (or an unknown mode) raises ``CredentialRefusal`` and the
+    # runner function is NEVER invoked. The runner builds the child's
+    # environment itself; this call validates the request only.
+    build_agent_credential_env({}, scoped_credentials, credential_mode=credential_mode)
     if scoped_credentials and credential_mode == 'scoped':
         print("Subprocess will use scoped credentials")
     elif credential_mode == 'none':
         print("Subprocess will run credential-less (explicit no-cloud sentinel)")
 
-    # Apply governance and config overrides (stepConstraints, appConfig, modelOverride)
-    if extra_env:
-        child_env.update(extra_env)
+    _agent_runner_function_name()  # fail fast; never fall back to running in-process
 
-    # Tenant isolation in a warm sandbox: the child's scratch space, home and
-    # working directory are this invocation's private directory, removed when
-    # the dispatch ends. Set AFTER ``extra_env`` so a caller-supplied value
-    # cannot point the child back at the shared /tmp.
-    private_dir = _begin_invocation_dir()
-    for _var in _PRIVATE_DIR_ENV_VARS:
-        child_env[_var] = private_dir
+    # Governance and config overrides (stepConstraints, appConfig, modelOverride).
+    extra_env = dict(extra_env or {})
+    outbox_path = extra_env.get(agent_runner_host.FINDINGS_OUTBOX_ENV) or None
 
-    # Propagate THIS (parent) Lambda process's import roots to the child so the
-    # agent_runner subprocess can import the shared arbiter packages the
-    # ``ArbiterCatalogLayer`` delivers at ``/opt/python`` (``governance`` /
-    # ``common`` / ``catalog``) and the bundle-root sibling modules at the task
-    # root (``tool_idempotency_hook`` / ``tool_idempotency`` /
-    # ``governed_tool_handler``). The Lambda runtime adds these to the PARENT's
-    # ``sys.path`` via its bootstrap but does NOT export them on ``PYTHONPATH``,
-    # so a fresh ``sys.executable`` child does NOT inherit them — which is why
-    # the idempotency/governance hooks failed to install ("No module named
-    # arbiter/common") in the first real smoke run. Prepend the parent roots
-    # (deduped, order-preserving) ahead of any inherited PYTHONPATH.
-    _parent_roots = [p for p in sys.path if p]
-    _inherited_pp = child_env.get('PYTHONPATH', '')
-    if _inherited_pp:
-        _parent_roots.append(_inherited_pp)
-    if _parent_roots:
-        child_env['PYTHONPATH'] = os.pathsep.join(dict.fromkeys(_parent_roots))
-
-    # Prepare the payload for the runner script
-    runner_input = json.dumps({
-        'modulePath': loaded_module_path(),
-        'request': request,
-    })
-
-    result = _spawn_agent_child(
-        [sys.executable, AGENT_RUNNER_PATH],
-        runner_input,
-        child_env,
-        timeout=840,  # 14 minutes (Lambda timeout is 15)
-        cwd=private_dir,
+    payload = _build_agent_runner_payload(
+        request, scoped_credentials, extra_env, credential_mode,
     )
+    result = _invoke_agent_runner(payload)
+    _validate_agent_runner_result(result)
+
+    # The child's queued governance findings come back in the response; put
+    # them in the file the parent drains, on every outcome including a timeout
+    # (an empty outbox leaves the empty file the parent already created).
+    if outbox_path and result['outbox']:
+        _store_runner_outbox(outbox_path, result['outbox'])
+
+    if result['timedOut']:
+        raise subprocess.TimeoutExpired(
+            cmd='agent_runner', timeout=AGENT_RUNNER_TIMEOUT_SECONDS,
+            output=result['stdout'], stderr=result['stderr'],
+        )
 
     # Log stderr from the child (agent print statements, errors)
-    if result.stderr:
-        print(f"[agent stderr] {result.stderr}")
+    if result['stderr']:
+        print(f"[agent stderr] {result['stderr']}")
 
     return _interpret_agent_result(
-        result.returncode, result.stdout,
+        result['returncode'], result['stdout'],
         raise_on_error=raise_on_error, usage_sink=usage_sink,
         awaiting_sink=awaiting_sink,
     )
