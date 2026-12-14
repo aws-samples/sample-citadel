@@ -931,6 +931,84 @@ export class RegistryStack extends cdk.Stack {
     );
 
     // ============================================================
+    // Platform check function (CIT-815, decision D15 option A)
+    // ============================================================
+    //
+    // Under the strict live-membership mode a host with no Cognito user
+    // cannot reach the agent list or the Code tab's query, so the deploy
+    // verification lost those two checks. This function answers them
+    // server-side with its own identity and returns counts and states only
+    // (platform-check.ts). It is read-only: Scan on the agents table and
+    // GetObject on record-scoped code objects, nothing that writes.
+    //
+    // Invocable only with IAM: no AppSync data source, no function URL, no
+    // resource policy, no trigger. The operator's own identity policy needs
+    // lambda:InvokeFunction on this function (docs/RUNBOOKS.md, Platform
+    // check). The name is generated, as for the other functions of this
+    // stack; the output below carries it.
+    const platformCheckFunction = new lambda.Function(
+      this,
+      "PlatformCheckFunction",
+      {
+        runtime: NODE_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "platform-check.handler",
+        code: lambda.Code.fromAsset("dist/lambda"),
+        description:
+          "Read-only platform check for the deploy verification (CIT-815); invoke with IAM",
+        environment: {
+          AGENT_BUCKET_NAME: `citadel-code-${props.environment}-${this.account}-${this.region}`,
+          AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
+          ENVIRONMENT: props.environment,
+          // Ceiling on code objects read per invocation (platform-check.ts).
+          PLATFORM_CHECK_MAX_OBJECTS: "2000",
+        },
+        timeout: cdk.Duration.minutes(5),
+        memorySize: 512,
+        logGroup: new logs.LogGroup(this, "PlatformCheckFunctionLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+          removalPolicy: cdk.RemovalPolicy.DESTROY,
+        }),
+      },
+    );
+    // Scan only, on the table itself (not its indexes). The grantReadData
+    // helper would add Query, GetItem and BatchGetItem as well.
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan"],
+        resources: [props.agentConfigTable.tableArn],
+      }),
+    );
+    // Record-scoped keys only (agents/<recordId>/<basename>), as the agent
+    // code resolver's read grant (CIT-759). ListBucket on the bucket is what
+    // turns a missing key into a 404 instead of a 403; the handler never
+    // lists.
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:GetObject"],
+        resources: [
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*/*`,
+        ],
+      }),
+    );
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:ListBucket"],
+        resources: [
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "PlatformCheckFunctionName", {
+      value: platformCheckFunction.functionName,
+      description:
+        'Read-only platform check function (CIT-815). Invoke with IAM: aws lambda invoke --function-name <this value> --payload \'{"check":"all"}\' --cli-binary-format raw-in-base64-out out.json',
+    });
+
+    // ============================================================
     // Fabricator Request + Queue Resolvers
     // ============================================================
 
