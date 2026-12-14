@@ -180,8 +180,13 @@ export class DocparseCapability extends Construct {
           id: "AwsSolutions-IAM5",
           reason:
             "The data store ids are not known at deploy time, so the assume is granted on the name family of the read-only twin roles (citadel-ds-ro-*). Each twin grants s3:GetObject on one bucket only, trusts this role by ARN, and carries the datastore permissions boundary; the reader narrows every session to one object.",
+          // The stack's account is a token when it is environment-agnostic and a
+          // literal 12-digit id when the env is pinned (the CI synth), so the
+          // finding names either form.
           appliesTo: [
-            `Resource::arn:<AWS::Partition>:iam::<AWS::AccountId>:role/${READ_TWIN_ROLE_PREFIX}*`,
+            {
+              regex: `/^Resource::arn:(<AWS::Partition>|aws):iam::(<AWS::AccountId>|[0-9]{12}):role\\/${READ_TWIN_ROLE_PREFIX}\\*$/g`,
+            },
           ],
         },
       ],
