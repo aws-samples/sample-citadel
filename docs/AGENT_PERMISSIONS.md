@@ -1,6 +1,6 @@
 # Agent Scoped Credentials
 
-Fabricated worker agents run user-uploaded Python code inside a shared Lambda. Without scoping, every agent gets the Lambda's full IAM permissions (`bedrock:InvokeModel *`, S3 read, DynamoDB read, EventBridge put). The agent credential vending system restricts each agent to only the AWS permissions it declares, and runs agent code in an isolated subprocess so credentials never touch the parent process.
+Fabricated worker agents run user-uploaded Python code inside a shared Lambda. Without scoping, every agent gets the Lambda's full IAM permissions (`bedrock:InvokeModel *`, S3 read, DynamoDB read, EventBridge put). The agent credential vending system restricts each agent to only the AWS permissions it declares, and runs agent code in a separate function, the agent runner, so the worker's own credentials never enter the process that runs it.
 
 ## Architecture
 
@@ -14,17 +14,25 @@ Fabricated worker agents run user-uploaded Python code inside a shared Lambda. W
                    DynamoDB, checks               │PolicyManager│
                    requiredPermissions            └─────┬──────┘
                             │                           │
-                   spawns subprocess              creates/assumes
-                   with scoped creds              citadel-agent-{id}
-                   in child env only              IAM role via STS
+                   invokes the runner with        creates/assumes
+                   scoped creds in the event      citadel-agent-{id}
+                   (the worker runs no agent      IAM role via STS
+                   code and never sends its
+                   own credentials)
                             │
-                   ┌────────▼────────┐
-                   │  Subprocess     │
-                   │  agent_runner.py│
-                   │  (isolated env) │
-                   │  boto3 uses     │
-                   │  scoped creds   │
-                   └─────────────────┘
+                   ┌────────▼───────────┐
+                   │  Agent Runner      │   execution role: logs and
+                   │  (Python Lambda,   │   traces only, no data access
+                   │  citadel-agent-    │
+                   │  runner-<env>)     │
+                   │  ┌──────────────┐  │
+                   │  │ subprocess   │  │
+                   │  │ agent_runner │  │
+                   │  │ .py: boto3   │  │
+                   │  │ uses scoped  │  │
+                   │  │ creds        │  │
+                   │  └──────────────┘  │
+                   └────────────────────┘
 ```
 
 ## Why Subprocess Isolation
@@ -39,18 +47,34 @@ An earlier approach set scoped credentials as environment variables on the paren
 
 4. **Cleanup fragility** — The `finally` block that removes env vars can be bypassed if the process crashes or the agent code calls `os._exit()`.
 
-Subprocess isolation eliminates all of these risks:
+A separate process (the subprocess) eliminates all of these risks:
 
-- Scoped credentials are passed only to the **child process's environment** via `subprocess.run(env=child_env)`. The parent's `os.environ` is never modified.
+- Scoped credentials are passed only to the **child process's environment** (`subprocess.Popen(env=child_env)`). The parent's `os.environ` is never modified.
 - When the subprocess exits, its environment is destroyed by the OS. No cleanup code needed.
-- The parent retains its original Lambda IAM role credentials throughout, so post-processing (EventBridge events) always works.
-- Even if the agent code reads `os.environ` in the subprocess, it only sees the scoped credentials — never the parent Lambda's ambient permissions.
+- Even if the agent code reads `os.environ` in the subprocess, it only sees the scoped credentials, never the ambient permissions of the function that started it.
+
+## Why the subprocess runs in its own function
+
+A same-user child can read its parent's credentials unless something stops it: `/proc/<ppid>/environ`, `/proc/<ppid>/mem`, or ptrace (finding CIT-409). While the worker spawned the child, the parent held the worker's execution role, which reaches the governance, model and agent tables, the code bucket, the agents event bus and the credential vender.
+
+The first control was `prctl(PR_SET_DUMPABLE, 0)` in the worker (commit ff1f1249, 2026-11-28). The Lambda sandbox refuses that call with errno 1 and the guard failed closed, so the worker raised `ParentHardeningError` at every cold start (seen in dev on 2026-12-13, the first invocation after the change) and no agent could run (CIT-812). No test caught it: the unit tests mocked `prctl`, and the one probe against a real kernel ran on a build host.
+
+Now the worker runs no agent code and never calls `prctl`. It invokes the **agent runner function** (`citadel-agent-runner-<env>`, `arbiter/workerWrapper/agent_runner_host.py`), and the child is a subprocess of that function:
+
+- The runner's execution role holds no data permissions: CloudWatch Logs and X-Ray only, no environment variable that names a resource, no trigger, no VPC. `backend/test/arbiter-stack-agent-runner.test.ts` fails on any DynamoDB, S3, IAM, STS, Lambda, EventBridge, KMS, SQS, SNS, SSM, Secrets Manager, Bedrock or CloudWatch permission on that role. Agent code that reads the runner's environment or memory finds that role and the scoped credentials it was already given.
+- Only the worker's role may invoke the runner (one managed policy on the worker role, exact function ARN, no resource policy for anyone else).
+- The event carries the request, the scoped credentials (or none, for `credentialMode: "none"`), the worker's environment **without any ambient AWS credential key**, the governance and configuration overrides, the agent module source, the governance snapshot and a flag that asks for the findings outbox. The worker's own credentials are never sent (`test_worker_agent_runner_dispatch.py` checks the serialised event for every ambient key, and runs the runner in a separate process to check that nothing of the worker's is in that process's environment, command line or, where the kernel permits, memory).
+- The runner builds the child's environment with `credential_guard.build_agent_credential_env` from its own environment with its role credentials removed, so the child holds the scoped credentials only. A request that sets an ambient credential key in the overrides is refused.
+- The runner keeps the per-invocation private directory, the stray-process sweep and the process-group kill that the worker used to keep (CIT-453), because the runner's execution environment is warm and shared between tenants in the same way.
+- The answer is the same envelope as before (exit status, output, queued governance findings). The worker writes the findings to its own outbox file and drains them with its own role.
+
+What the change does not do: the runner's function has the default Lambda network (open egress, RR-17), a run now costs two function invocations and two cold starts, the invoke payload and the response are limited to about 5.5 MB (a larger request or answer fails the run with `AgentRunnerPayloadTooLarge` or an error from the runner), and the runner has no reserved concurrency (the cap is an owner decision).
 
 ## Network access of agent code
 
-The subprocess isolates credentials and the process, not the network. The agent child runs in the execution environment of the worker function, so it has the function's network. The worker function (`citadel-worker-wrapper-<env>`) is not attached to a VPC (`backend/test/arbiter-stack-worker-network.test.ts` pins this), which means the default Lambda network with outbound internet access, and no code in the worker restricts it. The code validator refuses `socket`, `urllib.request`, `urllib3`, `httpx`, `smtplib` and `imaplib`, but it allows `requests` and `boto3`, so agent code can reach any host: with `requests`, or with a `boto3` client given another `endpoint_url`. The scoped credentials limit what the child can do in AWS; they do not limit where it can send data.
+The subprocess isolates credentials and the process, not the network. The agent child runs in the execution environment of the agent runner function, so it has that function's network. The runner function (`citadel-agent-runner-<env>`) is not attached to a VPC (`backend/test/arbiter-stack-agent-runner.test.ts` pins this; `backend/test/arbiter-stack-worker-network.test.ts` pins the same for the worker), which means the default Lambda network with outbound internet access, and no code in the runner restricts it. The code validator refuses `socket`, `urllib.request`, `urllib3`, `httpx`, `smtplib` and `imaplib`, but it allows `requests` and `boto3`, so agent code can reach any host: with `requests`, or with a `boto3` client given another `endpoint_url`. The scoped credentials limit what the child can do in AWS; they do not limit where it can send data.
 
-This is recorded as RR-17 in [RISK_REGISTER.md](RISK_REGISTER.md). To read the live network path of a deployed worker (read-only: `lambda get-function-configuration` and `ec2 describe-*` calls), run `node scripts/report-worker-egress.mjs --function citadel-worker-wrapper-<env>` with credentials that may make those calls. It reports `open`, `closed` or `unknown` from the function's subnets, route tables and security groups (egress to a restricted public range, a prefix list or another group, or a route that is not the default route, gives `unknown`, to be checked by hand); it counts TCP egress on any port (agent code can use any port), reads `$LATEST` only, and does not look at UDP or ICMP egress, network ACLs, a network firewall, a DNS firewall, an egress proxy or the VPC settings of a published version or alias. A `::/0` route through an internet gateway counts only when the function has `Ipv6AllowedForDualStack` set; a `0.0.0.0/0` route through one never does, because a Lambda interface has no public IPv4 address.
+This is recorded as RR-17 in [RISK_REGISTER.md](RISK_REGISTER.md). To read the live network path of a deployed runner (read-only: `lambda get-function-configuration` and `ec2 describe-*` calls), run `node scripts/report-worker-egress.mjs --function citadel-agent-runner-<env>` with credentials that may make those calls. It reports `open`, `closed` or `unknown` from the function's subnets, route tables and security groups (egress to a restricted public range, a prefix list or another group, or a route that is not the default route, gives `unknown`, to be checked by hand); it counts TCP egress on any port (agent code can use any port), reads `$LATEST` only, and does not look at UDP or ICMP egress, network ACLs, a network firewall, a DNS firewall, an egress proxy or the VPC settings of a published version or alias. A `::/0` route through an internet gateway counts only when the function has `Ipv6AllowedForDualStack` set; a `0.0.0.0/0` route through one never does, because a Lambda interface has no public IPv4 address.
 
 ## How It Works
 
@@ -99,28 +123,37 @@ The TypeScript credential vender Lambda (`backend/src/lambda/agent-credential-ve
 4. Calls `PolicyManager.assumeScopedRole(agentId, accountId, 'agent')` to get temporary STS credentials for that role
 5. Returns the credentials to the worker wrapper
 
-### 4. Agent code runs in an isolated subprocess
+### 4. Agent code runs in the agent runner function
 
-The worker wrapper spawns `agent_runner.py` as a subprocess:
+The worker wrapper sends the run to the agent runner function and waits for the answer (`index.run_agent_in_subprocess`, which keeps its name and its return value):
 
 ```python
-result = subprocess.run(
-    [sys.executable, AGENT_RUNNER_PATH],
-    input=runner_input,       # agent module path + request as JSON via stdin
-    capture_output=True,
-    text=True,
-    timeout=840,              # 14 minutes (Lambda timeout is 15)
-    env=child_env,            # scoped credentials ONLY in child env
-)
+payload = _build_agent_runner_payload(request, scoped_credentials, extra_env, credential_mode)
+result = _invoke_agent_runner(payload)   # synchronous Lambda invoke, never retried
 ```
 
-The child environment is a copy of the parent's env with AWS credential keys overwritten (if scoped credentials exist) or removed (if not). The parent's `os.environ` is never modified.
+The runner (`agent_runner_host.lambda_handler`) writes the agent module and the governance snapshot into a private directory, builds the child environment (scoped credentials only) and starts the child:
+
+```python
+subprocess.Popen(
+    [sys.executable, AGENT_RUNNER_PATH],
+    stdin=PIPE, stdout=PIPE, stderr=PIPE, text=True,
+    env=child_env,              # scoped credentials ONLY in child env
+    cwd=private_dir,
+    start_new_session=True,     # the process group is killed afterwards
+)
+# timeout=840: 14 minutes; the function limit is 15
+```
+
+The child environment starts from the runner's own environment with its role credentials removed, adds the worker's configuration where the runner sets no value of its own, then has every ambient AWS credential key scrubbed and exactly the scoped credentials (or none) injected. The worker's `os.environ` is never modified and never sent with its credentials.
 
 The `agent_runner.py` script:
 1. Reads the module path and request from stdin
 2. Loads and executes the agent module
 3. Writes the response as JSON to stdout
 4. Exits — the OS destroys the child's environment
+
+The worker invoke is not retried (a retry would run the agent twice). A timeout in the runner kills the child's process group and comes back as `subprocess.TimeoutExpired`; a failed invoke, a function error or a malformed response fails the run with `AgentRunnerUnavailable`, `AgentRunnerError` or `AgentRunnerBadResponse`, and a worker without `AGENT_RUNNER_FUNCTION` refuses the run (`AgentRunnerNotConfigured`) instead of running agent code itself.
 
 ### 5. Backward compatibility
 
@@ -274,7 +307,7 @@ The Step Runner and its rules, the worker, the watchdog, the fan-out rule, and `
 
 ### Governance of workflow-dispatched agents
 
-Workflow node dispatch reuses the subprocess isolation described above. The worker's `_process_workflow_node` builds the child environment via `worker_governance.build_subprocess_env`, which installs three governance variables:
+Workflow node dispatch reuses the agent runner isolation described above. The worker's `_process_workflow_node` builds the child environment via `worker_governance.build_subprocess_env`, which installs three governance variables:
 
 | Variable | Value | Effect |
 |----------|-------|--------|
@@ -388,9 +421,10 @@ The helper imports only modules the validator allows in agent code, because agen
 | `backend/src/lambda/agent-credential-vender.ts` | Credential vender Lambda handler |
 | `backend/src/utils/policy-manager.ts` | PolicyManager (IAM role lifecycle) |
 | `backend/src/utils/policy-helpers.ts` | `computeAgentPolicies()` |
-| `arbiter/workerWrapper/index.py` | Python worker wrapper (spawns subprocess) |
-| `arbiter/workerWrapper/agent_runner.py` | Subprocess runner (executes agent code) |
-| `backend/lib/arbiter-stack.ts` | CDK infrastructure for both Lambdas |
+| `arbiter/workerWrapper/index.py` | Python worker wrapper (invokes the agent runner function) |
+| `arbiter/workerWrapper/agent_runner_host.py` | Handler of the agent runner function (builds the child environment, spawns the child) |
+| `arbiter/workerWrapper/agent_runner.py` | Child script (executes agent code) |
+| `backend/lib/arbiter-stack.ts` | CDK infrastructure for both Lambdas and the agent runner function |
 | `backend/src/lambda/__tests__/agent-credential-vender.test.ts` | Unit tests |
 | `arbiter/stepRunner/executor.py` | Step Runner orchestration (dispatch, completion, cancellation) |
 | `arbiter/stepRunner/timeout_watchdog.py` | Scheduled execution-timeout sweep |
