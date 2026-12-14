@@ -46,7 +46,7 @@
   },
   "dependencies": {
     "@aws-cdk/aws-lambda-python-alpha": "^2.273.0-alpha.0",
-    "@aws-crypto/sha256-js": "^5.2.0",
+    "@aws-crypto/sha256-js": "^6.0.0",
     "@aws-sdk/client-agent-registry": "^3.1189.0",
     "@aws-sdk/client-agent-registry-control": "^3.1189.0",
     "@aws-sdk/client-apigatewayv2": "^3.1189.0",
