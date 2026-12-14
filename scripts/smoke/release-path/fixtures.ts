@@ -45,6 +45,12 @@
  *     EvalRunsTable, which is not the release-store or
  *     environment-release-pointer-store choke point — cutAgentRelease
  *     only ever GetItems that table.
+ *     The row also carries `scoreAggregates` (SEEDED_SCORE_AGGREGATES): the
+ *     release quality gate reads a candidate run's scores, and a bare
+ *     COMPLETED run has none, so with the first-release policy in place
+ *     (CIT-777) the gate would still refuse with THRESHOLD_FAILED. The scores
+ *     are synthetic: this fixture proves the cut, the promotion and the
+ *     dispatch read, not the scoring pipeline.
  *
  * IDEMPOTENCY / BOUNDED-ROW GUARANTEE (constraint: "re-running must
  * converge, not accumulate"):
@@ -89,6 +95,8 @@
 import { randomUUID } from "crypto";
 import { appsyncRequest } from "./appsync-client";
 import { REQUIRED_ENV, readRequiredEnv, cognitoAuth } from "./env";
+import { assertFirstReleasePolicy } from "./promotion-policy-preflight";
+import { assertFixtureOrganisationExists } from "./organisation-preflight";
 import { putEvalRunIfAbsent } from "./eval-runs-ddb";
 
 // ---------------------------------------------------------------------------
@@ -116,7 +124,12 @@ export const SENTINEL_SEMVER = "0.0.1-smoke";
 /** Fixed idempotencyKey feeding deriveEvalRunId's hash — see module doc:
  * this is what lets the seeded EvalRun's id stay stable across reruns. */
 export const SENTINEL_EVAL_IDEMPOTENCY_KEY =
-  "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY";
+  "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY-SCORED";
+// The earlier key was "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY". The run it
+// derived was seeded without scores, and a create-if-absent seed never updates
+// an existing row, so a deployment that already holds that row would keep an
+// unscored run for ever. A new key derives a new run id, which is seeded with
+// the scores (CIT-777). The old row stays where it is and is never read.
 
 /** Mirrors eval-run-resolver.ts's EVAL_RUN_NAMESPACE constant exactly —
  * deriveEvalRunId must be reproduced bit-for-bit here so the seeded run's
@@ -328,6 +341,27 @@ export interface ArrangeResult {
 // so it does not touch — let alone weaken — either write boundary.
 // ---------------------------------------------------------------------------
 
+/**
+ * The score aggregates the seeded run carries, in the shape the eval-run
+ * aggregator stores (a JSON array of DimensionAggregate, EvalRun.scoreAggregates).
+ * The release gate's absolute floors, at their defaults
+ * (backend/src/lambda/utils/release-gate.ts DEFAULT_PROMOTION_POLICY), are
+ * taskSuccessMin 0.9 over at least minSampleCount 5 scored cases, so five
+ * passed cases clear them. The other dimensions are left out: the gate checks
+ * policy_compliance, latency and cost only when the run has them.
+ */
+export const SEEDED_SCORE_AGGREGATES = JSON.stringify([
+  {
+    dimension: "task_success",
+    scoredCount: 5,
+    notApplicableCount: 0,
+    unknownCount: 0,
+    pendingCount: 0,
+    passedCount: 5,
+    passRate: 1,
+  },
+]);
+
 async function seedCompletedEvalRunIfAbsent(
   evalRunId: string,
   orgId: string,
@@ -352,6 +386,7 @@ async function seedCompletedEvalRunIfAbsent(
     startedAt: now,
     startedBy: "smoke-release-fixture",
     completedAt: now,
+    scoreAggregates: SEEDED_SCORE_AGGREGATES,
     idempotencyKey: SENTINEL_EVAL_IDEMPOTENCY_KEY,
   };
 
@@ -382,6 +417,12 @@ async function seedCompletedEvalRunIfAbsent(
 export async function arrange(): Promise<ArrangeResult> {
   const token = await cognitoAuth();
   const callerOrgId = SENTINEL_ORG;
+
+  // ---- Organisation: READ ONLY (CIT-805). A platform admin created it once
+  // with createOrganization (RUNBOOK.md, step 1b). Checked before any AppSync
+  // call and before the first write: a fixture organisation that the product
+  // does not know stops the run with nothing written. ----
+  await assertFixtureOrganisationExists(callerOrgId);
 
   // ---- Project: READ ONLY (CIT-728). An operator created it once, in the
   // fixture organisation (RUNBOOK.md, step 1d). listProjects is scoped to
@@ -442,6 +483,18 @@ export async function arrange(): Promise<ArrangeResult> {
   }
   const registryRecordId = agentRecord.agentId;
   const agentTargetId = registryRecordId;
+
+  // ---- Promotion policy: READ ONLY (CIT-777). The fixture agent has no
+  // baseline in DEV, so the quality gate refuses its first promotion unless
+  // the fixture organisation's policy lets a first release pass on the
+  // absolute floors. An operator sets that once (RUNBOOK.md, step 1e). Checked
+  // here, before the first write, so a missing policy stops the run with
+  // nothing written. ----
+  await assertFirstReleasePolicy(
+    callerOrgId,
+    agentTargetId,
+    SENTINEL_ENVIRONMENT,
+  );
 
   // ---- APPROVED ExecutionSpecification ----
   const existingSpecs = await appsyncRequest<{

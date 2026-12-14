@@ -101,7 +101,8 @@ lower environment fails with `PromotionLadderError` — that scenario is a
 
 ## 5. Promotion policy — per-org / per-agent / per-env thresholds (G2)
 
-Admins author a `PromotionPolicyConfig` (`setPromotionPolicy`, admin-only)
+Admins author a `PromotionPolicyConfig` (`setPromotionPolicy`, `admin` or
+`org-admin` of the caller's own organisation)
 that sets the quality **floor** every promotion is gated against.
 Resolution precedence (low → high, field-by-field merge):
 
@@ -326,6 +327,16 @@ compare against. Under the default policy, `NO_BASELINE` is a fail state
 (`allowNoBaselineOnAbsoluteFloors = false`). To bootstrap, either set
 `allowNoBaselineOnAbsoluteFloors = true` (pass on absolute floors alone)
 or perform the first move in **shadow** mode.
+
+`allowNoBaselineOnAbsoluteFloors` is a field of the organisation's promotion
+policy (section 5). It is written by `setPromotionPolicy`, which needs `admin`
+or `org-admin` and accepts only the caller's own organisation. To loosen it for
+DEV alone, set it in `perEnvironmentPolicyOverrides.DEV`: DEV has no
+predecessor, so the prod-no-looser-than-staging rule is not touched. The
+absolute floors still apply, so the first release's eval run must meet them.
+The release-path smoke harness reads this field before it writes anything and
+leaves the one-time call to an operator:
+`scripts/smoke/release-path/RUNBOOK.md`, step 1e.
 
 ## 13. Rollback (distinct operation — not built here)
 

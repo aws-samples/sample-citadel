@@ -23,16 +23,20 @@ here — it will not attempt to provision anything on your behalf.
 
 ### 1. Create the dedicated fixture Cognito user (once per dev pool)
 
-This step has four parts: create the user and set its password (1a), give it
+This step has five parts: create the user and set its password (1a), give it
 an organisation and the `architect` group through an admin step (1b), check the
-result (1c), and create the two rows the harness only reads, its project and
-its agent's registry record, and get the record approved (1d). Parts 1b and 1d
-are required. Without an organisation the harness stops at its first AppSync
-call with `Organisation could not be determined for this account` (2026-12-09
-run). Without the project or an `APPROVED` record it stops in `arrange()`
-before it writes anything, naming what is missing (see 1d). The 2026-12-09 run
-stopped at `createProject` (`project:create permission required`); the cut
-would have stopped next at the unapproved record.
+result (1c), create the two rows the harness only reads, its project and its
+agent's registry record, and get the record approved (1d), and set the fixture
+organisation's promotion policy once (1e). Parts 1b, 1d and 1e are required.
+Without an organisation the harness stops at its first AppSync call with
+`Organisation could not be determined for this account` (2026-12-09 run).
+Without the organisation's name reservation (1b), the project, an `APPROVED`
+record or the policy it stops in `arrange()` before it writes anything, naming
+what is missing (see 1b, 1d and 1e). The
+2026-12-09 run stopped at `createProject` (`project:create permission
+required`); the cut would have stopped next at the unapproved record. The
+2026-12-11 run stopped at `promoteEnvironmentReleasePointer` with
+`NO_BASELINE` and `NO_BASELINE_BOOTSTRAP_DISABLED` (see 1e).
 
 Use an account that already has Cognito admin access to your dev user
 pool. The commands below read `USER_POOL_ID` and `USER_POOL_CLIENT_ID`, which
@@ -164,6 +168,17 @@ anything. If it answers that the organisation does not exist, a platform admin
 creates it once with `createOrganization(input: { name:
 "SMOKE-RELEASE-FIXTURE-ORG" })` (the console's Team > Organisations dialog
 calls it). A deleted organisation's name can never be reused.
+
+The harness checks this before its first AppSync call (CIT-805). It reads the
+name reservation `NAME#SMOKE-RELEASE-FIXTURE-ORG` from `ORGANIZATIONS_TABLE`
+with your AWS credentials (one consistent `GetItem`; step 2 and 3) and stops with
+`Prerequisite missing` and nothing written, naming `createOrganization`, when
+there is none. A tombstoned name is refused too (the organisation was deleted,
+and its name cannot be reused, so the fixture would need another name). It never
+creates an organisation and never reads a membership. A failed read (for example
+`AccessDeniedException`) also stops the run before any write, and the message
+names the error class and the table variable, not the SDK's text, which can hold
+your ARN.
 
 The harness signs in fresh on every run, so no further sign-in step is needed
 after this call.
@@ -317,8 +332,146 @@ Check it read-only: `listAgentConfigs` answers `registryStatus: "APPROVED"` for
 the record, which is exactly what `arrange()` tests.
 
 The one-time cost, then, is: the 1b admin call, the project mutation with its
-temporary group, the record mutation, and one admin approval. After that every
-run needs only the `architect` group.
+temporary group, the record mutation, one admin approval, and the 1e policy
+call. After that every run needs only the `architect` group.
+
+#### 1e. Set the fixture organisation's promotion policy once (admin or org-admin step, once per environment)
+
+**Why.** The fixture agent has no current pointer in DEV, so its first
+promotion has no baseline. Under the default policy the release quality gate
+refuses that with `NO_BASELINE` and `NO_BASELINE_BOOTSTRAP_DISABLED`
+(`allowNoBaselineOnAbsoluteFloors` is `false` by default,
+`backend/src/lambda/utils/release-gate.ts`; the 2026-12-11 run stopped there).
+The documented first-release path is to set that field to `true`
+([`docs/RELEASE_RUNBOOK.md`](../../../docs/RELEASE_RUNBOOK.md), section 12). It
+is a field of the organisation's `PromotionPolicyConfig` row, written by
+`setPromotionPolicy`, and that mutation needs `admin` or `org-admin`. The fixture
+user is an `architect` and keeps that role, so the harness does not write the
+policy. It only reads it: after the registry-record checks and before its first
+write, `arrange()` reads the one row of `SMOKE-RELEASE-FIXTURE-ORG` from
+`PROMOTION_POLICY_CONFIG_TABLE` with your AWS credentials (a `GetItem`; step 3)
+and stops with `Prerequisite missing ... step 1e` and nothing written unless
+`allowNoBaselineOnAbsoluteFloors` resolves to `true` for `DEV`. The harness
+reads the field the way the gate does: the organisation-wide `policy`, then
+`perAgentPolicyOverrides[<agentTargetId>]`, then
+`perEnvironmentPolicyOverrides.DEV`, the last one that sets it winning. It also
+refuses a row the gate cannot read, as the gate does: when ANY policy field of
+the organisation-wide `policy`, of any `perAgentPolicyOverrides` entry or of any
+`perEnvironmentPolicyOverrides` entry has the wrong type (a number field holding
+a string, `requiredGateClasses` holding anything but strings, a boolean holding
+anything but `true` or `false`), the gate refuses every promotion of the
+organisation, so the harness stops with `unreadable` and nothing written. A
+number that is merely out of range stays readable, because the gate drops such a
+field and keeps the row.
+
+**The call.** The row is keyed by the organisation, `setPromotionPolicy` replaces
+the whole row, and a row can only be written for the caller's own organisation.
+First read it (same caller, same organisation), which should answer `null`:
+
+```graphql
+query {
+  getPromotionPolicy(orgId: "SMOKE-RELEASE-FIXTURE-ORG") {
+    orgId
+    policy
+    perAgentPolicyOverrides
+    perEnvironmentPolicyOverrides
+  }
+}
+```
+
+If a row exists, carry its other fields into the call below. Then write the
+override for `DEV` only:
+
+```graphql
+mutation {
+  setPromotionPolicy(
+    orgId: "SMOKE-RELEASE-FIXTURE-ORG"
+    input: {
+      perEnvironmentPolicyOverrides: "{\"DEV\":{\"allowNoBaselineOnAbsoluteFloors\":true}}"
+    }
+  ) {
+    orgId
+    perEnvironmentPolicyOverrides
+    updatedBy
+  }
+}
+```
+
+`perEnvironmentPolicyOverrides` is an `AWSJSON` field: the argument is the JSON
+text `{"DEV":{"allowNoBaselineOnAbsoluteFloors":true}}` as a GraphQL string. Only
+the fixture organisation's row is written, and only its DEV layer: STAGING and
+PROD keep the default, and the write-time ladder check passes (prod may be no
+looser than staging, and DEV has no predecessor). Other organisations are not
+touched. To undo it, call the mutation again carrying the row's other fields
+(`policy`, `perAgentPolicyOverrides`) and `"{}"` for
+`perEnvironmentPolicyOverrides`: the mutation replaces the whole row.
+
+**Who may call it.** A user in the Cognito group `admin` or `org-admin` whose
+token carries `custom:organization` = `SMOKE-RELEASE-FIXTURE-ORG`, which comes
+from a `UserOrgMembership` row. The resolver compares `orgId` with the token's
+organisation before anything else and has no platform-admin exemption, so these
+callers are refused: the fixture user (`UnauthorizedError: admin role required to
+modify promotion policy configuration`), and an `admin` or `org-admin` whose
+membership is another organisation (`AccessDeniedError: orgId does not match
+your organization`). A user holds one group, so the fixture user cannot take
+`org-admin` and stay an `architect`. Use another user that you own, not the
+fixture user, and have a platform admin give it the group and the membership
+with the call from 1b and the role `org-admin`:
+
+```graphql
+mutation {
+  assignUserRole(
+    input: {
+      userId: "<the operator's own e-mail address>"
+      role: "org-admin"
+      organization: "SMOKE-RELEASE-FIXTURE-ORG"
+    }
+  ) {
+    success
+    message
+  }
+}
+```
+
+That user signs in afresh (the claims are read from the token) and sends the
+two operations above. The test
+`backend/test/release-smoke-harness-record-id.test.ts` sends this exact
+mutation input to the real `setPromotionPolicy` handler, as each of these callers.
+
+**What the run needs besides the policy, and what the harness now does.**
+
+- The gate also checks the absolute floors. The harness's seeded `EvalRun`
+  carries `scoreAggregates` (five passed `task_success` cases, synthetic: the
+  fixture proves the cut, the promotion and the dispatch read, not the scoring
+  pipeline), which clears the default floors (`taskSuccessMin` 0.9,
+  `minSampleCount` 5). A policy that raises a floor above that (for example
+  `minSampleCount: 10`) makes the gate refuse the run again with
+  `THRESHOLD_FAILED`; the harness does not check the floors. The run id is
+  derived with the key `...-IDEMPOTENCY-KEY-SCORED`: the run an earlier harness
+  seeded without scores sits under another id, is never read and is not
+  updated.
+- Under `strict` governance mode (the environment's
+  `/citadel/governance/enforce/dev`) a promotion also needs
+  `approval: { approved: true }`. The harness sends it, with a justification
+  that names the smoke harness, on its one promotion, for its own fixture
+  agent into DEV only. The quality gate runs first and is not changed; in
+  shadow and permissive mode the approval is only recorded.
+
+**A run promotes once (decision D5 B, 2026-12-14).** The harness promotes only
+when the fixture agent has no DEV pointer. The first run moves the pointer to
+version 1. A later run finds the pointer, checks that it belongs to the fixture
+organisation and agent and names the release the run cut, prints `did not
+promote` and moves nothing; a pointer that names another release stops the run
+with a message that says so. The harness never sends a second promotion,
+because a second promotion has a baseline. The gate then compares the
+candidate's run with the baseline release's run case by case, and the seeded run
+has no case results, so the real gate refuses with `NOTHING_TO_COMPARE`: no case
+is present in both runs (`hasGenuineEvidence` in `eval-comparison.ts`). The
+comparison's minimum sample of 10 (`DEFAULT_COMPARISON_THRESHOLDS`) is a
+separate, per-dimension rule and is not the cause. A test in
+`backend/test/release-smoke-harness-record-id.test.ts` pins that refusal with
+the real gate. What the smoke no longer proves is listed in README.md, "What a
+run proves", and in "What this does NOT cover" below.
 
 ### 2. Discover the remaining configuration values
 
@@ -331,7 +484,7 @@ aws cloudformation describe-stacks --stack-name citadel-backend-dev \
 # -> GraphQLApiUrl, UserPoolId, UserPoolClientId
 ```
 
-The three tables are all in `citadel-backend-dev`, and their names are fixed
+The five tables are all in `citadel-backend-dev`, and their names are fixed
 (`tableName` in `backend/lib/backend-stack.ts`), with no generated hash suffix:
 
 | Variable                             | Table name                                   |
@@ -339,6 +492,8 @@ The three tables are all in `citadel-backend-dev`, and their names are fixed
 | `EVAL_RUNS_TABLE`                    | `citadel-eval-runs-<env>`                    |
 | `ENVIRONMENT_RELEASE_POINTERS_TABLE` | `citadel-environment-release-pointers-<env>` |
 | `AGENT_RELEASES_TABLE`               | `citadel-agent-releases-<env>`               |
+| `PROMOTION_POLICY_CONFIG_TABLE`      | `citadel-promotion-policy-config-<env>`      |
+| `ORGANIZATIONS_TABLE`                | `citadel-organisations-<env>`                |
 
 Do not look the names up with `describe-stack-resources`: in the 2026-12-08 dev
 run it did not return the EvalRuns or pointers table as an
@@ -348,8 +503,11 @@ run it did not return the EvalRuns or pointers table as an
 `citadel-governance-dev` holds only `citadel-environment-release-pointer-history-<env>`,
 which this harness does not use. The environment release pointers table is not
 in the governance stack. `assert_dispatch_resolves.py` needs the pointers and
-agent releases table names, and `run-smoke.ts` needs the eval runs and pointers
-table names.
+agent releases table names, and `run-smoke.ts` needs the eval runs, pointers and
+promotion policy table names. The harness only reads the promotion policy table
+(`GetItem`, the preflight of step 1e) and the organisations table (`GetItem`,
+the preflight of step 1b), so the profile in `AWS_PROFILE` needs
+`dynamodb:GetItem` on both besides what it already needs for the eval runs table.
 
 The governance-transcripts S3 bucket name (needed for `narrativeS3Uri`,
 see `NARRATIVE_URI_ALLOWLIST` in `backend/src/utils/auth-event.ts`'s
@@ -370,6 +528,8 @@ export SMOKE_FIXTURE_PASSWORD='<the password you set above, or the one you reset
 export EVAL_RUNS_TABLE='citadel-eval-runs-dev'
 export ENVIRONMENT_RELEASE_POINTERS_TABLE='citadel-environment-release-pointers-dev'
 export AGENT_RELEASES_TABLE='citadel-agent-releases-dev'
+export PROMOTION_POLICY_CONFIG_TABLE='citadel-promotion-policy-config-dev'
+export ORGANIZATIONS_TABLE='citadel-organisations-dev'
 export SMOKE_GOVERNANCE_TRANSCRIPTS_BUCKET_NAME='citadel-governance-transcripts-dev-123456789012-us-west-2'
 ```
 
@@ -390,9 +550,9 @@ npm install       # first time only — installs this directory's own,
                    # "Dependency pinning note")
 npm run typecheck # tsc --noEmit, zero-execution sanity check
 
-# Arrange + cut + promote (reads the project and the agent record from 1d,
-# writes the other fixture rows + one release + one pointer move to your DEV
-# deployment):
+# Arrange + cut + promote (reads the organisation from 1b, the project and the
+# agent record from 1d and the promotion policy from 1e, writes the other fixture rows + one release +
+# one pointer move to your DEV deployment, on the first run only):
 npm run smoke     # tsc into dist/, then node dist/run-smoke.js
 # prints: [run-smoke] DONE. releaseId=<sha256 hex> agentTargetId=<recordId> ...
 # agentTargetId is the fixture agent's registry-assigned recordId (the
@@ -410,17 +570,29 @@ npm run smoke     # tsc into dist/, then node dist/run-smoke.js
 
 Re-running `run-smoke.ts` is safe and expected — see README.md's
 "Why exactly one AgentRelease row can ever exist" section. It always
-converges to the same single release row; the pointer row's `version`
-increments by 1 on each rerun, which the script itself asserts.
+converges to the same single release row. The pointer row is written once:
+the first run moves it to version 1, and a later run prints `did not promote`
+and leaves it alone (step 1e).
 
 ## What this does NOT cover (by design)
 
+- It never creates the organisation (setup step 1b): it only reads its name
+  reservation, and stops before its first AppSync call when there is none.
+- It never writes the promotion policy (setup step 1e): it only reads it, and
+  stops before any write when the policy would make the gate refuse the first
+  release.
 - It never creates its project or its agent record, and never approves the
   record (setup step 1d). So it does not smoke `createProject` or
   `createAgentConfig`: the spec, eval, cut and promotion paths and the dispatch
   read run through the real resolvers, and those two are not exercised.
 - It never runs the real eval-runner/judge pipeline — the `COMPLETED`
   `EvalRun` is seeded directly (see `fixtures.ts`'s module doc for why).
+- It sends `approval: { approved: true }` for its own fixture promotion into
+  DEV, because strict mode asks for it. It decides no other approval.
+- It promotes once and never moves a pointer that exists, so it does not
+  exercise a promotion with a baseline (the gate's comparison path), nor repeat
+  convergence (a second promotion raising the version of one pointer row). The
+  baseline path is covered by the gate's unit tests, not by the smoke.
 - It never flips governance enforcement to `strict`, and never asserts
   anything about dispatch actually being _blocked_ — only that resolution
   is observable in shadow/permissive mode.
