@@ -35,7 +35,7 @@ export const ALLOWED_METHODS: readonly string[] = [
   "DELETE",
 ];
 
-const ENDPOINT_NAME_RE = /^[a-z][a-z0-9_-]{0,47}$/;
+export const ENDPOINT_NAME_RE = /^[a-z][a-z0-9_-]{0,47}$/;
 const DEFAULT_AUTH_HEADER = "Authorization";
 const MAX_PATH_LENGTH = 1024;
 const MAX_QUERY_PARAMS = 32;
@@ -100,7 +100,7 @@ export function secretNamePrefix(orgId: string): string {
  * segment in the middle, no `.` or `..` even when percent-encoded, no encoded
  * separator or control character, no bad escape.
  */
-function hasOnlyPlainSegments(path: string): boolean {
+export function hasOnlyPlainSegments(path: string): boolean {
   if (!PATH_CHARS_RE.test(path) || !path.startsWith("/")) return false;
   const segments = path.slice(1).split("/");
   for (let i = 0; i < segments.length; i++) {
@@ -122,7 +122,16 @@ function hasOnlyPlainSegments(path: string): boolean {
   return true;
 }
 
-function secretRefOf(raw: unknown, orgId: string): string {
+/**
+ * A secret ARN of this account and region whose name is under `prefix` (the
+ * organisation's own path of one broker) and under no other. Throws the
+ * `endpoint_invalid` refusal.
+ */
+export function secretRefUnder(
+  raw: unknown,
+  orgId: string,
+  prefix: string,
+): string {
   if (typeof raw !== "string") throw invalidEndpoint();
   const region = process.env.AWS_REGION;
   const account = process.env.ACCOUNT_ID;
@@ -135,7 +144,6 @@ function secretRefOf(raw: unknown, orgId: string): string {
     throw invalidEndpoint();
   }
   const name = m[3];
-  const prefix = secretNamePrefix(orgId);
   if (
     !name.startsWith(prefix) ||
     name.length === prefix.length ||
@@ -145,6 +153,44 @@ function secretRefOf(raw: unknown, orgId: string): string {
     throw invalidEndpoint();
   }
   return raw;
+}
+
+/**
+ * The validated host and base path of a registered `baseUrl`: https, a DNS
+ * name, no port, no query, and plain path segments. Throws `endpoint_invalid`.
+ */
+export function parseBaseUrl(raw: unknown): { host: string; basePath: string } {
+  if (typeof raw !== "string") throw invalidEndpoint();
+  const m = BASE_URL_RE.exec(raw);
+  if (!m) throw invalidEndpoint();
+  const host = m[1].toLowerCase();
+  if (!HOST_RE.test(host) || host.length > 253) throw invalidEndpoint();
+  const rawPath = m[2] ?? "";
+  const basePath = rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
+  if (basePath !== "" && !hasOnlyPlainSegments(basePath)) {
+    throw invalidEndpoint();
+  }
+  return { host, basePath };
+}
+
+/**
+ * The header that carries the credential. `extraForbidden` are lower-case
+ * names a broker reserves for itself. Throws `endpoint_invalid`.
+ */
+export function parseAuthHeader(
+  raw: unknown,
+  extraForbidden: ReadonlySet<string> = new Set(),
+): string {
+  const authHeader = raw === undefined ? DEFAULT_AUTH_HEADER : raw;
+  if (
+    typeof authHeader !== "string" ||
+    !AUTH_HEADER_RE.test(authHeader) ||
+    FORBIDDEN_AUTH_HEADERS.has(authHeader.toLowerCase()) ||
+    extraForbidden.has(authHeader.toLowerCase())
+  ) {
+    throw invalidEndpoint();
+  }
+  return authHeader;
 }
 
 /**
@@ -175,16 +221,7 @@ export function resolveEndpoint(
   }
   const reg = raw as Record<string, unknown>;
 
-  if (typeof reg.baseUrl !== "string") throw invalidEndpoint();
-  const m = BASE_URL_RE.exec(reg.baseUrl);
-  if (!m) throw invalidEndpoint();
-  const host = m[1].toLowerCase();
-  if (!HOST_RE.test(host) || host.length > 253) throw invalidEndpoint();
-  const rawPath = m[2] ?? "";
-  const basePath = rawPath.endsWith("/") ? rawPath.slice(0, -1) : rawPath;
-  if (basePath !== "" && !hasOnlyPlainSegments(basePath)) {
-    throw invalidEndpoint();
-  }
+  const { host, basePath } = parseBaseUrl(reg.baseUrl);
 
   const methods = reg.methods;
   if (
@@ -196,18 +233,12 @@ export function resolveEndpoint(
     throw invalidEndpoint();
   }
 
-  const authHeader =
-    reg.authHeader === undefined ? DEFAULT_AUTH_HEADER : reg.authHeader;
-  if (
-    typeof authHeader !== "string" ||
-    !AUTH_HEADER_RE.test(authHeader) ||
-    FORBIDDEN_AUTH_HEADERS.has(authHeader.toLowerCase())
-  ) {
-    throw invalidEndpoint();
-  }
+  const authHeader = parseAuthHeader(reg.authHeader);
 
   const secretRef =
-    reg.secretArn === undefined ? undefined : secretRefOf(reg.secretArn, orgId);
+    reg.secretArn === undefined
+      ? undefined
+      : secretRefUnder(reg.secretArn, orgId, secretNamePrefix(orgId));
 
   return Object.freeze({
     host,

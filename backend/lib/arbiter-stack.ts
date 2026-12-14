@@ -31,6 +31,7 @@ import { resolveLedgerExportConfig } from "./ledger-export-config";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { CapabilityBroker, CapabilityCountersTable } from "./capability-broker";
 import { HTTP_CAPABILITY } from "../src/capabilities/http/constants";
+import { MCP_CAPABILITY } from "../src/capabilities/mcp/constants";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
@@ -5389,6 +5390,37 @@ export class ArbiterStack extends cdk.Stack {
       value: capHttpBroker.functionUrl.url,
       description:
         "Function URL of the cap-http broker (AWS_IAM; reach it by assuming the citadel-int-<id> role of an AWS_LAMBDA integration that names this function).",
+    });
+
+    // CIT-788: the MCP broker citadel-cap-mcp-<env>. An agent reaches a
+    // customer-run MCP server (an IMAP mail server, say) through it: the agent
+    // names a registered endpoint and one of its listed tools, and the broker
+    // holds the credential. Its one extra grant is the same shape as cap-http's,
+    // on a path of its own, so neither broker can read the other's secrets.
+    const capMcpBroker = new CapabilityBroker(this, "CapMcpBroker", {
+      environment: props.environment,
+      capability: MCP_CAPABILITY,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      handler: "cap-mcp-broker.handler",
+      countersTable: capabilityCounters.table,
+      integrationsTableName: `citadel-integrations-${props.environment}`,
+      governanceLedgerTableName: `citadel-governance-ledger-${props.environment}`,
+    });
+    // The handler pins a registered secret to this account and region.
+    capMcpBroker.function.addEnvironment("ACCOUNT_ID", this.account);
+    capMcpBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [
+          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*/cap-mcp/*`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "CapMcpBrokerUrl", {
+      value: capMcpBroker.functionUrl.url,
+      description:
+        "Function URL of the cap-mcp broker (AWS_IAM; reach it by assuming the citadel-int-<id> role of an AWS_LAMBDA integration that names this function).",
     });
 
     // ============================================================
