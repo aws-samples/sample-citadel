@@ -79,6 +79,7 @@
     "@aws-sdk/client-s3tables": "^3.1189.0",
     "@aws-sdk/client-sagemaker": "^3.1189.0",
     "@aws-sdk/client-secrets-manager": "^3.1189.0",
+    "@aws-sdk/client-sesv2": "^3.1189.0",
     "@aws-sdk/client-sns": "^3.1189.0",
     "@aws-sdk/client-sqs": "^3.1189.0",
     "@aws-sdk/client-ssm": "^3.1189.0",

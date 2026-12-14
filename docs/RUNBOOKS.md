@@ -17,6 +17,7 @@ Arbiter
 - [citadel-supervisor-watchdog-errors](#citadel-supervisor-watchdog-errors)
 - [citadel-ledger-export-lag](#citadel-ledger-export-lag)
 - [citadel-ledger-export-errors](#citadel-ledger-export-errors)
+- [citadel-cap-mail-bounce-rate](#citadel-cap-mail-bounce-rate)
 - [citadel-supervisor-errors](#citadel-supervisor-errors)
 - [citadel-fabricator-errors](#citadel-fabricator-errors)
 - [citadel-eval-judge-errors](#citadel-eval-judge-errors)
@@ -70,6 +71,7 @@ Procedures
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
 - [Binding unbound agent code](#binding-unbound-agent-code)
+- [Set up the cap-mail sender](#cap-mail-sender-setup)
 - [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
 
 ## Shared Lambda error triage
@@ -322,6 +324,28 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Remediation.** Restore the grant, the setting or the environment variable through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)), then confirm the next run logs `started` or `completed`. See [citadel-ledger-export-lag](#citadel-ledger-export-lag) for the export itself.
 
 **Escalation.** Record how many runs failed and the exception. The platform on-call engineer triages; the arbiter service owner approves any change to the archive bucket or its key.
+
+<a id="citadel-cap-mail-bounce-rate"></a>
+
+## citadel-cap-mail-bounce-rate
+
+**Symptom.** The SES bounce rate of the account (`AWS/SES`, `Reputation.BounceRate`, hourly maximum) reached 5 percent. Amazon SES puts an account under review at 5 percent and can pause its sending at 10 percent. The alarm exists only in an environment where `CAP_MAIL_FROM_ADDRESS` is set. The metric is the whole account's, so mail that other systems send from the same account counts too ([CAP_MAIL.md](CAP_MAIL.md)).
+
+**First checks.**
+
+1. Read the bounce and complaint notifications on the bounce topic ([Set up the cap-mail sender](#cap-mail-sender-setup), step 4) for the recipient addresses and the bounce type. If no topic is attached, attach it first; until then the bounces are not visible.
+2. Find the integration: a `capability-call` ledger row records each admitted call (`details.integrationId`, `details.capability` = `mail`), and the `citadel-cap-mail-{env}` function log shows the calls.
+3. Check the account's sending state: `aws sesv2 get-account` (`SendingEnabled`, `EnforcementStatus`).
+
+**Likely causes.**
+
+- An integration whose `allowedRecipientDomains` lists a domain with many dead mailboxes.
+- Agent code that sends to addresses it has guessed or generated.
+- Mail from another system in the same SES account.
+
+**Remediation.** Remove the domain from the integration's `allowedRecipientDomains` (the next call to it is refused). To stop all agent mail at once, clear `CAP_MAIL_FROM_ADDRESS` and deploy the arbiter stack through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)); every call then answers `not_configured`. Suppressed addresses are listed with `aws sesv2 list-suppressed-destinations`.
+
+**Escalation.** Record the rate, the integration, the domain and the time. The platform on-call engineer triages; the owner of the organisation decides whether the integration may keep a mail allowlist.
 
 <a id="citadel-supervisor-errors"></a>
 
@@ -1406,6 +1430,44 @@ For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes 
 **What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor.
 
 **Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
+
+<a id="cap-mail-sender-setup"></a>
+
+## Set up the cap-mail sender
+
+The mail broker (`citadel-cap-mail-{env}`, [CAP_MAIL.md](CAP_MAIL.md)) answers `not_configured` and makes no SES call until `CAP_MAIL_FROM_ADDRESS` is set. These steps are done once per environment by the account owner. The stack never creates or verifies an SES identity, and a code change cannot do these steps for you. Replace `{region}`, `{env}` and `example.org` with your values.
+
+1. **Verified domain with DKIM.** Create the domain identity and publish the three DKIM CNAME records it returns:
+
+   ```bash
+   aws sesv2 create-email-identity --email-identity example.org --region {region}
+   aws sesv2 get-email-identity --email-identity example.org --region {region}
+   ```
+
+   Wait until `VerifiedForSendingStatus` is `true` and `DkimAttributes.Status` is `SUCCESS`.
+
+2. **Production access.** A new SES account is in the sandbox, where only verified recipients can be written to. Request production access and wait for the answer:
+
+   ```bash
+   aws sesv2 put-account-details --production-access-enabled --mail-type TRANSACTIONAL \
+     --website-url https://example.org --use-case-description "<what Citadel agents send and to whom>" --region {region}
+   ```
+
+   `aws sesv2 get-account` shows `ProductionAccessEnabled`.
+
+3. **Set the sender and deploy.** Put `CAP_MAIL_FROM_ADDRESS=noreply@example.org` (an address on the verified domain) in `backend/.env` and deploy the arbiter stack through the normal release path. The deploy creates the configuration set `citadel-cap-mail-{env}`, grants the broker `ses:SendEmail` for that one address, and creates the `citadel-cap-mail-bounce-rate-{env}` alarm.
+
+4. **Bounce topic.** Create an SNS topic, subscribe an address that someone reads, let SES publish to it, and send bounce and complaint events from the configuration set to it. The topic policy needs a statement that allows `sns:Publish` to the principal `ses.amazonaws.com`, with the condition `aws:SourceAccount` equal to your account and `aws:SourceArn` equal to `arn:aws:ses:{region}:<account>:configuration-set/citadel-cap-mail-{env}`. Then:
+
+   ```bash
+   aws sesv2 create-configuration-set-event-destination --configuration-set-name citadel-cap-mail-{env} \
+     --event-destination-name bounces --region {region} \
+     --event-destination '{"Enabled":true,"MatchingEventTypes":["BOUNCE","COMPLAINT"],"SnsDestination":{"TopicArn":"<topic arn>"}}'
+   ```
+
+5. **Allow recipient domains.** On each `AWS_LAMBDA` integration that names `citadel-cap-mail-{env}`, set `allowedRecipientDomains` in its configuration ([INTEGRATION_SETUP.md](INTEGRATION_SETUP.md)). With no list, no recipient is allowed.
+
+6. **Check.** Send one message from an agent to an allowed address and confirm a `messageId` comes back. To turn mail off again, clear `CAP_MAIL_FROM_ADDRESS` and deploy.
 
 <a id="failed-stack-delete"></a>
 
