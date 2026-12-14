@@ -1188,8 +1188,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // 16th (LedgerWriteErrorAlarm, CIT-698) pages on a failed governance-
     // ledger write, and the 17th (SeparationOfDutiesWouldBlockAlarm, CIT-697)
     // pages when an approval that strict would refuse as a self-approval went
-    // through in shadow.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 17);
+    // through in shadow, and the 18th (ModelPricesStaleAlarm, CIT-816) pages
+    // when no model price refresh has been published for three days.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 18);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1673,8 +1674,9 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // + 1 platform-admin cross-organisation write alarm
     // + 1 release-dispatch-would-block alarm
     // + 1 separation-of-duties-would-block alarm
-    // + 1 ledger-write-error alarm.
-    expect(Object.keys(alarms)).toHaveLength(17);
+    // + 1 ledger-write-error alarm
+    // + 1 model-prices-stale alarm.
+    expect(Object.keys(alarms)).toHaveLength(18);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);

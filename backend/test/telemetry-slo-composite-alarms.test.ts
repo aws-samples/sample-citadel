@@ -39,7 +39,11 @@ const EXPECTED: Record<string, string[]> = {
     "citadel-provisioner-role-sweeper",
     "citadel-deploy-smoke-failed",
   ],
-  cost: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
+  cost: [
+    "citadel-cost-reconciler-stalled",
+    "citadel-cost-drift-high",
+    "citadel-model-prices-stale",
+  ],
   governance: [
     "citadel-eval-drift",
     "citadel-role-gate-mode-unresolved",

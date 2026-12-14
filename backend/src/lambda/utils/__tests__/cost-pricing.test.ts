@@ -115,4 +115,40 @@ describe("resolvePricing", () => {
     expect(result.pricing).toBeUndefined();
     expect(result.reason).toBe("pricing_absent");
   });
+
+  describe("a price that is not a finite non-negative number is unusable (CIT-816)", () => {
+    test.each([
+      ["NaN input", { inputPer1kTokens: NaN, outputPer1kTokens: 15 }],
+      ["Infinity input", { inputPer1kTokens: Infinity, outputPer1kTokens: 15 }],
+      [
+        "-Infinity output",
+        { inputPer1kTokens: 3, outputPer1kTokens: -Infinity },
+      ],
+      ["negative input", { inputPer1kTokens: -0.003, outputPer1kTokens: 15 }],
+      ["negative output", { inputPer1kTokens: 3, outputPer1kTokens: -1 }],
+    ])("%s resolves unpriced with pricing_absent", async (_name, prices) => {
+      ddbMock.on(GetCommand).resolves({
+        Item: { ...prices, currency: "USD" },
+      });
+
+      const result = await resolvePricing("anthropic.claude-sonnet-5");
+
+      expect(result.pricing).toBeUndefined();
+      expect(result.reason).toBe("pricing_absent");
+    });
+
+    test("zero is a usable price", async () => {
+      ddbMock.on(GetCommand).resolves({
+        Item: { inputPer1kTokens: 0, outputPer1kTokens: 0, currency: "USD" },
+      });
+
+      const result = await resolvePricing("anthropic.claude-sonnet-5");
+
+      expect(result.pricing).toEqual({
+        inputPer1kTokens: 0,
+        outputPer1kTokens: 0,
+        currency: "USD",
+      });
+    });
+  });
 });

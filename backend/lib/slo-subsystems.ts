@@ -40,7 +40,11 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
   {
     id: "cost",
     title: "Cost reconciliation",
-    alarms: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
+    alarms: [
+      "citadel-cost-reconciler-stalled",
+      "citadel-cost-drift-high",
+      "citadel-model-prices-stale",
+    ],
   },
   {
     id: "governance",

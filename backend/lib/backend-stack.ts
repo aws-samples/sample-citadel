@@ -910,6 +910,32 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Model prices (CIT-816): the daily sync reads the AWS Price List API
+    // (pricing:GetProducts) and publishes one refresh datapoint per run. The
+    // Price List actions have no resource-level permission or condition key, so
+    // the grant is on "*"; it is held to the one read action the sync calls,
+    // and the sync pins the endpoint region (us-east-1) in code. PutMetricData
+    // has no resource-level scoping either, so the cloudwatch:namespace
+    // condition narrows it to the one namespace the sync writes. The
+    // citadel-model-prices-stale alarm in telemetry-stack.ts reads that metric.
+    modelCatalogSyncFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["pricing:GetProducts"],
+        resources: ["*"],
+      }),
+    );
+    modelCatalogSyncFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/CostReconciler" },
+        },
+      }),
+    );
+
     // cdk-nag: the Bedrock discovery actions above are account/region-level
     // enumeration APIs. bedrock:ListFoundationModels and
     // bedrock:ListInferenceProfiles have no resource-level scoping (they
@@ -928,7 +954,12 @@ export class BackendStack extends cdk.Stack {
             "Bedrock discovery actions (ListFoundationModels/ListInferenceProfiles/" +
             "GetFoundationModel/GetInferenceProfile) are read-only and have no " +
             "resource-level scoping; the model set is discovered dynamically each " +
-            "run, so target ARNs are not known ahead of time.",
+            "run, so target ARNs are not known ahead of time. pricing:GetProducts " +
+            "reads the public AWS Price List and the Price List actions have no " +
+            "resource-level permission or condition key, so the grant is on * " +
+            "limited to that one read action (docs/RISK_REGISTER.md). " +
+            "cloudwatch:PutMetricData has no resource-level scoping; the " +
+            "cloudwatch:namespace condition limits it to Citadel/CostReconciler.",
           appliesTo: ["Resource::*"],
         },
       ],

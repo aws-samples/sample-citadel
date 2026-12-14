@@ -30,6 +30,11 @@ interface CatalogPricingRow {
   pricingSource?: unknown;
 }
 
+/** A catalog price is a finite number of 0 or more (CIT-816); NaN, infinity and negatives are refused. */
+function isUsablePrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 /**
  * Resolves pricing for a raw modelId via the model-catalog table
  * (`process.env.MODEL_CATALOG_TABLE`).
@@ -73,8 +78,8 @@ export async function resolvePricing(modelId: string): Promise<{
   }
 
   const usable =
-    typeof item.inputPer1kTokens === "number" &&
-    typeof item.outputPer1kTokens === "number" &&
+    isUsablePrice(item.inputPer1kTokens) &&
+    isUsablePrice(item.outputPer1kTokens) &&
     typeof item.currency === "string" &&
     item.currency.length > 0;
 
