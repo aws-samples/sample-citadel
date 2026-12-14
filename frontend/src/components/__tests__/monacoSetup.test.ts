@@ -14,7 +14,17 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const monacoSentinel = { editor: {}, languages: {} };
+// `languages` records register() calls the way Monaco does: the language
+// ids a caller registers are the only ones setLanguageConfiguration accepts.
+const mockRegisteredLanguages: string[] = [];
+const monacoSentinel = {
+  editor: {},
+  languages: {
+    register: (language: { id: string }) => {
+      mockRegisteredLanguages.push(language.id);
+    },
+  },
+};
 const mockWorkerCreated = jest.fn();
 
 class MockEditorWorker {
@@ -46,6 +56,15 @@ describe('monacoSetup', () => {
 
     expect(setup.monaco.editor).toBe(monacoSentinel.editor);
     expect(setup.monaco.languages).toBe(monacoSentinel.languages);
+  });
+
+  it('registers the python language that AgentCode configures on mount', async () => {
+    await import('../monacoSetup');
+
+    // editor.api registers no languages. Without this, AgentCode's
+    // setLanguageConfiguration('python') throws "Cannot set configuration
+    // for unknown language python" and the Code tab shows "Something went wrong".
+    expect(mockRegisteredLanguages).toContain('python');
   });
 
   it('routes every worker request to the bundled editor worker', async () => {

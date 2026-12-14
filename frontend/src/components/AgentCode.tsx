@@ -11,6 +11,42 @@ const MonacoEditor = React.lazy(() =>
 
 const editorLoading = <div className="editor-loading">Loading editor...</div>;
 
+/**
+ * Keeps an editor failure inside the Code tab. Without it the throw reaches
+ * the app-level ErrorBoundary, which replaces the whole page with a bare
+ * "Something went wrong". The stored code stays readable below the message.
+ */
+class EditorBoundary extends React.Component<
+  { code: string; children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('Code editor failed to start:', error);
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div>
+        <div role="alert" className="text-destructive text-sm mb-2">
+          The code editor could not start: {this.state.error.message}. Reload the page to try
+          again. If it keeps failing, contact an administrator. The stored code is shown below
+          and cannot be edited here.
+        </div>
+        <pre className="text-xs overflow-auto max-h-[650px] p-3 border border-border rounded">
+          {this.props.code}
+        </pre>
+      </div>
+    );
+  }
+}
+
 interface AgentCodeProps {
   isCreating: boolean;
   isEditing: boolean;
@@ -21,6 +57,14 @@ interface AgentCodeProps {
   onCancel: () => void;
   /** When false the Edit button is not offered. Defaults to true. */
   canEdit?: boolean;
+  /**
+   * Set when loading the agent's code failed. The tab then shows the cause
+   * instead of the editor, so the placeholder cannot be mistaken for, or
+   * saved over, the stored code.
+   */
+  loadError?: string | null;
+  /** Offered next to `loadError` to load the code again. */
+  onRetry?: () => void;
 }
 
 export const AgentCodeTab: React.FC<AgentCodeProps> = ({
@@ -32,6 +76,8 @@ export const AgentCodeTab: React.FC<AgentCodeProps> = ({
   onSave,
   onCancel,
   canEdit = true,
+  loadError = null,
+  onRetry,
 }) => {
   const handleEditorMount = (_editor: editor.IStandaloneCodeEditor, monaco: MonacoNamespace) => {
     // Configure Python language for better f-string support
@@ -181,7 +227,7 @@ export const AgentCodeTab: React.FC<AgentCodeProps> = ({
       <div className="code-editor-header">
         <h3 className="config-section-title">Agent Code</h3>
         <div className="config-section-actions">
-          {!isCreating && !isEditing && canEdit && (
+          {!isCreating && !isEditing && canEdit && !loadError && (
             <Button
               variant="outline"
               onClick={onStartEdit}
@@ -212,19 +258,36 @@ export const AgentCodeTab: React.FC<AgentCodeProps> = ({
           )}
         </div>
       </div>
-      <div className="monaco-editor-wrapper">
-        <Suspense fallback={editorLoading}>
-          <MonacoEditor
-            height="650px"
-            language="python"
-            value={agentCode}
-            onMount={handleEditorMount}
-            onChange={onCodeChange}
-            theme="vs-dark"
-            options={editorOptions}
-          />
-        </Suspense>
-      </div>
+      {loadError ? (
+        <div role="alert" className="text-destructive text-sm">
+          <p>The agent code could not be loaded: {loadError}</p>
+          <p className="mt-1">
+            Try again. If it keeps failing, contact an administrator and give them the agent ID
+            shown in the message.
+          </p>
+          {onRetry && (
+            <Button variant="outline" size="sm" className="mt-2" onClick={onRetry}>
+              Try again
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div className="monaco-editor-wrapper">
+          <EditorBoundary code={agentCode}>
+            <Suspense fallback={editorLoading}>
+              <MonacoEditor
+                height="650px"
+                language="python"
+                value={agentCode}
+                onMount={handleEditorMount}
+                onChange={onCodeChange}
+                theme="vs-dark"
+                options={editorOptions}
+              />
+            </Suspense>
+          </EditorBoundary>
+        </div>
+      )}
     </div>
   );
 };
