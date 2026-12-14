@@ -1728,9 +1728,17 @@ export class ArbiterStack extends cdk.Stack {
     // lambda or event permission.
     //
     // Same code asset and layer as the worker (the child runs agent_runner.py
-    // and its siblings), handler in agent_runner_host.py. No reserved
-    // concurrency is set: the cap is an owner decision (it takes from the
-    // account's unreserved pool).
+    // and its siblings), handler in agent_runner_host.py.
+    //
+    // Capacity (CIT-814, consensus decision D12 option A): the runner is
+    // reserved 10 concurrent executions and the worker queue's event source
+    // runs at most 8 workers at once, so two runner slots stay free for a
+    // runner that is still finishing after its worker timed out. The
+    // reservation is a ceiling and also keeps agent runs from using up the
+    // account pool the resolvers share; it takes 10 from the pool (the
+    // account's concurrency quota must be at least 110: AWS keeps 100
+    // unreserved). A ninth run waits in the queue. Staging and production
+    // need their own numbers.
     const agentRunnerLambda = makePythonFunction(this, "AgentRunner", {
       functionName: `citadel-agent-runner-${props.environment}`,
       runtime: PYTHON_RUNTIME,
@@ -1746,6 +1754,7 @@ export class ArbiterStack extends cdk.Stack {
       }),
       timeout: cdk.Duration.minutes(15),
       memorySize: 1024,
+      reservedConcurrentExecutions: 10,
     });
     // The only principal that may invoke the runner, on exactly its ARN (no
     // `:*` qualifier wildcard; the worker invokes it by name). No resource
@@ -1778,6 +1787,7 @@ export class ArbiterStack extends cdk.Stack {
       new SqsEventSource(workerAgentQueue, {
         batchSize: 1, // Process one message at a time
         reportBatchItemFailures: true, // Enable partial batch responses
+        maxConcurrency: 8, // CIT-814: below the runner's reserved 10
       }),
     );
 
@@ -3460,6 +3470,48 @@ export class ArbiterStack extends cdk.Stack {
         alarmDescription: describeAlarm(
           "Worker agent Lambda error rate exceeded threshold",
           "citadel-worker-errors",
+        ),
+      }),
+    );
+
+    // Agent runner alarms (CIT-814). The runner is the function that runs
+    // agent code, so its own Errors and Throttles are the signal that an
+    // agent run is failing or is being refused capacity. A workflow-node run
+    // that fails here comes back to the worker as node.failed and the worker
+    // returns normally, so the worker Errors alarm above and the DLQ never see
+    // it. The worker does not retry the invoke (a retry could run the agent
+    // twice), so a throttle is a failed run, not a delayed one: one throttle
+    // in 5 minutes is enough to alarm. Same pattern as the alarm above:
+    // 5-minute period, 1 evaluation, NOT_BREACHING.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "AgentRunnerErrorAlarm", {
+        alarmName: `citadel-agent-runner-errors-${props.environment}`,
+        metric: agentRunnerLambda.metricErrors({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 3,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Agent runner Lambda error rate exceeded threshold",
+          "citadel-agent-runner-errors",
+        ),
+      }),
+      new cloudwatch.Alarm(this, "AgentRunnerThrottleAlarm", {
+        alarmName: `citadel-agent-runner-throttles-${props.environment}`,
+        metric: agentRunnerLambda.metricThrottles({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Agent runner Lambda was throttled; the run failed and is not retried",
+          "citadel-agent-runner-throttles",
         ),
       }),
     );

@@ -2097,19 +2097,19 @@ export class TelemetryStack extends cdk.Stack {
           "Worker/Supervisor/Fabricator Lambdas — Errors/Throttles/Concurrency/Duration p90",
         left: [
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Errors" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Errors" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
             usingMetrics: {},
             label: "Errors",
           }),
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Throttles" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Throttles" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
             usingMetrics: {},
             label: "Throttles",
           }),
         ],
         right: [
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Duration" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'p90', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Duration" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'p90', 300)`,
             usingMetrics: {},
             label: "Duration p90",
           }),

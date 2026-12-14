@@ -24,6 +24,8 @@ Arbiter
 - [citadel-fabricator-stale-pending-claim](#citadel-fabricator-stale-pending-claim)
 - [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved)
 - [citadel-worker-errors](#citadel-worker-errors)
+- [citadel-agent-runner-errors](#citadel-agent-runner-errors)
+- [citadel-agent-runner-throttles](#citadel-agent-runner-throttles)
 - [citadel-offfrontier-escalations](#citadel-offfrontier-escalations)
 
 Backend
@@ -550,6 +552,58 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **Escalation.** Record the worker agent ids, the tool or integration involved, and the affected executions. The platform on-call engineer triages; the owning team of the failing integration or data store fixes it; the arbiter service owner approves redrive for NEEDS-RECONCILE consumers.
 
+<a id="citadel-agent-runner-errors"></a>
+
+## citadel-agent-runner-errors
+
+**Symptom.** The agent runner Lambda (`citadel-agent-runner-<env>`, the function that runs agent code for the worker) reported 3 or more errors in 5 minutes. Agent runs are failing inside the runner.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the agent runner's log group.
+2. In the worker's log group, search for `AgentRunnerUnavailable`, `AgentRunnerError` and `AgentRunnerBadResponse` to see which executions and nodes were hit.
+3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window.
+4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
+
+**Likely causes.**
+
+- Agent code raising or exceeding its 840 s limit.
+- A runner timeout (the function limit is 15 minutes) or a lost response.
+- A code regression in the runner host or the shared layer.
+
+**Remediation.**
+
+1. Fix the agent or roll back a regression ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
+2. Re-run the workflow from the app's Workflows tab.
+3. `AgentRunnerUnavailable` is not retried by default: the worker cannot tell a throttle (the runner never started) from a lost answer (the runner may have run), and a retry could run the agent twice, so mail or writes could happen twice. An author may list `AgentRunnerUnavailable` in a node's `retryableErrors` (at most 5 retries, backoff up to 900 s); do that only for an agent whose run is safe to repeat.
+
+**Escalation.** Record the agent ids, the execution ids and the error class. The platform on-call engineer triages; the agent's author decides whether it is safe to retry.
+
+<a id="citadel-agent-runner-throttles"></a>
+
+## citadel-agent-runner-throttles
+
+**Symptom.** The agent runner Lambda was throttled at least once in 5 minutes. A throttled invoke is a failed run: it is not retried, so the node fails with `AgentRunnerUnavailable` and is not run later.
+
+**First checks.**
+
+1. In the Lambda console, compare the runner's `ConcurrentExecutions` with its reserved concurrency of 10. If it sits at 10, the reservation is the limit.
+2. If `ConcurrentExecutions` is below 10, the account concurrency quota is exhausted by other functions; check the account-wide `ConcurrentExecutions` against the quota.
+3. Check the worker queue's `ApproximateAgeOfOldestMessage` and [citadel-workflow-queue-wait](#citadel-workflow-queue-wait). The queue's maximum concurrency is 8, so a worker should not meet a full runner unless runs are overrunning (a runner can keep running after its worker timed out).
+
+**Likely causes.**
+
+- A burst of runs together with runs that overran their worker's 15 minute timeout.
+- The account's unreserved pool is exhausted, or the quota is too low for the reservations.
+
+**Remediation.**
+
+1. Re-run the failed nodes after the load subsides.
+2. If load is sustained, raise the runner's reserved concurrency and the queue's maximum concurrency together (the queue's value stays two below the runner's). The reservation takes from the unreserved pool; AWS keeps 100 unreserved, so request a quota increase first if needed.
+3. Do not list `AgentRunnerUnavailable` in `retryableErrors` to hide throttling: a lost answer takes the same class, and the agent could run twice.
+
+**Escalation.** Record the peak `ConcurrentExecutions`, the account quota and the affected executions. The platform on-call engineer can raise concurrency; the arbiter service owner approves account-level quota requests.
+
 <a id="citadel-offfrontier-escalations"></a>
 
 ## citadel-offfrontier-escalations
@@ -928,21 +982,21 @@ To turn a skip into a smoke, export the four variables before the next deploy (`
 
 **First checks.**
 
-1. In the Lambda console, check the worker agent wrapper's `Throttles` and `ConcurrentExecutions` against its reserved concurrency.
+1. In the Lambda console, check the agent runner's `Throttles` and `ConcurrentExecutions` against its reserved concurrency of 10, and the worker's `ConcurrentExecutions` against the queue's maximum concurrency of 8. The worker function itself has no reserved concurrency.
 2. Check the worker dispatch SQS queue's `ApproximateNumberOfMessagesVisible` and `ApproximateAgeOfOldestMessage`.
 3. Check worker `Duration`; long-running nodes hold concurrency and starve the queue.
 4. Group the Metrics Insights query by `WorkflowId` to see whether one workflow is monopolising workers.
 
 **Likely causes.**
 
-- Reserved concurrency on the worker wrapper is too low for current load.
+- The cap is reached: at most 8 runs go at once (the worker queue's maximum concurrency, below the agent runner's reserved concurrency of 10), and a ninth waits in the queue.
 - A burst of workflow runs (bulk publish or a scheduled fan-out).
 - Slow downstream tools stretching node duration.
 - Bedrock throttling making each node slower.
 
 **Remediation.**
 
-1. Raise reserved concurrency on the worker agent wrapper.
+1. Raise the agent runner's reserved concurrency and the worker queue's maximum concurrency together, keeping the queue's value two below the runner's (`backend/lib/arbiter-stack.ts`). The reservation takes its amount from the account's unreserved pool, and AWS keeps 100 unreserved, so the account's concurrency quota must be at least 100 more than the sum of all reservations; request an increase first if it is not.
 2. If one workflow is the hog, pause it from its app until load subsides.
 3. Address the slow downstream dependency.
 

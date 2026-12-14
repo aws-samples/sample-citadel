@@ -153,7 +153,7 @@ The `agent_runner.py` script:
 3. Writes the response as JSON to stdout
 4. Exits — the OS destroys the child's environment
 
-The worker invoke is not retried (a retry would run the agent twice). A timeout in the runner kills the child's process group and comes back as `subprocess.TimeoutExpired`; a failed invoke, a function error or a malformed response fails the run with `AgentRunnerUnavailable`, `AgentRunnerError` or `AgentRunnerBadResponse`, and a worker without `AGENT_RUNNER_FUNCTION` refuses the run (`AgentRunnerNotConfigured`) instead of running agent code itself.
+The worker invoke is not retried (a retry would run the agent twice). The runner has a reserved concurrency of 10 and the worker queue's event source runs at most 8 workers at once, so a ninth run waits in the queue. `AgentRunnerUnavailable` is not retried: the worker cannot tell a throttle (the runner never started) from a lost answer (the runner may have run). A workflow author may list it in a node's `retryableErrors`, which retries at most 5 times with backoff up to 900 s; a retry after a lost answer runs the agent a second time, so mail or writes may repeat. The alarms `citadel-agent-runner-errors` and `citadel-agent-runner-throttles` report failures and throttles ([RUNBOOKS.md](RUNBOOKS.md#citadel-agent-runner-errors)). A timeout in the runner kills the child's process group and comes back as `subprocess.TimeoutExpired`; a failed invoke, a function error or a malformed response fails the run with `AgentRunnerUnavailable`, `AgentRunnerError` or `AgentRunnerBadResponse`, and a worker without `AGENT_RUNNER_FUNCTION` refuses the run (`AgentRunnerNotConfigured`) instead of running agent code itself.
 
 ### 5. Backward compatibility
 
