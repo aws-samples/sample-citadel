@@ -111,3 +111,69 @@ no single "requester" identity at grant time to diff against. The consuming
 `executionId` is recorded on the consumption marker so an auditor can correlate
 who approved vs which run consumed it. A strict `requester ≠ approver`
 enforcement is **deferred**, not silently assumed.
+
+## Separation of duties for execution specifications and strict release promotions (CIT-697)
+
+Decision 34441a33 (2026-12-08), option B: the requester of an execution
+specification, and the author of a release promoted under strict governance,
+may not approve it. The three-reviewer vote of 2026-12-14 (decision D13)
+staged the rule with a mode parameter of its own, because the shared
+`/citadel/governance/enforce/<env>` is already `strict` in dev and would have
+refused at once.
+
+**What the rule compares.**
+
+| Path | Requester | Approver | Where |
+|---|---|---|---|
+| Execution specification | `createdBy` of the specification | the caller of `approveExecutionSpecification` | `backend/src/lambda/execspec-resolver.ts` |
+| Release promotion | `createdBy` of the `AgentRelease` | the caller who supplies `approval.approved = true` | `validatePromotionApproval` in `backend/src/lambda/environment-release-pointer-resolver.ts`, reached by promoting a pointer, starting a canary and promoting a canary |
+
+The release check runs only when `/citadel/governance/enforce/<env>` is
+`strict`, the mode in which an approval is required. A seed release, written
+by the deploy with no author, is not checked. A denial (`approved = false`) is
+never refused by this rule. A specification with no `createdBy` is not a
+self-approval.
+
+**The mode parameter.** `/citadel/governance/separation-of-duties/<env>` holds
+`permissive`, `shadow` or `strict`. It is a create-only seed of the governance
+stack: `strict` when the environment name starts with `prod`, `shadow`
+otherwise, never rewritten by a deploy.
+
+| Mode | A self-approval |
+|---|---|
+| `permissive`, `shadow` | goes through. One `separation_of_duties_would_block` log line and a `SeparationOfDutiesWouldBlock` count (per `Path`, and on the series with no dimension) record it. The alarm `citadel-separation-of-duties-would-block` fires on the count. |
+| `strict` | is refused with `SeparationOfDutiesError` before any write, finding or event. One `separation_of_duties_refused` log line and a `SeparationOfDutiesRefused` count (per `Path`) record it. No alarm. |
+
+An unreadable parameter, an invalid value or an unset
+`SEPARATION_OF_DUTIES_PARAMETER` reads `strict` (fail closed) and counts in
+`SeparationOfDutiesModeUnresolved`. The mode is read only when requester and
+approver are the same identity. A warm container caches a good read for 300
+seconds.
+
+**What is not in this change.** No break-glass for an organisation with one
+eligible approver (option B of D13 stays undecided), no finding written on a
+refusal (the log line and the metric are the record), no check on
+`approveExecution` (`decidedBy` against `triggeredBy`) and none on tool
+pre-grants (the section above). A platform admin cannot approve in another
+organisation's project under the role gate (`strict`, RR-08 in
+[RISK_REGISTER.md](RISK_REGISTER.md)), so an admin is not a second approver
+there; this change adds no exception for it.
+
+**Owner step: flip to `strict`.** An AWS write; it needs the owner's word. Do
+not run it before the soak evidence is in:
+
+1. `SeparationOfDutiesWouldBlock` by `Path` (namespace `Citadel/Authz`) and the
+   `separation_of_duties_would_block` lines in the log groups of the
+   execution-specification and release-pointer resolvers, over a window with
+   real approvals (a quiet window proves nothing). Each datapoint is explained
+   or accepted.
+2. Every organisation that approves has at least two eligible approvers
+   (`admin` or `architect` rows of `UserOrgMembership`, index `orgName-index`).
+   An organisation with one cannot approve its own work after the flip until a
+   second user is added (`assignUserRole`).
+3. `SeparationOfDutiesModeUnresolved` is 0.
+4. Flip: `aws ssm put-parameter --name /citadel/governance/separation-of-duties/<env> --type String --value strict --overwrite --region <region>`.
+   Roll back with `--value shadow`. A warm container sees it within 5 minutes.
+
+The alarm runbook is
+[citadel-separation-of-duties-would-block](RUNBOOKS.md#citadel-separation-of-duties-would-block).

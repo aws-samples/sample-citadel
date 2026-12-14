@@ -51,6 +51,12 @@ import {
   releaseGateParameterName,
   releaseGateSeedValue,
 } from "./release-gate-mode";
+import {
+  grantSeparationOfDutiesModeRead,
+  separationOfDutiesModeEnvironment,
+  separationOfDutiesParameterName,
+  separationOfDutiesSeedValue,
+} from "./separation-of-duties-mode";
 import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
@@ -295,6 +301,24 @@ export class GovernanceStack extends cdk.Stack {
         "shadow records ReleaseDispatchWouldBlock and dispatches; strict refuses an " +
         "agent created after the cutoff that has no release pointer. Seeded strict " +
         "for production, shadow elsewhere. An unreadable parameter reads strict.",
+    });
+
+    // CIT-697 (decision 34441a33, consensus option C): the separation-of-duties
+    // mode (lib/separation-of-duties-mode.ts). The execution-specification and
+    // release-promotion resolvers refuse an approver who is the requester only
+    // in strict. A create-only seed like the one above: `strict` for an
+    // environment whose name starts with `prod`, `shadow` otherwise, never
+    // rewritten by a deploy. An operator flips it with `aws ssm put-parameter
+    // --overwrite` after the soak (docs/APPROVAL_GATING.md).
+    createOnlySsmSeed(this, "SeparationOfDutiesModeSeed", {
+      parameterName: separationOfDutiesParameterName(props.environment),
+      value: separationOfDutiesSeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Separation-of-duties enforcement mode: permissive | shadow | strict. " +
+        "shadow counts an approval by the requester (SeparationOfDutiesWouldBlock) " +
+        "and allows it; strict refuses it. Seeded strict for production, shadow " +
+        "elsewhere. An unreadable parameter reads strict.",
     });
 
     const effectiveAtAutoWriterFn = new lambda.Function(
@@ -1091,6 +1115,9 @@ exports.handler = async (event) => {
           // referenced by deterministic name) on an admin write to another
           // organisation's project. Unset, the mode resolves to strict.
           ...roleGateModeEnvironment(props.environment),
+          // CIT-697: approveExecutionSpecification reads the
+          // separation-of-duties mode. Unset, the mode resolves to strict.
+          ...separationOfDutiesModeEnvironment(props.environment),
           EXECUTION_SPECS_TABLE: props.executionSpecificationsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           // finding 2c262386: assertProjectOrgAccess reads PROJECTS_TABLE
@@ -1114,6 +1141,12 @@ exports.handler = async (event) => {
     // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
     // mode parameter only.
     grantRoleGateModeRead(execSpecResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
+    // CIT-697: read the separation-of-duties mode parameter only.
+    grantSeparationOfDutiesModeRead(execSpecResolverFunction, {
       environment: props.environment,
       region: this.region,
       account: this.account,
@@ -1834,6 +1867,9 @@ exports.handler = async (event) => {
           // Governance-mode and grandfathering reads (utils/is-grandfathered.ts)
           // and utils/emf.ts take the environment from here.
           ENVIRONMENT: props.environment,
+          // CIT-697: validatePromotionApproval reads the separation-of-duties
+          // mode. Unset, the mode resolves to strict.
+          ...separationOfDutiesModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1887,6 +1923,13 @@ exports.handler = async (event) => {
         resources: [props.executionSpecificationsTable.tableArn],
       }),
     );
+
+    // CIT-697: read the separation-of-duties mode parameter only.
+    grantSeparationOfDutiesModeRead(environmentReleasePointerResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // Promotion-gate evidence (resolveReleaseGateEvidence): GetItem on the
     // suite row, Query on the run's case results. Narrow statements, same

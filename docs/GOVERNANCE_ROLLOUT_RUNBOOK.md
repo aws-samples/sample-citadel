@@ -433,6 +433,10 @@ Notes on the table:
 - An unreadable parameter does not read the same everywhere. `enforce`, the role gate and the release gate read `strict` (fail closed). Live membership reads `shadow`, so a broken parameter cannot lock every writer out, and the alarm is the only signal that its `strict` stopped applying.
 - Writing `enforce` with `aws ssm put-parameter` skips the transition checks and the `effective_at` stamp ([the CLI caveat](#where-the-mode-lives-and-how-it-changes)). Use the mutation.
 
+### The separation-of-duties parameter (CIT-697)
+
+A fifth parameter, `/citadel/governance/separation-of-duties/<env>`, stages the rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it. It is not one of the four go-live rows above: `deploy.sh` does not read it, so no deploy warning reminds the operator that it still reads `shadow`. Seed: `strict` when the environment name starts with `prod`, `shadow` otherwise. Flip: `aws ssm put-parameter --name /citadel/governance/separation-of-duties/<env> --type String --value strict --overwrite --region <region>`. Soak evidence to require before the flip: `SeparationOfDutiesWouldBlock` by `Path` and the `separation_of_duties_would_block` log lines explained over a window with real approvals, every organisation that approves has at least two eligible approvers, and `SeparationOfDutiesModeUnresolved` at 0. Alarm: `citadel-separation-of-duties-would-block`. An unreadable value reads `strict`. Details and the owner step: [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697).
+
 ### Checklist
 
 1. **Before the first deploy.** Set `ALARM_DELIVERY` (a production-like environment refuses to synth without it) and leave `GOVERNANCE_SEED_MODE` and `APPROVAL_GATE_ENABLED` unset.

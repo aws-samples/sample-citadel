@@ -94,6 +94,7 @@ import { LifecycleManager, EXECSPEC_TRANSITIONS } from "../adapters/lifecycle";
 import { emitGovernanceEvent } from "../utils/notifier-base";
 import { hasPermission } from "../utils/auth";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
+import { enforceSeparationOfDuties } from "../utils/separation-of-duties";
 import type {
   AuthContext,
   ExecutionSpecification,
@@ -338,6 +339,15 @@ export async function approveExecutionSpecification(
   // Strict: an APPROVED spec must not be approved again (that would rewrite
   // approvedAt/approvedBy and re-emit the approval event).
   execSpecLifecycle.validateStrictTransition(spec.status, "APPROVED");
+  // CIT-697: the requester of a specification may not approve it. Staged by
+  // /citadel/governance/separation-of-duties/<env>; strict refuses here,
+  // before any write or event.
+  await enforceSeparationOfDuties({
+    path: "execution_spec",
+    requesterId: spec.createdBy,
+    approverId: authContext.userId,
+    resourceId: spec.specId,
+  });
   const now = new Date().toISOString();
   const updated = await updateStatus(
     specId,

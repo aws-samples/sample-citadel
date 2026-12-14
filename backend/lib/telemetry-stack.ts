@@ -35,6 +35,7 @@ import {
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
   METRIC_PROVISIONER_SWEEP_ERRORS,
   METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+  METRIC_SEPARATION_OF_DUTIES_WOULD_BLOCK,
   DIMENSION_ACCESS,
   DIMENSION_RELEASE_MODE,
   DIMENSION_WORKFLOW_ID,
@@ -2904,6 +2905,51 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-697: separation-of-duties-would-block. The rule that the requester of
+    // an execution specification, or the author of a release, may not approve
+    // it runs in its own mode (/citadel/governance/separation-of-duties/<env>,
+    // seeded shadow outside production). In shadow and permissive the approval
+    // goes through and utils/separation-of-duties.ts emits one Citadel/Authz
+    // SeparationOfDutiesWouldBlock (Count) under the dimension sets [Path] and
+    // []. This alarm reads the dimension-less set, so one alarm sums both
+    // paths (an alarm matches one exact dimension set and cannot SEARCH).
+    // Sum >= 1 in 15 minutes; missing data is NOT breaching (strict, or a
+    // platform where nobody approves their own work, emits nothing). The
+    // operator reads the per-Path series and the log lines, then flips the
+    // parameter to strict (docs/APPROVAL_GATING.md).
+    const separationOfDutiesWouldBlockAlarm = new cloudwatch.Alarm(
+      this,
+      "SeparationOfDutiesWouldBlockAlarm",
+      {
+        alarmName: `citadel-separation-of-duties-would-block-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_AUTHZ,
+          metricName: METRIC_SEPARATION_OF_DUTIES_WOULD_BLOCK,
+          statistic: "Sum",
+          period: cdk.Duration.minutes(15),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Separation of duties is not strict and someone approved an " +
+            "execution specification they requested, or a release they " +
+            "authored, that strict would have refused. Read the " +
+            "separation_of_duties_would_block log lines and the Path series " +
+            "of SeparationOfDutiesWouldBlock, then flip " +
+            "/citadel/governance/separation-of-duties/<env> to strict once " +
+            "each approving organisation has a second approver.",
+          "citadel-separation-of-duties-would-block",
+        ),
+      },
+    );
+    separationOfDutiesWouldBlockAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // CIT-698: a governance-ledger write failed. A human decision (a publish,
     // an approval, a mode change) is recorded in the ledger; when the row
     // cannot be written the decision is refused (or, for the registry
@@ -2966,6 +3012,8 @@ export class TelemetryStack extends cdk.Stack {
         liveMembershipModeUnresolvedAlarm,
       "citadel-platform-admin-cross-org-write": platformAdminCrossOrgWriteAlarm,
       "citadel-release-dispatch-would-block": releaseDispatchWouldBlockAlarm,
+      "citadel-separation-of-duties-would-block":
+        separationOfDutiesWouldBlockAlarm,
       "citadel-ledger-write-error": ledgerWriteErrorAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {

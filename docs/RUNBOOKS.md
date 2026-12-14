@@ -60,6 +60,7 @@ Telemetry
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
 - [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block)
+- [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block)
 - [citadel-ledger-write-error](#citadel-ledger-write-error)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
@@ -1225,6 +1226,30 @@ The counter also counts agents that predate the cutoff. In `shadow` every dispat
 
 **Escalation.** Record the workflows and agents that would be refused. The platform on-call engineer decides between cutting releases and staying in `shadow`; the owner of the environment signs off the flip to `strict`.
 
+<a id="citadel-separation-of-duties-would-block"></a>
+
+## citadel-separation-of-duties-would-block
+
+**Symptom.** The sum of `Citadel/Authz SeparationOfDutiesWouldBlock` (no dimension) was 1 or more in a 15 minute period. The rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it runs in its own mode, the SSM parameter `/citadel/governance/separation-of-duties/<ENVIRONMENT>`, and that mode is `shadow` or `permissive`. An approval went through that `strict` would have refused. Nothing was refused. The alarm says that flipping the parameter to `strict` now would refuse someone's real work. Missing data does not breach: in `strict` the metric `SeparationOfDutiesRefused` is emitted instead and has no alarm, and a platform where nobody approves their own work emits nothing.
+
+**First checks.**
+
+1. Read the mode: `aws ssm get-parameter --name /citadel/governance/separation-of-duties/<ENVIRONMENT> --query Parameter.Value --output text`. `shadow` is the seed outside production; production seeds `strict` and does not raise this alarm.
+2. Find which path: in CloudWatch namespace `Citadel/Authz`, graph `SeparationOfDutiesWouldBlock` by `Path` (`execution_spec` or `release_promotion`).
+3. Find who and what: search the log groups of `ExecSpecResolverFunction` and `EnvironmentReleasePointerResolverFunction` for `separation_of_duties_would_block`. Each line names the path, the specification or release id and the user id (`userId`).
+4. Count the eligible approvers of each organisation involved: the `admin` and `architect` rows of `UserOrgMembership` (index `orgName-index`). An organisation with one eligible approver cannot approve its own work under `strict`; a platform admin cannot write to another organisation's project under the role gate (`strict`), so it is no second approver there.
+5. Check `SeparationOfDutiesModeUnresolved` is 0. An unreadable parameter reads `strict` and is counted there (`Reason` = `ssm_error`, `invalid_value` or `not_configured`), so approvals that are unexpectedly refused are a different case.
+
+**Likely causes.**
+
+- A single approver in an organisation approves what they created or cut. Add a second approver (`assignUserRole`) before flipping.
+- A test or demo organisation approves its own specifications.
+- A seeded or scripted release flow authored and approved by one identity.
+
+**Remediation.** Give each organisation that approves a second eligible approver, or decide in the change ticket to stay in `shadow`. When no would-block datapoint is left unexplained over the soak window, flip the rule: `aws ssm put-parameter --name /citadel/governance/separation-of-duties/<ENVIRONMENT> --type String --value strict --overwrite --region <region>`. A warm container sees it within 5 minutes (300 second cache). To roll back, write `shadow` with the same command. The alarm returns to OK after the next 15 minute period with no would-block datapoint. See [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697).
+
+**Escalation.** Record the organisations and users. The security owner decides between adding approvers and staying in `shadow`, and signs off the flip to `strict`.
+
 <a id="citadel-ledger-write-error"></a>
 
 ## citadel-ledger-write-error
@@ -1292,7 +1317,7 @@ What a failure did depends on the scope:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
    - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block), [citadel-ledger-write-error](#citadel-ledger-write-error).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block), [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block), [citadel-ledger-write-error](#citadel-ledger-write-error).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 
@@ -1371,6 +1396,8 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 **Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
 
 **Release gate parameter (CIT-734).** `/citadel/governance/release-gate/<ENVIRONMENT>` is a fifth operator-flipped mode, a create-only seed in the governance stack (`ReleaseGateModeSeed`, `backend/lib/release-gate-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs the release gate only; every other gate keeps `/citadel/governance/enforce/<ENVIRONMENT>`. A missing or invalid value reads `strict` (fail closed) and counts in `GovernanceModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block) and [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#6-enforcement-modes-per-environment).
+
+**Separation-of-duties parameter (CIT-697).** `/citadel/governance/separation-of-duties/<ENVIRONMENT>` is a sixth operator-flipped mode, a create-only seed in the governance stack (`SeparationOfDutiesModeSeed`, `backend/lib/separation-of-duties-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs only the rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it. A missing or invalid value reads `strict` (fail closed) and counts in `SeparationOfDutiesModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block).
 
 **Stack deletion.** The seeds have no delete call, so deleting the backend or governance stack leaves the parameters in place. Delete them by hand if the environment is being retired.
 

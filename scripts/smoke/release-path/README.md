@@ -94,6 +94,17 @@ has a baseline, and the gate then refuses it with `NOTHING_TO_COMPARE`, because
 the seeded run has no case results. "What a run proves" below lists what the
 smoke no longer covers.
 
+**Separation of duties (CIT-697).** The harness signs in as one fixture
+identity. It creates and approves its execution specification, and it cuts and
+promotes its release, as that identity. While
+`/citadel/governance/separation-of-duties/<env>` is `shadow` or `permissive`
+this works and counts in `SeparationOfDutiesWouldBlock`. In `strict`
+(seeded for environment names starting with `prod`) the specification approval
+and the promotion approval are refused, so a run against such an environment
+stops at the approval. The harness has no second identity and this change adds
+none: run it against an environment whose parameter is `shadow`, or have the
+owner decide how a second approver is provided.
+
 The organisation is read the same way (CIT-805, RUNBOOK.md step 1b): the
 harness reads the name reservation that `createOrganization` writes, with the
 operator's AWS credentials (`ORGANIZATIONS_TABLE`), and stops before any AppSync
