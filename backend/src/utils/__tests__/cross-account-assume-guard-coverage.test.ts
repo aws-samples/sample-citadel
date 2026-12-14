@@ -78,6 +78,9 @@ describe("cross-account assume call sites are guarded (CIT-573)", () => {
         "lambda/datastore-cross-account.ts",
         // cross-account: passes { hop, org, analysisRoleArn }
         "adapters/agent-source/invoke-support.ts",
+        // in-account only (CIT-218): the citadel-imp-<id> role of an approved
+        // platform-account import; no cross-account role is named
+        "utils/import-invoke-role.ts",
       ].sort(),
     );
   });

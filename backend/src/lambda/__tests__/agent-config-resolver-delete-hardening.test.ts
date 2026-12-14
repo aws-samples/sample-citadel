@@ -40,11 +40,21 @@ const mockMapToAgentConfig = jest.fn(
   },
 );
 
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
     getResource: mockGetResource,
     deleteResource: mockDeleteResource,
     mapToAgentConfig: mockMapToAgentConfig,
+    deserializeCustomMetadata: (
+      json: string | null | undefined,
+      defaults: Record<string, unknown>,
+    ) => (json ? { ...defaults, ...JSON.parse(json) } : defaults),
   })),
   RegistryRecordStatusValues: {
     DRAFT: "DRAFT",
@@ -75,6 +85,7 @@ jest.mock("../../utils/agent-referrers", () => ({
 }));
 
 import { LedgerWriteError } from "../../utils/governance-ledger-writer";
+import { removeImportInvokeRole } from "../../utils/import-invoke-role";
 import { AgentReferrerLookupError } from "../../utils/agent-referrers";
 
 const architectEvent = {
@@ -135,6 +146,73 @@ describe("deleteAgentConfigRegistry hardening", () => {
 
   afterAll(() => {
     process.env = originalEnv;
+  });
+
+  describe("invoke role of an imported agent (CIT-218)", () => {
+    const mockRemoveRole = jest.mocked(removeImportInvokeRole);
+
+    test("deletes the citadel-imp role of an imported platform-target record before the Registry delete", async () => {
+      mockGetResource.mockResolvedValue(
+        agentRecord({
+          invocation: { protocol: "AGENTCORE_RUNTIME", target: "arn:x" },
+        }),
+      );
+
+      const result = await deleteAgentConfigRegistry("agent-1", architectEvent);
+
+      expect(result.success).toBe(true);
+      expect(mockRemoveRole).toHaveBeenCalledTimes(1);
+      expect(mockRemoveRole).toHaveBeenCalledWith(expect.anything(), "agent-1");
+      expect(mockRemoveRole.mock.invocationCallOrder[0]).toBeLessThan(
+        mockDeleteResource.mock.invocationCallOrder[0],
+      );
+    });
+
+    test.each(["LAMBDA_INVOKE", "BEDROCK_AGENT"])(
+      "also deletes the role of a %s import",
+      async (protocol) => {
+        mockGetResource.mockResolvedValue(
+          agentRecord({ invocation: { protocol, target: "t" } }),
+        );
+
+        await deleteAgentConfigRegistry("agent-1", architectEvent);
+
+        expect(mockRemoveRole).toHaveBeenCalledWith(
+          expect.anything(),
+          "agent-1",
+        );
+      },
+    );
+
+    test("a failed role delete keeps the record and says to retry", async () => {
+      mockGetResource.mockResolvedValue(
+        agentRecord({
+          invocation: { protocol: "AGENTCORE_RUNTIME", target: "arn:x" },
+        }),
+      );
+      mockRemoveRole.mockRejectedValueOnce(new Error("iam down"));
+
+      const result = await deleteAgentConfigRegistry("agent-1", architectEvent);
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain("invoke role could not be removed");
+      expect(mockDeleteResource).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ["a record without an invocation block", {}],
+      [
+        "an HTTP_ENDPOINT import (no AWS invoke role exists)",
+        { invocation: { protocol: "HTTP_ENDPOINT", target: "https://x" } },
+      ],
+    ])("makes no IAM call for %s", async (_name, extra) => {
+      mockGetResource.mockResolvedValue(agentRecord(extra));
+
+      const result = await deleteAgentConfigRegistry("agent-1", architectEvent);
+
+      expect(result.success).toBe(true);
+      expect(mockRemoveRole).not.toHaveBeenCalled();
+    });
   });
 
   describe("audit row", () => {

@@ -2559,6 +2559,17 @@ export const ADDITION_ALLOWLIST: AllowlistEntry[] = [
       "iam/organizations/account/sts).",
   },
   {
+    logicalId: "PermissionsBoundariesImportRoleBoundaryEF3217FF",
+    justification:
+      "CIT-218: permissions boundary for citadel-imp-* roles, the per-import " +
+      "invoke roles of administrator-approved platform-account imports " +
+      "(lambda:InvokeFunction, bedrock-agentcore:InvokeAgentRuntime and " +
+      "bedrock:InvokeAgent in this account; denies those invokes on " +
+      "Project=Citadel resources, and iam/organizations/account/sts). A new, " +
+      "stateless IAM::ManagedPolicy beside the other three family boundaries; " +
+      "it grants nothing.",
+  },
+  {
     logicalId: "AgenticAIApiReconcileIntegrationResolverF948F31B",
     justification:
       "CIT-600: Mutation.reconcileIntegration resolver on the existing " +
@@ -3014,29 +3025,60 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
       conditionKeys: [],
       conditions: [],
     },
-    // Explicit Deny on Project=Citadel-tagged functions and runtimes so the
-    // import test/probe/describe calls cannot reach platform resources.
-    // Deny statements only narrow the role's existing wildcard Allows.
+    // CIT-218: the account-wide invoke allows of this role (function:*,
+    // execute-api:*, runtime/*, agent-alias/*) and the Project=Citadel Deny
+    // that narrowed them are gone; the role holds no invoke action. An approved
+    // platform-account import is invoked under its own citadel-imp-<id> role.
+    // The resolver mints those roles only under the import permissions
+    // boundary (the conditioned create/put statement), manages them (read,
+    // tag, delete), may not change a boundary on any role (Deny), and assumes
+    // them in its own account without an external id. Confirmed via
+    // `bash scripts/split-gates.sh dev`.
     {
-      effect: "Deny",
-      actions: ["lambda:InvokeFunction"],
-      resources: ["arn:aws:lambda:*:000000000000:function:*"],
+      effect: "Allow",
+      actions: ["iam:CreateRole", "iam:PutRolePolicy"],
+      resources: ["arn:aws:iam::000000000000:role/citadel-imp-*"],
       notActions: [],
       notResources: [],
-      conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
-      conditions: ['StringEquals:aws:ResourceTag/Project=["Citadel"]'],
+      conditionKeys: ["StringEquals:iam:PermissionsBoundary"],
+      conditions: [
+        'StringEquals:iam:PermissionsBoundary=["arn:aws:iam::000000000000:policy/citadel-boundary-imp-dev"]',
+      ],
+    },
+    {
+      effect: "Allow",
+      actions: [
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:GetRole",
+        "iam:TagRole",
+      ],
+      resources: ["arn:aws:iam::000000000000:role/citadel-imp-*"],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
     },
     {
       effect: "Deny",
-      actions: ["bedrock-agentcore:InvokeAgentRuntime", "bedrock:InvokeAgent"],
-      resources: [
-        "arn:aws:bedrock-agentcore:*:000000000000:runtime/*",
-        "arn:aws:bedrock:*:000000000000:agent-alias/*",
+      actions: [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
       ],
+      resources: ["arn:aws:iam::000000000000:role/*"],
       notActions: [],
       notResources: [],
-      conditionKeys: ["StringEquals:aws:ResourceTag/Project"],
-      conditions: ['StringEquals:aws:ResourceTag/Project=["Citadel"]'],
+      conditionKeys: [],
+      conditions: [],
+    },
+    {
+      effect: "Allow",
+      actions: ["sts:AssumeRole"],
+      resources: ["arn:aws:iam::000000000000:role/citadel-imp-*"],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
     },
   ],
   // AgentImportManifestResultHandlerAC7A0B8E is merged into its existing

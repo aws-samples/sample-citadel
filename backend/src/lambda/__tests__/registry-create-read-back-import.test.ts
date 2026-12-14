@@ -8,6 +8,12 @@
 const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrgFromEvent(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdminFromEvent(...args),

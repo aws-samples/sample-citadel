@@ -480,6 +480,113 @@ describe("datastore boundary covers every adapter policy that is minted onto a r
   });
 });
 
+describe("import boundary (CIT-218)", () => {
+  const doc = docOf("import");
+
+  test("is the fourth family: its own prefix, policy name, variable and scope", () => {
+    expect(BOUNDARY_FAMILIES).toContain("import");
+    expect(BOUNDARY_ROLE_PREFIX.import).toBe("citadel-imp-");
+    expect(boundaryPolicyName("import", "dev")).toBe(
+      "citadel-boundary-imp-dev",
+    );
+    expect(BOUNDARY_ARN_ENV_VAR.import).toBe("PERMISSIONS_BOUNDARY_ARN_IMPORT");
+    expect(boundaryFamilyForScope("import")).toBe("import");
+    expect(boundaryFamilyForRoleName("citadel-imp-rec-1")).toBe("import");
+  });
+
+  test("a citadel-imp role never falls in another family, and the others never in this one", () => {
+    expect(boundaryFamilyForRoleName("citadel-int-x")).toBe("integration");
+    expect(boundaryFamilyForRoleName("citadel-agent-imp-x")).toBe("agent");
+    expect(boundaryFamilyForRoleName("citadel-impx")).toBeUndefined();
+  });
+
+  test.each([
+    [
+      "lambda:InvokeFunction",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "bedrock-agentcore:InvokeAgentRuntime",
+      `arn:aws:bedrock-agentcore:eu-west-1:${ACCOUNT}:runtime/r1/runtime-endpoint/DEFAULT`,
+    ],
+    [
+      "bedrock:InvokeAgent",
+      `arn:aws:bedrock:eu-west-1:${ACCOUNT}:agent-alias/A1/B1`,
+    ],
+  ])(
+    "allows %s on a resource of this account in any region",
+    (action, resource) => {
+      expect(boundaryPermits(doc, action, resource)).toBe(true);
+    },
+  );
+
+  test.each([
+    [
+      "lambda:InvokeFunction",
+      "arn:aws:lambda:eu-west-1:999999999999:function:orders",
+    ],
+    [
+      "bedrock-agentcore:InvokeAgentRuntime",
+      "arn:aws:bedrock-agentcore:eu-west-1:999999999999:runtime/r1",
+    ],
+    [
+      "bedrock:InvokeAgent",
+      "arn:aws:bedrock:eu-west-1:999999999999:agent-alias/A1/B1",
+    ],
+    [
+      "lambda:InvokeFunctionUrl",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "execute-api:Invoke",
+      `arn:aws:execute-api:eu-west-1:${ACCOUNT}:api/stage/GET/x`,
+    ],
+    ["bedrock:InvokeModel", `arn:aws:bedrock:eu-west-1::foundation-model/m`],
+    [
+      "secretsmanager:GetSecretValue",
+      `arn:aws:secretsmanager:eu-west-1:${ACCOUNT}:secret:s`,
+    ],
+    ["sts:AssumeRole", `arn:aws:iam::${ACCOUNT}:role/citadel-ds-x`],
+  ])("does not allow %s on %s", (action, resource) => {
+    expect(boundaryPermits(doc, action, resource)).toBe(false);
+  });
+
+  test("denies the invoke of every Project=Citadel-tagged function, runtime and agent alias", () => {
+    const deny = denies(doc).find(
+      (s) => s.Sid === "DenyInvokeOfPlatformResources",
+    );
+    expect(deny).toBeDefined();
+    expect(deny!.Condition).toEqual({
+      StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+    });
+    expect([...deny!.Action].sort()).toEqual([
+      "bedrock-agentcore:InvokeAgentRuntime",
+      "bedrock:InvokeAgent",
+      "lambda:InvokeFunction",
+    ]);
+    // Same actions as the allows: nothing the role may do is outside the deny.
+    const allowed = allows(doc)
+      .flatMap((s) => s.Action)
+      .sort();
+    expect(allowed).toEqual([...deny!.Action].sort());
+  });
+
+  test("denies every sts action and the control planes", () => {
+    const ids = denies(doc).map((s) => s.Sid);
+    expect(ids).toEqual(
+      expect.arrayContaining(["DenyControlPlane", "DenyAllRoleAssumption"]),
+    );
+  });
+
+  test("no other family document carries the import statements", () => {
+    for (const family of ["agent", "datastore", "integration"] as const) {
+      const text = JSON.stringify(docOf(family));
+      expect(text).not.toContain("AllowImportedLambdaInvoke");
+      expect(text).not.toContain("DenyInvokeOfPlatformResources");
+    }
+  });
+});
+
 describe("readBoundaryArn", () => {
   const env = (value: string | undefined, family: BoundaryFamily) =>
     value === undefined ? {} : { [BOUNDARY_ARN_ENV_VAR[family]]: value };

@@ -36,7 +36,8 @@ import {
   readBoundaryArn,
 } from "./permissions-boundary";
 
-export type PolicyScope = "datastore" | "integration" | "agent" | "eval";
+export type PolicyScope =
+  "datastore" | "integration" | "agent" | "eval" | "import";
 
 export type ScopedCredentials = {
   accessKeyId: string;
@@ -56,6 +57,8 @@ const SCOPE_PREFIXES: Record<PolicyScope, string> = {
   // CIT-102: per-eval-run scoped role (citadel-eval-{evalRunId}) — reuses
   // ensureRole/assumeScopedRole verbatim, no new IAM machinery.
   eval: "citadel-eval-",
+  // CIT-218: per-import invoke role of a same-account imported agent.
+  import: "citadel-imp-",
 };
 
 const INLINE_POLICY_NAME = "DataStoreAccess";
@@ -72,6 +75,7 @@ const VENDED_PREFIXES = [
   "citadel-ds-",
   "citadel-int-",
   "citadel-eval-",
+  "citadel-imp-",
 ];
 
 /**
@@ -220,7 +224,8 @@ export class PolicyManager {
       value === "datastore" ||
       value === "integration" ||
       value === "agent" ||
-      value === "eval"
+      value === "eval" ||
+      value === "import"
     );
   }
 
@@ -433,7 +438,9 @@ export class PolicyManager {
               ? "citadel:datastore"
               : scope === "integration"
                 ? "citadel:integration"
-                : "citadel:agent";
+                : scope === "import"
+                  ? "citadel:import"
+                  : "citadel:agent";
           iamTags.push({ Key: scopeTagKey, Value: resourceTags.agentId });
         }
 

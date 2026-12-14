@@ -2,11 +2,13 @@
  * CIT-557: every grant that lets a Lambda mint IAM roles is conditioned on the
  * family's permissions boundary.
  *
- * Three stacks hold such grants (BackendStack: the datastore resolver and the
+ * Four stacks hold such grants (BackendStack: the datastore resolver and the
  * integration resolver; ArbiterStack: credential vender and worker wrapper;
- * GatewayStack: publish handler). The integration resolver is the only
- * function that mints citadel-int-* roles (CIT-782, which reverses CIT-595's
- * "no function mints them"). The test synthesises each one and reads the real policy
+ * GatewayStack: publish handler; RegistryStack: the import resolver). The
+ * integration resolver is the only function that mints citadel-int-* roles
+ * (CIT-782, which reverses CIT-595's "no function mints them"), and the import
+ * resolver the only one that mints citadel-imp-* roles (CIT-218). The test
+ * synthesises each one and reads the real policy
  * documents, so a grant written by hand, by a helper or by a CDK `grant*`
  * call is judged by what CloudFormation receives. A second check scans the
  * CDK sources so a stack this test does not synthesise cannot add a raw grant.
@@ -14,6 +16,7 @@
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
 import * as appsync from "aws-cdk-lib/aws-appsync";
+import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -36,6 +39,7 @@ scaffoldArbiterStubs();
 import { ArbiterStack } from "../lib/arbiter-stack";
 import { BackendStack } from "../lib/backend-stack";
 import { GatewayStack } from "../lib/gateway-stack";
+import { RegistryStack } from "../lib/registry-stack";
 import {
   BOUNDARY_ARN_ENV_VAR,
   BOUNDARY_FAMILIES,
@@ -134,6 +138,10 @@ const INTEGRATION_RESOLVER_POLICY =
   "IntegrationResolverFunctionServiceRoleDefaultPolicy";
 const GATEWAY_REGISTRATION_POLICY =
   "GatewayRegistrationHandlerServiceRoleDefaultPolicy";
+const IMPORT_RESOLVER_POLICY =
+  "AgentImportResolverFunctionServiceRoleDefaultPolicy";
+const AGENT_CONFIG_RESOLVER_POLICY =
+  "AgentConfigResolverFunctionServiceRoleDefaultPolicy";
 
 /** An Allow statement that creates a role or writes a role's policy. */
 function isMintingStatement(stmt: CfnStatement): boolean {
@@ -258,14 +266,70 @@ function createGatewayStack(): Synthesised {
   return { label: "GatewayStack", template: Template.fromStack(stack) };
 }
 
+function createRegistryStack(): Synthesised {
+  const app = new cdk.App();
+  const host = new cdk.Stack(app, "GuardRegistryHost", {
+    env: { account: ACCOUNT, region: REGION },
+  });
+  const mkTable = (id: string, name: string) =>
+    new dynamodb.Table(host, id, {
+      tableName: name,
+      partitionKey: { name: "pk", type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+  const stack = new RegistryStack(app, "GuardRegistryStack", {
+    environment: ENVIRONMENT,
+    env: { account: ACCOUNT, region: REGION },
+    appSyncApi: new appsync.GraphqlApi(host, "MockApi", {
+      name: "mock-api",
+      schema: appsync.SchemaFile.fromAsset(
+        path.resolve(__dirname, "../src/schema/schema.graphql"),
+      ),
+    }),
+    agentEventBus: new events.EventBus(host, "AgentEventBus", {
+      eventBusName: "citadel-agents-test",
+    }),
+    appsTable: mkTable("AppsTable", "citadel-apps-test"),
+    workflowsTable: mkTable("WorkflowsTable", "citadel-workflows-test"),
+    agentConfigTable: mkTable("AgentConfigTable", "citadel-agent-config-test"),
+    modelCatalogTable: mkTable(
+      "ModelCatalogTable",
+      "citadel-model-catalog-test",
+    ),
+    idempotencyTable: mkTable("IdempotencyTable", "citadel-idempotency-test"),
+    userPool: new cognito.UserPool(host, "UserPool"),
+    adrsTable: mkTable("AdrsTable", "citadel-adrs-test"),
+    organisationTable: mkTable(
+      "OrganisationTable",
+      "citadel-organisations-test",
+    ),
+    projectsTable: mkTable("ProjectsTable", "citadel-projects-test"),
+    userOrgMembershipTable: mkTable(
+      "UserOrgMembershipTable",
+      "citadel-user-org-membership-test",
+    ),
+  });
+  return { label: "RegistryStack", template: Template.fromStack(stack) };
+}
+
+function createAllStacks(): Synthesised[] {
+  return [
+    createBackendStack(),
+    createArbiterStack(),
+    createGatewayStack(),
+    createRegistryStack(),
+  ];
+}
+
 describe("CIT-557 role-minting grants carry the permissions boundary condition", () => {
   let stacks: Synthesised[];
 
   beforeAll(() => {
-    stacks = [createBackendStack(), createArbiterStack(), createGatewayStack()];
+    stacks = createAllStacks();
   });
 
-  test("the three stacks hold role-minting grants for the agent, datastore and integration families", () => {
+  test("the four stacks hold role-minting grants for the agent, datastore, integration and import families", () => {
     const families = new Set<BoundaryFamily>();
     let count = 0;
     for (const { template } of stacks) {
@@ -278,11 +342,18 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
       }
     }
     // vender, worker wrapper, publish handler, datastore resolver,
-    // integration resolver
-    expect(count).toBeGreaterThanOrEqual(5);
+    // integration resolver, import resolver
+    expect(count).toBeGreaterThanOrEqual(6);
     // The integration resolver mints citadel-int-* roles for AWS_LAMBDA
     // integrations that name a capability broker (CIT-782).
-    expect([...families].sort()).toEqual(["agent", "datastore", "integration"]);
+    // The import resolver mints citadel-imp-* roles for the approved
+    // platform-account imports (CIT-218).
+    expect([...families].sort()).toEqual([
+      "agent",
+      "datastore",
+      "import",
+      "integration",
+    ]);
   });
 
   test("only the integration resolver holds an allow on role creation or role policy writes for citadel-int-* roles", () => {
@@ -354,6 +425,107 @@ describe("CIT-557 role-minting grants carry the permissions boundary condition",
         `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
       ]);
     }
+  });
+
+  test("only the import resolver holds an allow on role creation or role policy writes for citadel-imp-* roles", () => {
+    const owners: string[] = [];
+    for (const { template } of stacks) {
+      for (const { owner, statement } of allStatementsWithOwner(template)) {
+        if (
+          isMintingStatement(statement) &&
+          resourcesOf(statement).some((r) => familyOfResource(r) === "import")
+        ) {
+          owners.push(owner);
+        }
+      }
+    }
+    expect(owners).toHaveLength(1);
+    expect(owners[0]).toContain(IMPORT_RESOLVER_POLICY);
+  });
+
+  test("the import resolver may mint only citadel-imp-* roles, under the import boundary", () => {
+    const registry = stacks.find((s) => s.label === "RegistryStack")!;
+    const minting = allStatementsWithOwner(registry.template).filter(
+      ({ owner, statement }) =>
+        owner.includes(IMPORT_RESOLVER_POLICY) && isMintingStatement(statement),
+    );
+    expect(minting).toHaveLength(1);
+    const { statement } = minting[0];
+    expect(actionsOf(statement).sort()).toEqual([
+      "iam:CreateRole",
+      "iam:PutRolePolicy",
+    ]);
+    expect(resourcesOf(statement)).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+    ]);
+    expect(statement.Condition?.StringEquals?.["iam:PermissionsBoundary"]).toBe(
+      boundaryPolicyArn("import", ACCOUNT, ENVIRONMENT),
+    );
+  });
+
+  test("the import resolver allows no other IAM action than minting and the management of citadel-imp-* roles", () => {
+    const registry = stacks.find((s) => s.label === "RegistryStack")!;
+    const iamActions = new Map<string, string[]>();
+    for (const { owner, statement } of allStatementsWithOwner(
+      registry.template,
+    )) {
+      if (!owner.includes(IMPORT_RESOLVER_POLICY)) continue;
+      if (statement.Effect !== "Allow") continue;
+      for (const a of actionsOf(statement).filter((x) =>
+        x.startsWith("iam:"),
+      )) {
+        iamActions.set(a, [
+          ...(iamActions.get(a) ?? []),
+          ...resourcesOf(statement),
+        ]);
+      }
+    }
+    expect([...iamActions.keys()].sort()).toEqual([
+      "iam:CreateRole",
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+      "iam:GetRole",
+      "iam:PutRolePolicy",
+      "iam:TagRole",
+    ]);
+    for (const resources of iamActions.values()) {
+      expect([...new Set(resources)]).toEqual([
+        `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+      ]);
+    }
+  });
+
+  test("the agent configuration resolver can delete citadel-imp-* roles and cannot create or change one", () => {
+    const backend = stacks.find((s) => s.label === "BackendStack")!;
+    const iamWrites = allStatementsWithOwner(backend.template).filter(
+      ({ owner, statement }) =>
+        owner.includes(AGENT_CONFIG_RESOLVER_POLICY) &&
+        statement.Effect === "Allow" &&
+        actionsOf(statement).some(
+          (a) => a.startsWith("iam:") && !/^iam:(Get|List)/.test(a),
+        ),
+    );
+    expect(iamWrites).toHaveLength(1);
+    const { statement } = iamWrites[0];
+    expect(actionsOf(statement).sort()).toEqual([
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+    ]);
+    expect(resourcesOf(statement)).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+    ]);
+    expect(isMintingStatement(statement)).toBe(false);
+  });
+
+  test("the message handler holds no IAM action at all", () => {
+    const backend = stacks.find((s) => s.label === "BackendStack")!;
+    const iamActions = allStatementsWithOwner(backend.template)
+      .filter(({ owner }) =>
+        owner.includes("AgentMessageHandlerFunctionServiceRoleDefaultPolicy"),
+      )
+      .flatMap(({ statement }) => actionsOf(statement))
+      .filter((a) => a.startsWith("iam:"));
+    expect(iamActions).toEqual([]);
   });
 
   test("the gateway registration handler can delete citadel-int-* roles and cannot create or change one", () => {
@@ -472,13 +644,14 @@ describe("CIT-557 functions that mint roles are told their boundary ARN", () => 
   const minters: Array<[string, string, BoundaryFamily[]]> = [
     ["BackendStack", "datastore-resolver.handler", ["datastore"]],
     ["BackendStack", "integration-resolver.handler", ["integration"]],
+    ["RegistryStack", "agent-import-resolver.handler", ["import"]],
     ["ArbiterStack", "agent-credential-vender.handler", ["agent"]],
     ["GatewayStack", "app-publish-handler.handler", ["agent"]],
   ];
   let stacks: Synthesised[];
 
   beforeAll(() => {
-    stacks = [createBackendStack(), createArbiterStack(), createGatewayStack()];
+    stacks = createAllStacks();
   });
 
   test.each(minters)(

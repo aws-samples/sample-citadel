@@ -514,7 +514,7 @@ their family permissions boundary
 the backend stack (it creates the boundary policies), `--all` and
 `--backend-only` runs `npm run boundaries:check --prefix backend`, and a
 single-stack deploy of the arbiter or gateway stack runs it first. The check
-lists the `citadel-agent-*`, `citadel-ds-*` and `citadel-int-*` roles read-only
+lists the `citadel-agent-*`, `citadel-ds-*`, `citadel-int-*` and `citadel-imp-*` roles read-only
 (`iam:ListRoles`, `iam:GetRole`, `iam:GetPolicy`) and ends:
 
 | Exit | Meaning | `deploy.sh` |

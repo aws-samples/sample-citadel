@@ -1,6 +1,6 @@
 /**
  * Tests for attach-permissions-boundaries.ts (CIT-557): lists the existing
- * citadel-agent-*, citadel-ds-* and citadel-int-* roles that lack their
+ * citadel-agent-*, citadel-ds-*, citadel-int-* and citadel-imp-* roles that lack their
  * family's permissions boundary, and attaches it with --apply.
  *
  * A stateful fake IAM client stands in for the account: it holds roles, their
@@ -27,6 +27,7 @@ const ENV = "dev";
 const AGENT_BOUNDARY = boundaryPolicyArn("agent", ACCOUNT, ENV);
 const DS_BOUNDARY = boundaryPolicyArn("datastore", ACCOUNT, ENV);
 const INT_BOUNDARY = boundaryPolicyArn("integration", ACCOUNT, ENV);
+const IMP_BOUNDARY = boundaryPolicyArn("import", ACCOUNT, ENV);
 
 interface FakeRole {
   boundary?: string;
@@ -48,7 +49,7 @@ function createFakeIam(
   opts: { policies?: string[]; pageSize?: number; failPut?: string[] } = {},
 ) {
   const existing = new Set(
-    opts.policies ?? [AGENT_BOUNDARY, DS_BOUNDARY, INT_BOUNDARY],
+    opts.policies ?? [AGENT_BOUNDARY, DS_BOUNDARY, INT_BOUNDARY, IMP_BOUNDARY],
   );
   const state = new Map(Object.entries(roles));
   const writes: Array<{ roleName: string; boundary: string }> = [];
@@ -234,6 +235,7 @@ describe("runAttach", () => {
       "citadel-agent-a1": {},
       "citadel-ds-d1": { policy: dsPolicy },
       "citadel-int-i1": {},
+      "citadel-imp-m1": {},
     });
     const summary = await runAttach(
       { environment: ENV, apply: false },
@@ -244,6 +246,7 @@ describe("runAttach", () => {
     expect(summary.roles.map((r) => [r.roleName, r.status]).sort()).toEqual([
       ["citadel-agent-a1", "would-attach"],
       ["citadel-ds-d1", "would-attach"],
+      ["citadel-imp-m1", "would-attach"],
       ["citadel-int-i1", "would-attach"],
     ]);
     expect(summary.errors).toBe(0);
@@ -255,6 +258,7 @@ describe("runAttach", () => {
       "citadel-ds-d1": {},
       "citadel-ds-kb-svc-k1": {},
       "citadel-int-i1": {},
+      "citadel-imp-m1": {},
     });
     const summary = await runAttach(
       { environment: ENV, apply: true },
@@ -267,6 +271,7 @@ describe("runAttach", () => {
       { roleName: "citadel-agent-a1", boundary: AGENT_BOUNDARY },
       { roleName: "citadel-ds-d1", boundary: DS_BOUNDARY },
       { roleName: "citadel-ds-kb-svc-k1", boundary: DS_BOUNDARY },
+      { roleName: "citadel-imp-m1", boundary: IMP_BOUNDARY },
       { roleName: "citadel-int-i1", boundary: INT_BOUNDARY },
     ]);
     expect(summary.roles.every((r) => r.status === "attached")).toBe(true);
@@ -313,7 +318,7 @@ describe("runAttach", () => {
     expect(fake.writes).toEqual([]);
   });
 
-  test("roles outside the three families are left alone; eval roles are reported", async () => {
+  test("roles outside the four families are left alone; eval roles are reported", async () => {
     const fake = createFakeIam({
       "citadel-eval-run1": {},
       "citadel-backend-dev-ServiceRole": {},

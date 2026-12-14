@@ -6,6 +6,12 @@
  * idempotence property. Mirrors the mocking style of
  * agent-config-resolver-registry-crud.test.ts.
  */
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 // The platform-admin write confinement (CIT-657 PR 6) has its own suite
 // (agent-import-resolver-admin-write-confinement.test.ts); these tests use an
 // auth-event fake that does not carry the claim readers it needs.

@@ -47,6 +47,8 @@ import {
 } from "../utils/invocation-external-id";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { evaluateImportActivationGate } from "../utils/import-activation-gate";
+import { removeImportInvokeRole } from "../utils/import-invoke-role";
+import { PolicyManager } from "../utils/policy-manager";
 import { publishEvent } from "../utils/events";
 import {
   LedgerWriteError,
@@ -1957,6 +1959,14 @@ function isGatewayPublished(record: {
   }
 }
 
+let importRolePolicyManager: PolicyManager | undefined;
+
+/** One PolicyManager per Lambda container, built on first use. */
+function getImportRolePolicyManager(): PolicyManager {
+  importRolePolicyManager ??= new PolicyManager();
+  return importRolePolicyManager;
+}
+
 /**
  * Registry-backed delete: deletes the resource from the Registry.
  * Returns success/failure object matching the existing shape.
@@ -2079,6 +2089,28 @@ export async function deleteAgentConfigRegistry(
         success: false,
         message: `Cannot delete agent ${agentId}: the audit record could not be written (${err.message}). Nothing was deleted.`,
       };
+    }
+
+    // CIT-218: the invoke role of a platform-account import goes with the
+    // record, so no role outlives the agent it was minted for. A failure keeps
+    // the record (the delete can be retried); a role that is already gone is
+    // success.
+    const storedInvocation = registryService.deserializeCustomMetadata<{
+      invocation?: { protocol?: string };
+    }>(existing.customDescriptorContent ?? null, {}).invocation;
+    if (isImportInvokeProtocol(storedInvocation?.protocol)) {
+      try {
+        await removeImportInvokeRole(getImportRolePolicyManager(), agentId);
+      } catch (err) {
+        console.error(
+          "deleteAgentConfigRegistry: invoke role delete failed",
+          err,
+        );
+        return {
+          success: false,
+          message: `Cannot delete agent ${agentId}: its invoke role could not be removed. The agent was not deleted; retry the delete.`,
+        };
+      }
     }
 
     await registryService.deleteResource("agent", agentId);
