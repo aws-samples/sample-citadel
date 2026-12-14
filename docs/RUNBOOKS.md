@@ -74,6 +74,7 @@ Procedures
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
 - [Binding unbound agent code](#binding-unbound-agent-code)
+- [Platform check (deploy verification under the strict live-membership mode)](#platform-check)
 - [Set up the cap-mail sender](#cap-mail-sender-setup)
 - [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
 
@@ -1511,6 +1512,40 @@ For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes 
 **What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor.
 
 **Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
+
+<a id="platform-check"></a>
+
+## Platform check (deploy verification under the strict live-membership mode)
+
+This is a read-only check, not an alarm. Under `/citadel/authz/live-membership/<env>` = `strict`, a caller that has no membership row is refused by every resolver that runs the live check, so an operator host with no Cognito user cannot send the agent list query or the query behind an agent's Code tab (CIT-815). The platform check function answers the same two questions server-side, with its own identity, and returns counts and states only. It cannot write, approve or register anything: write steps stay with a signed-in admin.
+
+**Who can call it.** Only an IAM principal that holds `lambda:InvokeFunction` on it. It has no AppSync data source, no function URL, no resource policy and no trigger, and a synth guard (`backend/test/registry-stack-platform-check.guard.test.ts`) fails when any of them appears. The operator's identity policy needs `lambda:InvokeFunction` on the function and `cloudformation:DescribeStacks` to read its name.
+
+**What it can read.** Its role holds `dynamodb:Scan` on the agents table, `s3:GetObject` on `agents/*/*` of the code bucket (record-scoped keys only, the same scope as the agent code resolver) and `s3:ListBucket` on that bucket, which turns a missing key into a 404. Nothing else. It reads the agents table's cache rows, not the registry, so a row that lags its registry record shows the cache state (the lag report is a separate check).
+
+**Invoke.** The function's name is the output `PlatformCheckFunctionName` of `citadel-registry-<env>`:
+
+```bash
+FN=$(aws cloudformation describe-stacks --stack-name citadel-registry-<env> \
+  --query "Stacks[0].Outputs[?OutputKey=='PlatformCheckFunctionName'].OutputValue" --output text)
+aws lambda invoke --function-name "$FN" --cli-binary-format raw-in-base64-out \
+  --cli-read-timeout 330 --payload '{"check":"all"}' out.json && cat out.json
+```
+
+`check` is `list-agents`, `code-binding` or `all` (the default). Any other value answers `{"overall":"ERROR","reason":"unknown_check"}` and reads nothing.
+
+**The answer.** `{version, environment, generatedAt, overall, checks}`. Every string in it is `PASS`, `FAIL`, `ERROR`, a fixed reason code, the environment name or a time; no agent id, name, organisation, code or error text can appear (a handler test feeds hostile row values and asserts it). `overall` is `ERROR` when any check is, else `FAIL` when any check is, else `PASS`.
+
+| Check          | Fields                                                                                                                                                                                                                                                                         | `FAIL` when                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `list-agents`  | `rows`; `rowsWithoutAgentId`; `stored` (counts of stored state: `active`, `inactive`, `maintenance`, `absent`, `pending`, `unmapped`); `notRunnable` (= `unmapped`, served `inactive`)                                                                                         | `rowsWithoutAgentId` is above 0: the list drops such a row                                                                  |
+| `code-binding` | `totals`, `byClass` (`system`, `tenant`, `unknown` organisation) with `rows`, `unbound`, `boundOk`, `objectMissing`, `keyMismatch`, `digestMismatch`, `invalidKey`, `readError`, `notChecked`; `byStatus` (`rows`, `bound`, `unbound` per registry status, `none` and `other`) | `keyMismatch`, `digestMismatch`, `invalidKey` or `readError` is above 0: `getAgentCode` would raise an error for such a row |
+
+The `code-binding` steps follow `getAgentCode` (`backend/src/lambda/agent-code-resolver.ts`): derive the record-scoped key, read the binding, compare the key, read the object, compare its SHA-256. An `unbound` row and an `objectMissing` row are counted and do not fail the check, because `getAgentCode` answers the placeholder code for them. `notChecked` counts bound rows past the read cap (`PLATFORM_CHECK_MAX_OBJECTS`, default 2000); with any, the check is `ERROR` (`object_cap_reached`) unless a row already failed it. A scan that fails or does not finish in 500 pages answers `ERROR` with `scan_failed` or `scan_incomplete`.
+
+**Reading it for the deploy verification.** The agent list check passes when `list-agents` is `PASS`; report `rows` and `notRunnable`. The Code tab check passes when `code-binding` is `PASS`; a sentinel (seeded) agent that names a code file is bound with its object when `byClass.system` shows `boundOk` for it and no `objectMissing`. A `FAIL` names no row: find it by the class and status counts, then read the agent's record with an admin sign-in.
+
+**Escalation.** A `FAIL` that stays after a second invocation goes to the platform on-call engineer with the JSON answer, which holds no tenant content.
 
 <a id="cap-mail-sender-setup"></a>
 

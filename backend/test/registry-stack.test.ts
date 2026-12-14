@@ -1026,9 +1026,9 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
   });
 
   // --- moved constructs present ---
-  test("defines exactly 9 Lambda functions (the moved set)", () => {
+  test("defines exactly 10 Lambda functions (the moved set plus the platform check function, CIT-815)", () => {
     const fns = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(fns)).toHaveLength(9);
+    expect(Object.keys(fns)).toHaveLength(10);
   });
 
   test("defines exactly 3 EventBridge rules (AgentImportManifestResult, RegistrySync, FabricationEvent)", () => {
