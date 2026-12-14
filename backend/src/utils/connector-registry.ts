@@ -406,6 +406,30 @@ export function validateConfiguration(
 }
 
 /**
+ * Validate the configuration of a capability broker integration (CIT-813): an
+ * AWS_LAMBDA integration whose `lambdaArn` names a platform broker. It needs
+ * only `lambdaArn`. The broker's own keys (`allowedRecipientDomains`,
+ * `endpoints`) are read and checked by the broker on every call, and the
+ * gateway fields (`toolSchema`, `region`) are not used, so none is required.
+ */
+export function validateBrokerConfiguration(config: unknown): ValidationResult {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    return {
+      valid: false,
+      errors: ["Missing required field: lambdaArn"],
+    };
+  }
+  const lambdaArn = (config as Record<string, unknown>).lambdaArn;
+  if (typeof lambdaArn !== "string" || lambdaArn.trim().length === 0) {
+    return {
+      valid: false,
+      errors: ["Missing required field: lambdaArn"],
+    };
+  }
+  return { valid: true, errors: [] };
+}
+
+/**
  * Get all connector types
  */
 export function getAllConnectorTypes(): string[] {

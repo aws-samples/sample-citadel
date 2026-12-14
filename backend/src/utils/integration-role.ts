@@ -88,6 +88,30 @@ export function capabilityBrokerArn(
   return `arn:aws:lambda:${ctx.region}:${ctx.accountId}:function:${name}`;
 }
 
+/**
+ * True for a broker integration (CIT-813): an AWS_LAMBDA row whose `lambdaArn`
+ * names a broker of this account, region and environment and that holds no
+ * secret. A broker row skips the gateway path, so it has no secret, no
+ * parameters and no gateway target. A row that has a secret took the gateway
+ * path before this kind existed and keeps it.
+ */
+export function isBrokerIntegrationRow(
+  row: {
+    readonly integrationType?: unknown;
+    readonly secretArn?: unknown;
+    readonly config?: unknown;
+  },
+  ctx: BrokerContext,
+): boolean {
+  if (row.integrationType !== "AWS_LAMBDA" || row.secretArn) return false;
+  const config = row.config;
+  if (config === null || typeof config !== "object") return false;
+  return (
+    capabilityBrokerArn((config as Record<string, unknown>).lambdaArn, ctx) !==
+    undefined
+  );
+}
+
 /** The whole inline policy of an integration role: invoke one broker URL. */
 export function computeBrokerRolePolicies(
   brokerArn: string,

@@ -277,7 +277,30 @@ Execute custom business logic via Lambda functions as MCP tools.
 **Required IAM Permissions:**
 - `lambda:InvokeFunction` - To invoke the Lambda function
 
-**Capability brokers:** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), Citadel also creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
+**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path:
+
+- It needs only `config.lambdaArn` and the broker's own keys (below). It takes no execution role, no tool schema and no region. The `credentials` argument is required by the GraphQL schema, so send `{}`; anything sent in it is not stored.
+- Citadel creates no secret, no SSM parameters and no gateway target, and emits no `integration.connect.requested` event. The row starts `CONFIGURED`, which a broker already accepts.
+- Citadel creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role and takes the gateway path above.
+- **Test Connection** reads the broker's function URL configuration (`lambda:GetFunctionUrlConfig`) and passes when the broker exists and its URL requires `AWS_IAM` signing. It moves the integration to `TESTED`. It does not call the broker, so it proves that the broker is deployed and locked, not that a call works. There is no Connect step: `connectIntegration` is refused for a broker integration, and a `CONFIGURED` or `TESTED` one is already usable.
+- An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead.
+- An integration that names a broker only by a wrong account, region or environment is not a broker integration, so it fails validation as a gateway integration would.
+
+In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys.
+
+```graphql
+mutation {
+  createIntegration(input: {
+    integrationType: AWS_LAMBDA
+    name: "Docs reader"
+    orgId: "<your organisation id>"
+    credentials: "{}"
+    config: "{\"lambdaArn\": \"arn:aws:lambda:<region>:<account>:function:citadel-cap-docparse-<environment>\"}"
+  }) { integrationId status }
+}
+```
+
+Who may do this: a signed-in architect of the organisation (the `registry:create` and `registry:update` permissions), or a platform admin for their own organisation. The `org-admin` role alone does not hold them. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
 
 **Mail broker:** an integration whose Lambda Function ARN names `citadel-cap-mail-<environment>` carries `config.allowedRecipientDomains`, the exact domains its agents may send mail to. Without it no recipient is allowed. See [CAP_MAIL.md](CAP_MAIL.md).
 

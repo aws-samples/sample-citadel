@@ -2076,6 +2076,20 @@ export class BackendStack extends cdk.Stack {
       integrationResolverFunction.addToRolePolicy(statement);
     }
 
+    // testIntegration checks a capability broker integration by reading the
+    // broker's function URL configuration (CIT-813): that it exists and
+    // requires AWS_IAM signing. One read action, on the platform's own brokers
+    // of this environment only. It does not invoke a broker.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["lambda:GetFunctionUrlConfig"],
+        resources: [
+          `arn:aws:lambda:${this.region}:${this.account}:function:citadel-cap-*-${props.environment}`,
+        ],
+      }),
+    );
+
     // The resolver holds no sts:AssumeRole on citadel-int-* (CIT-643): it
     // never assumes the roles it mints, and nothing else in this stack does.
     integrationResolverFunction.addToRolePolicy(

@@ -1226,6 +1226,28 @@ if (app.node.tryGetContext("nag") !== "false") {
     );
   }
 
+  // IAM5 — the integration resolver's one read on the platform brokers' function
+  // URLs (CIT-813). `lambda:GetFunctionUrlConfig` on citadel-cap-*-<env> names
+  // the broker functions of this account, region and environment; the
+  // wildcard is the broker name. Only that function holds it.
+  NagSuppressions.addResourceSuppressionsByPath(
+    backendStack,
+    `/${backendStack.stackName}/IntegrationResolverFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "lambda:GetFunctionUrlConfig on the platform capability brokers (citadel-cap-*-<environment>) in this account and region. The wildcard is the broker name; the action is a read and the integration resolver holds no invoke action on them.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:lambda:[a-z0-9-]+:([0-9]{12}|<AWS::AccountId>):function:citadel-cap-\\*-[a-z0-9]+$/g",
+          },
+        ],
+      },
+    ],
+  );
+
   // IAM5 — Registry ARN wildcards for AgentCore registry CRUD operations.
   //
   // appliesTo regex covers TWO token shapes for the same underlying
