@@ -58,6 +58,7 @@ export const AgentDetails: React.FC<AgentDetailsProps> = ({
   const [activeTab, setActiveTab] = useState<TabType>('details');
   const [agentCode, setAgentCode] = useState<string>('// Agent code goes here\n');
   const [originalAgentCode, setOriginalAgentCode] = useState<string>('// Agent code goes here\n');
+  const [codeLoadError, setCodeLoadError] = useState<string | null>(null);
   const [showDeprecateConfirm, setShowDeprecateConfirm] = useState(false);
   // Registry-backed APPROVED agents lose approval on any content edit
   // (backend: agent-config-resolver's content-only update path settles
@@ -180,10 +181,10 @@ def handler(event, context):
         initialTagsRef.current = loadedTags;
         setTagErrors([]);
 
-        // Load code using the agent's name (which matches the S3 key)
-        // rather than the recordId which doesn't have a corresponding file.
-        const codeLookupId = data.name || (config as any)?.name || agentId;
-        loadAgentCode(codeLookupId);
+        // getAgentCode resolves the code from the registry record, so it
+        // takes the record id (the same id getAgentConfig just accepted),
+        // not the agent name.
+        loadAgentCode();
       }
     } catch (err: any) {
       setError(err.message || 'Failed to load agent');
@@ -192,12 +193,12 @@ def handler(event, context):
     }
   };
 
-  const loadAgentCode = async (nameOverride?: string) => {
-    const codeId = nameOverride || agentId;
-    if (!codeId) return;
+  const loadAgentCode = async () => {
+    if (!agentId) return;
 
+    setCodeLoadError(null);
     try {
-      const codeData = await agentConfigService.getAgentCode(codeId);
+      const codeData = await agentConfigService.getAgentCode(agentId);
       if (codeData) {
         console.debug('Loaded code length:', codeData.code.length);
         console.debug('Loaded code:', codeData.code);
@@ -207,7 +208,9 @@ def handler(event, context):
       }
     } catch (err: any) {
       console.error('Error loading agent code:', err);
-      // Don't set error state, just use default code
+      // Say so in the Code tab. Keeping the placeholder silently would show
+      // "// Agent code goes here" as if it were the agent's code.
+      setCodeLoadError(`${err?.message || 'unknown error'} (agent ID ${agentId})`);
     }
   };
 
@@ -618,6 +621,8 @@ def handler(event, context):
               onSave={handleSaveCodeClick}
               onCancel={handleCancelCodeEdit}
               canEdit={canEditAgent}
+              loadError={codeLoadError}
+              onRetry={loadAgentCode}
             />
           </Suspense>
         )}

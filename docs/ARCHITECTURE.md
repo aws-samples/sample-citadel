@@ -268,6 +268,20 @@ All state-mutating operations on workflows, apps, and config use version-based o
 
 The Bedrock model each arbiter role uses is resolved at runtime rather than hardcoded. At cold start the Supervisor, Fabricator, and the intake/extraction agents read a platform config row and a model catalog from DynamoDB (`citadel-model-config-{env}` and `citadel-model-catalog-{env}`) and run a pure, dependency-free resolver. The resolver walks a precedence chain (agent override → org default → slot default → global default), validates the candidate against the slot's requirements (modality, tool use, Converse), and maps it to a cross-region Bedrock inference profile for the deployment region. Every failure mode — missing config, malformed row, disabled model, or read error — falls back to a caller-supplied default, so model configuration can never break dispatch. The catalog is kept current by a daily EventBridge-scheduled sync against the live Bedrock inventory (also triggerable on demand) and curated through an admin-only Model Configuration UI. See [MODEL_SELECTION.md](./MODEL_SELECTION.md).
 
+### Console Navigation
+
+The console's side navigation is drawn by `frontend/src/components/AppSidebar.tsx` from the data in `frontend/src/navigation.ts`. Dashboard and Intake Requests sit above three collapsible groups (decision D6, CIT-810):
+
+| Group | Items, in order | Visible to |
+|-------|-----------------|------------|
+| Agentic Studio | Blueprints, Agent Apps, Agent Catalog, Agent Tools, Model Config, Data Stores, Integrations | every role; Model Config is hidden from an org-admin |
+| Operations | Observability, Governance, Approvals | every role; Approvals only to a platform admin (and while the profile loads) |
+| Admin | Team | every role |
+
+Blueprints is the former Agentic Studio page (the blueprint list and the workflow canvas). A group with no visible item is not drawn. Navigation is not access control: each item keeps the visibility it had before the grouping, no URL changed, and the route guards in `App.tsx` and the resolver checks decide who may open a page. The Settings entry that had no page was removed.
+
+The navigation is one `nav` landmark named Main navigation. Each group header is a button with `aria-expanded`, items are links with an `href`, and the current page carries `aria-current="page"`. The group that holds the current page is expanded after each navigation. In the icon rail every item stays reachable, and the sidebar's transitions are off under `prefers-reduced-motion`. On a small screen the navigation opens as a sheet with the same groups.
+
 ## Authentication and Authorization
 
 ### User Authentication

@@ -597,6 +597,10 @@ move the slider. The four possible recommendations are:
 - **`keep-both-strong-evidence`** — overwhelming overlap with
   unique catches in both layers; both are necessary.
 - **`deferred-90d`** — not enough data; revisit in 90 days.
+  The page shows this when the window holds no worker-tool-handler
+  `deny` finding. Permit findings are not counted, so a window with
+  tool-handler permits only still shows it. The card names the window
+  (start date, end date, days) and the deny counts of both scopes.
 
 Click any slice of the Venn to list the `(workflow_id, reason)`
 tuples that contributed to it.

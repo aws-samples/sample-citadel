@@ -76,7 +76,7 @@ interface RecommendationVisual {
   bgClass: string;
   badgeClass: string;
   label: string;
-  subline: (overlapPct: string) => string;
+  subline: (overlapPct: string, report: D4RetrospectiveReport) => string;
 }
 
 const RECOMMENDATION_VISUALS: Record<string, RecommendationVisual> = {
@@ -105,8 +105,8 @@ const RECOMMENDATION_VISUALS: Record<string, RecommendationVisual> = {
     bgClass: 'bg-muted/40',
     badgeClass: 'bg-muted text-muted-foreground border-border',
     label: 'Insufficient evidence — retrospective deferred 90 days',
-    subline: () =>
-      'Fewer than 1 worker-tool-handler finding observed in this window. Defer the retrospective until enough telemetry accumulates — the tool-handler layer may not yet be wired into dispatch, or traffic is too low to draw conclusions.',
+    subline: (_pct, report) =>
+      `No worker-tool-handler deny finding was recorded between ${formatDate(report.windowStart)} and ${formatDate(report.windowEnd)} (${report.windowDays} days), so there is nothing to compare. This page counts deny findings only; permit findings are not counted. In this window: ${report.counts.preFilterTotal} worker-pre-filter deny findings, ${report.counts.toolHandlerTotal} worker-tool-handler deny findings. Choose a longer window, or come back after the tool-handler layer has denied a call.`,
   },
 };
 
@@ -161,6 +161,11 @@ function formatRelative(epochSec: number): string {
   if (hours < 24) return diffMs >= 0 ? `${hours}h ago` : `in ${hours}h`;
   const days = Math.round(hours / 24);
   return diffMs >= 0 ? `${days}d ago` : `in ${days}d`;
+}
+
+function formatDate(epochSec: number): string {
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return 'unknown';
+  return new Date(epochSec * 1000).toISOString().slice(0, 10);
 }
 
 function formatIso(epochSec: number): string {
@@ -309,7 +314,7 @@ function RecommendationBadge({ report }: RecommendationBadgeProps) {
         className="text-muted-foreground text-sm"
         data-testid="d4-recommendation-subline"
       >
-        {visual.subline(overlapPct)}
+        {visual.subline(overlapPct, report)}
       </p>
     </Card>
   );
@@ -430,7 +435,7 @@ function VennDiagram({ report }: VennDiagramProps) {
                 textAnchor="middle"
                 dominantBaseline="middle"
               >
-                less than 1 tool-handler finding observed in this window
+                no worker-tool-handler deny finding in this window
               </text>
             </g>
           </svg>
