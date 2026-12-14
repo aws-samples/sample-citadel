@@ -37,7 +37,9 @@ from tools.state import get_postfab_marker, set_postfab_marker, _internal_update
 from tools.registry_name import sanitize_registry_name
 import request_context
 
-from tools.consent import require_consent, consume_consent, ConsentRequired
+from tools.consent import (
+    require_consent, consume_consent, ConsentRequired, releases_unconsumed_consent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -896,6 +898,7 @@ def check_fabrication_status() -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def activate_agents() -> str:
     """Activate the agents fabricated for this session (consent step 1 of 4).
 
@@ -1115,6 +1118,7 @@ def activate_agents() -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def create_agent_app(confirmed_name: str = "") -> str:
     """Propose or create the Agent App for this session (consent step 2 of 4).
 
@@ -1413,6 +1417,7 @@ def _build_envelope(name: str, node_ids: list[str], edges: list[tuple[str, str]]
 
 
 @tool
+@releases_unconsumed_consent
 def generate_process_blueprint(regenerate: bool = False) -> str:
     """Generate and publish the process blueprint (consent step 3 of 4).
 
@@ -1613,6 +1618,7 @@ def generate_process_blueprint(regenerate: bool = False) -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def import_blueprint_to_app() -> str:
     """Import the published blueprint into the app (consent step 4 of 4).
 

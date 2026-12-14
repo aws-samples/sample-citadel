@@ -9,7 +9,9 @@ from boto3.dynamodb.conditions import Key
 from strands.tools import tool
 from tools.kb import s3_get, s3_put
 from tools.converse_utils import extract_text, capture_converse_usage
-from tools.consent import require_consent, consume_consent, ConsentRequired
+from tools.consent import (
+    require_consent, consume_consent, ConsentRequired, releases_unconsumed_consent,
+)
 from config import bedrock, get_agent_model_id
 from region import deployment_region
 from org_constants import is_visible_org
@@ -710,6 +712,7 @@ def _send_to_fabricator(session_id: str, agent: dict, agent_index: int = 0, tota
 
 
 @tool
+@releases_unconsumed_consent
 def plan_fabrication() -> str:
     """Analyse the technical design and existing factory agents to produce a fabrication plan.
     Returns a JSON result with the plan, a server-minted plan_id, and
@@ -786,6 +789,7 @@ def plan_fabrication() -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def confirm_fabrication_plan(plan_id: str) -> str:
     """Save the confirmed fabrication plan to S3 and queue 'build' agents for fabrication.
     Call this after the user has confirmed the plan from plan_fabrication.
@@ -881,6 +885,7 @@ def confirm_fabrication_plan(plan_id: str) -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def retry_failed_fabrication(agent_names: str = "") -> str:
     """Re-queue fabrication for agents whose build failed or stalled.
 
