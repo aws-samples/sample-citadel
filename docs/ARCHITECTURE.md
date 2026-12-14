@@ -277,7 +277,7 @@ The console's side navigation is drawn by `frontend/src/components/AppSidebar.ts
 | Group | Items, in order | Visible to |
 |-------|-----------------|------------|
 | Agentic Studio | Blueprints, Agent Apps, Agent Catalog, Agent Tools, Model Config, Data Stores, Integrations | every role; Model Config is hidden from an org-admin |
-| Operations | Observability, Governance, Approvals | every role; Approvals only to a platform admin (and while the profile loads) |
+| Operations | Observability, Governance, Approvals | every role; Approvals only to a platform admin, and only once the profile has loaded |
 | Admin | Team | every role |
 
 Blueprints is the former Agentic Studio page (the blueprint list and the workflow canvas). A group with no visible item is not drawn. Navigation is not access control: each item keeps the visibility it had before the grouping, no URL changed, and the route guards in `App.tsx` and the resolver checks decide who may open a page. The Settings entry that had no page was removed.
