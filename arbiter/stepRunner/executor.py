@@ -2345,6 +2345,7 @@ def approve_execution(
     # decision metadata.
     _tool_approvals_clause = ''
     _tool_approvals_value = None
+    _rearmed_calls: list = []
     _record = _approval_requests.get(node_id)
     _pending_calls = sanitize_pending_calls(
         ((_record or {}).get('metadata') or {}).get('calls')
@@ -2374,18 +2375,40 @@ def approve_execution(
         # a node with two gated calls parks on them in turn forever. The
         # dispatch-time conditional consume spends them again, and the tool
         # idempotency ledger keeps an already-run call from running twice.
+        # CIT-808: the sibling keeps the decision of the approver who made it;
+        # this approver only re-armed it (rearmedBy / rearmedAt), and the
+        # request lists the re-armed calls so they are visible.
         _pending_keys = {_c['callKey'] for _c in _pending_calls}
         for _key, _sibling in list(_tool_approvals_value.items()):
             if _key in _pending_keys or not isinstance(_sibling, dict) or not _sibling.get('consumedAt'):
                 continue
-            _tool_approvals_value[_key] = {
-                'decidedBy': decided_by,
-                'decidedAt': now,
+            _rearmed_entry = {
+                'decidedBy': _sibling.get('decidedBy', ''),
+                'decidedAt': _sibling.get('decidedAt', ''),
                 'toolName': _sibling.get('toolName', ''),
                 'argsHash': _sibling.get('argsHash', ''),
+                'rearmedBy': decided_by,
+                'rearmedAt': now,
             }
+            _tool_approvals_value[_key] = _rearmed_entry
+            _rearmed_calls.append(
+                {
+                    'callKey': _key,
+                    'toolName': _rearmed_entry['toolName'],
+                    'argsHash': _rearmed_entry['argsHash'],
+                    'decidedBy': _rearmed_entry['decidedBy'],
+                    'decidedAt': _rearmed_entry['decidedAt'],
+                }
+            )
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
+        if _rearmed_calls:
+            # DynamoDB rejects an alias no expression uses, so declare it only
+            # on the branch that writes the attribute.
+            _names['#rearmedCalls'] = 'rearmedCalls'
+            _tool_approvals_clause += (
+                ', approvalRequests.#nid.#rearmedCalls = :rearmedCalls'
+            )
 
     # Execution-scope approvals (CIT-031 commit 2): a call whose policy has
     # ``cache: execution`` also approves the tool, with any arguments, for
@@ -2434,6 +2457,8 @@ def approve_execution(
     }
     if _tool_approvals_value is not None:
         _approve_values[':toolApprovals'] = _tool_approvals_value
+    if _rearmed_calls:
+        _approve_values[':rearmedCalls'] = _rearmed_calls
     if _exec_approvals_value is not None:
         _approve_values[':toolApprovalsExecution'] = _exec_approvals_value
     try:

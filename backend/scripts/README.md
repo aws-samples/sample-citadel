@@ -442,6 +442,28 @@ npx ts-node --project tsconfig.scripts.json scripts/resync-datastore-roles.ts \
 
 Flags: `--table` (required), `--apply`, `--dry-run` (default). Idempotent.
 
+## backfill-datastore-read-twins
+
+Makes the read-only twin role `citadel-ds-ro-{id}` (`s3:GetObject` on the store's bucket, nothing else) of each connected S3 data store that has none (CIT-787, part 2). The `cap-docparse` broker reads documents through it ([docs/DOCUMENT_BROKER.md](../../docs/DOCUMENT_BROKER.md#how-the-object-is-read)). The data store resolver makes the twin of a store created or connected after the resolver is deployed; this script covers the stores that already exist.
+
+It creates missing twins, writes the policy again when a twin names another bucket, **reports** a twin whose trust is not `[resolver role, broker role]` and changes nothing about it, and **lists** twin roles that no connected S3 store names (orphans). It never deletes a role and never changes the trust of an existing one. A store with a `crossAccountRoleArn`, or a bucket name that is not a plain bucket name, is skipped.
+
+```bash
+# Dry run: reads the table and IAM, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/backfill-datastore-read-twins.ts \
+  --table <datastores-table> \
+  --resolver-role-arn <role arn of the datastore resolver function> \
+  --broker-role-arn <role arn of the citadel-cap-docparse function>
+
+# One store first, then all
+PERMISSIONS_BOUNDARY_ARN_DATASTORE=<citadel-boundary-ds-env policy arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/backfill-datastore-read-twins.ts \
+  --table <datastores-table> --resolver-role-arn <arn> --broker-role-arn <arn> \
+  --data-store-id <id> --apply
+```
+
+Flags: `--table`, `--resolver-role-arn`, `--broker-role-arn` (all required; both roles must be roles of the account and not `citadel-agent-*`), `--data-store-id` (one store; no orphan listing), `--apply`, `--dry-run` (default). `--apply` needs `PERMISSIONS_BOUNDARY_ARN_DATASTORE`. The operator running it is not put in any trust policy: the trusted principals are exactly the two roles named. Idempotent: a second run finds every twin as it should be and changes nothing. Exit code 1 when a store failed.
+
 ## reconcile-seeded-rows
 
 Collapses twin DDB rows for seeded agents into a canonical recordId-keyed

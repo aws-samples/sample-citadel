@@ -279,6 +279,8 @@ Execute custom business logic via Lambda functions as MCP tools.
 
 **Capability brokers:** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), Citadel also creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
 
+**Mail broker:** an integration whose Lambda Function ARN names `citadel-cap-mail-<environment>` carries `config.allowedRecipientDomains`, the exact domains its agents may send mail to. Without it no recipient is allowed. See [CAP_MAIL.md](CAP_MAIL.md).
+
 **HTTP broker:** an integration whose Lambda Function ARN names `citadel-cap-http-<environment>` also carries `config.endpoints`, the list of HTTPS APIs its agents may call: a base URL, the allowed methods and, optionally, the Secrets Manager secret that holds the credential. The secret must be named `/citadel/integrations/<orgId>/cap-http/<name>` and hold `{"value": "<header value>"}`. The agent names an endpoint and a path, never a URL, and the broker refuses private, metadata and redirected targets. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-http-broker-cap-http-cit-785).
 
 **MCP broker (IMAP and other customer-run MCP servers):** an integration whose Lambda Function ARN names `citadel-cap-mcp-<environment>` lets its agents call tools of an MCP server that the customer runs, for example an IMAP mail server. Citadel holds no mailbox credential: the customer's server logs in to the mailbox. Per environment, an operator:
@@ -289,7 +291,7 @@ Execute custom business logic via Lambda functions as MCP tools.
 
 The agent names an endpoint and a tool, never a URL, and the broker refuses private, metadata and redirected targets and any tool that is not listed. Servers that need OAuth 2.0 are not supported. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-mcp-broker-cap-mcp-cit-788).
 
-**Document broker:** an integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` needs no configuration keys. The broker reads a document of an S3 data store of the organisation, once its object reader is wired, which it is not yet. See [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md).
+**Document broker:** an integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` needs no configuration keys. The broker reads a document of an S3 data store of the organisation, through the read-only twin role (`citadel-ds-ro-<id>`) of that store; stores connected before the twin roles existed need the backfill script first. See [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md).
 
 **Troubleshooting:**
 - **Error: "Invalid Lambda ARN format"** - Ensure your Lambda ARN follows the format: `arn:aws:lambda:region:account:function:function-name`

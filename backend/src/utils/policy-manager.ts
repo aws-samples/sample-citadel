@@ -123,6 +123,19 @@ export type CrossAccountTrustGuard = (
 /** The caller's side of {@link TrustGuardContext}; the hop defaults by scope. */
 export type AssumeTrustContext = Partial<CrossAccountTrustContext>;
 
+/** Optional behaviour of {@link PolicyManager.ensureRole}. */
+export interface EnsureRoleOptions {
+  /**
+   * The role that stands in the trust policy as the creating principal, in
+   * place of the caller's own role. For an operator script that creates a role
+   * the platform's functions assume: the operator must not end up in its
+   * trust. Must be a role of the platform account.
+   */
+  trustedCallerRoleArn?: string;
+}
+
+const ROLE_ARN_RE = /^arn:aws:iam::(\d{12}):role\/[\w+=,.@/-]+$/;
+
 export class PolicyManager {
   private iamClient: IAMClient;
   private stsClient: STSClient;
@@ -272,6 +285,7 @@ export class PolicyManager {
     additionalTrustedPrincipals?: string[],
     externalId?: string,
     resourceTags?: RoleTagInput,
+    options?: EnsureRoleOptions,
   ): Promise<void> {
     // Backward compat: if 4th arg looks like an ARN, treat it as crossAccountRoleArn
     let scope: PolicyScope = "datastore";
@@ -291,7 +305,18 @@ export class PolicyManager {
       new GetCallerIdentityCommand({}),
     );
     const callerArn = callerIdentity.Arn!;
-    const lambdaRoleArn = this.getLambdaRoleArn(callerArn);
+    let lambdaRoleArn = this.getLambdaRoleArn(callerArn);
+    if (options?.trustedCallerRoleArn !== undefined) {
+      // A role of this account, named as a role: never a user, a root or
+      // another account. Checked before any IAM call.
+      const named = ROLE_ARN_RE.exec(options.trustedCallerRoleArn);
+      if (!named || named[1] !== callerIdentity.Account) {
+        throw new PermissionError(
+          `Refusing to create ${scope} role ${roleName}: the trusted caller must be a role of this account`,
+        );
+      }
+      lambdaRoleArn = options.trustedCallerRoleArn;
+    }
 
     const principals: string[] = [lambdaRoleArn];
     if (crossArn) {

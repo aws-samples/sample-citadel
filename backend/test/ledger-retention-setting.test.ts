@@ -66,6 +66,7 @@ const NODE_WRITERS: Record<string, string[]> = {
     "tool-approval-resolver.handler",
     "approval-policy-resolver.handler",
     "cap-docparse-broker.handler",
+    "cap-mail-broker.handler",
     // CIT-785: every capability broker writes a ledger row per call.
     "cap-http-broker.handler",
     // CIT-788: the MCP broker writes one too.

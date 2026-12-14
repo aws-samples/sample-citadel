@@ -84,6 +84,11 @@ describe("cross-account assume call sites are guarded (CIT-573)", () => {
 
   it("no other module builds an AssumeRoleCommand", () => {
     expect(filesMatching(/new AssumeRoleCommand\s*\(/)).toEqual([
+      // cap-docparse assumes the read-only twin role (citadel-ds-ro-<id>) of
+      // one data store of THIS account, with a one-object session policy
+      // (CIT-787). In-account: it never names a cross-account role, and the
+      // handler refuses a store that has one before the reader is called.
+      "capabilities/docparse/reader.ts",
       // integration connection tests assume an execution role named in the
       // integration config; not one of the CROSS_ACCOUNT_HOPS (follow-up)
       "utils/connection-tester.ts",

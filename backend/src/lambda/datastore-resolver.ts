@@ -50,6 +50,13 @@ import { redactSecrets } from "../utils/secret-patterns";
 import { redactPII } from "../utils/redact-pii";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { provisionerRoleTags } from "../utils/provisioner-role";
+import {
+  readTwinBucket,
+  readTwinPolicies,
+  readTwinResourceId,
+  readTwinTags,
+  readTwinTarget,
+} from "../utils/ds-read-twin";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { assertWriteAllowed, type WriteAction } from "../utils/write-gate";
 
@@ -80,6 +87,106 @@ async function getAdditionalTrustedPrincipals(): Promise<string[]> {
     _healthMonitorRoleArn = "";
   }
   return _healthMonitorRoleArn ? [_healthMonitorRoleArn] : [];
+}
+
+// --- Read-only twin role of an S3 data store (CIT-787, part 2) ---
+//
+// `citadel-ds-ro-<id>` grants s3:GetObject on the store's bucket and trusts
+// this function's role and the cap-docparse broker's role (named by an SSM
+// parameter the arbiter stack writes). The cap-docparse broker assumes it, with
+// a session policy for one object, to read a document for an agent. The twin
+// is an addition to the store, never a condition of it: a failure to make,
+// change or delete one is logged and does not fail the store operation. A store
+// without a twin is simply not readable by the broker (it fails closed), and
+// scripts/backfill-datastore-read-twins.ts makes the missing ones.
+
+const BROKER_ROLE_ARN_RE = /^arn:aws:iam::(\d{12}):role\/[\w+=,.@/-]+$/;
+
+/**
+ * The broker's role ARN from SSM, or undefined when it is not configured, not
+ * (yet) written or not a role of this account. Read every time, never cached: a
+ * miss before the arbiter stack is deployed must not stick to a warm function.
+ */
+async function getDocparseBrokerRoleArn(
+  accountId: string,
+): Promise<string | undefined> {
+  const name = process.env.DOCPARSE_BROKER_ROLE_PARAM;
+  if (!name) return undefined;
+  try {
+    const { SSMClient, GetParameterCommand } =
+      await import("@aws-sdk/client-ssm");
+    const result = await new SSMClient({}).send(
+      new GetParameterCommand({ Name: name }),
+    );
+    const value = result.Parameter?.Value?.trim();
+    const role = value ? BROKER_ROLE_ARN_RE.exec(value) : null;
+    return role && role[1] === accountId ? value : undefined;
+  } catch (err) {
+    console.warn("read twin: broker role parameter not readable", {
+      name,
+      err,
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Makes or refreshes the read-only twin of an S3 store from its config: the
+ * policy follows the bucket, the trust is set when the role is created. Never
+ * throws.
+ */
+async function syncReadTwin(args: {
+  dataStoreId: string;
+  orgId: string | undefined;
+  type: unknown;
+  config: unknown;
+  /** Looked up when the caller does not have it already. */
+  accountId?: string;
+  tags?: Record<string, string>;
+}): Promise<void> {
+  const { dataStoreId, orgId, type, config, tags } = args;
+  try {
+    const target = readTwinTarget(type, config);
+    if (!target) return;
+    const accountId =
+      args.accountId ?? (await policyManager.getAccountContext()).accountId;
+    const broker = await getDocparseBrokerRoleArn(accountId);
+    if (!broker) return;
+    await policyManager.ensureRole(
+      readTwinResourceId(dataStoreId),
+      readTwinPolicies(target.bucket),
+      accountId,
+      "datastore",
+      undefined,
+      [broker],
+      undefined,
+      { orgId, agentId: dataStoreId, tags: readTwinTags(tags) },
+    );
+  } catch (err) {
+    console.error("read twin: could not make or update the twin role", {
+      dataStoreId,
+      err,
+    });
+  }
+}
+
+/** Deletes the twin of an S3 store (it may exist whatever the SSM parameter says). Never throws. */
+async function removeReadTwin(
+  dataStoreId: string,
+  type: unknown,
+): Promise<void> {
+  if (type !== "S3") return;
+  try {
+    await policyManager.deleteRole(
+      readTwinResourceId(dataStoreId),
+      "datastore",
+    );
+  } catch (err) {
+    console.warn("read twin: could not delete the twin role", {
+      dataStoreId,
+      err,
+    });
+  }
 }
 
 /**
@@ -168,6 +275,60 @@ function pinImmutableResourceKeys(
       throw new ValidationError(
         `Config field "${key}" cannot be changed after the data store is created`,
       );
+    }
+  }
+}
+
+/**
+ * CIT-807: the endpoint fields of a store whose adapter sends the stored
+ * credential to the address its config names. They are fixed when the store
+ * is created, so an update cannot aim the stored token or password at a server
+ * the caller runs. Changing one means deleting the data store and creating it
+ * again, as for `crossAccountRoleArn` (CIT-652).
+ */
+const ENDPOINT_CONFIG_KEYS: Record<string, readonly string[]> = {
+  DATABRICKS: ["host", "httpPath"],
+  SNOWFLAKE: ["accountIdentifier", "warehouse", "database"],
+};
+const EXTERNAL_ENDPOINT_CONFIG_KEYS = ["host", "port", "baseUrl"] as const;
+/** Keys whose value is a host name: compared without case and padding. */
+const HOST_VALUED_KEYS = new Set(["host", "accountIdentifier"]);
+
+function endpointKeysFor(type: string): readonly string[] {
+  if (type.startsWith("EXTERNAL_")) return EXTERNAL_ENDPOINT_CONFIG_KEYS;
+  return ENDPOINT_CONFIG_KEYS[type] ?? [];
+}
+
+/**
+ * Pin the endpoint keys of an updated config to the recorded values: an
+ * omitted key keeps its recorded value, a key present with a different value
+ * is rejected. A host that differs only in case or padding is the same host
+ * and keeps the recorded spelling; a trailing dot is a different value.
+ */
+function pinEndpointKeys(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+  type: string,
+): void {
+  const canonical = (key: string, value: unknown): string => {
+    const text = String(value).trim();
+    return HOST_VALUED_KEYS.has(key) ? text.toLowerCase() : text;
+  };
+  for (const key of endpointKeysFor(type)) {
+    const recordedValue = recorded[key];
+    if (recordedValue === undefined) continue;
+    if (updated[key] === undefined) {
+      updated[key] = recordedValue;
+    } else if (
+      updated[key] === null ||
+      canonical(key, updated[key]) !== canonical(key, recordedValue)
+    ) {
+      throw new ValidationError(
+        `Config field "${key}" cannot be changed after the data store is created. ` +
+          "To use a different endpoint, delete the data store and create it again.",
+      );
+    } else {
+      updated[key] = recordedValue;
     }
   }
 }
@@ -1286,6 +1447,16 @@ async function createDataStore(
       }),
     );
 
+    // CIT-787: the read-only twin, last: only a store that is CONNECTED gets one.
+    await syncReadTwin({
+      dataStoreId,
+      orgId: callerOrgId,
+      type: input.type,
+      config,
+      accountId,
+      tags,
+    });
+
     return finalUpdate.Attributes;
   } catch (error) {
     // CIT-298: roll back the IAM role on failed provision/connect so it doesn't persist
@@ -1370,6 +1541,9 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
     version: existing.version + 1,
   };
 
+  // CIT-787: set when the update changes the bucket of an S3 store.
+  let movedTwinConfig: Record<string, unknown> | undefined;
+
   if (input.name !== undefined) updates.name = input.name;
   if (input.description !== undefined) updates.description = input.description;
   if (input.config !== undefined) {
@@ -1385,6 +1559,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
     pinCrossAccountRole(recordedConfig, parsedConfig);
+    pinEndpointKeys(recordedConfig, parsedConfig, existing.type);
     // CIT-731: analysisRoleArn is stored and later names the client the trust
     // guard reads the customer role through, so it gets the check create and
     // connect run, before anything is written.
@@ -1431,6 +1606,9 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
       );
     }
     updates.config = JSON.stringify(parsedConfig);
+    if (readTwinBucket(parsedConfig) !== readTwinBucket(recordedConfig)) {
+      movedTwinConfig = parsedConfig;
+    }
   }
   if (input.usage !== undefined) {
     // Validate usage field (defense in depth — Req 10.2)
@@ -1470,6 +1648,17 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ReturnValues: "ALL_NEW",
       }),
     );
+
+    // CIT-787: the twin's policy names the bucket, so it follows a new bucket.
+    if (movedTwinConfig !== undefined) {
+      await syncReadTwin({
+        dataStoreId,
+        orgId: existing.orgId as string | undefined,
+        type: existing.type,
+        config: movedTwinConfig,
+        tags: storedRoleTags(existing.tags, dataStoreId),
+      });
+    }
 
     return result.Attributes;
   } catch (error: unknown) {
@@ -1643,6 +1832,9 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
   } catch (error) {
     console.warn("Failed to delete IAM role:", error);
   }
+
+  // CIT-787: the read-only twin goes with the store.
+  await removeReadTwin(dataStoreId, existing.type);
 
   // Delete from DynamoDB
   await dynamodb.send(
@@ -1818,6 +2010,16 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
           ReturnValues: "ALL_NEW",
         }),
       );
+
+      // CIT-787: the read-only twin follows the connected store.
+      await syncReadTwin({
+        dataStoreId,
+        orgId: existing.orgId as string | undefined,
+        type: existing.type,
+        config,
+        accountId,
+        tags: storedRoleTags(existing.tags, dataStoreId),
+      });
 
       return result.Attributes;
     } catch (error: unknown) {

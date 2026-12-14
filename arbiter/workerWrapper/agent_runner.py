@@ -1156,6 +1156,9 @@ def _install_tool_call_hooks():
             execution_id=execution_id or '',
             node_id=node_id or '',
             dispatch_generation=_read_dispatch_generation(),
+            # CIT-808: a call that holds a node-scope approval grant is also
+            # recorded by identity, so a replay cannot run it a second time.
+            grant_call_keys=_read_approved_call_keys(),
         )
 
     # The composed hook lives with the idempotency seam so both concerns share

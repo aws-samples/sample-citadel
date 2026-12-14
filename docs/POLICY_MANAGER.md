@@ -211,7 +211,7 @@ The `scope` parameter was added after the initial datastore-only implementation.
 | `integration` | `citadel-int-` | `citadel-int-e5f6g7h8-...` | `arn:aws:iam::<account>:role/citadel-int-*` |
 | `agent` | `citadel-agent-` | `citadel-agent-i9j0k1l2-...` | `arn:aws:iam::<account>:role/citadel-agent-*` |
 
-The datastore family also holds one transient role that is not tenant-assumable, `citadel-ds-prov-<dataStoreId>` (see [Transient Provisioner Role](#transient-provisioner-role)). It matches the `citadel-ds-*` grants and carries the datastore permissions boundary.
+The datastore family also holds two kinds of role that are not tenant-assumable: the transient `citadel-ds-prov-<dataStoreId>` (see [Transient Provisioner Role](#transient-provisioner-role)) and the read-only `citadel-ds-ro-<dataStoreId>` (see [Read-Only Twin Role](#read-only-twin-role)). Both match the `citadel-ds-*` grants and carry the datastore permissions boundary.
 
 The naming convention is critical because:
 
@@ -251,6 +251,24 @@ Roles created before the transient tag existed have no tag and are never swept; 
 | `cloudwatch:PutMetricData` | `*`, with `cloudwatch:namespace` = `Citadel/Reconciler` |
 
 It grants no role-minting action (`iam:CreateRole`, `iam:AttachRolePolicy`, `iam:PutRolePolicy`) and no boundary change, so it falls outside the minting guards in [Guards](#guards). The prefix, the tag key and the tag value live in `backend/src/utils/provisioner-role.ts`, shared by the resolver and the sweeper.
+
+---
+
+## Read-Only Twin Role
+
+**Purpose.** The `cap-docparse` broker ([DOCUMENT_BROKER.md](DOCUMENT_BROKER.md)) reads one object of an S3 data store for an agent. It must not hold the store's own role (list, read and write the bucket) and no existing role is changed for it. `citadel-ds-ro-<dataStoreId>` is a second role per S3 store that can only read objects.
+
+| Property | Value |
+|----------|-------|
+| Name | `citadel-ds-ro-<dataStoreId>` (PolicyManager resource id `ro-<dataStoreId>`, scope `datastore`), from `backend/src/utils/ds-read-twin.ts` |
+| Trust | the datastore resolver's execution role (the creator) and the `cap-docparse` broker role, both by ARN. `ensureRole` takes the broker role as an additional trusted principal (`/citadel/docparse-broker-role-<env>` in SSM). An operator script names the resolver role itself through the `trustedCallerRoleArn` option, so the operator is not put in the trust |
+| Permissions | `s3:GetObject` on `arn:aws:s3:::<bucket>/*`, as the inline policy `DataStoreAccess`. The bucket must be a plain bucket name (lower-case letters, digits, hyphens, periods) |
+| Boundary | the datastore permissions boundary, like every `citadel-ds-*` role; the boundary already allows `s3:GetObject` on any bucket |
+| Tags | the usual system tags, the store's tags and `citadel:read-twin=true`, set last |
+| Created for | an S3 store with no `crossAccountRoleArn`: after `createDataStore` and `connectDataStore`; the policy follows `updateDataStore` when the bucket changes; `deleteDataStore` deletes it |
+| Existing stores | `backend/scripts/backfill-datastore-read-twins.ts` (dry run by default) |
+
+The resolver needs no new IAM action for it: creating, writing and deleting `citadel-ds-*` roles under the datastore boundary is already granted. The one addition is `ssm:GetParameter` on the broker role parameter. A failure to make, change or delete a twin is logged and never fails the data store operation. The provisioner role sweeper only acts on names that start with `citadel-ds-prov-`, so it never touches a twin.
 
 ---
 

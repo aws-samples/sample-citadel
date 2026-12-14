@@ -194,13 +194,17 @@ describe("CIT-557 every runtime role creation passes a permissions boundary", ()
     expect(missing).toEqual([]);
   });
 
-  test("the only callers of PolicyManager.ensureRole are the three known Lambdas, the integration-role helper (CIT-782) and the two operator re-issue scripts", () => {
+  test("the only callers of PolicyManager.ensureRole are the three known Lambdas, the integration-role helper (CIT-782) and the operator scripts", () => {
     const callers = files
       .filter((f) => /\.ensureRole\(/.test(fs.readFileSync(f, "utf8")))
       .map((f) => path.relative(backend, f))
       .sort();
     expect(callers).toEqual(
       [
+        // Makes the read-only twin roles of existing stores (CIT-787); it
+        // needs PERMISSIONS_BOUNDARY_ARN_DATASTORE with --apply, like the
+        // two scripts below.
+        "scripts/backfill-datastore-read-twins.ts",
         "scripts/migrate-datastore-roles.ts",
         "scripts/resync-datastore-roles.ts",
         "src/lambda/agent-credential-vender.ts",

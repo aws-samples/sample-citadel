@@ -26,6 +26,7 @@ import {
   Bucket,
   ObjectLockRetention,
 } from "aws-cdk-lib/aws-s3";
+import { CapMailBroker } from "./cap-mail-broker";
 import { resolveLedgerExportConfig } from "./ledger-export-config";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { CapabilityBroker, CapabilityCountersTable } from "./capability-broker";
@@ -5356,6 +5357,14 @@ export class ArbiterStack extends cdk.Stack {
       environment: props.environment,
       arbiterRoot: ARBITER_ROOT,
       countersTable: capabilityCounters.table,
+    });
+    // CIT-786: the mail broker; with no CAP_MAIL_FROM_ADDRESS it holds no SES grant.
+    new CapMailBroker(this, "CapMailBroker", {
+      environment: props.environment,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      countersTable: capabilityCounters.table,
+      alarmTopic: operationalAlarmTopic,
+      from: process.env.CAP_MAIL_FROM_ADDRESS,
     });
     const capHttpBroker = new CapabilityBroker(this, "CapHttpBroker", {
       environment: props.environment,

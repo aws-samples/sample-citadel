@@ -9,6 +9,8 @@
  */
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
+import { AwsSolutionsChecks } from "cdk-nag";
+import { AppliesToAwareChecks } from "../../lib/nag-suppressions-compat";
 import { ArbiterStack } from "../../lib/arbiter-stack";
 import { BackendStack } from "../../lib/backend-stack";
 import { GatewayStack } from "../../lib/gateway-stack";
@@ -25,15 +27,32 @@ export type StackKey =
 // ---------------------------------------------------------------------------
 
 export const ENV = { account: "123456789012", region: "us-east-1" };
+const DEFAULT_ENV = ENV;
 
 export interface Synthesized {
   templates: Record<StackKey, Template>;
   backend: Template;
 }
 
-export function synthAllStacks(): Synthesized {
+export interface SynthOptions {
+  /** Pin the stacks to this account, as the CI synth does (CDK_DEFAULT_ACCOUNT). */
+  account?: string;
+  /** Register the AwsSolutions pack the way bin/app.ts does; findings throw on synth. */
+  nag?: boolean;
+}
+
+export function synthAllStacks(options: SynthOptions = {}): Synthesized {
   const app = new cdk.App({ context: { "aws:cdk:bundling-stacks": [] } });
+  if (options.nag) {
+    cdk.Validations.of(app).addPlugins(
+      new AppliesToAwareChecks(new AwsSolutionsChecks(app, { verbose: true })),
+    );
+  }
   const environment = "test";
+  const ENV = {
+    account: options.account ?? DEFAULT_ENV.account,
+    region: DEFAULT_ENV.region,
+  };
   const stackProps = { env: ENV, environment };
 
   const backend = new BackendStack(app, "GuardAllBackend", stackProps);
