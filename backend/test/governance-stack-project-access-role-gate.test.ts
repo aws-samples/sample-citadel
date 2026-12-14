@@ -325,11 +325,24 @@ describe("GovernanceStack — project-access write confinement wiring (CIT-657 P
   );
 
   test.each(FUNCTIONS)(
-    "%s may read the role-gate and live-membership parameters only (two ssm:GetParameter statements)",
+    "%s may read the role-gate and live-membership parameters only (two ssm:GetParameter statements, plus the separation-of-duties mode for the execution-specification resolver)",
     (handler) => {
       const { roleRef } = lambdaByHandler(handler);
       const statements = ssmStatementsOf(roleRef);
-      expect(statements).toHaveLength(2);
+      // CIT-697: approveExecutionSpecification reads the separation-of-duties
+      // mode, the one extra statement, for this handler only.
+      const separationOfDuties = handler === "execspec-resolver.handler";
+      expect(statements).toHaveLength(separationOfDuties ? 3 : 2);
+      if (separationOfDuties) {
+        expect(statements).toContainEqual({
+          Action: "ssm:GetParameter",
+          Effect: "Allow",
+          Resource: PARAM_ARN.replace(
+            "authz/role-gate",
+            "governance/separation-of-duties",
+          ),
+        });
+      }
       expect(statements).toContainEqual({
         Action: "ssm:GetParameter",
         Effect: "Allow",

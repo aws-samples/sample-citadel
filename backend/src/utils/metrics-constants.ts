@@ -200,6 +200,23 @@ export const METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK =
 export const METRIC_PLATFORM_ADMIN_CONTENT_READ_WOULD_BLOCK =
   "PlatformAdminContentReadWouldBlock";
 
+// ── Separation of duties (CIT-697) ───────────────────────────────────────
+// Emitted by utils/separation-of-duties.ts in METRIC_NAMESPACE_AUTHZ (Count).
+// WouldBlock: a self-approval that proceeded because the mode is shadow or
+// permissive, under the dimension sets [Path] and []; the
+// citadel-separation-of-duties-would-block alarm in lib/telemetry-stack.ts
+// reads the dimension-less set. Refused: a self-approval strict refused,
+// dimension [Path]; no alarm, it is the evidence a refusal happened.
+// ModeUnresolved: the mode parameter could not be read and reads strict,
+// dimension Reason (utils/separation-of-duties-mode.ts). Import these at both
+// the emission and the alarm site.
+export const METRIC_SEPARATION_OF_DUTIES_WOULD_BLOCK =
+  "SeparationOfDutiesWouldBlock";
+export const METRIC_SEPARATION_OF_DUTIES_REFUSED = "SeparationOfDutiesRefused";
+export const METRIC_SEPARATION_OF_DUTIES_MODE_UNRESOLVED =
+  "SeparationOfDutiesModeUnresolved";
+export const DIMENSION_SEPARATION_PATH = "Path";
+
 // ── Governance-ledger write failures (CIT-698) ───────────────────────────
 // Emitted by utils/governance-ledger-writer.ts (Count) on every
 // LedgerWriteError, under the dimension sets [Scope] and []. The

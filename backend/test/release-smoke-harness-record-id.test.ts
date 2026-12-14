@@ -106,6 +106,15 @@ jest.mock("../src/services/registry-service", () => ({
   })),
 }));
 
+// The harness arranges and approves its execution specification as one fixture
+// identity, which the separation-of-duties rule (CIT-697) refuses in strict.
+// This suite is about the record id, not that rule, so the mode is pinned to
+// shadow here (the rule itself is covered by the execspec and release-pointer
+// separation-of-duties suites).
+jest.mock("../src/utils/separation-of-duties-mode", () => ({
+  getSeparationOfDutiesMode: async () => "shadow",
+}));
+
 // The harness's network edges: AppSync over fetch, and Cognito auth.
 const mockAppsync = jest.fn();
 jest.mock("../../scripts/smoke/release-path/appsync-client", () => ({

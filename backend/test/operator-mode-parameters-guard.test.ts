@@ -40,6 +40,7 @@ const OPERATOR_OWNED_PREFIXES = [
   "/citadel/governance/enforce/",
   "/citadel/governance/effective_at/",
   "/citadel/governance/release-gate/",
+  "/citadel/governance/separation-of-duties/",
 ];
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any

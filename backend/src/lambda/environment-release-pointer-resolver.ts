@@ -96,6 +96,7 @@ import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
 import { assertNotSeedScope } from "../utils/seed-scope";
 import { getGovernanceEnforce } from "../utils/governance-flag";
+import { enforceSeparationOfDuties } from "../utils/separation-of-duties";
 import { getActiveTraceContext } from "../utils/trace-context";
 import {
   governanceDisposition,
@@ -724,6 +725,20 @@ export async function validatePromotionApproval(
     }
     // shadow: nothing to record when nothing was supplied.
     return;
+  }
+
+  // CIT-697: under strict governance the author of a release may not approve
+  // its promotion. Staged by /citadel/governance/separation-of-duties/<env>;
+  // strict refuses here, before the diff read and the approval finding. A seed
+  // release (written by the deploy, no author to compare) is not checked.
+  if (approval.approved && disposition.block) {
+    await enforceSeparationOfDuties({
+      path: "release_promotion",
+      requesterId:
+        release.evidenceType === "seed" ? undefined : release.createdBy,
+      approverId: authContext.userId,
+      resourceId: release.releaseId,
+    });
   }
 
   const decision: "permit" | "deny" = approval.approved ? "permit" : "deny";

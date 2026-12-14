@@ -93,7 +93,9 @@ function existingSpec(overrides: Record<string, unknown> = {}) {
     status: "DRAFT",
     version: 1,
     createdAt: "2026-04-29T00:00:00.000Z",
-    createdBy: "user-architect",
+    // Not the architect who approves in these tests: the requester may not
+    // approve (CIT-697; execspec-resolver-separation-of-duties.test.ts).
+    createdBy: "user-spec-author",
     ...overrides,
   };
 }

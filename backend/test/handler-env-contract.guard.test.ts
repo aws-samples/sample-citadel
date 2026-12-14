@@ -81,7 +81,17 @@ const PER_HANDLER_OPTIONAL: Record<string, Set<string>> = {
   // whose workflow branch reads the app ACL from the registry. The project
   // resolver only ever calls assertWriteAllowed("project", ...), which never
   // enters that branch (same unused-sibling attribution).
-  "project-resolver": new Set(["ADR_REOPEN_ATTEMPTS_TABLE", "REGISTRY_ID"]),
+  //
+  // project-resolver imports listExecutionSpecifications from
+  // execspec-resolver.ts, which also exports approveExecutionSpecification, the
+  // only reader of the separation-of-duties mode (SEPARATION_OF_DUTIES_PARAMETER,
+  // CIT-697). The project resolver never calls it, so the read is never reached
+  // (same unused-sibling attribution). It gets no SSM grant either.
+  "project-resolver": new Set([
+    "ADR_REOPEN_ATTEMPTS_TABLE",
+    "REGISTRY_ID",
+    "SEPARATION_OF_DUTIES_PARAMETER",
+  ]),
 
   // intake-consent-resolver imports lookupOwnerOrganization from
   // utils/org-membership.ts. That module reads USER_POOL_ID for a Cognito
