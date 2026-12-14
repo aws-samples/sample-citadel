@@ -30,6 +30,8 @@ export function pathToNavId(pathname: string): string {
   // Handle parameterized routes
   if (pathname.startsWith('/governance')) return 'governance';
   if (pathname.startsWith('/agent-apps/')) return 'agent-apps';
+  // The studio page (Blueprints) also serves /agentic-studio/workflows/:id.
+  if (pathname === '/agentic-studio' || pathname.startsWith('/agentic-studio/')) return 'agentic-studio';
   if (pathname.startsWith('/implementation/')) return 'agentic-studio';
   if (pathname.startsWith('/observability')) return 'observability';
 
