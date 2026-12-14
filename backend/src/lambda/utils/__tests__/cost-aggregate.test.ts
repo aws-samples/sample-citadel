@@ -260,4 +260,14 @@ describe("placeholder-priced rows (CIT-709)", () => {
     const result = aggregateSeries(rows, "day");
     expect(result.placeholderPricedCount).toBe(1);
   });
+
+  test("a row priced from the dated owner table is not placeholder priced (CIT-779)", () => {
+    const rows = [
+      row({ pricingSource: "table" }),
+      row({ pricingSource: "placeholder" }),
+      row({ pricingSource: "operator" }),
+    ];
+    expect(aggregateSummary(rows, "app").placeholderPricedRows).toBe(1);
+    expect(aggregateSeries(rows, "day").placeholderPricedCount).toBe(1);
+  });
 });
