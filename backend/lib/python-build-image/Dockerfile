@@ -26,7 +26,7 @@ ARG TARGETPLATFORM=linux/amd64
 # CDK passes the function architecture as TARGETPLATFORM so an Apple-silicon host still pulls the
 # target arch; the same test asserts this explicit form.
 # hadolint ignore=DL3065
-FROM --platform=${TARGETPLATFORM} public.ecr.aws/lambda/python:3.15@sha256:015fe412a068eefa858c1dd84ccc5f7f380ec159cb171f9c8611314a5aa1a07a
+FROM --platform=${TARGETPLATFORM} public.ecr.aws/lambda/python:3.15@sha256:cf16c8a21dd8415d634fabfe575d1f19c88f75ba0fbcbafab0e4c4b17265ad10
 # Clear the Lambda bootstrap entrypoint so CDK's `bash -c "…"` CMD runs
 # directly as the container process.
 ENTRYPOINT []
