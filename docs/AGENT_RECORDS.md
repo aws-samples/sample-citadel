@@ -210,8 +210,8 @@ call applies the same rule as `getAgentConfig` (`callerMayReadRecordById`), and
 any other caller, an architect included, gets the text of a missing record
 (`Agent config not found`) and nothing is written. A `DRAFT` with no recorded
 creator can be changed by an admin or an architect of the organisation, not by
-other members. `updateToolConfig` on the Registry path applies the same rule to
-a `DRAFT` tool (`Tool config not found`). The other by-id agent writes apply the
+other members. `updateToolConfig` and `deleteToolConfig` on the Registry path apply the same
+rule to a `DRAFT` tool (`Tool config not found`; CIT-767, CIT-822). The other by-id agent writes apply the
 same rule to a `DRAFT` through one helper, `assertMayWriteRecordById`
 (CIT-774): `updateAgentCode` (`Access denied: agent <id> not found`),
 `publishAgentManifest` on the Registry path only, and `deleteAgentConfig` on the

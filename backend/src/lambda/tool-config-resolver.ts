@@ -30,6 +30,7 @@ import { assertWriteAllowed } from "../utils/write-gate";
 import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
 import {
+  assertMayWriteRecordById,
   callerMayReadRecordById,
   isRecordVisible,
   viewerFromEvent,
@@ -1791,12 +1792,34 @@ export async function deleteToolConfigRegistry(
   // to reconcile against), rather than silently no-op'ing past the check.
   const existing = await registryService.getResource("tool", toolId);
   const existingMeta = existing
-    ? registryService.deserializeCustomMetadata<{ orgId?: string }>(
-        existing.customDescriptorContent ?? null,
-        { orgId: undefined },
-      )
-    : { orgId: undefined };
+    ? registryService.deserializeCustomMetadata<{
+        orgId?: string;
+        createdBy?: string;
+      }>(existing.customDescriptorContent ?? null, {
+        orgId: undefined,
+        createdBy: undefined,
+      })
+    : { orgId: undefined, createdBy: undefined };
   await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
+
+  // CIT-822: a DRAFT tool may be deleted only by its creator or an admin (the
+  // by-id read rule, as update CIT-767 and the agent delete CIT-774). Anyone
+  // else gets `Tool config not found` (the text updateToolConfig gives; a
+  // missing tool on delete still answers `Access denied` from assertRowOrg
+  // above), and no row or record is deleted.
+  // A record that is not DRAFT is unchanged.
+  if (existing) {
+    await assertMayWriteRecordById(
+      event,
+      {
+        status: existing.status,
+        orgId: existingMeta.orgId,
+        createdBy: existingMeta.createdBy,
+        orgUnknown: existingMeta.orgId === undefined,
+      },
+      `Tool config not found: ${toolId}`,
+    );
+  }
 
   try {
     // CIT-799: remove the tools-table projection row and the `decision#` side
