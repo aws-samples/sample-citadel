@@ -219,7 +219,7 @@ Per-node execution overrides are consumed by the Worker Wrapper via exactly two 
 
 ### Canvas Toolbar and Catalog Round-Trip
 
-The canvas (Agentic Studio → Create Agent Blueprints) carries a toolbar implemented in `frontend/src/components/WorkflowToolbar.tsx`:
+The canvas (sidebar: Agentic Studio → Blueprints → the Create Agent Blueprints tab) carries a toolbar implemented in `frontend/src/components/WorkflowToolbar.tsx`:
 
 | Action | Behavior |
 |--------|----------|

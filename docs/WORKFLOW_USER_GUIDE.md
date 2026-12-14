@@ -95,7 +95,7 @@ The Echo Demo Workflow is the fastest way to see a run end to end, because it re
 
 ## Build and Edit on the Canvas
 
-Open the canvas at Agentic Studio → Create Agent Blueprints. Drag agents onto the canvas and connect them into a DAG.
+Open the canvas from the sidebar: Agentic Studio → Blueprints → the Create Agent Blueprints tab. Drag agents onto the canvas and connect them into a DAG.
 
 ### Toolbar actions
 
