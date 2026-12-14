@@ -1182,6 +1182,9 @@ export class RegistryStack extends cdk.Stack {
           // Cognito; USER_ORG_MEMBERSHIP_TABLE replaces the AdminGetUser
           // grant below.
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 7): see the
+          // chatter authorizer in projects-stack.ts.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1201,6 +1204,11 @@ export class RegistryStack extends cdk.Stack {
     props.userOrgMembershipTable.grantReadData(
       fabricationEventSubscriptionAuthorizerFunction,
     );
+    grantRoleGateModeRead(fabricationEventSubscriptionAuthorizerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const fabricationEventSubscriptionAuthorizerDataSource =
       makeLambdaDataSource(

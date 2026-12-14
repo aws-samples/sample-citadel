@@ -1,5 +1,5 @@
 {
-  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does; read+write for a shared gate with both kinds of caller. decision: keep, keep-and-audit (a cross-organisation read), or confined (the write path is confined to the caller's own organisation: PR 4, PR 5 and PR 6). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
+  "description": "Every call site of isAdminFromEvent and isAdminFromHttpEvent under backend/src (CIT-657 PR 1 of 6). Keyed by file, function and marker, never by line. group: ADR 0003 group (a) user administration, (b) platform gate, (c) cross-organisation bypass. access: what the guarded operation does (read, content-read for a read of tenant content, write); read+write for a shared gate whose callers differ. decision: keep, keep-and-audit (a cross-organisation metadata read), or confined (the write path and the tenant content reads are confined to the caller's own organisation: PR 4, PR 5, PR 6 and PR 7). planSite is the site number of the CIT-657 plan, for the 47 group (c) sites.",
   "derivedAt": "origin/main 11117637, 2026-12-07",
   "sites": [
     {
@@ -279,10 +279,10 @@
       "marker": "isAdminFromEvent",
       "count": 1,
       "group": "c",
-      "access": "read",
-      "decision": "keep-and-audit",
+      "access": "content-read",
+      "decision": "confined",
       "planSite": 11,
-      "note": "subscription connect; tenant content read (decision 1bdd694c P2 B: its confinement is a follow-up row, not done in CIT-657 PR 6)"
+      "note": "subscription connect; a read of tenant content: another organisation's is confined under the role-gate mode, as a write is (CIT-657 PR 7, decisions 1bdd694c P2 B and 67cfcecc P7 B)"
     },
     {
       "file": "backend/src/lambda/cost-budget-handler.ts",
@@ -736,10 +736,10 @@
       "marker": "isAdminFromHttpEvent",
       "count": 1,
       "group": "c",
-      "access": "read",
-      "decision": "keep-and-audit",
+      "access": "content-read",
+      "decision": "confined",
       "planSite": 47,
-      "note": "HTTP API; tenant content read (decision 1bdd694c P2 B: its confinement is a follow-up row, not done in CIT-657 PR 6)"
+      "note": "HTTP API; a read of tenant content: another organisation's is confined under the role-gate mode, as a write is (CIT-657 PR 7, decisions 1bdd694c P2 B and 67cfcecc P7 B)"
     },
     {
       "file": "backend/src/lambda/trace-query-handler.ts",
@@ -747,10 +747,10 @@
       "marker": "isAdminFromHttpEvent",
       "count": 1,
       "group": "c",
-      "access": "read",
-      "decision": "keep-and-audit",
+      "access": "content-read",
+      "decision": "confined",
       "planSite": 46,
-      "note": "HTTP API; tenant content read (decision 1bdd694c P2 B: its confinement is a follow-up row, not done in CIT-657 PR 6)"
+      "note": "HTTP API; a read of tenant content: another organisation's is confined under the role-gate mode, as a write is (CIT-657 PR 7, decisions 1bdd694c P2 B and 67cfcecc P7 B)"
     },
     {
       "file": "backend/src/lambda/trace-query-handler.ts",
@@ -761,16 +761,6 @@
       "access": "read",
       "decision": "keep",
       "note": "HTTP API; adds includeMetadata after the ownership check"
-    },
-    {
-      "file": "backend/src/lambda/trace-query-handler.ts",
-      "function": "handleRawTraceId",
-      "marker": "isAdminFromHttpEvent",
-      "count": 1,
-      "group": "b",
-      "access": "read",
-      "decision": "keep",
-      "note": "HTTP API; admin only because a raw trace id has no ownership lookup; returns any organisation's trace (open question 6 of the plan)"
     },
     {
       "file": "backend/src/lambda/user-management-resolver.ts",
@@ -913,7 +903,7 @@
       "access": "read+write",
       "decision": "confined",
       "planSite": 35,
-      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content and stay open (decision 1bdd694c P2 B: its confinement is a follow-up row, not done in CIT-657 PR 6)"
+      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content (conversations, documents, report links, transcripts) and stay open until the next PR confines them (decision 1bdd694c P2 B: a follow-up row, not done in CIT-657 PR 7)"
     },
     {
       "file": "backend/src/utils/project-org-access.ts",
@@ -924,7 +914,7 @@
       "access": "read+write",
       "decision": "confined",
       "planSite": 36,
-      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content and stay open (decision 1bdd694c P2 B: its confinement is a follow-up row, not done in CIT-657 PR 6)"
+      "note": "required access argument; a write on another organisation's project is confined (CIT-657 PR 5); reads stay and are audited; its read callers reach tenant content (conversations, documents, report links, transcripts) and stay open until the next PR confines them (decision 1bdd694c P2 B: a follow-up row, not done in CIT-657 PR 7)"
     },
     {
       "file": "backend/src/utils/record-visibility.ts",

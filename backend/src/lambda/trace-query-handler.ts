@@ -1,20 +1,26 @@
 /**
  * Trace Query Handler — read-only Lambda (HTTP API payload format 2.0)
- * branching on `routeKey` for the 3 waterfall-trace-viewer routes (design
+ * branching on `routeKey` for the 2 waterfall-trace-viewer routes (design
  * §2 "Routes", §1 "AUTHORIZATION DECISION"):
  *   GET /traces/by-execution/{executionId}      # ownership-gated
  *   GET /traces/by-conversation/{conversationId} # ownership-gated (-> project -> org)
- *   GET /traces/{traceId}                         # admin-only
+ *
+ * The third route of the design, `GET /traces/{traceId}` (a raw trace id, admin
+ * only, any organisation's trace), was removed in CIT-657 PR 7 (decision
+ * 1bdd694c P6 B): a raw trace id has no organisation entry key, so no
+ * ownership check can run before the X-Ray call. The route key now answers 404.
  *
  * BINDING INVARIANTS (design §6), enforced in this file:
  *   1. No X-Ray/Logs-Insights call is ever issued before the entry-key
- *      org check passes (403 short-circuits first) — except
- *      /traces/{traceId}, which requires admin first. Structurally
+ *      org check passes (403 short-circuits first). Structurally
  *      guaranteed here: every branch calls
- *      resolveExecutionOwnership/resolveConversationOwnership (or checks
- *      isAdminFromHttpEvent for the raw-id route) and returns on failure
- *      BEFORE any backend query is reached.
- *   2. /traces/{traceId} is unreachable for non-admins (403), always.
+ *      resolveExecutionOwnership/resolveConversationOwnership and returns
+ *      on failure BEFORE any backend query is reached.
+ *   2. A platform admin reads the trace of another organisation's execution or
+ *      conversation only under the role-gate mode `shadow` or `permissive`
+ *      (counted as `PlatformAdminContentReadWouldBlock`); under `strict` it
+ *      is confined to its own organisation (CIT-657 PR 7, decisions 1bdd694c
+ *      P2 B and 67cfcecc P7 B), before any X-Ray call.
  *   3. IAM role (telemetry-stack.ts) holds exactly the read-only X-Ray +
  *      Logs Insights actions + table read grants — zero write, enforced
  *      at the infrastructure layer, not here.
@@ -55,6 +61,7 @@ import {
   type OwnershipResult,
 } from "./utils/trace-http-shared";
 import { auditCrossOrgHttp } from "../utils/platform-admin-audit";
+import { adminContentReadRefusedHttp } from "../utils/platform-admin-confinement";
 import { buildCorrelationFilter, buildRunIdFilter } from "./utils/xray-filter";
 import { shapeTraces, type XRayTraceLike } from "./utils/xray-waterfall";
 import {
@@ -71,25 +78,6 @@ const xrayClient = new XRayClient({});
  * start; a warm invocation reflects whatever the env held at that
  * cold-start snapshot, matching how every other env-driven Lambda config
  * in this codebase (e.g. AGENT_MODEL in services-stack.ts) is read. */
-/** Matches an X-Ray-format trace id: `1-{8hex}-{24hex}` (e.g.
- * `1-5f84c7c1-000000000000000000000001`). */
-const XRAY_TRACE_ID_RE = /^1-([0-9a-f]{8})-([0-9a-f]{24})$/i;
-
-/**
- * Normalizes an X-Ray-format traceId (`1-{8hex}-{24hex}`) to the plain
- * 32-hex form aws/spans stores its `traceId` field as (verified: all
- * sampled aws/spans traceIds are 32-hex with no `1-` prefix — evidence
- * report finding a3d8a2ea, verdict #1). Any other shape (already 32-hex,
- * or unrecognized) is passed through unchanged, so existing links minted
- * before this normalization, and ids that are already in the spans-native
- * form, keep working identically.
- */
-export function normalizeToSpansTraceId(traceId: string): string {
-  const match = XRAY_TRACE_ID_RE.exec(traceId);
-  if (!match) return traceId;
-  return `${match[1]}${match[2]}`;
-}
-
 function traceBackend(): "xray" | "spans" {
   return process.env.TRACE_BACKEND === "spans" ? "spans" : "xray";
 }
@@ -420,10 +408,23 @@ async function handleByExecution(
     // 403 BEFORE any X-Ray call — no fetchTracesByCorrelationId reached.
     return forbidden();
   }
+  // CIT-657 PR 7: another organisation's trace is tenant content. A platform
+  // admin is confined to its own organisation under `strict` (403 before any
+  // X-Ray call); `shadow` and `permissive` allow it and count it.
+  if (
+    isAdmin &&
+    (await adminContentReadRefusedHttp(
+      event,
+      "trace-query-handler#handleByExecution",
+      ownership.orgId,
+    ))
+  ) {
+    return forbidden();
+  }
   auditCrossOrgHttp(
     event,
     "trace-query-handler#handleByExecution",
-    "read",
+    "content-read",
     ownership.orgId,
   );
 
@@ -453,10 +454,23 @@ async function handleByConversation(
   if (ownership.orgId !== claimOrg && !isAdmin) {
     return forbidden();
   }
+  // CIT-657 PR 7: another organisation's trace is tenant content. A platform
+  // admin is confined to its own organisation under `strict` (403 before any
+  // X-Ray call); `shadow` and `permissive` allow it and count it.
+  if (
+    isAdmin &&
+    (await adminContentReadRefusedHttp(
+      event,
+      "trace-query-handler#handleByConversation",
+      ownership.orgId,
+    ))
+  ) {
+    return forbidden();
+  }
   auditCrossOrgHttp(
     event,
     "trace-query-handler#handleByConversation",
-    "read",
+    "content-read",
     ownership.orgId,
   );
 
@@ -469,88 +483,6 @@ async function handleByConversation(
   );
 }
 
-async function handleRawTraceId(
-  event: APIGatewayProxyEventV2WithJWTAuthorizer,
-): Promise<HttpResponse> {
-  const traceId = event.pathParameters?.traceId;
-  if (!traceId) return badRequest("traceId is required");
-
-  const claimOrg = extractOrgFromHttpEvent(event);
-  if (!claimOrg) return forbidden();
-
-  // Admin-only, always (invariant 2) — no ownership path exists for a raw
-  // trace id, so this check alone gates the X-Ray call.
-  if (!isAdminFromHttpEvent(event)) {
-    return forbidden();
-  }
-
-  const params = qsp(event);
-  const includeMetadata = params.includeMetadata === "1";
-
-  if (traceBackend() === "spans") {
-    // Raw traceId lookup: filter by traceId directly rather than by
-    // annotation — traceId is already allowlist-shaped (X-Ray-compatible
-    // form, checked at the route level by the admin gate above, never a
-    // user-supplied filter target for annotation purposes here) and is
-    // the natural Logs Insights equivalent of BatchGetTraces([traceId]).
-    // Old links (minted while TRACE_BACKEND=xray) carry the X-Ray-format
-    // `1-{8hex}-{24hex}` id; aws/spans stores plain 32-hex (verified,
-    // evidence report finding a3d8a2ea) — normalize before filtering so
-    // those links keep resolving under the spans backend too.
-    const spansTraceId = normalizeToSpansTraceId(traceId);
-    const filter = buildSpanCorrelationFilter(spansTraceId);
-    if (!filter.ok) {
-      return json(200, {
-        query: { kind: "traceId", id: traceId, correlationId: null },
-        status: "empty",
-        linkedBy: "correlation_id",
-        traces: [],
-        truncated: false,
-        meta: { traceCount: 0, spanCount: 0, estimate: false },
-      });
-    }
-    // Filter on traceId itself, not the correlation-id annotation — build
-    // the clause directly rather than reusing the annotation-targeted
-    // builder's field name.
-    const traceIdClause = `filter traceId = "${spansTraceId}"`;
-    const { traces, queryStatus } = await fetchTracesBySpanFilter(
-      traceIdClause,
-      new Date(Date.now() - DEFAULT_WINDOW_MS).toISOString(),
-      new Date().toISOString(),
-    );
-    const shaped = shapeSpanRows(traces, { includeMetadata });
-    const status: "ready" | "empty" =
-      queryStatus === "complete" && shaped.traces.length > 0
-        ? "ready"
-        : "empty";
-
-    return json(200, {
-      query: { kind: "traceId", id: traceId, correlationId: null },
-      status,
-      linkedBy: "correlation_id",
-      traces: shaped.traces,
-      truncated: shaped.truncated,
-      meta: shaped.meta,
-    });
-  }
-
-  const batchResult = await xrayClient.send(
-    new BatchGetTracesCommand({ TraceIds: [traceId] }),
-  );
-  const traces = (batchResult.Traces ?? []) as XRayTraceLike[];
-  const shaped = shapeTraces(traces, { includeMetadata });
-  const status = traces.length > 0 ? "ready" : "empty";
-
-  return json(200, {
-    query: { kind: "traceId", id: traceId, correlationId: null },
-    status,
-    linkedBy: "correlation_id",
-    traces: shaped.traces,
-    truncated: shaped.truncated,
-    meta: shaped.meta,
-  });
-}
-
 export const handler = async (
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
 ): Promise<HttpResponse> => {
@@ -560,8 +492,6 @@ export const handler = async (
         return await handleByExecution(event);
       case "GET /traces/by-conversation/{conversationId}":
         return await handleByConversation(event);
-      case "GET /traces/{traceId}":
-        return await handleRawTraceId(event);
       default:
         return notFound();
     }

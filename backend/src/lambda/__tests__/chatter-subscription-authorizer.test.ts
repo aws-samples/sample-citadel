@@ -21,6 +21,15 @@ jest.mock("../../utils/auth-event", () => ({
   isAdminFromEvent: jest.fn(),
 }));
 
+// The content-read decision has its own suites (utils/__tests__/
+// content-read-confinement.test.ts and chatter-subscription-authorizer-
+// admin-confinement.test.ts); here it is a stub.
+const mockAdminContentReadRefused = jest.fn();
+jest.mock("../../utils/platform-admin-confinement", () => ({
+  adminContentReadRefused: (...args: unknown[]) =>
+    mockAdminContentReadRefused(...args),
+}));
+
 const mockCheckLiveAuthority = jest.fn();
 jest.mock("../../utils/live-authz-core", () => ({
   checkLiveAuthority: (...args: unknown[]) => mockCheckLiveAuthority(...args),
@@ -57,6 +66,7 @@ beforeEach(() => {
   // Live membership check allows by default; only the tests under "live
   // membership (CIT-463)" exercise a denial.
   mockCheckLiveAuthority.mockResolvedValue({ allowed: true });
+  mockAdminContentReadRefused.mockResolvedValue(false);
 });
 
 describe("chatter-subscription-authorizer", () => {
@@ -118,18 +128,42 @@ describe("chatter-subscription-authorizer", () => {
     });
   });
 
-  describe("admin bypass", () => {
-    it("allows an admin caller to subscribe to any orgId", async () => {
+  describe("platform admin (content-read confinement, CIT-657 PR 7)", () => {
+    it("allows an admin when the confinement allows it, asking it about the requested org", async () => {
       mockIsAdmin.mockReturnValue(true);
       mockExtractOrg.mockResolvedValue(null);
 
       await expect(handler(makeEvent("org-any-tenant"))).resolves.toBeNull();
 
-      // The org comparison is skipped for an admin, but the live check is not
-      // (CIT-463): a demoted admin's stale token still carries the admin
-      // group, so the watermark is the only thing that refuses it.
+      expect(mockAdminContentReadRefused).toHaveBeenCalledWith(
+        expect.anything(),
+        "chatter-subscription-authorizer#handler",
+        "org-any-tenant",
+      );
+      // The org comparison is the confinement's for an admin, and the live
+      // check still runs (CIT-463): a demoted admin's stale token still
+      // carries the admin group, so the watermark is the only thing that
+      // refuses it.
       expect(mockExtractOrg).not.toHaveBeenCalled();
       expect(mockCheckLiveAuthority).toHaveBeenCalledTimes(1);
+    });
+
+    it("refuses an admin the confinement refuses, before the live check", async () => {
+      mockIsAdmin.mockReturnValue(true);
+      mockAdminContentReadRefused.mockResolvedValue(true);
+
+      await expect(
+        handler(makeEvent("org-any-tenant", "onChatter")),
+      ).rejects.toBeInstanceOf(CrossOrgSubscriptionError);
+      expect(mockCheckLiveAuthority).not.toHaveBeenCalled();
+    });
+
+    it("does not ask the confinement about a non-admin caller", async () => {
+      mockIsAdmin.mockReturnValue(false);
+      mockExtractOrg.mockResolvedValue("org-mine");
+
+      await handler(makeEvent("org-mine"));
+      expect(mockAdminContentReadRefused).not.toHaveBeenCalled();
     });
 
     it("refuses a demoted admin whose stale token still carries the admin group", async () => {

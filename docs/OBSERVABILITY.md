@@ -49,9 +49,12 @@ reached by clicking **View trace**:
 
 Both deep links land on `/observability/trace/:kind/:id`, which resolves the
 execution or conversation to your organization and fetches the matching
-X-Ray trace(s). Non-admin users can only open traces for executions and
-conversations owned by their own organization (server-enforced 403
-otherwise — see the authorization matrix in `docs/TRACING_RUNBOOK.md`).
+X-Ray trace(s). A user can only open traces for executions and conversations
+owned by their own organization (server-enforced 403 otherwise). A platform
+admin is held to the same rule once the role-gate mode is `strict`; under
+`shadow` or `permissive` it can open another organization's trace, and each
+such read is counted (see the authorization matrix in
+`docs/TRACING_RUNBOOK.md`).
 
 ## Reading the waterfall
 
@@ -76,8 +79,7 @@ The viewer never fakes data. If a trace can't be shown, you'll see one of:
 - **Empty** — no trace was recorded (a sampling miss, or the flow's tracing
   hasn't been stitched yet).
 - **Not authorized** — you don't have access to this execution/conversation's
-  trace (cross-org, or you tried the admin-only raw trace-id route without
-  admin rights).
+  trace (another organization's, a platform admin's under `strict` included).
 - **Unavailable** — the trace API isn't configured for this deployment.
 
 **Troubleshooting a browser-only failure that `curl` doesn't reproduce:**
@@ -103,21 +105,20 @@ health dashboard's widgets read (see "Platform-Health Dashboard + SLO
 Alarms" below) — one telemetry pipeline feeding both the aggregate
 dashboard and the per-execution inspection view.
 
-## Admin: raw trace-id lookup
+## No raw trace-id lookup
 
-Administrators additionally see an **Observability** entry in the sidebar
-with a **Raw trace ID (admin)** sub-entry, and a raw-trace-id input directly
-on the Observability page. A raw X-Ray trace id has no organization it can be
-checked against (unlike an execution or conversation id), so looking one up
-directly is restricted to admins — this is the same reasoning used for other
-account-wide reads in the governance UI.
+There is no way to open a trace by its raw X-Ray trace id. The console had an
+admin-only input and sidebar entry for it, and the API had
+`GET /traces/{traceId}`. A raw trace id has no organization it can be checked
+against (unlike an execution or conversation id), so the route returned any
+organization's trace to an admin. CIT-657 PR 7 (decision 1bdd694c P6 B) removed
+the input, the sidebar entry, the route and the handler branch.
 
 ## Execution replay package (CIT-026)
 
 A "Download replay package" button appears next to "View trace" on
 execution inspection, and above the waterfall for execution/conversation
-deep links (never for the raw trace-id kind — a replay package always needs
-an ownership entry key). Unlike the raw trace-id lookup above, replay
+deep links (a replay package always needs an ownership entry key). Replay
 package download is **not** admin-only — every member of the owning org can
 download it, since ownership is resolved the same way as
 `by-execution`/`by-conversation`. See `docs/REPLAY_PACKAGE.md` for the full
@@ -126,8 +127,7 @@ eval-ingestion contract.
 
 ## Configuration note: `aws_cost_api_url` reuse
 
-The trace query routes (`/traces/by-execution/{id}`, `/traces/by-conversation/{id}`,
-`/traces/{traceId}`) were added to the **same** API Gateway HTTP API that
+The trace query routes (`/traces/by-execution/{id}`, `/traces/by-conversation/{id}`) were added to the **same** API Gateway HTTP API that
 already serves the cost dashboards (`TelemetryStack`'s `costHttpApi`), behind
 the same Cognito JWT authorizer and CORS configuration. The frontend
 `traceService` therefore reads the **same** configuration key the cost
@@ -181,20 +181,18 @@ was made inside of (architect task `9b3f4f78`). Full contract in
 user-facing summary.
 
 **From a governance finding -> "what actually ran"** (Governance ->
-Tracer): the finding header shows a **View runtime trace** action.
+Tracer): the finding header shows the runtime trace link, as follows.
 
 - If the finding carries a stamped `traceId` (X-Ray trace id captured at
-  the moment the finding was written) and you're an admin, it deep-links
-  straight to `/observability/trace/traceId/<id>` — the same admin-only raw
-  trace-id route described above.
-- If you're not an admin, the `traceId` is shown as a copyable string
-  instead (trace data is account-wide, so the raw-id route can't be
-  ownership-checked for anyone) with a note explaining why, plus a
-  **View execution trace** fallback using the finding's `workflowId`
-  through the ownership-gated by-execution route.
+  the moment the finding was written), the `traceId` is shown as a copyable
+  string for everyone, an admin included: there is no raw trace-id route to
+  open it (a raw id can't be ownership-checked), so the console doesn't link
+  to one. A **View execution trace** fallback using the finding's
+  `workflowId` goes through the ownership-gated by-execution route.
 - If the finding predates this feature (the ledger is write-once — old
-  rows can never be retro-stamped), the primary button is disabled with a
-  tooltip saying so, and the same `workflowId` fallback is offered.
+  rows can never be retro-stamped), a disabled **View runtime trace**
+  button shows a tooltip saying so, and the same `workflowId` fallback is
+  offered.
 - If the trace API isn't configured for this deployment, the link is
   hidden entirely rather than shown broken.
 
