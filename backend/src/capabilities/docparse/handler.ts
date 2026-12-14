@@ -8,16 +8,17 @@
  *   1. the request has only `source`, and the name is a plain bucket and key
  *      (source.ts). There is no field for the kind, the organisation or a
  *      limit;
- *   2. the object reader is configured, else 503 `not_configured` (the
- *      credential path to the data store roles is not wired yet, see
- *      docs/AGENT_PERMISSIONS.md);
+ *   2. the object reader is configured, else 503 `not_configured` (it is, once
+ *      the broker is told its account, see deps.ts);
  *   3. the bucket is an S3 data store, in status CONNECTED, of the
  *      organisation of the signed caller's integration. The lookup is made by
  *      that organisation, and every row it returns is checked again here. A
  *      bucket of another organisation and a bucket nobody registered get the
- *      same 403 `source_not_in_organisation`;
- *   4. the object is read through the role of that data store, up to
- *      MAX_OBJECT_BYTES;
+ *      same 403 `source_not_in_organisation`. A store behind a customer-account
+ *      role has no read-only twin role and is refused with 422
+ *      `cross_account_store`, after the organisation has been checked;
+ *   4. the object is read through the read-only twin role of that data store
+ *      (reader.ts), up to MAX_OBJECT_BYTES;
  *   5. the kind comes from the first bytes: workbook, PDF, PNG or JPEG;
  *   6. a workbook or a PDF goes to the parser Lambda, which holds no
  *      permission at all; an image, and a PDF of one page with no text layer,
@@ -53,6 +54,8 @@ export interface DataStoreRef {
   status: string;
   /** The bucket of its configuration, lower-case. */
   bucket: string;
+  /** True when its configuration names a customer-account role. */
+  crossAccount: boolean;
 }
 
 export interface ObjectRef {
@@ -61,7 +64,7 @@ export interface ObjectRef {
   key: string;
 }
 
-/** Reads an object through the role of its data store. */
+/** Reads an object through the read-only twin role of its data store. */
 export interface ObjectReader {
   /** Throws a CapabilityError (404 `object_not_found`, 413 `object_too_large`, ...). */
   read(ref: ObjectRef, maxBytes: number): Promise<Buffer>;
@@ -69,7 +72,7 @@ export interface ObjectReader {
 
 /** What the broker takes from the account; replaced by fakes in tests. */
 export interface DocparseDeps {
-  /** Undefined until the credential path to the data store roles exists. */
+  /** Undefined until the broker is told its account (deps.ts): then every request is 503. */
   reader?: ObjectReader;
   /** The S3 data stores of one organisation that name a bucket. */
   findDataStores(orgId: string, bucket: string): Promise<DataStoreRef[]>;
@@ -235,7 +238,15 @@ export function createDocparseHandler(deps: DocparseDeps): CapabilityHandler {
       throw new CapabilityError(403, "source_not_in_organisation");
     }
 
-    // 4. the object, through the role of that data store
+    // A store in a customer account has no twin role in this one. Refused
+    // after the organisation check, so it tells nobody about other
+    // organisations; and also when any one of the stores that name the
+    // bucket is such a store, never read through the other one.
+    if (stores.some((s) => s.crossAccount !== false)) {
+      throw new CapabilityError(422, "cross_account_store");
+    }
+
+    // 4. the object, through the read-only twin role of that data store
     const bytes = await reader.read(
       {
         dataStoreId: stores[0].dataStoreId,

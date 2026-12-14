@@ -206,6 +206,11 @@ describe("AssumeRoleCommand caller guard-parity", () => {
    */
   const ALLOWLIST: Array<{ file: string; reason: string }> = [
     {
+      file: "src/capabilities/docparse/reader.ts",
+      reason:
+        "cap-docparse object reader (CIT-787). Assumes the read-only twin role of one data store with a one-object session policy and uses the session for one s3:GetObject. Not an adapter data-plane call: the credentials never reach an adapter, are never returned or kept, and the broker holds no other S3 or STS path.",
+    },
+    {
       file: "src/utils/connection-tester.ts",
       reason:
         "Integration connection tests (Lambda, Smithy). Builds its own SDK clients directly for integration-type connections, never passes through adapter.makeClient/requireScopedCredentials.",

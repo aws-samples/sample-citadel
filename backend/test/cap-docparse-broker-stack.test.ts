@@ -139,6 +139,27 @@ describe("the broker function", () => {
     expect(env.CAPABILITY_COUNTERS_TABLE).toBeDefined();
   });
 
+  test("its environment names the account that holds the twin roles, from the stack", () => {
+    const env = fn(BROKER).props.Environment?.Variables ?? {};
+    expect(env.DOCPARSE_ACCOUNT_ID).toBe(ENV.account);
+  });
+
+  test("its role ARN is published in SSM so the data store resolver can trust it on a twin role", () => {
+    const params = Object.values(
+      template.findResources("AWS::SSM::Parameter"),
+    ).filter(
+      (p) =>
+        (p as Resource).Properties.Name ===
+        "/citadel/docparse-broker-role-test",
+    ) as Resource[];
+    expect(params).toHaveLength(1);
+    expect(params[0].Properties.Type).toBe("String");
+    const roleId = fn(BROKER).props.Role["Fn::GetAtt"][0];
+    expect(params[0].Properties.Value).toEqual({
+      "Fn::GetAtt": [roleId, "Arn"],
+    });
+  });
+
   test("its only way in is a function URL with AWS_IAM auth, and no Lambda permission is added", () => {
     const { id } = fn(BROKER);
     const urls = Object.values(
@@ -185,10 +206,24 @@ describe("the grants of the broker role", () => {
     expect(actionsOf(textract[0])).toEqual(["textract:DetectDocumentText"]);
   });
 
-  test("it holds no S3, no STS, no IAM, no secrets and no wildcard action", () => {
+  test("its one STS grant is AssumeRole on the read-only twin roles of the data stores (citadel-ds-ro-*), and on no other role", () => {
+    const sts = roleStatements(BROKER).filter((s) =>
+      actionsOf(s).some((a) => a.startsWith("sts:")),
+    );
+    expect(sts).toHaveLength(1);
+    expect(sts[0].Effect).toBe("Allow");
+    expect(actionsOf(sts[0])).toEqual(["sts:AssumeRole"]);
+    // arn:<partition>:iam::<account>:role/citadel-ds-ro-*, as a join on the partition
+    expect(resourcesOf(sts[0])).toHaveLength(1);
+    expect(JSON.stringify(sts[0].Resource)).toBe(
+      `{"Fn::Join":["",["arn:",{"Ref":"AWS::Partition"},":iam::${ENV.account}:role/citadel-ds-ro-*"]]}`,
+    );
+    expect((sts[0] as { Condition?: unknown }).Condition).toBeUndefined();
+  });
+
+  test("it holds no S3, no IAM, no secrets and no wildcard action", () => {
     const actions = roleStatements(BROKER).flatMap(actionsOf);
     expect(actions.filter((a) => a.startsWith("s3:"))).toEqual([]);
-    expect(actions.filter((a) => a.startsWith("sts:"))).toEqual([]);
     expect(actions.filter((a) => a.startsWith("iam:"))).toEqual([]);
     expect(actions.filter((a) => a.startsWith("secretsmanager:"))).toEqual([]);
     expect(actions.filter((a) => a.startsWith("kms:"))).toEqual([]);
@@ -201,6 +236,15 @@ describe("the grants of the broker role", () => {
       resourcesOf(s).includes("*"),
     );
     expect(wild.map(actionsOf)).toEqual([["textract:DetectDocumentText"]]);
+  });
+
+  test("the only resource wildcard besides Textract is the twin family's name suffix", () => {
+    const wild = roleStatements(BROKER).filter(
+      (s) =>
+        !resourcesOf(s).includes("*") &&
+        resourcesOf(s).some((r) => JSON.stringify(r).includes("*")),
+    );
+    expect(wild.map(actionsOf)).toEqual([["sts:AssumeRole"]]);
   });
 
   test("its dynamodb grants are the framework's three on one resource each, plus Query on the OrgIndex of the data stores table only", () => {

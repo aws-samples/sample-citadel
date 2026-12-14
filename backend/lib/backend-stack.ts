@@ -38,6 +38,7 @@ import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
+import { docparseBrokerRoleParamName } from "../src/capabilities/docparse/constants";
 import { grantLiveRoleRead, wireLiveMembershipReads } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
 import {
@@ -3783,6 +3784,11 @@ export class BackendStack extends cdk.Stack {
           ),
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
+          // CIT-787: the read-only twin of an S3 store trusts the cap-docparse
+          // broker's role; the arbiter stack writes the ARN to this parameter.
+          DOCPARSE_BROKER_ROLE_PARAM: docparseBrokerRoleParamName(
+            props.environment,
+          ),
           // Organisation-minted STS external id (utils/external-id.ts): the
           // cross-account hops read it from the organisations table. Also
           // tag-policy enforcement at create time (CIT-674).
@@ -3923,13 +3929,15 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
-    // Grant SSM read for health monitor role ARN lookup
+    // Grant SSM read for the health monitor and cap-docparse broker role ARN lookups
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["ssm:GetParameter"],
         resources: [
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/health-monitor-role-${props.environment}`,
+          // CIT-787: the broker role the read-only twin roles trust.
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${docparseBrokerRoleParamName(props.environment)}`,
         ],
       }),
     );

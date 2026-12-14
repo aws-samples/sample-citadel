@@ -4,11 +4,10 @@
  * counter. Tests replace each one (see handler.ts); only this file touches
  * these clients.
  *
- * There is no object reader here. How the broker would obtain the credentials
- * of a `citadel-ds-<id>` role is not decided (the role trusts only the
- * principals PolicyManager named when it minted the role), so `reader` stays
- * undefined and the handler answers 503 `not_configured` to every request
- * that gets that far.
+ * The object reader (reader.ts) assumes the read-only twin role of the data
+ * store, in the account named by DOCPARSE_ACCOUNT_ID. Without a valid value
+ * `reader` stays undefined and the handler answers 503 `not_configured` to
+ * every request that gets that far.
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -30,6 +29,7 @@ import {
 import { DOCPARSE_CAPABILITY } from "./constants";
 import type { DataStoreRef, DocparseDeps } from "./handler";
 import { OCR_TIMEOUT_MS, PARSE_LIMITS } from "./limits";
+import { defaultTwinObjectReader } from "./reader";
 
 const ORG_INDEX = "OrgIndex";
 /** An organisation's data stores fit in a few pages; more is refused, not walked. */
@@ -49,8 +49,8 @@ function requiredEnv(name: string): string {
   return v;
 }
 
-/** The bucket of a data store row's `config` (a JSON string), lower-cased. */
-function bucketOf(config: unknown): string | undefined {
+/** A data store row's `config` (a JSON string, or already an object) as an object. */
+function configOf(config: unknown): Record<string, unknown> | undefined {
   let parsed: unknown = config;
   if (typeof config === "string") {
     try {
@@ -62,10 +62,21 @@ function bucketOf(config: unknown): string | undefined {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return undefined;
   }
-  const name = (parsed as { bucketName?: unknown }).bucketName;
+  return parsed as Record<string, unknown>;
+}
+
+/** The bucket of a data store row's `config`, lower-cased. */
+function bucketOf(config: unknown): string | undefined {
+  const name = configOf(config)?.bucketName;
   return typeof name === "string" && name.trim() !== ""
     ? name.trim().toLowerCase()
     : undefined;
+}
+
+/** True when the row's `config` names a customer-account role (no twin role exists for it). */
+function crossAccountOf(config: unknown): boolean {
+  const role = configOf(config)?.crossAccountRoleArn;
+  return role !== undefined && role !== null && role !== "";
 }
 
 /**
@@ -106,6 +117,7 @@ export async function findDataStores(
           type: item.type,
           status: item.status,
           bucket: itemBucket,
+          crossAccount: crossAccountOf(item.config),
         });
       }
     }
@@ -231,9 +243,17 @@ export async function ocr(bytes: Buffer): Promise<string> {
     .join("\n");
 }
 
+/** The reader, once the broker is told the 12-digit account of the twin roles. */
+function configuredReader(): DocparseDeps["reader"] {
+  const account = process.env.DOCPARSE_ACCOUNT_ID;
+  return account !== undefined && /^\d{12}$/.test(account)
+    ? defaultTwinObjectReader(account)
+    : undefined;
+}
+
 export function defaultDocparseDeps(): DocparseDeps {
   return {
-    reader: undefined,
+    reader: configuredReader(),
     findDataStores,
     parse: parseDocument,
     takeOcrPage,

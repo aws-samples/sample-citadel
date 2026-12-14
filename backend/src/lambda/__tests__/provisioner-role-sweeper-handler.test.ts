@@ -27,6 +27,7 @@ import {
   sweepProvisionerRoles,
 } from "../provisioner-role-sweeper-handler";
 import { PROVISIONER_ROLE_PREFIX } from "../../utils/provisioner-role";
+import { readTwinRoleName, readTwinTags } from "../../utils/ds-read-twin";
 
 const iamMock = mockClient(IAMClient);
 const cwMock = mockClient(CloudWatchClient);
@@ -35,6 +36,9 @@ const NOW = Date.parse("2026-12-05T12:00:00Z");
 const OLD = new Date(NOW - MIN_AGE_MS - 60_000);
 const FRESH = new Date(NOW - MIN_AGE_MS + 60_000);
 const TRANSIENT = [{ Key: "citadel:transient", Value: "true" }];
+const READ_TWIN_TAGS = Object.entries(readTwinTags(undefined)).map(
+  ([Key, Value]) => ({ Key, Value }),
+);
 
 interface FakeRole {
   name: string;
@@ -162,6 +166,21 @@ describe("provisioner role sweeper", () => {
     expect(deletedRoles()).toEqual([]);
     expect(iamMock.commandCalls(GetRoleCommand)).toHaveLength(0);
     expect(summary.scanned).toBe(0);
+  });
+
+  it("never touches a read-only twin role (citadel-ds-ro-), old, tagged transient or not (CIT-787)", async () => {
+    const twin = readTwinRoleName("0b6f3c1e-8f0e-4a39-9d52-3c1f6a7b9d10");
+    account([
+      { name: twin, created: OLD, tags: [...TRANSIENT, ...READ_TWIN_TAGS] },
+      { name: `${twin}x`, created: OLD, tags: READ_TWIN_TAGS },
+      { name: `${PROVISIONER_ROLE_PREFIX}old`, created: OLD, tags: TRANSIENT },
+    ]);
+
+    const summary = await sweepProvisionerRoles(new IAMClient({}), config());
+
+    expect(deletedRoles()).toEqual([`${PROVISIONER_ROLE_PREFIX}old`]);
+    expect(summary.scanned).toBe(1);
+    expect(twin.startsWith(PROVISIONER_ROLE_PREFIX)).toBe(false);
   });
 
   it("selects only the matching roles from a mixed account", async () => {

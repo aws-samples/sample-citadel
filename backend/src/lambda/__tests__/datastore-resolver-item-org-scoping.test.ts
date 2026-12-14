@@ -327,7 +327,11 @@ describe("legitimate same-org callers still succeed", () => {
     expect(result.success).toBe(true);
     expect(mockAdapter.deprovision).toHaveBeenCalledTimes(1);
     expect(mockSecretsSend).toHaveBeenCalled();
-    expect(mockPolicyManager.deleteRole).toHaveBeenCalledTimes(1);
+    // The store's own role, and the read-only twin of an S3 store (CIT-787).
+    expect(mockPolicyManager.deleteRole.mock.calls).toEqual([
+      ["ds-victim", "datastore"],
+      ["ro-ds-victim", "datastore"],
+    ]);
   });
 
   test("admin caller may READ cross-org for existing-row ops (bypass preserved, audited)", async () => {
