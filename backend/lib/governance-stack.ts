@@ -57,6 +57,10 @@ import {
   separationOfDutiesParameterName,
   separationOfDutiesSeedValue,
 } from "./separation-of-duties-mode";
+import {
+  dispatchAuthorityParameterName,
+  dispatchAuthoritySeedValue,
+} from "./dispatch-authority-mode";
 import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
@@ -319,6 +323,26 @@ export class GovernanceStack extends cdk.Stack {
         "shadow counts an approval by the requester (SeparationOfDutiesWouldBlock) " +
         "and allows it; strict refuses it. Seeded strict for production, shadow " +
         "elsewhere. An unreadable parameter reads strict.",
+    });
+
+    // CIT-817: the Step Runner's authority gate mode
+    // (lib/dispatch-authority-mode.ts). The Step Runner evaluates the authority
+    // graph for each workflow node it dispatches and refuses a node the engine
+    // denies only in strict. It has its own parameter because
+    // `/citadel/governance/enforce/<env>` is already strict in dev, so reusing it
+    // would refuse at once. A create-only seed like the ones above: `strict` for
+    // an environment whose name starts with `prod`, `shadow` otherwise, never
+    // rewritten by a deploy. An operator flips it with `aws ssm put-parameter
+    // --overwrite` after the soak (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md).
+    createOnlySsmSeed(this, "DispatchAuthorityModeSeed", {
+      parameterName: dispatchAuthorityParameterName(props.environment),
+      value: dispatchAuthoritySeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Step Runner authority gate enforcement mode: permissive | shadow | strict. " +
+        "shadow records a finding and counts AuthorityDispatchWouldBlock for a node " +
+        "the authority graph denies and dispatches it; strict refuses it. Seeded " +
+        "strict for production, shadow elsewhere. An unreadable parameter reads strict.",
     });
 
     const effectiveAtAutoWriterFn = new lambda.Function(

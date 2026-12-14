@@ -163,6 +163,17 @@ METRIC_APPROVAL_DISPATCH_EVALUATED = 'ApprovalDispatchEvaluated'
 METRIC_APPROVAL_DISPATCH_WOULD_BLOCK = 'ApprovalDispatchWouldBlock'
 METRIC_APPROVAL_DISPATCH_REFUSED = 'ApprovalDispatchRefused'
 
+# Authority-graph dispatch gate of the step runner (CIT-817): the same counter
+# family and dimensions again (DIMENSION_RELEASE_MODE, DIMENSION_WORKFLOW_ID,
+# DIMENSION_RELEASE_OUTCOME), for the engine decision made on each workflow node
+# dispatch. The mode dimension is the gate's own staged mode, not the shared
+# governance mode. Evaluated: the gate ran. WouldBlock: shadow or permissive let
+# through a dispatch strict would have refused (the soak signal). Refused: strict
+# refused it.
+METRIC_AUTHORITY_DISPATCH_EVALUATED = 'AuthorityDispatchEvaluated'
+METRIC_AUTHORITY_DISPATCH_WOULD_BLOCK = 'AuthorityDispatchWouldBlock'
+METRIC_AUTHORITY_DISPATCH_REFUSED = 'AuthorityDispatchRefused'
+
 # CIT-030: Emitted when _park_node_awaiting_approval fails for any reason
 # other than a ConditionalCheckFailedException (the expected "already parked"
 # no-op).  Observability for the fail-closed park path: a park failure leaves

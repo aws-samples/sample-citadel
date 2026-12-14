@@ -82,6 +82,9 @@ const PYTHON_WRITER_PREFIXES = [
   // CIT-681: the design-assessment gate writes a finding for a request with
   // no Project id.
   "FabricatorAgent",
+  // CIT-817: the step runner's authority gate writes one finding per node
+  // dispatch.
+  "StepRunnerFunction",
 ];
 
 type FnResource = {
