@@ -10,10 +10,11 @@
  * there is no `--apply`.
  *
  * Output: `agentId=<id> row=<status> registry=<status>` per row behind, then
- * a summary. Ids and statuses only. A row keyed by the record id is repaired
- * by the owner-run `backfill-list-projection.ts --apply`. A row keyed by the
- * agent name is repaired by the owner-run `reconcile-approval-cache.ts
- * --apply`, which copies the approval fields from the record-id row, so run it
+ * a summary. Ids and statuses only. A row keyed by the record id is repaired,
+ * one record at a time, by the owner-run
+ * `backfill-list-projection.ts --record-id <id>`; do not repair it with the
+ * whole-table `--apply`. A row keyed by the agent name is repaired by the
+ * owner-run `reconcile-approval-cache.ts --apply`, which copies the approval fields from the record-id row, so run it
  * after that row is current. Any later registry event for the record also
  * repairs both rows.
  *
