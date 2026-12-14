@@ -56,6 +56,7 @@ When a sender is configured the arbiter stack creates the configuration set (rep
 - Whoever can update an integration can change its recipient list, as with any configuration. The broker holds each call to what is configured at that moment.
 - The allowlist limits where mail can go, not what it says. The sender address, the subject and the text are the agent's words from a verified sender of the platform.
 - The broker does not stop agent code from opening its own connections: `requests` is still on the code validator's allowlist and whether the worker has direct internet egress is the open question of CIT-781. An agent that holds SMTP credentials is not stopped by this broker.
+- The role's one SES grant has no condition on the recipient or on the content form. The allowlist, the recipient limit and the caps are code in the handler, so a compromised broker (code running as its role) could send mail from the sender to any address; this is RR-20 in [RISK_REGISTER.md](RISK_REGISTER.md).
 - Agent code calls this broker through `common.capabilities` ([AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#calling-a-broker-from-agent-code-cit-784)). It can do so only for an integration whose Lambda Function ARN names `citadel-cap-mail-<environment>`.
 
 ## Files

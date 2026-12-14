@@ -92,6 +92,7 @@ Nothing here changes an existing role. The order, per environment:
 - A twin trusts the broker role by ARN. If the broker role is replaced, the trust of each twin names a role that no longer exists; recreate the twins (delete them and run the script).
 - The twin of a store follows `updateDataStore` and connect. A bucket that was changed some other way leaves a twin that names the old one; the session policy and the role policy then do not overlap and the read fails closed (404). Run the script to correct the policy.
 - The check of the bucket is the check of the organisation. A data store names a whole bucket, so any key of that bucket can be read by an integration of the organisation; the key checks only stop a name from meaning something other than what was written.
+- The broker role may assume every twin role of the account. The organisation check and the one-object session policy are code in the broker, so a compromised broker (code running as its role) could read any object of any bucket that has a twin, in any organisation; this is RR-21 in [RISK_REGISTER.md](RISK_REGISTER.md).
 - A scanned PDF of several pages gets no OCR (see above). A TIFF is not read.
 - Daily Textract pages are counted when the page is taken, before Textract answers; a failed Textract call keeps its page.
 - The parser runs the pinned versions of `arbiter/layers/docparse/requirements.txt`; Dependabot watches that file.
