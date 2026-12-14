@@ -88,6 +88,22 @@ export interface ConnectorFormField {
 }
 
 /**
+ * True when a Lambda ARN looks like a platform capability broker
+ * (`citadel-cap-<name>-<environment>`). Only a hint for the form: the backend
+ * decides for real, by account, region and environment, and refuses anything
+ * else with the gateway-path errors.
+ */
+export function isBrokerFunctionArn(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    /^arn:aws:lambda:[a-z0-9-]+:\d{12}:function:citadel-cap-[a-z0-9][a-z0-9-]*$/.test(value)
+  );
+}
+
+/** Predicate for the fields that only a customer function (gateway path) uses. */
+const notBroker = (values: Record<string, string>): boolean => !isBrokerFunctionArn(values.lambdaArn);
+
+/**
  * Form configuration for a connector
  */
 export interface ConnectorFormConfig {
@@ -440,6 +456,7 @@ export const CONNECTOR_REGISTRY: Record<IntegrationType, ConnectorDefinition> = 
           required: true,
           helpText: 'IAM role that Lambda function will assume. Must have permissions to invoke the function.',
           sensitive: true,
+          visibleWhen: notBroker,
         },
       ],
       configFields: [
@@ -449,7 +466,8 @@ export const CONNECTOR_REGISTRY: Record<IntegrationType, ConnectorDefinition> = 
           type: 'text',
           placeholder: 'arn:aws:lambda:us-east-1:123456789012:function:MyFunction',
           required: true,
-          helpText: 'ARN of the Lambda function to invoke',
+          helpText:
+            'ARN of the Lambda function to invoke. A platform capability broker (citadel-cap-<name>-<environment>) needs only this field and its own settings.',
           sensitive: false,
         },
         {
@@ -460,6 +478,7 @@ export const CONNECTOR_REGISTRY: Record<IntegrationType, ConnectorDefinition> = 
           required: true,
           helpText: 'MCP tool schema defining the function interface. Must include name, description, and inputSchema.',
           sensitive: false,
+          visibleWhen: notBroker,
         },
         {
           name: 'region',
@@ -469,6 +488,18 @@ export const CONNECTOR_REGISTRY: Record<IntegrationType, ConnectorDefinition> = 
           required: true,
           helpText: 'AWS region where the Lambda function is deployed',
           sensitive: false,
+          visibleWhen: notBroker,
+        },
+        {
+          name: 'brokerSettings',
+          label: 'Broker settings (JSON)',
+          type: 'textarea',
+          placeholder: '{"allowedRecipientDomains": ["example.org"]}',
+          required: false,
+          helpText:
+            'The settings the broker reads, as a JSON object: allowedRecipientDomains for the mail broker, endpoints for the http and mcp brokers. The document broker needs none.',
+          sensitive: false,
+          visibleWhen: (values) => isBrokerFunctionArn(values.lambdaArn),
         },
       ],
     },

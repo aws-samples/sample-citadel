@@ -28,8 +28,12 @@ import {
   getConnectorSpec,
   validateCredentials,
   validateConfiguration,
+  validateBrokerConfiguration,
 } from "../utils/connector-registry";
-import { testConnection } from "../utils/connection-tester";
+import {
+  testConnection,
+  testBrokerConnection,
+} from "../utils/connection-tester";
 import {
   validateTransition,
   getStatusAfterSuccessfulTest,
@@ -68,6 +72,7 @@ import { PermissionError } from "./adapters/errors";
 import { PolicyManager } from "../utils/policy-manager";
 import {
   capabilityBrokerArn,
+  isBrokerIntegrationRow,
   mintIntegrationRole,
   removeIntegrationRole,
   syncIntegrationRole,
@@ -112,6 +117,27 @@ function brokerContext(): BrokerContext {
 function isAgentCoreType(integrationType: string): boolean {
   return AGENTCORE_INTEGRATION_TYPES.has(integrationType);
 }
+
+/**
+ * A capability broker integration (CIT-813) is an AWS_LAMBDA integration
+ * whose `lambdaArn` names a broker of this account, region and environment
+ * (the same test that decides whether it gets a citadel-int role). Brokers are
+ * called through their function URL with a signed request, never through the
+ * AgentCore gateway, so a broker integration skips the gateway path: no
+ * secret, no parameters, no connect event, no gateway target.
+ */
+function namesCapabilityBroker(config: unknown): boolean {
+  if (config === null || typeof config !== "object") return false;
+  return (
+    capabilityBrokerArn(
+      (config as Record<string, unknown>).lambdaArn,
+      brokerContext(),
+    ) !== undefined
+  );
+}
+
+const BROKER_ONLY_MESSAGE =
+  "A capability broker integration must name a capability broker of this platform; create a new integration for another function";
 
 /**
  * Connector types that need a synchronously-provisioned AgentCore Identity
@@ -643,22 +669,40 @@ async function createIntegration(
     throw new Error(`Unknown connector type: ${input.integrationType}`);
   }
 
-  const credValidation = validateCredentials(
-    input.integrationType,
-    input.credentials,
-  );
-  if (!credValidation.valid) {
-    throw new Error(`Invalid credentials: ${credValidation.errors.join(", ")}`);
-  }
+  // A broker integration (CIT-813) needs only lambdaArn and the broker's own
+  // keys; it has no credentials and no gateway fields. Credentials sent by an
+  // older client are ignored and never stored.
+  const brokerKind =
+    input.integrationType === "AWS_LAMBDA" &&
+    namesCapabilityBroker(input.config);
 
-  const configValidation = validateConfiguration(
-    input.integrationType,
-    input.config,
-  );
-  if (!configValidation.valid) {
-    throw new Error(
-      `Invalid configuration: ${configValidation.errors.join(", ")}`,
+  if (brokerKind) {
+    const brokerValidation = validateBrokerConfiguration(input.config);
+    if (!brokerValidation.valid) {
+      throw new Error(
+        `Invalid configuration: ${brokerValidation.errors.join(", ")}`,
+      );
+    }
+  } else {
+    const credValidation = validateCredentials(
+      input.integrationType,
+      input.credentials,
     );
+    if (!credValidation.valid) {
+      throw new Error(
+        `Invalid credentials: ${credValidation.errors.join(", ")}`,
+      );
+    }
+
+    const configValidation = validateConfiguration(
+      input.integrationType,
+      input.config,
+    );
+    if (!configValidation.valid) {
+      throw new Error(
+        `Invalid configuration: ${configValidation.errors.join(", ")}`,
+      );
+    }
   }
 
   // Collapse the camelCase and kebab-case spellings of each endpoint field to
@@ -670,10 +714,12 @@ async function createIntegration(
   // write (same rule as updateIntegration).
   input.config = canonicalizeEndpointConfig(input.config);
 
-  const isAgentCore = isAgentCoreType(input.integrationType);
-  const needsProvider = Boolean(
-    getCredentialProviderType(input.integrationType, input.credentials),
-  );
+  const isAgentCore = !brokerKind && isAgentCoreType(input.integrationType);
+  const needsProvider =
+    !brokerKind &&
+    Boolean(
+      getCredentialProviderType(input.integrationType, input.credentials),
+    );
   const usesUnifiedAsyncFlow =
     isAgentCore || input.integrationType === "CONFLUENCE";
 
@@ -706,19 +752,22 @@ async function createIntegration(
       );
     }
 
-    // 1. Store credentials in Secrets Manager (and configuration in SSM).
-    const stored = await storeCredentials(
-      input.integrationType,
-      integrationId,
-      input.orgId,
-      input.credentials,
-      input.config,
-    );
-    secretArn = stored.secretArn;
-    ssmParameterPrefix = stored.ssmParameterPrefix;
+    // 1. Store credentials in Secrets Manager (and configuration in SSM). A
+    //    broker integration has neither: its settings live in the row.
+    if (!brokerKind) {
+      const stored = await storeCredentials(
+        input.integrationType,
+        integrationId,
+        input.orgId,
+        input.credentials,
+        input.config,
+      );
+      secretArn = stored.secretArn;
+      ssmParameterPrefix = stored.ssmParameterPrefix;
+    }
 
     // Email is non-sensitive metadata for display — surface in config.
-    if (input.credentials.email) {
+    if (!brokerKind && input.credentials.email) {
       input.config.email = input.credentials.email;
     }
 
@@ -777,8 +826,8 @@ async function createIntegration(
       createdAt: timestamp,
       updatedAt: timestamp,
       config: input.config,
-      secretArn,
-      ssmParameterPrefix,
+      ...(secretArn ? { secretArn } : {}),
+      ...(ssmParameterPrefix ? { ssmParameterPrefix } : {}),
       metadata: {
         version: "1.0",
         protocol: isAgentCore ? "MCP" : "REST",
@@ -1535,6 +1584,20 @@ async function updateIntegration(
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
   }
 
+  // A broker integration (CIT-813) holds no secret and no parameters, so the
+  // request's credentials are ignored and the SSM writes are skipped. It stays
+  // on a broker: pointing it at any other function is refused before a write.
+  const brokerRow = isBrokerIntegrationRow(integration, brokerContext());
+  const credentialsIn = brokerRow ? undefined : input.credentials;
+  if (
+    brokerRow &&
+    input.config &&
+    "lambdaArn" in input.config &&
+    !namesCapabilityBroker(input.config)
+  ) {
+    throw new Error(BROKER_ONLY_MESSAGE);
+  }
+
   // Endpoint-change gate. The stored secret is sent to whatever host the
   // integration points at, so re-pointing it needs fresh credentials in the
   // same request, a validated URL, and a replaced (never merged) secret.
@@ -1545,7 +1608,7 @@ async function updateIntegration(
   const changedEndpointFields = findChangedEndpointFields(
     integration.config,
     config,
-    input.credentials,
+    credentialsIn,
   );
   const endpointChanged = changedEndpointFields.length > 0;
   if (endpointChanged) {
@@ -1555,18 +1618,18 @@ async function updateIntegration(
         spec.hostPattern,
         field,
         isCredentialEndpointField(field)
-          ? input.credentials?.[field]
+          ? credentialsIn?.[field]
           : config?.[field],
       );
     }
-    if (!input.credentials) {
+    if (!credentialsIn) {
       throw new Error(
         `Invalid credentials: credentials must be supplied in the same request when changing ${changedEndpointFields.join(", ")}`,
       );
     }
     const credValidation = validateCredentials(
       integration.integrationType,
-      input.credentials,
+      credentialsIn,
     );
     if (!credValidation.valid) {
       throw new Error(
@@ -1603,7 +1666,7 @@ async function updateIntegration(
   const compensations: CompensationStep[] = [];
 
   try {
-    if (endpointChanged && input.credentials) {
+    if (endpointChanged && credentialsIn) {
       // The AgentCore credential provider holds its own copy of the API key /
       // OAuth client and the gateway sends it to the integration's host, so
       // it has to move to the fresh credentials together with the endpoint,
@@ -1611,13 +1674,13 @@ async function updateIntegration(
       // CIT-600).
       await applyEndpointChange(
         integration,
-        input.credentials,
-        buildSecretValue(input.credentials),
+        credentialsIn,
+        buildSecretValue(credentialsIn),
         { ...integration.config, ...config },
         compensations,
       );
-    } else if (input.credentials) {
-      const secretValue = buildSecretValue(input.credentials);
+    } else if (credentialsIn) {
+      const secretValue = buildSecretValue(credentialsIn);
       const { secretString, versionId } = await readSecretForRollback(
         integration.secretArn,
       );
@@ -1640,15 +1703,17 @@ async function updateIntegration(
     if (config) {
       integration.config = { ...integration.config, ...config };
 
-      if (input.credentials?.email) {
-        integration.config.email = input.credentials.email;
+      if (credentialsIn?.email) {
+        integration.config.email = credentialsIn.email;
       }
 
       if (integration.integrationType === "AWS_LAMBDA") {
         await moveLambdaRole(integration, previousRow, compensations);
       }
 
-      for (const paramName of spec.configuration.ssmParameters) {
+      for (const paramName of brokerRow
+        ? []
+        : spec.configuration.ssmParameters) {
         const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
           g[1].toUpperCase(),
         );
@@ -1662,10 +1727,10 @@ async function updateIntegration(
           );
         }
       }
-    } else if (input.credentials?.email) {
+    } else if (credentialsIn?.email) {
       integration.config = {
         ...integration.config,
-        email: input.credentials.email,
+        email: credentialsIn.email,
       };
     }
 
@@ -1679,7 +1744,7 @@ async function updateIntegration(
       integration.status = input.status;
     }
 
-    if (input.credentials && !input.status) {
+    if (credentialsIn && !input.status) {
       validateTransition(integration.status as IntegrationStatus, "CONFIGURED");
       integration.status = "CONFIGURED";
     }
@@ -1801,6 +1866,12 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
     );
   }
 
+  // A broker integration (CIT-813) has no secret, provider or gateway target:
+  // the role repair above is all there is to reconcile.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    return sanitizeIntegrationForResponse(integration);
+  }
+
   const stored = await secretsManager.send(
     new GetSecretValueCommand({ SecretId: integration.secretArn }),
   );
@@ -1876,6 +1947,48 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
   return sanitizeIntegrationForResponse(integration);
 }
 
+/**
+ * Store the outcome of a connection test on the row: a pass moves it to
+ * TESTED, a failure keeps its status and records the message.
+ */
+async function recordTestResult(
+  integration: IntegrationRow,
+  testResult: Awaited<ReturnType<typeof testConnection>>,
+) {
+  integration.lastTestAt = new Date().toISOString();
+
+  if (testResult.success) {
+    integration.errorMessage = undefined;
+    const newStatus = getStatusAfterSuccessfulTest(
+      integration.status as IntegrationStatus,
+    );
+    validateTransition(integration.status as IntegrationStatus, newStatus);
+    integration.status = newStatus;
+  } else {
+    integration.errorMessage = testResult.message;
+    const newStatus = getStatusAfterFailedTest(
+      integration.status as IntegrationStatus,
+    );
+    integration.status = newStatus;
+  }
+
+  await dynamodb.send(
+    new PutCommand({
+      TableName: INTEGRATIONS_TABLE,
+      Item: integration,
+    }),
+  );
+
+  console.log("Integration test completed:", {
+    integrationId: integration.integrationId,
+    integrationType: integration.integrationType,
+    success: testResult.success,
+    status: integration.status,
+  });
+
+  return testResult;
+}
+
 async function testIntegration(integrationId: string, event: unknown) {
   requireRegistryWritePermission(event, "registry:update", "test integration");
 
@@ -1890,6 +2003,16 @@ async function testIntegration(integrationId: string, event: unknown) {
       `Cannot test integration in status ${integration.status}. ` +
         `Integration must be in CONFIGURED, TESTED, CONNECTED, DISCONNECTED, or CONNECTION_FAILED status.`,
     );
+  }
+
+  // A broker integration (CIT-813) is tested with a read-only check of the
+  // broker's function URL: no secret, no parameters, no gateway.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    const brokerResult = await testBrokerConnection(
+      String(integration.config?.lambdaArn),
+      brokerContext(),
+    );
+    return recordTestResult(integration, brokerResult);
   }
 
   const secret = await secretsManager.send(
@@ -1956,36 +2079,7 @@ async function testIntegration(integrationId: string, event: unknown) {
       config,
     );
 
-    integration.lastTestAt = new Date().toISOString();
-
-    if (testResult.success) {
-      integration.errorMessage = undefined;
-      const newStatus = getStatusAfterSuccessfulTest(
-        integration.status as IntegrationStatus,
-      );
-      validateTransition(integration.status as IntegrationStatus, newStatus);
-      integration.status = newStatus;
-    } else {
-      integration.errorMessage = testResult.message;
-      const newStatus = getStatusAfterFailedTest(
-        integration.status as IntegrationStatus,
-      );
-      integration.status = newStatus;
-    }
-
-    await dynamodb.send(
-      new PutCommand({
-        TableName: INTEGRATIONS_TABLE,
-        Item: integration,
-      }),
-    );
-
-    console.log("Integration test completed:", {
-      integrationId,
-      integrationType: integration.integrationType,
-      success: testResult.success,
-      status: integration.status,
-    });
+    await recordTestResult(integration, testResult);
 
     return testResult;
   } catch (error: unknown) {
@@ -2021,6 +2115,14 @@ async function connectIntegration(integrationId: string, event: unknown) {
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
   // connect-requested event or writing CONNECTING status to DynamoDB.
   await assertRowOrg(integration, event, "write");
+
+  // A broker integration (CIT-813) is called through its function URL, not the
+  // gateway, so there is nothing to connect.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    throw new Error(
+      "A capability broker integration is not connected to the gateway; run the connection test instead. A CONFIGURED or TESTED broker integration is already usable.",
+    );
+  }
 
   if (!canConnect(integration.status as IntegrationStatus)) {
     throw new Error(
