@@ -96,8 +96,8 @@ describe("pythonAssetCode skip-bundling (CIT-305)", () => {
     });
 
     const template = Template.fromStack(stack);
-    // The layer should exist in the template.
-    template.resourceCountIs("AWS::Lambda::LayerVersion", 1);
+    // The arbiter catalog layer and the cap-docparse parser layer (CIT-787).
+    template.resourceCountIs("AWS::Lambda::LayerVersion", 2);
   });
 
   // (b) With the flag unset, the helper returns bundling options

@@ -130,6 +130,7 @@ Prerequisites: AWS CLI, Node.js 26+, Python 3.15, CDK 2.100+, and Finch (or Dock
 - **[docs/WORKFLOW_USER_GUIDE.md](docs/WORKFLOW_USER_GUIDE.md)** - End-to-end workflow guide (blueprints, canvas, publish, run, inspect)
 - **[docs/DATASTORES_INTEGRATIONS.md](docs/DATASTORES_INTEGRATIONS.md)** - Datastore and integration subsystem
 - **[docs/AGENT_PERMISSIONS.md](docs/AGENT_PERMISSIONS.md)** - Agent scoped credentials
+- **[docs/DOCUMENT_BROKER.md](docs/DOCUMENT_BROKER.md)** - Document broker (cap-docparse): text and values of PDFs, images and workbooks of the organisation's S3 data stores
 - **[docs/GOVERNANCE_POLICY_MODEL.md](docs/GOVERNANCE_POLICY_MODEL.md)** - Governance engine policy model: entities, evaluation order, decision values, enforcement modes, ledger evidence, known fail-open behaviours
 - **[docs/MODEL_SELECTION.md](docs/MODEL_SELECTION.md)** - Configurable per-agent model selection (catalog sync, runtime resolution, operator UI)
 - **[docs/POLICY_MANAGER.md](docs/POLICY_MANAGER.md)** - IAM policy management

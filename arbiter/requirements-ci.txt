@@ -9,6 +9,7 @@
 -r stepRunner/requirements.txt
 -r eval_judge/requirements.txt
 -r layers/common/requirements.txt
+-r layers/docparse/requirements.txt
 -r requirements-dev.txt
 
 # Static undefined-name check run by the Arbiter CI job
