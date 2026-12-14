@@ -118,7 +118,7 @@ function outboundBody(
   throw bad();
 }
 
-function credentialOf(secretString: string | undefined): string {
+export function credentialOf(secretString: string | undefined): string {
   if (secretString === undefined) {
     throw new CapabilityError(502, "auth_secret_unavailable");
   }
@@ -148,7 +148,7 @@ function headerValue(h: string | string[] | undefined): string | undefined {
   return typeof v === "string" && v.length <= 512 ? v : undefined;
 }
 
-function utf8OrNull(body: Buffer): string | null {
+export function utf8OrNull(body: Buffer): string | null {
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(body);
   } catch {
