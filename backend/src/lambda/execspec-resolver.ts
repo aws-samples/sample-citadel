@@ -316,6 +316,8 @@ export async function submitExecutionSpecification(
   execSpecLifecycle.validateTransition(spec.status, "PENDING_REVIEW");
   return updateStatus(specId, spec.version, spec.status, "PENDING_REVIEW", {
     submittedAt: new Date().toISOString(),
+    // CIT-818: recorded so the approver check can refuse the submitter.
+    submittedBy: authContext.userId,
   });
 }
 
@@ -339,12 +341,18 @@ export async function approveExecutionSpecification(
   // Strict: an APPROVED spec must not be approved again (that would rewrite
   // approvedAt/approvedBy and re-emit the approval event).
   execSpecLifecycle.validateStrictTransition(spec.status, "APPROVED");
-  // CIT-697: the requester of a specification may not approve it. Staged by
-  // /citadel/governance/separation-of-duties/<env>; strict refuses here,
-  // before any write or event.
+  // CIT-697: the requester of a specification may not approve it. CIT-818: nor
+  // may anyone who revised it (a revise rewrites the content) or submitted it.
+  // Staged by /citadel/governance/separation-of-duties/<env>; strict refuses
+  // here, before any write or event. A row written before CIT-818 has neither
+  // attribute and is checked against createdBy alone.
   await enforceSeparationOfDuties({
     path: "execution_spec",
     requesterId: spec.createdBy,
+    contributorIds: [
+      spec.submittedBy,
+      ...(Array.isArray(spec.revisedBy) ? spec.revisedBy : []),
+    ],
     approverId: authContext.userId,
     resourceId: spec.specId,
   });
@@ -513,9 +521,16 @@ export async function reviseExecutionSpecification(
   }
   execSpecLifecycle.validateTransition(spec.status, "DRAFT");
 
+  // CIT-818: every identity that rewrote the content, kept once and in order.
+  const earlier = Array.isArray(spec.revisedBy) ? spec.revisedBy : [];
+  const revisedBy = earlier.includes(authContext.userId)
+    ? earlier
+    : [...earlier, authContext.userId];
+
   return updateStatus(specId, spec.version, spec.status, "DRAFT", {
     structuredPayload: input.structuredPayload,
     narrativeS3Uri: input.narrativeS3Uri,
+    revisedBy,
   });
 }
 
