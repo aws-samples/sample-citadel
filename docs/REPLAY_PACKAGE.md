@@ -29,6 +29,15 @@ layers:
    (`CrossOrgRowError` if any sourced row disagrees with the resolved org).
 3. The sanitisation gate itself (see below) — a fail-closed backstop.
 
+Inside the org, `sections.agentConfig` follows the by-id read rule of agent
+records (`canReadRecordById`, CIT-738), judged against the caller's JWT claims
+(`sub`, `custom:organization`, `cognito:groups`): another member's `DRAFT`
+config, and a `PENDING_APPROVAL` config for a caller who is not an architect,
+is `null`. The creator and admins get their own `DRAFT`; `APPROVED`,
+`REJECTED` and `DEPRECATED` configs stay readable by the org. The internal eval
+pipeline builds packages without a caller (no `viewer` argument) and is not
+filtered this way; it never returns the package to a user.
+
 ## The fail-closed secret gate
 
 Every string in the assembled bundle — at every nesting depth, including
