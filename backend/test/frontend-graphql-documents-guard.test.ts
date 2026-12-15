@@ -137,9 +137,6 @@ const PRE_EXISTING_DRIFT: ReadonlySet<string> = new Set([
   // different field shape than the backend Integration type.
   "frontend/src/services/integrationService.ts:ListIntegrations",
   "frontend/src/services/integrationService.ts:GetIntegration",
-  // integrationServiceBackend.ts selects `targetStatus` which does not exist.
-  "frontend/src/services/integrationServiceBackend.ts:CreateIntegration",
-  "frontend/src/services/integrationServiceBackend.ts:ConnectIntegration",
 ]);
 
 // ---------------------------------------------------------------------------
