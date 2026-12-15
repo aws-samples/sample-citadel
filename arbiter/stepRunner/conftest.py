@@ -62,3 +62,38 @@ def _default_approval_governance_state():
     with patch.object(executor, 'load_governance_state', return_value=default_state):
         yield
 
+
+
+@pytest.fixture
+def real_authority_gate():
+    """The real ``executor._check_authority_gate`` (CIT-817).
+
+    Every stepRunner test that is not about the authority gate gets a no-op gate
+    (see ``_default_authority_gate``), so a node dispatch in those tests never
+    evaluates the engine or writes a ledger finding. A test that wants the real
+    gate asks for this fixture, which also switches the default off.
+    """
+    import executor
+
+    return getattr(executor, '_check_authority_gate', None)
+
+
+@pytest.fixture(autouse=True)
+def _default_authority_gate(request):
+    """Replace ``executor._check_authority_gate`` with a no-op for tests that do
+    not ask for ``real_authority_gate``.
+
+    The gate reads the governance tables, the execution row and the staged mode
+    parameter, and writes a ledger finding. The tests that predate this gate
+    dispatch nodes without any governance state behind them, and with the mode
+    unset the gate reads strict and would refuse every one of them.
+    """
+    import executor
+
+    if 'real_authority_gate' in request.fixturenames or not hasattr(
+        executor, '_check_authority_gate'
+    ):
+        yield
+        return
+    with patch.object(executor, '_check_authority_gate', return_value=(False, None)):
+        yield

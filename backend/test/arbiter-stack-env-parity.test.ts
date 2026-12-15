@@ -303,6 +303,13 @@ const TARGETS: Target[] = [
       // The release gate's own mode (CIT-734): release_gate_mode.py reads
       // RELEASE_GATE_MODE_PARAMETER, so the function must carry it.
       "governance/release_gate_mode.py",
+      // The authority gate (CIT-817): dispatch_authority_mode.py reads
+      // DISPATCH_AUTHORITY_MODE_PARAMETER, and the finding it writes goes
+      // through ledger.py (GOVERNANCE_LEDGER_TABLE) and retention.py
+      // (LEDGER_RETENTION_DAYS), so the function must carry all three.
+      "governance/dispatch_authority_mode.py",
+      "governance/ledger.py",
+      "governance/retention.py",
     ],
     optional: new Set<string>([
       "REGISTRY_ENABLED", // registry feature gate; default off

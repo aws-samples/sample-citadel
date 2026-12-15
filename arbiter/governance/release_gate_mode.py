@@ -22,6 +22,12 @@ gate and never loosen it.
 
 Only the two release decisions read this. Every other gate keeps the shared
 mode from ``load_governance_state``.
+
+The reader is not specific to the release gate: ``resolve_staged_mode`` takes the
+name of the environment variable that holds the parameter name, and the step
+runner's authority gate (CIT-817, ``dispatch_authority_mode.py``) reads its own
+parameter through it. Each parameter has its own cache entry and its own
+"not set" warning.
 """
 
 from __future__ import annotations
@@ -42,16 +48,21 @@ _mode_cache: dict[str, tuple[str, float]] = {}
 # Maps parameter name to the time before which a failed read is not retried.
 _mode_retry_after: dict[str, float] = {}
 
-# One warning per cold start when the parameter name is not configured.
-_parameter_unset_warned: bool = False
+# The names of the environment variables whose "parameter name not set" warning
+# has been given: one warning per variable per cold start.
+_unset_warned: set[str] = set()
+
+# The environment variable that names the release gate's parameter.
+_RELEASE_GATE_ENV_VAR = "RELEASE_GATE_MODE_PARAMETER"
 
 
-def _resolve_release_gate_parameter_mode(force_reload: bool = False) -> str:
-    """Read ``RELEASE_GATE_MODE_PARAMETER``'s value, failing closed.
+def _resolve_parameter_mode(env_var: str, force_reload: bool = False) -> str:
+    """Read the value of the parameter named by ``os.environ[env_var]``, failing
+    closed.
 
     1. Variable unset: ``'strict'`` without an AWS read; one WARNING and one
        ``GovernanceModeUnresolved`` (Reason ``environment_unset``) per cold
-       start.
+       start and per variable.
     2. SSM error or a value outside ``permissive|shadow|strict``: the
        last-known-good value if there is one, else ``'strict'``. Emits
        ``GovernanceModeUnresolved`` (Reason ``ssm_error`` | ``invalid_value``)
@@ -61,14 +72,14 @@ def _resolve_release_gate_parameter_mode(force_reload: bool = False) -> str:
     An unreadable parameter must never weaken the gate, so the default is
     ``strict``, the same rule as the shared mode.
     """
-    global _parameter_unset_warned  # noqa: PLW0603
-    name = os.environ.get("RELEASE_GATE_MODE_PARAMETER")
+    name = os.environ.get(env_var)
     if not name:
-        if not _parameter_unset_warned:
-            _parameter_unset_warned = True
+        if env_var not in _unset_warned:
+            _unset_warned.add(env_var)
             logger.warning(
-                "release gate mode resolved fail-closed to strict: "
-                "RELEASE_GATE_MODE_PARAMETER not set",
+                "staged gate mode resolved fail-closed to strict: "
+                "%s not set",
+                env_var,
             )
             hierarchy._emit_unresolved_metric("environment_unset")
         return hierarchy._DEFAULT_ENFORCEMENT_MODE
@@ -115,7 +126,7 @@ def _resolve_release_gate_parameter_mode(force_reload: bool = False) -> str:
         "governance_flag_defaulted_reason": reason,
     }
     logger.warning(
-        "Release gate mode parameter %s is unreadable (%s: %s); using %r (%s); "
+        "Staged gate mode parameter %s is unreadable (%s: %s); using %r (%s); "
         "retrying in %ds.",
         name,
         reason,
@@ -129,30 +140,50 @@ def _resolve_release_gate_parameter_mode(force_reload: bool = False) -> str:
     return fallback
 
 
-def resolve_release_gate_mode(
-    org_id: str | None = None, force_reload: bool = False
-) -> str:
-    """The mode the release gate runs in for a dispatch by ``org_id``.
+def _resolve_release_gate_parameter_mode(force_reload: bool = False) -> str:
+    """The release gate's parameter (``RELEASE_GATE_MODE_PARAMETER``), failing closed."""
+    return _resolve_parameter_mode(_RELEASE_GATE_ENV_VAR, force_reload=force_reload)
 
-    The stricter of the release-gate parameter and the organisation's
-    ``enforcementMode`` override (``permissive`` < ``shadow`` < ``strict``).
-    The override can only tighten. ``org_id`` is the organisation NAME the
-    dispatch carries; ``None`` or empty means no override. An unreadable
-    organisation row reads as no override (``hierarchy._get_org_override``
-    never raises), so the parameter is the floor.
+
+def resolve_staged_mode(
+    env_var: str, org_id: str | None = None, force_reload: bool = False
+) -> str:
+    """The mode a staged gate runs in for a dispatch by ``org_id``.
+
+    The stricter of the parameter that ``os.environ[env_var]`` names and the
+    organisation's ``enforcementMode`` override (``permissive`` < ``shadow`` <
+    ``strict``). The override can only tighten. ``org_id`` is the organisation
+    NAME the dispatch carries; ``None`` or empty means no override. An
+    unreadable organisation row reads as no override
+    (``hierarchy._get_org_override`` never raises), so the parameter is the
+    floor.
 
     Never raises.
     """
-    deployment = _resolve_release_gate_parameter_mode(force_reload=force_reload)
+    deployment = _resolve_parameter_mode(env_var, force_reload=force_reload)
     if deployment == "strict":
         return deployment
     override = hierarchy._get_org_override(org_id, force_reload=force_reload)
     return hierarchy.effective_enforcement_mode(deployment, override.mode)
 
 
+def resolve_release_gate_mode(
+    org_id: str | None = None, force_reload: bool = False
+) -> str:
+    """The mode the release gate runs in for a dispatch by ``org_id``.
+
+    The stricter of the release-gate parameter and the organisation's
+    ``enforcementMode`` override; see :func:`resolve_staged_mode`.
+
+    Never raises.
+    """
+    return resolve_staged_mode(
+        _RELEASE_GATE_ENV_VAR, org_id, force_reload=force_reload
+    )
+
+
 def __reset_release_gate_mode_cache_for_test() -> None:
     """Clear the process-local caches. Test-only helper."""
-    global _parameter_unset_warned  # noqa: PLW0603
     _mode_cache.clear()
     _mode_retry_after.clear()
-    _parameter_unset_warned = False
+    _unset_warned.clear()

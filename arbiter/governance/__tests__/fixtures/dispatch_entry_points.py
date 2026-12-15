@@ -67,10 +67,10 @@ DISPATCH_ENTRY_POINTS: tuple[DispatchEntryPoint, ...] = (
     DispatchEntryPoint(
         module="stepRunner/executor.py",
         function="invoke_node",
-        required_gates=("_check_approval_gate",),
+        required_gates=("_check_approval_gate", "_check_authority_gate"),
         anchor="_executions_table.update_item",
         note=(
-            "gate is evaluated before any state mutation; the anchor is the "
+            "gates are evaluated before any state mutation; the anchor is the "
             "pending->running nodeResults update_item write"
         ),
     ),
@@ -128,6 +128,9 @@ EXEMPT: dict[tuple[str, str], str] = {
     ),
     ("stepRunner/executor.py", "_emit_approval_dispatch_metric"): (
         "CloudWatch metric emitter for the approval gate outcome; dispatches nothing."
+    ),
+    ("stepRunner/executor.py", "_emit_authority_dispatch_metric"): (
+        "CloudWatch metric emitter for the authority gate outcome; dispatches nothing."
     ),
     ("stepRunner/executor.py", "_dispatch_compensation"): (
         "Saga compensation: writes the #comp pseudo-node to 'compensating' and "

@@ -58,6 +58,7 @@ import {
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
 import { releaseGateParameterName } from "./release-gate-mode";
+import { dispatchAuthorityParameterName } from "./dispatch-authority-mode";
 import { SEED_SCOPE_ORG_ID } from "../src/utils/seed-scope";
 import { describeAlarm } from "./runbook-links";
 import { orchestrationTableName } from "./orchestration-table-name";
@@ -685,6 +686,13 @@ export class ArbiterStack extends cdk.Stack {
     // arbiter/governance/release_gate_mode.py reads it, and reads an unreadable
     // one as strict.
     const releaseGateParameter = releaseGateParameterName(props.environment);
+    // CIT-817: the Step Runner's authority gate runs in its own staged mode too,
+    // for the same reason: the shared mode is already strict in dev. Seeded
+    // create-only by GovernanceStack (lib/dispatch-authority-mode.ts); this stack
+    // only names it and grants the Step Runner GetParameter on it.
+    const dispatchAuthorityParameter = dispatchAuthorityParameterName(
+      props.environment,
+    );
     // GetParameter on that one parameter, for the two roles that run the gate.
     const grantReleaseGateModeRead = (fn: lambda.Function): void => {
       fn.addToRolePolicy(
@@ -2605,6 +2613,10 @@ export class ArbiterStack extends cdk.Stack {
           // CIT-734: where the release gate reads its own mode
           // (arbiter/governance/release_gate_mode.py).
           RELEASE_GATE_MODE_PARAMETER: releaseGateParameter,
+          // CIT-817: where the authority gate reads its own mode
+          // (arbiter/governance/dispatch_authority_mode.py). Unset, it reads
+          // strict.
+          DISPATCH_AUTHORITY_MODE_PARAMETER: dispatchAuthorityParameter,
           // URL of the worker agent queue. The Step Runner dispatches a
           // workflow node to the worker by sending a discriminated message to
           // this SQS queue; the worker runs the agent and emits the node
@@ -2710,6 +2722,19 @@ export class ArbiterStack extends cdk.Stack {
       );
 
       grantReleaseGateModeRead(stepRunnerFunction);
+
+      // CIT-817: the authority gate's own mode parameter. GetParameter on that
+      // one parameter, which GovernanceStack seeds (lib/dispatch-authority-mode.ts);
+      // this stack never writes it.
+      stepRunnerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${dispatchAuthorityParameter}`,
+          ],
+        }),
+      );
 
       // EventBridge rules targeting StepRunner
       const stepRunnerStartRule = new events.Rule(this, "StepRunnerStartRule", {
@@ -4209,6 +4234,29 @@ export class ArbiterStack extends cdk.Stack {
         resources: [governanceLedgerTable.tableArn],
       }),
     );
+    // CIT-817: the Step Runner's authority gate writes one finding per node
+    // dispatch, as the supervisor's gate does, so it needs the same shape:
+    // the env var, the retention setting and PutItem on the single ledger table
+    // ARN, nothing else. Without them the gate's finding write fails, and in
+    // strict that refuses the node (fail closed). Patched in here, where the
+    // ledger table exists, because the Step Runner is defined earlier in the
+    // constructor.
+    if (stepRunnerFunction) {
+      stepRunnerFunction.addEnvironment(
+        "GOVERNANCE_LEDGER_TABLE",
+        governanceLedgerTable.tableName,
+      );
+      for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+        stepRunnerFunction.addEnvironment(name, value);
+      }
+      stepRunnerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [governanceLedgerTable.tableArn],
+        }),
+      );
+    }
     // CIT-681 / CIT-714: the fabricator's design-assessment gate writes a
     // finding when a request carries no Project id (a deny under strict, a
     // would-block record under shadow). Same shape as the supervisor's grant:

@@ -305,7 +305,7 @@ Any of the following triggers a rollback:
    /citadel/governance/enforce/<env> --type String --value permissive --overwrite`)
    and note the [CLI caveat](#where-the-mode-lives-and-how-it-changes).
 2. **Confirm the refusals stop.** Allow up to 5 minutes for warm containers, then
-   check that `ApprovalDispatchRefused` is flat. The release gate does not follow this parameter: if `ReleaseDispatchRefused` is the refusal, write `shadow` to `/citadel/governance/release-gate/<env>` instead.
+   check that `ApprovalDispatchRefused` is flat. The release gate does not follow this parameter: if `ReleaseDispatchRefused` is the refusal, write `shadow` to `/citadel/governance/release-gate/<env>` instead, and if `AuthorityDispatchRefused` is the refusal, write `shadow` to `/citadel/governance/dispatch-authority/<env>`.
    If they are not, the parameter did not land: read it back and escalate.
 3. **Capture an incident record** with a timeline, a root-cause hypothesis and a
    link to the change ticket.
@@ -326,6 +326,9 @@ All metrics below are in the `Citadel/Workflows` namespace unless noted
   `ReleaseDispatchEvaluated`, `ReleaseDispatchWouldBlock` (the soak signal; the
   `citadel-release-dispatch-would-block` alarm sums it) and
   `ReleaseDispatchRefused`. They follow that parameter, not `enforce`.
+- **Authority gate (its own parameter, `/citadel/governance/dispatch-authority/<env>`):**
+  `AuthorityDispatchEvaluated`, `AuthorityDispatchWouldBlock` (the soak signal)
+  and `AuthorityDispatchRefused`. They follow that parameter, not `enforce`.
 - **Fail-closed signals:** `GovernanceModeUnresolved` (dimension `Reason`),
   `GovernancePolicyInvalid` (dimensions `Kind`, `Reason`, and a dimension-free
   total).
@@ -436,6 +439,10 @@ Notes on the table:
 ### The separation-of-duties parameter (CIT-697)
 
 A fifth parameter, `/citadel/governance/separation-of-duties/<env>`, stages the rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it. It is not one of the four go-live rows above: `deploy.sh` does not read it, so no deploy warning reminds the operator that it still reads `shadow`. Seed: `strict` when the environment name starts with `prod`, `shadow` otherwise. Flip: `aws ssm put-parameter --name /citadel/governance/separation-of-duties/<env> --type String --value strict --overwrite --region <region>`. Soak evidence to require before the flip: `SeparationOfDutiesWouldBlock` by `Path` and the `separation_of_duties_would_block` log lines explained over a window with real approvals, every organisation that approves has at least two eligible approvers, and `SeparationOfDutiesModeUnresolved` at 0. Alarm: `citadel-separation-of-duties-would-block`. An unreadable value reads `strict`. Details and the owner step: [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697).
+
+### The authority gate parameter (CIT-817)
+
+Another parameter outside the four go-live rows, `/citadel/governance/dispatch-authority/<env>`, stages the step runner's authority gate: the evaluation of the authority graph (case law, authority units, composition contracts, constitutional layers) for each workflow node it dispatches ([GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md)). It is a create-only seed in the governance stack (`DispatchAuthorityModeSeed`, `backend/lib/dispatch-authority-mode.ts`), `strict` when the environment name starts with `prod` and `shadow` otherwise, and `deploy.sh` does not read it. Flip: `aws ssm put-parameter --name /citadel/governance/dispatch-authority/<env> --type String --value strict --overwrite --region <region>`. Soak evidence to require before the flip: `AuthorityDispatchWouldBlock` by `WorkflowId` explained over a window with real workflow dispatches (every agent a workflow dispatches is covered by an authority unit, or the refusal is accepted), the findings in the governance ledger read for the same window, and `GovernanceModeUnresolved` at 0. Roll back with `--value shadow`: a strict refusal shows as `AuthorityDispatchRefused`, and a warm container sees the change within 5 minutes. An unreadable or unset parameter reads `strict`. The gate does not follow `enforce`, which is already `strict` in dev.
 
 ### Checklist
 
