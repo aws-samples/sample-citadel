@@ -142,4 +142,77 @@ describe("enforceSeparationOfDuties", () => {
     expect(err.message).toMatch(/release promotion/i);
     expect(err.message).not.toContain("user-a");
   });
+  describe("contributors (CIT-818): revisers and the submitter", () => {
+    test("strict refuses an approver who is a contributor but not the requester", async () => {
+      modeMock.mockResolvedValue("strict");
+      await expect(
+        enforceSeparationOfDuties({
+          ...SELF,
+          approverId: "user-b",
+          contributorIds: ["user-c", "user-b"],
+        }),
+      ).rejects.toThrow(SeparationOfDutiesError);
+      expect(metricCalls("SeparationOfDutiesRefused")).toHaveLength(1);
+    });
+
+    test("shadow lets a contributor through and counts a would-block", async () => {
+      modeMock.mockResolvedValue("shadow");
+      jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      await expect(
+        enforceSeparationOfDuties({
+          ...SELF,
+          approverId: "user-b",
+          contributorIds: ["user-b"],
+        }),
+      ).resolves.toBeUndefined();
+      expect(
+        metricCalls("SeparationOfDutiesWouldBlock").length,
+      ).toBeGreaterThan(0);
+    });
+
+    test("a contributor is checked even when the requester is unknown", async () => {
+      modeMock.mockResolvedValue("strict");
+      await expect(
+        enforceSeparationOfDuties({
+          ...SELF,
+          requesterId: undefined,
+          approverId: "user-b",
+          contributorIds: ["user-b"],
+        }),
+      ).rejects.toThrow(SeparationOfDutiesError);
+    });
+
+    test.each([
+      ["undefined", undefined],
+      ["not an array", "user-b"],
+      ["empty", []],
+      ["entries that are not non-empty strings", [undefined, null, "", 7]],
+      ["other people", ["user-c", "user-d"]],
+    ])(
+      "contributors that are %s leave a different approver alone, with no mode read",
+      async (_label, contributorIds) => {
+        modeMock.mockResolvedValue("strict");
+        await expect(
+          enforceSeparationOfDuties({
+            ...SELF,
+            approverId: "user-b",
+            contributorIds,
+          }),
+        ).resolves.toBeUndefined();
+        expect(modeMock).not.toHaveBeenCalled();
+        expect(emitMetricsMock).not.toHaveBeenCalled();
+      },
+    );
+
+    test("the execution-specification message names revising and submitting, and no user id", async () => {
+      modeMock.mockResolvedValue("strict");
+      const err = await enforceSeparationOfDuties({
+        ...SELF,
+        approverId: "user-b",
+        contributorIds: ["user-b"],
+      }).catch((e) => e as Error);
+      expect(err.message).toMatch(/requested, revised or submitted/);
+      expect(err.message).not.toContain("user-b");
+    });
+  });
 });

@@ -4,8 +4,12 @@
  *
  * The requester of an execution specification may not approve it, and the
  * author of a release (AgentRelease.createdBy) may not approve its promotion
- * under strict governance. `enforceSeparationOfDuties` compares the two
- * identities and acts in the mode of
+ * under strict governance. CIT-818: for an execution specification the
+ * identities that revised it or submitted it count as the requester, because
+ * a revise rewrites the content and the creator field stays. The caller
+ * passes them as `contributorIds`.
+ * `enforceSeparationOfDuties` compares the approver with those identities
+ * and acts in the mode of
  * `/citadel/governance/separation-of-duties/<env>`
  * (utils/separation-of-duties-mode.ts):
  *   - permissive, shadow: the approval proceeds. One
@@ -15,8 +19,8 @@
  *   - strict: the approval is refused with `SeparationOfDutiesError`, after one
  *     `separation_of_duties_refused` log line and a `SeparationOfDutiesRefused`
  *     count.
- * A different approver, and a resource with no known requester, are not
- * touched and read no mode. The check compares identities only: it does not
+ * A different approver, and a resource with no known requester and no
+ * contributor, are not touched and read no mode. The check compares identities only: it does not
  * decide who may approve (the permission checks around it do) and offers no
  * break-glass for an organisation with one approver.
  */
@@ -37,10 +41,15 @@ const PATH_LABEL: Record<SeparationOfDutiesPath, string> = {
   release_promotion: "a release promotion",
 };
 
+const PATH_ROLE: Record<SeparationOfDutiesPath, string> = {
+  execution_spec: "requested, revised or submitted",
+  release_promotion: "requested",
+};
+
 export class SeparationOfDutiesError extends Error {
   constructor(public readonly path: SeparationOfDutiesPath) {
     super(
-      `SeparationOfDutiesError: the person who requested ${PATH_LABEL[path]} may not approve it; ask a second approver.`,
+      `SeparationOfDutiesError: the person who ${PATH_ROLE[path]} ${PATH_LABEL[path]} may not approve it; ask a second approver.`,
     );
     this.name = "SeparationOfDutiesError";
   }
@@ -50,6 +59,12 @@ export interface SeparationOfDutiesCheck {
   path: SeparationOfDutiesPath;
   /** Who requested the resource; unknown (not a non-empty string) skips the check. */
   requesterId: unknown;
+  /**
+   * Others who shaped the resource (revisers, the submitter). Each entry that
+   * is a non-empty string is compared with the approver like the requester;
+   * anything else is ignored.
+   */
+  contributorIds?: unknown;
   approverId: string;
   /** Logged, never a metric dimension. */
   resourceId: string;
@@ -58,10 +73,15 @@ export interface SeparationOfDutiesCheck {
 export async function enforceSeparationOfDuties(
   check: SeparationOfDutiesCheck,
 ): Promise<void> {
-  const { path, requesterId, approverId, resourceId } = check;
-  if (typeof requesterId !== "string" || requesterId.length === 0) return;
+  const { path, requesterId, contributorIds, approverId, resourceId } = check;
   if (typeof approverId !== "string" || approverId.length === 0) return;
-  if (requesterId !== approverId) return;
+  const involved = [
+    requesterId,
+    ...(Array.isArray(contributorIds) ? contributorIds : []),
+  ];
+  if (!involved.some((id) => typeof id === "string" && id === approverId)) {
+    return;
+  }
 
   const mode = await getSeparationOfDutiesMode();
   if (mode === "strict") {

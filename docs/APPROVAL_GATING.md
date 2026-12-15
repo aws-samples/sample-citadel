@@ -125,7 +125,7 @@ refused at once.
 
 | Path | Requester | Approver | Where |
 |---|---|---|---|
-| Execution specification | `createdBy` of the specification | the caller of `approveExecutionSpecification` | `backend/src/lambda/execspec-resolver.ts` |
+| Execution specification | `createdBy` of the specification, every identity in its `revisedBy` list and its `submittedBy` | the caller of `approveExecutionSpecification` | `backend/src/lambda/execspec-resolver.ts` |
 | Release promotion | `createdBy` of the `AgentRelease` | the caller who supplies `approval.approved = true` | `validatePromotionApproval` in `backend/src/lambda/environment-release-pointer-resolver.ts`, reached by promoting a pointer, starting a canary and promoting a canary |
 
 The release check runs only when `/citadel/governance/enforce/<env>` is
@@ -133,6 +133,16 @@ The release check runs only when `/citadel/governance/enforce/<env>` is
 by the deploy with no author, is not checked. A denial (`approved = false`) is
 never refused by this rule. A specification with no `createdBy` is not a
 self-approval.
+
+**Revisers and the submitter (CIT-818).** A revise rewrites the content of a
+rejected specification and leaves `createdBy` alone, so the creator check alone
+let one architect revise another's specification, submit it and approve it. The
+revise mutation now appends the caller to `revisedBy` (once per person, in
+order) and the submit mutation sets `submittedBy`. The approver may not be the
+creator, any reviser or the submitter. The same mode parameter governs it, and
+the same log line and metric record it. A row written before this change has
+neither attribute and is compared with `createdBy` alone; its first revise or
+submit starts recording. The attributes are not in the GraphQL schema.
 
 **The mode parameter.** `/citadel/governance/separation-of-duties/<env>` holds
 `permissive`, `shadow` or `strict`. It is a create-only seed of the governance

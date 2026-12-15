@@ -370,6 +370,10 @@ export interface ExecutionSpecification {
   createdAt: string;
   createdBy: string;
   submittedAt?: string;
+  /** CIT-818: who last submitted the specification. Absent on older rows. */
+  submittedBy?: string;
+  /** CIT-818: everyone who revised it, in order. Absent on older rows. */
+  revisedBy?: string[];
   approvedAt?: string;
   approvedBy?: string;
   rejectedAt?: string;
