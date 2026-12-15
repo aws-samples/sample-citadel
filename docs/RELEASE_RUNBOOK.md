@@ -630,8 +630,12 @@ belong to the caller's own org or the query throws (`ReleaseNotFoundError`
 **Size safety.** Each changed constituent is independently capped
 (`MAX_CONSTITUENT_DIFF_BYTES`, 256KB) — an oversized constituent (e.g. a
 huge prompt) is replaced with a `truncated: true` byte-count summary
-instead of failing the query. The query itself never throws because a
-diff is large.
+instead of failing the query. The line diff is also skipped, before it
+allocates anything, when the two texts together exceed that byte cap or when
+the line-diff table would exceed `MAX_LINE_DIFF_CELLS` (4,000,000 cells, about
+2000 lines on each side): a prompt of many short lines gets the same
+`truncated: true` summary. The query itself never throws because a diff is
+large.
 
 **Embedded in the promotion approval finding, additively.** At approval
 time (§7), `validatePromotionApproval` best-effort computes
