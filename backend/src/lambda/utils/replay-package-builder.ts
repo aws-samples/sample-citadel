@@ -63,6 +63,10 @@ import {
 } from "@aws-sdk/lib-dynamodb";
 import { sanitizeBundle, assertBundleSecretFree } from "./replay-sanitize";
 import { emitMetrics } from "../../utils/emf";
+import {
+  canReadRecordById,
+  type Viewer,
+} from "../../utils/record-visibility-policy";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -480,6 +484,7 @@ export async function assembleReplayPackage(
   orgId: string,
   kind: ReplayKind,
   id: string,
+  viewer?: Viewer,
 ): Promise<ReplayPackageEnvelope> {
   if (kind === "conversation") {
     return assembleConversationReplayPackage(orgId, id);
@@ -551,9 +556,30 @@ export async function assembleReplayPackage(
   const agentConfig = firstAgentId
     ? await readAgentConfig(firstAgentId)
     : undefined;
-  const agentConfigSection = agentConfig
+  const agentConfigOrgSection = agentConfig
     ? orgScopedSection(agentConfig.tableName, agentConfig.item, orgId)
     : null;
+  // CIT-819: with an end user behind the request (`viewer`), the agent config
+  // follows the by-id read rule of CIT-738, so a colleague's DRAFT or
+  // PENDING_APPROVAL config (prompt, tool bindings) is withheld. A build with
+  // no viewer is an internal pipeline (eval sampling and artifacts) that has
+  // no end user and never returns the package to one.
+  const agentConfigSection =
+    agentConfigOrgSection &&
+    viewer &&
+    !canReadRecordById(viewer, {
+      status:
+        typeof agentConfigOrgSection.registryStatus === "string"
+          ? agentConfigOrgSection.registryStatus
+          : undefined,
+      orgId,
+      createdBy:
+        typeof agentConfigOrgSection.createdBy === "string"
+          ? agentConfigOrgSection.createdBy
+          : undefined,
+    })
+      ? null
+      : agentConfigOrgSection;
 
   const envelope: ReplayPackageEnvelope = {
     schemaVersion: REPLAY_SCHEMA_VERSION,

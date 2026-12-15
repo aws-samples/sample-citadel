@@ -578,3 +578,83 @@ describe("top-level unhandled error -> 500, never a partial success", () => {
     expect(s3Mock.commandCalls(PutObjectCommand)).toHaveLength(0);
   });
 });
+
+describe("GET /replay/by-execution/{executionId} — agentConfig visibility (CIT-819)", () => {
+  const SECRET_PROMPT = "PRIVATE-DRAFT-PROMPT-DO-NOT-EXPORT";
+
+  function wire(agentRow: Record<string, unknown>) {
+    ddbMock.on(GetCommand).callsFake((input) => {
+      if (input.TableName === "executions-test") {
+        return {
+          Item: {
+            ...executionItem("org-1"),
+            nodeResults: {
+              "node-1": { nodeId: "node-1", agentId: "agent-1", status: "ok" },
+            },
+          },
+        };
+      }
+      if (input.TableName === "agent-config-test") return { Item: agentRow };
+      return { Item: undefined };
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+    s3Mock.on(PutObjectCommand).resolves({});
+  }
+
+  const draftOfUserA = {
+    agentId: "agent-1",
+    orgId: "org-1",
+    createdBy: "user-a",
+    registryStatus: "DRAFT",
+    config: { prompt: SECRET_PROMPT },
+  };
+
+  async function exportAs(claims: Record<string, unknown>) {
+    const res = await handler(
+      makeEvent(
+        "GET /replay/by-execution/{executionId}",
+        { executionId: "exec-1" },
+        { "custom:organization": "org-1", ...claims },
+      ),
+    );
+    expect(res.statusCode).toBe(200);
+    const puts = s3Mock.commandCalls(PutObjectCommand);
+    expect(puts).toHaveLength(1);
+    return String(puts[0].args[0].input.Body);
+  }
+
+  test("another member of the organisation does not receive a colleague's DRAFT config", async () => {
+    wire(draftOfUserA);
+    const body = await exportAs({ sub: "user-b" });
+    expect(body).not.toContain(SECRET_PROMPT);
+    expect(JSON.parse(body).sections.agentConfig).toBeNull();
+  });
+
+  test("a caller with no sub claim does not receive the DRAFT config", async () => {
+    wire(draftOfUserA);
+    const body = await exportAs({});
+    expect(body).not.toContain(SECRET_PROMPT);
+  });
+
+  test("the creator receives their own DRAFT config", async () => {
+    wire(draftOfUserA);
+    const body = await exportAs({ sub: "user-a" });
+    expect(JSON.parse(body).sections.agentConfig).toMatchObject({
+      agentId: "agent-1",
+    });
+  });
+
+  test("an admin (cognito:groups) receives the DRAFT config", async () => {
+    wire(draftOfUserA);
+    const body = await exportAs({ sub: "user-b", "cognito:groups": ["admin"] });
+    expect(JSON.parse(body).sections.agentConfig).toMatchObject({
+      agentId: "agent-1",
+    });
+  });
+
+  test("the client-writable custom:role claim does not make a caller an admin", async () => {
+    wire(draftOfUserA);
+    const body = await exportAs({ sub: "user-b", "custom:role": "admin" });
+    expect(body).not.toContain(SECRET_PROMPT);
+  });
+});
