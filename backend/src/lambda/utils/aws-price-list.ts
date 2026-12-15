@@ -55,7 +55,12 @@ export const PRICE_LIST_CALL_TIMEOUT_MS = 15_000;
 export const PRICE_STEP_BUDGET_MS = 90_000;
 
 export type PriceListFailureReason =
-  "timeout" | "call_cap" | "empty" | "client_error";
+  | "timeout"
+  | "call_cap"
+  | "empty"
+  | "client_error"
+  /** The API returned items and the reader skipped every one of them. */
+  | "unreadable_items";
 
 export class PriceListError extends Error {
   readonly reason: PriceListFailureReason;
@@ -204,6 +209,11 @@ export interface PriceCatalog {
   readonly candidates: ReadonlyMap<string, readonly Candidate[]>;
   /** Items that were not parseable at all (not JSON, no product attributes). */
   readonly skippedItems: number;
+  /**
+   * The part of `skippedItems` whose type was neither a string nor the SDK's
+   * lazy JSON string object (a number, null, a plain object, ...).
+   */
+  readonly wrongTypeItems: number;
 }
 
 export type PriceLookup =
@@ -285,6 +295,18 @@ function parsePrice(item: Record<string, unknown>): Candidate {
 }
 
 /**
+ * The JSON text of one Price List item. The SDK hands each item over as its own
+ * lazy JSON string object (a `String` object whose `typeof` is "object"), a
+ * plain string is accepted too, and any other type has no text (CIT-835).
+ */
+function priceItemText(raw: unknown): string | undefined {
+  if (typeof raw === "string") return raw;
+  // The wrapped primitive, which a subclass cannot override.
+  if (raw instanceof String) return String.prototype.valueOf.call(raw);
+  return undefined;
+}
+
+/**
  * Sorts the items of one region into candidates per model name, token kind and
  * variant. Items that are not plain on-demand token prices are left out.
  */
@@ -294,11 +316,14 @@ export function buildPriceCatalog(
 ): PriceCatalog {
   const candidates = new Map<string, Candidate[]>();
   let skippedItems = 0;
+  let wrongTypeItems = 0;
 
   for (const raw of items) {
+    const json = priceItemText(raw);
+    if (json === undefined) wrongTypeItems += 1;
     let item: unknown;
     try {
-      item = typeof raw === "string" ? JSON.parse(raw) : undefined;
+      item = json === undefined ? undefined : JSON.parse(json);
     } catch {
       item = undefined;
     }
@@ -341,7 +366,7 @@ export function buildPriceCatalog(
     list.push(parsePrice(item));
     candidates.set(key, list);
   }
-  return { candidates, skippedItems };
+  return { candidates, skippedItems, wrongTypeItems };
 }
 
 function firstDescription(item: Record<string, unknown>): string {

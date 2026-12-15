@@ -8,6 +8,10 @@
  * with `product.attributes` and `terms.OnDemand.<offer>.priceDimensions`.
  */
 
+import { GetProductsCommand, PricingClient } from "@aws-sdk/client-pricing";
+import { HttpResponse } from "@smithy/protocol-http";
+import { Readable } from "node:stream";
+
 export interface ItemSpec {
   model?: string;
   kind?: "input" | "output";
@@ -104,6 +108,43 @@ export function modelPair(
   ];
 }
 
+/**
+ * Items the way the installed SDK hands them over (CIT-835). The SDK reads each
+ * `PriceList` entry into its own lazy JSON string object (`typeof` is
+ * "object", not "string"). This runs the real client's deserializer over a
+ * canned HTTP answer, so the value type is the SDK's own and not a copy of it.
+ * It calls the base client's `send` directly, which a test that mocks
+ * PricingClient does not replace, and no request leaves the process: the
+ * request handler is a stub.
+ */
+export async function itemsAsSdkReturns(items: string[]): Promise<unknown[]> {
+  const body = JSON.stringify({ PriceList: items });
+  const client = new PricingClient({
+    region: "us-east-1",
+    credentials: { accessKeyId: "AKIAIOSFODNN7EXAMPLE", secretAccessKey: "x" },
+    maxAttempts: 1,
+    requestHandler: {
+      handle: async () => ({
+        response: new HttpResponse({
+          statusCode: 200,
+          headers: { "content-type": "application/x-amz-json-1.1" },
+          body: Readable.from([Buffer.from(body)]),
+        }),
+      }),
+    } as never,
+  });
+  // The base client's `send`, which a test may have replaced on PricingClient.
+  const baseSend = Object.getPrototypeOf(PricingClient.prototype).send as (
+    this: PricingClient,
+    command: GetProductsCommand,
+  ) => Promise<unknown>;
+  const output = await baseSend.call(
+    client,
+    new GetProductsCommand({ ServiceCode: "AmazonBedrock" }),
+  );
+  return (output as { PriceList?: unknown[] }).PriceList ?? [];
+}
+
 export interface FakeCall {
   serviceCode?: string;
   nextToken?: string;
@@ -122,9 +163,12 @@ export interface FakePricingClient {
  * A fake pricing client. `pages[serviceCode]` is the list of pages (each a list
  * of items) the client returns for that service code; every page but the last
  * carries a NextToken. A service code with no entry answers with an empty page.
+ * `itemType: "sdk"` returns the items as the installed SDK does (see
+ * `itemsAsSdkReturns`); the default returns the plain strings.
  */
 export function fakePricingClient(
   pages: Record<string, string[][]>,
+  fake: { itemType?: "string" | "sdk" } = {},
 ): FakePricingClient {
   const calls: FakeCall[] = [];
   const send = jest.fn(
@@ -153,7 +197,8 @@ export function fakePricingClient(
       const index = input.NextToken ? Number(input.NextToken) : 0;
       const page = list[index] ?? [];
       return {
-        PriceList: page,
+        PriceList:
+          fake.itemType === "sdk" ? await itemsAsSdkReturns(page) : page,
         NextToken: index + 1 < list.length ? String(index + 1) : undefined,
       };
     },

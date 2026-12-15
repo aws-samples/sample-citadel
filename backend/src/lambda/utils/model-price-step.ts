@@ -3,8 +3,9 @@
  *
  * Reads the Price List API once, then resolves a price for every catalog model
  * the sync is about to write. It never throws: any failure (API error, empty
- * answer, call cap, time budget) returns `status: "failed"`, and the sync then
- * leaves every price as it is and publishes no refresh metric.
+ * answer, call cap, time budget, or an answer whose every item the reader
+ * skips) returns `status: "failed"`, and the sync then leaves every price as it
+ * is and publishes no refresh metric.
  */
 
 import {
@@ -51,6 +52,20 @@ export async function runPriceStep(
       region: input.region,
     });
     const catalog = buildPriceCatalog(fetched.items, input.region);
+    const total = fetched.items.length;
+    if (catalog.wrongTypeItems > 0) {
+      console.warn(
+        `[model-catalog-sync] price step: ${catalog.wrongTypeItems} of ${total} price items skipped for a wrong type (neither a string nor the SDK's lazy JSON string)`,
+      );
+    }
+    // Items came back and none could be read: that is not a price list with
+    // nothing to price, it is a reader that cannot take the answer (CIT-835).
+    if (total > 0 && catalog.skippedItems === total) {
+      throw new PriceListError(
+        "unreadable_items",
+        `${total} of ${total} Price List items could not be read (${catalog.wrongTypeItems} of a wrong type)`,
+      );
+    }
     const lookups = new Map<string, PriceLookup>();
     for (const model of input.models) {
       const target = priceTargetFor(
