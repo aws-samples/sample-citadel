@@ -3,7 +3,7 @@
  * function ARNs look like a platform capability broker; the backend decides
  * for real (account, region and environment).
  */
-import { CONNECTOR_REGISTRY, isBrokerFunctionArn } from '../connectorRegistry';
+import { CONNECTOR_REGISTRY, isBrokerFunctionArn, isBrokerIntegration } from '../connectorRegistry';
 
 const arn = (name: string) => `arn:aws:lambda:us-east-1:123456789012:function:${name}`;
 
@@ -24,6 +24,29 @@ describe('isBrokerFunctionArn', () => {
     ['undefined', undefined],
   ])('refuses %s', (_label, value) => {
     expect(isBrokerFunctionArn(value)).toBe(false);
+  });
+});
+
+describe('isBrokerIntegration (CIT-825)', () => {
+  const broker = arn('citadel-cap-docparse-dev');
+
+  it('accepts a stored AWS_LAMBDA integration whose JSON string config names a broker', () => {
+    expect(isBrokerIntegration('AWS_LAMBDA', JSON.stringify({ lambdaArn: broker }))).toBe(true);
+  });
+
+  it('accepts a parsed config object', () => {
+    expect(isBrokerIntegration('AWS_LAMBDA', { lambdaArn: broker })).toBe(true);
+  });
+
+  it.each([
+    ['a customer function', 'AWS_LAMBDA', JSON.stringify({ lambdaArn: arn('orders') })],
+    ['another integration type with a broker ARN', 'MCP_SERVER', JSON.stringify({ lambdaArn: broker })],
+    ['a config that is not JSON', 'AWS_LAMBDA', 'not json'],
+    ['a config that is JSON null', 'AWS_LAMBDA', 'null'],
+    ['a missing config', 'AWS_LAMBDA', undefined],
+    ['a config without lambdaArn', 'AWS_LAMBDA', '{}'],
+  ])('refuses %s', (_label, type, config) => {
+    expect(isBrokerIntegration(type, config)).toBe(false);
   });
 });
 

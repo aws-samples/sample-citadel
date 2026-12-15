@@ -15,6 +15,11 @@ interface IntegrationCardProps {
   onDelete?: (integration: Integration) => void;
   backendStatus?: string;
   authMethod?: string;
+  /**
+   * A capability broker is usable once it is tested: it has no Connect step
+   * (the backend refuses Connect for it), so the card never offers one.
+   */
+  isCapabilityBroker?: boolean;
 }
 
 type BadgeVariant = 'default' | 'secondary' | 'destructive' | 'outline' | 'success' | 'warning' | 'info';
@@ -70,12 +75,17 @@ export function IntegrationCard({
   onDisconnect,
   onDelete,
   backendStatus,
-  authMethod
+  authMethod,
+  isCapabilityBroker = false
 }: IntegrationCardProps) {
   
   const showConfigureButton = !backendStatus || backendStatus === 'CREATED';
-  const showTestButton = backendStatus === 'CONFIGURED' || backendStatus === 'CONNECTION_FAILED';
-  const showConnectButton = backendStatus === 'TESTED' || backendStatus === 'DISCONNECTED';
+  const showTestButton =
+    backendStatus === 'CONFIGURED' ||
+    backendStatus === 'CONNECTION_FAILED' ||
+    (isCapabilityBroker && backendStatus === 'TESTED');
+  const showConnectButton =
+    !isCapabilityBroker && (backendStatus === 'TESTED' || backendStatus === 'DISCONNECTED');
   const showDisconnectButton = backendStatus === 'CONNECTED';
   
   return (

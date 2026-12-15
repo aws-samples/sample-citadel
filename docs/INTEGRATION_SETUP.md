@@ -286,7 +286,7 @@ Execute custom business logic via Lambda functions as MCP tools.
 - An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead.
 - An integration that names a broker only by a wrong account, region or environment is not a broker integration, so it fails validation as a gateway integration would.
 
-In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys.
+In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys. The form shows no Authentication heading in this mode. A refused create is shown as an alert inside the open dialog. After Test Connection the banner says the broker needs no Connect step, and the card of a broker integration never offers a Connect button.
 
 ```graphql
 mutation {

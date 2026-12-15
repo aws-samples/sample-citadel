@@ -7,7 +7,9 @@
  *
  * Scope: the workflow/execution operations wired into the canvas —
  * startExecution, cancelExecution, publishWorkflow, unpublishWorkflow, createWorkflow,
- * updateWorkflow, and the onWorkflowProgress subscription.
+ * updateWorkflow, and the onWorkflowProgress subscription — and the seven
+ * integration operations of integrationServiceBackend (CIT-828: AppSync refuses
+ * a document that selects a field the type lacks, before any resolver runs).
  */
 
 import * as fs from 'fs';
@@ -24,6 +26,15 @@ import type {
 import { START_EXECUTION, CANCEL_EXECUTION } from '../executionApiService';
 import { CREATE_WORKFLOW, UPDATE_WORKFLOW, PUBLISH_WORKFLOW, UNPUBLISH_WORKFLOW } from '../workflowApiService';
 import { ON_WORKFLOW_PROGRESS } from '../../hooks/useExecutionSubscription';
+import {
+  listIntegrationsQuery,
+  createIntegrationMutation,
+  updateIntegrationMutation,
+  connectIntegrationMutation,
+  disconnectIntegrationMutation,
+  deleteIntegrationMutation,
+  testIntegrationMutation,
+} from '../integrationServiceBackend';
 
 const SDL_PATH = path.resolve(__dirname, '../../../../backend/src/schema/schema.graphql');
 const sdl: DocumentNode = parse(fs.readFileSync(SDL_PATH, 'utf8'));
@@ -90,7 +101,7 @@ function parseClientOperation(doc: string): ClientOperation {
   return { operation: opDef.operation, rootField: rootField.name.value, variableTypes, argVariables, selection };
 }
 
-type RootType = 'Mutation' | 'Subscription';
+type RootType = 'Query' | 'Mutation' | 'Subscription';
 
 interface OpCase {
   label: string;
@@ -108,6 +119,13 @@ const OPERATIONS: OpCase[] = [
   { label: 'createWorkflow', doc: CREATE_WORKFLOW, root: 'Mutation', field: 'createWorkflow', returnType: 'Workflow' },
   { label: 'updateWorkflow', doc: UPDATE_WORKFLOW, root: 'Mutation', field: 'updateWorkflow', returnType: 'Workflow' },
   { label: 'onWorkflowProgress', doc: ON_WORKFLOW_PROGRESS, root: 'Subscription', field: 'onWorkflowProgress', returnType: 'WorkflowProgressEvent' },
+  { label: 'listIntegrations', doc: listIntegrationsQuery, root: 'Query', field: 'listIntegrations', returnType: 'Integration' },
+  { label: 'createIntegration', doc: createIntegrationMutation, root: 'Mutation', field: 'createIntegration', returnType: 'Integration' },
+  { label: 'updateIntegration', doc: updateIntegrationMutation, root: 'Mutation', field: 'updateIntegration', returnType: 'Integration' },
+  { label: 'connectIntegration', doc: connectIntegrationMutation, root: 'Mutation', field: 'connectIntegration', returnType: 'Integration' },
+  { label: 'disconnectIntegration', doc: disconnectIntegrationMutation, root: 'Mutation', field: 'disconnectIntegration', returnType: 'Integration' },
+  { label: 'deleteIntegration', doc: deleteIntegrationMutation, root: 'Mutation', field: 'deleteIntegration', returnType: 'DeleteIntegrationResult' },
+  { label: 'testIntegration', doc: testIntegrationMutation, root: 'Mutation', field: 'testIntegration', returnType: 'IntegrationTestResult' },
 ];
 
 describe('GraphQL client documents match backend schema.graphql', () => {
@@ -116,7 +134,7 @@ describe('GraphQL client documents match backend schema.graphql', () => {
     const field = sdlField(op.root, op.field);
 
     expect(client.rootField).toBe(op.field);
-    expect(client.operation).toBe(op.root === 'Subscription' ? 'subscription' : 'mutation');
+    expect(client.operation).toBe(op.root.toLowerCase());
     expect(baseTypeName(print(field.type))).toBe(op.returnType);
   });
 

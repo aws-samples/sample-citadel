@@ -611,7 +611,7 @@ export function DynamicConnectorForm({
       </div>
 
       {/* Authentication Fields */}
-      {connectorDef.formConfig.authFields.length > 0 && (
+      {connectorDef.formConfig.authFields.some((field) => isFieldVisible(field, true)) && (
         <div className="flex flex-col gap-4">
           <div className="text-sm font-semibold text-foreground">Authentication</div>
           {connectorDef.formConfig.authFields
