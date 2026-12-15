@@ -161,12 +161,13 @@ describe("the grants of the MCP broker role", () => {
     }
   });
 
-  test("its dynamodb grants are the framework's three, each on one resource", () => {
+  test("its dynamodb grants are the framework's four (CIT-826 added GetItem on the agent config table), each on one resource", () => {
     const ddb = roleStatements().filter((s) =>
       actionsOf(s).some((a) => a.startsWith("dynamodb:")),
     );
     const byAction = new Map(ddb.map((s) => [actionsOf(s).join(","), s]));
     expect([...byAction.keys()].sort()).toEqual([
+      "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:Query",
       "dynamodb:UpdateItem",

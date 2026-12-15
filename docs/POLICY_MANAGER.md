@@ -314,7 +314,7 @@ A capability broker is a platform Lambda named `citadel-cap-<name>-<environment>
 - **Create.** The role is minted before the secret, the parameters or the row. A create that cannot mint it is refused, and a create that fails afterwards deletes the role again. A broker integration (CIT-813) then writes no secret, no parameters and no gateway event: the row holds `config.lambdaArn` and the broker's keys only. Its connection test reads the broker's function URL configuration, so the integration resolver holds one read grant for it: `lambda:GetFunctionUrlConfig` on `function:citadel-cap-*-<environment>` in this account and region. It holds no invoke action and no `sts:AssumeRole` on `citadel-int-*`.
 - **Update.** When an update changes `lambdaArn`, the role is rewritten to the new broker, or deleted when the new function is not a broker, before the row is written. A failed update puts the previous role back. `reconcileIntegration` repeats the same sync, so it repairs a role that a partly failed update left behind.
 - **Delete.** `deleteIntegration` emits `integration.disconnect.requested`; the gateway registration handler deletes the role (policy, then role) after the secret and the parameters and before the row. A role that is already gone is success; any other failure keeps the row and the event is retried. `disconnectIntegration` (keep resources) leaves the role.
-- **What it does not do.** No agent role may assume `citadel-int-*` and no function holds `sts:AssumeRole` on it, so these roles are not yet usable by an agent. The broker that reads the role name from a signed request is built separately.
+- **What it does not do.** No agent role may assume `citadel-int-*` and no function holds `sts:AssumeRole` on it, so an agent does not use these roles. An agent calls a broker with its own session instead (CIT-826): the credential vender adds `lambda:InvokeFunctionUrl` on the declared brokers' functions to the agent's role and session policy, and the broker authorises that session by the agent's own record (see [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#capability-brokers)).
 
 ### Import Invoke Roles (CIT-218)
 
@@ -337,7 +337,8 @@ An administrator may import an AgentCore runtime, a Lambda function or a Bedrock
 interface AgentPermissions {
   models?: string[];       // Bedrock model IDs → bedrock:InvokeModel
   dataStores?: string[];   // DataStore IDs → sts:AssumeRole on citadel-ds-<id>
-  integrations?: string[]; // Integration IDs → no statement (no agent role may assume a citadel-int role); org-checked only
+  integrations?: string[]; // Integration IDs → no statement by themselves (no agent role may assume a citadel-int role); org-checked only. The vender turns a broker integration into capabilityBrokerArns
+  capabilityBrokerArns?: string[]; // CIT-826: broker functions of this account and region → one lambda:InvokeFunctionUrl statement; set by the vender from integration rows, never from the request
 }
 ```
 
@@ -633,7 +634,7 @@ The `RequiredPolicies` interface splits policies into `provision` (create infras
 
 ### 6. Agent Permission Chaining
 
-Agent roles don't get direct resource permissions. Instead, they get `sts:AssumeRole` on the datastore roles they declare; integrations add no statement (CIT-678), and no agent role may assume a `citadel-int-*` role. This creates a two-hop permission chain that reuses the existing scoped roles and avoids duplicating policy definitions.
+Agent roles don't get direct resource permissions. Instead, they get `sts:AssumeRole` on the datastore roles they declare; integrations add no statement of their own (CIT-678), and no agent role may assume a `citadel-int-*` role; a declared capability broker integration adds one `lambda:InvokeFunctionUrl` statement on that broker's function (CIT-826). This creates a two-hop permission chain that reuses the existing scoped roles and avoids duplicating policy definitions.
 
 ---
 

@@ -113,7 +113,7 @@ describe("the mail broker function in the arbiter stack", () => {
     template.hasOutput("CapMailBrokerUrl", {});
   });
 
-  test("its role holds the framework's three dynamodb grants and nothing else", () => {
+  test("its role holds the framework's four dynamodb grants and nothing else", () => {
     const stmts = roleStatements().filter(
       (s) =>
         !actionsOf(s).some(
@@ -122,6 +122,7 @@ describe("the mail broker function in the arbiter stack", () => {
     );
     const actions = stmts.flatMap(actionsOf).sort();
     expect(actions).toEqual([
+      "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:Query",
       "dynamodb:UpdateItem",

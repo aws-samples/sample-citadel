@@ -82,9 +82,17 @@ export interface AgentPermissions {
   modelResources?: string[];
   /** DataStore IDs the agent can access (will get sts:AssumeRole on the ds role) */
   dataStores?: string[];
-  /** Integration IDs the agent can access (will get sts:AssumeRole on the int role) */
+  /** Integration IDs the agent declares. They are checked for organisation
+   *  ownership by the credential vender and add no statement by themselves. */
   integrations?: string[];
+  /** Function ARNs of the capability brokers the agent may call (CIT-826).
+   *  Set by the credential vender from rows of the request's organisation,
+   *  never from the request: the vender drops any value the caller sends. */
+  capabilityBrokerArns?: string[];
 }
+
+const CAPABILITY_BROKER_ARN_RE =
+  /^arn:aws:lambda:([a-z0-9-]+):(\d{12}):function:citadel-cap-[a-z0-9][a-z0-9-]*$/;
 
 /**
  * Compute scoped IAM policies for an agent based on its declared permissions.
@@ -145,6 +153,26 @@ export function computeAgentPolicies(
   // so a grant on one would name a role the agent must not use.
   // `permissions.integrations` is still checked for org ownership by the
   // credential vender; it adds no statement here.
+
+  // 3. Capability brokers (CIT-826): the agent signs a call to a broker's
+  // function URL with its own session. One statement, on exactly the brokers
+  // of this account and region that the vender resolved. Never a wildcard.
+  if (permissions.capabilityBrokerArns?.length) {
+    const arns: string[] = [];
+    for (const arn of permissions.capabilityBrokerArns) {
+      const m = typeof arn === "string" ? CAPABILITY_BROKER_ARN_RE.exec(arn) : null;
+      if (!m || m[1] !== region || m[2] !== accountId) {
+        throw new Error(
+          `Refusing an ARN that is not a capability broker of this account and region: ${JSON.stringify(arn)}`,
+        );
+      }
+      if (!arns.includes(arn)) arns.push(arn);
+    }
+    policies.push({
+      actions: ["lambda:InvokeFunctionUrl"],
+      resources: arns,
+    });
+  }
 
   return policies;
 }

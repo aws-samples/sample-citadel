@@ -305,6 +305,17 @@ function agentAllowStatements(
       Action: ["sts:AssumeRole"],
       Resource: agentAssumableRoleArns(acct),
     },
+    {
+      // CIT-826: an agent session may call the URL of a platform capability
+      // broker, signed with its own session. The credential vender adds the
+      // URLs an agent declares; this is only the cap. `lambda:InvokeFunction`
+      // is not allowed, so the call has to come through the URL and the
+      // broker's own identity check.
+      Sid: "AllowCapabilityBrokerUrlInvoke",
+      Effect: "Allow",
+      Action: ["lambda:InvokeFunctionUrl"],
+      Resource: [`arn:aws:lambda:${region}:${acct}:function:citadel-cap-*`],
+    },
   ];
 }
 

@@ -247,7 +247,7 @@ describe("the grants of the broker role", () => {
     expect(wild.map(actionsOf)).toEqual([["sts:AssumeRole"]]);
   });
 
-  test("its dynamodb grants are the framework's three on one resource each, plus Query on the OrgIndex of the data stores table only", () => {
+  test("its dynamodb grants are the framework's four on one resource each, plus Query on the OrgIndex of the data stores table only", () => {
     const ddb = roleStatements(BROKER).filter((s) =>
       actionsOf(s).some((a) => a.startsWith("dynamodb:")),
     );
@@ -261,6 +261,7 @@ describe("the grants of the broker role", () => {
     );
     const other = ddb.filter((s) => s !== orgIndex);
     expect(other.flatMap(actionsOf).sort()).toEqual([
+      "dynamodb:GetItem",
       "dynamodb:PutItem",
       "dynamodb:Query",
       "dynamodb:UpdateItem",

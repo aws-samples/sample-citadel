@@ -16,6 +16,11 @@
  * resource:
  *   - dynamodb:Query on the integrations table's IntegrationIdIndex (not the
  *     table);
+ *   - dynamodb:GetItem on the agent config table (CIT-826): the broker reads
+ *     the record of an agent that calls with its own session, by one key that
+ *     it takes from the signed principal. IAM cannot name that key at deploy
+ *     time, so the one-key read is code (src/capabilities/agent-store.ts);
+ *     RR-18 records the reach;
  *   - dynamodb:UpdateItem on the counters table;
  *   - dynamodb:PutItem on the governance ledger table (the ledger is
  *     append-only, so no other write action).
@@ -98,6 +103,9 @@ export class CapabilityBroker extends Construct {
   constructor(scope: Construct, id: string, props: CapabilityBrokerProps) {
     super(scope, id);
     const stack = cdk.Stack.of(this);
+    // Named, not referenced, like the other tables of other stacks: the agent
+    // config table is `citadel-agents-<environment>` (backend stack).
+    const agentConfigTableName = `citadel-agents-${props.environment}`;
 
     this.function = new lambda.Function(this, "Function", {
       functionName: capabilityFunctionName(props.capability, props.environment),
@@ -110,6 +118,7 @@ export class CapabilityBroker extends Construct {
       environment: {
         ENVIRONMENT: props.environment,
         INTEGRATIONS_TABLE: props.integrationsTableName,
+        AGENT_CONFIG_TABLE: agentConfigTableName,
         CAPABILITY_COUNTERS_TABLE: props.countersTable.tableName,
         GOVERNANCE_LEDGER_TABLE: props.governanceLedgerTableName,
         ...ledgerRetentionEnv(),
@@ -134,6 +143,13 @@ export class CapabilityBroker extends Construct {
         resources: [
           `${tableArn(props.integrationsTableName)}/index/${INTEGRATION_ID_INDEX}`,
         ],
+      }),
+    );
+    this.function.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [tableArn(agentConfigTableName)],
       }),
     );
     this.function.addToRolePolicy(

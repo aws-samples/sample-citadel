@@ -1052,6 +1052,20 @@ export class ArbiterStack extends cdk.Stack {
     );
     venderModelCatalogTable.grantReadData(credentialVenderLambda);
 
+    // CIT-826: an agent that declares a capability broker integration gets the
+    // broker's function URL in its scoped session, and the vender reads that
+    // URL here. One read action on the platform's own brokers of this
+    // environment. It invokes nothing and assumes no role.
+    credentialVenderLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ["lambda:GetFunctionUrlConfig"],
+        resources: [
+          `arn:aws:lambda:${this.region}:${this.account}:function:citadel-cap-*-${props.environment}`,
+        ],
+      }),
+    );
+
     // Tool-call idempotency ledger (PR1). Org-scoped, TTL'd operational
     // dedupe table — NOT an audit artifact (distinct from the governance ledger
     // (365 days by default)). PK = orgId#executionId, SK =
