@@ -100,6 +100,26 @@ export function isBrokerFunctionArn(value: unknown): boolean {
   );
 }
 
+/**
+ * True when a stored integration is a capability broker: an AWS_LAMBDA
+ * integration whose config names a broker function. `config` is the stored
+ * AWSJSON string (or an already parsed object); anything unreadable is not a
+ * broker. Only a hint for the card: the backend decides for real.
+ */
+export function isBrokerIntegration(integrationType: unknown, config: unknown): boolean {
+  if (integrationType !== 'AWS_LAMBDA') return false;
+  let parsed: unknown = config;
+  if (typeof config === 'string') {
+    try {
+      parsed = JSON.parse(config);
+    } catch {
+      return false;
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  return isBrokerFunctionArn((parsed as Record<string, unknown>).lambdaArn);
+}
+
 /** Predicate for the fields that only a customer function (gateway path) uses. */
 const notBroker = (values: Record<string, string>): boolean => !isBrokerFunctionArn(values.lambdaArn);
 

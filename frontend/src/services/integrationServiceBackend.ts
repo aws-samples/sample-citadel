@@ -32,14 +32,9 @@ export interface Integration {
   authorizationUrl?: string;
   /** AgentCore credential provider ARN (CRP) for the integration. */
   credentialProviderArn?: string;
-  /**
-   * Lifecycle target status; currently exposed by the schema for OAuth2 flows
-   * (e.g., `CREATE_PENDING_AUTH` when the user must complete 3LO).
-   */
-  targetStatus?: string;
 }
 
-const listIntegrationsQuery = `
+export const listIntegrationsQuery = `
   query ListIntegrations($orgId: String!, $status: IntegrationStatus) {
     listIntegrations(orgId: $orgId, status: $status) {
       integrationId
@@ -55,7 +50,7 @@ const listIntegrationsQuery = `
   }
 `;
 
-const createIntegrationMutation = `
+export const createIntegrationMutation = `
   mutation CreateIntegration($input: CreateIntegrationInput!) {
     createIntegration(input: $input) {
       integrationId
@@ -68,12 +63,11 @@ const createIntegrationMutation = `
       updatedAt
       agentCoreCallbackUrl
       credentialProviderArn
-      targetStatus
     }
   }
 `;
 
-const updateIntegrationMutation = `
+export const updateIntegrationMutation = `
   mutation UpdateIntegration($input: UpdateIntegrationInput!) {
     updateIntegration(input: $input) {
       integrationId
@@ -85,19 +79,18 @@ const updateIntegrationMutation = `
   }
 `;
 
-const connectIntegrationMutation = `
+export const connectIntegrationMutation = `
   mutation ConnectIntegration($integrationId: ID!) {
     connectIntegration(integrationId: $integrationId) {
       integrationId
       status
       updatedAt
       authorizationUrl
-      targetStatus
     }
   }
 `;
 
-const disconnectIntegrationMutation = `
+export const disconnectIntegrationMutation = `
   mutation DisconnectIntegration($integrationId: ID!) {
     disconnectIntegration(integrationId: $integrationId) {
       integrationId
@@ -107,7 +100,7 @@ const disconnectIntegrationMutation = `
   }
 `;
 
-const deleteIntegrationMutation = `
+export const deleteIntegrationMutation = `
   mutation DeleteIntegration($integrationId: ID!) {
     deleteIntegration(integrationId: $integrationId) {
       success
@@ -116,7 +109,7 @@ const deleteIntegrationMutation = `
   }
 `;
 
-const testIntegrationMutation = `
+export const testIntegrationMutation = `
   mutation TestIntegration($integrationId: ID!) {
     testIntegration(integrationId: $integrationId) {
       success
@@ -148,16 +141,14 @@ export const integrationServiceBackend = {
         credentials: typeof input.credentials === 'string' ? input.credentials : JSON.stringify(input.credentials)
       };
       
-      console.log('Creating integration with input:', JSON.stringify(processedInput, null, 2));
       const response: any = await client.graphql({
         query: createIntegrationMutation,
         variables: { input: processedInput }
       });
-      console.log('Create integration response:', JSON.stringify(response, null, 2));
       return response.data.createIntegration;
     } catch (error: any) {
-      console.error('Create integration error:', error);
-      console.error('Error details:', JSON.stringify(error, null, 2));
+      // The input carries credentials, so neither it nor the raw error (which
+      // can echo the request) is written to the console.
       throw new Error(error.errors?.[0]?.message || error.message || 'Failed to create integration');
     }
   },
