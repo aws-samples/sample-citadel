@@ -464,6 +464,41 @@ PERMISSIONS_BOUNDARY_ARN_DATASTORE=<citadel-boundary-ds-env policy arn> \
 
 Flags: `--table`, `--resolver-role-arn`, `--broker-role-arn` (all required; both roles must be roles of the account and not `citadel-agent-*`), `--data-store-id` (one store; no orphan listing), `--apply`, `--dry-run` (default). `--apply` needs `PERMISSIONS_BOUNDARY_ARN_DATASTORE`. The operator running it is not put in any trust policy: the trusted principals are exactly the two roles named. Idempotent: a second run finds every twin as it should be and changes nothing. Exit code 1 when a store failed.
 
+## mint-import-invoke-roles (CIT-218, CIT-824)
+
+Makes the invoke role `citadel-imp-<recordId>` of each existing imported agent that has none. An import written after PR #1037 gets its role when the import resolver writes the record; a record imported before it has the platform-account marker (`invocation.platformTargetApproval`) but no role, and it fails to invoke until it has one. See [AGENT_IMPORT.md](../../docs/AGENT_IMPORT.md) and [POLICY_MANAGER.md](../../docs/POLICY_MANAGER.md#import-invoke-roles-cit-218).
+
+**What it reads.** The agent records of the Registry, one record at a time (`scripts/lib/registry-sequential-reader.ts`, as the other backfill scripts do): a pause of `--delay-ms` between reads and a backoff on throttling. A record that cannot be read stops the run with "The registry listing is incomplete (n record(s) not read). Nothing was changed; run again.", exit code 1, before any IAM call. It also reads IAM (`GetRole`, `GetRolePolicy`, and without `--record-id` `ListRoles`).
+
+**What it writes (only with `--apply`).** For each record that has the server-stamped approval of a platform-account `AGENTCORE_RUNTIME`, `LAMBDA_INVOKE` or `BEDROCK_AGENT` target:
+
+- no role: creates `citadel-imp-<recordId>`. Trust is the import resolver role and the message handler role, and nothing else; the permissions boundary is `PERMISSIONS_BOUNDARY_ARN_IMPORT`; the one inline policy `DataStoreAccess` allows the one invoke action of the protocol on the one approved target.
+- role exists and its policy differs: **rewrites the one-statement policy** with the one the record needs.
+- role exists and its trust is not `[resolver role, handler role]`: reports it and changes nothing about it, policy included.
+
+A record without the approval (cross-account, HTTP, MCP, other protocols) gets no role. It never deletes a role: without `--record-id` it lists `citadel-imp-*` roles that no record needs (orphans) and leaves them. It never changes the trust or the boundary of an existing role, and writes no registry record, table or event.
+
+```bash
+# Dry run: reads the Registry and IAM, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <registry id> \
+  --resolver-role-arn <role arn of the import resolver function> \
+  --handler-role-arn <role arn of the agent message handler function>
+
+# Canary: one record
+PERMISSIONS_BOUNDARY_ARN_IMPORT=<citadel-boundary-imp-env policy arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <id> --resolver-role-arn <arn> --handler-role-arn <arn> \
+  --record-id <recordId> --apply
+
+# Then all
+PERMISSIONS_BOUNDARY_ARN_IMPORT=<arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <id> --resolver-role-arn <arn> --handler-role-arn <arn> --apply
+```
+
+Flags: `--registry-id`, `--resolver-role-arn`, `--handler-role-arn` (all required; both must be IAM role ARNs, different, and not `citadel-agent-*`), `--record-id` (one record; no orphan listing; the Registry is still read in full first), `--apply`, `--dry-run` (default), `--delay-ms` (pause between registry reads, default 250). Env: `AWS_REGION` or `AWS_DEFAULT_REGION`; `--apply` also needs `PERMISSIONS_BOUNDARY_ARN_IMPORT`. The operator running it is not put in any trust policy. Idempotent: a second run finds every role as it should be and changes nothing. Exit code 1 when the Registry could not be read in full or a record failed.
+
 ## reconcile-seeded-rows
 
 Collapses twin DDB rows for seeded agents into a canonical recordId-keyed
