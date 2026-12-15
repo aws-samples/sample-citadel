@@ -1001,6 +1001,10 @@ export class RegistryStack extends cdk.Stack {
           // Tag-policy enforcement: reads the caller's organisation policy row
           // and the governance enforcement mode.
           ORGANIZATIONS_TABLE: props.organisationTable.tableName,
+          // CIT-831: the integrations a request ticks are checked against
+          // the caller's organisation. The table belongs to BackendStack and
+          // is referenced by its deterministic name, like the jobs table.
+          INTEGRATIONS_TABLE: `citadel-integrations-${props.environment}`,
           ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
@@ -1039,6 +1043,18 @@ export class RegistryStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:PutItem"],
         resources: [fabricationJobsTableArn],
+      }),
+    );
+
+    // CIT-831: one Query on IntegrationIdIndex, to look up each ticked
+    // integration's organisation. No other action, no table-level grant.
+    fabricatorRequestResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Query"],
+        resources: [
+          `arn:aws:dynamodb:${this.region}:${this.account}:table/citadel-integrations-${props.environment}/index/IntegrationIdIndex`,
+        ],
       }),
     );
 

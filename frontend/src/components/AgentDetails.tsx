@@ -605,6 +605,7 @@ def handler(event, context):
             tagPolicy={tagPolicy}
             tagErrors={tagErrors}
             canEdit={canEditAgent}
+            integrationsOrgId={callerOrg}
           />
           </>
         )}

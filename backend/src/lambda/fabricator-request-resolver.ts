@@ -5,6 +5,7 @@ import {
   DynamoDBDocumentClient,
   GetCommand,
   PutCommand,
+  QueryCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
 import type { RegistryRecord } from "../services/registry-service";
@@ -16,6 +17,7 @@ import {
 } from "../utils/auth-event";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
+import { ALL_ORGS } from "../utils/org-constants";
 
 const sqsClient = new SQSClient({});
 const dynamoClient = new DynamoDBClient({});
@@ -29,6 +31,12 @@ const FABRICATOR_QUEUE_URL = process.env.FABRICATOR_QUEUE_URL!;
 // time) so unit tests can toggle the env var per case.
 function getAppsTable(): string | undefined {
   return process.env.APPS_TABLE;
+}
+
+// Integrations table (citadel-integrations-${env}). Read at call-time so unit
+// tests can toggle it. Only read when a request ticks integrations (CIT-831).
+function getIntegrationsTable(): string | undefined {
+  return process.env.INTEGRATIONS_TABLE;
 }
 
 // Durable per-agent fabrication status table (citadel-fabrication-jobs-${env}).
@@ -287,6 +295,79 @@ export const handler = async (event: FabricatorRequestResolverEvent) => {
   }
 };
 
+/** At most this many integrations on one fabrication request (CIT-831). */
+const MAX_REQUEST_INTEGRATIONS = 25;
+
+const INVALID_INTEGRATION_MESSAGE =
+  "Validation error: integration binding references an invalid or inaccessible integration";
+
+/** One integration the caller declared, as the Fabricator receives it. */
+interface IntegrationBinding {
+  integrationId: string;
+  integrationType: string;
+}
+
+/**
+ * Check every ticked integration id against the caller's server-derived
+ * organisation and return the bindings the Fabricator turns into the agent's
+ * `requiredPermissions.integrations` (CIT-831).
+ *
+ * Fails closed: an unknown id, a row of another organisation, a row without an
+ * organisation and a missing integrations table all give the same opaque error,
+ * so a caller cannot tell a foreign integration from a missing one. Nothing is
+ * sent before this returns. The ids are deduplicated; the request is capped.
+ */
+async function resolveIntegrationBindings(
+  integrationIds: string[] | undefined,
+  orgId: string,
+): Promise<IntegrationBinding[]> {
+  const unique = [
+    ...new Set(
+      (integrationIds ?? []).filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      ),
+    ),
+  ];
+  if (unique.length === 0) return [];
+  if (unique.length > MAX_REQUEST_INTEGRATIONS) {
+    throw new Error(
+      `Validation error: a request may name at most ${MAX_REQUEST_INTEGRATIONS} integrations`,
+    );
+  }
+  const table = getIntegrationsTable();
+  if (!table) {
+    console.error(
+      "INTEGRATIONS_TABLE env var unset; refusing a request that names integrations",
+    );
+    throw new Error(INVALID_INTEGRATION_MESSAGE);
+  }
+  const results = await Promise.all(
+    unique.map((integrationId) =>
+      docClient.send(
+        new QueryCommand({
+          TableName: table,
+          IndexName: "IntegrationIdIndex",
+          KeyConditionExpression: "integrationId = :id",
+          ExpressionAttributeValues: { ":id": integrationId },
+          Limit: 1,
+        }),
+      ),
+    ),
+  );
+  return unique.map((integrationId, i) => {
+    const row = results[i].Items?.[0];
+    const rowOrg = row?.orgId;
+    if (!row || (rowOrg !== orgId && rowOrg !== ALL_ORGS)) {
+      throw new Error(INVALID_INTEGRATION_MESSAGE);
+    }
+    return {
+      integrationId,
+      integrationType:
+        typeof row.integrationType === "string" ? row.integrationType : "",
+    };
+  });
+}
+
 async function sendToFabricatorQueue(
   requestId: string,
   taskDetails: string,
@@ -294,8 +375,14 @@ async function sendToFabricatorQueue(
   requestedBy: string,
   orgId: string,
   sourceProjectId?: string,
+  integrationBindings: IntegrationBinding[] = [],
 ) {
   const agent_input: Record<string, unknown> = { taskDetails };
+  if (integrationBindings.length > 0) {
+    // arbiter/fabricator/index.py reads agent_input.integrationBindings and
+    // derives the agent's requiredPermissions.integrations from it.
+    agent_input.integrationBindings = integrationBindings;
+  }
   if (sourceProjectId) {
     // Picked up by arbiter/fabricator/index.py:928 where the
     // design_assessment_gate enforces preconditions.
@@ -430,6 +517,14 @@ async function requestAgentCreation(
     });
   }
 
+  // CIT-831: the ticked integrations are checked against the caller's
+  // organisation BEFORE the enqueue, then travel as bindings so the agent is
+  // stored with them (they used to reach the Fabricator only as prose).
+  const integrationBindings = await resolveIntegrationBindings(
+    input.integrations,
+    orgId,
+  );
+
   const requestId = randomUUID();
 
   // Build the task details with all the information
@@ -460,6 +555,7 @@ ${input.taskDescription}`;
     requestedBy,
     orgId,
     sourceProjectId,
+    integrationBindings,
   );
 
   return {
