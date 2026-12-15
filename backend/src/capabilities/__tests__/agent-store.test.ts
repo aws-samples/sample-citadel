@@ -6,6 +6,7 @@
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 import { loadAgentGrant } from "../agent-store";
+import { AGENT_RECORD_READ_ATTRIBUTES } from "../constants";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const INT_A = "0b6f3c1e-8f0e-4a39-9d52-3c1f6a7b9d10";
@@ -38,6 +39,7 @@ describe("loadAgentGrant", () => {
     expect(input.Key).toEqual({ agentId: "a1" });
     expect(input.ConsistentRead).toBe(true);
     const names = Object.values(input.ExpressionAttributeNames ?? {}).sort();
+    expect(names).toEqual([...AGENT_RECORD_READ_ATTRIBUTES].sort());
     expect(names).toEqual(["config", "orgId"]);
     expect(input.ProjectionExpression).toBeDefined();
   });
@@ -56,14 +58,19 @@ describe("loadAgentGrant", () => {
   test("parses a config stored as a JSON string (AWSJSON)", async () => {
     record({
       orgId: "org-a",
-      config: JSON.stringify({ requiredPermissions: { integrations: [INT_A] } }),
+      config: JSON.stringify({
+        requiredPermissions: { integrations: [INT_A] },
+      }),
     });
     const r = await loadAgentGrant("a1");
     expect(r).toMatchObject({ ok: true, agent: { integrations: [INT_A] } });
   });
 
   test("an agent that declares no integration has an empty list", async () => {
-    record({ orgId: "org-a", config: { requiredPermissions: { models: ["m"] } } });
+    record({
+      orgId: "org-a",
+      config: { requiredPermissions: { models: ["m"] } },
+    });
     expect(await loadAgentGrant("a1")).toMatchObject({
       ok: true,
       agent: { integrations: [] },
@@ -73,7 +80,11 @@ describe("loadAgentGrant", () => {
   test("ignores list entries that are not non-blank strings", async () => {
     record({
       orgId: "org-a",
-      config: { requiredPermissions: { integrations: [INT_A, 7, "", " ", null, { a: 1 }] } },
+      config: {
+        requiredPermissions: {
+          integrations: [INT_A, 7, "", " ", null, { a: 1 }],
+        },
+      },
     });
     expect(await loadAgentGrant("a1")).toMatchObject({
       ok: true,
@@ -94,7 +105,10 @@ describe("loadAgentGrant", () => {
     ["blank", "  "],
     ["not a string", 7],
   ])("refuses an organisation that is %s", async (_n, orgId) => {
-    record({ orgId, config: { requiredPermissions: { integrations: [INT_A] } } });
+    record({
+      orgId,
+      config: { requiredPermissions: { integrations: [INT_A] } },
+    });
     expect(await loadAgentGrant("a1")).toEqual({
       ok: false,
       reason: "agent_org_invalid",

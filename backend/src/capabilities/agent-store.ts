@@ -8,7 +8,8 @@
  * the signed principal (identity.ts), never from the request.
  *
  * One `GetItem` on one key, strongly consistent, projecting `orgId` and
- * `config` only, with no cache: an edit of the record changes access on the
+ * `config` only (the broker roles' IAM grant allows only these two attributes
+ * and the key, CIT-830), with no cache: an edit of the record changes access on the
  * next call. The record is last-writer data, so the answer is only a
  * declaration; the broker still checks the integration row and its
  * organisation (integration-store.ts).
@@ -20,6 +21,10 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { parseAgentConfigObject } from "../utils/agent-config-contract";
+import {
+  AGENT_RECORD_KEY_ATTRIBUTE,
+  AGENT_RECORD_READ_ATTRIBUTES,
+} from "./constants";
 
 const docClient = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
@@ -34,8 +39,7 @@ export interface AgentGrant {
 export type AgentRefusal = "agent_not_found" | "agent_org_invalid";
 
 export type AgentLookup =
-  | { ok: true; agent: AgentGrant }
-  | { ok: false; reason: AgentRefusal };
+  { ok: true; agent: AgentGrant } | { ok: false; reason: AgentRefusal };
 
 function isNonBlankString(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
@@ -61,9 +65,14 @@ export async function loadAgentGrant(agentId: string): Promise<AgentLookup> {
   const result = await docClient.send(
     new GetCommand({
       TableName: table,
-      Key: { agentId },
-      ProjectionExpression: "#org, #cfg",
-      ExpressionAttributeNames: { "#org": "orgId", "#cfg": "config" },
+      Key: { [AGENT_RECORD_KEY_ATTRIBUTE]: agentId },
+      // Only these attributes: the brokers' IAM grant allows no others.
+      ProjectionExpression: AGENT_RECORD_READ_ATTRIBUTES.map(
+        (_, i) => `#a${i}`,
+      ).join(", "),
+      ExpressionAttributeNames: Object.fromEntries(
+        AGENT_RECORD_READ_ATTRIBUTES.map((name, i) => [`#a${i}`, name]),
+      ),
       ConsistentRead: true,
     }),
   );

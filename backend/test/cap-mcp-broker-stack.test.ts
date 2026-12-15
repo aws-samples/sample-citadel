@@ -189,3 +189,26 @@ describe("the grants of the MCP broker role", () => {
     );
   });
 });
+
+describe("the agent record read of the mcp broker role (CIT-830)", () => {
+  test("GetItem on the agent config table is limited to the projected attributes and needs a projection", () => {
+    const reads = roleStatements().filter(
+      (s) =>
+        actionsOf(s).includes("dynamodb:GetItem") &&
+        JSON.stringify(s.Resource).includes("citadel-agents-"),
+    ) as (Stmt & { Condition?: Record<string, Record<string, unknown>> })[];
+    expect(reads).toHaveLength(1);
+    const condition = reads[0].Condition ?? {};
+    expect(
+      [
+        ...(condition["ForAllValues:StringEquals"]?.[
+          "dynamodb:Attributes"
+        ] as string[]),
+      ].sort(),
+    ).toEqual(["agentId", "config", "orgId"]);
+    expect(condition.Null).toEqual({ "dynamodb:Attributes": "false" });
+    expect(condition.StringEqualsIfExists).toEqual({
+      "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+    });
+  });
+});

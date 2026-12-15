@@ -19,6 +19,20 @@ import { ArbiterStack } from "../lib/arbiter-stack";
 // Tool-call idempotency (PR1): the org-scoped TTL'd tool-execution ledger,
 // its worker env wiring, and the least-privilege (Put/Get/Update, NO
 // Delete/Scan) worker grant scoped to the one table.
+/** A synthesised AWS::IAM::Policy, as far as these tests read it. */
+interface PolicyResource {
+  Properties: {
+    Roles?: unknown;
+    PolicyDocument: {
+      Statement: {
+        Action?: string | string[];
+        Resource?: unknown;
+        Condition?: unknown;
+      }[];
+    };
+  };
+}
+
 describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
   let template: Template;
 
@@ -148,7 +162,7 @@ describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
       "dynamodb:Scan",
       "dynamodb:Query",
     ];
-    for (const policy of Object.values(policies) as any[]) {
+    for (const policy of Object.values(policies) as PolicyResource[]) {
       for (const stmt of policy.Properties.PolicyDocument.Statement) {
         const actions = Array.isArray(stmt.Action)
           ? stmt.Action
@@ -209,7 +223,7 @@ describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
   test("worker S3 grant is Put/Get on the tool-results/* prefix only — no Delete", () => {
     const policies = template.findResources("AWS::IAM::Policy");
     let found = false;
-    for (const policy of Object.values(policies) as any[]) {
+    for (const policy of Object.values(policies) as PolicyResource[]) {
       for (const stmt of policy.Properties.PolicyDocument.Statement) {
         const actions = Array.isArray(stmt.Action)
           ? stmt.Action
@@ -289,10 +303,13 @@ describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
     // write/ConditionCheck statements — the GetItem grant must not touch it).
     // The seed function's role is excluded: its GetItem (CIT-742, createdAt
     // only) is attribute-limited on purpose and is pinned by
-    // arbiter-stack-seed-created-at-read.test.ts.
+    // arbiter-stack-seed-created-at-read.test.ts. So are the capability
+    // brokers' GetItem on the agent config table (CIT-830): attribute-limited
+    // on purpose and pinned by capability-broker.test.ts and the
+    // cap-*-broker-stack tests.
     const policies = template.findResources("AWS::IAM::Policy");
     let sawBareGetItem = false;
-    for (const policy of Object.values(policies) as any[]) {
+    for (const policy of Object.values(policies) as PolicyResource[]) {
       if (
         JSON.stringify(policy.Properties.Roles ?? []).includes(
           "SeedAgentConfigFunctionServiceRole",
@@ -302,8 +319,9 @@ describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
       }
       for (const stmt of policy.Properties.PolicyDocument.Statement) {
         if (stmt.Action === "dynamodb:GetItem") {
-          sawBareGetItem = true;
           const resStr = JSON.stringify(stmt.Resource ?? "");
+          if (resStr.includes("table/citadel-agents-")) continue;
+          sawBareGetItem = true;
           expect(resStr).not.toContain('"*"');
           const condStr = JSON.stringify(stmt.Condition ?? {});
           expect(condStr).not.toContain("dynamodb:Attributes");
