@@ -5,6 +5,8 @@ import { AgentConfig as AgentConfigType } from '../services/agentConfigService';
 import { TagEditor } from './TagEditor';
 import type { TagPolicy } from '../services/tagPolicyService';
 import type { TagViolation } from '../lib/tag-policy-errors';
+import { AgentIntegrationsControl } from './AgentIntegrationsControl';
+import { readDeclaredIntegrations } from './agent-integrations-utils';
 
 interface AgentConfigProps {
   agent: AgentConfigType | null;
@@ -25,6 +27,12 @@ interface AgentConfigProps {
   tagErrors?: TagViolation[];
   /** When false the Edit button is not offered. Defaults to true. */
   canEdit?: boolean;
+  /**
+   * Organisation whose integrations the labelled control lists (CIT-831).
+   * Without it the control is not shown and `requiredPermissions.integrations`
+   * stays a raw JSON field.
+   */
+  integrationsOrgId?: string;
 }
 
 export const AgentConfigTab: React.FC<AgentConfigProps> = ({
@@ -42,7 +50,16 @@ export const AgentConfigTab: React.FC<AgentConfigProps> = ({
   tagPolicy,
   tagErrors,
   canEdit = true,
+  integrationsOrgId,
 }) => {
+  // The labelled control replaces the raw JSON box for
+  // requiredPermissions.integrations, unless the config cannot hold it
+  // (requiredPermissions present but not an object).
+  const declaredIntegrations = integrationsOrgId
+    ? readDeclaredIntegrations(formData.config)
+    : null;
+  const showIntegrationsControl = declaredIntegrations !== null;
+
   const updateConfigField = (path: string[], value: any) => {
     const newConfig = JSON.parse(JSON.stringify(formData.config));
     let current = newConfig;
@@ -108,6 +125,11 @@ export const AgentConfigTab: React.FC<AgentConfigProps> = ({
           </div>
         </div>
       );
+    }
+
+    // Declared integrations have their own labelled control (CIT-831).
+    if (showIntegrationsControl && fieldId === 'requiredPermissions.integrations') {
+      return null;
     }
 
     // Handle arrays
@@ -216,6 +238,17 @@ export const AgentConfigTab: React.FC<AgentConfigProps> = ({
           </div>
         )}
       </div>
+
+      {/* Declared integrations (CIT-831) */}
+      {showIntegrationsControl && integrationsOrgId && (
+        <AgentIntegrationsControl
+          orgId={integrationsOrgId}
+          value={declaredIntegrations}
+          onChange={(ids) => updateConfigField(['requiredPermissions', 'integrations'], ids)}
+          disabled={!isEditing && !isCreating}
+          approved={agent?.registryStatus === 'APPROVED'}
+        />
+      )}
 
       {/* Tags */}
       {onTagsChange && (isEditing || isCreating) && (

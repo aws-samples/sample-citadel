@@ -17,6 +17,7 @@ import { integrationServiceBackend } from '../services/integrationServiceBackend
 import { getConnectorDefinition } from '../config/connectorRegistry';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { computeAutoSelectedResources } from './agent-wizard-utils';
+import { isDeclarable, isCapabilityBrokerIntegration } from './agent-integrations-utils';
 import './CreateAgentWizard.css';
 
 // --- Data store icon mapping (mirrors DataStores.tsx) ---
@@ -94,19 +95,25 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
       // Load tools from the tools config table
       const [tools, integrations, dataStores] = await Promise.all([
         toolConfigService.listToolConfigs(),
-        integrationServiceBackend.listIntegrations(currentOrgId, 'CONNECTED'),
+        // No status filter: a capability broker is usable once TESTED, so
+        // it would never be listed under CONNECTED alone (CIT-831).
+        integrationServiceBackend.listIntegrations(currentOrgId),
         datastoreService.listDataStores(currentOrgId),
       ]);
       setAvailableTools(tools.filter(t => t.state === 'active'));
 
-      setAvailableIntegrations(integrations.map(b => {
+      setAvailableIntegrations(integrations.filter(isDeclarable).map(b => {
         const def = getConnectorDefinition(b.integrationType as any);
         return {
           id: b.integrationId,
-          name: def?.name ?? b.name ?? b.integrationType,
+          // The integration's own name first: two AWS Lambda integrations
+          // (a broker and a customer function) must be told apart.
+          name: b.name ?? def?.name ?? b.integrationType,
           description: def?.description ?? `${b.integrationType} integration`,
           integrationType: b.integrationType,
           icon: def?.icon,
+          status: b.status,
+          isCapabilityBroker: isCapabilityBrokerIntegration(b),
         };
       }));
 
@@ -526,7 +533,7 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
                         </div>
                         <div className="flex items-center gap-1.5">
                           <Badge className="bg-chart-2/30 text-chart-2 border-chart-2 text-[10px] px-1.5 py-0">
-                            CONNECTED
+                            {integration.status}
                           </Badge>
                           {isSelected && (
                             <Badge className="bg-chart-2 text-foreground">
@@ -540,6 +547,11 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
                         <Badge className="bg-transparent text-primary border border-primary/50" variant="secondary">
                           {integration.integrationType.replace(/_/g, ' ')}
                         </Badge>
+                        {integration.isCapabilityBroker && (
+                          <Badge variant="secondary" className="bg-accent text-foreground">
+                            Capability broker
+                          </Badge>
+                        )}
                       </div>
                     </CardHeader>
                   </Card>
@@ -549,7 +561,7 @@ export function CreateAgentWizard({ onBack, onComplete, onRequestSubmitted }: Cr
 
             {availableIntegrations.length === 0 && (
               <div className="empty-state">
-                <p className="text-muted-foreground">No connected integrations available</p>
+                <p className="text-muted-foreground">No integrations available</p>
               </div>
             )}
           </div>

@@ -3403,6 +3403,20 @@ export const ALLOWED_SATELLITE_ADDED_STATEMENTS: Record<
     // (utils/live-authz-event.ts), via wireLiveMembershipReads in
     // lib/live-membership.ts.
     CIT801_MEMBERSHIP_GET_ITEM,
+    // CIT-831: the ticked integrations are checked against the caller's
+    // organisation, one Query per id on IntegrationIdIndex of the integrations
+    // table (referenced by its deterministic name; no table-level grant).
+    {
+      effect: "Allow",
+      actions: ["dynamodb:Query"],
+      resources: [
+        "arn:aws:dynamodb:us-west-2:000000000000:table/citadel-integrations-dev/index/IntegrationIdIndex",
+      ],
+      notActions: [],
+      notResources: [],
+      conditionKeys: [],
+      conditions: [],
+    },
     {
       effect: "Allow",
       actions: [
