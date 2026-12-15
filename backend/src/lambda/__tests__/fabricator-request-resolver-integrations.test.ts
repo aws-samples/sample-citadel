@@ -47,7 +47,7 @@ function integrationRow(id: string, orgId: string, type = "AWS_LAMBDA") {
   return { integrationId: id, orgId, integrationType: type, status: "TESTED" };
 }
 
-function sentBody(): Record<string, any> {
+function sentBody(): { agent_input: Record<string, unknown> } {
   const call = sqsMock.commandCalls(SendMessageCommand)[0];
   return JSON.parse(call.args[0].input.MessageBody as string);
 }
