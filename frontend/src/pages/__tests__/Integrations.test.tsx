@@ -217,7 +217,6 @@ describe('Integrations page — Connect 3LO redirect behaviour', () => {
       updatedAt: 't',
       authorizationUrl:
         'https://idp.example.com/authorize?client_id=cid&redirect_uri=...&state=abc',
-      targetStatus: 'CREATE_PENDING_AUTH',
     });
 
     await act(async () => {
@@ -300,7 +299,6 @@ describe('Integrations page — post-create AgentCore callback URL UX', () => {
       agentCoreCallbackUrl:
         'https://agentcore.example.com/oauth2/callback?providerArn=arn:aws:agentcore:cred-1',
       credentialProviderArn: 'arn:aws:agentcore:cred-1',
-      targetStatus: 'CREATED',
     });
 
     await act(async () => {
