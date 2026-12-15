@@ -66,13 +66,11 @@ export async function loadAgentGrant(agentId: string): Promise<AgentLookup> {
     new GetCommand({
       TableName: table,
       Key: { [AGENT_RECORD_KEY_ATTRIBUTE]: agentId },
-      // Only these attributes: the brokers' IAM grant allows no others.
-      ProjectionExpression: AGENT_RECORD_READ_ATTRIBUTES.map(
-        (_, i) => `#a${i}`,
-      ).join(", "),
-      ExpressionAttributeNames: Object.fromEntries(
-        AGENT_RECORD_READ_ATTRIBUTES.map((name, i) => [`#a${i}`, name]),
-      ),
+      // Only these attributes, by plain name: the brokers' IAM grant
+      // (dynamodb:Attributes) lists them, and AWS does not say how it judges
+      // an ExpressionAttributeNames placeholder. None is a DynamoDB reserved
+      // word, so none needs one (CIT-830).
+      ProjectionExpression: AGENT_RECORD_READ_ATTRIBUTES.join(", "),
       ConsistentRead: true,
     }),
   );

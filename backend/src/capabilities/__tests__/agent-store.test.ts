@@ -38,10 +38,23 @@ describe("loadAgentGrant", () => {
     expect(input.TableName).toBe("citadel-agents-test");
     expect(input.Key).toEqual({ agentId: "a1" });
     expect(input.ConsistentRead).toBe(true);
-    const names = Object.values(input.ExpressionAttributeNames ?? {}).sort();
-    expect(names).toEqual([...AGENT_RECORD_READ_ATTRIBUTES].sort());
-    expect(names).toEqual(["config", "orgId"]);
-    expect(input.ProjectionExpression).toBeDefined();
+    expect(input.ProjectionExpression).toBe("orgId, config");
+  });
+
+  test("projects plain attribute names equal to the granted names, with no placeholder", async () => {
+    record({ orgId: "org-a", config: {} });
+    await loadAgentGrant("a1");
+    const input = ddbMock.commandCalls(GetCommand)[0].args[0].input;
+    // The IAM grant (dynamodb:Attributes) lists these names; AWS does not say
+    // how it judges `#a0`-style placeholders, so the request carries none.
+    expect(input.ExpressionAttributeNames).toBeUndefined();
+    expect(input.ProjectionExpression).not.toContain("#");
+    const projected = String(input.ProjectionExpression)
+      .split(",")
+      .map((n) => n.trim())
+      .sort();
+    expect(projected).toEqual([...AGENT_RECORD_READ_ATTRIBUTES].sort());
+    expect(projected).toEqual(["config", "orgId"]);
   });
 
   test("returns the organisation and the declared integration ids of an object config", async () => {
