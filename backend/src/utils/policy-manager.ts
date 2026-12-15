@@ -779,6 +779,7 @@ export class PolicyManager {
         Effect: "Allow",
         Action: p.actions,
         Resource: p.resources,
+        ...(p.condition ? { Condition: p.condition } : {}),
       })),
     };
   }

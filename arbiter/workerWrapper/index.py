@@ -203,6 +203,11 @@ CONFIG_TABLE = os.environ.get('AGENT_CONFIG_TABLE')
 TOOLS_CONFIG_TABLE = os.environ.get('TOOLS_CONFIG_TABLE')
 EXECUTION_SPECS_TABLE = os.environ.get('EXECUTION_SPECS_TABLE')
 CREDENTIAL_VENDER_FUNCTION = os.environ.get('CREDENTIAL_VENDER_FUNCTION')
+# CIT-834: the function URL of the tool-execution ledger broker. Configuration
+# only: the switch that sends an agent child's ledger steps to the broker is a
+# different variable (CITADEL_LEDGER_BROKER_URL), set for the child alone, so
+# this process keeps using the table with its own role.
+LEDGER_BROKER_URL = os.environ.get('LEDGER_BROKER_URL')
 
 # ---------------------------------------------------------------------------
 # Record-approval second layer (defence in depth), CIT-041 PR2.
@@ -1730,7 +1735,19 @@ def _valid_capability_brokers(raw) -> list[dict]:
     return kept
 
 
-def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: str | None = None, org_id: str | None = None, brokers_sink: list | None = None) -> dict | None:
+def _ledger_broker_url() -> str:
+    """The ledger broker's function URL when it is configured and well formed.
+
+    Empty string otherwise: the child then has no ledger transport and a tool
+    call fails closed at the hook, as before the broker existed.
+    """
+    url = LEDGER_BROKER_URL
+    if isinstance(url, str) and _BROKER_URL_RE.fullmatch(url):
+        return url
+    return ''
+
+
+def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: str | None = None, org_id: str | None = None, brokers_sink: list | None = None, ledger_broker: bool = False, ledger_sink: list | None = None) -> dict | None:
     """
     Invoke the credential vender Lambda to get scoped IAM credentials
     for this agent based on its declared permissions.
@@ -1739,6 +1756,10 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
 
     ``org_id`` is the SERVER-DERIVED org carried on the Supervisor's worker
     dispatch payload (never trusted from agent/subprocess output).
+
+    ``ledger_broker`` (CIT-834) asks the vender to add the tool-execution
+    ledger broker to the session; ``ledger_sink`` gets ``True`` when the vender
+    confirms it did. The session then holds nothing for the ledger table itself.
 
     ``brokers_sink`` (CIT-826) receives the capability brokers the vender
     resolved for the agent's declared integrations, validated, so the caller
@@ -1785,6 +1806,8 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
         if app_id:
             payload_data['appId'] = app_id
             payload_data['scope'] = 'agent'
+        if ledger_broker:
+            payload_data['ledgerBroker'] = True
 
         response = _get_lambda_client().invoke(
             FunctionName=CREDENTIAL_VENDER_FUNCTION,
@@ -1800,12 +1823,40 @@ def get_scoped_credentials(agent_name: str, required_permissions: dict, app_id: 
 
         if brokers_sink is not None:
             brokers_sink.extend(_valid_capability_brokers(payload.get('capabilityBrokers')))
+        if ledger_sink is not None and payload.get('ledgerBroker') is True and payload.get('credentials'):
+            ledger_sink.append(True)
         return payload.get('credentials')
     except CredentialRefusal:
         raise
     except Exception as e:
         print(f"Failed to invoke credential vender: {e}")
         raise CredentialRefusal(VEND_FAILED, agent_name) from e
+
+def _vend_ledger_only_session(
+    agent_id: str, org_id: str, ledger_url: str, ledger_sink: list,
+) -> dict | None:
+    """A session that can call the ledger broker and nothing else, for an agent
+    that declares ``credentialMode: none`` (CIT-834).
+
+    ``None`` when the broker is not configured, the vender is not wired, or the
+    vend is refused or fails: the agent then runs credential-less as before and
+    any tool call fails closed at the idempotency hook. A refusal here never
+    stops an agent that calls no tool.
+    """
+    if not ledger_url:
+        return None
+    try:
+        return get_scoped_credentials(
+            agent_id, {}, org_id=org_id, ledger_broker=True, ledger_sink=ledger_sink,
+        )
+    except CredentialRefusal as refusal:
+        print(json.dumps({
+            'level': 'WARN', 'component': 'WorkerWrapper',
+            'action': 'ledger_session_unavailable', 'agentId': agent_id,
+            'reason': refusal.reason,
+        }))
+        return None
+
 
 def _prepare_governance_snapshot(
     execution_id: str, org_id: str | None = None, *, agent_id: str,
@@ -3257,12 +3308,27 @@ def _process_workflow_node(event, message_attributes=None):
                     org_id=_resolve_execution_org_id(msg.execution_id),
                 )
             capability_brokers: list = []
+            # CIT-834: a workflow-node child reaches the tool-execution ledger
+            # only through the ledger broker, with the session it is vended.
+            ledger_url = _ledger_broker_url()
+            ledger_session: list = []
             try:
-                scoped_credentials = None if credential_mode == 'none' else get_scoped_credentials(
-                    msg.agent_id, required_permissions,
-                    org_id=_resolve_execution_org_id(msg.execution_id),
-                    brokers_sink=capability_brokers,
-                )
+                if credential_mode == 'none':
+                    scoped_credentials = _vend_ledger_only_session(
+                        msg.agent_id, _resolve_execution_org_id(msg.execution_id),
+                        ledger_url, ledger_session,
+                    )
+                    if scoped_credentials:
+                        # The explicit no-cloud sentinel still holds: the session
+                        # can call the ledger broker's URL and nothing else.
+                        credential_mode = 'scoped'
+                else:
+                    scoped_credentials = get_scoped_credentials(
+                        msg.agent_id, required_permissions,
+                        org_id=_resolve_execution_org_id(msg.execution_id),
+                        brokers_sink=capability_brokers,
+                        ledger_broker=bool(ledger_url), ledger_sink=ledger_session,
+                    )
             except CredentialRefusal as refusal:
                 # get_scoped_credentials itself raised (vend fail/refuse/
                 # no-org, finding b). Design §1d requires a structured log +
@@ -3378,6 +3444,9 @@ def _process_workflow_node(event, message_attributes=None):
                     # CIT-826: the capability brokers the vender resolved for
                     # the agent's declared integrations (no credential in them).
                     capability_brokers=capability_brokers,
+                    # CIT-834: the ledger broker, only when the vender confirmed
+                    # the session can call it.
+                    ledger_broker_url=ledger_url if ledger_session else None,
                 )
 
                 usage_sink: list = []

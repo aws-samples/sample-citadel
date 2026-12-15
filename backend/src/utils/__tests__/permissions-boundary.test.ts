@@ -29,6 +29,7 @@ import type { PolicyStatement } from "../../adapters/base";
 const ACCOUNT = "123456789012";
 const REGION = "us-west-2";
 const ctx = { accountId: ACCOUNT, region: REGION };
+const VIA_URL = { Bool: { "lambda:InvokedViaFunctionUrl": "true" } };
 
 function docOf(family: BoundaryFamily): BoundaryDocument {
   return buildBoundaryDocument(family, ctx);
@@ -161,6 +162,9 @@ describe("agent boundary", () => {
       [
         "bedrock:InvokeModel",
         "bedrock:InvokeModelWithResponseStream",
+        "dynamodb:PutItem",
+        "lambda:InvokeFunction",
+        "lambda:InvokeFunctionUrl",
         "lambda:InvokeFunctionUrl",
         "sts:AssumeRole",
       ].sort(),
@@ -175,7 +179,9 @@ describe("agent boundary", () => {
     const url = (arn: string) =>
       boundaryPermits(doc, "lambda:InvokeFunctionUrl", arn);
     expect(
-      url(`arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-docparse-dev`),
+      url(
+        `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-docparse-dev`,
+      ),
     ).toBe(true);
     for (const arn of [
       `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-worker-wrapper-dev`,
@@ -187,13 +193,124 @@ describe("agent boundary", () => {
     }
   });
 
-  test("CIT-826: the boundary grants no lambda:InvokeFunction to an agent role, on a broker or anything else", () => {
+  test("CIT-826: the boundary grants no lambda:InvokeFunction to an agent role, on a capability broker or anything else, even through a URL", () => {
     for (const arn of [
       `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-docparse-dev`,
       `arn:aws:lambda:${REGION}:${ACCOUNT}:function:anything`,
     ]) {
       expect(boundaryPermits(doc, "lambda:InvokeFunction", arn)).toBe(false);
+      expect(
+        boundaryPermits(doc, "lambda:InvokeFunction", arn, VIA_URL),
+      ).toBe(false);
     }
+  });
+
+  test("CIT-834: lambda:InvokeFunction on the ledger broker is in the boundary only with lambda:InvokedViaFunctionUrl true", () => {
+    const broker = `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-ledger-dev`;
+    expect(boundaryPermits(doc, "lambda:InvokeFunction", broker)).toBe(false);
+    expect(
+      boundaryPermits(doc, "lambda:InvokeFunction", broker, {
+        Bool: { "lambda:InvokedViaFunctionUrl": "false" },
+      }),
+    ).toBe(false);
+    expect(
+      boundaryPermits(doc, "lambda:InvokeFunction", broker, VIA_URL),
+    ).toBe(true);
+    const statement = allows(doc).find(
+      (s) => s.Sid === "AllowToolLedgerBrokerInvokeViaUrl",
+    );
+    expect(statement?.Action).toEqual(["lambda:InvokeFunction"]);
+    expect(statement?.Condition).toEqual(VIA_URL);
+    for (const arn of [
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-run-dev`,
+      `arn:aws:lambda:${REGION}:999999999999:function:citadel-tool-ledger-dev`,
+      `arn:aws:lambda:us-east-1:${ACCOUNT}:function:citadel-tool-ledger-dev`,
+    ]) {
+      expect(
+        boundaryPermits(doc, "lambda:InvokeFunction", arn, VIA_URL),
+      ).toBe(false);
+    }
+  });
+
+  test("CIT-834: an agent role may call the URL of the ledger broker of this account and region and no other function outside the citadel-cap family", () => {
+    const url = (arn: string) =>
+      boundaryPermits(doc, "lambda:InvokeFunctionUrl", arn);
+    expect(
+      url(
+        `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-ledger-dev`,
+      ),
+    ).toBe(true);
+    for (const arn of [
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-ledger`,
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-run-dev`,
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-worker-wrapper-dev`,
+      `arn:aws:lambda:${REGION}:999999999999:function:citadel-tool-ledger-dev`,
+      `arn:aws:lambda:us-east-1:${ACCOUNT}:function:citadel-tool-ledger-dev`,
+    ]) {
+      expect(url(arn)).toBe(false);
+    }
+  });
+
+  test("CIT-834: the boundary never lets an agent role reach the ledger or executions table", () => {
+    for (const action of [
+      "dynamodb:PutItem",
+      "dynamodb:GetItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:Query",
+      "dynamodb:Scan",
+      "dynamodb:DeleteItem",
+      "dynamodb:ConditionCheckItem",
+    ]) {
+      for (const table of [
+        "citadel-tool-execution-ledger-dev",
+        "citadel-executions-dev",
+        "citadel-agents-dev",
+      ]) {
+        expect(
+          boundaryPermits(
+            doc,
+            action,
+            `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${table}`,
+          ),
+        ).toBe(false);
+      }
+    }
+  });
+
+  test("CIT-834: the only table an agent role may put to is the non-production smoke marker table", () => {
+    const table = (name: string) =>
+      `arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${name}`;
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:PutItem",
+        table("citadel-smoke-idempotency-dev"),
+      ),
+    ).toBe(true);
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:GetItem",
+        table("citadel-smoke-idempotency-dev"),
+      ),
+    ).toBe(false);
+    expect(
+      boundaryPermits(
+        doc,
+        "dynamodb:PutItem",
+        table("citadel-smoke-other-dev"),
+      ),
+    ).toBe(false);
+  });
+
+  test("CIT-834: an integration role cannot call the ledger broker's URL", () => {
+    expect(
+      boundaryPermits(
+        docOf("integration"),
+        "lambda:InvokeFunctionUrl",
+        `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-ledger-dev`,
+      ),
+    ).toBe(false);
   });
 
   test("denies sts for every resource except the datastore role family", () => {
@@ -724,5 +841,35 @@ describe("pairsOutsideBoundary", () => {
         `ARN:AWS:DYNAMODB:${REGION}:${ACCOUNT}:TABLE/t1`,
       ),
     ).toBe(false);
+  });
+});
+
+describe("pairsOutsideBoundary with a conditional boundary statement (CIT-834)", () => {
+  const doc = docOf("agent");
+  const broker = `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-tool-ledger-dev`;
+
+  test("an inline InvokeFunction with the via-URL condition is inside the boundary", () => {
+    expect(
+      pairsOutsideBoundary(doc, [
+        {
+          Effect: "Allow",
+          Action: "lambda:InvokeFunction",
+          Resource: broker,
+          Condition: VIA_URL,
+        },
+      ]),
+    ).toEqual([]);
+  });
+
+  test("an inline InvokeFunction on the broker without the condition is listed as cut", () => {
+    expect(
+      pairsOutsideBoundary(doc, [
+        {
+          Effect: "Allow",
+          Action: "lambda:InvokeFunction",
+          Resource: broker,
+        },
+      ]),
+    ).toEqual([`lambda:InvokeFunction on ${broker}`]);
   });
 });

@@ -281,6 +281,23 @@ def _table() -> Any:
     return _get_dynamodb_resource().Table(table_name)
 
 
+def _remote() -> Any:
+    """The ledger broker client when this process is an agent child, else None.
+
+    The agent child holds no credential for the ledger table (CIT-834): the
+    worker sets ``CITADEL_LEDGER_BROKER_URL`` for the child only, and every
+    step below then goes to the broker instead of the table. A value that is
+    set is never ignored (an unusable value is a ledger error in the client), so
+    a child never falls back to the table credentials it does not have. The
+    worker, the broker and every other process leave it unset and use the table.
+    """
+    if not os.environ.get("CITADEL_LEDGER_BROKER_URL"):
+        return None
+    from . import tool_ledger_client
+
+    return tool_ledger_client
+
+
 def __reset_ledger_client_for_test() -> None:
     """Test-only: clear the cached boto3 resource."""
     global _ddb_resource, _s3_client
@@ -411,6 +428,9 @@ def _prepare_result(result: Any, *, pk: str, sk: str) -> tuple[Any, dict[str, An
 
 def get(pk: str, sk: str) -> dict[str, Any] | None:
     """Read the ledger row for a key, or ``None`` if absent."""
+    remote = _remote()
+    if remote is not None:
+        return remote.get(pk, sk)
     try:
         resp = _table().get_item(Key={PK_ATTR: pk, SK_ATTR: sk})
     except (ClientError, BotoCoreError) as exc:
@@ -624,7 +644,16 @@ def reserve(
     worker raises :class:`StaleWorkerFencedError`. When it is ``None`` (a
     supervisor task, or a pre-feature caller) the reserve is the unfenced
     conditional ``PutItem`` — exactly-once-within-attempt only.
+
+    In an agent child (``CITADEL_LEDGER_BROKER_URL`` set) the reserve is made by
+    the ledger broker, which builds the keys itself; it is always fenced.
     """
+    remote = _remote()
+    if remote is not None:
+        return remote.reserve(
+            pk, sk, tool_name=tool_name, dispatch_generation=dispatch_generation,
+            execution_id=execution_id, node_id=node_id,
+        )
     now = time.time() if now is None else now
     now_i = int(now)
     item = {
@@ -746,6 +775,10 @@ def finalize_success(pk: str, sk: str, *, result: Any, now: float | None = None)
     (CMK-encrypted, org-prefixed) and only a ``resultRef`` pointer is stored,
     so a redelivered caller can fetch the FULL body (faithful replay).
     """
+    remote = _remote()
+    if remote is not None:
+        remote.finalize_success(pk, sk, result=result)
+        return
     now = time.time() if now is None else now
     inline, result_ref = _prepare_result(result, pk=pk, sk=sk)
     attrs: dict[str, Any] = {"status": STATUS_COMPLETED, "resultTruncated": False}
@@ -767,6 +800,13 @@ def finalize_failure(
     now: float | None = None,
 ) -> None:
     """Record a terminal failure (in_flight -> failed)."""
+    remote = _remote()
+    if remote is not None:
+        remote.finalize_failure(
+            pk, sk, error_type=error_type, retryable=retryable,
+            outcome_indeterminate=outcome_indeterminate,
+        )
+        return
     now = time.time() if now is None else now
     _finalize(
         pk,
@@ -791,6 +831,10 @@ def release(pk: str, sk: str) -> None:
     matrix). Guarded by ``status = in_flight`` so a completed/failed record is
     never clobbered.
     """
+    remote = _remote()
+    if remote is not None:
+        remote.release(pk, sk)
+        return
     now = int(time.time())
     try:
         _table().update_item(

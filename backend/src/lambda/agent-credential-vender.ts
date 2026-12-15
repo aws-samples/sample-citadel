@@ -42,6 +42,22 @@
  * whole vend. No role is assumed and no credential is added to the child: the
  * child signs with the session it already has, and the broker authorises that
  * session by the agent's own record (backend/src/capabilities/agent-store.ts).
+ *
+ * CIT-834: the agent child reaches the tool-execution ledger through a ledger
+ * broker (arbiter/ledgerBroker/index.py), never the table. When
+ * LEDGER_BROKER_FUNCTION_NAME is set, every vend adds two statements on exactly
+ * that function to the role and the session policy: `lambda:InvokeFunctionUrl`,
+ * and `lambda:InvokeFunction` with the condition `lambda:InvokedViaFunctionUrl`
+ * true (AWS requires both for an AWS_IAM function URL, and the condition keeps
+ * a direct Invoke API call refused). They are in every vend, so a concurrent
+ * vend that rewrites the role's one inline policy cannot take them away, and
+ * the vend answers `ledgerBroker: true`. A
+ * request with `ledgerBroker: true` and no declared permissions (an agent with
+ * credentialMode none) gets a session of those two statements; for it an agent of
+ * the all-organisations seed scope is accepted as well, because the seeded
+ * system agents belong to no tenant. The session holds nothing for the ledger
+ * table. The seeded smoke agent, and only it, also gets `dynamodb:PutItem` on
+ * the non-production smoke marker table when SMOKE_MARKER_TABLE_NAME is set.
  */
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -63,8 +79,12 @@ import {
 import type { RoleTagInput } from "../utils/policy-manager";
 import {
   computeAgentPolicies,
+  computeToolLedgerPolicies,
   AgentPermissions,
+  type ToolLedgerGrants,
 } from "../utils/policy-helpers";
+import { SMOKE_FIXTURE_AGENT_ID } from "../utils/tool-ledger-broker";
+import { SEED_SCOPE_ORG_ID } from "../utils/seed-scope";
 import { computeModelResources } from "../utils/model-permission-resources";
 import { sessionPolicyRefusal } from "../utils/session-policy";
 
@@ -85,6 +105,12 @@ interface VendCredentialsEvent {
   agentId: string;
   org?: string;
   requiredPermissions?: AgentPermissions;
+  /**
+   * CIT-834: the worker asks for a session that can call the ledger broker even
+   * when the agent declares no permission. Only the worker's own role may
+   * invoke the vender; the flag grants nothing the configuration did not name.
+   */
+  ledgerBroker?: boolean;
 }
 
 interface VendCredentialsResult {
@@ -101,6 +127,8 @@ interface VendCredentialsResult {
    * capability name and the function URL. Absent when there are none.
    */
   capabilityBrokers?: CapabilityBrokerGrant[];
+  /** True when the session can call the tool-execution ledger broker (CIT-834). */
+  ledgerBroker?: boolean;
 }
 
 export interface CapabilityBrokerGrant {
@@ -279,9 +307,13 @@ async function assertSameOrgOrThrow(
   agentId: string,
   requestOrg: string,
   permissions: AgentPermissions,
+  allowSeedScope = false,
 ): Promise<Map<string, Record<string, unknown>>> {
   const agentOrgId = await getAgentOrgId(agentId);
-  if (!agentOrgId || agentOrgId !== requestOrg) {
+  // CIT-834: a seeded system agent has no tenant. Only a vend that declares
+  // nothing (the ledger-only session) may accept its sentinel as the org.
+  const seedAgent = allowSeedScope && agentOrgId === SEED_SCOPE_ORG_ID;
+  if (!agentOrgId || (agentOrgId !== requestOrg && !seedAgent)) {
     throw new OrgScopeError(
       `Agent ${agentId} org (${agentOrgId ?? "unresolved"}) does not match request org ${requestOrg}`,
     );
@@ -410,19 +442,20 @@ export async function handler(
     };
   }
 
-  if (!requiredPermissions) {
-    return { credentials: null };
-  }
+  const ledgerFunction = process.env.LEDGER_BROKER_FUNCTION_NAME;
+  const permissions: AgentPermissions = requiredPermissions ?? {};
 
   // Quick check: any permissions declared at all?
   const hasPermissions =
-    (requiredPermissions.models && requiredPermissions.models.length > 0) ||
-    (requiredPermissions.dataStores &&
-      requiredPermissions.dataStores.length > 0) ||
-    (requiredPermissions.integrations &&
-      requiredPermissions.integrations.length > 0);
+    (permissions.models && permissions.models.length > 0) ||
+    (permissions.dataStores && permissions.dataStores.length > 0) ||
+    (permissions.integrations && permissions.integrations.length > 0);
 
-  if (!hasPermissions) {
+  // CIT-834: nothing declared, but the worker asks for the ledger session.
+  const ledgerOnly =
+    !hasPermissions && event.ledgerBroker === true && Boolean(ledgerFunction);
+
+  if (!hasPermissions && !ledgerOnly) {
     return { credentials: null };
   }
 
@@ -430,7 +463,8 @@ export async function handler(
     const integrationRows = await assertSameOrgOrThrow(
       agentId,
       org,
-      requiredPermissions,
+      permissions,
+      ledgerOnly,
     );
 
     const { accountId, region } = await policyManager.getAccountContext();
@@ -443,7 +477,7 @@ export async function handler(
       modelResources: _ignoredModelResources,
       capabilityBrokerArns: _ignoredBrokerArns,
       ...declared
-    } = requiredPermissions;
+    } = permissions;
     const policiesPermissions: AgentPermissions = { ...declared };
     const brokers = await resolveBrokers(integrationRows, accountId, region);
     if (brokers.arns.length > 0) {
@@ -457,14 +491,30 @@ export async function handler(
       );
     }
 
-    const policies = computeAgentPolicies(
+    const declaredPolicies = computeAgentPolicies(
       agentId,
       policiesPermissions,
       accountId,
       region,
     );
 
-    if (policies.length === 0) {
+    // CIT-834: the ledger grants come from this function's configuration. The
+    // broker statement is in every vend so the role's one inline policy never
+    // loses it to a concurrent vend; the smoke table is the fixture agent's.
+    const ledgerGrants: ToolLedgerGrants = {};
+    if (ledgerFunction) {
+      ledgerGrants.ledgerBrokerArn = `arn:aws:lambda:${region}:${accountId}:function:${ledgerFunction}`;
+    }
+    const smokeTable = process.env.SMOKE_MARKER_TABLE_NAME;
+    if (smokeTable && agentId === SMOKE_FIXTURE_AGENT_ID) {
+      ledgerGrants.smokeMarkerTableArn = `arn:aws:dynamodb:${region}:${accountId}:table/${smokeTable}`;
+    }
+    const policies = [
+      ...declaredPolicies,
+      ...computeToolLedgerPolicies(ledgerGrants, accountId, region),
+    ];
+
+    if (declaredPolicies.length === 0 && !ledgerOnly) {
       const reason =
         "Vend refused: the declared permissions grant nothing. Integrations " +
         "other than capability brokers have no scoped credential role an " +
@@ -537,6 +587,7 @@ export async function handler(
       ...(brokers.grants.length > 0
         ? { capabilityBrokers: brokers.grants }
         : {}),
+      ...(ledgerGrants.ledgerBrokerArn ? { ledgerBroker: true } : {}),
     };
   } catch (error: unknown) {
     if (error instanceof BrokerVendRefusal) {

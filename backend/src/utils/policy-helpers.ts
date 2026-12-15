@@ -7,6 +7,10 @@
 
 import { PolicyStatement } from "../adapters/base";
 import { PolicyManager } from "./policy-manager";
+import {
+  SMOKE_MARKER_TABLE_PREFIX,
+  TOOL_LEDGER_BROKER_PREFIX,
+} from "./tool-ledger-broker";
 
 const AGENTCORE_TYPES = ["AWS_LAMBDA", "AWS_SMITHY", "MCP_SERVER"];
 
@@ -91,6 +95,79 @@ export interface AgentPermissions {
   capabilityBrokerArns?: string[];
 }
 
+/**
+ * Grants a session needs for the tool-execution ledger (CIT-834). Set by the
+ * credential vender from its own configuration, never from the request.
+ */
+export interface ToolLedgerGrants {
+  /** Function ARN of the ledger broker; the session may call its URL. */
+  ledgerBrokerArn?: string;
+  /** Table ARN of the non-production smoke marker table (fixture agent only). */
+  smokeMarkerTableArn?: string;
+}
+
+/** `lambda:InvokeFunction` on the ledger broker holds only through its URL. */
+export const TOOL_LEDGER_VIA_URL_CONDITION: Record<
+  string,
+  Record<string, string>
+> = { Bool: { "lambda:InvokedViaFunctionUrl": "true" } };
+
+const LEDGER_BROKER_ARN_RE = new RegExp(
+  `^arn:aws:lambda:([a-z0-9-]+):(\\d{12}):function:${TOOL_LEDGER_BROKER_PREFIX}[a-z0-9][a-z0-9-]*$`,
+);
+const SMOKE_TABLE_ARN_RE = new RegExp(
+  `^arn:aws:dynamodb:([a-z0-9-]+):(\\d{12}):table/${SMOKE_MARKER_TABLE_PREFIX}[a-z0-9][a-z0-9-]*$`,
+);
+
+/**
+ * The statements of {@link ToolLedgerGrants}: on exactly the ledger broker one
+ * `lambda:InvokeFunctionUrl` and one `lambda:InvokeFunction` that holds only
+ * when the call comes through the function URL
+ * (`lambda:InvokedViaFunctionUrl` is true), and for the smoke fixture agent one
+ * `dynamodb:PutItem` on exactly the smoke table. AWS requires both Lambda
+ * actions in the caller's identity policy for an AWS_IAM function URL
+ * (https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html); the condition
+ * keeps a direct Invoke API call refused. An ARN that is not the broker or the
+ * table of this account and region is refused, never skipped.
+ */
+export function computeToolLedgerPolicies(
+  grants: ToolLedgerGrants,
+  accountId: string,
+  region: string,
+): PolicyStatement[] {
+  const policies: PolicyStatement[] = [];
+  if (grants.ledgerBrokerArn !== undefined) {
+    const m = LEDGER_BROKER_ARN_RE.exec(grants.ledgerBrokerArn);
+    if (!m || m[1] !== region || m[2] !== accountId) {
+      throw new Error(
+        `Refusing an ARN that is not the ledger broker of this account and region: ${JSON.stringify(grants.ledgerBrokerArn)}`,
+      );
+    }
+    policies.push({
+      actions: ["lambda:InvokeFunctionUrl"],
+      resources: [grants.ledgerBrokerArn],
+    });
+    policies.push({
+      actions: ["lambda:InvokeFunction"],
+      resources: [grants.ledgerBrokerArn],
+      condition: TOOL_LEDGER_VIA_URL_CONDITION,
+    });
+  }
+  if (grants.smokeMarkerTableArn !== undefined) {
+    const m = SMOKE_TABLE_ARN_RE.exec(grants.smokeMarkerTableArn);
+    if (!m || m[1] !== region || m[2] !== accountId) {
+      throw new Error(
+        `Refusing an ARN that is not the smoke marker table of this account and region: ${JSON.stringify(grants.smokeMarkerTableArn)}`,
+      );
+    }
+    policies.push({
+      actions: ["dynamodb:PutItem"],
+      resources: [grants.smokeMarkerTableArn],
+    });
+  }
+  return policies;
+}
+
 const CAPABILITY_BROKER_ARN_RE =
   /^arn:aws:lambda:([a-z0-9-]+):(\d{12}):function:citadel-cap-[a-z0-9][a-z0-9-]*$/;
 
@@ -160,7 +237,8 @@ export function computeAgentPolicies(
   if (permissions.capabilityBrokerArns?.length) {
     const arns: string[] = [];
     for (const arn of permissions.capabilityBrokerArns) {
-      const m = typeof arn === "string" ? CAPABILITY_BROKER_ARN_RE.exec(arn) : null;
+      const m =
+        typeof arn === "string" ? CAPABILITY_BROKER_ARN_RE.exec(arn) : null;
       if (!m || m[1] !== region || m[2] !== accountId) {
         throw new Error(
           `Refusing an ARN that is not a capability broker of this account and region: ${JSON.stringify(arn)}`,

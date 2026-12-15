@@ -19,6 +19,12 @@ export type ConnectorCategory = "datastore" | "integration";
 export interface PolicyStatement {
   actions: string[];
   resources: string[];
+  /**
+   * Optional IAM condition block, emitted as `Condition` by
+   * `PolicyManager.buildPolicyDocument`. Absent for every statement that does
+   * not need one.
+   */
+  condition?: Record<string, Record<string, string>>;
 }
 
 export interface RequiredPolicies {

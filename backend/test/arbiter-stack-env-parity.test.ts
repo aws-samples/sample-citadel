@@ -138,6 +138,12 @@ const AMBIENT_OR_SUBPROCESS = new Set<string>([
   "CITADEL_DISPATCH_GENERATION",
   "CITADEL_EVAL_RUN_ID",
   "CITADEL_EXECUTION_ID",
+  // Tool-execution ledger broker (CIT-834): the child's ledger transport switch.
+  // build_subprocess_env sets it for the child only, after the vender confirmed
+  // the session can call the broker. It must NEVER be a function env var: set on
+  // the worker it would send the worker's own ledger steps through the broker.
+  // The worker's configuration is the different name LEDGER_BROKER_URL.
+  "CITADEL_LEDGER_BROKER_URL",
   "CITADEL_NODE_ID",
   "CITADEL_ORG_ID",
   "CITADEL_WORKFLOW_ID",
@@ -381,6 +387,23 @@ const TARGETS: Target[] = [
     logicalIdPrefix: "LedgerExportFunction",
     sources: ["ledgerExport/index.py"],
     optional: new Set<string>([]),
+  },
+  {
+    // CIT-834: asset is arbiter/ledgerBroker (handler index.handler). It runs the
+    // ledger module's table paths (never the child's broker transport), and the
+    // result-offload reads, so both files are scanned.
+    name: "ToolLedgerBroker",
+    logicalIdPrefix: "ToolLedgerBroker",
+    sources: ["ledgerBroker/index.py", "governance/tool_execution_ledger.py"],
+    optional: new Set<string>([
+      // The tunables fall back to defaults; the switch must stay UNSET here
+      // (a test below pins that no classified agent-process variable is set).
+      "TOOL_LEDGER_TTL_SECONDS",
+      "TOOL_RESULT_MAX_INLINE_BYTES",
+      "TOOL_LEDGER_LEASE_SECONDS",
+      "TOOL_LEDGER_POLL_TIMEOUT_SECONDS",
+      "TOOL_LEDGER_POLL_INTERVAL_SECONDS",
+    ]),
   },
   {
     // CIT-563: asset is arbiter/supervisorWatchdog (handler index.handler).
