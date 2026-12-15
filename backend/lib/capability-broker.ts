@@ -20,7 +20,8 @@
  *     the record of an agent that calls with its own session, by one key that
  *     it takes from the signed principal. IAM cannot name that key at deploy
  *     time, so the one-key read is code (src/capabilities/agent-store.ts);
- *     RR-18 records the reach;
+ *     a `dynamodb:Attributes` condition limits it to `orgId` and `config`
+ *     (CIT-830); RR-18 records the reach;
  *   - dynamodb:UpdateItem on the counters table;
  *   - dynamodb:PutItem on the governance ledger table (the ledger is
  *     append-only, so no other write action).
@@ -37,6 +38,8 @@ import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as logs from "aws-cdk-lib/aws-logs";
 import { Construct } from "constructs";
 import {
+  AGENT_RECORD_KEY_ATTRIBUTE,
+  AGENT_RECORD_READ_ATTRIBUTES,
   CAPABILITY_FUNCTION_PREFIX,
   COUNTER_KEY_ATTRIBUTE,
   COUNTER_TTL_ATTRIBUTE,
@@ -150,6 +153,19 @@ export class CapabilityBroker extends Construct {
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:GetItem"],
         resources: [tableArn(agentConfigTableName)],
+        // CIT-830: only the attributes the broker projects, plus the key it
+        // names itself. ForAllValues is true for a request that names no
+        // attributes, so the Null test makes a ProjectionExpression mandatory.
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:Attributes": [
+              AGENT_RECORD_KEY_ATTRIBUTE,
+              ...AGENT_RECORD_READ_ATTRIBUTES,
+            ],
+          },
+          Null: { "dynamodb:Attributes": "false" },
+          StringEqualsIfExists: { "dynamodb:Select": "SPECIFIC_ATTRIBUTES" },
+        },
       }),
     );
     this.function.addToRolePolicy(

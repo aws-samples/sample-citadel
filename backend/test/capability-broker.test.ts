@@ -22,6 +22,8 @@ import {
 } from "../lib/nag-suppressions-compat";
 import { EnableLambdaTracing } from "../lib/tracing-aspect";
 import {
+  AGENT_RECORD_KEY_ATTRIBUTE,
+  AGENT_RECORD_READ_ATTRIBUTES,
   COUNTER_KEY_ATTRIBUTE,
   COUNTER_TTL_ATTRIBUTE,
   INTEGRATION_ID_INDEX,
@@ -199,6 +201,30 @@ describe("the broker role holds the narrowest grants that work", () => {
     );
     expect(onAgents).toHaveLength(1);
     expect(onAgents[0].Action).toBe("dynamodb:GetItem");
+  });
+
+  test("the agent record read is limited to the attributes the broker projects (CIT-830)", () => {
+    const [stmt] = statements(template).filter((s) =>
+      JSON.stringify(s.Resource).includes(`table/citadel-agents-${ENV}`),
+    ) as { Condition?: Record<string, Record<string, unknown>> }[];
+    const condition = stmt.Condition ?? {};
+    // The two attributes the broker reads, plus the key the caller itself names.
+    expect(AGENT_RECORD_READ_ATTRIBUTES).toEqual(["orgId", "config"]);
+    expect(
+      [
+        ...(condition["ForAllValues:StringEquals"]?.[
+          "dynamodb:Attributes"
+        ] as string[]),
+      ].sort(),
+    ).toEqual(
+      [AGENT_RECORD_KEY_ATTRIBUTE, ...AGENT_RECORD_READ_ATTRIBUTES].sort(),
+    );
+    // ForAllValues is true for a request that names no attributes, so a
+    // projection must be mandatory.
+    expect(condition.Null).toEqual({ "dynamodb:Attributes": "false" });
+    expect(condition.StringEqualsIfExists).toEqual({
+      "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+    });
   });
 
   test("the integrations table itself is not readable, only its index", () => {
