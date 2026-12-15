@@ -119,17 +119,34 @@ export const testIntegrationMutation = `
   }
 `;
 
+/**
+ * AppSync rejects a failed call with a plain object that carries an `errors`
+ * list, not with an Error, so a rethrow of it leaves the caller with no
+ * `.message`. Every call below turns the rejection into an Error that carries
+ * the API's first message. Neither the request nor the raw rejection is
+ * logged: a request can carry credentials and a rejection can echo it.
+ */
+function apiError(error: unknown, fallback: string): Error {
+  if (error instanceof Error && error.message) return error;
+  const rejection = error as { errors?: Array<{ message?: string }>; message?: string } | null | undefined;
+  return new Error(rejection?.errors?.[0]?.message || rejection?.message || fallback);
+}
+
 export const integrationServiceBackend = {
   async listIntegrations(orgId: string = 'default', status?: string): Promise<Integration[]> {
     const variables: Record<string, string> = { orgId };
     if (status) {
       variables.status = status;
     }
-    const response: any = await client.graphql({
-      query: listIntegrationsQuery,
-      variables
-    });
-    return response.data.listIntegrations || [];
+    try {
+      const response: any = await client.graphql({
+        query: listIntegrationsQuery,
+        variables
+      });
+      return response.data.listIntegrations || [];
+    } catch (error) {
+      throw apiError(error, 'Failed to load integrations');
+    }
   },
 
   async createIntegration(input: any): Promise<Integration> {
@@ -146,43 +163,59 @@ export const integrationServiceBackend = {
         variables: { input: processedInput }
       });
       return response.data.createIntegration;
-    } catch (error: any) {
+    } catch (error) {
       // The input carries credentials, so neither it nor the raw error (which
       // can echo the request) is written to the console.
-      throw new Error(error.errors?.[0]?.message || error.message || 'Failed to create integration');
+      throw apiError(error, 'Failed to create integration');
     }
   },
 
   async updateIntegration(input: any): Promise<Integration> {
-    const response: any = await client.graphql({
-      query: updateIntegrationMutation,
-      variables: { input }
-    });
-    return response.data.updateIntegration;
+    try {
+      const response: any = await client.graphql({
+        query: updateIntegrationMutation,
+        variables: { input }
+      });
+      return response.data.updateIntegration;
+    } catch (error) {
+      throw apiError(error, 'Failed to update integration');
+    }
   },
 
   async connectIntegration(integrationId: string): Promise<Integration> {
-    const response: any = await client.graphql({
-      query: connectIntegrationMutation,
-      variables: { integrationId }
-    });
-    return response.data.connectIntegration;
+    try {
+      const response: any = await client.graphql({
+        query: connectIntegrationMutation,
+        variables: { integrationId }
+      });
+      return response.data.connectIntegration;
+    } catch (error) {
+      throw apiError(error, 'Failed to connect integration');
+    }
   },
 
   async disconnectIntegration(integrationId: string): Promise<Integration> {
-    const response: any = await client.graphql({
-      query: disconnectIntegrationMutation,
-      variables: { integrationId }
-    });
-    return response.data.disconnectIntegration;
+    try {
+      const response: any = await client.graphql({
+        query: disconnectIntegrationMutation,
+        variables: { integrationId }
+      });
+      return response.data.disconnectIntegration;
+    } catch (error) {
+      throw apiError(error, 'Failed to disconnect integration');
+    }
   },
 
   async deleteIntegration(integrationId: string): Promise<{ success: boolean; message: string }> {
-    const response: any = await client.graphql({
-      query: deleteIntegrationMutation,
-      variables: { integrationId }
-    });
-    return response.data.deleteIntegration;
+    try {
+      const response: any = await client.graphql({
+        query: deleteIntegrationMutation,
+        variables: { integrationId }
+      });
+      return response.data.deleteIntegration;
+    } catch (error) {
+      throw apiError(error, 'Failed to delete integration');
+    }
   },
 
   async testIntegration(integrationId: string): Promise<{ success: boolean; message: string; details?: any }> {
@@ -194,10 +227,8 @@ export const integrationServiceBackend = {
       });
       console.log('testIntegration response:', response);
       return response.data.testIntegration;
-    } catch (error: any) {
-      console.error('testIntegration error:', error);
-      console.error('Error details:', JSON.stringify(error, null, 2));
-      throw error;
+    } catch (error) {
+      throw apiError(error, 'Connection test failed');
     }
   }
 };

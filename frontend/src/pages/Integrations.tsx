@@ -244,9 +244,13 @@ export function Integrations() {
       
       setIntegrations(uiIntegrations);
     } catch (error) {
+      // Say why the list is empty; an empty page alone reads as "no integrations".
       console.error('Error loading integrations:', error);
-      // On failure, show empty state instead of mocks
       setIntegrations([]);
+      setMessage({
+        type: 'error',
+        text: `Could not load integrations: ${(error as Error)?.message || 'unknown error'}`,
+      });
     } finally {
       setLoading(false);
     }
@@ -294,7 +298,9 @@ export function Integrations() {
       setConfigDialogOpen(false);
       await loadIntegrations();
     } catch (error: any) {
-      setMessage({ type: 'error', text: error.message || 'Configuration failed' });
+      // Thrown to the form, which shows it as an alert inside the open dialog:
+      // the page banner sits behind the dialog's overlay (CIT-828, CIT-829).
+      throw new Error(error?.message || 'Configuration failed');
     } finally {
       setActionLoading(null);
     }
