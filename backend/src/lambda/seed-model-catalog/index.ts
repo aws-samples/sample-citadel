@@ -27,7 +27,16 @@ const docClient = DynamoDBDocumentClient.from(dynamoClient);
 const MODEL_CATALOG_TABLE = process.env.MODEL_CATALOG_TABLE!;
 const MODEL_CONFIG_TABLE = process.env.MODEL_CONFIG_TABLE!;
 
-/** Baseline catalog entry — the default invokable model. Operators may edit later. */
+/**
+ * Baseline catalog entry — the default invokable model. Operators may edit later.
+ *
+ * Pricing, per 1k tokens: the placeholder (CIT-709), 3 and 15 USD per million,
+ * with no dated source, so pricingSource is "placeholder" and the cost API
+ * reports it. The daily catalog sync replaces it with the AWS Price List API's
+ * price when the API prices the model uniquely (CIT-816); the seed never reads
+ * prices itself. The put is conditional, so a row an operator already priced is
+ * never overwritten.
+ */
 export const SEED_MODEL_CATALOG_ITEM = {
   modelKey: "anthropic-claude-sonnet-5",
   provider: "anthropic",
@@ -42,12 +51,10 @@ export const SEED_MODEL_CATALOG_ITEM = {
     us: "us.anthropic.claude-sonnet-5",
     global: "global.anthropic.claude-sonnet-5",
   },
-  // Baseline list pricing — additive, same shape as the sync overlay.
-  // Illustrative placeholder; operators may correct via the catalog row.
-  inputPer1kTokens: 3,
-  outputPer1kTokens: 15,
+  inputPer1kTokens: 0.003,
+  outputPer1kTokens: 0.015,
   currency: "USD",
-  pricingSource: "seed",
+  pricingSource: "placeholder",
   pricingUpdatedAt: new Date().toISOString(),
 };
 

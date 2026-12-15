@@ -373,7 +373,7 @@ class TestPark:
     def test_permitted_sibling_is_sent_while_the_escalated_call_waits(self, world):
         orch = _dispatch_round(world, _tool_use(ESC_AGENT), _tool_use(OK_AGENT))
         sent = world.sent()
-        assert [url for url, _ in sent] == [f"https://sqs.test/{OK_AGENT}"]
+        assert [body["node"] for _, body in sent] == [OK_AGENT]
         tracking = world.tracking_row(world.row(orch["orchestrationId"])["request_id"])
         assert tracking[ESC_AGENT] is False and tracking[OK_AGENT] is False
 
@@ -440,8 +440,8 @@ class TestApprove:
         index.handler(_decision_event(oid, _token(world, oid)), {})
 
         (sent,) = world.sent()
-        url, body = sent
-        assert url == f"https://sqs.test/{ESC_AGENT}"
+        _url, body = sent
+        assert body["node"] == ESC_AGENT
         assert body["orchestration_id"] == oid
         assert body["agent_use_id"] == f"tu-{ESC_AGENT}-1"
         assert body["node"] == ESC_AGENT
@@ -582,9 +582,9 @@ class TestApprove:
         orch = _dispatch_round(world, _tool_use(ESC_AGENT), _tool_use(ESC_AGENT_2))
         oid = orch["orchestrationId"]
         index.handler(_decision_event(oid, _token(world, oid)), {})
-        assert sorted(url for url, _ in world.sent()) == [
-            f"https://sqs.test/{ESC_AGENT}",
-            f"https://sqs.test/{ESC_AGENT_2}",
+        assert sorted(body["node"] for _, body in world.sent()) == [
+            ESC_AGENT,
+            ESC_AGENT_2,
         ]
         for agent in (ESC_AGENT, ESC_AGENT_2):
             fid = ar.escalation_decision_finding_id(oid, f"tu-{agent}-1", "approved")

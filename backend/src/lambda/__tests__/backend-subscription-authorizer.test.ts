@@ -30,8 +30,11 @@ jest.mock("../../utils/appsync", () => ({
 const mockAssertRowOrg = jest.fn();
 const mockIsAdmin = jest.fn();
 jest.mock("../../utils/auth-event", () => ({
-  assertRowOrg: (...args: unknown[]) => mockAssertRowOrg(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdmin(...args),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
+  assertRowOrg: (...args: unknown[]) => mockAssertRowOrg(...args),
 }));
 
 const mockCheckLiveAuthority = jest.fn();
@@ -87,6 +90,21 @@ describe("onWorkflowProgress", () => {
     await expect(
       handler(makeEvent("onWorkflowProgress", { executionId: "exec-1" })),
     ).resolves.toBeNull();
+  });
+
+  it("a subscription connect is a read of the row (CIT-657 PR 4)", async () => {
+    mockSend.mockResolvedValue({
+      Item: { executionId: "exec-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+
+    await handler(makeEvent("onWorkflowProgress", { executionId: "exec-1" }));
+
+    expect(mockAssertRowOrg).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: "org-mine" }),
+      expect.anything(),
+      "read",
+    );
   });
 
   it("foreign/non-member — refused when assertRowOrg denies", async () => {
@@ -173,6 +191,21 @@ describe("onAppStatusChange", () => {
     await expect(
       handler(makeEvent("onAppStatusChange", { appId: "app-1" })),
     ).resolves.toBeNull();
+  });
+
+  it("a subscription connect is a read of the row (CIT-657 PR 4)", async () => {
+    mockSend.mockResolvedValue({
+      Item: { appId: "app-1", orgId: "org-mine" },
+    });
+    mockAssertRowOrg.mockResolvedValue(undefined);
+
+    await handler(makeEvent("onAppStatusChange", { appId: "app-1" }));
+
+    expect(mockAssertRowOrg).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: "org-mine" }),
+      expect.anything(),
+      "read",
+    );
   });
 
   it("foreign/non-member — refused when assertRowOrg denies", async () => {

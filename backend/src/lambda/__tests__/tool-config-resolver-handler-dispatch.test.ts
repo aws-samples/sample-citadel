@@ -376,7 +376,6 @@ describe("tool-config-resolver handler switch dispatch (task 7.5)", () => {
             integrationBindings: [
               { integrationId: "int1", integrationType: "SLACK" },
             ],
-            dataStoreBindings: [{ dataStoreId: "ds1", dataStoreType: "S3" }],
           },
         }),
       );

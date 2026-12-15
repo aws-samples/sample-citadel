@@ -350,6 +350,14 @@ describe("pre-token-generation", () => {
       expect(deriveOrgClaim(null)).toBeUndefined();
     });
 
+    test("returns undefined for the all-organisations sentinel (CIT-744)", () => {
+      // No user holds the sentinel as an organisation claim, whatever a
+      // membership row says: the sentinel is the seeder's release scope.
+      expect(
+        deriveOrgClaim({ sub: "u", orgName: "All Organizations" }),
+      ).toBeUndefined();
+    });
+
     test("returns undefined for an empty or non-string orgName", () => {
       expect(deriveOrgClaim({ sub: "u", orgName: "" })).toBeUndefined();
       expect(deriveOrgClaim({ sub: "u", orgName: 42 })).toBeUndefined();

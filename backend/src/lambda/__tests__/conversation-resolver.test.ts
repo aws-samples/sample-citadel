@@ -409,6 +409,7 @@ describe("conversation-resolver", () => {
         "victim-proj",
         "user-123",
         expect.anything(),
+        "write",
       );
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
       expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);

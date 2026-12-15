@@ -42,6 +42,9 @@ import {
 import { appApiService } from '../services/appApiService';
 import type { AppApiKey } from '../services/appApiService';
 import serverService from '../services/server';
+import { useOtherOrgReadOnly } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice, ReadOnlyNote } from '../components/ReadOnlyNote';
+import { readOnlyControlProps } from '../utils/otherOrgReadOnly';
 import { EndpointUrlDisplay } from './components/EndpointUrlDisplay';
 import { PlaintextKeyReveal } from './components/PlaintextKeyReveal';
 import { useMetricsAutoRefresh } from '../hooks/useMetricsAutoRefresh';
@@ -133,6 +136,10 @@ export function AppApiDashboard({ appId, onBack, onNavigate: _onNavigate }: AppA
   const [appName, setAppName] = useState('');
   const [appStatus, setAppStatus] = useState('');
   const [endpointUrl, setEndpointUrl] = useState('');
+  const [appOrgId, setAppOrgId] = useState<string | undefined>();
+  // A platform admin may not change another organisation's API keys (CIT-657).
+  const readOnlyReason = useOtherOrgReadOnly().reasonFor(appOrgId);
+  const lock = readOnlyControlProps(readOnlyReason, 'keys-read-only');
   const [appLoading, setAppLoading] = useState(true);
   const [appError, setAppError] = useState<string | null>(null);
 
@@ -180,6 +187,7 @@ export function AppApiDashboard({ appId, onBack, onNavigate: _onNavigate }: AppA
       setAppName(data.name);
       setAppStatus(data.status);
       setEndpointUrl(data.endpointUrl || '');
+      setAppOrgId(data.orgId);
     } catch (err: any) {
       setAppError(err.message || 'Failed to load app data');
     } finally {
@@ -465,10 +473,14 @@ export function AppApiDashboard({ appId, onBack, onNavigate: _onNavigate }: AppA
               size="sm"
               onClick={() => setCreateDialog({ kind: 'entry' })}
               className="bg-primary hover:bg-primary text-foreground"
+              {...lock}
             >
               <Plus className="size-4 mr-1" /> Create API Key
             </Button>
           </div>
+
+          {readOnlyReason && <ReadOnlyNote id="keys-read-only" reason={readOnlyReason} />}
+          <NoMembershipNotice />
 
           {/* Keys error */}
           {keysError && (
@@ -554,6 +566,7 @@ export function AppApiDashboard({ appId, onBack, onNavigate: _onNavigate }: AppA
                             <Button
                               variant="ghost"
                               size="sm"
+                              {...lock}
                               onClick={() => handleRotateKey(key.keyId, key.name)}
                               className="text-muted-foreground hover:text-foreground h-7 px-2"
                               title="Rotate key"
@@ -563,6 +576,7 @@ export function AppApiDashboard({ appId, onBack, onNavigate: _onNavigate }: AppA
                             <Button
                               variant="ghost"
                               size="sm"
+                              {...lock}
                               onClick={() => handleRevokeKey(key.keyId)}
                               className="text-muted-foreground hover:text-destructive h-7 px-2"
                               title="Revoke key"

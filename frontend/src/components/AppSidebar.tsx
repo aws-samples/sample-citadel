@@ -1,40 +1,25 @@
-import { useState, useEffect } from 'react';
-import { useLocation } from 'react-router-dom';
-import {
-  LayoutDashboard,
-  Inbox,
-  Building2,
-  Wand2,
-  Plug,
-  Wrench,
-  Database,
-  Users,
-  Bot,
-  AppWindow,
-  ChevronDown,
-  Shield,
-  SlidersHorizontal,
-  Waypoints,
-  KeyRound,
-  ClipboardCheck,
-} from 'lucide-react';
+import { useState, useEffect, type MouseEvent } from 'react';
+import { useHref, useLocation } from 'react-router-dom';
+import { Building2, ChevronDown } from 'lucide-react';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { Badge } from './ui/badge';
 import { approvalsService } from '../services/approvalsService';
+import { navIdToPath } from '../routes';
+import { getVisibleNavigation, navigationGroups, type NavigationGroup, type NavigationItem } from '../navigation';
+import { cn } from './ui/utils';
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  SidebarMenuSub,
-  SidebarMenuSubButton,
-  SidebarMenuSubItem,
+  useSidebar,
 } from './ui/sidebar';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from './ui/collapsible';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -43,40 +28,133 @@ import {
   DropdownMenuTrigger,
 } from './ui/dropdown-menu';
 
+export type { NavigationItem, NavigationGroup } from '../navigation';
+
 export interface AppSidebarProps {
   activeItem?: string;
   onNavigate?: (item: string) => void;
 }
 
-export interface NavigationItem {
-  id: string;
-  label: string;
-  icon: React.ComponentType<any>;
-  adminOnly?: boolean;
-  /** Hidden from an org-admin (CIT-567): platform configuration, not organisation settings. */
-  platformOnly?: boolean;
+/** A plain left click stays in the app; a modified or middle click is left to the browser. */
+function isPlainLeftClick(e: MouseEvent<HTMLAnchorElement>): boolean {
+  return !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 }
 
-export const navigationItems: NavigationItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'intake-requests', label: 'Intake Requests', icon: Inbox },
-  { id: 'agentic-studio', label: 'Agentic Studio', icon: Wand2 },
-  { id: 'agent-apps', label: 'Agent Apps', icon: AppWindow },
-  { id: 'agent-catalog', label: 'Agent Catalog', icon: Bot },
-  { id: 'tools', label: 'Agent Tools', icon: Wrench },
-  { id: 'model-config', label: 'Model Config', icon: SlidersHorizontal, platformOnly: true },
-  { id: 'observability', label: 'Observability', icon: Waypoints },
-  { id: 'governance', label: 'Governance', icon: Shield },
-  { id: 'integrations', label: 'Integrations', icon: Plug },
-  { id: 'data-stores', label: 'Data Stores', icon: Database },
-  { id: 'team', label: 'Team', icon: Users },
-  { id: 'approvals', label: 'Approvals', icon: ClipboardCheck, adminOnly: true },
-];
+function NavLinkItem({
+  item,
+  active,
+  onNavigate,
+  pendingCount = 0,
+}: {
+  item: NavigationItem;
+  active: boolean;
+  onNavigate?: (item: string) => void;
+  pendingCount?: number;
+}) {
+  const href = useHref(navIdToPath(item.id));
+  const Icon = item.icon;
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton asChild isActive={active} tooltip={item.label}>
+        <a
+          href={href}
+          aria-current={active ? 'page' : undefined}
+          onClick={(e) => {
+            if (!isPlainLeftClick(e)) return;
+            e.preventDefault();
+            onNavigate?.(item.id);
+          }}
+        >
+          <Icon />
+          <span>{item.label}</span>
+          {item.id === 'approvals' && pendingCount > 0 && (
+            <>
+              <Badge variant="destructive" aria-hidden="true" className="ml-auto text-[10px] px-1.5 py-0">
+                {pendingCount}
+              </Badge>
+              <span className="sr-only">{`, ${pendingCount} pending ${pendingCount === 1 ? 'approval' : 'approvals'}`}</span>
+            </>
+          )}
+        </a>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  );
+}
+
+function NavGroup({
+  group,
+  activeItem,
+  collapsed,
+  rail,
+  onToggle,
+  onNavigate,
+  pendingCount,
+}: {
+  group: NavigationGroup;
+  activeItem: string;
+  collapsed: boolean;
+  /** The sidebar is an icon rail: the group label is hidden, so the items always show. */
+  rail: boolean;
+  onToggle: (groupId: string, collapse: boolean) => void;
+  onNavigate?: (item: string) => void;
+  pendingCount: number;
+}) {
+  const labelId = `nav-group-${group.id}`;
+  const open = rail || !collapsed;
+  return (
+    <SidebarGroup role="group" aria-labelledby={labelId}>
+      <Collapsible open={open} onOpenChange={(next) => onToggle(group.id, !next)}>
+        {rail ? (
+          <SidebarGroupLabel id={labelId}>{group.label}</SidebarGroupLabel>
+        ) : (
+          <SidebarGroupLabel asChild>
+            <CollapsibleTrigger
+              id={labelId}
+              className="w-full cursor-pointer justify-between hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+            >
+              <span>{group.label}</span>
+              <ChevronDown
+                className={cn('size-4 transition-transform motion-reduce:transition-none', !open && '-rotate-90')}
+              />
+            </CollapsibleTrigger>
+          </SidebarGroupLabel>
+        )}
+        <CollapsibleContent>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {group.items.map((item) => (
+                <NavLinkItem
+                  key={item.id}
+                  item={item}
+                  active={activeItem === item.id}
+                  onNavigate={onNavigate}
+                  pendingCount={pendingCount}
+                />
+              ))}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </CollapsibleContent>
+      </Collapsible>
+    </SidebarGroup>
+  );
+}
 
 export function AppSidebar({ activeItem = 'dashboard', onNavigate }: AppSidebarProps) {
   const { selectedOrganization, setSelectedOrganization, organizations, loading, isAdmin, isOrgAdmin } = useOrganization();
   const location = useLocation();
+  const { state, isMobile } = useSidebar();
+  const rail = state === 'collapsed' && !isMobile;
   const [pendingCount, setPendingCount] = useState(0);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  // The group that holds the current page is expanded on load and after each navigation.
+  const activeGroupId = navigationGroups.find((g) => g.items.some((i) => i.id === activeItem))?.id;
+  useEffect(() => {
+    if (!activeGroupId) return;
+    setCollapsedGroups((c) => (c[activeGroupId] ? { ...c, [activeGroupId]: false } : c));
+  }, [activeItem, activeGroupId]);
+
+  const visible = getVisibleNavigation({ isAdmin: !!isAdmin, isOrgAdmin: !!isOrgAdmin, loading: !!loading });
 
   useEffect(() => {
     if (loading || !isAdmin) return;
@@ -131,56 +209,30 @@ export function AppSidebar({ activeItem = 'dashboard', onNavigate }: AppSidebarP
       </SidebarHeader>
 
       <SidebarContent>
-        <SidebarGroup>
-          <SidebarGroupContent>
-            <SidebarMenu>
-              {navigationItems
-                .filter((item) => (!item.adminOnly || loading || isAdmin) && !(item.platformOnly && isOrgAdmin))
-                .map((item) => {
-                const Icon = item.icon;
-                return (
-                  <SidebarMenuItem key={item.id}>
-                    <SidebarMenuButton
-                      isActive={activeItem === item.id}
-                      tooltip={item.label}
-                      onClick={() => onNavigate?.(item.id)}
-                    >
-                      <Icon />
-                      <span>{item.label}</span>
-                      {item.id === 'approvals' && pendingCount > 0 && (
-                        <Badge variant="destructive" className="ml-auto text-[10px] px-1.5 py-0">
-                          {pendingCount}
-                        </Badge>
-                      )}
-                    </SidebarMenuButton>
-                    {item.id === 'observability' && isAdmin && (
-                      <SidebarMenuSub>
-                        <SidebarMenuSubItem>
-                          <SidebarMenuSubButton onClick={() => onNavigate?.('observability')}>
-                            <KeyRound className="size-3" />
-                            <span>Raw trace ID (admin)</span>
-                          </SidebarMenuSubButton>
-                        </SidebarMenuSubItem>
-                      </SidebarMenuSub>
-                    )}
-                  </SidebarMenuItem>
-                );
-              })}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
+        <nav aria-label="Main navigation" className="flex flex-col gap-2">
+          <SidebarGroup>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {visible.top.map((item) => (
+                  <NavLinkItem key={item.id} item={item} active={activeItem === item.id} onNavigate={onNavigate} />
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+          {visible.groups.map((group) => (
+            <NavGroup
+              key={group.id}
+              group={group}
+              activeItem={activeItem}
+              collapsed={!!collapsedGroups[group.id]}
+              rail={rail}
+              onToggle={(id, collapse) => setCollapsedGroups((c) => ({ ...c, [id]: collapse }))}
+              onNavigate={onNavigate}
+              pendingCount={pendingCount}
+            />
+          ))}
+        </nav>
       </SidebarContent>
-
-      <SidebarFooter>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton tooltip="Settings">
-              <Wrench />
-              <span>Settings</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
     </Sidebar>
   );
 }

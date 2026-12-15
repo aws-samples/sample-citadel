@@ -1,8 +1,8 @@
 /**
  * TDD: vendImportCredentials — the shared cross-account credential-vend helper
- * that every agent-source adapter's vendCredentials() delegates to
- * (Phase 2, agent-import). The PolicyManager is injected so these tests never
- * reach STS/IAM.
+ * the import resolver and the agent message handler call before they build an
+ * adapter (Phase 2, agent-import). The PolicyManager is injected so these tests
+ * never reach STS/IAM.
  */
 import { vendImportCredentials } from "../invoke-support";
 import type { PolicyManager } from "../../../utils/policy-manager";

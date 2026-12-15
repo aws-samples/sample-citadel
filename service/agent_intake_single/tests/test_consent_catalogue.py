@@ -160,6 +160,7 @@ class TestExistingHappyPaths:
                 "p_key": "sess-1",
                 "s_key": f"consent#{action}",
                 "ttl": int(time.time()) + 600,
+                "grantedBy": "user-1",
             }
         }
         handle = require_consent("sess-1", action)  # should not raise

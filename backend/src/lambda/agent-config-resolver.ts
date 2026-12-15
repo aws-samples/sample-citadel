@@ -24,15 +24,22 @@ import type {
   ListPendingApprovalsOptions,
 } from "../services/registry-service";
 import {
+  callerOrgClaim,
   extractOrgFromEvent,
   isAdminFromEvent,
   hasRoleFromEvent,
-  assertRowOrg,
   requireCallerOrg,
 } from "../utils/auth-event";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
+import { assertRowOrg } from "../utils/row-org-access";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
 import { extractUserIdFromEvent } from "../utils/auth";
-import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
+import {
+  assertMayWriteRecordById,
+  callerMayReadRecordById,
+  isRecordVisible,
+  viewerFromEvent,
+} from "../utils/record-visibility";
 import { isSystemOrg } from "../utils/org-constants";
 import {
   hydrateInvocationExternalId,
@@ -40,6 +47,8 @@ import {
 } from "../utils/invocation-external-id";
 import { getGovernanceEnforce } from "../utils/governance-flag";
 import { evaluateImportActivationGate } from "../utils/import-activation-gate";
+import { removeImportInvokeRole } from "../utils/import-invoke-role";
+import { PolicyManager } from "../utils/policy-manager";
 import { publishEvent } from "../utils/events";
 import {
   LedgerWriteError,
@@ -61,7 +70,7 @@ import {
   type TrustPathResult,
 } from "../utils/trust-path";
 import { emitMetrics } from "../utils/emf";
-import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { auditCrossOrg, foreignOrgs } from "../utils/platform-admin-audit";
 import { assumeInspectedAnalysisClient } from "../utils/cross-account-trust-guard";
 import { extractCitadelKind, resolveKind } from "../utils/citadel-kind";
 import {
@@ -183,8 +192,9 @@ const AGENT_CONFIG_TABLE = process.env.AGENT_CONFIG_TABLE!;
  *
  * CIT-640 extends it to updateAgentConfigRegistry for the destructive cases:
  * deprecating an agent, and changing any record whose registry status is not
- * DRAFT (see assertMayChangeAgent). Authoring and submitting a DRAFT stays
- * open to every member of the organisation.
+ * DRAFT (see assertMayChangeAgent). A DRAFT is not role-gated: any member may
+ * author one, but only its creator or an admin may change it (CIT-767, the
+ * by-id visibility check in updateAgentConfigRegistry).
  */
 const REQUIRED_WRITE_ROLE = "architect";
 
@@ -390,6 +400,87 @@ function parseConfigOrThrow(
   return parsed as Record<string, unknown>;
 }
 
+/** The values of the GraphQL enum `AgentState` (schema.graphql). */
+const AGENT_STATE_ENUM = ["active", "inactive", "maintenance"] as const;
+type AgentStateEnum = (typeof AGENT_STATE_ENUM)[number];
+
+/**
+ * Maps a stored agent state to a value of the GraphQL enum `AgentState`.
+ *
+ * - an enum value is kept;
+ * - an absent state (undefined, null, "") keeps the long-standing default
+ *   `active` of the legacy rows;
+ * - `pending`, which registry-sync stores for a PENDING_APPROVAL record, is
+ *   served as `active`, the state the registry path gives that status
+ *   (RegistryService.toInternalState);
+ * - any other value is not known: it is served as `inactive` (not runnable),
+ *   logged and counted, never passed through. AppSync would otherwise null
+ *   the whole element, because `AgentConfig.state` is `AgentState!`.
+ */
+export function toSchemaAgentState(
+  stored: unknown,
+  agentId?: unknown,
+): AgentStateEnum {
+  if (stored === undefined || stored === null || stored === "") {
+    return "active";
+  }
+  if (
+    typeof stored === "string" &&
+    (AGENT_STATE_ENUM as readonly string[]).includes(stored)
+  ) {
+    return stored as AgentStateEnum;
+  }
+  if (stored === "pending") return "active";
+  const env = process.env.ENVIRONMENT || "unknown";
+  console.warn(
+    JSON.stringify({
+      msg: "agent_state_unmapped",
+      agentId: typeof agentId === "string" ? agentId : undefined,
+      stored: String(
+        typeof stored === "object" ? JSON.stringify(stored) : stored,
+      ).slice(0, 64),
+      servedAs: "inactive",
+    }),
+  );
+  emitMetrics({
+    namespace: "Citadel/Resolvers",
+    dimensions: { Environment: env },
+    metrics: [{ name: "AgentStateUnmapped", value: 1, unit: "Count" }],
+  });
+  return "inactive";
+}
+
+/**
+ * Makes one AgentConfig safe to hand to AppSync: `state` is a value of the
+ * enum and the other non-null fields (`agentId`, `orgId`, `config`) are
+ * present. Returns null for an element without an agentId, which has no
+ * identity to serve. A blank orgId is served as "" (the same as the
+ * system-shared marker); the caller's org filter has run before this point.
+ */
+function toSchemaSafeAgentConfig(
+  agent: AgentConfig | null | undefined,
+): AgentConfig | null {
+  if (!agent || typeof agent !== "object") return null;
+  if (typeof agent.agentId !== "string" || agent.agentId.length === 0) {
+    console.warn(JSON.stringify({ msg: "agent_row_without_id_skipped" }));
+    return null;
+  }
+  return {
+    ...agent,
+    orgId: typeof agent.orgId === "string" ? agent.orgId : "",
+    config: toAwsJsonConfig(agent.config, agent.agentId),
+    state: toSchemaAgentState(agent.state, agent.agentId),
+  };
+}
+
+function toSchemaSafeAgentConfigList(
+  agents: (AgentConfig | null | undefined)[],
+): AgentConfig[] {
+  return agents
+    .map(toSchemaSafeAgentConfig)
+    .filter((a): a is AgentConfig => a !== null);
+}
+
 export const handler = async (
   event: AgentConfigResolverEvent,
   context?: LambdaContextLike,
@@ -403,17 +494,21 @@ export const handler = async (
 
     switch (fieldName) {
       case "listAgentConfigs":
-        return registryEnabled
-          ? await listAgentConfigsRegistry(event, context)
-          : await listAgentConfigs();
+        return toSchemaSafeAgentConfigList(
+          registryEnabled
+            ? await listAgentConfigsRegistry(event, context)
+            : await listAgentConfigs(),
+        );
 
       case "getAgentConfig":
-        return registryEnabled
-          ? await getAgentConfigRegistry(
-              event.arguments.agentId as string,
-              event,
-            )
-          : await getAgentConfig(event.arguments.agentId as string);
+        return toSchemaSafeAgentConfig(
+          registryEnabled
+            ? await getAgentConfigRegistry(
+                event.arguments.agentId as string,
+                event,
+              )
+            : await getAgentConfig(event.arguments.agentId as string),
+        );
 
       case "createAgentConfig":
         return registryEnabled
@@ -456,9 +551,11 @@ export const handler = async (
             );
 
       case "searchAgentConfigs":
-        return await searchAgentConfigsRegistry(
-          event.arguments.query as string,
-          event,
+        return toSchemaSafeAgentConfigList(
+          await searchAgentConfigsRegistry(
+            event.arguments.query as string,
+            event,
+          ),
         );
 
       case "listPendingApprovals":
@@ -466,7 +563,11 @@ export const handler = async (
 
       case "activateProjectAgents": {
         const projectId = event.arguments.projectId as string;
-        const projectOrg = await assertProjectOrgAccess(projectId, event);
+        const projectOrg = await assertProjectOrgAccess(
+          projectId,
+          event,
+          "write",
+        );
         auditCrossOrg(
           event,
           "agent-config-resolver#handler",
@@ -480,7 +581,13 @@ export const handler = async (
         const callerOrg = isAdminFromEvent(event)
           ? undefined
           : await requireCallerOrg(event, "AgentConfigResolver");
-        return await activateProjectAgents(projectId, callerOrg);
+        return await activateProjectAgents(
+          projectId,
+          callerOrg,
+          callerOrg === undefined
+            ? { event, site: "agent-config-resolver#handler" }
+            : undefined,
+        );
       }
 
       default:
@@ -575,6 +682,19 @@ export async function getAgentConfigRegistry(
       ) {
         return null;
       }
+      // CIT-738: a by-id read follows the visibility rule too, so existence
+      // of a DRAFT or PENDING_APPROVAL record does not leak either.
+      if (
+        event !== undefined &&
+        !(await callerMayReadRecordById(event, {
+          status: mapped.registryStatus ?? undefined,
+          orgId: mapped.orgId,
+          createdBy: mapped.createdBy,
+          orgUnknown: mapped.orgUnknown,
+        }))
+      ) {
+        return null;
+      }
       auditCrossOrg(
         event,
         "agent-config-resolver#getAgentConfigRegistry",
@@ -599,6 +719,17 @@ export async function getAgentConfigRegistry(
   if (
     !admin &&
     !callerMayConsiderOrg(legacy.orgId, legacy.orgUnknown, callerOrgId)
+  ) {
+    return null;
+  }
+  if (
+    event !== undefined &&
+    !(await callerMayReadRecordById(event, {
+      status: legacy.registryStatus ?? undefined,
+      orgId: legacy.orgId,
+      createdBy: legacy.createdBy,
+      orgUnknown: legacy.orgUnknown,
+    }))
   ) {
     return null;
   }
@@ -1312,7 +1443,7 @@ export async function updateAgentConfigRegistry(
   // claim it by having this function stamp their org onto it); only a
   // platform admin may touch one. A record whose orgId differs from the
   // caller's is rejected the same way.
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
 
   // Kind guard: apps and tools share the registry and its recordId namespace
   // with agents, so a caller must not be able to mutate a non-agent record
@@ -1322,13 +1453,33 @@ export async function updateAgentConfigRegistry(
     throw new Error(`Agent config not found: ${input.agentId}`);
   }
 
+  // CIT-767: a write by id follows the by-id read rule (CIT-738) for a DRAFT.
+  // Only the creator or an admin may change another user's DRAFT; anyone else
+  // gets the text of a missing record, so the record's existence does not leak
+  // and nothing is written. A record that is not DRAFT keeps the CIT-640 role
+  // gate below. Runs after the org gate and kind guard, before the role gate.
+  // Every by-id agent mutator shares this helper (CIT-774).
+  await assertMayWriteRecordById(
+    event,
+    {
+      status: existing.status,
+      orgId: existingMeta.orgId,
+      createdBy:
+        typeof storedMeta.createdBy === "string"
+          ? storedMeta.createdBy
+          : undefined,
+      orgUnknown: existingMeta.orgId === undefined,
+    },
+    `Agent config not found: ${input.agentId}`,
+  );
+
   // CIT-640 role gate, after the org gate and kind guard (so a cross-org
   // caller learns nothing) and before any trust-path or tag work. Deprecating
   // is terminal, and a write to a record that is not DRAFT demotes or ends it
   // (APPROVED and REJECTED fall back to DRAFT on a content write, and a state
   // equal to the current status still reaches updateResource), so both need
-  // admin or architect, even when the call carries no content. A DRAFT stays
-  // open to every member of the organisation.
+  // admin or architect, even when the call carries no content. A DRAFT is not
+  // role-gated; the visibility rule above limits it to its creator or an admin.
   // A null or empty state means "no state change" (the same truthiness test
   // as desiredRegistryStatus below), so it never reaches toRegistryStatus.
   const isDeprecateRequest =
@@ -1808,6 +1959,14 @@ function isGatewayPublished(record: {
   }
 }
 
+let importRolePolicyManager: PolicyManager | undefined;
+
+/** One PolicyManager per Lambda container, built on first use. */
+function getImportRolePolicyManager(): PolicyManager {
+  importRolePolicyManager ??= new PolicyManager();
+  return importRolePolicyManager;
+}
+
 /**
  * Registry-backed delete: deletes the resource from the Registry.
  * Returns success/failure object matching the existing shape.
@@ -1849,13 +2008,27 @@ export async function deleteAgentConfigRegistry(
     }
 
     const mapped = registryService.mapToAgentConfig(existing);
-    await assertRowOrg(mapped, event);
+    await assertRowOrg(mapped, event, "write");
 
     // Kind guard (after the org gate): apps and tools share the registry's
     // recordId namespace, so the agent mutator must not delete them.
     if (resolveKind(existing) !== "agent") {
       throw new Error(`Agent config not found: ${agentId}`);
     }
+
+    // CIT-774: a DRAFT may be deleted only by its creator or an admin (the
+    // by-id read rule); anyone else gets the not-found text, and no audit row
+    // or delete follows.
+    await assertMayWriteRecordById(
+      event,
+      {
+        status: mapped.registryStatus ?? undefined,
+        orgId: mapped.orgId,
+        createdBy: mapped.createdBy,
+        orgUnknown: mapped.orgUnknown,
+      },
+      `Agent config not found: ${agentId}`,
+    );
 
     assertMayChangeAgent(agentId, event, "delete");
 
@@ -1916,6 +2089,28 @@ export async function deleteAgentConfigRegistry(
         success: false,
         message: `Cannot delete agent ${agentId}: the audit record could not be written (${err.message}). Nothing was deleted.`,
       };
+    }
+
+    // CIT-218: the invoke role of a platform-account import goes with the
+    // record, so no role outlives the agent it was minted for. A failure keeps
+    // the record (the delete can be retried); a role that is already gone is
+    // success.
+    const storedInvocation = registryService.deserializeCustomMetadata<{
+      invocation?: { protocol?: string };
+    }>(existing.customDescriptorContent ?? null, {}).invocation;
+    if (isImportInvokeProtocol(storedInvocation?.protocol)) {
+      try {
+        await removeImportInvokeRole(getImportRolePolicyManager(), agentId);
+      } catch (err) {
+        console.error(
+          "deleteAgentConfigRegistry: invoke role delete failed",
+          err,
+        );
+        return {
+          success: false,
+          message: `Cannot delete agent ${agentId}: its invoke role could not be removed. The agent was not deleted; retry the delete.`,
+        };
+      }
     }
 
     await registryService.deleteResource("agent", agentId);
@@ -1990,13 +2185,27 @@ export async function publishAgentManifestRegistry(
 
   // Tenancy + role gate BEFORE any mutation (finding 1fcfd11e).
   const mapped = registryService.mapToAgentConfig(existing);
-  await assertRowOrg(mapped, event);
+  await assertRowOrg(mapped, event, "write");
 
   // Kind guard (after the org gate): apps and tools share the registry's
   // recordId namespace, so the agent mutator must not rewrite their manifest.
   if (resolveKind(existing) !== "agent") {
     throw new Error(`Agent config not found: ${agentId}`);
   }
+
+  // CIT-774: a DRAFT may be changed only by its creator or an admin (the
+  // by-id read rule); anyone else gets the not-found text. Runs before the
+  // role gate, as in updateAgentConfigRegistry (CIT-767).
+  await assertMayWriteRecordById(
+    event,
+    {
+      status: mapped.registryStatus ?? undefined,
+      orgId: mapped.orgId,
+      createdBy: mapped.createdBy,
+      orgUnknown: mapped.orgUnknown,
+    },
+    `Agent config not found: ${agentId}`,
+  );
 
   if (
     !isAdminFromEvent(event) &&
@@ -2192,6 +2401,7 @@ function _extractSourceProjectId(
 export async function findProjectAgentRecords(
   projectId: string,
   orgId?: string,
+  adminWrite?: { event: unknown; site: string },
 ): Promise<RegistryRecord[]> {
   const registryService = getRegistryService();
 
@@ -2219,7 +2429,7 @@ export async function findProjectAgentRecords(
   // or absent orgId row passed through to any caller. Route through the
   // shared fail-closed helper instead, and stop hard-coding the ALL_ORGS
   // literal.
-  const candidates = gsiItems.filter((item) => {
+  let candidates = gsiItems.filter((item) => {
     if (!item.registryRecordId) return false;
     if (orgId !== undefined) {
       const rowOrgId = typeof item.orgId === "string" ? item.orgId : undefined;
@@ -2230,6 +2440,28 @@ export async function findProjectAgentRecords(
     }
     return true;
   });
+
+  // A platform admin is not filtered by organisation, but its write is
+  // confined to its own organisation (CIT-657 PR 6), staged by the role-gate
+  // mode: strict drops the records of other organisations, shadow and
+  // permissive keep them and record a would-block. A record without an
+  // organisation is not another organisation's.
+  if (adminWrite) {
+    const callerOrg = callerOrgClaim(adminWrite.event);
+    const isForeign = (item: Record<string, unknown>): boolean =>
+      foreignOrgs(callerOrg, item.orgId).length > 0;
+    const foreign = candidates.filter(isForeign);
+    if (
+      foreign.length > 0 &&
+      (await adminWriteRefused(
+        adminWrite.event,
+        adminWrite.site,
+        foreign.map((item) => item.orgId),
+      ))
+    ) {
+      candidates = candidates.filter((item) => !isForeign(item));
+    }
+  }
 
   // ── Step 3: Targeted getResource for each candidate's full record ────────
   // Kind gate: the GSI has no record-kind filter, and getResource('agent', id)
@@ -2307,6 +2539,7 @@ export async function findProjectAgentRecords(
 export async function activateProjectAgents(
   projectId: string,
   orgId?: string,
+  adminWrite?: { event: unknown; site: string },
 ): Promise<ActivateAgentsResult> {
   const registryService = getRegistryService();
   const result: ActivateAgentsResult = {
@@ -2319,7 +2552,7 @@ export async function activateProjectAgents(
 
   let records: RegistryRecord[];
   try {
-    records = await findProjectAgentRecords(projectId, orgId);
+    records = await findProjectAgentRecords(projectId, orgId, adminWrite);
   } catch (err) {
     if (err instanceof RegistryThrottledError) {
       return {
@@ -2560,6 +2793,14 @@ async function getAgentConfig(
     categories: result.Item.categories || [],
     createdAt: result.Item.createdAt,
     updatedAt: result.Item.updatedAt,
+    // CIT-738: carry the governance status and owner so getAgentConfigRegistry
+    // can apply the by-id visibility rule to the legacy fallback.
+    ...(typeof result.Item.registryStatus === "string"
+      ? { registryStatus: result.Item.registryStatus }
+      : {}),
+    ...(typeof result.Item.createdBy === "string"
+      ? { createdBy: result.Item.createdBy }
+      : {}),
   };
 }
 
@@ -2699,7 +2940,7 @@ async function deleteAgentConfig(
       };
     }
 
-    await assertRowOrg(row, event);
+    await assertRowOrg(row, event, "write");
 
     // Kind guard (after the org gate). Rows written before kinds existed
     // carry none and are agents; a row stamped app or tool is not.
@@ -2712,6 +2953,23 @@ async function deleteAgentConfig(
     if (kind !== undefined && kind !== "agent") {
       throw new Error(`Agent config not found: ${agentId}`);
     }
+
+    // CIT-774: the same creator-only DRAFT rule as the Registry path. A row
+    // with no registryStatus (a legacy row) is not DRAFT and is not judged.
+    await assertMayWriteRecordById(
+      event,
+      {
+        status:
+          typeof row.registryStatus === "string"
+            ? row.registryStatus
+            : undefined,
+        orgId: typeof row.orgId === "string" ? row.orgId : undefined,
+        createdBy:
+          typeof row.createdBy === "string" ? row.createdBy : undefined,
+        orgUnknown: typeof row.orgId !== "string",
+      },
+      `Agent config not found: ${agentId}`,
+    );
 
     assertMayChangeAgent(agentId, event, "delete");
 

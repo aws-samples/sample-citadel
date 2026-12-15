@@ -956,6 +956,49 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     expect(joined).toContain("logs:getqueryresults");
   });
 
+  test("TraceQueryHandler reads the role-gate mode: ROLE_GATE_PARAMETER and ENVIRONMENT are set (CIT-657 PR 7)", () => {
+    const { template } = buildStack();
+    template.hasResourceProperties("AWS::Lambda::Function", {
+      Handler: "trace-query-handler.handler",
+      Environment: {
+        Variables: Match.objectLike({
+          ROLE_GATE_PARAMETER: "/citadel/authz/role-gate/test",
+          ENVIRONMENT: "test",
+        }),
+      },
+    });
+  });
+
+  test("TraceQueryHandler role may read the role-gate mode parameter, and its only SSM action is GetParameter (CIT-657 PR 7)", () => {
+    const { template } = buildStack();
+    const ssmResources: string[] = [];
+    for (const resource of Object.values(
+      template.findResources("AWS::IAM::Policy"),
+    )) {
+      if (
+        !JSON.stringify(resource.Properties?.Roles ?? []).includes(
+          "TraceQueryHandler",
+        )
+      ) {
+        continue;
+      }
+      for (const stmt of resource.Properties?.PolicyDocument?.Statement ?? []) {
+        const actions: string[] = Array.isArray(stmt.Action)
+          ? stmt.Action
+          : [stmt.Action];
+        if (actions.some((a) => a.startsWith("ssm:"))) {
+          expect(actions).toEqual(["ssm:GetParameter"]);
+          ssmResources.push(JSON.stringify(stmt.Resource));
+        }
+      }
+    }
+    expect(
+      ssmResources.filter((r) =>
+        r.includes("parameter/citadel/authz/role-gate/test"),
+      ),
+    ).toHaveLength(1);
+  });
+
   test("TraceQueryHandler Lambda has a TRACE_BACKEND environment variable defaulting to xray when unset", () => {
     const originalTraceBackend = process.env.TRACE_BACKEND;
     delete process.env.TRACE_BACKEND;
@@ -1022,7 +1065,7 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     }
   });
 
-  test("3 trace routes are wired on the existing costHttpApi, all with the JWT authorizer", () => {
+  test("2 trace routes are wired on the existing costHttpApi, all with the JWT authorizer", () => {
     const { template } = buildStack();
     const routes = template.findResources("AWS::ApiGatewayV2::Route");
     const routeKeys = Object.values(routes).map((r) => r.Properties?.RouteKey);
@@ -1030,9 +1073,13 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
       expect.arrayContaining([
         "GET /traces/by-execution/{executionId}",
         "GET /traces/by-conversation/{conversationId}",
-        "GET /traces/{traceId}",
       ]),
     );
+    // The raw trace id route was removed (CIT-657 PR 7, decision 1bdd694c P6 B).
+    expect(routeKeys).not.toContain("GET /traces/{traceId}");
+    expect(
+      routeKeys.filter((k) => String(k).startsWith("GET /traces")),
+    ).toHaveLength(2);
 
     const traceRoutes = Object.values(routes).filter((r) =>
       String(r.Properties?.RouteKey ?? "").startsWith("GET /traces"),
@@ -1068,12 +1115,10 @@ describe("TelemetryStack — TraceQueryHandler (waterfall trace viewer, pass 1)"
     const byConvTarget = targetForRoute(
       "GET /traces/by-conversation/{conversationId}",
     );
-    const rawTraceTarget = targetForRoute("GET /traces/{traceId}");
     const summaryTarget = targetForRoute("GET /cost/summary");
 
-    // All 3 trace routes share one integration target (the TraceQueryHandler).
+    // Both trace routes share one integration target (the TraceQueryHandler).
     expect(byExecTarget).toBe(byConvTarget);
-    expect(byExecTarget).toBe(rawTraceTarget);
     // And that target differs from the cost query integration.
     expect(byExecTarget).not.toBe(summaryTarget);
     void integrations;
@@ -1137,8 +1182,15 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // and the 13th (DeploySmokeFailedAlarm, CIT-647) pages on a failed
     // post-deploy smoke published by deploy.sh, and the 14th
     // (PlatformAdminCrossOrgWriteAlarm, CIT-657) pages on a platform admin's
-    // write on another organisation's data.
-    template.resourceCountIs("AWS::CloudWatch::Alarm", 14);
+    // write on another organisation's data, and the 15th
+    // (ReleaseDispatchWouldBlockAlarm, CIT-734) pages when the release gate,
+    // in shadow, dispatched an agent that strict would have refused, and the
+    // 16th (LedgerWriteErrorAlarm, CIT-698) pages on a failed governance-
+    // ledger write, and the 17th (SeparationOfDutiesWouldBlockAlarm, CIT-697)
+    // pages when an approval that strict would refuse as a self-approval went
+    // through in shadow, and the 18th (ModelPricesStaleAlarm, CIT-816) pages
+    // when no model price refresh has been published for three days.
+    template.resourceCountIs("AWS::CloudWatch::Alarm", 18);
   });
 
   test("A1 node-failure: name, threshold, comparison, periods, datapoints, treatMissingData", () => {
@@ -1356,6 +1408,81 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     });
   });
 
+  describe("release-dispatch-would-block (CIT-734)", () => {
+    const ALARM_NAME = "citadel-release-dispatch-would-block-test";
+
+    test("name, Sum >= 1 in one 15 minute period, treatMissingData notBreaching, summed modes", () => {
+      const { template } = buildStack();
+      template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+        AlarmName: ALARM_NAME,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        EvaluationPeriods: 1,
+        DatapointsToAlarm: 1,
+        TreatMissingData: "notBreaching",
+        Metrics: Match.arrayWith([
+          Match.objectLike({
+            Expression: "FILL(shadow, 0) + FILL(permissive, 0)",
+            ReturnData: true,
+          }),
+        ]),
+      });
+    });
+
+    test.each(["shadow", "permissive"])(
+      "reads the mode-only series of Citadel/Workflows ReleaseDispatchWouldBlock, mode %s, Sum over 15 minutes",
+      (mode) => {
+        const { template } = buildStack();
+        template.hasResourceProperties("AWS::CloudWatch::Alarm", {
+          AlarmName: ALARM_NAME,
+          Metrics: Match.arrayWith([
+            Match.objectLike({
+              MetricStat: Match.objectLike({
+                Metric: Match.objectLike({
+                  Namespace: "Citadel/Workflows",
+                  MetricName: "ReleaseDispatchWouldBlock",
+                  Dimensions: [{ Name: "ReleaseDispatchMode", Value: mode }],
+                }),
+                Period: 900,
+                Stat: "Sum",
+              }),
+              ReturnData: false,
+            }),
+          ]),
+        });
+      },
+    );
+
+    test("reads no series that the arbiter does not emit: shadow and permissive only", () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      const modes = (
+        alarm!.Properties?.Metrics as Array<{
+          MetricStat?: { Metric?: { Dimensions?: Array<{ Value: string }> } };
+        }>
+      )
+        .flatMap((m) => m.MetricStat?.Metric?.Dimensions ?? [])
+        .map((d) => d.Value)
+        .sort();
+      expect(modes).toEqual(["permissive", "shadow"]);
+    });
+
+    test("action is the shared alarm topic and the description links the runbook section", () => {
+      const { template } = buildStack();
+      const alarm = Object.values(
+        template.findResources("AWS::CloudWatch::Alarm"),
+      ).find((r) => r.Properties?.AlarmName === ALARM_NAME);
+      expect(alarm).toBeDefined();
+      expect((alarm!.Properties?.AlarmActions ?? []).length).toBeGreaterThan(0);
+      expect(String(alarm!.Properties?.AlarmDescription)).toContain(
+        "docs/RUNBOOKS.md#citadel-release-dispatch-would-block",
+      );
+    });
+  });
+
   describe("live-membership-mode-unresolved", () => {
     const ALARM_NAME = "citadel-live-membership-mode-unresolved-test";
     const REASONS = ["invalid_value", "not_configured", "ssm_error"];
@@ -1544,8 +1671,12 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     // alarm + 1 CIT-125 slice A shared-DLQ alarm + 1 role-gate-mode alarm
     // + 1 apps-meta reconciler alarm + 1 provisioner role sweeper alarm
     // + 1 live-membership-mode alarm + 1 deploy smoke failed alarm
-    // + 1 platform-admin cross-organisation write alarm.
-    expect(Object.keys(alarms)).toHaveLength(14);
+    // + 1 platform-admin cross-organisation write alarm
+    // + 1 release-dispatch-would-block alarm
+    // + 1 separation-of-duties-would-block alarm
+    // + 1 ledger-write-error alarm
+    // + 1 model-prices-stale alarm.
+    expect(Object.keys(alarms)).toHaveLength(18);
     for (const [, resource] of Object.entries(alarms)) {
       const actions = resource.Properties?.AlarmActions ?? [];
       expect(actions.length).toBeGreaterThan(0);
@@ -1556,7 +1687,7 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
     }
   });
 
-  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9 and live-membership-mode-unresolved are 'notBreaching'", () => {
+  test("A5 treatMissingData is 'breaching' (absence-is-failure guard); A1,A2,A3,A4,A6,A8,A9, live-membership-mode-unresolved, release-dispatch-would-block, separation-of-duties-would-block and ledger-write-error are 'notBreaching'", () => {
     const { template } = buildStack();
     const alarms = template.findResources("AWS::CloudWatch::Alarm");
     const byName: Record<string, string> = {};
@@ -1578,6 +1709,13 @@ describe("TelemetryStack — platform-health alarms (6 new; decision ab73ae1b)",
       "notBreaching",
     );
     expect(byName["citadel-apps-meta-reconciler-test"]).toBe("notBreaching");
+    expect(byName["citadel-release-dispatch-would-block-test"]).toBe(
+      "notBreaching",
+    );
+    expect(byName["citadel-separation-of-duties-would-block-test"]).toBe(
+      "notBreaching",
+    );
+    expect(byName["citadel-ledger-write-error-test"]).toBe("notBreaching");
   });
 
   test("metric strings for A1/A2 equal the imported pinned constants (pinned-contract guard)", () => {

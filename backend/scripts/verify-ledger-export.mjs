@@ -215,6 +215,18 @@ async function main(argv) {
     }
   }
 
+  // The state before the invocation tells "the invoke finished the pending
+  // export" from "nothing was pending". A read error is left to the state
+  // check below, which reads the same parameter.
+  if (args.invoke && !before) {
+    try {
+      before = await readState();
+    } catch (err) {
+      before = null;
+      process.stderr.write(`state before the invocation: ${errText(err)}\n`);
+    }
+  }
+
   if (args.invoke) {
     const invoked = await step("invoke", async () => {
       const res = await lambda.send(
@@ -238,24 +250,18 @@ async function main(argv) {
     if (!invoked.ok) return finish();
   }
 
-  const current = await step("state", async () => {
-    const parsed = await readState();
-    if (parsed.error) return { status: "fail", detail: parsed.error };
-    if (!parsed.pending) {
-      return {
-        status: "fail",
-        detail: args.invoke
-          ? "no pending export in the state parameter after the invocation"
-          : "no pending export in the state parameter; run without --no-invoke to start one",
-      };
-    }
-    return {
-      status: "pass",
-      detail: `pending ${parsed.pending.type ?? "export"} ${parsed.pending.arn}`,
-      value: parsed,
-    };
-  });
+  const current = await step("state", () =>
+    helpers.checkExportState({
+      readState,
+      before,
+      invoked: args.invoke,
+      nowEpoch: Math.floor(Date.now() / 1000),
+    }),
+  );
   if (!current.ok) return finish();
+  // The invocation finished the pending export and the exporter started none:
+  // there is no export to verify.
+  if (current.value.nothingNew) return finish();
   const pending = current.value.pending;
   state.exportArn = pending.arn;
   state.kind = helpers.kindFromType(pending.type);

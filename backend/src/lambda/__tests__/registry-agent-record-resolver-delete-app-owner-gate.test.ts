@@ -301,7 +301,7 @@ describe("registry-agent-record-resolver — deleteApp owner gate (finding 6400b
       makeEvent(
         "deleteApp",
         { appId: APP_ID },
-        { userId: "admin-1", orgId: "unrelated-org", groups: ["admin"] },
+        { userId: "admin-1", orgId: APP_ORG, groups: ["admin"] },
       ),
     );
 

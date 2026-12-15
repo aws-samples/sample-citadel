@@ -27,6 +27,12 @@ interface CatalogPricingRow {
   inputPer1kTokens?: unknown;
   outputPer1kTokens?: unknown;
   currency?: unknown;
+  pricingSource?: unknown;
+}
+
+/** A catalog price is a finite number of 0 or more (CIT-816); NaN, infinity and negatives are refused. */
+function isUsablePrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 /**
@@ -42,6 +48,8 @@ export async function resolvePricing(modelId: string): Promise<{
   pricing: PricingInfo | undefined;
   reason: UnpricedReason;
   modelKey: string;
+  /** Where the catalog row's price came from (see pricing-source.ts); undefined when absent. */
+  pricingSource?: string;
 }> {
   const modelKey = modelId ? modelKeyFromId(modelId) : "";
 
@@ -70,8 +78,8 @@ export async function resolvePricing(modelId: string): Promise<{
   }
 
   const usable =
-    typeof item.inputPer1kTokens === "number" &&
-    typeof item.outputPer1kTokens === "number" &&
+    isUsablePrice(item.inputPer1kTokens) &&
+    isUsablePrice(item.outputPer1kTokens) &&
     typeof item.currency === "string" &&
     item.currency.length > 0;
 
@@ -90,5 +98,7 @@ export async function resolvePricing(modelId: string): Promise<{
     },
     reason: "pricing_absent", // unused when pricing is defined
     modelKey,
+    pricingSource:
+      typeof item.pricingSource === "string" ? item.pricingSource : undefined,
   };
 }

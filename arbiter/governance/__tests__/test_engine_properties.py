@@ -327,7 +327,7 @@ def constitutional_layers(draw, request: DispatchRequest):
             )
     if not rules:
         return []
-    return [ConstitutionalLayer(layer_id="layer-prop", layer_type="global", rules=rules)]
+    return [ConstitutionalLayer(layer_id="layer-prop", rules=rules)]
 
 
 @st.composite

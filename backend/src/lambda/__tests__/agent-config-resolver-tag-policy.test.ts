@@ -95,6 +95,9 @@ jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("org-test"),
   isAdminFromEvent: jest.fn().mockReturnValue(false),
   hasRoleFromEvent: jest.fn().mockReturnValue(false),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
   assertRowOrg: jest.fn(),
 }));
 jest.mock("../../utils/auth", () => ({
@@ -108,6 +111,8 @@ jest.mock("../../utils/events", () => ({
 jest.mock("../../utils/record-visibility", () => ({
   isRecordVisible: jest.fn().mockReturnValue(true),
   viewerFromEvent: jest.fn(),
+  callerMayReadRecordById: jest.fn().mockResolvedValue(true),
+  assertMayWriteRecordById: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../../utils/project-org-access", () => ({
   assertProjectOrgAccess: jest.fn(),

@@ -4,7 +4,7 @@ import '@testing-library/jest-dom';
 
 jest.mock('@/contexts/OrganizationContext', () => ({
   useOrganization: () => ({
-    currentUser: { role: 'admin' },
+    currentUser: { role: 'admin', organization: 'org-1' },
     selectedOrganization: 'org-1',
   }),
 }));

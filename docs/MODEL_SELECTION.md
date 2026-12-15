@@ -23,7 +23,9 @@ catalog table, and every runtime decision is validated against it.
 - **Safe by construction.** Resolution is a pure function with a bulletproof
   fallback. A missing config, a malformed catalog row, a disabled model, or any
   read failure returns the caller's previous default rather than raising —
-  model configuration can never break agent dispatch.
+  model configuration can never break agent dispatch. The one exception is
+  `strict` data locality in a region the prefix table does not list: there the
+  dispatch is refused (see "Unlisted regions").
 - **Region-aware.** A chosen model is mapped to a cross-region inference profile
   appropriate to the deployment region, with an optional data-locality policy.
 
@@ -98,19 +100,54 @@ Partition key: `modelKey` (a slug derived from the Bedrock model id).
 
 ### Pricing metadata
 
-Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the sync's `PROVIDER_PRICING` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
+Additive fields on the same catalog row, read by the cost-ledger writer (`backend/src/lambda/cost-ledger-writer.ts`, see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-ledger-events-consumer-cost-ledger-writer)) to compute per-invocation token cost. The Bedrock `ListFoundationModels` API does not expose pricing, so these fields are populated by the daily sync's price step from the AWS Price List API ([Price List API](#price-list-api), preferred), else the sync's `PLACEHOLDER_PRICING_PER_MILLION` overlay (provider-keyed, mirroring `PROVIDER_CAPABILITIES`) or the deployment-time seed — never by the resolver.
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `inputPer1kTokens` | Number | List price per 1000 input tokens |
-| `outputPer1kTokens` | Number | List price per 1000 output tokens |
+| `inputPer1kTokens` | Number | Price per 1000 input tokens (not per million) |
+| `outputPer1kTokens` | Number | Price per 1000 output tokens (not per million) |
 | `currency` | String | ISO 4217 code, e.g. `USD` |
-| `pricingSource` | String | `seed` \| `synced_default` \| `operator` |
-| `pricingUpdatedAt` | String | ISO 8601 timestamp of the last pricing write |
+| `pricingSource` | String | `aws_price_list` \| `aws_price_list_stale` \| `placeholder` \| `operator`; `seed` and `synced_default` are legacy values the sync corrects (below) |
+| `pricingUpdatedAt` | String | ISO 8601 timestamp of the last pricing write; for an `aws_price_list` price, the run of the sync that read it from the API; an `aws_price_list_stale` row keeps the time of its last confirmed price |
 
-**Additive-only merge.** `model-catalog-sync.ts` applies the provider default pricing **only when the row has no pricing yet** — exactly like the existing operator-`status` preservation (`{...existing, ...apiDerived, status: existing.status}`): a row with any usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every subsequent sync, and `pricingSource` is left as `'operator'` rather than being overwritten to `'synced_default'`. Newly-discovered rows and the deployment seed get `pricingSource: 'synced_default'` / `'seed'` respectively.
+**Merge order: operator > AWS Price List > placeholder.** `model-catalog-sync.ts` prices a row that has no pricing yet from the Price List API when the API prices the model uniquely, else from the provider placeholder. A row whose `pricingSource` is `placeholder` is rewritten from the API when the API prices the model uniquely; otherwise it keeps what it has. A row whose source is `aws_price_list` or `aws_price_list_stale` takes the API's current price when the model matches; when the API answered but the model has no match, several matches or a refused item, the row keeps its last price and its source becomes `aws_price_list_stale`; when the price step failed, the row is not touched. A row with any other usable pricing (all three of `inputPer1kTokens`/`outputPer1kTokens`/`currency` present) keeps its values untouched on every sync: an `operator` price, a priced row with no `pricingSource`, a hand-edited legacy row, a row with an unknown source. The one exception is the correction below. Newly-discovered rows and the deployment seed get `pricingSource: 'aws_price_list'` when the API prices the model (the seed never reads the API, so it always gets `'placeholder'`) and `'placeholder'` otherwise.
 
-**No mutation added this story.** `listModelCatalog` passes pricing fields through verbatim (interface passthrough only — `ModelCatalogEntry` in `model-config-resolver.ts` was extended with the five optional fields above). An operator-facing `updateModelPricing` mutation to edit pricing directly through the GraphQL API is a **deferred follow-up**; until it lands, pricing is set by the seed, the sync overlay, or a direct edit of the catalog row.
+**Placeholder prices.** No default price has a dated source. The sync overlay lists the figures per million tokens and stores them divided by 1000 in the per-1k fields (3 and 15 USD per million for `anthropic` are stored as 0.003 and 0.015). Every price the sync or the seed writes carries `pricingSource: 'placeholder'`. The cost-ledger writer copies the source onto each priced ledger row, and the cost API reports a priced row whose source is not `operator` or `aws_price_list` (or is missing) as placeholder priced ([COST_QUERY.md](./COST_QUERY.md)). A model the API does not price uniquely keeps its placeholder and stays flagged.
+
+**One-time correction of old rows (CIT-709).** Until CIT-709 the sync and the seed stored those per-million figures in the per-1k fields, so every cost estimate and budget evaluation from them was 1,000 times too high. The next scheduled sync after the deploy rewrites such a row itself: when `pricingSource` is `synced_default` or `seed` and the three pricing fields equal exactly what the old sync stored for the row's provider, it sets the per-1k figures, `pricingSource: 'placeholder'` and a new `pricingUpdatedAt`. When the API prices the row's model, the rewrite sets the API price directly. The rewrite covers rows Bedrock no longer lists (corrected to the placeholder only; the API is not applied to a deprecated row), and it runs once per row because the new source no longer matches. A row with a legacy source and any other value (edited by hand) and every `operator` row are left alone; the first of those is logged and still reported as placeholder priced. Ledger rows already written keep their recorded costs; they are not recomputed.
+
+**No mutation added this story.** `listModelCatalog` passes pricing fields through verbatim (interface passthrough only — `ModelCatalogEntry` in `model-config-resolver.ts` was extended with the five optional fields above). An operator-facing `updateModelPricing` mutation to edit pricing directly through the GraphQL API is a **deferred follow-up**; until it lands, pricing is set by the Price List step, the seed, the sync overlay, or a direct edit of the catalog row.
+
+#### Price List API
+
+The owner decided on 2026-12-14 that model prices come from the AWS Price List Query API, read by the daily catalog sync. The dated table of CIT-779 (`model-prices.json` and its loader) is removed; nothing in the repo holds a price.
+
+**How the sync prices a model** (`backend/src/lambda/utils/aws-price-list.ts`, `model-price-aliases.ts`, `model-price-step.ts`; called from `model-catalog-sync.ts` after the Bedrock list calls and before any catalog write, so the on-demand `syncModelCatalog` run refreshes prices too):
+
+1. **Read.** `pricing:GetProducts` for the function's own region (`regionCode` equal to the Lambda's `AWS_REGION`) under three service codes: `AmazonBedrock`, `AmazonBedrockFoundationModels` and `AmazonBedrockService`. The Price List endpoint is not in the catalog's region: the API answers only from a few regions, so the client is pinned to `us-east-1` in code and the read is a cross-region call. It is bounded: pages of 100 items, at most 30 calls over all service codes, a 15 second timeout on every call, and a 90 second cap on the whole step (the function's own timeout is 5 minutes). Past a cap the step stops and the Bedrock work finishes.
+2. **Join.** The model name Bedrock reports (`modelName`) must equal the item's `model` attribute, ignoring case and surrounding spaces. A model whose name differs in the API has an entry in the repo's alias map, `backend/src/data/model-price-aliases.json` (`{ "modelKey", "model", "variant"? }`; it holds no price). Nothing is matched by similarity: a name that is neither equal nor aliased finds no item.
+3. **Which items count.** Only plain on-demand input and output token prices: feature `On-demand Inference`, `inferenceType` exactly `Input tokens` or `Output tokens`. Flex, priority, batch, prompt cache, ultrafast, long-context, provisioned-throughput and customisation items are left out, as are items for other regions.
+4. **Standard or global.** For some models the API lists a standard price and a price for the global cross-region profile; a catalog row stores one price per model, whatever profile served the call. The default is the standard price. An alias entry with `"variant": "global"` selects the global one.
+5. **Exactly one.** A model is priced only when its input kind and its output kind each have exactly one item for the wanted variant. No item, several items, or one refused item gives no price. The same item from two service codes counts as several.
+6. **Strict numbers.** An item's price must be a plain decimal string (digits and one optional point: no sign, exponent, spaces, `NaN` or `Infinity`), in USD alone, with one price dimension and one offer term, in the unit `1K tokens` or `1M tokens`. Anything else is a refused item and the model gets no price. Zero is allowed; a negative number is not. The cost reader applies the same rule to a catalog row: a price that is not a finite number of 0 or more is unusable and the call is written unpriced.
+
+**What a row shows.**
+
+| API answer for the model | Row without an API price | Row with an API price |
+|---|---|---|
+| One price per kind | `aws_price_list`, the API's per-1k figures, dated to the run | refreshed, `aws_price_list` |
+| No item, several items or a refused item | keeps its placeholder (`placeholder`), flagged by the cost API | keeps its last price, `aws_price_list_stale`, reported by the cost API as placeholder priced until a match returns |
+| The price step failed | as above, nothing touched | nothing touched |
+
+A model without a price shows the placeholder flag as before. No model shows a guessed number.
+
+**Failure.** An API error, an empty answer, the call cap or the time cap fails the price step as a whole. No price row is touched (a new row gets the flagged placeholder), the run publishes no refresh metric, and the reason (`client_error`, `empty`, `call_cap`, `timeout`, `no_region`) is logged and returned in the run's `pricing` summary. The rest of the sync finishes. Each run that read the API publishes `Citadel/CostReconciler ModelPricesRefreshed` (Count: rows priced from the API, dimension `Environment`) after the catalog writes. The alarm `citadel-model-prices-stale` fires when three one-day periods in a row have no such datapoint with a sum of at least 1 ([RUNBOOKS.md](./RUNBOOKS.md#citadel-model-prices-stale)); because missing data breaches, a new alarm stays in ALARM until the first successful run.
+
+**Grant.** The sync role holds `pricing:GetProducts` on `*` and nothing else from `pricing:`. The Price List actions have no resource-level permission and no condition key, so the resource cannot be narrowed; the action is held to the one read the sync calls, and the endpoint region is fixed in code. The cdk-nag acknowledgement is in `backend/lib/backend-stack.ts` and the row is RR-23 in [RISK_REGISTER.md](./RISK_REGISTER.md). `cloudwatch:PutMetricData` is limited to the `Citadel/CostReconciler` namespace.
+
+**First population after a deploy.** No new invoke path exists. Prices appear on the next run of `ModelCatalogSyncRule` (within 24 hours of the previous run) or when an admin runs the `syncModelCatalog` mutation. Check it in the function's log (`[model-catalog-sync] summary:` carries `"pricing":{"status":"ok","priced":<n>,"stale":<n>}`), in the `ModelPricesRefreshed` datapoint, and in the cost API's `placeholderPricedRows` count falling.
+
+**To price a model whose API name differs:** add an alias entry (`modelKey`, the API's `model` value, optionally `variant`) to `backend/src/data/model-price-aliases.json`, run the backend tests, and merge. The file is validated when the sync loads it; an invalid file is logged and read as empty, and the unit test `model-price-aliases.test.ts` fails on an invalid shipped file. To fix a price by hand, set `pricingSource: 'operator'` on the catalog row; the sync never changes an operator price. The map holds 14 entries (DeepSeek-R1, DeepSeek-V3.1, Pixtral Large (25.02), GPT 5.4 and 5.5, and the GPT 5.6, 6, 6.1, 6.2 and 6.3 models), each for a catalog name that differs from the API's name only in case, spacing, punctuation or a provider prefix; `model-price-alias-entries.test.ts` prices each one from that model's real items.
 
 **Unpriced policy.** The cost-ledger writer never fabricates a price: a model absent from the catalog, or present without a complete pricing set, produces `priced:false` with null cost fields rather than a guessed value — see [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#pricing-resolution-per-row) for the full policy.
 
@@ -144,7 +181,7 @@ slot, and resolves to a profile:
 2. Org default for the slot — `orgDefaults[slot]`
 3. Slot default — `slotDefaults[slot]`
 4. Global default — `globalDefaultKey`
-5. **Bootstrap fallback** — the caller-supplied default id (never fails)
+5. **Bootstrap fallback** — the caller-supplied default id (never fails, except under `strict` in an unlisted region, where resolution raises `StrictLocalityUnavailableError`; see "Unlisted regions")
 
 **Validity for a slot.** A candidate must be `enabled`, match the slot's
 required `modality`, support tools if the slot requires them, and use the
@@ -160,13 +197,13 @@ region's cross-region prefix:
 |----------------|----------|
 | `off` | Prefer the regional profile, else the `global` profile, else construct `{prefix}.{baseModelId}` by Bedrock convention |
 | `regional_preferred` | Same as `off`, but attaches a warning when it has to fall back to global/constructed |
-| `strict` | Only a known regional profile is acceptable; if none exists the candidate is rejected and resolution moves on |
+| `strict` | Only a known regional profile is acceptable; if none exists the candidate is rejected and resolution moves on. In a region the table does not list, every candidate is rejected and the dispatch is refused (see "Unlisted regions") |
 
-Cross-region prefixes (`arbiter/common/region.py`):
+Cross-region prefixes (`arbiter/common/region.py`, mirrored by `crossRegionPrefix` in `backend/lib/services-stack.ts`; both are tested against `arbiter/common/__tests__/region-prefix-cases.json`):
 
-| Region prefix | Inference-profile prefix |
-|---------------|--------------------------|
-| `us-*` | `us` |
+| Region | Inference-profile prefix |
+|--------|--------------------------|
+| `us-east-1`, `us-east-2`, `us-west-1`, `us-west-2` | `us` |
 | `eu-*` | `eu` |
 | `ap-southeast-2` | `au` |
 | other `ap-*` | `apac` |
@@ -174,9 +211,11 @@ Cross-region prefixes (`arbiter/common/region.py`):
 | `ca-*` | `ca` |
 | `sa-*` | `sa` |
 | `af-*` | `af` |
-| anything else | `us` (default; rejected under `strict`) |
+| anything else, including `us-gov-*`, `us-iso*` and `cn-*` | none (see below) |
 
-**Deployment region.** The deployment region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, read by `deployment_region()` in `region.py`) is the only region Citadel calls Bedrock in. Every Bedrock and boto3 client is built from it, no code carries a literal region or a literal default, and a runtime with neither variable set fails with `RegionUnresolvedError` instead of guessing. Under `strict` a region whose prefix is not in the table above is rejected (it is not treated as `us`). `strict` is a geography-level guarantee: `eu.` and `apac.` inference profiles can route to any region in that geography, so strict keeps data inside the geography, not inside the single deployment region. A tenant that needs a different region gets its own deployment in that region.
+**Unlisted regions.** A region the table does not list has no prefix and is never mapped to `us`. Outside `strict`, the resolver uses the catalog entry's `global` profile (scope `global`) and counts a warning; an entry without a `global` profile is rejected, so resolution moves on to the next candidate, and finally to the bootstrap fallback. No `{prefix}.{baseModelId}` id is constructed for such a region. Under `strict` the region is rejected, and so is the bootstrap fallback: a `global.` id can route a prompt out of the region, which `strict` promises not to do, so `resolve_model` counts the refusal and raises `StrictLocalityUnavailableError` (a `RuntimeError`) instead of returning the bootstrap id. This holds for `us-gov-*`, `cn-*` and any other unlisted region, and only when a model-config item exists and sets `strict`; with no config item, or when the config or catalog cannot be read, the mode is unknown and the bootstrap id applies. The refusal is counted as `StrictLocalityRefusal` (same namespace and dimension, `Component` = `resolver`); the supervisor, fabricator, intake and extraction loaders and the eval judge re-raise it instead of returning their fallback, so the supervisor and fabricator Lambdas and the extraction tool fail at import with the error, the intake agent fails on first model use, and the judge fails the invocation. Listed regions, and `off` and `regional_preferred` everywhere, behave as before. The warning is a log line plus one CloudWatch EMF metric, `UnlistedRegionWarning` in namespace `Citadel/Arbiter` with dimension `Component` (`resolver` or `bootstrap_fallback`). `cdk synth` also prints the warning `citadel:unlisted-region-no-inference-prefix` when the stack region is unlisted. `global` profiles can route a prompt to another geography, so a tenant in an unlisted region that must keep prompts in the region should set `strict`.
+
+**Deployment region.** The deployment region (`AWS_REGION`, else `AWS_DEFAULT_REGION`, read by `deployment_region()` in `region.py`) is the only region Citadel calls Bedrock in. Every Bedrock and boto3 client is built from it, no code carries a literal region or a literal default, and a runtime with neither variable set fails with `RegionUnresolvedError` instead of guessing. Under `strict` a region whose prefix is not in the table above is rejected (it is not treated as `us`) and the dispatch is refused; outside `strict` it uses a global profile with a counted warning, as described under "Unlisted regions". `strict` is a geography-level guarantee: `eu.` and `apac.` inference profiles can route to any region in that geography, so strict keeps data inside the geography, not inside the single deployment region. A tenant that needs a different region gets its own deployment in that region.
 
 ## GraphQL API
 
@@ -269,8 +308,15 @@ config row plus the catalog, and delegates to the pure resolver:
 | `extraction` | `service/agent_intake_single` (`load_extraction_model_id`) | no |
 
 Each loader is handed a **bootstrap fallback** model id by its caller (a
-region-prefixed default constant defined at the call site) and returns that
-fallback on any failure, logging a warning — it never raises.
+default built at the call site by `bootstrap_model_id(region, baseModelId)`)
+and returns that fallback on any failure, logging a warning — it does not raise
+for an I/O or data failure. For a listed region the id is `{prefix}.{baseModelId}`. For an unlisted region
+it is `global.{baseModelId}` with a counted warning, never `us.`. The callers
+build the id at import, before they read the data-locality mode, so the builder
+cannot refuse. The refusal sits where the id would be used: under `strict` in an
+unlisted region the loaders raise `StrictLocalityUnavailableError` and count
+`StrictLocalityRefusal`, and the `global.` id is returned only outside `strict`
+(or when no config item says `strict`).
 
 The supervisor and fabricator loaders read the catalog through the bounded
 shared paginator (`common.dynamo_pagination.paginate_pages`), so they see every
@@ -369,10 +415,12 @@ Each run:
 
 **Permissions.** The sync function is granted read-only Bedrock discovery
 (`ListFoundationModels`, `ListInferenceProfiles`, `GetFoundationModel`,
-`GetInferenceProfile`), read/write on the catalog table, and put-events on the
-bus. The Bedrock actions are on `*` (account/region-level enumeration APIs, with
-a documented cdk-nag suppression) and are strictly read-only — the sync never
-mutates Bedrock.
+`GetInferenceProfile`), read/write on the catalog table, put-events on the
+bus, `pricing:GetProducts` and `cloudwatch:PutMetricData` limited to the
+`Citadel/CostReconciler` namespace. The Bedrock and pricing actions are on `*`
+(account/region-level enumeration and public price reads, with a documented
+cdk-nag suppression) and are strictly read-only — the sync never mutates
+Bedrock.
 
 **Seed baseline.** A CloudFormation custom resource
 (`backend/src/lambda/seed-model-catalog/index.ts`) writes one baseline catalog
@@ -393,13 +441,24 @@ seed file is the single sanctioned place a concrete model id appears.
 - **Least privilege.** The Supervisor (`arbiter-stack.ts`) and the intake
   runtime (`services-stack.ts`) receive **read-only** grants on both tables; only
   the resolver and the sync Lambda write.
+- **IAM scope of model invoke.** The roles that call a model (the Supervisor,
+  Fabricator, worker and eval judge in `arbiter-stack.ts`, and the intake runtime
+  in `services-stack.ts`) hold `bedrock:InvokeModel` and
+  `InvokeModelWithResponseStream` only on `anthropic.claude-*` and `amazon.*`
+  foundation models (any region, because a cross-region inference profile routes
+  to the model in other regions) and on this account's inference profiles. None
+  holds `Resource: *` (CIT-689). A model of another vendor that is `enabled` in
+  the catalog is refused by IAM until its prefix is added to those statements.
 - **Only `enabled` models are selectable.** The UI populates dropdowns from
   `enabled` entries and the resolver rejects non-`enabled` candidates; the
   `discovered` status is applied by the sync and is not offered in the UI status
   dropdown.
 - **Regions.** Choose `localityMode: strict` to guarantee an in-region
   inference profile (candidates without one are rejected); `off` /
-  `regional_preferred` allow global or constructed profiles.
+  `regional_preferred` allow global or constructed profiles. In a region the
+  prefix table does not list, `strict` rejects every candidate and refuses the dispatch (the bootstrap
+  fallback is not used, so no prompt leaves the region), and the other modes use
+  the entry's global profile with a counted warning.
 
 ## Source map
 

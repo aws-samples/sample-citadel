@@ -143,26 +143,6 @@ export function archVerificationSnippet(outputDir: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Docker image for bundling Python assets (layers and PythonFunction
- * code).  Derived from {@link PYTHON_RUNTIME} so the two cannot diverge.
- *
- * Uses the official AWS Lambda base image rather than the SAM build image
- * because `public.ecr.aws/sam/build-python3.15` does not exist yet
- * (as of 2026-11-11).  The Lambda image ships the same Python + pip that
- * the real runtime uses, which is all CDK bundling needs.  We override
- * the entrypoint from `/lambda-entrypoint.sh` to `/bin/bash` via a
- * one-line Dockerfile so CDK's `bash -c` bundling commands work
- * transparently (both explicit `command` arrays and PythonFunction's
- * internally-generated commands).
- *
- * The image is built lazily (on first `.image` access) so tests that
- * import this module with bundling disabled don't trigger a Docker build.
- *
- * Base: `public.ecr.aws/lambda/python:3.15`
- */
-const LAMBDA_BASE_TAG = PYTHON_RUNTIME.name.replace("python", ""); // "3.15"
-
-/**
  * Resolve the python-build-image/ Dockerfile directory from either source
  * (`backend/lib/`) or compiled output (`backend/dist/lib/`).
  */
@@ -280,10 +260,29 @@ function lazyBuildImage(
   });
 }
 
+/**
+ * Docker image for bundling Python assets (layers and PythonFunction
+ * code).  The base tag and digest are literals in the Dockerfile (so
+ * Dependabot can bump them); a test pins the tag to {@link PYTHON_RUNTIME}.
+ *
+ * Uses the official AWS Lambda base image rather than the SAM build image
+ * because `public.ecr.aws/sam/build-python3.15` does not exist yet
+ * (as of 2026-11-11).  The Lambda image ships the same Python + pip that
+ * the real runtime uses, which is all CDK bundling needs.  We override
+ * the entrypoint from `/lambda-entrypoint.sh` to `/bin/bash` via a
+ * one-line Dockerfile so CDK's `bash -c` bundling commands work
+ * transparently (both explicit `command` arrays and PythonFunction's
+ * internally-generated commands).
+ *
+ * The image is built lazily (on first `.image` access) so tests that
+ * import this module with bundling disabled don't trigger a Docker build.
+ *
+ * Base: `public.ecr.aws/lambda/python:3.15`
+ */
 export const PYTHON_BUILD_IMAGE: cdk.DockerImage = lazyBuildImage(
   resolveBuildImageDir(__dirname),
   {
-    buildArgs: { LAMBDA_BASE_TAG, TARGETPLATFORM: DOCKER_PLATFORM },
+    buildArgs: { TARGETPLATFORM: DOCKER_PLATFORM },
     platform: DOCKER_PLATFORM,
     // Disable Docker layer cache for cross-platform builds.  BuildKit may
     // reuse cached layers from a prior build for the host architecture

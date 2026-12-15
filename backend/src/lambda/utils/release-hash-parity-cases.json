@@ -1,0 +1,124 @@
+{
+  "description": "Shared cross-language case table for the release content hash (CIT-744). computeReleaseHash in backend/src/lambda/utils/release-hash.ts and compute_release_id in arbiter/seedConfig/seed_release.py must give the same releaseId for every case. Consumed verbatim by backend/src/lambda/utils/__tests__/release-hash-parity.test.ts and arbiter/seedConfig/__tests__/test_seed_release.py. Add cases here; do not copy them into either suite.",
+  "cases": [
+    {
+      "name": "seed release of an agent with a module",
+      "constituents": {
+        "agentConfig": {
+          "sourceId": "rec-echo",
+          "content": "{\"categories\":[\"built-in\",\"demo\",\"worker\"],\"config\":{\"action\":{\"target\":\"https://sqs.example/worker\",\"type\":\"sqs\"},\"filename\":\"demo_echo_agent.py\",\"name\":\"demo-echo-agent\",\"schema\":{\"properties\":{\"message\":{\"description\":\"Arbitrary payload returned unchanged.\",\"type\":\"string\"}},\"required\":[],\"type\":\"object\"},\"version\":\"1\"},\"description\":\"Demo agent that echoes its input back as output.\",\"module\":{\"filename\":\"demo_echo_agent.py\",\"sha256\":\"cc42155088fca5730758db72b2a5bca33112a941dfaa2d43098ec422ce4ea213\"},\"name\":\"demo-echo-agent\",\"state\":\"active\"}",
+          "digest": "69391d1c3e1f0bfa8d6107d0575427c1730132f5f91c82533bc642ebb6008239"
+        },
+        "promptVersions": {},
+        "execSpecId": "",
+        "execSpecVersion": 0,
+        "modelConfigSnapshots": [],
+        "toolConfigs": [],
+        "policySnapshot": {
+          "enforcementMode": "seed",
+          "ruleSetVersion": "seed",
+          "authorityUnitGrantIds": []
+        },
+        "evalEvidence": {
+          "evalRunId": "",
+          "evalSuiteId": "",
+          "evalSuiteVersion": 0
+        },
+        "evidenceType": "seed"
+      },
+      "releaseId": "7c8883a1f39be9f3a7508e0a90c7135c00c3f67f76b1b867f064f9c46a58002a"
+    },
+    {
+      "name": "seed release of an agent with no module",
+      "constituents": {
+        "agentConfig": {
+          "sourceId": "fabricator",
+          "content": "{\"categories\":[\"built-in\",\"developer\"],\"config\":{\"name\":\"fabricator\",\"version\":\"1\"},\"description\":\"Creates a capability.\",\"module\":null,\"name\":\"fabricator\",\"state\":\"active\"}",
+          "digest": "3dca3da6f43a1e162bc9d16b5a28c0eee91a795cd2dc7b57e931528088aad36e"
+        },
+        "promptVersions": {},
+        "execSpecId": "",
+        "execSpecVersion": 0,
+        "modelConfigSnapshots": [],
+        "toolConfigs": [],
+        "policySnapshot": {
+          "enforcementMode": "seed",
+          "ruleSetVersion": "seed",
+          "authorityUnitGrantIds": []
+        },
+        "evalEvidence": {
+          "evalRunId": "",
+          "evalSuiteId": "",
+          "evalSuiteVersion": 0
+        },
+        "evidenceType": "seed"
+      },
+      "releaseId": "67dc2481b9ad727b4a02041d3d1e79d49f19fa1f3119b9f95382e50310de7afa"
+    },
+    {
+      "name": "set-like arrays are order independent (toolConfigs)",
+      "constituents": {
+        "toolConfigs": [
+          {
+            "sourceId": "b",
+            "content": "2",
+            "digest": "d2"
+          },
+          {
+            "sourceId": "a",
+            "content": "1",
+            "digest": "d1"
+          }
+        ],
+        "execSpecVersion": 0
+      },
+      "releaseId": "d7199d572e100a3e61d1f70856929b2b86ab879a08f33e324a5d3dd39ae1088a"
+    },
+    {
+      "name": "same set in the other order",
+      "constituents": {
+        "execSpecVersion": 0,
+        "toolConfigs": [
+          {
+            "digest": "d1",
+            "content": "1",
+            "sourceId": "a"
+          },
+          {
+            "digest": "d2",
+            "content": "2",
+            "sourceId": "b"
+          }
+        ]
+      },
+      "releaseId": "d7199d572e100a3e61d1f70856929b2b86ab879a08f33e324a5d3dd39ae1088a"
+    },
+    {
+      "name": "non-ASCII text is hashed as written",
+      "constituents": {
+        "agentConfig": {
+          "sourceId": "x",
+          "content": "café — 日本語",
+          "digest": "d"
+        }
+      },
+      "releaseId": "ad13e044c4a01a1118474decf7a5bd0ae3a01b0cb4a8e11ead2f3e2974cfaa2a"
+    },
+    {
+      "name": "empty strings, zero and empty collections",
+      "constituents": {
+        "execSpecId": "",
+        "execSpecVersion": 0,
+        "promptVersions": {},
+        "modelConfigSnapshots": [],
+        "evalEvidence": {
+          "evalRunId": "",
+          "evalSuiteId": "",
+          "evalSuiteVersion": 0
+        },
+        "evidenceType": "seed"
+      },
+      "releaseId": "6237bc9310ca86056f4f00edd5aad333415e4b7104d227ba78b640e87f41c7f2"
+    }
+  ]
+}

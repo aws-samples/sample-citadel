@@ -464,9 +464,16 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
 
     test("has an sts:AssumeRole statement with EXACTLY that one action, scoped to arn:aws:iam::*:role/* with Null sts:ExternalId condition (cross-account trust-path)", () => {
       const statements = agentImportPolicyStatements();
+      // The other sts:AssumeRole statement is the in-account one on the
+      // citadel-imp-* invoke roles (CIT-218), tested in
+      // registry-stack-import-invoke-scoping.test.ts.
       const match = statements.find((s) => {
         const actions = Array.isArray(s.Action) ? s.Action : [s.Action];
-        return actions.length === 1 && actions[0] === "sts:AssumeRole";
+        return (
+          actions.length === 1 &&
+          actions[0] === "sts:AssumeRole" &&
+          JSON.stringify(s.Resource) === JSON.stringify("arn:aws:iam::*:role/*")
+        );
       });
       expect(match).toBeDefined();
       const resources = Array.isArray(match.Resource)
@@ -491,35 +498,18 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
       }
     });
 
-    // Invoke-wildcard account-scope pin: targets are operator-supplied per
-    // import, unknowable at synth time; tracked for tag-based conditions
-    // once imports tag targets. These must NEVER broaden to bare '*'.
-    test("invoke grants (lambda, bedrock, bedrock-agentcore, execute-api) are account-scoped, never bare '*'", () => {
+    // CIT-218: the resolver holds no invoke action of its own. An approved
+    // platform-account import is invoked under its own citadel-imp-<id> role.
+    test("the resolver role holds no lambda, bedrock, bedrock-agentcore or execute-api invoke grant", () => {
       const statements = agentImportPolicyStatements();
-      const invokeActions = [
-        "lambda:InvokeFunction",
-        "bedrock:InvokeAgent",
-        "bedrock-agentcore:InvokeAgentRuntime",
-        "execute-api:Invoke",
-      ];
-      const invokeStmts = statements.filter((s) => {
-        const actions = Array.isArray(s.Action) ? s.Action : [s.Action];
-        return actions.some((a) => invokeActions.includes(a));
-      });
-      expect(invokeStmts.length).toBeGreaterThan(0);
-      for (const stmt of invokeStmts) {
-        const resources = Array.isArray(stmt.Resource)
-          ? stmt.Resource
-          : [stmt.Resource];
-        for (const r of resources) {
-          const rStr = typeof r === "string" ? r : JSON.stringify(r);
-          // Must never be a bare wildcard.
-          expect(rStr).not.toBe("*");
-          // Every resource must be scoped to the deployment account
-          // (CDK resolves ${this.account} to the stack's literal account).
-          expect(rStr).toContain("123456789012");
-        }
-      }
+      const invoke = statements
+        .flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]))
+        .filter((a) =>
+          /^(lambda:Invoke|execute-api:Invoke|bedrock:Invoke|bedrock-agentcore:Invoke)/.test(
+            a,
+          ),
+        );
+      expect(invoke).toEqual([]);
     });
   });
 
@@ -1026,9 +1016,9 @@ describe("RegistryStack — backend-stack-split phase 2", () => {
   });
 
   // --- moved constructs present ---
-  test("defines exactly 9 Lambda functions (the moved set)", () => {
+  test("defines exactly 10 Lambda functions (the moved set plus the platform check function, CIT-815)", () => {
     const fns = template.findResources("AWS::Lambda::Function");
-    expect(Object.keys(fns)).toHaveLength(9);
+    expect(Object.keys(fns)).toHaveLength(10);
   });
 
   test("defines exactly 3 EventBridge rules (AgentImportManifestResult, RegistrySync, FabricationEvent)", () => {

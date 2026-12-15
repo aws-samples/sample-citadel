@@ -408,7 +408,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
       invocationAuthMode: authMode,
       invocationAuthHeader:
         authMode === 'API_KEY' && authHeader.trim() ? authHeader.trim() : undefined,
-      invocationSecretRef: descriptor?.invocation.auth.secretRef,
       invocationSecret: authNeedsSecret && secret.trim() ? secret.trim() : undefined,
       invocationMode,
       invocationRoleArn: invocationRoleArn.trim() ? invocationRoleArn.trim() : undefined,
@@ -452,7 +451,6 @@ export function ImportAgentWizard({ onBack, onComplete }: ImportAgentWizardProps
       invocationAuthMode: authMode,
       invocationAuthHeader:
         authMode === 'API_KEY' && authHeader.trim() ? authHeader.trim() : undefined,
-      invocationSecretRef: descriptor?.invocation.auth.secretRef,
       invocationSecret: authNeedsSecret && secret.trim() ? secret.trim() : undefined,
       invocationMode,
       invocationAnalysisRoleArn: analysisRoleArn.trim() ? analysisRoleArn.trim() : undefined,

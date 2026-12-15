@@ -1,6 +1,6 @@
 # Release Promotion Runbook
 
-> **Last verified against code:** 2026-12-04. Sections 16 and 17 (canary and auto-rollback) were re-read against the code in CIT-575; the other sections were verified for file references only, which `scripts/verify-doc-claims.js` checks in CI.
+> **Last verified against code:** 2026-12-09. Sections 16 and 17 (canary and auto-rollback) were re-read against the code in CIT-575; sections 11 and 19 (the seeded system agents) were re-read in CIT-744; the other sections were verified for file references only, which `scripts/verify-doc-claims.js` checks in CI.
 
 How an agent release moves through environments (dev → staging → prod) in
 Citadel, who may do it, what gates it, and how to answer "what ran in prod
@@ -69,6 +69,20 @@ and project checks again on the release they make live, so a release cut
 before these rules existed cannot be promoted unless it satisfies them. See
 [AGENT_RECORDS.md](AGENT_RECORDS.md#release-cuts-and-promotion-cit-639-cit-662).
 
+The eval run named by `evalRunId` must have started at or after the registry
+record's last change (`updatedAt`, CIT-766). A run that started earlier
+evaluated older content, so the cut is refused with a message that names no id.
+A record with no `updatedAt`, or a run with no readable start time, is refused
+too. After an edit, start a new run with a new `idempotencyKey` or
+`agentTargetVersion`: a repeat of the same start returns the old run. The check
+runs before the release is stored and before the suite is frozen, so a refused
+cut writes nothing. At promotion, the gate also refuses (`EVIDENCE_NOT_FRESH`,
+shown in the finding's `reasons`) a candidate that pins the same eval run as the
+environment's current release while its agent config digest differs; a re-cut
+of unchanged content (equal digest) is not affected. That second check covers
+releases cut before the cut-time rule; it does not look at older releases that
+are not the current baseline.
+
 ## 4. Promotion ladder (G1 — adjacency)
 
 Promotion is **strictly adjacent**: DEV → STAGING → PROD, one hop at a
@@ -87,7 +101,8 @@ lower environment fails with `PromotionLadderError` — that scenario is a
 
 ## 5. Promotion policy — per-org / per-agent / per-env thresholds (G2)
 
-Admins author a `PromotionPolicyConfig` (`setPromotionPolicy`, admin-only)
+Admins author a `PromotionPolicyConfig` (`setPromotionPolicy`, `admin` or
+`org-admin` of the caller's own organisation)
 that sets the quality **floor** every promotion is gated against.
 Resolution precedence (low → high, field-by-field merge):
 
@@ -132,8 +147,13 @@ Mode comes from SSM `/citadel/governance/enforce/{env}`:
 - **strict** — evaluate, record, **block** on a FAIL verdict.
 
 Modes progress permissive → shadow → strict, per environment, mirroring
-the governance rollout runbook. Mode-lookup failure falls back to
-**shadow** (matches the Python dispatch path).
+the governance rollout runbook. When the mode cannot be read, the reader
+uses the last known good value and otherwise **strict** (fail closed;
+`backend/src/utils/governance-flag.ts`, the same rule as the Python reader
+`arbiter/governance/hierarchy.py`).
+
+This mode governs the **promotion** gate. The arbiter's **dispatch** gate has
+its own mode parameter, described in [section 11](#release-gate-mode).
 
 ## 7. Interim human approval (strict)
 
@@ -175,7 +195,15 @@ Every promotion produces, durably:
 
 - a **governance ledger finding** (`release-promotion`,
   `release-promotion-approval`) with the deciding `traceId` (fail-closed
-  in shadow and strict);
+  in shadow and strict). Each row is write-once, keyed on the org, agent,
+  environment, release and decision plus the environment pointer's version
+  at the time of the decision and the decider
+  (`backend/src/lambda/utils/release-finding-key.ts`). A retry of one
+  attempt writes the same id and dedupes. A later promotion of the same
+  release, after the pointer moved, or another approver writes its own
+  row, so the ledger names who approved each promotion. Rows written
+  before this keying have ids without the version and the decider and are
+  not rewritten;
 - an **atomic history row** (§8);
 - a best-effort **`citadel.*` event** `release.pointer.moved` (§10).
 
@@ -195,25 +223,120 @@ governance graph snapshot, dashboards. See
 
 Each environment's Supervisor and Step Runner Lambdas read
 `RELEASE_DISPATCH_ENVIRONMENT` (the feature switch, uppercased —
-`DEV`/`STAGING`/`PROD`) and `RELEASE_DEFAULT_ORG_ID` (the named org seam),
-set per-env stack via CDK (`arbiter-stack.ts`). `resolve_release`
-(Python, unchanged) resolves that env's own pointer set at dispatch time,
-returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure is
-**not** the same as no pointer). Grandfathering and the fail-closed mode fallback (last-known-good, else
-`strict`) are inherited from the governance path. When the env vars are unset the gate
-is a forward-compatible no-op (every lookup → `NO_POINTER`).
+`DEV`/`STAGING`/`PROD`), set per-env stack via CDK (`arbiter-stack.ts`).
+`resolve_release` (Python) resolves that env's own pointer set at dispatch
+time, returning `RESOLVED` / `NO_POINTER` / `LOOKUP_FAILED` (a lookup failure
+is **not** the same as no pointer). When the switch is unset the gate is a
+forward-compatible no-op.
 
-> **Known constraint (follow-up, not this story):** the arbiter resolves
-> for a single `RELEASE_DEFAULT_ORG_ID` per deployment. True multi-tenant
-> per-env dispatch needs the org from the dispatch/orchestration context.
+<a id="release-gate-mode"></a>
+**The dispatch gate has its own mode (CIT-734).** Both gates decide in the mode
+of SSM parameter `/citadel/governance/release-gate/{env}`, not in the shared
+`/citadel/governance/enforce/{env}`. Moving the shared mode to `strict` therefore
+no longer refuses agents that have no release pointer yet; the two are flipped
+separately. Every other governance gate keeps the shared mode.
+
+- **Seed.** The parameter is a create-only seed in the governance stack
+  (`ReleaseGateModeSeed`, `backend/lib/release-gate-mode.ts`): a deploy never
+  rewrites a value an operator set.
+  A new environment starts at `strict` when its name starts with `prod`, and at
+  `shadow` otherwise (`dev`, `test`, `staging`, ...). Production therefore
+  refuses an agent that has no pointer from its first deploy, and dev records
+  what it would refuse until an operator flips it.
+- **Allowed values and reads.** `permissive`, `shadow` or `strict`. The reader
+  (`arbiter/governance/release_gate_mode.py`) caches a good read for 300
+  seconds. A failed read serves the last known good value, else `strict`, and
+  retries after 30 seconds. A missing parameter, an invalid value or an unset
+  `RELEASE_GATE_MODE_PARAMETER` reads `strict` and counts in
+  `GovernanceModeUnresolved` (`citadel-governance-mode-unresolved`).
+- **Organisation override.** The effective mode is the stricter of the
+  parameter and the dispatching organisation's `enforcementMode`. An
+  organisation can tighten the gate and cannot loosen it.
+- **`shadow`.** The gate runs, the dispatch proceeds, and every dispatch with no
+  pointer emits `ReleaseDispatchWouldBlock` (grandfathered or not). The
+  `citadel-release-dispatch-would-block` alarm fires on it
+  ([RUNBOOKS.md](RUNBOOKS.md#citadel-release-dispatch-would-block)). To read it,
+  graph `Citadel/Workflows ReleaseDispatchWouldBlock` by `WorkflowId`
+  (dimensions `ReleaseDispatchMode`, `WorkflowId`) and compare with
+  `ReleaseDispatchEvaluated`.
+- **Flip to `strict`**, once the would-block count is explained (pointers cut
+  and promoted, or the refusal accepted):
+
+  ```bash
+  aws ssm put-parameter --name /citadel/governance/release-gate/<env> \
+    --value strict --overwrite
+  ```
+
+  A warm container sees it within 5 minutes. Roll back with `--value shadow`.
+  Unlike `setGovernanceMode`, this write has no transition check and no audit
+  event beyond the SSM parameter history and CloudTrail.
+
+The pointer is read for the **dispatch organisation** and the agent's
+**registry record id** (CIT-713):
+
+- Supervisor: the orchestration row's `orgId` and the agent row's `agentId`
+  (the agent name only when the row has no `agentId`). Step runner: the
+  execution row's `orgId` and the node's `agentId`. A pointer written for
+  organisation A does not resolve for a dispatch of organisation B.
+- A dispatch with no organisation does no lookup. Under `strict` it is refused
+  (`release_lookup_failed` on the supervisor, `release_org_unconfigured` on the
+  step runner); under `shadow` it records a would-block and proceeds.
+  `RELEASE_DEFAULT_ORG_ID` is no longer read by either gate.
+- The seeded system agents read one more scope (CIT-744, section 19): when the
+  dispatching organisation has no pointer for an agent whose own row carries
+  the all-organisations sentinel as `orgId`, the pointer under that scope
+  resolves. The organisation's own pointer wins, and no other agent falls back.
+- With no pointer, `strict` refuses unless the agent is grandfathered. The
+  creation time is the agent row's `createdAt`. A row with no readable
+  `createdAt` is not grandfathered under `strict` (reason
+  `created_at_unresolved`). An agent created at or after the cutoff and
+  without a pointer for its organisation and environment is refused.
+
+**Before raising an environment's release gate to `strict`**, count (read-only) the agents that
+would be refused: those whose row `createdAt` is at or after the
+`/citadel/governance/effective_at/{ENVIRONMENT}` cutoff, or missing, and that
+have no pointer for the organisation and environment in
+`EnvironmentReleasePointersTable`. Run, from `backend/`:
+
+```bash
+npm run release-gate:count-refusals -- --env <env> --region <region>
+```
+
+It prints one `[FINDING]` line per agent and a summary (`would be refused`).
+It reads one SSM parameter, scans `citadel-agents-<env>` and does a GetItem per
+at-risk agent on `citadel-environment-release-pointers-<env>`; it writes
+nothing (no `--apply`). A seeded platform agent is looked up under the
+all-organisations scope (section 19). It uses the deployment cutoff, so an
+organisation with its own cutoff override is not covered. If the cutoff is
+absent, empty, `__EMPTY__` (the seeded value) or not an ISO-8601 timestamp, the gate
+grandfathers nobody under `shadow` or `strict`; the count then grandfathers no
+agent and prints `cutoff unusable (<value>)`. Promote a release for
+each listed agent, or accept the refusal. Under `shadow` every dispatch without
+a pointer counts as `would_block` in the release-dispatch metric, grandfathered
+or not, so rely on the count above, not on that metric, to size the effect.
+
+The same count sizes the flip of `/citadel/governance/release-gate/{env}` to
+`strict`.
 
 ## 12. Bootstrapping a new environment's first pointer
+
+(The seeded system agents need none: the seeder writes theirs, section 19.)
 
 The first promotion into an empty target env has **no baseline** to
 compare against. Under the default policy, `NO_BASELINE` is a fail state
 (`allowNoBaselineOnAbsoluteFloors = false`). To bootstrap, either set
 `allowNoBaselineOnAbsoluteFloors = true` (pass on absolute floors alone)
 or perform the first move in **shadow** mode.
+
+`allowNoBaselineOnAbsoluteFloors` is a field of the organisation's promotion
+policy (section 5). It is written by `setPromotionPolicy`, which needs `admin`
+or `org-admin` and accepts only the caller's own organisation. To loosen it for
+DEV alone, set it in `perEnvironmentPolicyOverrides.DEV`: DEV has no
+predecessor, so the prod-no-looser-than-staging rule is not touched. The
+absolute floors still apply, so the first release's eval run must meet them.
+The release-path smoke harness reads this field before it writes anything and
+leaves the one-time call to an operator:
+`scripts/smoke/release-path/RUNBOOK.md`, step 1e.
 
 ## 13. Rollback (distinct operation — not built here)
 
@@ -234,7 +357,7 @@ Full-release (stable-pointer) automated rollback remains deferred (D4).
 | Symptom | Likely cause / action |
 |---|---|
 | `PromotionLadderError` | Predecessor env's current pointer ≠ this release. Promote the lower env first, or confirm you are not trying to rollback a superseded release. |
-| `ReleaseGateError` | Quality gate FAIL (regression, threshold, stale evidence) **or** a prod<staging monotonicity inversion. Inspect the ledger finding's `reasons`. |
+| `ReleaseGateError` | Quality gate FAIL (regression, threshold, stale evidence, or `EVIDENCE_NOT_FRESH`: the candidate pins the baseline's own run for different content) **or** a prod<staging monotonicity inversion. Inspect the ledger finding's `reasons`. |
 | `ReleaseApprovalRequiredError` | Strict mode; supply `approval: { approved: true }`. |
 | `ConcurrentPromotionError` | Two promotions raced; the loser's transaction (pointer + history) was atomically rejected. Reload and retry. |
 | Dangling pointer / unexpected release live | Read `environmentReleasePointerHistory` (§8) to reconstruct the move sequence. |
@@ -507,8 +630,12 @@ belong to the caller's own org or the query throws (`ReleaseNotFoundError`
 **Size safety.** Each changed constituent is independently capped
 (`MAX_CONSTITUENT_DIFF_BYTES`, 256KB) — an oversized constituent (e.g. a
 huge prompt) is replaced with a `truncated: true` byte-count summary
-instead of failing the query. The query itself never throws because a
-diff is large.
+instead of failing the query. The line diff is also skipped, before it
+allocates anything, when the two texts together exceed that byte cap or when
+the line-diff table would exceed `MAX_LINE_DIFF_CELLS` (4,000,000 cells, about
+2000 lines on each side): a prompt of many short lines gets the same
+`truncated: true` summary. The query itself never throws because a diff is
+large.
 
 **Embedded in the promotion approval finding, additively.** At approval
 time (§7), `validatePromotionApproval` best-effort computes
@@ -531,3 +658,86 @@ UI). Until a release-detail view is built, consumers read `releaseDiff`
 directly (GraphQL Explorer, or by reading the embedded `diff` field on the
 `release-promotion-approval` finding via the governance UI's existing
 finding views) rather than a dedicated diff screen.
+
+## 19. Seed releases: the seeded system agents (CIT-744)
+
+**What they are.** The seeder (`arbiter/seedConfig/index.py`) creates four
+system agents: `fabricator`, `demo-echo-agent`, `demo-router-agent` and, in
+non-production environments only, `smoke-idempotency-agent`. They belong to no
+organisation: their rows carry the all-organisations sentinel `All Organizations`
+as `orgId`. `cutAgentRelease` refuses a caller whose organisation differs from the
+agent record's, so no organisation can cut a release for them (section 3), and
+without a release a `strict` gate (section 11) would refuse the Supervisor's
+dispatch to the fabricator and the Echo Demo workflow. A new production
+environment seeds the gate `strict`, so this would happen from its first
+deploy.
+
+**What the seeder writes.** For each seeded agent, at seed time, it writes under
+the all-organisations scope (`arbiter/seedConfig/seed_release.py`):
+
+- One **release**, keyed by a sha256 content hash of what the seeder deploys for
+  that agent: its row content, its config and, for an agent with a module, the
+  digest of the module it uploads. It has `orgId = All Organizations`,
+  `createdBy = seedConfig`, **`evidenceType = seed`**, an empty `execSpecId`
+  (version 0) and empty eval evidence. There is no execution specification and no
+  eval run: the deploy is the review. The write is create-only.
+- The **pointer** of the stack's own environment (`RELEASE_DISPATCH_ENVIRONMENT`),
+  for the agent's registry record id (the key the Supervisor reads) and for its
+  friendly name (the key the Echo Demo workflow nodes carry, read by the Step
+  Runner). Both point at the same release.
+
+**How they move.**
+
+- A seed run with the same content writes nothing: the release exists, and the
+  pointer already names it.
+- Changed content (a new queue URL, a changed config, a changed module) writes a
+  new release next to the old one, which stays untouched, and moves the pointer
+  to it under the same version lock as section 1 (`previousReleaseId` keeps the
+  old one, `version` goes up by one). The seed re-runs on every deploy that
+  changes the seeder's source, and an operator can force it with
+  `-c seedHealNonce=$(date +%s)`.
+- A run without the release tables, or without `RELEASE_DISPATCH_ENVIRONMENT`,
+  skips the step. A failed write (for example a denied grant) is logged as a
+  warning and reported as `seedReleaseErrors` in the custom resource's response
+  data; it does not fail the stack, and the agent then stays refused under
+  `strict` until a later run succeeds.
+- The seeder writes no pointer history row and no canary.
+
+**What dispatch does.** Both choke points call the same `resolve_release`. When
+the dispatching organisation has no pointer for the agent (a clean no-pointer
+result, not a failed lookup) **and** the agent's own row carries the sentinel as
+`orgId`, it reads the pointer under the sentinel scope once. The organisation's
+own pointer always wins. An agent whose row carries any other `orgId`, or none,
+never falls back. The release the seed pointer names must carry the sentinel as
+its own `orgId`, or the lookup counts as failed. Mode, grandfathering and the
+refusal reasons are unchanged; there is no exemption branch. A seeded agent
+dispatched under a seed pointer resolves like any other release (`resolvedReleaseId`
+is stamped on the orchestration).
+
+**Nobody else writes that scope.** `cutAgentRelease`, `promoteEnvironmentReleasePointer`,
+`startCanary`, `reweightCanary`, `promoteCanary` and `abortCanary` refuse a caller
+whose organisation is the sentinel, before any read. The two stores refuse to put
+a release or a pointer under it for any writer, the automated rollback path
+included (`backend/src/utils/seed-scope.ts`). A caller's organisation is the
+`custom:organization` claim, which is an organisation name, so a user would hold
+the sentinel only if an organisation or membership carried that name. That is
+closed three ways: `createOrganization` refuses the name (also in other casing
+and spacing), `assertOrgNameExists` (the check behind `assignUserRole` and
+`adminCreateUser`) refuses it, and the pre-token trigger mints no organisation
+claim for a membership row that carries it.
+
+**IAM.** The seeder role may `PutItem` on the releases table (the table is
+keyed by `releaseId`, so no key condition can restrict it to the scope; see the
+residual in [RISK_REGISTER.md](RISK_REGISTER.md), RR-16), and `GetItem` and
+`PutItem` on the pointers table with `dynamodb:LeadingKeys` limited to
+`All Organizations`. It has no grant on the pointer history table.
+
+**Operating notes.**
+
+- To see them: read the pointers table at `orgId = All Organizations`, or the
+  releases table for rows whose `evidenceType` is `seed`.
+- A tenant cannot read them through the API: pointer reads are keyed by the
+  caller's organisation, and `releaseDiff` refuses a release of another
+  organisation.
+- To retire a seeded agent from dispatch, remove its pointer row by hand; the
+  next seed run writes it again if the agent is still seeded.

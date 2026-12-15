@@ -1,18 +1,14 @@
 /**
- * CIT-176 residual findings — AgentImportResolver invoke/assume-role grant
- * scoping regression guard.
+ * CIT-218 — AgentImportResolver invoke grants (replaces the CIT-176 scoping
+ * guard for the account-wide invoke allows).
  *
- * Asserts that:
- *   (a) `lambda:InvokeFunction` and `execute-api:Invoke` carry an
- *       `aws:ResourceAccount` StringEquals condition pinned to the deployment
- *       account — defense-in-depth that prevents a confused-deputy from
- *       redirecting invoke traffic outside the account even if the ARN
- *       pattern were ever broadened.
- *   (b) `sts:AssumeRole` carries the Null sts:ExternalId false condition
- *       (this already holds; included for completeness).
- *   (c) `bedrock-agentcore:InvokeAgentRuntime` and `bedrock:InvokeAgent`
- *       live on a SEPARATE statement from `lambda:InvokeFunction` /
- *       `execute-api:Invoke` so each pair can carry its own condition set.
+ * The resolver holds no `lambda:InvokeFunction`, `execute-api:Invoke`,
+ * `bedrock-agentcore:Invoke*` or `bedrock:InvokeAgent` of its own. An approved
+ * platform-account import is invoked under its own `citadel-imp-<id>` role:
+ * the resolver may create or write such a role only while it carries the
+ * import permissions boundary, may delete and tag these roles, and may assume
+ * them (and no other role of this account). Cross-account roles are still
+ * assumed only with an external id.
  */
 import * as cdk from "aws-cdk-lib";
 import { Template } from "aws-cdk-lib/assertions";
@@ -20,7 +16,6 @@ import * as appsync from "aws-cdk-lib/aws-appsync";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as events from "aws-cdk-lib/aws-events";
-import * as fs from "fs";
 import * as path from "path";
 import { scaffoldBackendAssetDirs } from "./helpers/scaffold-stub-assets";
 
@@ -30,8 +25,11 @@ import { RegistryStack } from "../lib/registry-stack";
 
 const ACCOUNT = "123456789012";
 const REGION = "us-east-1";
+const MESSAGE_HANDLER_ROLE = `arn:aws:iam::${ACCOUNT}:role/message-handler-role`;
+const IMPORT_BOUNDARY = `arn:aws:iam::${ACCOUNT}:policy/citadel-boundary-imp-test`;
 
 interface CfnIamStatement {
+  Effect?: string;
   Action: string | string[];
   Resource?: unknown;
   Condition?: Record<string, Record<string, string>>;
@@ -58,8 +56,9 @@ function actionsOf(stmt: CfnIamStatement): string[] {
   return Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
 }
 
-describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
+describe("CIT-218 — AgentImportResolver invoke grants and invoke roles", () => {
   let importPolicyStatements: CfnIamStatement[];
+  let importEnvironment: Record<string, unknown>;
 
   beforeAll(() => {
     const app = new cdk.App();
@@ -116,6 +115,7 @@ describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
         "UserOrgMembershipTable",
         "citadel-user-org-membership-test",
       ),
+      agentMessageHandlerRoleArn: MESSAGE_HANDLER_ROLE,
     });
 
     const template = Template.fromStack(stack);
@@ -130,6 +130,12 @@ describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
     );
     expect(importLambda).toBeDefined();
     const roleLogicalId = importLambda!.Properties!.Role!["Fn::GetAtt"]![0];
+    importEnvironment =
+      (
+        importLambda!.Properties as {
+          Environment?: { Variables?: Record<string, unknown> };
+        }
+      ).Environment?.Variables ?? {};
 
     // Collect all IAM policy statements attached to that role
     const policies = template.findResources("AWS::IAM::Policy") as Record<
@@ -146,99 +152,119 @@ describe("CIT-176 — AgentImportResolver invoke & assume-role scoping", () => {
     }
   });
 
-  test("lambda:InvokeFunction and execute-api:Invoke carry aws:ResourceAccount condition", () => {
-    const invokeStmt = importPolicyStatements.find((s) => {
-      const actions = actionsOf(s);
-      return (
-        actions.includes("lambda:InvokeFunction") &&
-        actions.includes("execute-api:Invoke")
-      );
-    });
-    expect(invokeStmt).toBeDefined();
-    expect(invokeStmt!.Condition).toBeDefined();
-    expect(invokeStmt!.Condition!.StringEquals).toBeDefined();
-    expect(invokeStmt!.Condition!.StringEquals["aws:ResourceAccount"]).toBe(
-      ACCOUNT,
+  const allows = () =>
+    importPolicyStatements.filter((s) => s.Effect !== "Deny");
+  const resourcesOf = (s: CfnIamStatement): string[] =>
+    (Array.isArray(s.Resource) ? s.Resource : [s.Resource]).filter(
+      (r): r is string => typeof r === "string",
     );
-  });
 
-  test("lambda:InvokeFunction and bedrock-agentcore:InvokeAgentRuntime are on separate statements", () => {
-    // No single statement should combine lambda:InvokeFunction with
-    // bedrock-agentcore:InvokeAgentRuntime — they have different scoping needs.
-    for (const stmt of importPolicyStatements) {
-      const actions = actionsOf(stmt);
-      const hasLambdaInvoke = actions.includes("lambda:InvokeFunction");
-      const hasBedrockAgentcore = actions.includes(
-        "bedrock-agentcore:InvokeAgentRuntime",
+  test("no statement of the role names an invoke action, and no wildcard invoke resource remains", () => {
+    const invoke = importPolicyStatements
+      .flatMap(actionsOf)
+      .filter((a) =>
+        /^(lambda:Invoke|execute-api:|bedrock:Invoke|bedrock-agentcore:Invoke)/.test(
+          a,
+        ),
       );
-      expect(hasLambdaInvoke && hasBedrockAgentcore).toBe(false);
-    }
+    expect(invoke).toEqual([]);
+    const resources = importPolicyStatements.flatMap(resourcesOf).join("\n");
+    expect(resources).not.toMatch(/function:\*/);
+    expect(resources).not.toMatch(/runtime\/\*/);
+    expect(resources).not.toMatch(/agent-alias\/\*/);
+    expect(resources).not.toMatch(/execute-api:/);
   });
 
-  test("sts:AssumeRole has Null sts:ExternalId false condition (completeness check)", () => {
-    const assumeStmt = importPolicyStatements.find((s) => {
-      const actions = actionsOf(s);
-      return actions.length === 1 && actions[0] === "sts:AssumeRole";
-    });
+  test("cross-account sts:AssumeRole keeps the Null sts:ExternalId false condition", () => {
+    const assumeStmt = importPolicyStatements.find(
+      (s) =>
+        actionsOf(s).length === 1 &&
+        actionsOf(s)[0] === "sts:AssumeRole" &&
+        resourcesOf(s).includes("arn:aws:iam::*:role/*"),
+    );
     expect(assumeStmt).toBeDefined();
     expect(assumeStmt!.Condition).toEqual({
       Null: { "sts:ExternalId": "false" },
     });
   });
 
-  // Same-account import runs under this role. The Allow grants above are
-  // account-wide wildcards, so an explicit Deny keeps the role away from
-  // Citadel's own functions and runtimes (every Citadel resource carries
-  // Project=Citadel, see bin/app.ts), whoever the caller is.
-  describe("explicit Deny on platform-tagged resources", () => {
-    const denyStatements = () =>
-      importPolicyStatements.filter((s) => s.Effect === "Deny");
+  test("the only in-account assume is on citadel-imp-* roles", () => {
+    const stmt = importPolicyStatements.find(
+      (s) =>
+        actionsOf(s).includes("sts:AssumeRole") &&
+        resourcesOf(s).some((r) => r.includes(ACCOUNT)),
+    );
+    expect(stmt).toBeDefined();
+    expect(stmt!.Effect).toBe("Allow");
+    expect(resourcesOf(stmt!)).toEqual([
+      `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+    ]);
+  });
 
-    test("denies lambda:InvokeFunction on resources tagged Project=Citadel", () => {
-      const stmt = denyStatements().find((s) =>
-        actionsOf(s).includes("lambda:InvokeFunction"),
+  describe("minting citadel-imp-* roles", () => {
+    test("CreateRole and PutRolePolicy are allowed only on citadel-imp-* roles and only under the import boundary", () => {
+      const stmt = allows().find((s) =>
+        actionsOf(s).includes("iam:CreateRole"),
       );
       expect(stmt).toBeDefined();
+      expect(actionsOf(stmt!).sort()).toEqual([
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+      ]);
+      expect(resourcesOf(stmt!)).toEqual([
+        `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+      ]);
       expect(stmt!.Condition).toEqual({
-        StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+        StringEquals: { "iam:PermissionsBoundary": IMPORT_BOUNDARY },
       });
     });
 
-    test("denies AgentCore runtime and Bedrock agent invokes on Project=Citadel resources", () => {
-      const stmt = denyStatements().find((s) =>
-        actionsOf(s).includes("bedrock-agentcore:InvokeAgentRuntime"),
+    test("no other statement can create a role or write a role policy", () => {
+      const writers = allows().filter((s) =>
+        actionsOf(s).some((a) =>
+          [
+            "iam:CreateRole",
+            "iam:PutRolePolicy",
+            "iam:AttachRolePolicy",
+            "iam:UpdateAssumeRolePolicy",
+            "iam:PassRole",
+          ].includes(a),
+        ),
+      );
+      expect(writers).toHaveLength(1);
+    });
+
+    test("management actions are delete, read and tag on citadel-imp-* roles only", () => {
+      const stmt = allows().find((s) =>
+        actionsOf(s).includes("iam:DeleteRole"),
       );
       expect(stmt).toBeDefined();
-      expect(actionsOf(stmt!)).toEqual(
-        expect.arrayContaining([
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ]),
-      );
-      expect(stmt!.Condition).toEqual({
-        StringEquals: { "aws:ResourceTag/Project": "Citadel" },
-      });
+      expect(actionsOf(stmt!).sort()).toEqual([
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:GetRole",
+        "iam:TagRole",
+      ]);
+      expect(resourcesOf(stmt!)).toEqual([
+        `arn:aws:iam::${ACCOUNT}:role/citadel-imp-*`,
+      ]);
     });
 
-    test("the Allow grants for operator targets are still present", () => {
-      const allows = importPolicyStatements.filter((s) => s.Effect === "Allow");
-      const allowedActions = allows.flatMap(actionsOf);
-      expect(allowedActions).toEqual(
-        expect.arrayContaining([
-          "lambda:InvokeFunction",
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ]),
-      );
+    test("changing or removing a boundary is denied on every role", () => {
+      const stmt = importPolicyStatements.find((s) => s.Effect === "Deny");
+      expect(stmt).toBeDefined();
+      expect(actionsOf(stmt!).sort()).toEqual([
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:PutRolePermissionsBoundary",
+      ]);
     });
 
-    test("the denied tag matches the Project tag the app applies to every stack", () => {
-      const appSource = fs.readFileSync(
-        path.resolve(__dirname, "../bin/app.ts"),
-        "utf8",
+    test("the function is told the import boundary ARN and trusts the message handler role", () => {
+      expect(importEnvironment.PERMISSIONS_BOUNDARY_ARN_IMPORT).toBe(
+        IMPORT_BOUNDARY,
       );
-      expect(appSource).toMatch(
-        /cdk\.Tags\.of\(app\)\.add\("Project",\s*"Citadel"\)/,
+      expect(importEnvironment.IMPORT_INVOKE_TRUSTED_ROLE_ARNS).toBe(
+        MESSAGE_HANDLER_ROLE,
       );
     });
   });

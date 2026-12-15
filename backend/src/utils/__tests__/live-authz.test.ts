@@ -9,7 +9,7 @@ jest.mock("../live-membership-mode", () => ({
 }));
 
 const checkMock = jest.fn();
-jest.mock("../live-authz-core", () => ({
+jest.mock("../live-authz-read", () => ({
   checkLiveAuthority: (...args: unknown[]) => checkMock(...args),
 }));
 

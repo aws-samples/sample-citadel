@@ -1,4 +1,4 @@
-"""CIT-625: the worker loads a fabricated (digest-bound) agent from its own key.
+"""CIT-625, CIT-750: the worker loads an agent only from the key its record names.
 
 Drives ``process_event`` with the real ``load_file_from_s3_into_tmp`` against a
 fake S3 and checks, for both dispatch paths (workflow node, supervisor task):
@@ -6,8 +6,9 @@ fake S3 and checks, for both dispatch paths (workflow node, supervisor task):
   ``agents/{recordId}/{basename}`` only, with the digest verified, and no flat
   ``agents/{basename}`` read is made;
 - a digest mismatch fails the dispatch;
-- a legacy record (no digest, no key) still falls back to the flat key and
-  counts it in ``LegacyAgentKeyFallback``.
+- a record without a code key and digest (also with only one of the two) fails
+  the dispatch before any S3 read, although a flat object holds code under the
+  record's file name.
 
 All AWS (boto3, subprocess) is mocked; no real network or credentials.
 """
@@ -161,21 +162,33 @@ class TestWorkflowNodePath:
         assert _node_detail(events)[0] == 'workflow.node.failed'
         assert s3.requested == []
 
-    def test_legacy_record_falls_back_to_the_flat_key_and_counts_it(self, capsys):
-        s3 = FakeS3({FLAT_KEY: CODE})
+    def test_unbound_record_fails_the_node_without_any_s3_read(self, capsys):
+        s3 = FakeS3({FLAT_KEY: b'# another tenant\n', SCOPED_KEY: CODE})
         events = _events()
 
         with patch.dict('os.environ', _ENV):
             index = _fresh_index()
             _run_node(index, _agent_row(), s3, events)
 
-        assert s3.requested == [SCOPED_KEY, FLAT_KEY]
-        assert _node_detail(events)[0] == 'workflow.node.completed'
+        assert _node_detail(events)[0] == 'workflow.node.failed'
+        assert s3.requested == []
         metrics = [
             json.loads(l) for l in capsys.readouterr().out.splitlines()
-            if l.startswith('{') and 'LegacyAgentKeyFallback' in l and '_aws' in l
+            if l.startswith('{') and 'UnboundAgentCodeRefused' in l and '_aws' in l
         ]
         assert len(metrics) == 1
+
+    def test_record_with_only_one_binding_field_fails_the_node(self):
+        for extra in ({'codeSha256': SHA}, {'codeKey': SCOPED_KEY}):
+            s3 = FakeS3({FLAT_KEY: b'# another tenant\n', SCOPED_KEY: CODE})
+            events = _events()
+
+            with patch.dict('os.environ', _ENV):
+                index = _fresh_index()
+                _run_node(index, _agent_row(**extra), s3, events)
+
+            assert _node_detail(events)[0] == 'workflow.node.failed'
+            assert s3.requested == []
 
 
 class TestSupervisorTaskPath:
@@ -219,4 +232,15 @@ class TestSupervisorTaskPath:
 
         assert isinstance(error, ValueError)
         assert 'digest mismatch' in str(error)
+        post_complete.assert_not_called()
+
+    def test_unbound_record_refuses_the_dispatch_without_any_s3_read(self):
+        s3 = FakeS3({FLAT_KEY: b'# another tenant\n', SCOPED_KEY: CODE})
+
+        with patch.dict('os.environ', _ENV):
+            index = _fresh_index()
+            error, post_complete = self._run(index, _agent_row(), s3)
+
+        assert isinstance(error, index.AgentCodeNotBoundError)
+        assert s3.requested == []
         post_complete.assert_not_called()

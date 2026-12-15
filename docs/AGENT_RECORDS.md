@@ -11,6 +11,7 @@ record (Decision #6), one design-assessment gate per record (US-ARB-017).
 ## Table of Contents
 
 - [Overview](#overview)
+- [Record kind](#record-kind)
 - [Status Lifecycle](#status-lifecycle)
   - [Approvals](#approvals)
   - [Enabling manual review in a development deployment](#enabling-manual-review-in-a-development-deployment)
@@ -114,6 +115,29 @@ through Decision #9). The canonical record is stored in the memory namespace
 `retrofit-state` (PR progress) and `decision-9-authority-unit-key-rename`.
 Decisions cited in this document are listed in [References](#references).
 
+### Record kind
+
+Apps, agents and tools share one registry and one record id space. The kind of
+a record is the `citadelKind` value (`agent`, `app` or `tool`) in its custom
+descriptor. `RegistryService.getResource` and `listResources` read it through
+`resolveKindFromParsed` (`backend/src/utils/citadel-kind.ts`), so an agent
+record is readable whether or not it has a `manifest`:
+
+1. A valid `citadelKind` decides the kind.
+2. A record with no valid stamp (written before the stamp existed) falls back
+   to its shape: an app marker (`appId`, or `agentBindings`, `access` or
+   `workflowIds` in the manifest) means app, a manifest means agent, and no
+   manifest means tool.
+
+The `agent` resource type accepts an `agent` or an `app` record, and the `tool`
+type accepts a `tool` record. Only server code writes the stamp, with a literal
+kind, at create time: `createAgentConfig` (`agent`), `createToolConfig` and the
+smoke-echo seeder (`tool`), `createApp` (`app`), `importAgent` and the
+fabricator (`agent`; the fabricator also writes `tool`). No request field is
+copied into it, and each update carries it forward (`updateToolConfig` writes it
+again on every update). A caller-supplied field such as `appId` therefore cannot
+change the kind of a stamped record.
+
 ## Status Lifecycle
 
 A `RegistryAgentRecord` moves through five governed approval states, plus
@@ -180,8 +204,23 @@ required when the call deprecates the agent (`state: "maintenance"`), and when
 the record's registry status is not `DRAFT` (`PENDING_APPROVAL`, `APPROVED`,
 `REJECTED` or `DEPRECATED`), including a call that carries no content, because
 a write to such a record demotes it or ends it. Any member of the organisation
-can still create a `DRAFT`, edit it and submit it for approval. The check reads
-the token's groups and is not staged by the role-gate mode. The legacy
+can still create a `DRAFT`. Only its creator or an admin can edit or submit it
+(CIT-767): after the organisation check and the kind check, the
+call applies the same rule as `getAgentConfig` (`callerMayReadRecordById`), and
+any other caller, an architect included, gets the text of a missing record
+(`Agent config not found`) and nothing is written. A `DRAFT` with no recorded
+creator can be changed by an admin or an architect of the organisation, not by
+other members. `updateToolConfig` and `deleteToolConfig` on the Registry path apply the same
+rule to a `DRAFT` tool (`Tool config not found`; CIT-767, CIT-822). The other by-id agent writes apply the
+same rule to a `DRAFT` through one helper, `assertMayWriteRecordById`
+(CIT-774): `updateAgentCode` (`Access denied: agent <id> not found`),
+`publishAgentManifest` on the Registry path only, and `deleteAgentConfig` on the
+Registry path and on the legacy path (`Agent config not found`; a legacy row
+counts as `DRAFT` when its `registryStatus` says so). The legacy
+`publishAgentManifest` takes no event and has no organisation or role check; it
+is unchanged. A record that is not `DRAFT` keeps the
+role rule above. The role check reads the token's groups and is not staged by
+the role-gate mode. The legacy
 (non-Registry) update path is unchanged. `activateProjectAgents` and
 `createAgentConfig` stay organisation-gated only (no role check). The AppSync
 `activateProjectAgents` call also filters the project's agent records by the
@@ -209,6 +248,28 @@ them):
   `waitForStableState`.
 - **CREATE_FAILED** — Record creation failed on the Registry side.
 - **UPDATE_FAILED** — A content update failed on the Registry side.
+
+### The `state` that agent reads return (CIT-802)
+
+`AgentConfig.state` is the GraphQL enum `AgentState` (`active`, `inactive`,
+`maintenance`) and is non-null, so a stored value outside the enum would make
+AppSync answer `null` for that list element. `agent-config-resolver` therefore
+maps the state of every element that `listAgentConfigs`, `getAgentConfig` and
+`searchAgentConfigs` return, whichever source it came from (the agents-table
+projection, the Registry, or a legacy row):
+
+- an enum value is kept;
+- an absent state stays `active`, as before;
+- `pending`, which `registry-sync` stores for a `PENDING_APPROVAL` record, is
+  served as `active`, the state the Registry path gives that status;
+- any other value is served as `inactive` (not runnable). The resolver logs
+  `agent_state_unmapped` and counts it in the `AgentStateUnmapped` metric
+  (namespace `Citadel/Resolvers`, dimension `Environment`).
+
+A blank `orgId` is served as an empty string and a missing `config` as `{}`,
+for the same reason. The frontend agent service also skips a `null` list
+element, logs the count, and the Agent Catalog and the canvas palette show a
+notice with that count.
 
 ### Deactivate vs Archive (decision 3d5843e9, supersedes a3fb5542)
 
@@ -348,6 +409,16 @@ the pending count. After a decision is recorded, the approval history
   required. The registry stamps `decidedBy`, `decidedAt`, and the reason
   into the manifest.
 
+**Ledger row.** Each decision on an agent or app record writes one
+`registry-approval` row to the governance ledger, filed under the record's
+organisation: the manifest's `orgId`, or, for a record `createAgentConfig`
+wrote (no manifest), the `orgId` at the top level of its descriptor. A record
+with neither is refused before any write, so no decision is applied without a
+row (CIT-770). The row is written as a pending row before the registry
+transition and a completed row after it (CIT-698): if the pending row cannot be
+written the decision is not applied. See
+[GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+
 **Rejected records cannot be resubmitted.** The only status-transition
 target from `REJECTED` via `UpdateRegistryRecordStatus` is `DEPRECATED`
 (abandon). To revise, create a new record. See [Rejection and
@@ -357,6 +428,36 @@ rejected record to `DRAFT`.
 **Tool approval decisions.** The approval workflow applies to both agent and
 tool records. The `/approvals` page lists both record types. A dedicated
 tools approval surface in the UI is a follow-up (tracked as a follow-up).
+
+**How the agents-table row follows the registry (CIT-780).** `registry-sync`
+hydrates the record from the registry for every state-change event, so the row
+holds the record's state at hydration time, not the state the event names. An
+event whose EventBridge `time` is from an earlier second than the row's
+`lastRegistryEventAt` is skipped. EventBridge time has one-second resolution,
+so an event of the same second is not skipped on time alone: it is applied
+unless the row already holds the same record version and status (a replay,
+which writes nothing). Every live write of `registry-sync` (the id-keyed merge
+upsert, the projection row, the seeder-owned row and the name-keyed row that the
+dispatch gate reads) also carries the record's own `updatedAt` as
+`registryRecordUpdatedAt` and refuses, with a DynamoDB condition, to replace a
+newer record version with an older one, so two invocations that interleave
+cannot leave the older state on either row. The approval decision path
+(`decideRecord`) writes the name-keyed row without a record version and is not
+ordered this way. A row written before this
+attribute existed has none and accepts the next event. Rows that fell behind
+before the fix are listed by the read-only
+`npm run report:registry-status-drift -- --table <agents table> --registry-id <id> --region <region>`
+(see `backend/scripts/README.md`). A row keyed by the record id is repaired, one
+record at a time, by the owner-run `backfill-list-projection.ts --record-id
+<id> --apply` (dry run by default). It writes through the same merge
+`registry-sync` uses, so the row keeps its code binding. The whole-table
+`backfill-list-projection.ts --apply` replaces each row with an item built from
+the registry record, which carries no `codeKey`, `codeSha256` or
+`lastRegistryEventAt`, so it is not a repair for a lagging row. A row keyed by
+the agent name is repaired by the owner-run `reconcile-approval-cache.ts
+--apply`, which copies the approval fields from the record-id row, so run it
+after that row is current. Any later registry event for the record also
+repairs both rows.
 
 **Dispatch-time consequence.** In strict enforcement mode, the workload-
 identity gate (Decision #6, engine position 3) refuses dispatch to any
@@ -485,6 +586,80 @@ The gate resolves the `sourceProjectId` from the registry record (via
 `get_source_project_id` in Python), then reads
 `AgentDesignAssessmentsTable` by `projectId`.
 
+#### Design assessment mutations
+
+The assessment is created and completed through two AppSync mutations in
+`backend/src/lambda/agent-design-assessment-resolver.ts`. Both need the
+`assessment:submit` permission (architect, project manager, admin) and project
+access in the caller's organisation.
+
+- `startAgentDesignAssessment` is idempotent. When a row exists for the
+  Project it returns that row, pending or completed, and writes nothing. It
+  never resets a completed assessment.
+- `submitAgentDesignAssessment` is terminal. The first valid submit sets
+  `completedAt`; a second submit is refused. The server checks the content
+  before any write and names the field in the error:
+  - `accessibleDataSources` and `primaryRiskAreas`: 1 to 20 entries; each
+    entry is trimmed, non-empty and at most 200 characters.
+  - each `dimensionRanking` rationale: trimmed, non-empty, at most 2,000
+    characters.
+  - `archetypeConfidence`, when given: a finite number from 0 to 1. The
+    default is 1.0.
+  - The stored values are the trimmed ones.
+
+The frontend has a service (`frontend/src/services/designAssessmentService.ts`)
+for get, start and submit, and a form
+(`frontend/src/components/DesignAssessmentForm.tsx`). The form calls get, calls
+start only when get returns null, reuses a PENDING row, and shows a completed
+row read-only. It applies the same content limits before submit
+(`frontend/src/utils/designAssessmentRules.ts`), keeps an unsent draft per user
+and Project in localStorage, and asks for confirmation because a submitted
+assessment cannot be changed.
+
+#### Completing the assessment in the UI
+
+The Project page (`ProjectWorkspace`) shows a design-assessment strip under the
+phase progress bar (`frontend/src/components/DesignAssessmentPanel.tsx`):
+
+- A status chip reads **No assessment**, **In progress** (a started row without
+  `completedAt`) or **Completed**, or **Status unavailable** when the read
+  fails. The strip only reads; opening a Project never starts a row.
+- **Complete design assessment** (**Continue** for an in-progress row) opens the
+  form in a dialog. A submit sets `completedAt`, which the C3 phase gate
+  (`checkC3Assessment` in `backend/src/lambda/project-resolver.ts`) and the
+  fabrication gate read.
+- Who can submit: architect, project manager and admin. The UI mirrors the rule
+  (`frontend/src/utils/designAssessmentRoleGate.ts`); the server decides. Other
+  roles see the action inactive but focusable, with "Ask an architect or project
+  manager to complete the design assessment".
+- A submitted assessment cannot be changed. **View design assessment** shows it
+  read-only to every role, with who submitted it (the stored user id) and when.
+- Existing Projects get no backfill and no grandfather flag; each one is
+  completed in the UI. To list them, run
+  `npm run report:projects-without-assessment -- --env <env> --region <region>`
+  (read-only; see `backend/scripts/README.md`).
+
+A request that carries no Project id is judged by the organisation's
+enforcement mode (CIT-681, CIT-714). Under `strict`, or when the mode cannot
+be read, the gate writes a deny finding to the governance ledger and refuses
+the request (`ProjectIdRequiredError`). Under `shadow` it writes a would-block
+finding and proceeds. Under `permissive` it proceeds as before. A request
+that carries a Project id is checked against its design assessment in every
+mode, as before.
+
+The intake path sends its session id, which is the Project id, in
+`agent_input.projectId`. A Supervisor fabrication carries no Project id, and
+none is invented for it, so `strict` refuses it. The Supervisor drops any
+Project id or `grandfathered` key the model puts in its tool input when the
+message goes to the fabricator queue, and the gate ignores `grandfathered` on a
+request with no Project id. The Supervisor picks the queue itself
+(CIT-772): the system `fabricator` agent goes to `FABRICATOR_QUEUE_URL`, every
+other agent to `WORKER_QUEUE_URL`, and an agent config's `action.target` is
+not used for routing (a mismatch is logged). With the variable unset the
+Supervisor sends nothing. The rules, the finding and
+the grants are in
+[GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#56-fabrication-needs-a-project-id-cit-681-cit-714).
+
 ### Per-registryId authority units (US-ARB-014, Decision #9)
 
 Decision #9 renames `AuthorityUnit.appId` to `AuthorityUnit.registryId`. One
@@ -559,9 +734,16 @@ An agent fabricated through intake carries the intake session id as `sourceProje
 
 An agent fabricated by the Supervisor inside an orchestration carries the orchestration id as `sourceProjectId`. `create_orchestration` (`arbiter/supervisor/index.py`) mints that id as a new uuid, so it names no project, and every cut of such an agent is refused until the follow-up maps it to a real project.
 
+- **Evidence freshness (CIT-766).** The eval run must have started at or after
+  the record's `updatedAt`; otherwise the cut is refused. At promotion the gate
+  refuses a candidate that pins the baseline release's own eval run with a
+  different agent config digest (`EVIDENCE_NOT_FRESH`). See
+  [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#3-cutting-a-release-prerequisite).
+
 Order at the cut: permission, record organisation, record binding, record
-status, spec organisation, project binding, spec status. Organisation
-refusals are opaque ("not found", no id, no status), so a caller learns
+status, spec organisation, project binding, spec status, then the eval run
+(organisation, status, agent, suite, and run start against the record's last
+change). Organisation refusals are opaque ("not found", no id, no status), so a caller learns
 nothing about another tenant's rows; the binding refusals name no id and are
 only reachable for rows of the caller's own organisation.
 
@@ -682,27 +864,49 @@ An idempotent re-registration of an existing record writes no content and is not
 
 ### How readers resolve a record
 
-| Record | Worker (`load_file_from_s3_into_tmp`) and `getAgentCode` |
-|--------|-----------------------------------------------------------|
-| **Bound** (has `codeSha256` or `codeKey`) | Reads `agents/{recordId}/{basename}` only. There is no flat fallback: a missing object is an error (`getAgentCode` reports no code). A `codeKey` naming any other key is refused. The object's SHA-256 must equal `codeSha256`; a mismatch is refused and the downloaded file is removed. A malformed digest value fails the check rather than turning the record back into a legacy one. |
-| **Legacy** (neither field) | Reads the scoped key, then falls back to the shared flat key `agents/{basename}`. Each flat read logs a warning and emits the `LegacyAgentKeyFallback` metric. |
+A record's code is read only from the key its own record names. There is no other worker or resolver path: neither the worker nor `getAgentCode` reads the shared flat key `agents/{basename}`. The one remaining reader is the operator script `backend/scripts/reconcile-seeded-rows.ts`, which copies a flat seeded object to its scoped key when it collapses a legacy twin pair; it serves no request. `basename` comes from `config.filename`, which the creator of a record chooses, so a flat read would let one tenant load or read another tenant's object by naming its file (Continuum finding 01a25ce23522, CIT-750).
 
-`registry-sync` copies `codeKey` and `codeSha256` from the record into the AgentConfig cache row (`buildAgentCacheRecordBase`), which is where the worker reads them. The worker follows a thin pointer row to its canonical row and takes the binding from the canonical row.
+The IAM grants follow the same rule (CIT-759). The worker role and the `getAgentCode`/`updateAgentCode` resolver role can read only record-scoped keys of the code bucket (`agents/*/*`), and the resolver writes only there, so neither role can read a key directly under `agents/` even if a record names one. Two roles can still read such a key: the fabricator role (a bucket-wide read/write grant, since it also reads tool code and writes agent code) and the `SeedAgentConfigFunction` role (read and put on `agents/*` for the modules it seeds). The operator scripts `reconcile-seeded-rows.ts` and `bind-flat-agent-code.ts` read flat keys with the operator's own credentials, not a stack role. `backend/test/agent-code-s3-read-scope.guard.test.ts` fails when any other role gains that read.
 
-`updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and a legacy record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
+| Record | Worker (`load_file_from_s3_into_tmp`) | `getAgentCode` |
+|--------|----------------------------------------|----------------|
+| **Bound** (has both `codeKey` and `codeSha256`) | Reads `codeKey`, which must equal `agents/{recordId}/{basename}`; any other value is refused. The object's SHA-256 must equal `codeSha256`; a mismatch is refused and the downloaded file is removed. A missing object is an error. | Reads the same key and checks the same digest. A missing object reports no code (the editor's starter template). A mismatch or a `codeKey` naming another key is refused. |
+| **Not bound** (lacks `codeKey`, `codeSha256` or both, or a value is empty or not a string; also a call without a record id) | Fails closed with `AgentCodeNotBoundError` before any S3 call. The node fails, the worker logs `agent_code_unbound` and emits `UnboundAgentCodeRefused`. | Reads nothing and returns the starter template, with an `agent_code_unbound` warning. |
 
-### The `LegacyAgentKeyFallback` metric
+`getAgentCode` takes the binding from the record's custom metadata. A record with none there falls back to the pair on its AgentConfig cache row, which is where the worker reads it; a platform record written by the seeder carries the pair only there.
+
+`registry-sync` copies `codeKey` and `codeSha256` from the record into the AgentConfig cache row (`buildAgentCacheRecordBase`). The worker follows a thin pointer row to its canonical row and takes the binding from the canonical row.
+
+`updateAgentCode` writes the new code to the scoped key and then re-stamps `codeKey` and `codeSha256` on the record, so an edited agent passes the digest check and an unbound record becomes bound on its first edit. The stamp is a content edit of the record: a record that was APPROVED or PENDING_APPROVAL is already returned to DRAFT by the approval invalidation that precedes the write. If the stamp fails, the update fails; the record's digest then does not match the new code and readers refuse it until the update is retried.
+
+### The `UnboundAgentCodeRefused` metric
 
 | Emitter | Namespace | Dimension |
 |---------|-----------|-----------|
 | Worker (`arbiter/workerWrapper`, via `emf_metrics`) | `Citadel/Workflows` | `Site` = `load_file_from_s3_into_tmp` |
-| `getAgentCode` (`backend/src/lambda/agent-code-resolver.ts`) | `Citadel/AgentCodeKey` | `Site` = `getAgentCode` |
 
-A non-zero value counts reads of the shared flat key by records that were not bound. It is the signal for the later slice that retires the flat fallback.
+A non-zero value counts dispatches refused because the agent's record names no code key and digest. The metric replaces `LegacyAgentKeyFallback`, which counted reads of the flat key and is no longer emitted.
 
 ### Migration note
 
-Records created before this binding (including every hand-authored agent) carry neither field and keep the flat-key fallback for now. They are migrated in a later slice. The rule that attributes a shared flat object to one record is not decided yet, because the flat namespace was shared across tenants; until it is, those records are not bound and the metric above counts their reads.
+Records created before the binding (including hand-authored agents) carry neither field. They no longer run: the worker fails the node and `getAgentCode` shows the starter template. Their owner re-saves the code in the agent editor. `updateAgentCode` writes `agents/{recordId}/{basename}` and stamps both fields, and the record is returned to DRAFT and re-approved as for any code change. The flat objects that earlier deploys left under `agents/{basename}` are no longer read by the worker or by `getAgentCode`; only the operator script `backend/scripts/reconcile-seeded-rows.ts` still copies a flat seeded object to its scoped key. They stay in the bucket until an operator removes them; no attribution rule was needed because no request path migrates from them.
+
+### Binding records that were never bound (CIT-761)
+
+`backend/scripts/bind-flat-agent-code.ts` (`npm run agents:bind-flat-code`) binds the unbound tenant records of one organisation in a non-production environment. For each canonical agent row of that organisation that does not carry both `codeKey` and `codeSha256` (the rule the resolver applies: a record with one of them, or an empty one, is unbound) and whose `config.filename` names an existing object directly under `agents/`, it returns an APPROVED or PENDING_APPROVAL record to DRAFT, copies `agents/{basename}` to `agents/{recordId}/{basename}`, and stamps `codeKey` and the SHA-256 of the copy on the registry record. The demotion and the stamp are the functions `updateAgentCode` uses (`invalidateApprovalForCodeChange`, `stampCodeBinding`), so a bound record looks the same as one saved in the editor. A record is DRAFT afterwards, so its owner resubmits it and an approver reviews the code before approving. The script never changes or deletes a flat object, never writes the agents table, and is dry run by default. A row whose file is missing, or that has no file name, is reported and left alone. The procedure is in [RUNBOOKS.md](RUNBOOKS.md#binding-unbound-agent-code).
+
+### Seeded agent rows
+
+`arbiter/seedConfig/index.py` seeds the system agents (`fabricator`, `demo-echo-agent`, `demo-router-agent`, and in non-production `smoke-idempotency-agent`). For each one it writes a canonical row (key `agentId` = the registry record id) and a thin pointer row (key = the agent name, `_canonicalRecordId` = the record id). The release gates read the creation time from the canonical row's `createdAt`, so the seeder stamps it:
+
+- The value is the registry record's creation time from `list_agent_records`: for an existing record, and for a record created by this run once it has settled (the `CreateRegistryRecord` response carries no creation time). It is written as `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC, truncated to milliseconds), the form of every other row, because the gate compares the strings lexicographically.
+- When the registry gives no creation time (or a value that is not a timestamp), the seeder reads the `createdAt` the canonical row already holds and writes that back. A re-seed never replaces a stored `createdAt` with nothing. If that read fails, the row is still written, without `createdAt`, and the seeder logs a warning.
+- When the registry gives a creation time, it is written even if the row holds a different value, so a wrong value is corrected by the next seed.
+- The pointer row carries no `createdAt`; the step runner follows `_canonicalRecordId` to the canonical row.
+
+Each seeded row that has a module (`demo-echo-agent`, `demo-router-agent`, and in non-production `smoke-idempotency-agent`) carries `codeKey` and `codeSha256`, because the worker loads an agent only from the key and digest its record names. `codeKey` is `agents/{recordId}/{basename}` (`agents/{agentName}/{basename}` when no registry record exists), and `codeSha256` is the SHA-256 of the module bundled with the seeder. The seeder writes the module bytes to that key on every run, so the object always matches the digest, and it writes nothing under the flat `agents/{basename}` key. The `fabricator` row has no module and carries neither field.
+
+The seeder's role may call `dynamodb:GetItem` on the agents table with `ProjectionExpression` `createdAt` only (`backend/lib/arbiter-stack.ts`). A row that was seeded before this change and has no `createdAt` gets one the next time the seed runs: the seed source is part of the custom resource's `ModuleDigest`, so the next deploy of the arbiter stack re-invokes it.
 
 ## Imported Agent Records (Agent Import)
 
@@ -745,7 +949,7 @@ interface AgentOrigin {
 }
 ```
 
-Secrets are never inlined — `auth.secretRef` points at a Secrets Manager ARN; a raw secret submitted at import time is persisted there and only the reference is stored on the record.
+Secrets are never inlined — `auth.secretRef` points at a Secrets Manager ARN; a raw secret submitted at import time is persisted there and only the reference is stored on the record. A client never supplies the reference (`importAgent`, `testImportedAgent` and `probeAgentCandidate` refuse `invocationSecretRef`), and the `config` returned to clients omits `auth.secretRef`.
 
 ### AgentCustomMetadata import sub-blocks
 
@@ -758,7 +962,7 @@ Each sub-block lives inside the serialized `AgentCustomMetadata`, is written by 
 | `reachability` | `probeImportReachability` | `{ reachable, classification:'reachable'\|'unreachable'\|'unverifiable_private'\|'no_endpoint', detail?, checkedAt }` |
 | `gatewayPublication` | `publishImportToGateway` / `unpublishImportFromGateway` | `{ status:'published'\|'unpublished', targetType:'mcpServer', gatewayId, gatewayTargetId, credentialProviderArn?, publishedAt, publishedBy }` |
 
-`getResource('agent', …)` still classifies the record as an agent purely by the presence of a `manifest` (the agent/tool discriminator), so imported records always carry a manifest. The full discover → describe → register → govern → invoke pipeline, the GraphQL surface, and the emitted events are documented in [docs/AGENT_IMPORT.md](AGENT_IMPORT.md) and [docs/EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md).
+`getResource('agent', …)` classifies an imported record by its `citadelKind` stamp (`agent`), as it does every record (see [Record kind](#record-kind)); imported records also carry a `manifest`. The full discover → describe → register → govern → invoke pipeline, the GraphQL surface, and the emitted events are documented in [docs/AGENT_IMPORT.md](AGENT_IMPORT.md) and [docs/EVENTBRIDGE_CATALOG.md](EVENTBRIDGE_CATALOG.md).
 
 ## Migration Guide — AgentApp to RegistryRecord
 
@@ -907,9 +1111,13 @@ def list_agent_records(
 ```
 
 Wraps `ListRegistryRecords` and paginates to completion. Each item in the
-returned list has `recordId`, `name`, `status`, and `updatedAt` only —
-summary records do not include `customDescriptorContent`. Callers needing
-custom metadata must follow up with `get_agent_record`.
+returned list has `recordId`, `name`, `status`, `createdAt` and `updatedAt`
+only — summary records do not include `customDescriptorContent`. Callers
+needing custom metadata must follow up with `get_agent_record`. Both
+timestamps are returned as the registry gave them (`datetime` objects from
+boto3, as in `get_agent_record`); `createdAt` is `None` when the summary has
+none. `arbiter/seedConfig/index.py` reads `createdAt` here to stamp the
+seeded agent rows (see [Seeded agent rows](#seeded-agent-rows)).
 
 ### PR 4 usage example — fabricator design-assessment gate
 

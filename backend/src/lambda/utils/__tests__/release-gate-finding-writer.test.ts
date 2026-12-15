@@ -46,6 +46,7 @@ function findingInput(
     releaseId: "release-1",
     decidedBy: "user-architect",
     decision: "deny",
+    expectedPointerVersion: 1,
     reasons: ["MATERIAL_REGRESSION", "THRESHOLD_FAILED"],
     scoreVector: [
       { dimension: "task_success", passRate: 0.5, scoredCount: 10 },
@@ -231,4 +232,39 @@ describe("writeReleaseGateFinding", () => {
     ];
     expect(tsFieldNames).toEqual(["traceId", "runId"]);
   });
+
+  describe("ledger key names the promotion attempt (CIT-754)", () => {
+    async function idOf(
+      overrides: Partial<ReleaseGateFindingInput>,
+    ): Promise<unknown> {
+      ddbMock.reset();
+      ddbMock.on(PutCommand).resolves({});
+      await writeReleaseGateFinding(findingInput(overrides));
+      return (
+        ddbMock.commandCalls(PutCommand)[0].args[0].input.Item as Record<
+          string,
+          unknown
+        >
+      ).findingId;
+    }
+
+    test("a retry of the same attempt (same pointer version, same decider) writes the same id", async () => {
+      expect(await idOf({ expectedPointerVersion: 4 })).toBe(
+        await idOf({ expectedPointerVersion: 4 }),
+      );
+    });
+
+    test("the same release promoted again after the pointer moved writes a different id", async () => {
+      expect(await idOf({ expectedPointerVersion: 4 })).not.toBe(
+        await idOf({ expectedPointerVersion: 6 }),
+      );
+    });
+
+    test("another decider against the same pointer writes a different id", async () => {
+      expect(
+        await idOf({ expectedPointerVersion: 4, decidedBy: "user-a" }),
+      ).not.toBe(await idOf({ expectedPointerVersion: 4, decidedBy: "user-b" }));
+    });
+  });
+
 });

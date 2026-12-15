@@ -229,7 +229,7 @@ describe("registry-agent-record-resolver — grantAppAccess/revokeAppAccess owne
         makeEvent(
           "grantAppAccess",
           { appId: APP_ID, userId: "target-user", role: "viewer" },
-          { userId: "admin-user", orgId: "unrelated-org", groups: ["admin"] },
+          { userId: "admin-user", orgId: APP_ORG, groups: ["admin"] },
         ),
       );
 

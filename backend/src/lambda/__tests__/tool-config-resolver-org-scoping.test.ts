@@ -24,6 +24,13 @@
 jest.mock("../../utils/write-gate", () => ({
   assertWriteAllowed: jest.fn().mockResolvedValue(undefined),
 }));
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4). The mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
 
 import {
   DynamoDBDocumentClient,
@@ -137,6 +144,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
     // GetItem (undefined response) is a harness gap: default to "no decision record".
     dynamoMock.on(GetCommand).resolves({});
     jest.clearAllMocks();
+    mockRoleGateMode.mockResolvedValue("shadow");
     _resetRegistryService();
   });
 
@@ -195,7 +203,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
     });
 
-    test("admin bypasses the org check", async () => {
+    test("a platform admin may write another organisation's row while the role gate is shadow", async () => {
       dynamoMock.on(GetCommand).resolves({
         Item: {
           toolId: "t1",
@@ -318,7 +326,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(1);
     });
 
-    test("admin bypasses the org check", async () => {
+    test("a platform admin may write another organisation's row while the role gate is shadow", async () => {
       dynamoMock.on(GetCommand).resolves({
         Item: { toolId: "t1", orgId: ORG_A, config: "{}", state: "active" },
       });
@@ -441,7 +449,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       expect(result.toolId).toBe("t1");
     });
 
-    test("admin bypasses the org check", async () => {
+    test("a platform admin may write another organisation's row while the role gate is shadow", async () => {
       mockGetResource.mockResolvedValue({
         recordId: "t1",
         name: "Tool1",
@@ -578,7 +586,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       expect(mockDeleteResource).toHaveBeenCalledWith("tool", "t1");
     });
 
-    test("admin bypasses the org check", async () => {
+    test("a platform admin may write another organisation's row while the role gate is shadow", async () => {
       mockGetResource.mockResolvedValue({
         recordId: "t1",
         name: "Tool1",
@@ -875,7 +883,7 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       expect(result?.toolId).toBe("t1");
     });
 
-    test("admin bypasses the org check", async () => {
+    test("a platform admin may write another organisation's row while the role gate is shadow", async () => {
       dynamoMock.on(GetCommand).resolves({
         Item: { toolId: "t1", orgId: ORG_A, config: "{}", state: "active" },
       });
@@ -968,6 +976,134 @@ describe("tool-config-resolver — org scoping (finding 13065e38)", () => {
       );
 
       expect(result).toBeNull();
+    });
+  });
+  // ─── CIT-657 PR 4: platform-admin writes are confined (strict) ───────
+  describe("platform-admin write confinement (CIT-657 PR 4)", () => {
+    const adminB = () => eventForOrg(ORG_B, true).identity;
+    const adminNoOrg = () => eventForOrg(undefined, true).identity;
+    const toolRow = {
+      toolId: "t1",
+      orgId: ORG_A,
+      config: "{}",
+      state: "active",
+    };
+    const registryRecord = {
+      recordId: "t1",
+      name: "Tool1",
+      description: "{}",
+      status: "APPROVED",
+      customDescriptorContent: JSON.stringify({ orgId: ORG_A }),
+    };
+
+    test.each(["updateToolConfig", "deleteToolConfig"])(
+      "legacy %s: strict refuses an org-b admin on an org-a row before any write",
+      async (field) => {
+        mockRoleGateMode.mockResolvedValue("strict");
+        process.env.REGISTRY_ENABLED = "false";
+        dynamoMock.on(GetCommand).resolves({ Item: toolRow });
+        const args =
+          field === "updateToolConfig"
+            ? { input: { toolId: "t1", config: "{}" } }
+            : { toolId: "t1" };
+        await expect(handler(makeEvent(field, args, adminB()))).rejects.toThrow(
+          CrossOrgAccessError,
+        );
+        expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+        expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
+      },
+    );
+
+    test.each(["updateToolConfig", "deleteToolConfig"])(
+      "registry %s: strict refuses an org-b admin on an org-a record before any write",
+      async (field) => {
+        mockRoleGateMode.mockResolvedValue("strict");
+        process.env.REGISTRY_ENABLED = "true";
+        process.env.REGISTRY_ID = "test-registry";
+        mockGetResource.mockResolvedValue(registryRecord);
+        const args =
+          field === "updateToolConfig"
+            ? { input: { toolId: "t1", config: "{}" } }
+            : { toolId: "t1" };
+        await expect(handler(makeEvent(field, args, adminB()))).rejects.toThrow(
+          CrossOrgAccessError,
+        );
+        expect(mockUpdateResource).not.toHaveBeenCalled();
+        expect(mockUpdateResourceStatus).not.toHaveBeenCalled();
+        expect(mockDeleteResource).not.toHaveBeenCalled();
+      },
+    );
+
+    test("strict refuses an admin with no organisation claim on every path", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      process.env.REGISTRY_ENABLED = "false";
+      dynamoMock.on(GetCommand).resolves({ Item: toolRow });
+      await expect(
+        handler(
+          makeEvent(
+            "updateToolConfig",
+            { input: { toolId: "t1", config: "{}" } },
+            adminNoOrg(),
+          ),
+        ),
+      ).rejects.toThrow(CrossOrgAccessError);
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+    });
+
+    test("strict passes an admin writing a row of its own organisation", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      process.env.REGISTRY_ENABLED = "false";
+      dynamoMock
+        .on(GetCommand)
+        .resolves({ Item: { ...toolRow, orgId: ORG_B } });
+      dynamoMock.on(PutCommand).resolves({});
+      await handler(
+        makeEvent(
+          "updateToolConfig",
+          { input: { toolId: "t1", config: "{}" } },
+          adminB(),
+        ),
+      );
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
+    });
+
+    test("shadow allows the cross-organisation write and counts one would-block", async () => {
+      mockRoleGateMode.mockResolvedValue("shadow");
+      process.env.REGISTRY_ENABLED = "false";
+      dynamoMock.on(GetCommand).resolves({ Item: toolRow });
+      dynamoMock.on(PutCommand).resolves({});
+      const log = jest
+        .spyOn(console, "log")
+        .mockImplementation(() => undefined);
+      await handler(
+        makeEvent(
+          "updateToolConfig",
+          { input: { toolId: "t1", config: "{}" } },
+          adminB(),
+        ),
+      );
+      const wouldBlock = log.mock.calls.filter((c) =>
+        String(c[0]).includes("PlatformAdminWriteWouldBlock"),
+      );
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(1);
+      expect(wouldBlock).toHaveLength(1);
+      log.mockRestore();
+    });
+
+    test("a non-admin of another organisation is refused whatever the mode", async () => {
+      mockRoleGateMode.mockResolvedValue("shadow");
+      process.env.REGISTRY_ENABLED = "false";
+      dynamoMock.on(GetCommand).resolves({ Item: toolRow });
+      await expect(
+        handler(
+          makeEvent(
+            "deleteToolConfig",
+            { toolId: "t1" },
+            eventForOrg(ORG_B).identity,
+          ),
+        ),
+      ).rejects.toThrow(CrossOrgAccessError);
+      expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
     });
   });
 });

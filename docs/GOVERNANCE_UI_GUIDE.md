@@ -322,6 +322,16 @@ top let you narrow by decision, workflow ID, time window, and reason
 token. A pagination bar at the bottom lets you walk back further in
 history.
 
+The time window opens at the last 7 days, the same window the Mismatch
+heatmap (Section 7.4) opens with, so a finding the heatmap counts is
+on the Ledger. When you arrive from a heatmap cell, the window and the
+decision of that cell are set instead (the window shows as a custom
+range). A filtered page is filled to its size before it is returned:
+the service keeps reading until the page holds 50 matching rows, the
+data ends, or a read bound of 20 DynamoDB pages is reached, so a page
+shorter than 50 rows with a `Load more` button means the bound was
+reached, not that nothing else matches.
+
 Click any row to open a side drawer with the full decision trace:
 the eight pipeline steps the engine ran, the authority units it
 considered, the rules it applied, and the reason tokens it produced.
@@ -397,7 +407,8 @@ shadow soak.
 decisions during that hour-of-day across the seven-day window.
 Hotter cells are darker. Hover a cell for a popover that lists the
 top `(workflow_id, reason)` tuples that contributed to its count;
-click the cell to open the Ledger pre-filtered to the same hour.
+click the cell to open the Ledger with the same hour and the cell's
+dominant decision already set.
 
 **Common workflows.**
 
@@ -586,6 +597,10 @@ move the slider. The four possible recommendations are:
 - **`keep-both-strong-evidence`** — overwhelming overlap with
   unique catches in both layers; both are necessary.
 - **`deferred-90d`** — not enough data; revisit in 90 days.
+  The page shows this when the window holds no worker-tool-handler
+  `deny` finding. Permit findings are not counted, so a window with
+  tool-handler permits only still shows it. The card names the window
+  (start date, end date, days) and the deny counts of both scopes.
 
 Click any slice of the Venn to list the `(workflow_id, reason)`
 tuples that contributed to it.

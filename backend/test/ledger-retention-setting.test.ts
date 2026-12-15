@@ -52,6 +52,7 @@ const NODE_WRITERS: Record<string, string[]> = {
     "user-management-resolver.handler",
     "organization-resolver.handler",
     "workflow-resolver.handler",
+    "datastore-resolver.handler",
   ],
   registry: ["registry-agent-record-resolver.handler"],
   gateway: ["app-publish-handler.handler"],
@@ -64,6 +65,12 @@ const NODE_WRITERS: Record<string, string[]> = {
   arbiter: [
     "tool-approval-resolver.handler",
     "approval-policy-resolver.handler",
+    "cap-docparse-broker.handler",
+    "cap-mail-broker.handler",
+    // CIT-785: every capability broker writes a ledger row per call.
+    "cap-http-broker.handler",
+    // CIT-788: the MCP broker writes one too.
+    "cap-mcp-broker.handler",
   ],
 };
 
@@ -72,6 +79,12 @@ const PYTHON_WRITER_PREFIXES = [
   "WorkerAgentWrapper",
   "SupervisorAgent",
   "OrchestrationWatchdogFunction",
+  // CIT-681: the design-assessment gate writes a finding for a request with
+  // no Project id.
+  "FabricatorAgent",
+  // CIT-817: the step runner's authority gate writes one finding per node
+  // dispatch.
+  "StepRunnerFunction",
 ];
 
 type FnResource = {

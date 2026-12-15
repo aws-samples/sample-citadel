@@ -55,7 +55,7 @@ def _unit(unit_id, agent_id, domain='*', registry_id='app-1'):
 def _contract(contract_id, a, b):
     return CompositionContract(
         contract_id=contract_id, party_a=a, party_b=b,
-        authority_precedence=a, invariants=[f'invariant-of-{contract_id}'],
+        authority_precedence=a,
     )
 
 
@@ -67,8 +67,8 @@ def _case(case_id, pattern, encoded_by='operator@example.invalid'):
 
 
 _LAYER = ConstitutionalLayer(
-    layer_id='global-constitution', layer_type='global',
-    applies_to=['someone-else'], rules=[{'field': 'x', 'operator': 'exists'}],
+    layer_id='global-constitution',
+    rules=[{'field': 'x', 'operator': 'exists'}],
 )
 
 
@@ -201,9 +201,7 @@ class TestEverythingElseIsUnchanged:
         projected = project_for_requesting_agent(state, AGENT)
 
         (layer,) = projected.constitutional_layers
-        assert (layer.layer_id, layer.layer_type, layer.rules, layer.parent_layer_id) == (
-            _LAYER.layer_id, _LAYER.layer_type, _LAYER.rules, _LAYER.parent_layer_id,
-        )
+        assert (layer.layer_id, layer.rules) == (_LAYER.layer_id, _LAYER.rules)
         assert projected.enforcement_mode == 'shadow'
         assert projected.effective_at == '2026-02-02T00:00:00Z'
         assert projected.loaded_at == 12.0
@@ -224,9 +222,10 @@ class TestEverythingElseIsUnchanged:
 
 
 class TestFieldsTheEngineNeverReadsAreBlanked:
-    """``applies_to``, ``scope_of_applicability`` and ``delegation_source`` are
-    read by the loader and the seed tools only, never by the engine or by the
-    child's gates, so the projection does not hand them to agent code."""
+    """``scope_of_applicability`` and ``delegation_source`` are read by the
+    loader and the seed tools only, never by the engine or by the child's
+    gates, so the projection does not hand them to agent code. The contract and
+    layer fields the engine never reads are not loaded at all (CIT-687)."""
 
     def test_delegation_source_is_blanked_on_kept_units(self):
         unit = _unit('own', AGENT)
@@ -248,13 +247,20 @@ class TestFieldsTheEngineNeverReadsAreBlanked:
         assert [e.scope_of_applicability for e in projected.case_law] == [{}]
         assert entry.scope_of_applicability == {'org': 'org-b'}
 
-    def test_applies_to_is_blanked_on_layers_and_the_rest_of_the_layer_is_kept(self):
-        projected = project_for_requesting_agent(_state(), AGENT)
+    def test_layers_and_contracts_carry_no_unread_field_to_project(self):
+        import dataclasses
+
+        state = _state(composition_contracts=[_contract('own-echo', AGENT, 'tool:echo')])
+
+        projected = project_for_requesting_agent(state, AGENT)
 
         (layer,) = projected.constitutional_layers
-        assert layer.applies_to == []
+        assert {f.name for f in dataclasses.fields(layer)} == {'layer_id', 'rules'}
         assert layer.rules == _LAYER.rules
-        assert _LAYER.applies_to == ['someone-else']
+        (contract,) = projected.composition_contracts
+        assert not {'invariants', 'stop_rights'} & {
+            f.name for f in dataclasses.fields(contract)
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +349,7 @@ def _worlds(draw, request=None):
     layers = []
     if draw(st.booleans()):
         layers.append(ConstitutionalLayer(
-            layer_id='layer', layer_type='global',
+            layer_id='layer',
             rules=[{
                 'field': 'env', 'operator': draw(st.sampled_from(['eq', 'neq', 'exists'])),
                 'value': draw(st.sampled_from(_ENV)),
@@ -467,7 +473,7 @@ def test_projection_leaks_no_row_pinned_to_another_agent(world, agent):
 
 
 def _with_noise_in_the_blanked_fields(world):
-    """A copy of ``world`` whose three blanked fields hold values."""
+    """A copy of ``world`` whose two blanked fields hold values."""
     return replace(
         world,
         authority_units=[
@@ -475,10 +481,6 @@ def _with_noise_in_the_blanked_fields(world):
         ],
         case_law=[
             replace(e, scope_of_applicability={'noise': 'yes'}) for e in world.case_law
-        ],
-        constitutional_layers=[
-            replace(layer, applies_to=['noise-agent', *_AGENTS])
-            for layer in world.constitutional_layers
         ],
     )
 
@@ -494,4 +496,3 @@ def test_blanked_fields_do_not_change_what_the_engine_decides(scenario):
     assert _decided(projected, request) == _decided(noisy, request)
     assert all(u.delegation_source is None for u in projected.authority_units)
     assert all(e.scope_of_applicability == {} for e in projected.case_law)
-    assert all(layer.applies_to == [] for layer in projected.constitutional_layers)

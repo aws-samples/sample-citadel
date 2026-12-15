@@ -44,8 +44,6 @@ _WILDCARD_UNIT = AuthorityUnit(
 )
 _GLOBAL_LAYER = ConstitutionalLayer(
     layer_id='global-constitution',
-    layer_type='global',
-    applies_to=[],
     rules=[
         {
             'field': 'audit.record_produced', 'operator': 'eq', 'value': True,
@@ -190,6 +188,29 @@ class TestEnforcementMode:
         gate = _gate(mode='strict')
 
         assert gate.evaluate('other_tool', 'tu-1', {}).refuse is False
+
+    def test_bypass_set_after_the_gate_is_built_does_not_lift_enforcement(
+        self, monkeypatch
+    ):
+        gate = _gate(mode='strict')
+        monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'true')
+
+        verdict = gate.evaluate('other_tool', 'tu-1', {})
+
+        assert verdict.refuse is True
+        assert verdict.would_block is False
+
+    def test_bypass_cleared_after_the_gate_is_built_keeps_the_bypass(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'true')
+        gate = _gate(mode='strict')
+        monkeypatch.delenv('ARBITER_GOVERNANCE_BYPASS')
+
+        verdict = gate.evaluate('other_tool', 'tu-1', {})
+
+        assert verdict.refuse is False
+        assert verdict.would_block is True
 
 
 class TestFailClosed:

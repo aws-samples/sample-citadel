@@ -19,8 +19,11 @@ process.env.EVENT_BUS_NAME = "citadel-agents-test";
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("org-a"),
   isAdminFromEvent: jest.fn().mockReturnValue(false),
-  assertRowOrg: jest.fn(),
   deriveRoles: jest.fn().mockReturnValue(["architect"]),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
+  assertRowOrg: jest.fn(),
 }));
 
 const mockTestConnection = jest.fn();

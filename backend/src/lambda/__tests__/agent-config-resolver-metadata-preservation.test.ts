@@ -125,7 +125,11 @@ jest.mock("../../utils/agent-referrers", () => ({
 describe("updateAgentConfigRegistry metadata preservation (CIT-607)", () => {
   const originalEnv = process.env;
   const eventWithOrg = {
-    identity: { claims: { "custom:organization": "test-org-a" } },
+    // CIT-767: the caller created the stored DRAFT (serverOwned.createdBy).
+    identity: {
+      sub: "user-1",
+      claims: { "custom:organization": "test-org-a" },
+    },
   };
 
   const serverOwned = {

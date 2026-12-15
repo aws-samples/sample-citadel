@@ -17,18 +17,11 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import { getAdapter } from "./adapters/registry";
 import { AuthenticationMethod, type ConnectorAdapter } from "../adapters/base";
-import {
-  PolicyManager,
-  type AssumeTrustContext,
-  type ScopedCredentials,
-} from "../utils/policy-manager";
+import { PolicyManager, type ScopedCredentials } from "../utils/policy-manager";
 import type { RoleTagInput } from "../utils/policy-manager";
 import { getDataStoreOperations } from "../utils/operations-registry";
-import {
-  extractOrgFromEvent,
-  isAdminFromEvent,
-  assertRowOrg,
-} from "../utils/auth-event";
+import { extractOrgFromEvent, isAdminFromEvent } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import {
   ConflictError,
@@ -37,22 +30,33 @@ import {
   ValidationError,
 } from "./adapters/errors";
 import {
-  assertCrossAccountRole,
-  assertSameAccountArn,
-  ArnRejectedError,
-  emitArnRefused,
-} from "../utils/arn-safety";
+  assumeStoreScopedRole,
+  datastoreTrust,
+  isStrictConfigRefusal,
+  isTrustRefusal,
+  validateAnalysisRoleOnUpdate,
+  validateCrossAccountConfig,
+} from "./datastore-cross-account";
 import { computeTrustPath } from "../utils/trust-path";
-import {
-  OrgExternalIdError,
-  rejectClientExternalId,
-  resolveHopExternalId,
-} from "../utils/external-id";
+import { rejectClientExternalId } from "../utils/external-id";
+import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { SECRET_FIELD_KEYS } from "../utils/secret-field-keys";
+import {
+  MAX_JSON_STRING_UNWRAP_DEPTH,
+  MAX_REDACT_DEPTH,
+  redactJsonEncodedString,
+} from "../utils/redact-json-string";
 import { redactSecrets } from "../utils/secret-patterns";
 import { redactPII } from "../utils/redact-pii";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { provisionerRoleTags } from "../utils/provisioner-role";
+import {
+  readTwinBucket,
+  readTwinPolicies,
+  readTwinResourceId,
+  readTwinTags,
+  readTwinTarget,
+} from "../utils/ds-read-twin";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { assertWriteAllowed, type WriteAction } from "../utils/write-gate";
 
@@ -83,6 +87,106 @@ async function getAdditionalTrustedPrincipals(): Promise<string[]> {
     _healthMonitorRoleArn = "";
   }
   return _healthMonitorRoleArn ? [_healthMonitorRoleArn] : [];
+}
+
+// --- Read-only twin role of an S3 data store (CIT-787, part 2) ---
+//
+// `citadel-ds-ro-<id>` grants s3:GetObject on the store's bucket and trusts
+// this function's role and the cap-docparse broker's role (named by an SSM
+// parameter the arbiter stack writes). The cap-docparse broker assumes it, with
+// a session policy for one object, to read a document for an agent. The twin
+// is an addition to the store, never a condition of it: a failure to make,
+// change or delete one is logged and does not fail the store operation. A store
+// without a twin is simply not readable by the broker (it fails closed), and
+// scripts/backfill-datastore-read-twins.ts makes the missing ones.
+
+const BROKER_ROLE_ARN_RE = /^arn:aws:iam::(\d{12}):role\/[\w+=,.@/-]+$/;
+
+/**
+ * The broker's role ARN from SSM, or undefined when it is not configured, not
+ * (yet) written or not a role of this account. Read every time, never cached: a
+ * miss before the arbiter stack is deployed must not stick to a warm function.
+ */
+async function getDocparseBrokerRoleArn(
+  accountId: string,
+): Promise<string | undefined> {
+  const name = process.env.DOCPARSE_BROKER_ROLE_PARAM;
+  if (!name) return undefined;
+  try {
+    const { SSMClient, GetParameterCommand } =
+      await import("@aws-sdk/client-ssm");
+    const result = await new SSMClient({}).send(
+      new GetParameterCommand({ Name: name }),
+    );
+    const value = result.Parameter?.Value?.trim();
+    const role = value ? BROKER_ROLE_ARN_RE.exec(value) : null;
+    return role && role[1] === accountId ? value : undefined;
+  } catch (err) {
+    console.warn("read twin: broker role parameter not readable", {
+      name,
+      err,
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Makes or refreshes the read-only twin of an S3 store from its config: the
+ * policy follows the bucket, the trust is set when the role is created. Never
+ * throws.
+ */
+async function syncReadTwin(args: {
+  dataStoreId: string;
+  orgId: string | undefined;
+  type: unknown;
+  config: unknown;
+  /** Looked up when the caller does not have it already. */
+  accountId?: string;
+  tags?: Record<string, string>;
+}): Promise<void> {
+  const { dataStoreId, orgId, type, config, tags } = args;
+  try {
+    const target = readTwinTarget(type, config);
+    if (!target) return;
+    const accountId =
+      args.accountId ?? (await policyManager.getAccountContext()).accountId;
+    const broker = await getDocparseBrokerRoleArn(accountId);
+    if (!broker) return;
+    await policyManager.ensureRole(
+      readTwinResourceId(dataStoreId),
+      readTwinPolicies(target.bucket),
+      accountId,
+      "datastore",
+      undefined,
+      [broker],
+      undefined,
+      { orgId, agentId: dataStoreId, tags: readTwinTags(tags) },
+    );
+  } catch (err) {
+    console.error("read twin: could not make or update the twin role", {
+      dataStoreId,
+      err,
+    });
+  }
+}
+
+/** Deletes the twin of an S3 store (it may exist whatever the SSM parameter says). Never throws. */
+async function removeReadTwin(
+  dataStoreId: string,
+  type: unknown,
+): Promise<void> {
+  if (type !== "S3") return;
+  try {
+    await policyManager.deleteRole(
+      readTwinResourceId(dataStoreId),
+      "datastore",
+    );
+  } catch (err) {
+    console.warn("read twin: could not delete the twin role", {
+      dataStoreId,
+      err,
+    });
+  }
 }
 
 /**
@@ -175,6 +279,84 @@ function pinImmutableResourceKeys(
   }
 }
 
+/**
+ * CIT-807: the endpoint fields of a store whose adapter sends the stored
+ * credential to the address its config names. They are fixed when the store
+ * is created, so an update cannot aim the stored token or password at a server
+ * the caller runs. Changing one means deleting the data store and creating it
+ * again, as for `crossAccountRoleArn` (CIT-652).
+ */
+const ENDPOINT_CONFIG_KEYS: Record<string, readonly string[]> = {
+  DATABRICKS: ["host", "httpPath"],
+  SNOWFLAKE: ["accountIdentifier", "warehouse", "database"],
+};
+const EXTERNAL_ENDPOINT_CONFIG_KEYS = ["host", "port", "baseUrl"] as const;
+/** Keys whose value is a host name: compared without case and padding. */
+const HOST_VALUED_KEYS = new Set(["host", "accountIdentifier"]);
+
+function endpointKeysFor(type: string): readonly string[] {
+  if (type.startsWith("EXTERNAL_")) return EXTERNAL_ENDPOINT_CONFIG_KEYS;
+  return ENDPOINT_CONFIG_KEYS[type] ?? [];
+}
+
+/**
+ * Pin the endpoint keys of an updated config to the recorded values: an
+ * omitted key keeps its recorded value, a key present with a different value
+ * is rejected. A host that differs only in case or padding is the same host
+ * and keeps the recorded spelling; a trailing dot is a different value.
+ */
+function pinEndpointKeys(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+  type: string,
+): void {
+  const canonical = (key: string, value: unknown): string => {
+    const text = String(value).trim();
+    return HOST_VALUED_KEYS.has(key) ? text.toLowerCase() : text;
+  };
+  for (const key of endpointKeysFor(type)) {
+    const recordedValue = recorded[key];
+    if (recordedValue === undefined) continue;
+    if (updated[key] === undefined) {
+      updated[key] = recordedValue;
+    } else if (
+      updated[key] === null ||
+      canonical(key, updated[key]) !== canonical(key, recordedValue)
+    ) {
+      throw new ValidationError(
+        `Config field "${key}" cannot be changed after the data store is created. ` +
+          "To use a different endpoint, delete the data store and create it again.",
+      );
+    } else {
+      updated[key] = recordedValue;
+    }
+  }
+}
+
+/**
+ * CIT-652: `config.crossAccountRoleArn` is fixed when the data store is
+ * created. Delete, disconnect and connect act through that role, and an update
+ * is not validated against it, so changing, adding or removing it would
+ * redirect (or drop) the customer-role hop of a stored record. Changing the
+ * role means deleting the data store and creating it again.
+ */
+function pinCrossAccountRole(
+  recorded: Record<string, unknown>,
+  updated: Record<string, unknown>,
+): void {
+  const normalise = (value: unknown): unknown =>
+    value === undefined || value === null || value === "" ? undefined : value;
+  if (
+    normalise(recorded.crossAccountRoleArn) !==
+    normalise(updated.crossAccountRoleArn)
+  ) {
+    throw new ValidationError(
+      'Config field "crossAccountRoleArn" cannot be set, changed or removed after the data store is created. ' +
+        "To use a different role, delete the data store and create it again.",
+    );
+  }
+}
+
 /** Merged view of every argument this resolver's fields receive. */
 interface DataStoreResolverArguments {
   orgId: string;
@@ -207,32 +389,54 @@ interface AppSyncEvent extends Omit<
 
 // --- Secret-field utilities ---
 
+export { MAX_JSON_STRING_UNWRAP_DEPTH, MAX_REDACT_DEPTH };
+
+const REDACTED_MARKER = "[REDACTED]";
+
+/**
+ * SECRET_FIELD_KEYS lower-cased, plus "credentials". Key matching ignores
+ * case, so `Password`, `APIKEY` and `Credentials` are redacted too.
+ */
+const REDACT_KEYS_LOWER: ReadonlySet<string> = new Set([
+  ...[...SECRET_FIELD_KEYS].map((k) => k.toLowerCase()),
+  "credentials",
+]);
+
 /**
  * Deep-redact any key that appears in SECRET_FIELD_KEYS (or is exactly
  * "credentials") anywhere in a nested payload, including JSON-encoded
- * string values. Used for sanitising log output.
+ * string values. Used for sanitising log output. Never throws: input nested
+ * deeper than MAX_REDACT_DEPTH, or any value that raises while being walked,
+ * is replaced with the redaction marker.
  */
 export function deepRedactSecrets(obj: unknown): unknown {
-  if (obj === null || obj === undefined) return obj;
-  if (typeof obj === "string") {
-    try {
-      const parsed: unknown = JSON.parse(obj);
-      if (typeof parsed === "object" && parsed !== null) {
-        return JSON.stringify(deepRedactSecrets(parsed));
-      }
-    } catch {
-      /* not JSON — return as-is */
-    }
-    return obj;
+  try {
+    return redactAtDepth(obj, 0);
+  } catch {
+    // Fail closed: e.g. a throwing getter or proxy in the event.
+    return REDACTED_MARKER;
   }
-  if (Array.isArray(obj)) return obj.map(deepRedactSecrets);
+}
+
+function redactAtDepth(obj: unknown, depth: number): unknown {
+  if (obj === null || obj === undefined) return obj;
+  if (depth > MAX_REDACT_DEPTH) {
+    return typeof obj === "object" || typeof obj === "string"
+      ? REDACTED_MARKER
+      : obj;
+  }
+  if (typeof obj === "string") {
+    return (
+      redactJsonEncodedString(obj, depth, redactAtDepth, REDACTED_MARKER) ?? obj
+    );
+  }
+  if (Array.isArray(obj)) return obj.map((v) => redactAtDepth(v, depth + 1));
   if (typeof obj === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
-      const redactedValue =
-        SECRET_FIELD_KEYS.has(key) || key === "credentials"
-          ? "[REDACTED]"
-          : deepRedactSecrets(value);
+      const redactedValue = REDACT_KEYS_LOWER.has(key.toLowerCase())
+        ? REDACTED_MARKER
+        : redactAtDepth(value, depth + 1);
       Object.defineProperty(result, key, {
         value: redactedValue,
         enumerable: true,
@@ -759,135 +963,6 @@ async function listAvailableDataSources(orgId: string, usage?: string) {
 // --- Mutations ---
 
 /**
- * CIT-254 C12 + CIT-406: validate `config.crossAccountRoleArn` at mutation time
- * and return the external id every hop on this record presents.
- *
- * Same-account ARNs must match the platform account (from STS, not caller).
- * Non-IAM or malformed ARNs are rejected.
- *
- * The external id is minted by Citadel per organisation, never chosen by the
- * tenant. `mode: "new"` (create) rejects a client-supplied `config.externalId`.
- * `mode: "existing"` (connect, test) honours the id stored on a record created
- * before org-minted ids only during an opt-in grace period set by
- * EXTERNAL_ID_LEGACY_CUTOFF (see {@link resolveHopExternalId}); otherwise it is
- * refused. Returns `undefined` for same-account / absent.
- * Fails closed (ValidationError) when the organisation's id cannot be resolved.
- */
-async function validateCrossAccountConfig(
-  config: Record<string, unknown>,
-  pm: PolicyManager,
-  ctx: { org: string | undefined; mode: "new" | "existing" },
-): Promise<string | undefined> {
-  const storedId =
-    typeof config.externalId === "string" ? config.externalId : undefined;
-  if (ctx.mode === "new") {
-    rejectClientExternalId(storedId, (m) => new ValidationError(m));
-  }
-
-  const crossAccountRoleArn = config.crossAccountRoleArn;
-  if (!crossAccountRoleArn || typeof crossAccountRoleArn !== "string") {
-    return undefined;
-  }
-
-  const { accountId: platformAccountId } = await pm.getAccountContext();
-
-  let sameAccount = false;
-  try {
-    assertSameAccountArn(crossAccountRoleArn, {
-      platformAccountId,
-      allowedServices: ["iam"],
-    });
-    sameAccount = true;
-  } catch {
-    // intentional-empty-catch: not same-account; validated as cross-account below
-  }
-  if (sameAccount) return undefined; // same-account, no externalId needed
-
-  // Not same-account: must be a well-formed cross-account IAM role. The id is
-  // resolved first so the ARN check sees the id the hop will actually use.
-  let externalId: string;
-  try {
-    externalId = await resolveHopExternalId({
-      org: ctx.org ?? "",
-      hop: "datastore",
-      legacyId: ctx.mode === "existing" ? storedId : undefined,
-    });
-  } catch (e) {
-    if (e instanceof OrgExternalIdError) {
-      throw new ValidationError(e.message);
-    }
-    throw e;
-  }
-
-  try {
-    assertCrossAccountRole(crossAccountRoleArn, {
-      platformAccountId,
-      externalId,
-    });
-  } catch (e) {
-    if (e instanceof ArnRejectedError) {
-      emitArnRefused("datastore-resolver");
-    }
-    throw new ValidationError("Invalid resource reference");
-  }
-  assertAnalysisRole(config, crossAccountRoleArn, {
-    platformAccountId,
-    externalId,
-  });
-  return externalId;
-}
-
-/**
- * CIT-573: the optional read-only analysis role the trust guard reads the
- * customer role's trust policy through. It must be an IAM role in the SAME
- * account as `config.crossAccountRoleArn`: IAM answers by role name inside the
- * account the client runs in, so an analysis role elsewhere could answer for a
- * same-named decoy. Absent is allowed here; strict mode refuses the hop later
- * unless its `crossAccountRoleArn` is registered for the organisation
- * (`setOrganizationTrustedRoleArns`).
- */
-function assertAnalysisRole(
-  config: Record<string, unknown>,
-  crossAccountRoleArn: string,
-  ctx: { platformAccountId: string; externalId: string },
-): void {
-  const analysis = config.analysisRoleArn;
-  if (analysis === undefined || analysis === null || analysis === "") return;
-  if (typeof analysis !== "string") {
-    throw new ValidationError("config.analysisRoleArn must be an IAM role ARN");
-  }
-  if (analysis.split(":")[4] !== crossAccountRoleArn.split(":")[4]) {
-    throw new ValidationError(
-      "config.analysisRoleArn must be an IAM role in the same account as config.crossAccountRoleArn",
-    );
-  }
-  try {
-    assertCrossAccountRole(analysis, ctx);
-  } catch (e) {
-    if (e instanceof ArnRejectedError) {
-      emitArnRefused("datastore-resolver");
-    }
-    throw new ValidationError("Invalid resource reference");
-  }
-}
-
-/** Who is assuming the customer role, and how its trust policy is read. */
-function datastoreTrust(
-  config: Record<string, unknown>,
-  org: string | undefined,
-): AssumeTrustContext {
-  const analysis = config.analysisRoleArn;
-  return {
-    hop: "datastore",
-    org,
-    analysisRoleArn:
-      typeof analysis === "string" && analysis.trim() !== ""
-        ? analysis.trim()
-        : undefined,
-  };
-}
-
-/**
  * Tags persisted at create time (CIT-674), re-applied when connect recreates
  * the citadel-ds-* role. They were validated on the way in; a row that does
  * not parse is logged and treated as untagged rather than failing connect.
@@ -1372,6 +1447,16 @@ async function createDataStore(
       }),
     );
 
+    // CIT-787: the read-only twin, last: only a store that is CONNECTED gets one.
+    await syncReadTwin({
+      dataStoreId,
+      orgId: callerOrgId,
+      type: input.type,
+      config,
+      accountId,
+      tags,
+    });
+
     return finalUpdate.Attributes;
   } catch (error) {
     // CIT-298: roll back the IAM role on failed provision/connect so it doesn't persist
@@ -1442,7 +1527,7 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
   // Org scoping (finding ca76d041): reconcile BEFORE the optimistic-lock
   // check or any write — a cross-org caller must never learn version info
   // via a ConflictError side channel either.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   // Optimistic locking
   if (existing.version !== input.version) {
@@ -1455,6 +1540,9 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
     updatedAt: new Date().toISOString(),
     version: existing.version + 1,
   };
+
+  // CIT-787: set when the update changes the bucket of an S3 store.
+  let movedTwinConfig: Record<string, unknown> | undefined;
 
   if (input.name !== undefined) updates.name = input.name;
   if (input.description !== undefined) updates.description = input.description;
@@ -1470,6 +1558,17 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
         ? JSON.parse(existing.config)
         : (existing.config ?? {});
     pinImmutableResourceKeys(recordedConfig, parsedConfig);
+    pinCrossAccountRole(recordedConfig, parsedConfig);
+    pinEndpointKeys(recordedConfig, parsedConfig, existing.type);
+    // CIT-731: analysisRoleArn is stored and later names the client the trust
+    // guard reads the customer role through, so it gets the check create and
+    // connect run, before anything is written.
+    await validateAnalysisRoleOnUpdate(
+      recordedConfig,
+      parsedConfig,
+      policyManager,
+      existing.orgId as string | undefined,
+    );
     // CIT-456: a config change must still name a resource this organisation
     // owns. The resource keys are pinned above, so this re-proves ownership of
     // the recorded resource (and of any non-pinned resource key, e.g. an S3
@@ -1507,6 +1606,9 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
       );
     }
     updates.config = JSON.stringify(parsedConfig);
+    if (readTwinBucket(parsedConfig) !== readTwinBucket(recordedConfig)) {
+      movedTwinConfig = parsedConfig;
+    }
   }
   if (input.usage !== undefined) {
     // Validate usage field (defense in depth — Req 10.2)
@@ -1547,6 +1649,17 @@ async function updateDataStore(input: UpdateDataStoreInput, event: unknown) {
       }),
     );
 
+    // CIT-787: the twin's policy names the bucket, so it follows a new bucket.
+    if (movedTwinConfig !== undefined) {
+      await syncReadTwin({
+        dataStoreId,
+        orgId: existing.orgId as string | undefined,
+        type: existing.type,
+        config: movedTwinConfig,
+        tags: storedRoleTags(existing.tags, dataStoreId),
+      });
+    }
+
     return result.Attributes;
   } catch (error: unknown) {
     if (
@@ -1583,7 +1696,7 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
   // worst-case operation (it deprovisions infrastructure, force-deletes the
   // secret, and deletes the citadel-ds IAM role), so the gate must run before
   // any of that, not just before the final DynamoDB delete.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =
@@ -1592,24 +1705,63 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
       : existing.config;
 
   // Get scoped credentials for disconnect (data-plane; the connect-only
-  // citadel-ds-<id> role still applies here).
+  // citadel-ds-<id> role still applies here). A cross-account store takes the
+  // customer-role hop connect takes (CIT-652). Under strict the trust guard may
+  // refuse that hop; any other failure to get credentials stays a warning, as
+  // before.
   let scopedCredentials: ScopedCredentials | undefined;
+  let hopRefused = false;
   try {
     const { accountId } = await policyManager.getAccountContext();
-    scopedCredentials = await policyManager.assumeScopedRole(
+    scopedCredentials = await assumeStoreScopedRole(policyManager, {
       dataStoreId,
       accountId,
-      "datastore",
-    );
+      config,
+      org: existing.orgId as string | undefined,
+    });
   } catch (error) {
-    console.warn("Failed to assume scoped role for cleanup:", error);
+    // CIT-731: a stored cross-account configuration that fails validation
+    // (a row written before updates were checked) is a refusal under strict,
+    // like the guard's own.
+    if (
+      isTrustRefusal(error) ||
+      (await isStrictConfigRefusal(error, existing.orgId as string | undefined))
+    ) {
+      hopRefused = true;
+    } else {
+      console.warn("Failed to assume scoped role for cleanup:", error);
+    }
   }
 
-  // Disconnect first
-  try {
-    await adapter.disconnect(config, scopedCredentials);
-  } catch (error) {
-    console.warn("Failed to disconnect:", error);
+  // CIT-652: a refused hop must not make a store impossible to delete. Record
+  // the refusal first (fail closed: if the row cannot be written the delete
+  // fails and nothing has been removed), then skip only the customer-side
+  // disconnect and finish the platform-side clean-up below. The row carries no
+  // role ARN or account id.
+  if (hopRefused) {
+    await writeAuditRow({
+      scope: "datastore-delete-trust-refused",
+      decision: "deny",
+      requestingAgent: "datastore-resolver",
+      targetAgent: dataStoreId,
+      reason:
+        "trust guard refused the customer-role hop (or the stored cross-account configuration is invalid under strict): customer-side disconnect skipped, " +
+        "platform-side clean-up (deprovision, secret, citadel-ds role, record) follows",
+      orgId: existing.orgId as string,
+      decidedBy: (event as AppSyncEvent).identity?.username || "system",
+      workflowId: `AUDIT#datastore-delete-trust-refused#${dataStoreId}`,
+      details: { dataStoreId, type: existing.type },
+    });
+  }
+
+  // Disconnect first (the customer side). Skipped when the guard refused the
+  // hop: nothing reaches the customer's account.
+  if (!hopRefused) {
+    try {
+      await adapter.disconnect(config, scopedCredentials);
+    } catch (error) {
+      console.warn("Failed to disconnect:", error);
+    }
   }
 
   // Continuum C3 (PR-2): deprovision (Delete*) runs on the PLATFORM path —
@@ -1643,7 +1795,19 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
           { dataStoreId },
         );
       } else {
-        console.warn("Failed to deprovision infrastructure:", error);
+        // Any other failure means the platform resource may still exist.
+        // Keep the row, the secret and the citadel-ds role: the row is the
+        // only record of what is left and carries the resourceArn a retry
+        // needs. Record ERROR with the reason and report the failure instead
+        // of "deleted successfully". An ownership refusal (above) is
+        // different: the platform will not touch that resource, so a retry
+        // cannot succeed and the record is still removed.
+        console.error("Failed to deprovision infrastructure:", {
+          dataStoreId,
+          error,
+        });
+        await persistErrorState(dataStoreId, error, "Delete failed");
+        throw new Error(sanitizedErrorMessage("Delete failed", error));
       }
     }
   }
@@ -1669,6 +1833,9 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
     console.warn("Failed to delete IAM role:", error);
   }
 
+  // CIT-787: the read-only twin goes with the store.
+  await removeReadTwin(dataStoreId, existing.type);
+
   // Delete from DynamoDB
   await dynamodb.send(
     new DeleteCommand({
@@ -1677,7 +1844,12 @@ async function deleteDataStore(dataStoreId: string, event: unknown) {
     }),
   );
 
-  return { success: true, message: "Data store deleted successfully" };
+  return {
+    success: true,
+    message: hopRefused
+      ? "Data store deleted. The customer-side disconnect was skipped because the trust guard refused the customer role, or the stored cross-account configuration is invalid."
+      : "Data store deleted successfully",
+  };
 }
 
 async function connectDataStore(dataStoreId: string, event: unknown) {
@@ -1686,7 +1858,7 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
 
     // Org scoping (finding ca76d041): reconcile BEFORE assuming any scoped
     // role, retrieving credentials, or calling adapter.connect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1839,6 +2011,16 @@ async function connectDataStore(dataStoreId: string, event: unknown) {
         }),
       );
 
+      // CIT-787: the read-only twin follows the connected store.
+      await syncReadTwin({
+        dataStoreId,
+        orgId: existing.orgId as string | undefined,
+        type: existing.type,
+        config,
+        accountId,
+        tags: storedRoleTags(existing.tags, dataStoreId),
+      });
+
       return result.Attributes;
     } catch (error: unknown) {
       if (
@@ -1859,7 +2041,7 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
     const existing = await getDataStore(dataStoreId);
 
     // Org scoping (finding ca76d041): reconcile BEFORE adapter.disconnect.
-    await assertRowOrg(existing, event);
+    await assertRowOrg(existing, event, "write");
 
     const currentVersion = existing.version;
 
@@ -1869,16 +2051,29 @@ async function disconnectDataStore(dataStoreId: string, event: unknown) {
         ? JSON.parse(existing.config)
         : existing.config;
 
-    // Vend scoped credentials for disconnect (same as connect path)
+    // Vend scoped credentials for disconnect (same as connect path). A
+    // cross-account store takes the customer-role hop (CIT-652); under strict
+    // the trust guard's refusal fails the disconnect before the adapter is
+    // called and before the status changes. Any other failure stays a warning.
     let scopedCredentials: ScopedCredentials | undefined;
     try {
       const { accountId } = await policyManager.getAccountContext();
-      scopedCredentials = await policyManager.assumeScopedRole(
+      scopedCredentials = await assumeStoreScopedRole(policyManager, {
         dataStoreId,
         accountId,
-        "datastore",
-      );
+        config,
+        org: existing.orgId as string | undefined,
+      });
     } catch (error) {
+      if (
+        isTrustRefusal(error) ||
+        (await isStrictConfigRefusal(
+          error,
+          existing.orgId as string | undefined,
+        ))
+      ) {
+        throw error;
+      }
       console.warn("Failed to assume scoped role for disconnect:", error);
     }
 
@@ -1930,7 +2125,7 @@ async function testDataStoreConnection(dataStoreId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE retrieving credentials
   // from Secrets Manager or calling adapter.testConnection.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   const adapter = getAdapter(existing.type);
   const config =

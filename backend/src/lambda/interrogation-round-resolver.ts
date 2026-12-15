@@ -189,7 +189,7 @@ export async function startInterrogationRound(
     throw new Error("ValidationError: projectId is required");
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   const row: InterrogationRound = {
@@ -230,7 +230,7 @@ export async function getInterrogationRound(
   );
   const round = (res.Item as InterrogationRound | undefined) ?? null;
   if (round && event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   return round;
 }
@@ -240,7 +240,7 @@ export async function listInterrogationRounds(
   event?: unknown,
 ): Promise<InterrogationRound[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   const res = await docClient.send(
     new QueryCommand({
@@ -273,7 +273,7 @@ export async function injectConstraints(
   }
 
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Only IN_PROGRESS and REVISED rounds accept new constraints (per the
@@ -340,7 +340,7 @@ export async function stabiliseRound(
   }
 
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Idempotent early-return mirrors lockADR. A retry of

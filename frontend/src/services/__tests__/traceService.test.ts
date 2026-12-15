@@ -66,13 +66,8 @@ describe('traceService', () => {
       expect(mockFetch).not.toHaveBeenCalled();
     });
 
-    it('getByTraceId resolves to an unavailable result and never calls fetch when unconfigured', async () => {
-      (serverService.getConfig as jest.Mock).mockReturnValue({});
-
-      const result = await traceService.getByTraceId('1-abc-def');
-
-      expect(result).toEqual({ available: false, reason: 'unconfigured' });
-      expect(mockFetch).not.toHaveBeenCalled();
+    it('has no raw trace id lookup (the route was removed in CIT-657 PR 7)', () => {
+      expect((traceService as unknown as Record<string, unknown>).getByTraceId).toBeUndefined();
     });
   });
 
@@ -110,20 +105,6 @@ describe('traceService', () => {
 
       const [url, init] = mockFetch.mock.calls[0];
       expect(url).toBe('https://cost.example.com/traces/by-conversation/proj-1');
-      expect(init.headers.Authorization).toBe('Bearer test-id-token');
-    });
-
-    it('builds the raw traceId URL (admin-only route) and attaches the Bearer token', async () => {
-      mockFetch.mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ query: { kind: 'traceId', id: '1-abc-def' }, status: 'ready', traces: [] }),
-      });
-
-      await traceService.getByTraceId('1-abc-def');
-
-      const [url, init] = mockFetch.mock.calls[0];
-      expect(url).toBe('https://cost.example.com/traces/1-abc-def');
       expect(init.headers.Authorization).toBe('Bearer test-id-token');
     });
 

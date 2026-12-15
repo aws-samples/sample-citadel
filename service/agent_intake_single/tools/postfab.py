@@ -37,7 +37,9 @@ from tools.state import get_postfab_marker, set_postfab_marker, _internal_update
 from tools.registry_name import sanitize_registry_name
 import request_context
 
-from tools.consent import require_consent, consume_consent, ConsentRequired
+from tools.consent import (
+    require_consent, consume_consent, ConsentRequired, releases_unconsumed_consent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -896,6 +898,7 @@ def check_fabrication_status() -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def activate_agents() -> str:
     """Activate the agents fabricated for this session (consent step 1 of 4).
 
@@ -1115,6 +1118,7 @@ def activate_agents() -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def create_agent_app(confirmed_name: str = "") -> str:
     """Propose or create the Agent App for this session (consent step 2 of 4).
 
@@ -1246,6 +1250,30 @@ def _agent_label_key(name: str) -> str:
     return _AGENT_KEY_NORMALIZER.sub("_", name.lower()).strip("_")
 
 
+_EMPHASIS_BOLD = re.compile(r"\*\*(.+?)\*\*")
+_EMPHASIS_WRAPPERS = ("__", "*", "`")
+
+
+def _strip_markdown_emphasis(text: str) -> str:
+    """The text without markdown emphasis markers.
+
+    A design document writes a heading or a table cell in bold ('**Arbiter
+    Agent**'); the marker is formatting, not part of the name. Removes bold
+    pairs ('**x**', also inside the text), then a marker pair that wraps the
+    whole text ('__x__', '*x*', '`x`'). A lone '*' or an underscore inside a
+    word is not emphasis and stays.
+    """
+    out = _EMPHASIS_BOLD.sub(r"\1", text.strip())
+    previous = None
+    while previous != out:
+        previous = out
+        for marker in _EMPHASIS_WRAPPERS:
+            size = len(marker)
+            if len(out) > 2 * size and out.startswith(marker) and out.endswith(marker):
+                out = out[size:-size].strip()
+    return out
+
+
 def _design_label_map(*documents: str) -> dict[str, str]:
     """Candidate human labels from the design docs, keyed by normalized name.
 
@@ -1266,6 +1294,8 @@ def _design_label_map(*documents: str) -> dict[str, str]:
                 first = cells[0] if cells else ""
                 if first and first != "Agent" and not set(first) <= _TABLE_SEPARATOR_CHARS:
                     candidate = first
+            if candidate:
+                candidate = _strip_markdown_emphasis(candidate)
             if candidate:
                 key = _agent_label_key(candidate)
                 if key and key not in labels:
@@ -1387,6 +1417,7 @@ def _build_envelope(name: str, node_ids: list[str], edges: list[tuple[str, str]]
 
 
 @tool
+@releases_unconsumed_consent
 def generate_process_blueprint(regenerate: bool = False) -> str:
     """Generate and publish the process blueprint (consent step 3 of 4).
 
@@ -1587,6 +1618,7 @@ def generate_process_blueprint(regenerate: bool = False) -> str:
 
 
 @tool
+@releases_unconsumed_consent
 def import_blueprint_to_app() -> str:
     """Import the published blueprint into the app (consent step 4 of 4).
 
@@ -1606,8 +1638,15 @@ def import_blueprint_to_app() -> str:
         # workflow instead of duplicating it AND re-ensures the app's agent
         # bindings — this heals apps whose workflow was imported before
         # app-level bindings existed. Best-effort: the workflow IS imported,
-        # so a failed call never turns this answer into an error.
+        # so a failed call never turns this answer into an error. The
+        # re-issue can add a new draft workflow (when the user deleted the
+        # imported one), so it needs the same consent as the first import.
         if marker.get("blueprintId") and marker.get("appId"):
+            try:
+                heal_consent = require_consent(session_id, "import_blueprint_to_app")
+            except ConsentRequired:
+                question, actions = _import_gate(app_name)
+                return _consent_refusal("import_blueprint_to_app", question, actions)
             try:
                 appsync_client.execute(
                     _IMPORT_MUTATION,
@@ -1620,6 +1659,8 @@ def import_blueprint_to_app() -> str:
                     "already_done binding heal failed session=%s type=%s",
                     session_id, err.error_type,
                 )
+            else:
+                consume_consent(heal_consent)
         question, actions = _final_gate(app_name)
         return _result(
             True, "already_done",

@@ -16,6 +16,8 @@ import {
   ListFoundationModelsCommand,
   ListInferenceProfilesCommand,
 } from "@aws-sdk/client-bedrock";
+import { CloudWatchClient } from "@aws-sdk/client-cloudwatch";
+import { PricingClient } from "@aws-sdk/client-pricing";
 import {
   DynamoDBDocumentClient,
   ScanCommand,
@@ -32,6 +34,11 @@ import { publishEvent, EventTypes } from "../../utils/events";
 
 const bedrockMock = mockClient(BedrockClient);
 const ddbMock = mockClient(DynamoDBDocumentClient);
+// The price step (CIT-816) has its own tests. Here the SDK clients it would use
+// are mocked so that no run of this file can reach AWS; the mocked pricing
+// client answers nothing, so the price step fails and leaves prices as they are.
+mockClient(PricingClient);
+mockClient(CloudWatchClient);
 
 // SUT reads MODEL_CATALOG_TABLE at module load — import lazily after env is set.
 let syncModelCatalog: typeof import("../model-catalog-sync").syncModelCatalog;
@@ -169,17 +176,20 @@ describe("model-catalog-sync", () => {
 
   test("publishes MODEL_CATALOG_SYNCED once with the summary", async () => {
     const result = await syncModelCatalog();
-    expect(result).toEqual({
+    const { pricing, ...summary } = result;
+    expect(summary).toEqual({
       discovered: 2,
       updated: 1,
       deprecated: 1,
       total: 3,
       syncedAt: expect.any(String),
     });
+    // The mocked pricing client answers nothing: the price step fails (CIT-816).
+    expect(pricing.status).toBe("failed");
     expect(publishEvent).toHaveBeenCalledTimes(1);
     const arg = (publishEvent as jest.Mock).mock.calls[0][0];
     expect(arg.eventType).toBe(EventTypes.MODEL_CATALOG_SYNCED);
-    expect(arg.payload).toEqual(result);
+    expect(arg.payload).toEqual(summary);
   });
 });
 
@@ -190,7 +200,7 @@ describe("model-catalog-sync — pricing overlay (pass 2)", () => {
     expect(item.inputPer1kTokens).toEqual(expect.any(Number));
     expect(item.outputPer1kTokens).toEqual(expect.any(Number));
     expect(item.currency).toEqual(expect.any(String));
-    expect(item.pricingSource).toBe("synced_default");
+    expect(item.pricingSource).toBe("placeholder");
     expect(item.pricingUpdatedAt).toEqual(expect.any(String));
   });
 
@@ -209,6 +219,6 @@ describe("model-catalog-sync — pricing overlay (pass 2)", () => {
     const item = putFor("prov-model-c"); // provider: stability
     expect(item.inputPer1kTokens).toEqual(expect.any(Number));
     expect(item.outputPer1kTokens).toEqual(expect.any(Number));
-    expect(item.pricingSource).toBe("synced_default");
+    expect(item.pricingSource).toBe("placeholder");
   });
 });

@@ -151,7 +151,7 @@ describe("agent-credential-vender", () => {
     expect(policies[0].actions).toContain("bedrock:InvokeModel");
   });
 
-  test("returns scoped credentials with datastore and integration access", async () => {
+  test("returns scoped credentials with datastore access and no integration grant", async () => {
     const result = await handler({
       agentId: "agent-2",
       org: ORG,
@@ -167,7 +167,28 @@ describe("agent-credential-vender", () => {
     expect(mockGetAccountContext).toHaveBeenCalledTimes(1);
     expect(mockEnsureRole).toHaveBeenCalledTimes(1);
     const policies = mockEnsureRole.mock.calls[0][1];
-    expect(policies).toHaveLength(3);
+    expect(policies).toHaveLength(2);
+    const roleArns = policies.flatMap(
+      (p: { actions: string[]; resources: string[] }) =>
+        p.actions.includes("sts:AssumeRole") ? p.resources : [],
+    );
+    expect(roleArns).toEqual([
+      "arn:aws:iam::123456789012:role/citadel-ds-ds-abc",
+    ]);
+  });
+
+  test("refuses an integration-only vend: no integration role exists to assume (CIT-678)", async () => {
+    const result = await handler({
+      agentId: "agent-2",
+      org: ORG,
+      requiredPermissions: { integrations: ["int-xyz"] },
+    });
+
+    expect(result.credentials).toBeNull();
+    expect(result.error).toContain("integration");
+    expect(result.error).toContain("citadel-int");
+    expect(mockEnsureRole).not.toHaveBeenCalled();
+    expect(mockAssumeScopedRole).not.toHaveBeenCalled();
   });
 
   test("returns null credentials when no permissions declared", async () => {

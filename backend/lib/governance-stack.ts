@@ -41,7 +41,26 @@ import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Provider } from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+  roleGateParameterName,
+} from "./role-gate-mode";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
+import {
+  releaseGateParameterName,
+  releaseGateSeedValue,
+} from "./release-gate-mode";
+import {
+  grantSeparationOfDutiesModeRead,
+  separationOfDutiesModeEnvironment,
+  separationOfDutiesParameterName,
+  separationOfDutiesSeedValue,
+} from "./separation-of-duties-mode";
+import {
+  dispatchAuthorityParameterName,
+  dispatchAuthoritySeedValue,
+} from "./dispatch-authority-mode";
 import { resolveGovernanceSeedMode } from "./governance-seed-mode";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import { REGISTRY_GENERATION } from "./registry-generation";
@@ -53,6 +72,7 @@ import {
   NONE_SUBSCRIPTION_REQUEST_VTL,
 } from "./subscription-invalidation";
 import { USER_SUB_INVALIDATION_FIELDS } from "../src/utils/subscription-invalidation";
+import { wireLiveMembershipReads } from "./live-membership";
 
 export interface GovernanceStackProps extends cdk.StackProps {
   environment: string;
@@ -155,6 +175,7 @@ export class GovernanceStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: GovernanceStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
     const accessLogsBucket = props.accessLogsBucket;
 
     // Runtime guard backing the type-level `alarmTopic: sns.ITopic`
@@ -267,6 +288,62 @@ export class GovernanceStack extends cdk.Stack {
           '"__EMPTY__" means no cutoff set; all projects grandfathered.',
       },
     );
+
+    // CIT-734: the release gate's own mode (lib/release-gate-mode.ts). The
+    // arbiter's release decisions read this instead of the shared enforce
+    // mode, so moving enforce to strict no longer refuses agents that have no
+    // release pointer yet. Operator-owned like the two above: a create-only
+    // seed, never rewritten by a deploy. `strict` for an environment whose name
+    // starts with `prod`, `shadow` otherwise; an operator flips it with
+    // `aws ssm put-parameter --overwrite` (docs/RELEASE_RUNBOOK.md).
+    createOnlySsmSeed(this, "ReleaseGateModeSeed", {
+      parameterName: releaseGateParameterName(props.environment),
+      value: releaseGateSeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Release-aware dispatch gate enforcement mode: permissive | shadow | strict. " +
+        "shadow records ReleaseDispatchWouldBlock and dispatches; strict refuses an " +
+        "agent created after the cutoff that has no release pointer. Seeded strict " +
+        "for production, shadow elsewhere. An unreadable parameter reads strict.",
+    });
+
+    // CIT-697 (decision 34441a33, consensus option C): the separation-of-duties
+    // mode (lib/separation-of-duties-mode.ts). The execution-specification and
+    // release-promotion resolvers refuse an approver who is the requester only
+    // in strict. A create-only seed like the one above: `strict` for an
+    // environment whose name starts with `prod`, `shadow` otherwise, never
+    // rewritten by a deploy. An operator flips it with `aws ssm put-parameter
+    // --overwrite` after the soak (docs/APPROVAL_GATING.md).
+    createOnlySsmSeed(this, "SeparationOfDutiesModeSeed", {
+      parameterName: separationOfDutiesParameterName(props.environment),
+      value: separationOfDutiesSeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Separation-of-duties enforcement mode: permissive | shadow | strict. " +
+        "shadow counts an approval by the requester (SeparationOfDutiesWouldBlock) " +
+        "and allows it; strict refuses it. Seeded strict for production, shadow " +
+        "elsewhere. An unreadable parameter reads strict.",
+    });
+
+    // CIT-817: the Step Runner's authority gate mode
+    // (lib/dispatch-authority-mode.ts). The Step Runner evaluates the authority
+    // graph for each workflow node it dispatches and refuses a node the engine
+    // denies only in strict. It has its own parameter because
+    // `/citadel/governance/enforce/<env>` is already strict in dev, so reusing it
+    // would refuse at once. A create-only seed like the ones above: `strict` for
+    // an environment whose name starts with `prod`, `shadow` otherwise, never
+    // rewritten by a deploy. An operator flips it with `aws ssm put-parameter
+    // --overwrite` after the soak (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md).
+    createOnlySsmSeed(this, "DispatchAuthorityModeSeed", {
+      parameterName: dispatchAuthorityParameterName(props.environment),
+      value: dispatchAuthoritySeedValue(props.environment),
+      allowedPattern: "^(permissive|shadow|strict)$",
+      description:
+        "Step Runner authority gate enforcement mode: permissive | shadow | strict. " +
+        "shadow records a finding and counts AuthorityDispatchWouldBlock for a node " +
+        "the authority graph denies and dispatches it; strict refuses it. Seeded " +
+        "strict for production, shadow elsewhere. An unreadable parameter reads strict.",
+    });
 
     const effectiveAtAutoWriterFn = new lambda.Function(
       this,
@@ -891,6 +968,11 @@ exports.handler = async (event) => {
         handler: "adr-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           ADRS_TABLE: props.adrsTable.tableName,
           ADR_REOPEN_ATTEMPTS_TABLE: props.adrReopenAttemptsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
@@ -909,6 +991,13 @@ exports.handler = async (event) => {
     );
 
     props.adrsTable.grantReadWriteData(adrResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(adrResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // CIT-688: the reopen-attempts table is an append-only audit log. The
     // resolver only puts an attempt row and then sets authResult and
     // transitionError on it (adr-resolver.ts reopenADR); it never reads
@@ -1045,6 +1134,14 @@ exports.handler = async (event) => {
         handler: "execspec-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
+          // CIT-697: approveExecutionSpecification reads the
+          // separation-of-duties mode. Unset, the mode resolves to strict.
+          ...separationOfDutiesModeEnvironment(props.environment),
           EXECUTION_SPECS_TABLE: props.executionSpecificationsTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           // finding 2c262386: assertProjectOrgAccess reads PROJECTS_TABLE
@@ -1065,6 +1162,19 @@ exports.handler = async (event) => {
       execSpecResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(execSpecResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(execSpecResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
+    // CIT-697: read the separation-of-duties mode parameter only.
+    grantSeparationOfDutiesModeRead(execSpecResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // finding 2c262386: read-only grant for the project-org reconciliation
     // gate (assertProjectOrgAccess). Least privilege — no write access.
     props.projectsTable.grantReadData(execSpecResolverFunction);
@@ -1206,6 +1316,13 @@ exports.handler = async (event) => {
           EVAL_SUITES_TABLE: props.evalSuitesTable.tableName,
           EVAL_CASES_TABLE: props.evalCasesTable.tableName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name) on an admin write to another organisation's
+          // suite. Unset, the mode resolves to strict. ENVIRONMENT labels
+          // the metric dimension in utils/emf.ts.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "EvalResolverFunctionLogs", {
@@ -1218,6 +1335,16 @@ exports.handler = async (event) => {
     props.evalSuitesTable.grantReadWriteData(evalResolverFunction);
     props.evalCasesTable.grantReadWriteData(evalResolverFunction);
     props.agentEventBus.grantPutEventsTo(evalResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    evalResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
 
     const evalDataSourceRole = new iam.Role(this, "EvalDataSourceRole", {
       assumedBy: new iam.ServicePrincipal("appsync.amazonaws.com"),
@@ -1344,6 +1471,10 @@ exports.handler = async (event) => {
           // utils/emf.ts labels its metric dimension from ENVIRONMENT and
           // defaults to "dev".
           ENVIRONMENT: props.environment,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name). Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "EvalRunResolverFunctionLogs", {
@@ -1360,6 +1491,16 @@ exports.handler = async (event) => {
     props.executionsTable.grantReadWriteData(evalRunResolverFunction);
     props.agentEventBus.grantPutEventsTo(evalRunResolverFunction);
     evalDispatchQueue.grantSendMessages(evalRunResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    evalRunResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
     // C14: eval-run-resolver reads the agent-config row to verify that
     // agentTargetId belongs to the same org as the eval suite (or is the
     // "All Organizations" sentinel). Read-only — no mutation.
@@ -1750,6 +1891,9 @@ exports.handler = async (event) => {
           // Governance-mode and grandfathering reads (utils/is-grandfathered.ts)
           // and utils/emf.ts take the environment from here.
           ENVIRONMENT: props.environment,
+          // CIT-697: validatePromotionApproval reads the separation-of-duties
+          // mode. Unset, the mode resolves to strict.
+          ...separationOfDutiesModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(
@@ -1803,6 +1947,13 @@ exports.handler = async (event) => {
         resources: [props.executionSpecificationsTable.tableArn],
       }),
     );
+
+    // CIT-697: read the separation-of-duties mode parameter only.
+    grantSeparationOfDutiesModeRead(environmentReleasePointerResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // Promotion-gate evidence (resolveReleaseGateEvidence): GetItem on the
     // suite row, Query on the run's case results. Narrow statements, same
@@ -2388,11 +2539,16 @@ exports.handler = async (event) => {
     evalConversationWorkerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock-agentcore:InvokeAgent",
+        // CIT-689: the worker only calls InvokeAgentRuntimeCommand
+        // (eval-conversation-worker.ts); "bedrock-agentcore:InvokeAgent" is
+        // not an AgentCore action. The target runtime ARN is read from SSM per
+        // case, so the runtime id is a wildcard. The client is built for
+        // AWS_REGION, so the grant names runtime ARNs of this account and
+        // region only.
+        actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+        resources: [
+          `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/*`,
         ],
-        resources: ["*"],
       }),
     );
     evalConversationWorkerFunction.addToRolePolicy(
@@ -2420,10 +2576,10 @@ exports.handler = async (event) => {
         maxConcurrency: 10,
       }),
     );
-    // Resource::* is required here: an eval case's agentTargetId resolves
+    // The runtime id is a wildcard here: an eval case's agentTargetId resolves
     // to an AgentCore runtime ARN discovered at RUNTIME via SSM (mirrors
-    // AgentMessageHandlerFunction's identical InvokeAgentRuntime grant,
-    // backend-stack.ts).
+    // AgentMessageHandlerFunction's InvokeAgentRuntime grant, backend-stack.ts).
+    // The grant is already pinned to this account and region (CIT-689).
     NagSuppressions.addResourceSuppressionsByPath(
       this,
       `/${this.stackName}/EvalConversationWorkerFunction/ServiceRole/DefaultPolicy/Resource`,
@@ -2432,10 +2588,16 @@ exports.handler = async (event) => {
           id: "AwsSolutions-IAM5",
           reason:
             "InvokeAgentRuntime target ARN is resolved at runtime per eval " +
-            "case (agentTargetId -> SSM-stored AgentCore runtime ARN, " +
-            "potentially cross-region), not known at synth time. Mirrors " +
-            "AgentMessageHandlerFunction's identical grant.",
-          appliesTo: ["Resource::*"],
+            "case (agentTargetId -> SSM-stored AgentCore runtime ARN), so the " +
+            "runtime id is a wildcard. The grant is limited to runtime ARNs of " +
+            "this account and region (the worker's client uses AWS_REGION). " +
+            "Tracked: CIT-689.",
+          appliesTo: [
+            {
+              regex:
+                "/^Resource::arn:aws:bedrock-agentcore:.*:.*:runtime\\/\\*$/g",
+            },
+          ],
         },
       ],
     );
@@ -2529,6 +2691,11 @@ exports.handler = async (event) => {
         handler: "interrogation-round-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           INTERROGATION_ROUNDS_TABLE: props.interrogationRoundsTable.tableName,
           GOVERNANCE_TRANSCRIPTS_BUCKET: governanceTranscriptsBucket.bucketName,
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
@@ -2558,6 +2725,13 @@ exports.handler = async (event) => {
       interrogationRoundResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(interrogationRoundResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(interrogationRoundResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     // finding 2c262386: read-only grant for the project-org reconciliation
     // gate (assertProjectOrgAccess). Least privilege — no write access.
     props.projectsTable.grantReadData(interrogationRoundResolverFunction);
@@ -2702,6 +2876,11 @@ exports.handler = async (event) => {
         handler: "agent-design-assessment-resolver.handler",
         code: lambda.Code.fromAsset("dist/lambda"),
         environment: {
+          // Platform-admin write confinement (CIT-657 PR 5): the project
+          // access helper reads the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) on an admin write to another
+          // organisation's project. Unset, the mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           AGENT_DESIGN_ASSESSMENTS_TABLE:
             props.agentDesignAssessmentsTable.tableName,
           PROJECTS_TABLE: props.projectsTable.tableName,
@@ -2726,6 +2905,13 @@ exports.handler = async (event) => {
       agentDesignAssessmentResolverFunction,
     );
     props.agentEventBus.grantPutEventsTo(agentDesignAssessmentResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(agentDesignAssessmentResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const agentDesignAssessmentDataSourceRole = new iam.Role(
       this,
@@ -2829,6 +3015,9 @@ exports.handler = async (event) => {
           INTERROGATION_ROUNDS_TABLE: props.interrogationRoundsTable.tableName,
           AGENT_DESIGN_ASSESSMENTS_TABLE:
             props.agentDesignAssessmentsTable.tableName,
+          // Platform-admin write confinement (CIT-657 PR 5): see the sibling
+          // governance resolvers. ENVIRONMENT (below) labels the metric.
+          ROLE_GATE_PARAMETER: roleGateParameterName(props.environment),
           ENVIRONMENT: props.environment,
           // finding 2c262386: assertProjectOrgAccess reads PROJECTS_TABLE
           // to reconcile the caller's org against the reviewed project
@@ -2846,6 +3035,13 @@ exports.handler = async (event) => {
 
     props.programReviewsTable.grantReadWriteData(programReviewResolverFunction);
     props.adrsTable.grantReadData(programReviewResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 5): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(programReviewResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
     props.executionSpecificationsTable.grantReadData(
       programReviewResolverFunction,
     );

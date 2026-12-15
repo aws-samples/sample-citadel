@@ -81,6 +81,7 @@ import { KnowledgeBaseAdapter } from "../knowledge-base-adapter";
 import { CreateKnowledgeBaseCommand } from "@aws-sdk/client-bedrock-agent";
 import {
   CreateRoleCommand,
+  PutRolePolicyCommand,
   DeleteRolePolicyCommand,
   DeleteRoleCommand,
 } from "@aws-sdk/client-iam";
@@ -307,5 +308,73 @@ describe("KnowledgeBaseAdapter.provision - service role and defaults", () => {
 
     expect(DeleteRolePolicyCommand).toHaveBeenCalled();
     expect(DeleteRoleCommand).toHaveBeenCalled();
+  });
+  // CIT-689: the service role may invoke only the embedding model the KB is
+  // created with. These tests drive provision() so a call site that stops
+  // passing embeddingModelArn to createServiceRole fails here.
+  describe("service role invoke scope (CIT-689)", () => {
+    const CUSTOM_MODEL =
+      "arn:aws:bedrock:us-west-2::foundation-model/cohere.embed-english-v3";
+    const DEFAULT_MODEL =
+      "arn:aws:bedrock:us-west-2::foundation-model/amazon.titan-embed-text-v2:0";
+
+    function invokeResources(): string[] {
+      const calls = jest.mocked(PutRolePolicyCommand).mock.calls;
+      expect(calls).toHaveLength(1);
+      const doc = JSON.parse(String(calls[0][0].PolicyDocument));
+      const st = (
+        doc.Statement as Array<{ Action: string[]; Resource: string[] }>
+      ).find((x) => x.Action.includes("bedrock:InvokeModel"));
+      expect(st).toBeDefined();
+      return (st as { Resource: string[] }).Resource;
+    }
+
+    beforeEach(() => {
+      jest.mocked(PutRolePolicyCommand).mockClear();
+      mockSend.mockResolvedValueOnce({
+        knowledgeBase: {
+          knowledgeBaseId: "KBSCOPE",
+          knowledgeBaseArn:
+            "arn:aws:bedrock:us-west-2:123456789012:knowledge-base/KBSCOPE",
+          status: "CREATING",
+        },
+      });
+    });
+
+    test("temp-collection path: the role may invoke the custom embedding model only", async () => {
+      await adapter.provision(
+        {
+          name: "test-kb",
+          dataStoreId: "ds-test",
+          orgId: "org-test",
+          embeddingModelArn: CUSTOM_MODEL,
+        },
+        MOCK_SCOPED_CREDENTIALS,
+      );
+      expect(invokeResources()).toEqual([CUSTOM_MODEL]);
+    });
+
+    test("caller-provided collection path: the role may invoke the custom embedding model only", async () => {
+      await adapter.provision(
+        {
+          name: "test-kb",
+          dataStoreId: "ds-test",
+          orgId: "org-test",
+          collectionArn:
+            "arn:aws:aoss:us-west-2:123456789012:collection/real-col",
+          embeddingModelArn: CUSTOM_MODEL,
+        },
+        MOCK_SCOPED_CREDENTIALS,
+      );
+      expect(invokeResources()).toEqual([CUSTOM_MODEL]);
+    });
+
+    test("default embedding model: the role may invoke Titan v2 in the account region", async () => {
+      await adapter.provision(
+        { name: "test-kb", dataStoreId: "ds-test", orgId: "org-test" },
+        MOCK_SCOPED_CREDENTIALS,
+      );
+      expect(invokeResources()).toEqual([DEFAULT_MODEL]);
+    });
   });
 });

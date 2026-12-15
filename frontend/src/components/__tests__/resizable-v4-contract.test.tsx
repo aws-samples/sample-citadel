@@ -45,6 +45,10 @@ jest.mock('../../services/documentService', () => ({
   listProjectDocuments: jest.fn().mockResolvedValue([]),
 }));
 
+jest.mock('../DesignAssessmentPanel', () => ({
+  DesignAssessmentPanel: () => null,
+}));
+
 jest.mock('../FabricationStatusPanel', () => ({
   FabricationStatusPanel: () => null,
 }));

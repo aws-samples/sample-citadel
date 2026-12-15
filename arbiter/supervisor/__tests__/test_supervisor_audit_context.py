@@ -311,8 +311,6 @@ def _seeded_engine():
         case_law=[],
         constitutional_layers=[ConstitutionalLayer(
             layer_id=layer["layerId"],
-            layer_type=layer["layerType"],
-            applies_to=layer["appliesTo"],
             rules=layer["rules"],
         )],
     )

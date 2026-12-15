@@ -3,8 +3,8 @@
  * (US-IMP-019). EKS is a DISCOVERY SUBSTRATE: discover/describe/healthCheck are
  * EKS-specific (they enumerate CLUSTERS and resolve the AGENT's HTTP endpoint),
  * but the resulting candidate's INVOCATION protocol is HTTP_ENDPOINT — invoke/
- * test flow through the existing HTTP adapter, so this adapter's invoke()/
- * vendCredentials() are NotImplemented stubs. In-cluster Kubernetes API
+ * test flow through the existing HTTP adapter, so this adapter's invoke()
+ * is a NotImplemented stub. In-cluster Kubernetes API
  * enumeration (k8s Services/Ingresses) is OUT OF SCOPE. The EKS + ELBv2 clients
  * and global fetch are injected as fakes — there are NO live AWS calls and NO
  * live network.
@@ -384,23 +384,16 @@ describe("EksSourceAdapter.healthCheck (US-IMP-019)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// invoke / vendCredentials — NotImplemented (EKS invokes via HTTP_ENDPOINT)
+// invoke — NotImplemented (EKS invokes via HTTP_ENDPOINT)
 // ---------------------------------------------------------------------------
 
-describe("EksSourceAdapter invoke/vendCredentials are NotImplemented stubs", () => {
+describe("EksSourceAdapter invoke is a NotImplemented stub", () => {
   const invocation: AgentInvocationBlock = {
     protocol: "HTTP_ENDPOINT",
     target: "https://agent.example.com",
     auth: { mode: "NONE" },
     mode: "sync",
   };
-
-  it("vendCredentials throws NotImplementedError (no AWS invoke role for EKS)", async () => {
-    const adapter = new EksSourceAdapter({});
-    await expect(adapter.vendCredentials(invocation)).rejects.toBeInstanceOf(
-      NotImplementedError,
-    );
-  });
 
   it("invoke throws NotImplementedError (invoke flows through the HTTP adapter)", async () => {
     const adapter = new EksSourceAdapter({});

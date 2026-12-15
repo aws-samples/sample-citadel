@@ -1,3 +1,4 @@
+import * as cdk from "aws-cdk-lib";
 import { Construct } from "constructs";
 import * as sns from "aws-cdk-lib/aws-sns";
 import * as subscriptions from "aws-cdk-lib/aws-sns-subscriptions";
@@ -374,6 +375,13 @@ export function grantSnsDeliveryDecrypt(key: kms.IKey): void {
       principals: [new iam.ServicePrincipal("sns.amazonaws.com")],
       actions: ["kms:Decrypt", "kms:GenerateDataKey*"],
       resources: ["*"],
+      // CIT-689: without a source condition any account's SNS topic could use
+      // this key through the service principal. The topic ARN is not named
+      // because the topic is created after the key and names it as its master
+      // key, so the key policy cannot reference the topic without a cycle.
+      conditions: {
+        StringEquals: { "aws:SourceAccount": cdk.Stack.of(key).account },
+      },
     }),
     /* allowNoOp */ true,
   );
@@ -407,6 +415,15 @@ export function grantCloudWatchAlarmPublish(key: kms.IKey): void {
       principals: [new iam.ServicePrincipal("cloudwatch.amazonaws.com")],
       actions: ["kms:GenerateDataKey*", "kms:Decrypt"],
       resources: ["*"],
+      // CIT-689: only this account's alarms in this region. The alarm ARN
+      // cannot be named exactly: each alarm points at the topic, which names
+      // this key, so the key policy cannot reference the alarms without a cycle.
+      conditions: {
+        StringEquals: { "aws:SourceAccount": cdk.Stack.of(key).account },
+        ArnLike: {
+          "aws:SourceArn": `arn:aws:cloudwatch:${cdk.Stack.of(key).region}:${cdk.Stack.of(key).account}:alarm:*`,
+        },
+      },
     }),
     /* allowNoOp */ true,
   );

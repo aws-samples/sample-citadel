@@ -90,7 +90,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         return stmts.some((s: { Resource?: unknown }) => {
           const resources = Array.isArray(s.Resource)
             ? s.Resource
-            : [s.Resource];
+            : [s.Resource ?? ""];
           return resources.some((r: unknown) =>
             JSON.stringify(r).includes(tableLogicalIdFragment),
           );
@@ -110,7 +110,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsPointerTable = resources.some((r) =>
             JSON.stringify(r).includes("EnvironmentReleasePointersTable"),
           );
@@ -136,7 +136,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         return stmts.some((stmt) => {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsPointerTable = resources.some((r) =>
             JSON.stringify(r).includes("EnvironmentReleasePointersTable"),
           );
@@ -166,7 +166,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const asStrings = resources.map((r) => JSON.stringify(r));
           const targetsReleases = asStrings.some((s) =>
             s.includes("AgentReleasesTable"),
@@ -192,7 +192,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsReleaseTable = resources.some((r) =>
             JSON.stringify(r).includes("AgentReleasesTable"),
           );
@@ -221,7 +221,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         return stmts.some((s: { Resource?: unknown }) => {
           const resources = Array.isArray(s.Resource)
             ? s.Resource
-            : [s.Resource];
+            : [s.Resource ?? ""];
           return resources.some((r: unknown) =>
             JSON.stringify(r).includes("citadel-governance-ledger-test"),
           );
@@ -241,7 +241,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         return stmts.some((stmt) => {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsLedger = resources.some((r) =>
             JSON.stringify(r).includes("citadel-governance-ledger-test"),
           );
@@ -267,7 +267,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const targetsLedger = resources.some((r) =>
             JSON.stringify(r).includes("citadel-governance-ledger-test"),
           );
@@ -293,7 +293,7 @@ describe("BackendStack — EnvironmentReleasePointersTable (environment release 
         for (const stmt of stmts) {
           const resources = Array.isArray(stmt.Resource)
             ? stmt.Resource
-            : [stmt.Resource];
+            : [stmt.Resource ?? ""];
           const asStrings = resources.map((r) => JSON.stringify(r));
           const targetsPointers = asStrings.some((s) =>
             s.includes("EnvironmentReleasePointersTable"),
@@ -329,7 +329,7 @@ describe("BackendStack — G5/G6 writer-role grants (history table + event bus)"
       for (const stmt of stmts) {
         const resources = Array.isArray(stmt.Resource)
           ? stmt.Resource
-          : [stmt.Resource];
+          : [stmt.Resource ?? ""];
         if (resources.some((r) => JSON.stringify(r).includes(fragment))) {
           out.push(stmt);
         }

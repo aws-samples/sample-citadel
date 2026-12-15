@@ -1,10 +1,14 @@
+import hashlib
 import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 import boto3
 import cfnresponse
 from botocore.exceptions import ClientError
+
+from seed_release import build_deployed_content, seed_release_and_pointer
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +21,10 @@ AUTHORITY_UNITS_TABLE = os.environ.get('AUTHORITY_UNITS_TABLE')
 CONSTITUTIONAL_LAYERS_TABLE = os.environ.get('CONSTITUTIONAL_LAYERS_TABLE')
 
 # Deterministic identity for the runnable demo agent. The config's ``filename``
-# is the key the worker resolves the module from (it downloads
-# ``agents/<filename>`` from the agent code bucket into /tmp). The module of the
-# same basename is bundled alongside this handler and uploaded at seed time.
+# names the module the worker loads (it downloads the record's own
+# ``agents/<recordId>/<basename>`` from the agent code bucket into /tmp and
+# checks the row's ``codeSha256``). The module of the same basename is bundled
+# alongside this handler and uploaded at seed time.
 DEMO_ECHO_AGENT_ID = 'demo-echo-agent'
 DEMO_ECHO_MODULE_FILENAME = 'demo_echo_agent.py'
 DEMO_ECHO_DESCRIPTION = 'Demo agent that echoes its input back as output.'
@@ -106,6 +111,65 @@ def _resolve_settled_record(registry_id, agent_id, list_agent_records):
     return None
 
 
+def _format_created_at(value):
+    """Return *value* as ``YYYY-MM-DDTHH:MM:SS.mmmZ``, or ``None``.
+
+    This is the form of the ``createdAt`` of every other row in the agents
+    table. The release gate compares the strings lexicographically against a
+    cutoff in the same form, so the seeder writes no other form.
+
+    boto3 returns a registry timestamp as a ``datetime`` (a naive one is read
+    as UTC); an ISO 8601 string is accepted too. Fractional seconds are
+    truncated to milliseconds. Anything else, an empty string or a string
+    that is not a timestamp gives ``None``, so a bad value is never written.
+    """
+    if isinstance(value, datetime):
+        moment = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            print(f"WARNING: ignoring a createdAt that is not a timestamp: {text!r}")
+            return None
+    else:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    stamp = moment.astimezone(timezone.utc).isoformat(timespec='milliseconds')
+    return stamp.replace('+00:00', 'Z')
+
+
+def _existing_created_at(table, record_id):
+    """Return the ``createdAt`` the canonical row already holds, or ``None``.
+
+    Used only when the registry gave no creation time, so that the whole-item
+    ``put_item`` of ``_write_canonical_and_pointer`` does not erase a value
+    that an earlier run (or an operator) stored. A failed read is logged and
+    treated as "no value": the row is still written.
+    """
+    try:
+        response = table.get_item(
+            Key={'agentId': record_id},
+            ProjectionExpression='createdAt',
+            ConsistentRead=True,
+        )
+    except ClientError as exc:
+        error_code = exc.response.get('Error', {}).get('Code', 'Unknown')
+        print(
+            f"WARNING: could not read the existing createdAt of {record_id} "
+            f"(errorCode={error_code}) — writing the row without it"
+        )
+        return None
+    item = response.get('Item') if isinstance(response, dict) else None
+    existing = item.get('createdAt') if isinstance(item, dict) else None
+    if isinstance(existing, str) and existing.strip():
+        return existing
+    return None
+
+
 def _write_canonical_and_pointer(
     table,
     agent_id: str,
@@ -115,6 +179,7 @@ def _write_canonical_and_pointer(
     description: str,
     categories: list,
     state: str = 'active',
+    module_filename: str = '',
 ):
     """Write a canonical recordId-keyed row + thin name-keyed pointer.
 
@@ -126,12 +191,19 @@ def _write_canonical_and_pointer(
     state — no config. The worker resolves through it via
     ``_canonicalRecordId``.
 
+    ``createdAt`` is the registry record's creation time in the form of the
+    other rows (``_format_created_at``). When the registry gave none, the
+    value the canonical row already holds is kept; a run never replaces a
+    stored ``createdAt`` with nothing.
+
+    ``module_filename`` names the module bundled for the agent. The row then
+    carries ``codeKey`` and ``codeSha256`` for it (``_code_binding``), which
+    the worker requires to load the agent's code.
+
     Idempotent: plain ``put_item`` overwrites with identical data on re-run.
     When *record_info* is None (registry unavailable), falls back to the
     legacy name-keyed full-config row (the pre-canonical-row path).
     """
-    from datetime import datetime, timezone
-
     if record_info is None or record_info.get('recordId') is None:
         # Registry unavailable — fall back to legacy name-keyed row with
         # full config (same shape as before this change). No canonical row.
@@ -142,12 +214,16 @@ def _write_canonical_and_pointer(
             'categories': categories,
             'orgId': ALL_ORGS,
         }
+        legacy_item.update(_code_binding(agent_id, module_filename))
         table.put_item(Item=legacy_item)
         return
 
     record_id = record_info['recordId']
     status = record_info.get('status')
-    created_at = record_info.get('createdAt')
+    created_at = _format_created_at(record_info.get('createdAt'))
+    if created_at is None:
+        # The registry gave no creation time: keep the one the row has.
+        created_at = _existing_created_at(table, record_id)
     now = datetime.now(timezone.utc).isoformat()
 
     manifest = {
@@ -178,6 +254,7 @@ def _write_canonical_and_pointer(
     canonical['registryRecordId'] = record_id
     if created_at is not None:
         canonical['createdAt'] = created_at
+    canonical.update(_code_binding(record_id, module_filename))
 
     table.put_item(Item=canonical)
     print(
@@ -200,39 +277,51 @@ def _write_canonical_and_pointer(
     print(f"Wrote thin pointer agentId={agent_id} → {record_id}")
 
 
-def _copy_s3_to_scoped_key(s3_client, bucket, module_filename, record_id):
-    """Ensure agents/{recordId}/{basename} exists in S3.
+def _scoped_module_key(binding_id, module_filename):
+    """The key a seeded agent's code is read from: agents/{id}/{basename}."""
+    return f'agents/{binding_id}/{os.path.basename(module_filename)}'
 
-    Copies from the legacy flat key ``agents/{basename}`` if the scoped
-    key does not exist yet (CopyObject from same bucket). Idempotent:
-    put_object with the same body is a no-op in effect.
+
+def _module_body(module_filename):
+    """The bytes of a module bundled next to this handler."""
+    with open(os.path.join(os.path.dirname(__file__), module_filename), 'rb') as fh:
+        return fh.read()
+
+
+def _code_binding(binding_id, module_filename):
+    """The ``codeKey`` and ``codeSha256`` a seeded row names (CIT-750).
+
+    The worker loads an agent only from the key its own record names and
+    verifies the digest, so a seeded row without both would fail closed.
+    ``binding_id`` is the registry record id, or the agent name when no
+    registry record exists (the worker reads ``agentId`` of the row it loads).
+    Empty for a row with no module (the fabricator).
     """
-    basename = os.path.basename(module_filename)
-    scoped_key = f'agents/{record_id}/{basename}'
-    legacy_key = f'agents/{basename}'
-    try:
-        s3_client.head_object(Bucket=bucket, Key=scoped_key)
-        print(f"Scoped key {scoped_key} already exists — skipping copy")
-    except ClientError as exc:
-        error_code = exc.response.get('Error', {}).get('Code', '')
-        if error_code in ('404', 'NoSuchKey'):
-            try:
-                s3_client.copy_object(
-                    Bucket=bucket,
-                    CopySource={'Bucket': bucket, 'Key': legacy_key},
-                    Key=scoped_key,
-                )
-                print(f"Copied {legacy_key} → {scoped_key}")
-            except ClientError as copy_exc:
-                print(
-                    f"WARNING: copy_object {legacy_key} → {scoped_key} "
-                    f"failed: {copy_exc} — scoped key not available"
-                )
-        else:
-            print(
-                f"WARNING: head_object {scoped_key} failed with "
-                f"{error_code} — skipping scoped-key check"
-            )
+    if not module_filename:
+        return {}
+    return {
+        'codeKey': _scoped_module_key(binding_id, module_filename),
+        'codeSha256': hashlib.sha256(_module_body(module_filename)).hexdigest(),
+    }
+
+
+def _binding_id(agent_id, record_info):
+    """The id a seeded agent's code key is scoped by (see ``_code_binding``)."""
+    record_id = record_info.get('recordId') if record_info else None
+    return record_id or agent_id
+
+
+def _put_scoped_module(s3_client, bucket, module_filename, binding_id, body):
+    """Write a seeded agent's module to its own scoped key.
+
+    Written on every run, so the object always has the bytes whose SHA-256 the
+    row names, whatever an earlier deploy left under the key. Nothing is
+    written under the shared flat ``agents/{basename}`` key: no reader loads
+    code from it.
+    """
+    key = _scoped_module_key(binding_id, module_filename)
+    s3_client.put_object(Bucket=bucket, Key=key, Body=body)
+    print(f"Uploaded {os.path.basename(module_filename)} to s3://{bucket}/{key}")
 
 
 def _seed_agent_registry_record(agent_id, description, module_filename, worker_queue_url, credential_mode=None):
@@ -512,7 +601,9 @@ def _stamp_registry_linkage(item, record_info):
     return item
 
 
-def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
+def _seed_smoke_idempotency_agent(
+    table, worker_queue_url, agent_bucket, seed_release=None,
+):
     """Seed the diagnostic smoke-idempotency agent (DDB row + module upload
     + registry record) — a NON-PROD-ONLY fixture, gated on
     ``SMOKE_FIXTURES_ENABLED``.
@@ -523,6 +614,10 @@ def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
     Never called at all in a production deploy — see ``SMOKE_FIXTURES_ENABLED``
     and ``backend/lib/arbiter-stack.ts`` for how CDK withholds the env var
     (and therefore the table/grant this agent's tool needs) in prod.
+
+    ``seed_release``, when given, is called with the agent id, the registry
+    record info, the config and the row content, once the row is written, so
+    the smoke fixture gets a seed release like the other seeded agents.
 
     Returns the registry seed's success flag (see
     ``_seed_agent_registry_record``); the DDB row and module upload are
@@ -572,34 +667,26 @@ def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
         smoke_agent['config'],
         description=SMOKE_IDEMPOTENCY_DESCRIPTION,
         categories=smoke_agent['categories'],
+        module_filename=SMOKE_IDEMPOTENCY_MODULE_FILENAME,
     )
     print(
         f"Seeded agent: {SMOKE_IDEMPOTENCY_AGENT_ID} (smoke fixture) with "
         f"queue: {worker_queue_url}"
     )
+    if seed_release is not None:
+        seed_release(
+            SMOKE_IDEMPOTENCY_AGENT_ID, smoke_record, smoke_agent['config'],
+            description=SMOKE_IDEMPOTENCY_DESCRIPTION,
+            categories=smoke_agent['categories'],
+            module_filename=SMOKE_IDEMPOTENCY_MODULE_FILENAME,
+        )
 
     if agent_bucket:
-        module_path = os.path.join(
-            os.path.dirname(__file__), SMOKE_IDEMPOTENCY_MODULE_FILENAME
+        _put_scoped_module(
+            boto3.client('s3'), agent_bucket, SMOKE_IDEMPOTENCY_MODULE_FILENAME,
+            _binding_id(SMOKE_IDEMPOTENCY_AGENT_ID, smoke_record),
+            _module_body(SMOKE_IDEMPOTENCY_MODULE_FILENAME),
         )
-        with open(module_path, 'rb') as module_file:
-            module_body = module_file.read()
-        s3 = boto3.client('s3')
-        s3.put_object(
-            Bucket=agent_bucket,
-            Key=f'agents/{SMOKE_IDEMPOTENCY_MODULE_FILENAME}',
-            Body=module_body,
-        )
-        print(
-            f"Uploaded smoke-idempotency module to "
-            f"s3://{agent_bucket}/agents/{SMOKE_IDEMPOTENCY_MODULE_FILENAME}"
-        )
-        # Copy to scoped key agents/{recordId}/{basename} for canonical dispatch.
-        if smoke_record and smoke_record.get('recordId'):
-            _copy_s3_to_scoped_key(
-                s3, agent_bucket, SMOKE_IDEMPOTENCY_MODULE_FILENAME,
-                smoke_record['recordId'],
-            )
     else:
         print(
             "WARNING: AGENT_BUCKET_NAME not set — skipping smoke-idempotency "
@@ -612,6 +699,62 @@ def _seed_smoke_idempotency_agent(table, worker_queue_url, agent_bucket):
 def _registry_seeded(record_info):
     """Return True if *record_info* represents a resolved registry record."""
     return record_info is not None
+
+
+def _seed_agent_release(
+    dynamodb, agent_id, record_info, config, *,
+    description, categories, state='active', module_filename='', run_id='',
+):
+    """Write the seed release and environment pointer of one seeded agent
+    (CIT-744; see ``seed_release.py``).
+
+    A no-op (``None``) when the release tables or the dispatch environment are
+    not configured, which is a deployment without release-aware dispatch. A
+    failed write is returned as ``{'error': <code>}`` and logged, never raised:
+    the agent rows and module uploads stay authoritative, and a failed seed
+    release must not roll the stack back.
+    """
+    releases_table = os.environ.get('AGENT_RELEASES_TABLE')
+    pointers_table = os.environ.get('ENVIRONMENT_RELEASE_POINTERS_TABLE')
+    environment = os.environ.get('RELEASE_DISPATCH_ENVIRONMENT')
+    if not releases_table or not pointers_table or not environment:
+        print(
+            f"Release tables or RELEASE_DISPATCH_ENVIRONMENT unset - skipping "
+            f"the seed release of {agent_id}"
+        )
+        return None
+
+    module_body = None
+    if module_filename:
+        module_path = os.path.join(os.path.dirname(__file__), module_filename)
+        with open(module_path, 'rb') as module_file:
+            module_body = module_file.read()
+
+    deployed = build_deployed_content(
+        agent_name=agent_id,
+        description=description,
+        categories=categories,
+        state=state,
+        config=config,
+        module_filename=module_filename,
+        module_body=module_body,
+    )
+    record_id = record_info.get('recordId') if record_info else None
+    result = seed_release_and_pointer(
+        releases_table=dynamodb.Table(releases_table),
+        pointers_table=dynamodb.Table(pointers_table),
+        environment=environment,
+        agent_name=agent_id,
+        record_id=record_id,
+        deployed=deployed,
+        run_id=run_id,
+    )
+    print(
+        f"Seed release for {agent_id}: release={result.get('releaseId')} "
+        f"written={result.get('releaseWritten')} "
+        f"pointers={result.get('pointersWritten')} error={result.get('error')}"
+    )
+    return result
 
 
 def handler(event, context):
@@ -628,7 +771,20 @@ def handler(event, context):
         fabricator_queue_url = os.environ['FABRICATOR_QUEUE_URL']
         
         table = dynamodb.Table(table_name)
-        
+
+        # CIT-744: one seed release and environment pointer per seeded agent,
+        # under the all-organisations scope. Failures are collected, never
+        # raised; see _seed_agent_release.
+        seed_release_results = []
+        run_id = event.get('RequestId', '')
+
+        def seed_release(agent_id, record_info, config, **kwargs):
+            result = _seed_agent_release(
+                dynamodb, agent_id, record_info, config, run_id=run_id, **kwargs,
+            )
+            if result is not None:
+                seed_release_results.append(result)
+
         # Seed fabricator agent
         fabricator_agent = {
             'agentId': 'fabricator',
@@ -672,6 +828,11 @@ def handler(event, context):
             categories=fabricator_agent['categories'],
         )
         print(f"Seeded agent: fabricator with queue: {fabricator_queue_url}")
+        seed_release(
+            FABRICATOR_AGENT_ID, fabricator_record, fabricator_agent['config'],
+            description=FABRICATOR_DESCRIPTION,
+            categories=fabricator_agent['categories'],
+        )
 
         # ------------------------------------------------------------------
         # Runnable demo echo agent
@@ -721,42 +882,34 @@ def handler(event, context):
             echo_agent['config'],
             description=DEMO_ECHO_DESCRIPTION,
             categories=echo_agent['categories'],
+            module_filename=DEMO_ECHO_MODULE_FILENAME,
         )
         print(f"Seeded agent: {DEMO_ECHO_AGENT_ID} with queue: {worker_queue_url}")
+        seed_release(
+            DEMO_ECHO_AGENT_ID, echo_record, echo_agent['config'],
+            description=DEMO_ECHO_DESCRIPTION,
+            categories=echo_agent['categories'],
+            module_filename=DEMO_ECHO_MODULE_FILENAME,
+        )
 
         registry_seeded = _registry_seeded(echo_record)
 
-        # Upload the echo module so the config's ``filename`` is genuinely
-        # reachable. The module is bundled next to this handler in the Lambda
-        # asset. Guarded on AGENT_BUCKET_NAME: an unset bucket (e.g. a partial
-        # deploy where the code bucket grant/env hasn't landed) logs a warning
-        # and skips the upload rather than failing the whole custom resource —
-        # the agent record is still seeded. put_object is idempotent: the same
-        # key + body simply overwrites.
+        # Upload the echo module to its own scoped key so the code key and
+        # digest on the row resolve to it. The module is bundled next to this
+        # handler in the Lambda asset. Guarded on AGENT_BUCKET_NAME: an unset
+        # bucket (e.g. a partial deploy where the code bucket grant/env hasn't
+        # landed) logs a warning and skips the upload rather than failing the
+        # whole custom resource — the agent record is still seeded. put_object
+        # is idempotent: the same key + body simply overwrites.
         agent_bucket = os.environ.get('AGENT_BUCKET_NAME')
+        s3 = None
         if agent_bucket:
-            module_path = os.path.join(
-                os.path.dirname(__file__), DEMO_ECHO_MODULE_FILENAME
-            )
-            with open(module_path, 'rb') as module_file:
-                module_body = module_file.read()
             s3 = boto3.client('s3')
-            s3.put_object(
-                Bucket=agent_bucket,
-                Key=f'agents/{DEMO_ECHO_MODULE_FILENAME}',
-                Body=module_body,
+            _put_scoped_module(
+                s3, agent_bucket, DEMO_ECHO_MODULE_FILENAME,
+                _binding_id(DEMO_ECHO_AGENT_ID, echo_record),
+                _module_body(DEMO_ECHO_MODULE_FILENAME),
             )
-            print(
-                f"Uploaded echo module to "
-                f"s3://{agent_bucket}/agents/{DEMO_ECHO_MODULE_FILENAME}"
-            )
-            # Copy to scoped key agents/{recordId}/{basename} for the
-            # canonical-row dispatch path.
-            if echo_record and echo_record.get('recordId'):
-                _copy_s3_to_scoped_key(
-                    s3, agent_bucket, DEMO_ECHO_MODULE_FILENAME,
-                    echo_record['recordId'],
-                )
         else:
             print(
                 "WARNING: AGENT_BUCKET_NAME not set — skipping echo module "
@@ -809,29 +962,22 @@ def handler(event, context):
             router_agent['config'],
             description=DEMO_ROUTER_DESCRIPTION,
             categories=router_agent['categories'],
+            module_filename=DEMO_ROUTER_MODULE_FILENAME,
         )
         print(f"Seeded agent: {DEMO_ROUTER_AGENT_ID} with queue: {worker_queue_url}")
+        seed_release(
+            DEMO_ROUTER_AGENT_ID, router_record, router_agent['config'],
+            description=DEMO_ROUTER_DESCRIPTION,
+            categories=router_agent['categories'],
+            module_filename=DEMO_ROUTER_MODULE_FILENAME,
+        )
 
         if agent_bucket:
-            router_module_path = os.path.join(
-                os.path.dirname(__file__), DEMO_ROUTER_MODULE_FILENAME
+            _put_scoped_module(
+                s3, agent_bucket, DEMO_ROUTER_MODULE_FILENAME,
+                _binding_id(DEMO_ROUTER_AGENT_ID, router_record),
+                _module_body(DEMO_ROUTER_MODULE_FILENAME),
             )
-            with open(router_module_path, 'rb') as module_file:
-                router_module_body = module_file.read()
-            s3.put_object(
-                Bucket=agent_bucket,
-                Key=f'agents/{DEMO_ROUTER_MODULE_FILENAME}',
-                Body=router_module_body,
-            )
-            print(
-                f"Uploaded router module to "
-                f"s3://{agent_bucket}/agents/{DEMO_ROUTER_MODULE_FILENAME}"
-            )
-            if router_record and router_record.get('recordId'):
-                _copy_s3_to_scoped_key(
-                    s3, agent_bucket, DEMO_ROUTER_MODULE_FILENAME,
-                    router_record['recordId'],
-                )
         else:
             print(
                 "WARNING: AGENT_BUCKET_NAME not set — skipping router module "
@@ -848,7 +994,7 @@ def handler(event, context):
         # by the same plain-put_item/put_object semantics as the echo agent.
         if SMOKE_FIXTURES_ENABLED:
             smoke_registry_seeded = _seed_smoke_idempotency_agent(
-                table, worker_queue_url, agent_bucket
+                table, worker_queue_url, agent_bucket, seed_release=seed_release,
             )
             registry_seeded = registry_seeded and _registry_seeded(smoke_registry_seeded)
         else:
@@ -976,6 +1122,8 @@ def handler(event, context):
         cfnresponse.send(event, context, cfnresponse.SUCCESS, {
             'Message': 'Agent config seeded successfully',
             'registrySeeded': registry_seeded,
+            'seedReleases': len(seed_release_results),
+            'seedReleaseErrors': sum(1 for r in seed_release_results if r.get('error')),
         })
     except Exception as e:
         print(f"Error seeding data: {str(e)}")

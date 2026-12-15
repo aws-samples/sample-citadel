@@ -28,6 +28,12 @@ const mockDeserializeCustomMetadata = jest.fn(
 const mockMapToAgentConfig = jest.fn((record: { recordId: string }) => ({
   agentId: record.recordId,
 }));
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => ({
   RegistryService: jest.fn().mockImplementation(() => ({
     getRegistryId: () => "test-registry",
@@ -48,6 +54,8 @@ const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
 jest.mock("../../utils/auth-event", () => ({
+  // CIT-775: the conflict match builds a viewer from the event.
+  deriveRoles: () => [] as string[],
   extractOrgFromEvent: (...a: unknown[]) => mockExtractOrgFromEvent(...a),
   isAdminFromEvent: (...a: unknown[]) => mockIsAdminFromEvent(...a),
   hasRoleFromEvent: (...a: unknown[]) => mockHasRoleFromEvent(...a),
@@ -384,6 +392,7 @@ describe.each([lambdaCase, bedrockCase])(
         recordId: "rec-old",
         name: "imported-agent",
         customDescriptorContent: JSON.stringify({
+          citadelKind: "agent",
           orgId: ORG,
           origin: { sourceArn: c.sourceArn(CUSTOMER) },
           invocation: {

@@ -34,6 +34,7 @@ function approvalInput(
     releaseId: "release-1",
     decidedBy: "user-architect",
     decision: "permit",
+    expectedPointerVersion: 1,
     ...overrides,
   };
 }
@@ -149,4 +150,45 @@ describe("writeReleasePromotionApprovalFinding", () => {
       ].sort(),
     );
   });
+
+  describe("ledger key names the promotion attempt (CIT-754)", () => {
+    async function idOf(
+      overrides: Partial<ReleasePromotionApprovalInput>,
+    ): Promise<unknown> {
+      ddbMock.reset();
+      ddbMock.on(PutCommand).resolves({});
+      await writeReleasePromotionApprovalFinding(approvalInput(overrides));
+      return (
+        ddbMock.commandCalls(PutCommand)[0].args[0].input.Item as Record<
+          string,
+          unknown
+        >
+      ).findingId;
+    }
+
+    test("a retry of the same attempt (same pointer version, same decider) writes the same id", async () => {
+      expect(await idOf({ expectedPointerVersion: 4 })).toBe(
+        await idOf({ expectedPointerVersion: 4 }),
+      );
+    });
+
+    test("the same release promoted again after the pointer moved writes a different id", async () => {
+      expect(await idOf({ expectedPointerVersion: 4 })).not.toBe(
+        await idOf({ expectedPointerVersion: 6 }),
+      );
+    });
+
+    test("another approver of the same release against the same pointer writes a different id", async () => {
+      expect(
+        await idOf({ expectedPointerVersion: 4, decidedBy: "user-a" }),
+      ).not.toBe(await idOf({ expectedPointerVersion: 4, decidedBy: "user-b" }));
+    });
+
+    test("the first promotion into an environment (no pointer, null) differs from a pointer at version 1", async () => {
+      expect(await idOf({ expectedPointerVersion: null })).not.toBe(
+        await idOf({ expectedPointerVersion: 1 }),
+      );
+    });
+  });
+
 });

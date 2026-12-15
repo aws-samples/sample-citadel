@@ -6,21 +6,32 @@
  * `cutAgentRelease` / `promoteEnvironmentReleasePointer` READ but never
  * write, per the field-by-field validation read directly out of
  * backend/src/lambda/release-resolver.ts and
- * environment-release-pointer-resolver.ts:
+ * environment-release-pointer-resolver.ts, EXCEPT the two prerequisites an
+ * operator creates once per environment (CIT-728):
  *
- *   - a Project (owner = the fixture Cognito user, so
+ *   - a Project (owner = a user of SENTINEL_ORG, so
  *     resolveExecSpecOrgId's Project.owner -> lookupUserOrganization path
- *     resolves to SENTINEL_ORG)
- *   - an APPROVED agent registry record via createAgentConfig (AppSync
- *     createAgentConfig -> createAgentConfigRegistry ->
- *     RegistryService.createResource + submitForApproval,
- *     customDescriptorContent.orgId = the caller's org, exactly what
- *     cutAgentRelease's registry check reads). The registry assigns the
- *     record's id; the harness finds the record by name (listAgentConfigs)
- *     or creates it, and uses the id the registry returns. That recordId is
- *     the agentTargetId everywhere below (see "AGENT IDENTITY").
+ *     resolves to SENTINEL_ORG). The harness only READS it (listProjects).
+ *     createProject needs project:create, held only by project_manager and
+ *     admin, and the fixture user is an architect only, so an operator
+ *     creates the project once (RUNBOOK.md, step 1d).
+ *   - an APPROVED agent registry record (RegistryService.createResource +
+ *     submitForApproval, customDescriptorContent.orgId = the caller's org,
+ *     exactly what cutAgentRelease's registry check reads). The harness only
+ *     READS it (listAgentConfigs, by name, with its registryStatus). Without
+ *     registry auto-approval a record is APPROVED only by an admin's
+ *     decision, which the harness can neither make nor fake, so an operator
+ *     creates the record and an admin approves it once (RUNBOOK.md, step
+ *     1d). The registry assigns the record's id; that recordId is the
+ *     agentTargetId everywhere below (see "AGENT IDENTITY").
+ *
+ *     The harness sends neither createProject nor createAgentConfig and
+ *     writes neither row directly. When either is missing, or the record is
+ *     not APPROVED, arrange() stops before it writes anything and says what
+ *     the operator must do.
+ *
  *   - an APPROVED ExecutionSpecification (createExecutionSpecification ->
- *     approveExecutionSpecification)
+ *     submitExecutionSpecification -> approveExecutionSpecification)
  *   - a DEDICATED THROWAWAY EvalSuite (createEvalSuite) + one EvalCase
  *     (addEvalCase), then FROZEN (freezeEvalSuite) — never the shipped
  *     seed suite. See the module docstring on SENTINEL_* below for why
@@ -34,12 +45,18 @@
  *     EvalRunsTable, which is not the release-store or
  *     environment-release-pointer-store choke point — cutAgentRelease
  *     only ever GetItems that table.
+ *     The row also carries `scoreAggregates` (SEEDED_SCORE_AGGREGATES): the
+ *     release quality gate reads a candidate run's scores, and a bare
+ *     COMPLETED run has none, so with the first-release policy in place
+ *     (CIT-777) the gate would still refuse with THRESHOLD_FAILED. The scores
+ *     are synthetic: this fixture proves the cut, the promotion and the
+ *     dispatch read, not the scoring pipeline.
  *
  * IDEMPOTENCY / BOUNDED-ROW GUARANTEE (constraint: "re-running must
  * converge, not accumulate"):
- *   - Project / EvalSuite / ExecutionSpecification IDs are server-minted
- *     (uuidv4) on every AppSync create call — there is no field in any of
- *     createProject / createEvalSuite / createExecutionSpecification that
+ *   - EvalSuite / ExecutionSpecification IDs are server-minted
+ *     (uuidv4) on every AppSync create call — there is no field in either of
+ *     createEvalSuite / createExecutionSpecification that
  *     lets a caller pin a deterministic id. So "create-if-absent" here
  *     means "list, find-by-sentinel-name, create only if not found",
  *     never "create, ignore AlreadyExists" — the fixed set is enforced by
@@ -78,6 +95,8 @@
 import { randomUUID } from "crypto";
 import { appsyncRequest } from "./appsync-client";
 import { REQUIRED_ENV, readRequiredEnv, cognitoAuth } from "./env";
+import { assertFirstReleasePolicy } from "./promotion-policy-preflight";
+import { assertFixtureOrganisationExists } from "./organisation-preflight";
 import { putEvalRunIfAbsent } from "./eval-runs-ddb";
 
 // ---------------------------------------------------------------------------
@@ -105,7 +124,12 @@ export const SENTINEL_SEMVER = "0.0.1-smoke";
 /** Fixed idempotencyKey feeding deriveEvalRunId's hash — see module doc:
  * this is what lets the seeded EvalRun's id stay stable across reruns. */
 export const SENTINEL_EVAL_IDEMPOTENCY_KEY =
-  "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY";
+  "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY-SCORED";
+// The earlier key was "SMOKE-RELEASE-FIXTURE-EVAL-IDEMPOTENCY-KEY". The run it
+// derived was seeded without scores, and a create-if-absent seed never updates
+// an existing row, so a deployment that already holds that row would keep an
+// unscored run for ever. A new key derives a new run id, which is seeded with
+// the scores (CIT-777). The old row stays where it is and is never read.
 
 /** Mirrors eval-run-resolver.ts's EVAL_RUN_NAMESPACE constant exactly —
  * deriveEvalRunId must be reproduced bit-for-bit here so the seeded run's
@@ -175,31 +199,12 @@ const LIST_PROJECTS = /* GraphQL */ `
   }
 `;
 
-const CREATE_PROJECT = /* GraphQL */ `
-  mutation CreateProject($input: CreateProjectInput!) {
-    createProject(input: $input) {
-      id
-      name
-      owner
-    }
-  }
-`;
-
 const LIST_AGENT_CONFIGS = /* GraphQL */ `
   query ListAgentConfigs {
     listAgentConfigs {
       agentId
       name
-    }
-  }
-`;
-
-const CREATE_AGENT_CONFIG = /* GraphQL */ `
-  mutation CreateAgentConfig($input: CreateAgentConfigInput!) {
-    createAgentConfig(input: $input) {
-      agentId
-      orgId
-      state
+      registryStatus
     }
   }
 `;
@@ -218,6 +223,16 @@ const LIST_EXEC_SPECS = /* GraphQL */ `
 const CREATE_EXEC_SPEC = /* GraphQL */ `
   mutation CreateExecSpec($input: ExecutionSpecificationInput!) {
     createExecutionSpecification(input: $input) {
+      specId
+      status
+      version
+    }
+  }
+`;
+
+const SUBMIT_EXEC_SPEC = /* GraphQL */ `
+  mutation SubmitExecSpec($specId: ID!) {
+    submitExecutionSpecification(specId: $specId) {
       specId
       status
       version
@@ -326,6 +341,27 @@ export interface ArrangeResult {
 // so it does not touch — let alone weaken — either write boundary.
 // ---------------------------------------------------------------------------
 
+/**
+ * The score aggregates the seeded run carries, in the shape the eval-run
+ * aggregator stores (a JSON array of DimensionAggregate, EvalRun.scoreAggregates).
+ * The release gate's absolute floors, at their defaults
+ * (backend/src/lambda/utils/release-gate.ts DEFAULT_PROMOTION_POLICY), are
+ * taskSuccessMin 0.9 over at least minSampleCount 5 scored cases, so five
+ * passed cases clear them. The other dimensions are left out: the gate checks
+ * policy_compliance, latency and cost only when the run has them.
+ */
+export const SEEDED_SCORE_AGGREGATES = JSON.stringify([
+  {
+    dimension: "task_success",
+    scoredCount: 5,
+    notApplicableCount: 0,
+    unknownCount: 0,
+    pendingCount: 0,
+    passedCount: 5,
+    passRate: 1,
+  },
+]);
+
 async function seedCompletedEvalRunIfAbsent(
   evalRunId: string,
   orgId: string,
@@ -350,6 +386,7 @@ async function seedCompletedEvalRunIfAbsent(
     startedAt: now,
     startedBy: "smoke-release-fixture",
     completedAt: now,
+    scoreAggregates: SEEDED_SCORE_AGGREGATES,
     idempotencyKey: SENTINEL_EVAL_IDEMPOTENCY_KEY,
   };
 
@@ -381,60 +418,83 @@ export async function arrange(): Promise<ArrangeResult> {
   const token = await cognitoAuth();
   const callerOrgId = SENTINEL_ORG;
 
-  // ---- Project (owner = fixture user; owner's Cognito profile carries
-  // custom:organization = SENTINEL_ORG, so resolveExecSpecOrgId's
-  // Project.owner -> lookupUserOrganization path resolves correctly) ----
+  // ---- Organisation: READ ONLY (CIT-805). A platform admin created it once
+  // with createOrganization (RUNBOOK.md, step 1b). Checked before any AppSync
+  // call and before the first write: a fixture organisation that the product
+  // does not know stops the run with nothing written. ----
+  await assertFixtureOrganisationExists(callerOrgId);
+
+  // ---- Project: READ ONLY (CIT-728). An operator created it once, in the
+  // fixture organisation (RUNBOOK.md, step 1d). listProjects is scoped to
+  // the caller's organisation. The harness never calls createProject: that
+  // needs project:create, which the architect group lacks. ----
   const existingProjects = await appsyncRequest<{
     listProjects: { items: { id: string; name: string; owner: string }[] };
   }>(token, LIST_PROJECTS);
-  let projectId = existingProjects.listProjects.items.find(
+  const projectId = existingProjects.listProjects.items.find(
     (p) => p.name === SENTINEL_PROJECT_NAME,
   )?.id;
   if (!projectId) {
-    const created = await appsyncRequest<{
-      createProject: { id: string };
-    }>(token, CREATE_PROJECT, {
-      input: {
-        name: SENTINEL_PROJECT_NAME,
-        description:
-          "Throwaway project owned by the release-path smoke fixture harness. Never used by any shipped seed data.",
-      },
-    });
-    projectId = created.createProject.id;
+    throw new Error(
+      `Prerequisite missing: project ${SENTINEL_PROJECT_NAME} was not found in ` +
+        `organisation ${callerOrgId}. This harness does not create projects ` +
+        `(that needs project:create, which the fixture user's architect group ` +
+        `does not hold). An operator creates it once, as a user of ` +
+        `${callerOrgId} who holds project_manager or admin: see ` +
+        `scripts/smoke/release-path/RUNBOOK.md ("One-time operator setup", ` +
+        `step 1d). Nothing was written.`,
+    );
   }
 
-  // ---- APPROVED agent registry record ----
-  // createAgentConfig -> createAgentConfigRegistry derives orgId from the
-  // caller's own org claim (never trusts client input) and, with state:
-  // active, submits the new record for approval (APPROVED when the registry
-  // auto-approves). The REGISTRY assigns the recordId: input.agentId is only
-  // a hint, and the AppSync result's `agentId` is the real recordId. That
-  // recordId is what cutAgentRelease must be given as agentTargetId (CIT-639
-  // binding rule). So look the record up by name first (listAgentConfigs is
-  // scoped to the caller's org) and create it only when it is absent.
+  // ---- Agent registry record: READ ONLY (CIT-728). An operator created it
+  // once and an admin approved it (RUNBOOK.md, step 1d). The harness finds it
+  // by name (listAgentConfigs is scoped to the caller's org) and takes its
+  // REGISTRY-ASSIGNED recordId, which is what cutAgentRelease must be given as
+  // agentTargetId (CIT-639 binding rule). It never calls createAgentConfig and
+  // never decides an approval: without registry auto-approval only an admin
+  // can, and cutAgentRelease refuses a record that is not APPROVED. ----
   const existingAgents = await appsyncRequest<{
-    listAgentConfigs: { agentId: string; name: string | null }[] | null;
+    listAgentConfigs:
+      | { agentId: string; name: string | null; registryStatus?: string | null }[]
+      | null;
   }>(token, LIST_AGENT_CONFIGS);
-  let registryRecordId = (existingAgents.listAgentConfigs ?? []).find(
+  const agentRecord = (existingAgents.listAgentConfigs ?? []).find(
     (a) => a.name === SENTINEL_AGENT_NAME,
-  )?.agentId;
-  if (!registryRecordId) {
-    const createdAgent = await appsyncRequest<{
-      createAgentConfig: { agentId: string };
-    }>(token, CREATE_AGENT_CONFIG, {
-      input: {
-        agentId: SENTINEL_AGENT_NAME,
-        config: JSON.stringify({
-          name: SENTINEL_AGENT_NAME,
-          marker: "SMOKE-RELEASE-FIXTURE-AGENT-CONFIG",
-        }),
-        state: "active",
-        categories: ["smoke-release-fixture"],
-      },
-    });
-    registryRecordId = createdAgent.createAgentConfig.agentId;
+  );
+  if (!agentRecord) {
+    throw new Error(
+      `Prerequisite missing: the agent registry record ${SENTINEL_AGENT_NAME} ` +
+        `was not found in organisation ${callerOrgId}. This harness does not ` +
+        `create agent records. An operator creates it once (as the fixture ` +
+        `user, with createAgentConfig) and a platform admin approves it: see ` +
+        `scripts/smoke/release-path/RUNBOOK.md ("One-time operator setup", ` +
+        `step 1d). Nothing was written.`,
+    );
   }
+  if (agentRecord.registryStatus !== "APPROVED") {
+    throw new Error(
+      `Prerequisite not met: the agent registry record ${SENTINEL_AGENT_NAME} ` +
+        `has registry status ${agentRecord.registryStatus ?? "none"}, but ` +
+        `cutAgentRelease needs APPROVED. This harness does not approve ` +
+        `records: a platform admin decides it (the console's /approvals page): ` +
+        `see scripts/smoke/release-path/RUNBOOK.md ("One-time operator ` +
+        `setup", step 1d). Nothing was written.`,
+    );
+  }
+  const registryRecordId = agentRecord.agentId;
   const agentTargetId = registryRecordId;
+
+  // ---- Promotion policy: READ ONLY (CIT-777). The fixture agent has no
+  // baseline in DEV, so the quality gate refuses its first promotion unless
+  // the fixture organisation's policy lets a first release pass on the
+  // absolute floors. An operator sets that once (RUNBOOK.md, step 1e). Checked
+  // here, before the first write, so a missing policy stops the run with
+  // nothing written. ----
+  await assertFirstReleasePolicy(
+    callerOrgId,
+    agentTargetId,
+    SENTINEL_ENVIRONMENT,
+  );
 
   // ---- APPROVED ExecutionSpecification ----
   const existingSpecs = await appsyncRequest<{
@@ -462,13 +522,29 @@ export async function arrange(): Promise<ArrangeResult> {
       input: {
         projectId,
         sourceAdrIds: ["SMOKE-RELEASE-FIXTURE-ADR"],
-        structuredPayload: JSON.stringify({
-          marker: "SMOKE-RELEASE-FIXTURE-EXEC-SPEC",
-        }),
+        // The schema types this field AWSJSON, and AppSync parses an AWSJSON
+        // value before the resolver sees it. The resolver
+        // (execspec-resolver.ts) accepts only a string payload, so the value
+        // sent is a JSON string literal that holds the JSON text: it
+        // arrives as the string `{"marker":"..."}`. Sending the JSON text
+        // itself would arrive as an object and be refused with
+        // "structuredPayload is required".
+        structuredPayload: JSON.stringify(
+          JSON.stringify({ marker: "SMOKE-RELEASE-FIXTURE-EXEC-SPEC" }),
+        ),
         narrativeS3Uri: `s3://${bucketName}/projects/${projectId}/smoke-release-fixture-narrative.md`,
       },
     });
     execSpec = { ...created.createExecutionSpecification, structuredPayload: "" };
+  }
+  // A spec is created as DRAFT, and the lifecycle allows DRAFT -> PENDING_REVIEW
+  // -> APPROVED only: approving a DRAFT is refused. A rerun can find the
+  // spec in either state.
+  if (execSpec.status === "DRAFT") {
+    const submitted = await appsyncRequest<{
+      submitExecutionSpecification: { specId: string; status: string; version: number };
+    }>(token, SUBMIT_EXEC_SPEC, { specId: execSpec.specId });
+    execSpec = { ...execSpec, ...submitted.submitExecutionSpecification };
   }
   if (execSpec.status !== "APPROVED") {
     const approved = await appsyncRequest<{

@@ -94,7 +94,9 @@ import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { randomUUID } from "crypto";
 import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
+import { assertNotSeedScope } from "../utils/seed-scope";
 import { getGovernanceEnforce } from "../utils/governance-flag";
+import { enforceSeparationOfDuties } from "../utils/separation-of-duties";
 import { getActiveTraceContext } from "../utils/trace-context";
 import {
   governanceDisposition,
@@ -297,6 +299,7 @@ export async function validateReleaseGate(
   environment: EnvironmentLiteral,
   callerOrgId: string,
   authContext: AuthContext,
+  expectedPointerVersion: number | null = null,
 ): Promise<void> {
   const now = new Date().toISOString();
 
@@ -437,6 +440,7 @@ export async function validateReleaseGate(
           releaseId: release.releaseId,
           decidedBy: authContext.userId,
           decision,
+          expectedPointerVersion,
           reasons: verdict.reasons as never,
           scoreVector: verdict.scoreVector,
           mode,
@@ -709,6 +713,7 @@ export async function validatePromotionApproval(
   callerOrgId: string,
   authContext: AuthContext,
   approval: PromotionApproval | null | undefined,
+  expectedPointerVersion: number | null = null,
 ): Promise<void> {
   const mode = await getGovernanceEnforce(environment);
   const disposition = governanceDisposition(mode);
@@ -720,6 +725,20 @@ export async function validatePromotionApproval(
     }
     // shadow: nothing to record when nothing was supplied.
     return;
+  }
+
+  // CIT-697: under strict governance the author of a release may not approve
+  // its promotion. Staged by /citadel/governance/separation-of-duties/<env>;
+  // strict refuses here, before the diff read and the approval finding. A seed
+  // release (written by the deploy, no author to compare) is not checked.
+  if (approval.approved && disposition.block) {
+    await enforceSeparationOfDuties({
+      path: "release_promotion",
+      requesterId:
+        release.evidenceType === "seed" ? undefined : release.createdBy,
+      approverId: authContext.userId,
+      resourceId: release.releaseId,
+    });
   }
 
   const decision: "permit" | "deny" = approval.approved ? "permit" : "deny";
@@ -747,6 +766,7 @@ export async function validatePromotionApproval(
           releaseId: release.releaseId,
           decidedBy: authContext.userId,
           decision,
+          expectedPointerVersion,
           justification: approval.justification,
           ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
           ...(diff !== undefined ? { diff } : {}),
@@ -775,6 +795,7 @@ export async function validatePromotionApproval(
         releaseId: release.releaseId,
         decidedBy: authContext.userId,
         decision,
+        expectedPointerVersion,
         justification: approval.justification,
         ...(traceContext?.traceId ? { traceId: traceContext.traceId } : {}),
         ...(diff !== undefined ? { diff } : {}),
@@ -858,6 +879,7 @@ export async function promoteEnvironmentReleasePointer(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleasePromotePermission(authContext);
+  assertNotSeedScope(callerOrgId, "promote a pointer");
 
   const targetRelease = await getAgentRelease(input.releaseId);
   if (!targetRelease) {
@@ -900,6 +922,7 @@ export async function promoteEnvironmentReleasePointer(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer?.version ?? null,
   );
 
   await validatePromotionApproval(
@@ -908,6 +931,7 @@ export async function promoteEnvironmentReleasePointer(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer?.version ?? null,
   );
 
   const moved = await setEnvironmentReleasePointer({
@@ -987,6 +1011,7 @@ export async function startCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "start a canary");
   validatePercentBasisPoints(input.percentBasisPoints);
 
   const candidate = await getAgentRelease(input.candidateReleaseId);
@@ -1035,6 +1060,7 @@ export async function startCanary(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer.version,
   );
   await validatePromotionApproval(
     candidate,
@@ -1042,6 +1068,7 @@ export async function startCanary(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer.version,
   );
   // D5 org ceiling (fail-closed) — checked BEFORE the write.
   await enforceCanaryCeiling(
@@ -1085,6 +1112,7 @@ export async function reweightCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "reweight a canary");
   validatePercentBasisPoints(input.percentBasisPoints);
 
   const currentPointer = await getEnvironmentReleasePointer(
@@ -1139,6 +1167,7 @@ export async function promoteCanary(
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
   requireReleasePromotePermission(authContext); // D6: →100% needs promote too
+  assertNotSeedScope(callerOrgId, "promote a canary");
 
   const currentPointer = await getEnvironmentReleasePointer(
     callerOrgId,
@@ -1178,6 +1207,7 @@ export async function promoteCanary(
     input.environment,
     callerOrgId,
     authContext,
+    currentPointer.version,
   );
   await validatePromotionApproval(
     candidate,
@@ -1185,6 +1215,7 @@ export async function promoteCanary(
     callerOrgId,
     authContext,
     input.approval,
+    currentPointer.version,
   );
 
   const moved = await setEnvironmentReleasePointer({
@@ -1215,6 +1246,7 @@ export async function abortCanary(
   callerOrgId: string,
 ): Promise<EnvironmentReleasePointer> {
   requireReleaseCanaryPermission(authContext);
+  assertNotSeedScope(callerOrgId, "abort a canary");
 
   const currentPointer = await getEnvironmentReleasePointer(
     callerOrgId,

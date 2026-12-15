@@ -22,6 +22,11 @@ consensus, do NOT collapse it to a bare "exactly-once"):
   re-dispatched-away worker at the ledger reserve — NOT by putting the
   generation in the key (that would mint a fresh key per re-dispatch and
   guarantee duplicates). See ``tool_execution_ledger.reserve``.
+* The one exception to "reorder means different keys" is a call that holds a
+  node-scope approval grant (CIT-808): it also has an identity key
+  (:func:`build_identity_key`, ``nodeId#toolName#argsHash#<occurrence>``) that
+  does not depend on its position, so a replay that issues it at another
+  index still finds the run that already happened.
 
 Why not just ``json.dumps(sort_keys=True)``? Two flagged determinism traps
 that raw ``dumps`` gets wrong (both are property-tested):
@@ -58,6 +63,9 @@ __all__ = [
     "build_partition_key",
     "build_sort_key",
     "build_key",
+    "build_identity_sort_key",
+    "build_identity_key",
+    "tool_call_key",
     "build_client_token",
     "classify_idempotency_mode",
     "detect_write_verbs",
@@ -274,6 +282,65 @@ def build_key(
     return (
         build_partition_key(org_id, execution_id),
         build_sort_key(node_id, call_index, tool_name, hash_hex, is_compensation=is_compensation),
+    )
+
+
+def tool_call_key(tool_name: str, tool_input: Any) -> str:
+    """Identity of "the same tool call" across a park and its re-dispatch.
+
+    SHA-256 hex of the tool name and the canonical-input hash (the same
+    canonicalisation the idempotency ledger uses, :func:`args_hash`, so the
+    approval and the ledger agree on what a call is). It deliberately
+    excludes ``toolUseId`` (the model mints a new one on every re-run) and the
+    per-attempt call index (a re-run may order its calls differently).
+
+    Raises :class:`CanonicalizationError` for an input that cannot be
+    canonicalised; callers must refuse such a call (fail-closed).
+    """
+    digest = hashlib.sha256()
+    digest.update(tool_name.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(args_hash(tool_input).encode("ascii"))
+    return digest.hexdigest()
+
+
+def build_identity_sort_key(
+    node_id: str,
+    tool_name: str,
+    hash_hex: str,
+    occurrence: int,
+) -> str:
+    """Identity sort key: ``nodeId#toolName#argsHash#<occurrence>`` (CIT-808).
+
+    ``occurrence`` is the 0-based count of identical calls (same tool, same
+    canonical args) the node has made in this attempt. Unlike the positional
+    key it does not move when a replayed model run issues another call first,
+    so a call that already ran is found again wherever the replay puts it.
+
+    Collision-free with the other key shapes in the same partition, for every
+    ``node_id`` and ``tool_name``: a positional key ends in the 64 hex digits
+    of its ``argsHash`` (no ``#`` in the last 64 characters), a compensation
+    key ends in ``#comp``, and this key ends in ``#<digits>`` with fewer than
+    62 digits, so its last 64 characters always hold a ``#`` and its last
+    field is numeric.
+    """
+    if not isinstance(occurrence, int) or occurrence < 0 or occurrence > 10**9:
+        raise ValueError(f"occurrence out of range: {occurrence!r}")
+    return f"{node_id}#{tool_name}#{hash_hex}#{occurrence}"
+
+
+def build_identity_key(
+    org_id: str,
+    execution_id: str,
+    node_id: str,
+    tool_name: str,
+    tool_input: Any,
+    occurrence: int,
+) -> tuple[str, str]:
+    """``(partitionKey, sortKey)`` of a call's identity row."""
+    return (
+        build_partition_key(org_id, execution_id),
+        build_identity_sort_key(node_id, tool_name, args_hash(tool_input), occurrence),
     )
 
 

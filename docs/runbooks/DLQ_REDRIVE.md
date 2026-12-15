@@ -274,6 +274,16 @@ after a later `disconnect` **resurrects a removed target**.
    connect/disconnect flow instead.
 3. Verify: gateway target list matches the integration record's status.
 
+A full delete (`deleteIntegration`, `keepResources` false) removes the
+integration row last. If deleting the secret, an SSM parameter or the
+AgentCore Identity credential provider fails (other than "already gone"),
+the handler throws and the row stays in `DELETING`, so the pointer to the
+credentials survives; EventBridge retries twice, then the event lands in
+this DLQ. A provider failure still deletes the secret and the parameters
+first. Fix the cause (usually IAM on `/citadel/integrations/*` or on the
+credential provider), then redrive: every step of the delete is safe to
+repeat, and the retry finishes the teardown (CIT-740).
+
 #### agent-message-handler (`message.sent_to_agent` → `citadel-backend-async-dlq-${ENV}`)
 
 Appends conversation rows and dispatches live agent invocations

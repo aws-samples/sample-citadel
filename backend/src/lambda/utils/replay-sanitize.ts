@@ -22,6 +22,10 @@
  */
 import { redactPII } from "../../utils/redact-pii";
 import { redactSecrets, scanForSecrets } from "../../utils/secret-patterns";
+import {
+  MAX_REDACT_DEPTH,
+  redactJsonEncodedString,
+} from "../../utils/redact-json-string";
 
 /** Thrown by assertBundleSecretFree when the serialized bundle still
  * contains a secret-pattern match after sanitisation. Callers must treat
@@ -47,52 +51,69 @@ function redactString(value: string): string {
   return redactSecrets(redactPII(value));
 }
 
-/** True iff `value` parses as a JSON object or array (not a bare
- * scalar) — used to decide whether a string field should be
- * parsed -> redacted -> reserialized rather than redacted as opaque text.
- * A string that merely looks like JSON but is a bare number/boolean/string
- * literal is treated as opaque text instead, since there is nothing
- * structural to preserve. */
-function tryParseJsonContainer(value: string): unknown | undefined {
-  const trimmed = value.trim();
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return undefined;
-  }
+/** Marker for a JSON-encoded string that cannot be sanitised safely: wrapped
+ * deeper than the unwrap bound, or one the walker failed on. Fail closed. */
+const JSON_STRING_MARKER = "[REDACTED:json-string]";
+
+/**
+ * Sanitises the object or array found inside a JSON-encoded string field.
+ * Its strings are redacted by `sanitizeAt`. The result is then scanned the
+ * way `assertBundleSecretFree` scans an object field: the gate sees an
+ * encoded string only in its escaped form (`\"password\":\"...`), where the
+ * assignment pattern cannot fire, so a secret that only a key-anchored
+ * pattern recognises (`{"password":"hunter2abc"}`) would pass through. A hit
+ * replaces the whole encoded string with the marker.
+ */
+function sanitizeEncodedContainer(container: object, depth: number): unknown {
+  const sanitised = sanitizeAt(container, depth);
+  return scanForSecrets(JSON.stringify(sanitised)).length > 0
+    ? JSON_STRING_MARKER
+    : sanitised;
 }
 
 /**
  * Deep-walks `node`, redacting every string value (including
- * JSON-encoded-string fields, recursively) at every depth. Object/array
- * keys are never modified. Deterministic and idempotent:
- * sanitizeBundle(sanitizeBundle(x)) deep-equals sanitizeBundle(x), because
- * redactString/redactPII/redactSecrets are each individually idempotent by
- * their `[REDACTED:<type>]` sentinel convention.
+ * JSON-encoded-string fields, recursively, single- or multi-encoded up to
+ * the shared unwrap bound) at every depth. Object/array keys are never
+ * modified. Input nested deeper than MAX_REDACT_DEPTH, or a value that
+ * raises while being walked, is replaced with a marker (fail closed).
+ * Deterministic and idempotent: sanitizeBundle(sanitizeBundle(x)) deep-equals
+ * sanitizeBundle(x), because redactString/redactPII/redactSecrets are each
+ * individually idempotent by their `[REDACTED:<type>]` sentinel convention.
  */
 export function sanitizeBundle(node: unknown): unknown {
-  if (typeof node === "string") {
-    const parsed = tryParseJsonContainer(node);
-    if (parsed !== undefined) {
-      // JSON-encoded-string field: parse, redact recursively, reserialize —
-      // preserves the field's JSON-string shape for downstream consumers
-      // that expect to JSON.parse() it again.
-      return JSON.stringify(sanitizeBundle(parsed));
-    }
-    return redactString(node);
+  try {
+    return sanitizeAt(node, 0);
+  } catch {
+    return JSON_STRING_MARKER;
   }
+}
 
-  if (Array.isArray(node)) {
-    return node.map((item) => sanitizeBundle(item));
+function sanitizeAt(node: unknown, depth: number): unknown {
+  if (typeof node === "string") {
+    // JSON-encoded-string field: parse, redact recursively, reserialize —
+    // preserves the field's JSON-string shape for downstream consumers
+    // that expect to JSON.parse() it again.
+    return (
+      redactJsonEncodedString(
+        node,
+        depth,
+        sanitizeEncodedContainer,
+        JSON_STRING_MARKER,
+      ) ?? redactString(node)
+    );
   }
 
   if (node !== null && typeof node === "object") {
+    if (depth > MAX_REDACT_DEPTH) return JSON_STRING_MARKER;
+    if (Array.isArray(node)) {
+      return node.map((item) => sanitizeAt(item, depth + 1));
+    }
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(
       node as Record<string, unknown>,
     )) {
-      out[key] = sanitizeBundle(value);
+      out[key] = sanitizeAt(value, depth + 1);
     }
     return out;
   }

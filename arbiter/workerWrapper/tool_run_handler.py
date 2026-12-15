@@ -9,6 +9,11 @@ idempotency (``tool_execution_ledger.execute_idempotent``) seams the
 worker already uses for in-agent tool calls — so a console "Run tool"
 and an autonomous agent's tool call can never diverge on auditability.
 
+CIT-741: the governance step also applies the organisation's approval
+policies and the ``APPROVAL_REQUIRED_TOOLS`` set, the way the supervisor task
+path does (``supervisor_path_policy``), and keys every decision on the tool's
+name rather than its registry record id. See ``process_tool_run``.
+
 Slice 0 (this module also provides it): ``invoke_binding`` is the ONE
 shared lambda/http/mcp/aws-service dispatch primitive. No generic
 single-tool binding executor existed prior to this change — the worker's
@@ -72,8 +77,19 @@ import boto3
 # decision — the exact failure mode finding 027c4a89 already fixed once
 # for the deny-list evaluator.
 # ---------------------------------------------------------------------------
-from governed_tool_handler import record_governance_decision  # noqa: E402
+from governed_tool_handler import (  # noqa: E402
+    DeniedSelectors,
+    _name_cannot_be_a_tool_name,
+    _parse_approval_required_tools_env,
+    record_approval_finding,
+    record_governance_decision,
+)
 from governance import tool_execution_ledger as ledger  # noqa: E402
+from governance.approval_policy import Selector, fold_name  # noqa: E402
+from supervisor_path_policy import (  # noqa: E402
+    SupervisorPolicyUnavailable,
+    evaluate_supervisor_path_policies,
+)
 from common.tenant_guard import require_same_org, OrgMismatchError  # noqa: E402
 
 execute_idempotent = ledger.execute_idempotent
@@ -193,18 +209,19 @@ def _invoke_lambda_binding(binding: dict, inputs: Any, credentials: dict | None)
 
 
 def _invoke_http_binding(binding: dict, inputs: Any, credentials: dict | None) -> Any:
-    """Signed/authed HTTPS call to the binding's declared URL. Credentials
-    (when present) are forwarded as a bearer-style header — the egress
-    control and Secrets-Manager-backed auth this mirrors lives on the
-    agent-import HTTP adapter (``backend/src/adapters/agent-source/
-    http-endpoint-adapter.ts``); this executor is the worker-side
-    equivalent for a single registry-tool binding, not a reimplementation
-    of that adapter's full auth-mode matrix."""
+    """POST the tool input as JSON to the binding's declared URL.
+
+    ``credentials`` (scoped STS creds from credential vending) is accepted
+    for signature parity with the other ``_invoke_*_binding`` executors but
+    is never sent: the binding URL is not checked, so any AWS credential
+    part put on this request (the session token as a bearer header
+    included) would reach whatever host the binding names, and again after
+    a redirect. The request carries only ``Content-Type``. The auth the
+    agent-import HTTP adapter offers (``backend/src/adapters/agent-source/
+    http-endpoint-adapter.ts``) is not reimplemented here."""
     import urllib.request
 
     headers = {"Content-Type": "application/json"}
-    if credentials and credentials.get("sessionToken"):
-        headers["Authorization"] = f"Bearer {credentials['sessionToken']}"
     req = urllib.request.Request(
         binding["url"],
         data=json.dumps(inputs).encode("utf-8"),
@@ -474,6 +491,16 @@ def _vend_scoped_credentials(tool_config: dict, org_id: str) -> dict:
     so there is exactly one credential-vending code path in this bundle."""
     import index as worker_index  # noqa: WPS433 — intentional lazy import
 
+    if tool_config.get("integrationBindings") and not tool_config.get("dataStoreBindings"):
+        # CIT-678: no citadel-int-* role exists, so integration bindings carry
+        # no AWS permission and an integration-only tool has nothing to vend.
+        raise CredentialVendError(
+            "integration-only tool cannot receive scoped credentials: "
+            "integrations have no scoped credential role (no citadel-int role "
+            "exists). Bind a datastore, or set credentialMode to 'none' for a "
+            "tool that needs no AWS credentials."
+        )
+
     required_permissions = {
         "integrations": [
             b.get("integrationId")
@@ -562,8 +589,14 @@ def process_tool_run(event: dict) -> dict:
          server-minted there, never client-supplied) -> TOOL_NOT_FOUND on
          mismatch (same not-found-shaped response as the resolver's own
          gate, so no cross-tenant enumeration via the worker path either).
-      3. Governance deny-list decision (record_governance_decision) ->
-         GOVERNANCE_DENIED.
+      3. Governance, as on the supervisor task path (CIT-741), with the
+         tool's own name (never its registry record id): a name in
+         ``APPROVAL_REQUIRED_TOOLS`` is refused in every mode; the org's
+         approval policies are evaluated by
+         ``evaluate_supervisor_path_policies`` (strict refuses ``deny`` and
+         ``require_approval``, shadow/permissive only count; unreadable
+         policies refuse); then the deny-list decision
+         (record_governance_decision) -> GOVERNANCE_DENIED.
       4. Resolve binding type; unsupported -> UNSUPPORTED_BINDING (checked
          before credential vending so an unsupported tool never triggers a
          vend attempt).
@@ -592,20 +625,58 @@ def process_tool_run(event: dict) -> dict:
     except OrgMismatchError:
         return _error_result(run_id, started_at, "TOOL_NOT_FOUND", "Tool not found")
 
-    denied, deny_result = record_governance_decision(
-        tool_id, run_id or "",
-        agent_id=caller.get("userId", "console"),
-        workflow_id=run_id or "",
-        denied_tools=_denied_tools_from_env(),
-        org_id=org_id,
-    )
-    if denied:
-        message = (
-            (deny_result or {}).get("content", [{}])[0].get("text")
-            if isinstance(deny_result, dict)
-            else None
-        ) or "Tool call denied by governance policy"
+    agent_id = caller.get("userId", "console")
+    tool_names = _tool_names(tool_config, tool_id)
+
+    refusal = _approval_required_refusal(tool_names, run_id, agent_id, org_id)
+    if refusal:
+        return _error_result(run_id, started_at, "GOVERNANCE_DENIED", refusal)
+
+    try:
+        policy_result = evaluate_supervisor_path_policies(
+            agent_id=agent_id,
+            declared_tools=tool_names,
+            org_id=org_id,
+            workflow_id=run_id or "",
+            enabled=_approval_policies_enabled(),
+            declared_only=True,
+        )
+    except SupervisorPolicyUnavailable as exc:
+        logger.error("tool-run approval policies unavailable tool=%s: %s", tool_names[0], exc)
+        return _error_result(
+            run_id, started_at, "GOVERNANCE_DENIED",
+            "Tool run refused: the organisation's approval policies could not be evaluated",
+        )
+
+    blocked = policy_result.matches[0] if policy_result.enforcing and policy_result.matches else None
+    if blocked is not None:
+        if blocked.action == "require_approval":
+            message = (
+                f"Tool '{blocked.tool}' requires approval by policy {blocked.policy_id}; "
+                "run it from a workflow"
+            )
+        else:
+            message = f"Tool '{blocked.tool}' is denied by approval policy {blocked.policy_id}"
         return _error_result(run_id, started_at, "GOVERNANCE_DENIED", message)
+
+    selectors = _selectors_from_result(policy_result.selectors)
+    denied_tools = _denied_tools_from_env()
+    for name in tool_names:
+        denied, deny_result = record_governance_decision(
+            name, run_id or "",
+            agent_id=agent_id,
+            workflow_id=run_id or "",
+            denied_tools=denied_tools,
+            org_id=org_id,
+            denied_selectors=selectors,
+        )
+        if denied:
+            message = (
+                (deny_result or {}).get("content", [{}])[0].get("text")
+                if isinstance(deny_result, dict)
+                else None
+            ) or "Tool call denied by governance policy"
+            return _error_result(run_id, started_at, "GOVERNANCE_DENIED", message)
 
     bindings = (tool_config.get("integrationBindings") or []) + (
         tool_config.get("dataStoreBindings") or []
@@ -648,6 +719,110 @@ def process_tool_run(event: dict) -> dict:
         return _error_result(run_id, started_at, "BINDING_ERROR", str(exc))
 
     return _success_result(run_id, started_at, output)
+
+
+def _approval_policies_enabled() -> bool:
+    """True when ``APPROVAL_POLICIES_TABLE`` is set, the same condition the
+    supervisor path and the node path use. Unset skips the policy phase."""
+    return bool((os.environ.get("APPROVAL_POLICIES_TABLE") or "").strip())
+
+
+def _tool_names(tool_config: dict, tool_id: str) -> list[str]:
+    """The names the tool is known by, primary first (CIT-741).
+
+    ``load_tool_configs`` returns the registry projection row: ``name`` is the
+    registry record's name and ``config`` carries the full tool config JSON
+    (a string, or a map once deserialised) whose ``name`` the agent runtime
+    uses. Deny lists, approval-policy selectors and ``APPROVAL_REQUIRED_TOOLS``
+    are keyed on names, never on the record id, so every known name is
+    checked. The record id stands in only when the tool has no name at all.
+    """
+    names: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value.strip() and value.strip() not in names:
+            names.append(value.strip())
+
+    add(tool_config.get("name"))
+    config = tool_config.get("config")
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except ValueError:
+            config = None
+    if isinstance(config, dict):
+        add(config.get("name"))
+    if not names:
+        logger.warning("tool-run: tool %s has no name in its config; using the record id", tool_id)
+        names.append(tool_id)
+    return names
+
+
+def _approval_required_refusal(
+    tool_names: list[str], run_id: str | None, agent_id: str, org_id: str,
+) -> str | None:
+    """A refusal message when any of the tool's names cannot be a tool name,
+    or is in the OPT-IN ``APPROVAL_REQUIRED_TOOLS`` set, else ``None``.
+
+    The console has no workflow node and no grant, so a gated tool is refused
+    in every mode, as on the supervisor path. Names are compared folded
+    (case, hyphen versus underscore, white space at either end), which can
+    only refuse more. A name with a control, zero-width or other format
+    character, or white space, inside it is refused before the comparison
+    (CIT-765), by the rule the governed tool handler applies
+    (``_name_cannot_be_a_tool_name``, CIT-763): otherwise it would differ from
+    a gated name and pass. The refusal stands even when its finding cannot be
+    written.
+    """
+    invalid = next((n for n in tool_names if _name_cannot_be_a_tool_name(n)), None)
+    if invalid is not None:
+        # Escape the name: it holds characters that must not reach a log line,
+        # a finding or an error message raw.
+        shown = ascii(invalid)[1:-1][:100]
+        return _refuse_console_run(
+            shown, "tool_name_invalid", run_id, agent_id, org_id,
+            f"Tool name '{shown}' is not a valid tool name",
+        )
+    gated = {fold_name(t) for t in _parse_approval_required_tools_env()}
+    hit = next((n for n in tool_names if fold_name(n) in gated), None)
+    if hit is None:
+        return None
+    return _refuse_console_run(
+        hit, "approval_required_console_run", run_id, agent_id, org_id,
+        f"Tool '{hit}' requires approval; run it from a workflow",
+    )
+
+
+def _refuse_console_run(
+    tool: str, reason_code: str, run_id: str | None, agent_id: str, org_id: str, message: str,
+) -> str:
+    try:
+        record_approval_finding(
+            tool, permitted=False, reason_code=reason_code,
+            agent_id=agent_id, workflow_id=run_id or "", org_id=org_id or None,
+        )
+    except Exception:  # noqa: BLE001 — the refusal does not depend on its audit record
+        logger.error("tool-run refusal finding write failed tool=%s reason=%s", tool, reason_code, exc_info=True)
+    return message
+
+
+def _selectors_from_result(entries: Any) -> DeniedSelectors:
+    """The strict-mode blocking selectors, in the form
+    ``record_governance_decision`` matches against each tool call. Always an
+    explicit value, so the ``DENIED_TOOL_SELECTORS`` environment is never read
+    here."""
+    return DeniedSelectors(
+        entries=tuple(
+            (
+                e["policyId"],
+                Selector(
+                    agent_id=e["agentId"], tool_name=e["toolName"],
+                    risk_class=e["riskClass"], arg_match=(),
+                ),
+            )
+            for e in entries
+        )
+    )
 
 
 def _denied_tools_from_env() -> set[str]:

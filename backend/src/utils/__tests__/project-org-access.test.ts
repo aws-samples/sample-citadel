@@ -37,9 +37,9 @@ describe("assertProjectOrgAccess", () => {
       Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
     });
     const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-    await expect(assertProjectOrgAccess("proj-1", event)).resolves.toBe(
-      "org-a",
-    );
+    await expect(
+      assertProjectOrgAccess("proj-1", event, "content-read"),
+    ).resolves.toBe("org-a");
   });
 
   test("throws when the project owner's current org differs from the project's org", async () => {
@@ -47,9 +47,9 @@ describe("assertProjectOrgAccess", () => {
       Item: { id: "proj-1", owner: "u1", organization: "org-a" },
     });
     const event = { identity: { sub: "u1", "custom:organization": "org-b" } };
-    await expect(assertProjectOrgAccess("proj-1", event)).rejects.toThrow(
-      ProjectOrgAccessError,
-    );
+    await expect(
+      assertProjectOrgAccess("proj-1", event, "content-read"),
+    ).rejects.toThrow(ProjectOrgAccessError);
   });
 
   test("resolves for the owner of a legacy org-less project", async () => {
@@ -58,7 +58,7 @@ describe("assertProjectOrgAccess", () => {
     });
     const event = { identity: { sub: "u1", "custom:organization": "org-b" } };
     await expect(
-      assertProjectOrgAccess("proj-1", event),
+      assertProjectOrgAccess("proj-1", event, "content-read"),
     ).resolves.toBeUndefined();
   });
 
@@ -68,7 +68,7 @@ describe("assertProjectOrgAccess", () => {
     });
     const event = { identity: { sub: "u2", "custom:organization": "org-b" } };
     await expect(
-      assertProjectOrgAccess("proj-1", event),
+      assertProjectOrgAccess("proj-1", event, "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
@@ -76,9 +76,9 @@ describe("assertProjectOrgAccess", () => {
     ddbMock.on(GetCommand).resolves({
       Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
     });
-    await expect(assertProjectOrgAccess("proj-1", {})).rejects.toBeInstanceOf(
-      ProjectOrgAccessError,
-    );
+    await expect(
+      assertProjectOrgAccess("proj-1", {}, "content-read"),
+    ).rejects.toBeInstanceOf(ProjectOrgAccessError);
     // No accidental fall-through to a bare truthy check — assert no read
     // was ever attempted before we can even resolve identity? Actually a
     // Get IS issued (we need the project to check owner), so instead assert
@@ -92,7 +92,7 @@ describe("assertProjectOrgAccess", () => {
     // No custom:organization claim, no USER_POOL_ID configured -> null org.
     const event = { identity: { sub: "u2" } };
     await expect(
-      assertProjectOrgAccess("proj-1", event),
+      assertProjectOrgAccess("proj-1", event, "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
@@ -100,7 +100,7 @@ describe("assertProjectOrgAccess", () => {
     ddbMock.on(GetCommand).resolves({});
     const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
     await expect(
-      assertProjectOrgAccess("proj-missing", event),
+      assertProjectOrgAccess("proj-missing", event, "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
@@ -110,11 +110,11 @@ describe("assertProjectOrgAccess", () => {
     });
     const event = { identity: { sub: "u2", "custom:organization": "org-a" } };
     await expect(
-      assertProjectOrgAccess("proj-1", event),
+      assertProjectOrgAccess("proj-1", event, "content-read"),
     ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
-  test("admin bypasses the org check entirely, even for a cross-org project", async () => {
+  test("an admin of the project's own organisation passes and gets the organisation back", async () => {
     ddbMock.on(GetCommand).resolves({
       Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
     });
@@ -122,12 +122,25 @@ describe("assertProjectOrgAccess", () => {
       identity: {
         sub: "admin-1",
         "custom:role": "admin",
+        "custom:organization": "org-a",
         "cognito:groups": ["admin"],
       },
     };
-    await expect(assertProjectOrgAccess("proj-1", event)).resolves.toBe(
-      "org-a",
-    );
+    await expect(
+      assertProjectOrgAccess("proj-1", event, "content-read"),
+    ).resolves.toBe("org-a");
+  });
+
+  test("an admin with no organisation claim is refused another organisation's project (CIT-657 PR 8; the mode is unset, so strict)", async () => {
+    ddbMock.on(GetCommand).resolves({
+      Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
+    });
+    const event = {
+      identity: { sub: "admin-1", "cognito:groups": ["admin"] },
+    };
+    await expect(
+      assertProjectOrgAccess("proj-1", event, "content-read"),
+    ).rejects.toBeInstanceOf(ProjectOrgAccessError);
   });
 
   test("admin reads the project once (CIT-657), so the organisation is known to the audit", async () => {
@@ -135,9 +148,13 @@ describe("assertProjectOrgAccess", () => {
       Item: { id: "proj-1", owner: "owner-1", organization: "org-a" },
     });
     const event = {
-      identity: { sub: "admin-1", "cognito:groups": ["admin"] },
+      identity: {
+        sub: "admin-1",
+        "custom:organization": "org-a",
+        "cognito:groups": ["admin"],
+      },
     };
-    await assertProjectOrgAccess("proj-1", event);
+    await assertProjectOrgAccess("proj-1", event, "content-read");
     expect(ddbMock.commandCalls(GetCommand)).toHaveLength(1);
   });
 
@@ -147,12 +164,16 @@ describe("assertProjectOrgAccess", () => {
     const member = {
       identity: { sub: "u1", "custom:organization": "org-a" },
     };
-    const adminError = await assertProjectOrgAccess("proj-x", admin).catch(
-      (e: unknown) => e,
-    );
-    const memberError = await assertProjectOrgAccess("proj-x", member).catch(
-      (e: unknown) => e,
-    );
+    const adminError = await assertProjectOrgAccess(
+      "proj-x",
+      admin,
+      "content-read",
+    ).catch((e: unknown) => e);
+    const memberError = await assertProjectOrgAccess(
+      "proj-x",
+      member,
+      "content-read",
+    ).catch((e: unknown) => e);
     expect(adminError).toBeInstanceOf(ProjectOrgAccessError);
     expect(memberError).toBeInstanceOf(ProjectOrgAccessError);
     expect((adminError as Error).message).toBe((memberError as Error).message);
@@ -160,15 +181,15 @@ describe("assertProjectOrgAccess", () => {
 
   test("an admin is refused when the project table is not configured or the id is empty, like a member", async () => {
     const admin = { identity: { sub: "admin-1", "cognito:groups": ["admin"] } };
-    await expect(assertProjectOrgAccess("", admin)).rejects.toThrow(
-      ProjectOrgAccessError,
-    );
+    await expect(
+      assertProjectOrgAccess("", admin, "content-read"),
+    ).rejects.toThrow(ProjectOrgAccessError);
     const saved = process.env.PROJECTS_TABLE;
     delete process.env.PROJECTS_TABLE;
     try {
-      await expect(assertProjectOrgAccess("proj-1", admin)).rejects.toThrow(
-        ProjectOrgAccessError,
-      );
+      await expect(
+        assertProjectOrgAccess("proj-1", admin, "content-read"),
+      ).rejects.toThrow(ProjectOrgAccessError);
     } finally {
       process.env.PROJECTS_TABLE = saved;
     }
@@ -177,16 +198,16 @@ describe("assertProjectOrgAccess", () => {
   test("ProjectOrgAccessError carries an Access denied message", async () => {
     ddbMock.on(GetCommand).resolves({});
     const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-    await expect(assertProjectOrgAccess("proj-x", event)).rejects.toThrow(
-      /Access denied/,
-    );
+    await expect(
+      assertProjectOrgAccess("proj-x", event, "content-read"),
+    ).rejects.toThrow(/Access denied/);
   });
 
   test("fails closed when projectId is empty", async () => {
     const event = { identity: { sub: "u1", "custom:organization": "org-a" } };
-    await expect(assertProjectOrgAccess("", event)).rejects.toBeInstanceOf(
-      ProjectOrgAccessError,
-    );
+    await expect(
+      assertProjectOrgAccess("", event, "content-read"),
+    ).rejects.toBeInstanceOf(ProjectOrgAccessError);
     expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
   });
 });

@@ -202,6 +202,56 @@ describe("cdk-nag suppression review dates (CIT-570)", () => {
   });
 });
 
+describe("Cognito Essentials owner decision (CIT-654)", () => {
+  const DECISION_DATE = "2026-12-08";
+
+  test("both COG8 suppressions in bin/app.ts cite the owner decision and its date", () => {
+    const app = repoSources().find(
+      (x) => x.name === path.join("bin", "app.ts"),
+    )!;
+    const reasons = [...suppressionReasonsByPath(app.text)].filter(([key]) =>
+      key.startsWith("AwsSolutions-COG8|"),
+    );
+    expect(reasons.map(([key]) => key).sort()).toEqual([
+      "AwsSolutions-COG8|GatewayUserPool/Resource",
+      "AwsSolutions-COG8|UserPool/Resource",
+    ]);
+    for (const [key, reason] of reasons) {
+      expect({ key, owner: /owner decision/i.test(reason) }).toEqual({
+        key,
+        owner: true,
+      });
+      expect({ key, date: reason.includes(DECISION_DATE) }).toEqual({
+        key,
+        date: true,
+      });
+    }
+  });
+
+  test("docs/DEPLOYMENT.md COG8 row records the owner decision, not a non-sign-off", () => {
+    const section = edgeHardeningSection()!;
+    const row = section.split("\n").find((l) => l.startsWith("| COG8"))!;
+    expect(row).toContain(DECISION_DATE);
+    expect(row).toMatch(/owner decision/i);
+    expect(section).not.toMatch(/COG8[^\n]*not an owner sign-off/);
+  });
+
+  test("docs/DEPLOYMENT.md documents Cognito Plus with the real CDK property names", () => {
+    const section = edgeHardeningSection()!;
+    expect(section).toContain("Cognito Plus (not enabled)");
+    for (const name of [
+      "FeaturePlan.PLUS",
+      "standardThreatProtectionMode",
+      "StandardThreatProtectionMode.FULL_FUNCTION",
+      "AwsSolutions-COG8",
+      "https://aws.amazon.com/cognito/pricing/",
+    ]) {
+      expect(section).toContain(name);
+    }
+    expect(section).toMatch(/not tested/i);
+  });
+});
+
 describe("suppressionReasonsByPath (bite proof)", () => {
   test("reads inline arrays and shared consts, keyed by rule id and path", () => {
     const text = [

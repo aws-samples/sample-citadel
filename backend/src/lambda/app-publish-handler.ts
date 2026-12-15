@@ -7,8 +7,10 @@
  * Requirements: 1.1-1.11, 2.1-2.10
  */
 import { summarizeAppSyncEvent } from "../utils/redact-auth";
-import Ajv from "ajv";
-import addFormats from "ajv-formats";
+import {
+  ConfigSchemaRefusedError,
+  validateConfigValues,
+} from "../utils/app-config-validator";
 import { randomBytes } from "crypto";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -45,8 +47,10 @@ import {
   RegistryService,
   TypeMismatchError,
   RecordResolutionTimeoutError,
+  type RecordResolutionScope,
 } from "../services/registry-service";
 import {
+  appResolutionScope,
   assertAgentBindableToApp,
   assertManifestAccess,
   getLegacyAgentRow,
@@ -57,6 +61,7 @@ import { REGISTRY_STATUS_FIELD } from "./approval-cache-fields";
 import { enforceTagPolicy } from "./tag-policy-check";
 import { writeAuditRow } from "../utils/governance-ledger-writer";
 import { resolveInvokeThrottle } from "../utils/app-api-throttle";
+import { APP_AUTHORIZER_RESULT_TTL_SECONDS } from "../utils/app-authorizer-ttl";
 
 // ── Types ───────────────────────────────────────────────────
 
@@ -209,24 +214,19 @@ export function validatePublishPreconditions(
         "Configuration values are required when a config schema is defined",
       );
     } else {
-      // ajv 8 compat: config schemas are user-authored and were stored under
-      // ajv 6, which ignored unknown keywords and validated `format` built-in.
-      // strictSchema: false + addFormats keeps those stored schemas compiling.
-      const ajv = new Ajv({ allErrors: true, strictSchema: false });
-      addFormats(ajv);
-      const validate = ajv.compile(configSchema.schema);
-      const valid = validate(configValues.values);
-      if (!valid) {
-        const validationErrors = (validate.errors || [])
-          .map((e) => {
-            const path =
-              e.instancePath ||
-              ((e.params as { missingProperty?: string }).missingProperty ??
-                "");
-            return `${path ? path + ": " : ""}${e.message}`;
-          })
-          .join("; ");
-        errors.push(`Config validation failed: ${validationErrors}`);
+      // One shared helper (backend/src/utils/app-config-validator.ts): it
+      // refuses regex keywords and oversized schemas before compiling.
+      try {
+        const validationErrors = validateConfigValues(
+          configSchema.schema,
+          configValues.values,
+        );
+        if (validationErrors !== null) {
+          errors.push(`Config validation failed: ${validationErrors}`);
+        }
+      } catch (err) {
+        if (!(err instanceof ConfigSchemaRefusedError)) throw err;
+        errors.push(err.message);
       }
     }
   }
@@ -453,7 +453,7 @@ export async function provisionApiGateway(
         AuthorizerUri: `arn:aws:apigateway:${region}:lambda:path/2015-03-31/functions/${authorizerFnArn}/invocations`,
         IdentitySource: ["$request.header.x-api-key"],
         Name: `${apiName}-authorizer`,
-        AuthorizerResultTtlInSeconds: 300,
+        AuthorizerResultTtlInSeconds: APP_AUTHORIZER_RESULT_TTL_SECONDS,
         AuthorizerPayloadFormatVersion: "2.0",
         EnableSimpleResponses: true,
       }),
@@ -704,6 +704,11 @@ export async function publishApp(
   // grandfathered for in-flight bindings; see record-approval-check.ts.
   const enforcementMode = await getGovernanceEnforce(deps.environment);
   const agentBindingItems = manifestAgentBindings;
+  // A bound NAME resolves inside the app's organisation only (CIT-737), the
+  // same scope the guard above used, so another organisation's record of that
+  // name cannot supply the approval decision for a legacy agent.
+  // Built on first use: an app with no bindings needs no organisation here.
+  let resolutionScope: RecordResolutionScope | undefined;
   for (const binding of agentBindingItems) {
     const boundAgentId = binding.agentId as string | undefined;
     if (!boundAgentId) continue;
@@ -722,6 +727,7 @@ export async function publishApp(
       const boundRecordId = await getRegistryService().resolveRecordId(
         "agent",
         boundAgentId,
+        (resolutionScope ??= appResolutionScope(registryRecord)),
       );
       boundAgentRecord = await getRegistryService().getResource(
         "agent",

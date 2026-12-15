@@ -48,7 +48,11 @@ from typing import Any
 from common.model_resolver import resolve_model
 from common.model_types import Modality, SlotRequirements
 from common.model_mapping import model_config_from_item, catalog_from_items
-from common.region import cross_region_prefix, deployment_region
+from common.region import (
+    StrictLocalityUnavailableError,
+    bootstrap_model_id,
+    deployment_region,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,12 +131,14 @@ def _resolve_judge_model():
     Reuses the full pure resolver (not the id-only
     ``resolve_model_id_from_items`` helper) because the reproducibility
     stamp needs ``model_key``/``source``/``profile_scope`` in addition to
-    the resolved ``model_id``. Never raises: any I/O failure (missing env
+    the resolved ``model_id``. Any I/O failure (missing env
     vars, missing/malformed DDB items) degrades to the bootstrap default,
-    exactly like every other arbiter slot loader.
+    exactly like every other arbiter slot loader. The one exception is
+    ``StrictLocalityUnavailableError``: under strict data locality in a region
+    the prefix table does not list, resolution is refused, not degraded.
     """
     region = deployment_region()
-    bootstrap_default = f"{cross_region_prefix(region)}.anthropic.claude-sonnet-4-6"
+    bootstrap_default = bootstrap_model_id(region, "anthropic.claude-sonnet-4-6")
     try:
         config_table_name = os.environ.get("MODEL_CONFIG_TABLE")
         catalog_table_name = os.environ.get("MODEL_CATALOG_TABLE")
@@ -155,6 +161,9 @@ def _resolve_judge_model():
             region,
             bootstrap_default,
         )
+    except StrictLocalityUnavailableError:
+        # Strict data locality in an unlisted region: refuse (CIT-762).
+        raise
     except Exception as exc:  # noqa: BLE001 — never let resolution crash the judge
         logger.warning("eval_judge: judge slot resolution failed; using bootstrap default: %s", exc)
         return _bootstrap_resolved_model(bootstrap_default)

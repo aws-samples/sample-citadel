@@ -28,14 +28,12 @@ import type {
   InvokeRequest,
   InvokeResponse,
   JsonSchema,
-  VendedCredentials,
 } from "./base";
 import {
   NO_RESPONSE_TEXT,
   authHeaderScheme,
   collectOpenApi,
   extractTextOutput,
-  vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider, AuthHeader } from "./invoke-support";
 import { authorizeHttpSigv4Invoke } from "../../utils/import-invoke-identity";
@@ -357,12 +355,6 @@ export class HttpEndpointAdapter implements AgentSourceAdapter {
       }
       return { reachable: false, detail: errMessage(err) };
     }
-  }
-
-  async vendCredentials(
-    invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return vendImportCredentials(invocation);
   }
 
   /** Fetch + parse <url>/openapi.json; undefined when unavailable/unparseable. */

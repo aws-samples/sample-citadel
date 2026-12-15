@@ -20,12 +20,11 @@ type Query {
   # CROSS-ACCOUNT candidate, also supply discoveryRoleArn: a READ-ONLY role in
   # the TARGET account that Citadel assumes, presenting the caller organisation's
   # minted external id, so the describe's List/Get calls run there. The role must
-  # trust Citadel and that id. discoveryExternalId is rejected (the id is minted
-  # by the platform). Absent ⇒ same-account describe under the caller identity.
+  # trust Citadel and that id. The id is minted by the platform and takes no
+  # client input. Absent ⇒ same-account describe under the caller identity.
   describeAgentCandidate(
     ref: String!
     discoveryRoleArn: String
-    discoveryExternalId: String
   ): AWSJSON!
   listToolConfigs: [ToolConfig]
   getToolConfig(toolId: String!): ToolConfig
@@ -41,7 +40,7 @@ type Query {
   listApps(orgId: String!): AppConnection
   listAppWorkflows(appId: ID!): [Workflow!]
   getExecution(executionId: ID!): Execution
-  listExecutions(workflowId: ID!): ExecutionConnection
+  listExecutions(workflowId: ID!, limit: Int, nextToken: String): ExecutionConnection
   # CIT-030: Paginated list of executions with status awaiting_approval,
   # scoped to the caller's org (admin sees all orgs).
   listAwaitingApprovals(limit: Int, nextToken: String): ExecutionConnection!
@@ -281,12 +280,11 @@ type Mutation {
   # enqueues a secret VALUE. Default Cognito auth; the resolver enforces the
   # admin/architect role. For a CROSS-ACCOUNT candidate, supply discoveryRoleArn:
   # a READ-ONLY role in the TARGET account assumed, presenting the caller
-  # organisation's minted external id, for the signal-gathering describe.
-  # discoveryExternalId is rejected (the id is minted by the platform).
+  # organisation's minted external id, for the signal-gathering describe. The
+  # id is minted by the platform and takes no client input.
   proposeAgentManifestTier3(
     ref: String!
     discoveryRoleArn: String
-    discoveryExternalId: String
   ): Tier3ProposalResult!
   # Admin/architect (human) ACCEPT step — the ONLY path that promotes a pending
   # proposedManifest.manifest into the record's trusted manifest. It NEVER
@@ -911,7 +909,6 @@ input ImportAgentInput {
   invocationProtocol: String!
   invocationTarget: String!
   invocationAuthMode: String
-  invocationSecretRef: String
   # Optional custom request-header name for the resolved API_KEY secret (e.g.
   # "x-api-key"). Only meaningful for invocationAuthMode API_KEY; absent ⇒ the
   # secret is applied as `Authorization: <value>` (back-compat default).
@@ -919,8 +916,8 @@ input ImportAgentInput {
   # RAW secret value the caller may submit at import time. When present on a
   # record-creating import (CREATE/REPLACE/COPY) it is persisted to AWS Secrets
   # Manager and ONLY the resulting reference is stored on the Registry record
-  # (the raw value never touches the record or its logs). Takes precedence over
-  # invocationSecretRef, which is a pre-existing reference used as-is.
+  # (the raw value never touches the record or its logs). A caller never names
+  # a secret reference: there is no invocationSecretRef input (CIT-776).
   invocationSecret: String
   # Optional operator-supplied TARGET-account read-only ANALYSIS role ARN
   # (US-IMP Phase-2). When present it is stamped onto the persisted record's
@@ -929,17 +926,14 @@ input ImportAgentInput {
   # a cross-account roleArn falls back to manual attestation.
   invocationAnalysisRoleArn: String
   # Optional operator-supplied CROSS-ACCOUNT INVOKE role ARN (US-IMP Phase-2):
-  # the IAM role Citadel assumes — gated by invocationExternalId — to INVOKE a
-  # cross-account imported agent. When present it is stamped onto the persisted
-  # record's invocation.roleArn so the activation trust-path + invoke paths
-  # detect the cross-account target and assume it. The role MUST trust Citadel
-  # and the external id. Not a secret — persisted verbatim. Absent ⇒ same-account
-  # invoke (unchanged).
+  # the IAM role Citadel assumes — presenting the organisation's minted external
+  # id — to INVOKE a cross-account imported agent. When present it is stamped
+  # onto the persisted record's invocation.roleArn so the activation trust-path
+  # + invoke paths detect the cross-account target and assume it. The role MUST
+  # trust Citadel and the organisation's external id. The id is minted by the
+  # platform and takes no client input. Not a secret — persisted verbatim.
+  # Absent ⇒ same-account invoke (unchanged).
   invocationRoleArn: String
-  # STS ExternalId forwarded when assuming invocationRoleArn (confused-deputy
-  # protection). Stamped onto the persisted record's invocation.externalId so the
-  # invoke-time assume presents it. Absent ⇒ no external id is sent.
-  invocationExternalId: String
   invocationMode: String
   region: String
   account: String
@@ -969,22 +963,19 @@ input TestImportedAgentInput {
   invocationTarget: String!
   invocationAuthMode: String
   invocationAuthHeader: String
-  invocationSecretRef: String
   invocationSecret: String
   invocationMode: String
   region: String
   account: String
   # Optional operator-supplied CROSS-ACCOUNT INVOKE role ARN (US-IMP Phase-2):
-  # the IAM role Citadel assumes — gated by invocationExternalId — to run THIS
-  # test-invoke against a cross-account candidate. When set and in a DIFFERENT
-  # account than the deployment, the dry-run is performed under the assumed
-  # target-account credentials. The role MUST trust Citadel and the external id.
-  # Not a secret — never persisted (a test-invoke creates no record). Absent ⇒
-  # same-account test-invoke (unchanged).
+  # the IAM role Citadel assumes — presenting the organisation's minted external
+  # id — to run THIS test-invoke against a cross-account candidate. When set and
+  # in a DIFFERENT account than the deployment, the dry-run is performed under
+  # the assumed target-account credentials. The role MUST trust Citadel and the
+  # organisation's external id, which takes no client input. Not a secret —
+  # never persisted (a test-invoke creates no record). Absent ⇒ same-account
+  # test-invoke (unchanged).
   invocationRoleArn: String
-  # STS ExternalId forwarded when assuming invocationRoleArn (confused-deputy
-  # protection). Absent ⇒ no external id is sent.
-  invocationExternalId: String
   # Optional read-only analysis role in the SAME account as invocationRoleArn
   # (CIT-573). Citadel reads the invoke role's trust policy through it before
   # the assume; under strict governance an uninspectable cross-account role is

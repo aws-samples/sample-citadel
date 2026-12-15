@@ -8,6 +8,7 @@
  * updateAgentCode's write) via a mocked Registry record, mirroring the
  * "legitimate caller succeeds" cases in the authz suite.
  */
+import { createHash } from "crypto";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
   S3Client,
@@ -51,8 +52,22 @@ const WRITER_IDENTITY = {
   "cognito:groups": ["architect"],
 };
 
+/**
+ * The code binding (CIT-750) a record names: its own scoped key and the digest
+ * of the code stored there. A read serves code only for a bound record.
+ */
+function boundTo(agentId: string, basename: string, code: string) {
+  return {
+    codeKey: `agents/${agentId}/${basename}`,
+    codeSha256: createHash("sha256").update(code, "utf8").digest("hex"),
+  };
+}
+
 /** Mocks a same-org Registry record for the given agentId so the org/role gate passes. */
-function mockAuthorizedAgent(agentId: string): void {
+function mockAuthorizedAgent(
+  agentId: string,
+  extraMeta: Record<string, unknown> = {},
+): void {
   // updateAgentCode returns an APPROVED agent to DRAFT before writing code.
   registryMock.on(UpdateRegistryRecordCommand).resolves({
     recordId: agentId,
@@ -71,6 +86,7 @@ function mockAuthorizedAgent(agentId: string): void {
           state: "active",
           manifest: { note: "marks record type=agent" },
           orgId: ORG_ID,
+          ...extraMeta,
         }),
       },
     },
@@ -114,7 +130,10 @@ describe("agent-code-resolver", () => {
 
   describe("getAgentCode", () => {
     test("returns code from S3 using scoped key (agents/{agentId}/{basename})", async () => {
-      mockAuthorizedAgent("a1");
+      mockAuthorizedAgent(
+        "a1",
+        boundTo("a1", "my_agent.py", "def handler(): pass"),
+      );
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "a1", config: { filename: "my_agent.py" } },
       });
@@ -138,8 +157,11 @@ describe("agent-code-resolver", () => {
       expect(getCalls[0].args[0].input.Key).toBe("agents/a1/my_agent.py");
     });
 
-    test("falls back to legacy key when scoped key returns NoSuchKey", async () => {
-      mockAuthorizedAgent("a1");
+    test("does not fall back to the flat key when the scoped key returns NoSuchKey", async () => {
+      mockAuthorizedAgent(
+        "a1",
+        boundTo("a1", "my_agent.py", "# not stored yet"),
+      );
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "a1", config: { filename: "my_agent.py" } },
       });
@@ -147,13 +169,12 @@ describe("agent-code-resolver", () => {
       const noSuchKeyError = new Error("NoSuchKey");
       noSuchKeyError.name = "NoSuchKey";
 
-      // First call (scoped key) fails, second call (legacy) succeeds
       s3Mock
         .on(GetObjectCommand, { Key: "agents/a1/my_agent.py" })
         .rejects(noSuchKeyError)
         .on(GetObjectCommand, { Key: "agents/my_agent.py" })
         .resolves({
-          Body: s3Body("# legacy code"),
+          Body: s3Body("# someone else's flat object"),
           VersionId: "v0",
           LastModified: new Date("2024-06-01"),
         });
@@ -162,12 +183,17 @@ describe("agent-code-resolver", () => {
         makeEvent("getAgentCode", { agentId: "a1" }, READER_IDENTITY),
       );
 
-      expect(result.code).toBe("# legacy code");
-      expect(result.version).toBe("v0");
+      expect(result.code).toContain("def handler");
+      expect(result.code).not.toContain("someone else's");
+      expect(result.version).toBeNull();
+      const getCalls = s3Mock.commandCalls(GetObjectCommand);
+      expect(getCalls.map((c) => c.args[0].input.Key)).toEqual([
+        "agents/a1/my_agent.py",
+      ]);
     });
 
-    test("returns default code when both scoped and legacy S3 keys not found", async () => {
-      mockAuthorizedAgent("a1");
+    test("returns default code when the scoped S3 key is not found", async () => {
+      mockAuthorizedAgent("a1", boundTo("a1", "missing.py", "# x"));
       dynamoMock.on(GetCommand).resolves({
         Item: { agentId: "a1", config: { filename: "missing.py" } },
       });
@@ -186,7 +212,7 @@ describe("agent-code-resolver", () => {
     });
 
     test("falls back to agentId.py when no DynamoDB config exists (registry-based agent)", async () => {
-      mockAuthorizedAgent("missing");
+      mockAuthorizedAgent("missing", boundTo("missing", "missing.py", "# x"));
       dynamoMock.on(GetCommand).resolves({});
 
       const noSuchKeyError = new Error("NoSuchKey");
@@ -201,14 +227,17 @@ describe("agent-code-resolver", () => {
       expect(result.code).toContain("def handler");
       expect(result.version).toBeNull();
 
-      // First call is scoped key, second is legacy key
+      // Only the record's own key is read; there is no flat-key retry.
       const getCalls = s3Mock.commandCalls(GetObjectCommand);
+      expect(getCalls).toHaveLength(1);
       expect(getCalls[0].args[0].input.Key).toBe("agents/missing/missing.py");
-      expect(getCalls[1].args[0].input.Key).toBe("agents/missing.py");
     });
 
     test("extracts basename from subdirectory filename (arbiter-agent/arbiter_agent.py)", async () => {
-      mockAuthorizedAgent("a2");
+      mockAuthorizedAgent(
+        "a2",
+        boundTo("a2", "arbiter_agent.py", "# arbiter code"),
+      );
       dynamoMock.on(GetCommand).resolves({
         Item: {
           agentId: "a2",

@@ -35,10 +35,12 @@ import {
   json,
   notFound,
   extractOrgFromHttpEvent,
+  viewerFromHttpEvent,
   resolveExecutionOwnership,
   resolveConversationOwnership,
   type HttpResponse,
 } from "./utils/trace-http-shared";
+import type { Viewer } from "../utils/record-visibility-policy";
 import {
   assembleReplayPackage,
   CrossOrgRowError,
@@ -74,10 +76,11 @@ async function handleEntryKeyRoute(
   orgId: string,
   kind: ReplayKind,
   id: string,
+  viewer: Viewer,
 ): Promise<HttpResponse> {
   let bundle;
   try {
-    bundle = await assembleReplayPackage(orgId, kind, id);
+    bundle = await assembleReplayPackage(orgId, kind, id, viewer);
   } catch (err) {
     if (err instanceof ReplayNotFoundError) {
       return notFound();
@@ -173,14 +176,18 @@ async function handleByExecution(
 
   if (ownership.orgId !== claimOrg) {
     // Design §2a: ownership-gated for ALL org members, not admin-only —
-    // there is no admin-bypass branch here (unlike the trace viewer's raw
-    // /traces/{traceId} route, which has no entry-key at all). Not-found
+    // there is no admin-bypass branch here. Not-found
     // posture on mismatch avoids existence disclosure, mirroring the trace
     // viewer's convention.
     return notFound();
   }
 
-  return handleEntryKeyRoute(ownership.orgId, "execution", executionId);
+  return handleEntryKeyRoute(
+    ownership.orgId,
+    "execution",
+    executionId,
+    viewerFromHttpEvent(event),
+  );
 }
 
 async function handleByConversation(
@@ -199,7 +206,12 @@ async function handleByConversation(
     return notFound();
   }
 
-  return handleEntryKeyRoute(ownership.orgId, "conversation", conversationId);
+  return handleEntryKeyRoute(
+    ownership.orgId,
+    "conversation",
+    conversationId,
+    viewerFromHttpEvent(event),
+  );
 }
 
 export const handler = async (

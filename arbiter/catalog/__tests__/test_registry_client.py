@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -358,6 +359,74 @@ def test_list_agent_records_no_filter_includes_all_statuses() -> None:
     with patch.object(registry_client, "_get_client", return_value=fake):
         result = list_agent_records("reg-1")
     assert {r["recordId"] for r in result} == {"a", "b"}
+
+
+def test_list_agent_records_returns_the_summary_created_at() -> None:
+    """The record's creation time comes back next to updatedAt (CIT-742).
+
+    The value is handed through as the registry returned it (boto3 gives a
+    datetime), exactly like ``updatedAt``: formatting for a table row is
+    the writer's job.
+    """
+    created = datetime(2026, 9, 30, 10, 55, 19, 870655, tzinfo=timezone.utc)
+    fake = MagicMock()
+    fake.list_registry_records.return_value = {
+        "registryRecords": [
+            {
+                "recordId": "a",
+                "displayName": "A",
+                "status": "APPROVED",
+                "createdAt": created,
+                "updatedAt": "t1",
+            },
+        ],
+    }
+    with patch.object(registry_client, "_get_client", return_value=fake):
+        result = list_agent_records("reg-1")
+    assert result == [
+        {
+            "recordId": "a",
+            "name": "A",
+            "status": "APPROVED",
+            "updatedAt": "t1",
+            "createdAt": created,
+        }
+    ]
+
+
+def test_list_agent_records_created_at_is_none_when_summary_has_none() -> None:
+    fake = MagicMock()
+    fake.list_registry_records.return_value = {
+        "registryRecords": [{"recordId": "a", "status": "APPROVED"}],
+    }
+    with patch.object(registry_client, "_get_client", return_value=fake):
+        result = list_agent_records("reg-1")
+    assert result[0]["createdAt"] is None
+    assert result[0]["recordId"] == "a"
+
+
+def test_list_agent_records_keeps_the_existing_keys_unchanged() -> None:
+    """Other callers read recordId, name, status and updatedAt only; those
+    four keep their meaning and the only new key is createdAt."""
+    fake = MagicMock()
+    fake.list_registry_records.return_value = {
+        "registryRecords": [
+            {
+                "recordId": "a",
+                "displayName": "A",
+                "name": "not-the-display-name",
+                "status": "DRAFT",
+                "updatedAt": "t9",
+                "createdAt": "t0",
+            },
+        ],
+    }
+    with patch.object(registry_client, "_get_client", return_value=fake):
+        result = list_agent_records("reg-1")
+    assert set(result[0]) == {"recordId", "name", "status", "updatedAt", "createdAt"}
+    assert result[0]["name"] == "A"
+    assert result[0]["status"] == "DRAFT"
+    assert result[0]["updatedAt"] == "t9"
 
 
 def test_list_agent_records_client_error_returns_empty_list(

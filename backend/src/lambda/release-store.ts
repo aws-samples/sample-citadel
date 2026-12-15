@@ -25,6 +25,7 @@ import {
   GetCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { computeReleaseHash } from "./utils/release-hash";
+import { assertNotSeedScope } from "../utils/seed-scope";
 import type {
   AgentRelease,
   AgentReleaseConstituents,
@@ -65,6 +66,10 @@ function isConditionalCheckFailed(err: unknown): boolean {
 export async function putRelease(
   input: AgentReleaseInput,
 ): Promise<AgentRelease> {
+  // The all-organisations scope holds the seeder's releases and nobody
+  // else's (CIT-744): refuse it here, the one place every TypeScript writer
+  // passes through.
+  assertNotSeedScope(input.orgId, "store a release");
   const constituents: AgentReleaseConstituents = {
     agentConfig: input.agentConfig,
     promptVersions: input.promptVersions,

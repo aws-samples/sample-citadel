@@ -22,8 +22,10 @@ import {
   METRIC_APPS_META_ERRORS,
   METRIC_APPS_META_REFUSED,
   METRIC_DEPLOY_SMOKE_FAILED,
+  METRIC_LEDGER_WRITE_ERROR,
   METRIC_NAMESPACE_AUTHZ,
   METRIC_NAMESPACE_DEPLOY,
+  METRIC_NAMESPACE_GOVERNANCE,
   METRIC_NAMESPACE_RECONCILER,
   METRIC_NAMESPACE,
   METRIC_NODE_COLD_START,
@@ -32,7 +34,10 @@ import {
   METRIC_NODE_QUEUE_WAIT_MS,
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
   METRIC_PROVISIONER_SWEEP_ERRORS,
+  METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+  METRIC_SEPARATION_OF_DUTIES_WOULD_BLOCK,
   DIMENSION_ACCESS,
+  DIMENSION_RELEASE_MODE,
   DIMENSION_WORKFLOW_ID,
   DIMENSION_AGENT_ID,
 } from "../src/utils/metrics-constants";
@@ -41,11 +46,21 @@ import {
   METRIC_DRIFT_DELTA,
   DIMENSION_ENVIRONMENT_EVAL,
 } from "../src/utils/eval-metrics-constants";
+import {
+  METRIC_MODEL_PRICES_REFRESHED,
+  MODEL_PRICE_METRIC_DIMENSION_ENVIRONMENT,
+  MODEL_PRICE_METRIC_NAMESPACE,
+} from "../src/utils/model-price-metrics-constants";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
 import { describeAlarm } from "./runbook-links";
 import { resolveAlarmThresholds } from "./alarm-thresholds";
 import { SLO_SUBSYSTEMS, sloCompositeName } from "./slo-subsystems";
+import { wireLiveMembershipReads } from "./live-membership";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
 
 // --- Cost-reconciler metric contract (pinned literals; see
 // cost-ledger-reconciler.ts `emitMetrics`). Not exported from
@@ -253,6 +268,7 @@ export class TelemetryStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: TelemetryStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // --- Cost ledger table -------------------------------------------------
     // PK = ORG#<orgId> (unknown -> ORG#UNKNOWN), SK = <capturedAt>#<eventId>:<callIndex>.
@@ -784,7 +800,7 @@ export class TelemetryStack extends cdk.Stack {
     // NEVER a write action, NEVER xray:Put* (invariant 3). Ownership
     // (execution/conversation -> org)
     // is checked in-Lambda BEFORE any X-Ray call (invariant 1); the raw
-    // /traces/{traceId} route is admin-only (invariant 2) — see
+    // /traces/{traceId} route no longer exists (CIT-657 PR 7) — see
     // trace-query-handler.ts.
     const traceBackend = resolveTraceBackend();
     this.traceQueryHandlerFunction = new lambda.Function(
@@ -801,7 +817,12 @@ export class TelemetryStack extends cdk.Stack {
           EXECUTIONS_TABLE: props.executionsTable.tableName,
           CONVERSATIONS_TABLE: props.conversationsTable.tableName,
           PROJECTS_TABLE: props.projectsTable.tableName,
-          ENVIRONMENT: props.environment,
+          // ENVIRONMENT also labels the metric dimension in utils/emf.ts.
+          // ROLE_GATE_PARAMETER (CIT-657 PR 7): a platform admin's read of
+          // another organisation's trace reads the role-gate mode (owned by
+          // BackendStack, referenced by deterministic name). Unset, the mode
+          // resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           // Dual-backend dispatch (design §3 "SIMPLEST safe option"):
           // defaults to `xray` until an operator flips this to `spans`,
           // once Transaction Search is enabled account-wide. The IAM grant
@@ -824,6 +845,12 @@ export class TelemetryStack extends cdk.Stack {
     props.executionsTable.grantReadData(this.traceQueryHandlerFunction);
     props.conversationsTable.grantReadData(this.traceQueryHandlerFunction);
     props.projectsTable.grantReadData(this.traceQueryHandlerFunction);
+    // CIT-657 PR 7: read the role-gate mode parameter only.
+    grantRoleGateModeRead(this.traceQueryHandlerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // --- Trace-read grant, selected by TRACE_BACKEND ----------------------
     // The grant follows the backend flag: the role holds EXACTLY the read
@@ -853,8 +880,8 @@ export class TelemetryStack extends cdk.Stack {
               "no resource-level IAM scoping for either, so Resource:* is " +
               "unavoidable. Authorization for this handler is enforced " +
               "in-Lambda via entry-key ownership (execution/conversation -> " +
-              "org) checked BEFORE any X-Ray call, plus an admin-only gate " +
-              "on the raw trace-id route. The role holds no xray:Put* and " +
+              "org) checked BEFORE any X-Ray call; there is no raw trace-id " +
+              "route (removed in CIT-657 PR 7). The role holds no xray:Put* and " +
               "no other write action. Selected only when TRACE_BACKEND is " +
               "xray (the default); see docs/TRACING_RUNBOOK.md.",
             appliesTo: ["Resource::*"],
@@ -907,8 +934,8 @@ export class TelemetryStack extends cdk.Stack {
               "scoping) is separately scoped to the aws/spans log-group ARN. " +
               "Authorization for this handler is enforced in-Lambda via " +
               "entry-key ownership (execution/conversation -> org) checked " +
-              "BEFORE any query is issued, plus an admin-only gate on the " +
-              "raw trace-id route. These are the only Resource:* grants on " +
+              "BEFORE any query is issued; there is no raw trace-id route " +
+              "(removed in CIT-657 PR 7). These are the only Resource:* grants on " +
               "this role when TRACE_BACKEND is spans (the xray read grant " +
               "is selected only for the xray backend — see " +
               "docs/TRACING_RUNBOOK.md). The above is scoped to a single " +
@@ -1046,10 +1073,11 @@ export class TelemetryStack extends cdk.Stack {
     });
 
     // Waterfall trace viewer routes (pass 1) — same costHttpApi, same JWT
-    // authorizer, new TraceQueryHandler integration. All 3 routes are
-    // GET-only; the handler itself enforces ownership/admin gating
-    // in-Lambda (design §1) — the authorizer only proves WHO is calling,
-    // not WHAT org/trace they may see.
+    // authorizer, new TraceQueryHandler integration. Both routes are
+    // GET-only; the handler itself enforces ownership gating in-Lambda
+    // (design §1) — the authorizer only proves WHO is calling, not WHAT
+    // org/trace they may see. The raw trace id route `/traces/{traceId}` was
+    // removed in CIT-657 PR 7 (decision 1bdd694c P6 B).
     const traceQueryIntegration =
       new apigatewayv2Integrations.HttpLambdaIntegration(
         "TraceQueryIntegration",
@@ -1064,12 +1092,6 @@ export class TelemetryStack extends cdk.Stack {
     });
     this.costHttpApi.addRoutes({
       path: "/traces/by-conversation/{conversationId}",
-      methods: [apigatewayv2.HttpMethod.GET],
-      integration: traceQueryIntegration,
-      authorizer: costJwtAuthorizer,
-    });
-    this.costHttpApi.addRoutes({
-      path: "/traces/{traceId}",
       methods: [apigatewayv2.HttpMethod.GET],
       integration: traceQueryIntegration,
       authorizer: costJwtAuthorizer,
@@ -2081,19 +2103,19 @@ export class TelemetryStack extends cdk.Stack {
           "Worker/Supervisor/Fabricator Lambdas — Errors/Throttles/Concurrency/Duration p90",
         left: [
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Errors" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Errors" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
             usingMetrics: {},
             label: "Errors",
           }),
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Throttles" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Throttles" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'Sum', 300)`,
             usingMetrics: {},
             label: "Throttles",
           }),
         ],
         right: [
           new cloudwatch.MathExpression({
-            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Duration" FunctionName="citadel-worker-agent-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'p90', 300)`,
+            expression: `SEARCH('{AWS/Lambda,FunctionName} MetricName="Duration" FunctionName="citadel-worker-wrapper-${props.environment}" OR FunctionName="citadel-supervisor-agent-${props.environment}" OR FunctionName="citadel-fabricator-agent-${props.environment}"', 'p90', 300)`,
             usingMetrics: {},
             label: "Duration p90",
           }),
@@ -2563,6 +2585,46 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-816 — model-prices-stale: the daily model-catalog sync (BackendStack)
+    // publishes ModelPricesRefreshed (Count: catalog rows priced from the AWS
+    // Price List API) once per run that read the API and wrote the catalog. A
+    // failed price step (API error, empty answer, call cap or time budget)
+    // publishes nothing and leaves every price as it was, so absence IS the
+    // failure: three empty one-day periods in a row, missing data BREACHING
+    // (like A5). The sync runs every 24 hours, so one missed run does not page.
+    const modelPricesStaleAlarm = new cloudwatch.Alarm(
+      this,
+      "ModelPricesStaleAlarm",
+      {
+        alarmName: `citadel-model-prices-stale-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: MODEL_PRICE_METRIC_NAMESPACE,
+          metricName: METRIC_MODEL_PRICES_REFRESHED,
+          dimensionsMap: {
+            [MODEL_PRICE_METRIC_DIMENSION_ENVIRONMENT]: props.environment,
+          },
+          statistic: "Sum",
+          period: cdk.Duration.days(1),
+        }),
+        threshold: 1,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 3,
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+        alarmDescription: describeAlarm(
+          "The daily model-catalog sync has not refreshed model prices from " +
+            "the AWS Price List API for 3 days: absence IS the failure. The " +
+            "last prices stay in the catalog. Read the ModelCatalogSyncFunction " +
+            "log for the price step's reason (client_error, empty, call_cap, " +
+            "timeout, no_region), then follow the runbook.",
+          "citadel-model-prices-stale",
+        ),
+      },
+    );
+    modelPricesStaleAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // A8 — role-gate-mode-unresolved: the role gate (src/utils/role-gate-mode.ts)
     // fails closed to 'strict' when /citadel/authz/role-gate/<env> cannot be
     // read, and emits one Citadel/Authz RoleGateModeUnresolved (Count,
@@ -2833,6 +2895,144 @@ export class TelemetryStack extends cdk.Stack {
       new cw_actions.SnsAction(props.alarmTopic),
     );
 
+    // CIT-734: release-dispatch-would-block. The release gate runs in its own
+    // mode (/citadel/governance/release-gate/<env>, seeded shadow outside
+    // production). In shadow it dispatches anyway and emits one
+    // ReleaseDispatchWouldBlock (Count) per dispatch that strict would have
+    // refused. The arbiter writes the per-workflow series
+    // [ReleaseDispatchMode, WorkflowId] and, for each would-block, one more
+    // datapoint on [ReleaseDispatchMode] alone. A metric only matches on its
+    // exact dimension set and an alarm cannot SEARCH(), so this alarm sums the
+    // mode-only series of the two modes that emit it (shadow, and permissive,
+    // which would-blocks informationally). It is the signal that strict would
+    // refuse live traffic: Sum >= 1 in 15 minutes; missing data is NOT
+    // breaching (a gate in strict, or a platform with no dispatch, emits
+    // nothing). The operator reads the per-workflow series, then flips the
+    // parameter to strict (docs/RELEASE_RUNBOOK.md).
+    const releaseDispatchWouldBlockMetric = (mode: string) =>
+      new cloudwatch.Metric({
+        namespace: METRIC_NAMESPACE,
+        metricName: METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+        dimensionsMap: { [DIMENSION_RELEASE_MODE]: mode },
+        statistic: "Sum",
+        period: cdk.Duration.minutes(15),
+      });
+    const releaseDispatchWouldBlockAlarm = new cloudwatch.Alarm(
+      this,
+      "ReleaseDispatchWouldBlockAlarm",
+      {
+        alarmName: `citadel-release-dispatch-would-block-${props.environment}`,
+        metric: new cloudwatch.MathExpression({
+          expression: "FILL(shadow, 0) + FILL(permissive, 0)",
+          usingMetrics: {
+            shadow: releaseDispatchWouldBlockMetric("shadow"),
+            permissive: releaseDispatchWouldBlockMetric("permissive"),
+          },
+          period: cdk.Duration.minutes(15),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "The release gate is not strict and an agent was dispatched that " +
+            "strict would have refused (no release pointer, or a failed " +
+            "pointer lookup). Read ReleaseDispatchWouldBlock by WorkflowId, " +
+            "cut and promote releases for the agents that must run, then " +
+            "flip /citadel/governance/release-gate/<env> to strict.",
+          "citadel-release-dispatch-would-block",
+        ),
+      },
+    );
+    releaseDispatchWouldBlockAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
+    // CIT-697: separation-of-duties-would-block. The rule that the requester of
+    // an execution specification, or the author of a release, may not approve
+    // it runs in its own mode (/citadel/governance/separation-of-duties/<env>,
+    // seeded shadow outside production). In shadow and permissive the approval
+    // goes through and utils/separation-of-duties.ts emits one Citadel/Authz
+    // SeparationOfDutiesWouldBlock (Count) under the dimension sets [Path] and
+    // []. This alarm reads the dimension-less set, so one alarm sums both
+    // paths (an alarm matches one exact dimension set and cannot SEARCH).
+    // Sum >= 1 in 15 minutes; missing data is NOT breaching (strict, or a
+    // platform where nobody approves their own work, emits nothing). The
+    // operator reads the per-Path series and the log lines, then flips the
+    // parameter to strict (docs/APPROVAL_GATING.md).
+    const separationOfDutiesWouldBlockAlarm = new cloudwatch.Alarm(
+      this,
+      "SeparationOfDutiesWouldBlockAlarm",
+      {
+        alarmName: `citadel-separation-of-duties-would-block-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_AUTHZ,
+          metricName: METRIC_SEPARATION_OF_DUTIES_WOULD_BLOCK,
+          statistic: "Sum",
+          period: cdk.Duration.minutes(15),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        datapointsToAlarm: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Separation of duties is not strict and someone approved an " +
+            "execution specification they requested, or a release they " +
+            "authored, that strict would have refused. Read the " +
+            "separation_of_duties_would_block log lines and the Path series " +
+            "of SeparationOfDutiesWouldBlock, then flip " +
+            "/citadel/governance/separation-of-duties/<env> to strict once " +
+            "each approving organisation has a second approver.",
+          "citadel-separation-of-duties-would-block",
+        ),
+      },
+    );
+    separationOfDutiesWouldBlockAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
+    // CIT-698: a governance-ledger write failed. A human decision (a publish,
+    // an approval, a mode change) is recorded in the ledger; when the row
+    // cannot be written the decision is refused (or, for the registry
+    // transition, left with only its pending row). utils/governance-ledger-
+    // writer.ts emits one Citadel/Governance LedgerWriteError (Count) per
+    // LedgerWriteError under the dimension sets [Scope] and []; this alarm
+    // reads the dimension-less set, so one alarm sums every scope (an alarm
+    // cannot SEARCH). Sum >= 1 in one 5 minute period; missing data is NOT
+    // breaching (a platform with no failed ledger write emits nothing).
+    const ledgerWriteErrorAlarm = new cloudwatch.Alarm(
+      this,
+      "LedgerWriteErrorAlarm",
+      {
+        alarmName: `citadel-ledger-write-error-${props.environment}`,
+        metric: new cloudwatch.Metric({
+          namespace: METRIC_NAMESPACE_GOVERNANCE,
+          metricName: METRIC_LEDGER_WRITE_ERROR,
+          statistic: "Sum",
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "A governance-ledger audit row could not be written, so a human " +
+            "decision was refused or is recorded only by its pending row. " +
+            "Find the scope in the LedgerWriteError metric and the error in " +
+            "the resolver log, then follow the runbook.",
+          "citadel-ledger-write-error",
+        ),
+      },
+    );
+    ledgerWriteErrorAlarm.addAlarmAction(
+      new cw_actions.SnsAction(props.alarmTopic),
+    );
+
     // --- SLO composite alarms (CIT-565) -------------------------------------
     // One composite per subsystem (lib/slo-subsystems.ts), in ALARM while any
     // member is. They roll up state for the dashboard and the console and add
@@ -2851,11 +3051,16 @@ export class TelemetryStack extends cdk.Stack {
       "citadel-deploy-smoke-failed": deploySmokeFailedAlarm,
       "citadel-cost-reconciler-stalled": reconcilerStalledAlarm,
       "citadel-cost-drift-high": costDriftHighAlarm,
+      "citadel-model-prices-stale": modelPricesStaleAlarm,
       "citadel-eval-drift": evalDriftAlarm,
       "citadel-role-gate-mode-unresolved": roleGateModeUnresolvedAlarm,
       "citadel-live-membership-mode-unresolved":
         liveMembershipModeUnresolvedAlarm,
       "citadel-platform-admin-cross-org-write": platformAdminCrossOrgWriteAlarm,
+      "citadel-release-dispatch-would-block": releaseDispatchWouldBlockAlarm,
+      "citadel-separation-of-duties-would-block":
+        separationOfDutiesWouldBlockAlarm,
+      "citadel-ledger-write-error": ledgerWriteErrorAlarm,
     };
     for (const subsystem of SLO_SUBSYSTEMS) {
       const members = subsystem.alarms.map((name) => {

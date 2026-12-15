@@ -160,6 +160,86 @@ describe("RegistryService CRUD operations", () => {
       expect(result!.customDescriptorContent).toBe('{"categories":["data"]}');
     });
 
+    // CIT-760: the type gate reads the server's `citadelKind` stamp first and
+    // the shape (manifest present or not) only when there is no valid stamp.
+    describe("type gate (CIT-760)", () => {
+      const descriptorOf = (descriptor: Record<string, unknown>) =>
+        sdkMock.on(GetRegistryRecordCommand).resolves({
+          recordId: "rec-1",
+          name: "n",
+          status: "DRAFT",
+          recordType: RecordType.CUSTOM,
+          descriptors: { custom: { data: JSON.stringify(descriptor) } },
+        });
+
+      it("returns an agent-stamped record with no manifest as an agent", async () => {
+        descriptorOf({ citadelKind: "agent", orgId: "org-1" });
+
+        await expect(
+          service.getResource("agent", "rec-1"),
+        ).resolves.not.toBeNull();
+      });
+
+      it("refuses an agent-stamped record with no manifest as a tool", async () => {
+        descriptorOf({ citadelKind: "agent", orgId: "org-1" });
+
+        await expect(service.getResource("tool", "rec-1")).rejects.toThrow(
+          "is not a tool",
+        );
+      });
+
+      it("returns a tool-stamped record that carries an appId as a tool", async () => {
+        descriptorOf({ citadelKind: "tool", appId: "app-1" });
+
+        await expect(
+          service.getResource("tool", "rec-1"),
+        ).resolves.not.toBeNull();
+      });
+
+      it("refuses a tool-stamped record that carries an appId as an agent", async () => {
+        descriptorOf({ citadelKind: "tool", appId: "app-1" });
+
+        await expect(service.getResource("agent", "rec-1")).rejects.toThrow(
+          "is not an agent",
+        );
+      });
+
+      it("refuses a tool-stamped record that carries a manifest as an agent", async () => {
+        descriptorOf({ citadelKind: "tool", manifest: { name: "n" } });
+
+        await expect(service.getResource("agent", "rec-1")).rejects.toThrow(
+          "is not an agent",
+        );
+      });
+
+      it("returns an app-stamped record as an agent resource", async () => {
+        descriptorOf({ citadelKind: "app", manifest: { workflowIds: [] } });
+
+        await expect(
+          service.getResource("agent", "rec-1"),
+        ).resolves.not.toBeNull();
+      });
+
+      it("falls back to the shape for a record with no stamp: no manifest is a tool", async () => {
+        descriptorOf({ categories: [] });
+
+        await expect(
+          service.getResource("tool", "rec-1"),
+        ).resolves.not.toBeNull();
+        await expect(service.getResource("agent", "rec-1")).rejects.toThrow(
+          "is not an agent",
+        );
+      });
+
+      it("falls back to the shape for a record with an unknown stamp value", async () => {
+        descriptorOf({ citadelKind: "bogus", manifest: { name: "n" } });
+
+        await expect(
+          service.getResource("agent", "rec-1"),
+        ).resolves.not.toBeNull();
+      });
+    });
+
     it("returns null on ResourceNotFoundException", async () => {
       const err = new Error("Not found") as Error & {
         $metadata?: { httpStatusCode?: number };
@@ -381,6 +461,48 @@ describe("RegistryService CRUD operations", () => {
   // -- listResources -------------------------------------------------------
 
   describe("listResources", () => {
+    // CIT-760: the list filter applies the same kind decision as getResource.
+    it("lists an agent-stamped record with no manifest as an agent and not as a tool", async () => {
+      sdkMock.on(ListRegistryRecordsCommand).resolves({
+        registryRecords: [
+          {
+            recordId: "rec-a",
+            name: "a",
+            status: "DRAFT",
+            recordType: RecordType.CUSTOM,
+          },
+          {
+            recordId: "rec-t",
+            name: "t",
+            status: "DRAFT",
+            recordType: RecordType.CUSTOM,
+          },
+        ],
+      });
+      sdkMock
+        .on(GetRegistryRecordCommand)
+        .callsFake((input: { recordId: string }) => ({
+          recordId: input.recordId,
+          name: input.recordId,
+          status: "DRAFT",
+          descriptors: {
+            custom: {
+              data: JSON.stringify(
+                input.recordId === "rec-a"
+                  ? { citadelKind: "agent", orgId: "org-1" }
+                  : { citadelKind: "tool", orgId: "org-1", appId: "app-1" },
+              ),
+            },
+          },
+        }));
+
+      const agents = await service.listResources("agent");
+      const tools = await service.listResources("tool");
+
+      expect(agents.map((r) => r.recordId)).toEqual(["rec-a"]);
+      expect(tools.map((r) => r.recordId)).toEqual(["rec-t"]);
+    });
+
     it("returns all records for a resource type", async () => {
       const now = new Date();
       sdkMock.on(ListRegistryRecordsCommand).resolves({

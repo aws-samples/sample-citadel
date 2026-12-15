@@ -42,7 +42,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 # Import convention (DEPLOYED layout). The worker Lambda bundle roots this
@@ -65,9 +65,12 @@ if _HERE not in sys.path:
 from governance import tool_execution_ledger as ledger  # noqa: E402
 from tool_idempotency import (  # noqa: E402
     MODE_LEDGER,
+    args_hash,
     build_client_token,
+    build_identity_key,
     build_key,
     classify_idempotency_mode,
+    tool_call_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -210,9 +213,19 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
     path applies the identical failure matrix over the same primitives).
     """
 
-    def __init__(self, inner: Any, pk: str, sk: str, tool_name: str, mode: str,
-                 *, dispatch_generation: int | None = None,
-                 execution_id: str = "", node_id: str = ""):
+    def __init__(
+        self,
+        inner: Any,
+        pk: str,
+        sk: str,
+        tool_name: str,
+        mode: str,
+        *,
+        dispatch_generation: int | None = None,
+        execution_id: str = "",
+        node_id: str = "",
+        identity_sk: str | None = None,
+    ):
         try:
             super().__init__()
         except TypeError:  # pragma: no cover — base signature drift
@@ -225,6 +238,10 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
         self._dispatch_generation = dispatch_generation
         self._execution_id = execution_id
         self._node_id = node_id
+        # CIT-808: sort key of the call's identity row (tool, args, occurrence),
+        # set only for a call that holds a node-scope approval grant. ``None``
+        # keeps the positional-only behaviour byte-identical.
+        self._identity_sk = identity_sk
 
     # --- AgentTool interface delegation --------------------------------------
     @property
@@ -247,13 +264,27 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
 
         tool_use_id = str(tool_use.get("toolUseId", "")) if hasattr(tool_use, "get") else ""
 
+        # CIT-808: a call that holds an approval grant is looked up by identity
+        # FIRST. A replay that issues another call before it lands at a new
+        # position and would miss its positional row; the identity row finds
+        # the call that already ran and returns its recorded result.
+        identity_recorded: Any = None
+        identity_hit = False
         try:
-            reservation = ledger.reserve(
-                self._pk, self._sk, tool_name=self._tool_name,
-                dispatch_generation=self._dispatch_generation,
-                execution_id=self._execution_id or None,
-                node_id=self._node_id or None,
-            )
+            if self._identity_sk is not None:
+                done = ledger.get(self._pk, self._identity_sk)
+                if done is not None and done.get("status") == ledger.STATUS_COMPLETED:
+                    identity_recorded = ledger._recorded_result(done, self._pk)
+                    identity_hit = True
+            if not identity_hit:
+                reservation = ledger.reserve(
+                    self._pk,
+                    self._sk,
+                    tool_name=self._tool_name,
+                    dispatch_generation=self._dispatch_generation,
+                    execution_id=self._execution_id or None,
+                    node_id=self._node_id or None,
+                )
         except ledger.StaleWorkerFencedError:
             # This worker was re-dispatched away (its generation is stale). It
             # is refused at the reserve fence BEFORE any side effect — a newer
@@ -280,6 +311,15 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
                 tool_use_id,
                 f"tool execution refused (governance/infrastructure): {exc}",
             ))
+            return
+
+        if identity_hit:
+            logger.info(
+                "tool-ledger identity hit pk=%s sk=%s",
+                self._pk,
+                self._identity_sk,
+            )
+            yield ToolResultEvent(identity_recorded)
             return
 
         # SEAM LOG (finding 1a57e526): reserve outcome. Key + generation only —
@@ -309,6 +349,84 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
             ))
             return
 
+        # CIT-808: reserve the identity row too, so the call is recorded under
+        # both keys. ``held`` lists every row this call finalizes.
+        held = [self._sk]
+        if self._identity_sk is not None:
+
+            def _release_positional() -> None:
+                try:
+                    ledger.release(self._pk, self._sk)
+                except ledger.LedgerError:
+                    # The row stays in_flight until its lease lapses: a replay
+                    # waits instead of running. Fail-safe, so only log it.
+                    logger.exception(
+                        "tool-ledger release failed pk=%s sk=%s", self._pk, self._sk
+                    )
+
+            try:
+                id_reservation = ledger.reserve(
+                    self._pk,
+                    self._identity_sk,
+                    tool_name=self._tool_name,
+                    dispatch_generation=self._dispatch_generation,
+                    execution_id=self._execution_id or None,
+                    node_id=self._node_id or None,
+                )
+                id_recorded: Any = None
+                if id_reservation.outcome == ledger.ReserveOutcome.IN_FLIGHT:
+                    settled = ledger.wait_for_terminal(self._pk, self._identity_sk)
+                    if (
+                        settled is not None
+                        and settled.get("status") == ledger.STATUS_COMPLETED
+                    ):
+                        id_reservation = ledger.ReserveResult(
+                            ledger.ReserveOutcome.HIT_COMPLETED,
+                            row=settled,
+                        )
+                if id_reservation.outcome == ledger.ReserveOutcome.HIT_COMPLETED:
+                    id_recorded = ledger._recorded_result(
+                        id_reservation.row or {}, self._pk
+                    )
+            except ledger.StaleWorkerFencedError:
+                _release_positional()
+                yield ToolResultEvent(
+                    _error_result(
+                        tool_use_id,
+                        "tool execution refused: worker fenced by a newer dispatch "
+                        "generation (no side effect performed)",
+                    )
+                )
+                return
+            except ledger.LedgerError as exc:
+                _release_positional()
+                _record_governance_refusal(exc)
+                yield ToolResultEvent(
+                    _error_result(
+                        tool_use_id,
+                        f"tool execution refused (governance/infrastructure): {exc}",
+                    )
+                )
+                return
+            if id_reservation.outcome == ledger.ReserveOutcome.HIT_COMPLETED:
+                _release_positional()
+                yield ToolResultEvent(id_recorded)
+                return
+            if id_reservation.outcome == ledger.ReserveOutcome.IN_FLIGHT:
+                _release_positional()
+                yield ToolResultEvent(
+                    _error_result(
+                        tool_use_id,
+                        "tool execution reserved by a concurrent run; retry (no side effect performed)",
+                    )
+                )
+                return
+            if id_reservation.outcome == ledger.ReserveOutcome.WON:
+                held.append(self._identity_sk)
+            # HIT_FAILED: the earlier call with this identity failed, which is
+            # terminal and cannot be reserved again. The call runs under its
+            # positional row alone, as before.
+
         # WON — execute the real tool under the reservation.
         #
         # THREE-WAY FAILURE DISCRIMINATOR (finding 4595b730), decided on a
@@ -337,13 +455,17 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
                     "tool-ledger finalize status=failed(domain_error) pk=%s sk=%s gen=%s",
                     self._pk, self._sk, self._dispatch_generation,
                 )
-                ledger.finalize_failure(self._pk, self._sk, error_type="tool_error_result", retryable=False)
+                for _sk in held:
+                    ledger.finalize_failure(
+                        self._pk, _sk, error_type="tool_error_result", retryable=False
+                    )
             else:
                 logger.info(
                     "tool-ledger finalize status=completed pk=%s sk=%s gen=%s",
                     self._pk, self._sk, self._dispatch_generation,
                 )
-                ledger.finalize_success(self._pk, self._sk, result=result)
+                for _sk in held:
+                    ledger.finalize_success(self._pk, _sk, result=result)
 
         # SEAM LOG: about to execute the real tool under the held reservation.
         logger.info(
@@ -383,17 +505,24 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
             # failure matrix as the sync execute_idempotent coordinator, then
             # record a tool crash (an exception escaped -> node FAILS). Only the
             # genuinely-unknown branch marks the row indeterminate.
-            if exc.side_effect == "not_sent" and exc.retryable:
-                ledger.release(self._pk, self._sk)
-            elif exc.side_effect == "applied":
-                ledger.finalize_failure(
-                    self._pk, self._sk, error_type=exc.error_type, retryable=False,
-                )
-            else:  # 'unknown' — genuinely indeterminate outcome
-                ledger.finalize_failure(
-                    self._pk, self._sk, error_type=exc.error_type,
-                    retryable=False, outcome_indeterminate=True,
-                )
+            for _sk in held:
+                if exc.side_effect == "not_sent" and exc.retryable:
+                    ledger.release(self._pk, _sk)
+                elif exc.side_effect == "applied":
+                    ledger.finalize_failure(
+                        self._pk,
+                        _sk,
+                        error_type=exc.error_type,
+                        retryable=False,
+                    )
+                else:  # 'unknown' — genuinely indeterminate outcome
+                    ledger.finalize_failure(
+                        self._pk,
+                        _sk,
+                        error_type=exc.error_type,
+                        retryable=False,
+                        outcome_indeterminate=True,
+                    )
             _record_tool_crash(exc)
             raise
         except Exception as exc:  # noqa: BLE001 — unhandled tool crash
@@ -403,9 +532,13 @@ class _IdempotentToolWrapper(AgentTool):  # type: ignore[misc]
             # 'indeterminate' is reserved strictly for a genuinely-unknown
             # outcome (the ToolOutcomeError 'unknown' branch above); a bare
             # crash is a determinate node failure retry.py may retry per policy.
-            ledger.finalize_failure(
-                self._pk, self._sk, error_type=type(exc).__name__, retryable=False,
-            )
+            for _sk in held:
+                ledger.finalize_failure(
+                    self._pk,
+                    _sk,
+                    error_type=type(exc).__name__,
+                    retryable=False,
+                )
             _record_tool_crash(exc)
             raise
 
@@ -465,6 +598,7 @@ class IdempotencyToolHook:
         dispatch_generation: int | None = None,
         client_token_param_resolver: Callable[[str], str | None] | None = None,
         is_compensation: bool = False,
+        grant_call_keys: Iterable[str] | None = None,
     ):
         self._org_id = org_id or ""
         self._execution_id = execution_id or ""
@@ -474,6 +608,13 @@ class IdempotencyToolHook:
         self._client_token_param_resolver = client_token_param_resolver
         self._is_compensation = is_compensation
         self._call_index = 0
+        # CIT-808: call keys (``tool_call_key``) of the node-scope approval
+        # grants this attempt was dispatched with. A call whose key is in the
+        # set is also recorded and looked up by identity (tool, args,
+        # occurrence), so a replay that issues it at another position still
+        # finds the run that already happened. Empty = positional keys only.
+        self._grant_call_keys = frozenset(grant_call_keys or ())
+        self._occurrences: dict[tuple[str, str], int] = {}
 
     @property
     def enabled(self) -> bool:
@@ -528,6 +669,8 @@ class IdempotencyToolHook:
             event.selected_tool = _KeyDerivationFailedTool(selected)
             return
 
+        identity_sk = self._identity_sort_key(tool_name, tool_input)
+
         # Client-token passthrough (PR2): for a target that supports an
         # end-to-end idempotency token, inject it SERVER-SIDE now — AFTER
         # build_key has already hashed the ORIGINAL input, so the token never
@@ -537,14 +680,50 @@ class IdempotencyToolHook:
         # a clientTokenParam AND the tool input is a mutable mapping.
         token_param = self._resolve_client_token_param(tool_name)
         if token_param and isinstance(tool_input, dict):
-            tool_input[token_param] = build_client_token(pk, sk)
+            # A grant-holding call derives the token from its identity key, so
+            # the target sees the same token wherever a replay issues the call.
+            tool_input[token_param] = build_client_token(pk, identity_sk or sk)
 
         event.selected_tool = _IdempotentToolWrapper(
-            selected, pk, sk, tool_name, mode,
+            selected,
+            pk,
+            sk,
+            tool_name,
+            mode,
             dispatch_generation=self._dispatch_generation,
             execution_id=self._execution_id,
             node_id=self._node_id,
+            identity_sk=identity_sk,
         )
+
+    def _identity_sort_key(self, tool_name: str, tool_input: Any) -> str | None:
+        """Sort key of the call's identity row, or ``None`` when the call holds
+        no node-scope grant (or this is the compensation path).
+
+        Counts the n-th identical call of the attempt, so two identical calls
+        stay two calls. Fail-safe: a call that cannot be keyed falls back to
+        its positional key alone.
+        """
+        if self._is_compensation or not self._grant_call_keys:
+            return None
+        try:
+            if tool_call_key(tool_name, tool_input) not in self._grant_call_keys:
+                return None
+            ident = (tool_name, args_hash(tool_input))
+            occurrence = self._occurrences.get(ident, 0)
+            self._occurrences[ident] = occurrence + 1
+            return build_identity_key(
+                self._org_id,
+                self._execution_id,
+                self._node_id,
+                tool_name,
+                tool_input,
+                occurrence,
+            )[1]
+        except (
+            Exception
+        ):  # noqa: BLE001 — identity is an extra guard; positional key still applies
+            return None
 
     def _resolve_client_token_param(self, tool_name: str) -> str | None:
         """Resolve the per-tool client-token param name, or None. Fail-safe:

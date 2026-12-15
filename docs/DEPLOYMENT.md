@@ -140,7 +140,9 @@ ALARM_EMAIL=oncall@example.com    # required when ALARM_DELIVERY=email
 | `/citadel/governance/enforce/<env>` seed | `permissive` | `shadow` |
 | `APPROVAL_GATE_ENABLED` | `false` | `true` |
 
-`shadow` records would-block evidence and blocks nothing; the operator moves to `strict` after the soak with the `setGovernanceMode` mutation, following the go-live checklist in [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-checklist-for-a-production-like-environment). Go-live covers three mode parameters, all seeded `shadow`: `/citadel/governance/enforce/<env>`, `/citadel/authz/role-gate/<env>` and `/citadel/authz/live-membership/<env>`. The [three-row table](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters) gives the flip command, the soak evidence and the alarm for each. After an `all` or `backend` deploy of a production-like environment, `deploy.sh` reads the three parameters and prints one warning for each that is still `shadow` or `permissive` (read-only; it never writes a parameter and never fails the deploy). `GOVERNANCE_SEED_MODE` overrides the seed. On a production-like environment synth refuses `strict` (production reaches it through `shadow`) and refuses `permissive` unless `GOVERNANCE_PERMISSIVE_ACK_UNTIL` holds a future ISO date; a past or malformed date fails synth. `APPROVAL_GATE_ENABLED=false` is still accepted there and prints a synth warning. The seed applies to a new environment only: the parameter is a create-only seed (CIT-558), so a redeploy never rewrites an operator's value. The first deploy after that change deletes the old CloudFormation-managed copy of `/citadel/governance/enforce/<env>`, `/citadel/governance/effective_at/<env>` and `/citadel/authz/live-membership/<env>`; record their values first and restore them as `deploy.sh` prints (see [RUNBOOKS.md, Mode parameters after a deploy](RUNBOOKS.md#mode-parameters-after-deploy)).
+`shadow` records would-block evidence and blocks nothing; the operator moves to `strict` after the soak with the `setGovernanceMode` mutation, following the go-live checklist in [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-checklist-for-a-production-like-environment). Go-live covers four mode parameters: `/citadel/governance/enforce/<env>` and `/citadel/authz/live-membership/<env>`, each seeded `shadow`, `/citadel/authz/role-gate/<env>`, seeded `strict` when the environment name starts with `prod` and `shadow` otherwise (CIT-657 PR 4), and `/citadel/governance/release-gate/<env>` (CIT-734), which stages the release-aware dispatch gate on its own. A new production environment therefore starts with the role gate `strict`: the project, workflow, tool and data store write gates and the platform-admin write confinement enforce from the first deploy, and the seeded admin needs a membership (`assignUserRole`, [TENANCY.md](TENANCY.md)) before it can write. The release gate parameter is a create-only seed in the governance stack: `strict` when the environment name starts with `prod`, `shadow` otherwise. After deploying to a non-production environment, the release gate records `ReleaseDispatchWouldBlock` and refuses nothing until an operator runs `aws ssm put-parameter --name /citadel/governance/release-gate/<env> --value strict --overwrite` (see [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#release-gate-mode)); production refuses an agent that has no release pointer from its first deploy, so cut and promote releases before deploying production. The [four-row table](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters) gives the flip command, the soak evidence and the alarm for each. After an `all` or `backend` deploy of a production-like environment, `deploy.sh` reads the four parameters and prints one warning for each that is still `shadow` or `permissive` (read-only; it never writes a parameter and never fails the deploy). `GOVERNANCE_SEED_MODE` overrides the seed. On a production-like environment synth refuses `strict` (production reaches it through `shadow`) and refuses `permissive` unless `GOVERNANCE_PERMISSIVE_ACK_UNTIL` holds a future ISO date; a past or malformed date fails synth. `APPROVAL_GATE_ENABLED=false` is still accepted there and prints a synth warning. The seed applies to a new environment only: the parameter is a create-only seed (CIT-558), so a redeploy never rewrites an operator's value. The first deploy after that change deletes the old CloudFormation-managed copy of `/citadel/governance/enforce/<env>`, `/citadel/governance/effective_at/<env>` and `/citadel/authz/live-membership/<env>`; record their values first and restore them as `deploy.sh` prints (see [RUNBOOKS.md, Mode parameters after a deploy](RUNBOOKS.md#mode-parameters-after-deploy)).
+
+A fifth mode parameter, `/citadel/governance/separation-of-duties/<env>` (CIT-697), stages the rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it. It is seeded `strict` when the environment name starts with `prod` and `shadow` otherwise, and it is not part of the go-live check that `deploy.sh` prints. See [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697).
 
 **Note:** Records that still use a stored, tenant-chosen external id, and imported AgentCore runtime, Lambda or Bedrock agent records with no vended credentials and no platform-target approval, are **refused by default**. `EXTERNAL_ID_LEGACY_CUTOFF` and `IMPORT_INVOKE_LEGACY_CUTOFF` opt into a grace period that ends at the ISO date; `deploy.sh` passes each to the synth (`-c externalIdLegacyCutoff`, `-c importInvokeLegacyCutoff`) only when it is set, and fails the deploy on a value that is not an ISO date. See [docs/AGENT_IMPORT.md](AGENT_IMPORT.md#organisation-external-id) and [docs/DATASTORES_INTEGRATIONS.md](DATASTORES_INTEGRATIONS.md).
 
@@ -243,6 +245,7 @@ The Gateway ID is automatically imported from the Services Stack and passed to t
 | `--no-verify` | Skip post-deploy health checks and the post-deploy smoke (the manifest records `smoke: skipped`) |
 | `--expect-ref <ref>` | Abort unless HEAD resolves to `<ref>` (branch name, full or short sha). See Deploy Safety Gates. |
 | `--allow-deletions` | Proceed even if `cdk diff` shows resource DELETIONS (default: refuse). Does not lift the mode parameter gate below. |
+| `--allow-failed-stack-delete` | Delete a stack that is in `ROLLBACK_COMPLETE` or `DELETE_FAILED` so it can be deployed again (default: refuse). `--allow-deletions` does not lift this refusal. See [Failed stacks](#failed-stacks). |
 | `--allow-replacements` | Proceed even if `cdk diff` shows hard resource REPLACEMENTS (default: refuse; Lambda layer and version replacements are not gated). |
 | `--allow-unsnapshotted-mode-parameters` | Proceed although the diff deletes a governance or authz mode parameter whose value `deploy.sh` could not read beforehand (default: refuse). See [Mode parameter snapshot](#7-mode-parameter-snapshot). |
 | `--allow-unbounded-roles` | Deploy the gateway and arbiter stacks although a minted role lacks its permissions boundary (default: refuse). See [Permissions boundary preflight](#8-permissions-boundary-preflight). |
@@ -332,6 +335,36 @@ resource (e.g. `this deploy will DELETE citadel-smoke-idempotency-dev`), unless
 you pass `--allow-deletions`. It **fails closed**: if the diff is empty or
 `cdk diff` failed, it refuses rather than assume there are no deletions.
 
+<a id="failed-stacks"></a>
+#### Failed stacks
+
+CloudFormation cannot update a stack in `ROLLBACK_COMPLETE` (the first create
+failed and rolled back) or `DELETE_FAILED`, so the stack has to be deleted
+before it can be deployed again. That delete is not a line in `cdk diff`, so
+the deletion gate does not see it, and `--allow-deletions` does not cover it.
+`deploy.sh` deletes such a stack only when you pass `--allow-failed-stack-delete`.
+
+Without the flag, `deploy_stack` prints the stack's resources that are not yet
+`DELETE_COMPLETE` (logical id, type, status, physical id), names the stack and
+its status, and returns failure. In an `--all` run the stacks that depend on it
+are skipped and the run exits non-zero; in `--backend-only`, `--frontend-only`
+and single-stack runs the script exits at once. Nothing is deleted and
+`cdk deploy` does not start for that stack.
+
+With the flag, `deploy.sh` prints the same resource list, runs `delete-stack`,
+and waits for `stack-delete-complete`. If `delete-stack` or the wait fails (for
+example a retained fixed-name resource blocks the delete), the deploy fails for
+that stack; it no longer carries on to a doomed `cdk deploy`. The same rule
+applies to the clean-up between the two deploy attempts: a stack left in
+`ROLLBACK_COMPLETE` by a failed first attempt is not deleted and retried unless
+the flag is given. `REVIEW_IN_PROGRESS` stacks (an unexecuted change set, no
+resources) are still reset without the flag.
+
+Read the printed resources before you pass the flag. Resources a failed create
+left behind with a fixed name (an S3 bucket, a log group, a table) will block
+the next create. See the runbook
+[Stack in ROLLBACK_COMPLETE or DELETE_FAILED](RUNBOOKS.md#failed-stack-delete).
+
 ### 4. Provenance record (`deployment-manifest.json`)
 
 After a successful run, `deploy.sh` writes `deployment-manifest.json` at the
@@ -414,7 +447,12 @@ smoke that ran, `deploy.sh` publishes one datapoint of `Citadel/Deploy`
 (a failed check, a timeout, a missing stack output, or fixtures not configured
 outside `dev` and `test`), 0 when it passed. A smoke that did not run
 (`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without
-fixtures) and `--dry-run` publish nothing. The telemetry stack alarm
+fixtures) and `--dry-run` publish no `SmokeFailed`. A smoke that was skipped or
+that ran also publishes `Citadel/Deploy` `SmokeSkipped`: 1 when `dev` or `test`
+skipped the smoke for missing fixtures, 0 when the smoke ran (passed or failed).
+Fixtures missing in any other environment publish `SmokeFailed` 1 and no
+`SmokeSkipped`. No alarm
+reads `SmokeSkipped` ([RUNBOOKS.md](RUNBOOKS.md#a-skipped-smoke-citadel-deploy-smokeskipped)). The telemetry stack alarm
 `citadel-deploy-smoke-failed-<env>` notifies the alarm topic on a 1 (triage:
 [RUNBOOKS.md](RUNBOOKS.md#citadel-deploy-smoke-failed)), so a failed probe no
 longer reaches only the person who ran `deploy.sh`. Missing data does not
@@ -478,7 +516,7 @@ their family permissions boundary
 the backend stack (it creates the boundary policies), `--all` and
 `--backend-only` runs `npm run boundaries:check --prefix backend`, and a
 single-stack deploy of the arbiter or gateway stack runs it first. The check
-lists the `citadel-agent-*`, `citadel-ds-*` and `citadel-int-*` roles read-only
+lists the `citadel-agent-*`, `citadel-ds-*`, `citadel-int-*` and `citadel-imp-*` roles read-only
 (`iam:ListRoles`, `iam:GetRole`, `iam:GetPolicy`) and ends:
 
 | Exit | Meaning | `deploy.sh` |
@@ -647,7 +685,7 @@ variable of the same name.
   shows only rows still within this window.
 - **A writer that does not receive the variable uses 365**, as before. The stacks
   set it on every writer: the agent-config, tool-config, user-management,
-  organization, workflow, registry-agent-record, intake-orchestration,
+  organization, workflow, datastore, registry-agent-record, intake-orchestration,
   tool-approval and approval-policy resolvers, the app publish handler, the
   environment release pointer resolver, the agent release rollback evaluator,
   the eval drift finding writer, and the worker, supervisor and orchestration
@@ -734,7 +772,7 @@ Add each new flag to `backend/cdk.json` at its Effective value as shown in that 
 
 While bundling Python Lambda assets, `pip install` inside the build image can print a dependency-conflict warning that names `poetry` and `urllib3`. The warning is about packages preinstalled in the bundling base image (`public.ecr.aws/lambda/python`, see `backend/lib/python-build-image/Dockerfile`), not about Citadel's code: no Citadel requirements file lists `poetry`, and `urllib3` is only a transitive dependency. Neither package is part of the Lambda assets that get deployed. The warning is harmless: bundling completes and the deployed code is unaffected. It depends on the contents of the base image at pull time, so it may not appear on every build (`pip check` was clean in the `lambda/python:3.15` image on 2026-11-28).
 
-To silence it, pin the bundling image so the preinstalled packages stop changing under you. The tag is derived from `PYTHON_RUNTIME` in `backend/lib/runtime-constants.ts`, so pin the `FROM` line in the Dockerfile to a digest of the image you have validated (`public.ecr.aws/lambda/python@sha256:...`). After any change, re-run the layer import smoke test, because the bundled layer must still import cleanly under the target runtime and architecture. A digest pin also stops the image from picking up upstream security updates until someone bumps it, so record the digest and review it on a schedule.
+The bundling image is already pinned, so the preinstalled packages do not change under you. The `FROM` line in `backend/lib/python-build-image/Dockerfile` carries a literal tag and digest (`public.ecr.aws/lambda/python:<tag>@sha256:...`). Dependabot reads that line and proposes a bump through the `docker` entry in `.github/dependabot.yml`. A test in `backend/lib/__tests__/runtime-constants.test.ts` fails when the tag differs from `PYTHON_RUNTIME` in `backend/lib/runtime-constants.ts`, so a bump to a new Python minor must change both. After any bump, re-run the layer import smoke test, because the bundled layer must still import cleanly under the target runtime and architecture.
 
 ## What Gets Deployed
 
@@ -1162,11 +1200,41 @@ What the cdk-nag suppressions for the edge hide, what was done, and what remains
 | CFR4: default certificate pins TLSv1 | Open, review by 2027-03-31 | Needs an ACM certificate and a custom domain (CIT-327). `minimumProtocolVersion` is already `TLSv1.2_2021`, so a custom certificate takes effect when attached. |
 | SMG4: `AdminPasswordSecret` | Open, review by 2027-03-31 | It holds only the temporary password for the seeded admin. Cognito forces a change at first sign-in, so the stored value is spent afterwards and rotating the secret would change no password. The operator tombstones the spent value after first sign-in (see [Retrieve Admin Password](#2-retrieve-admin-password)). |
 | SMG4: `GatewayOAuthSecret` | Open, review by 2027-03-31 | It mirrors the Cognito app client secret copied in at create time. The Confluence path that reads it is Disabled (stack output `ConfluenceIntegrationStatus`). Cognito cannot regenerate an app client secret, so rotation means creating a new app client and updating its consumers together; no rotation Lambda for that exists. |
-| COG8: Cognito threat protection | Open, review by 2027-03-31 | Needs `FeaturePlan.PLUS` (per-MAU cost); the pools stay on `ESSENTIALS`. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. Revisit before enabling external sign-up. |
+| COG8: Cognito threat protection | Owner decision 2026-12-08; review by 2027-03-31 | Both user pools stay on the Essentials feature plan (`FeaturePlan.ESSENTIALS`). Review by 2027-03-31, or before self sign-up is opened, whichever comes first. The CloudFront web ACL does not cover Cognito endpoints, so sign-in abuse protection is Cognito's built-in throttling and optional MFA. What Plus would add, what it costs and how to switch: [Cognito Plus (not enabled)](#cognito-plus-not-enabled). |
 | IAM5 `Resource::*` (account-scoped actions) | Open, review by 2027-03-31 | Actions such as `sts:GetCallerIdentity` have no resource-level support. Each path was reviewed individually. |
 | IAM5 KMS wildcards on the escalation topic | Open, review by 2027-03-31 | `Topic.grantPublish()` on a KMS-encrypted topic attaches `kms:GenerateDataKey*` and `kms:ReEncrypt*`; the resource is the topic key only. |
 
-The COG8 and CFR1 entries record the current position and are not an owner sign-off. An owner who wants threat protection on, or a geo allow-list, changes the code and deletes the suppression.
+The CFR1 entry records the current position and is not an owner sign-off. An owner who wants a geo allow-list changes the code and deletes the suppression. The COG8 entry is an owner decision (2026-12-08): stay on Essentials and document Plus.
+
+#### Cognito Plus (not enabled)
+
+Citadel's two user pools use the Essentials feature plan. The plan decides which Cognito threat-protection features exist; Plus is not enabled on either pool.
+
+**What Plus adds, and what Citadel lacks without it.** Plus adds threat protection: adaptive authentication (Cognito blocks a risky sign-in or asks for MFA), compromised-credentials detection, and exportable user activity logs. Without Plus, Citadel has no risk-based blocking, no check of sign-ins against known-leaked passwords, and no sign-in risk log. What protects sign-in today: self sign-up is off (admins create users), Cognito's built-in throttling, and optional MFA. MFA is optional, so a leaked password alone is enough to sign in to an account that has not enrolled MFA. Plus also lengthens point-in-time recovery and raises the SLA; see the AWS feature-plan page.
+
+**Cost.** Plus is charged per monthly active user (MAU) and has no free tier. Prices below are the AWS list prices for direct sign-in as of 2026-12-08 and change over time; check [https://aws.amazon.com/cognito/pricing/](https://aws.amazon.com/cognito/pricing/) for your region and for SMS and email charges, which are extra.
+
+| Feature plan | Price per MAU | 100 MAU | 1,000 MAU | 10,000 MAU |
+|--------------|---------------|---------|-----------|------------|
+| Essentials (current) | $0.015, first 10,000 MAU free | $0 | $0 | $0 |
+| Plus | $0.020, no free tier | $2 per month | $20 per month | $200 per month |
+
+**When to switch.** Move the main pool to Plus when any of these holds:
+
+- Self sign-up is about to open (bots and credential stuffing become possible).
+- A customer requires sign-in risk logs.
+- Many tenants sign in with passwords and MFA is still optional for them.
+
+Cost is not the obstacle at the sizes above.
+
+**How to switch in this repo.** The property names come from the type definitions in `aws-cdk-lib/aws-cognito` (`user-pool.d.ts`, `FeaturePlan`, `StandardThreatProtectionMode`, `CustomThreatProtectionMode`):
+
+1. In `backend/lib/backend-stack.ts`, on the `UserPool` (the user-facing pool), change `featurePlan: cognito.FeaturePlan.ESSENTIALS` to `cognito.FeaturePlan.PLUS`.
+2. In the same props, add `standardThreatProtectionMode: cognito.StandardThreatProtectionMode.FULL_FUNCTION` (`AUDIT_ONLY` records risk without acting, a safe first step). The plan alone enables no threat protection; the default mode is `NO_ENFORCEMENT`. Set `customThreatProtectionMode` (`FULL_FUNCTION` or `AUDIT_ONLY`) only if the pool uses custom authentication flows. Do not also set the deprecated `advancedSecurityMode`; the construct rejects both together.
+3. Delete the `AwsSolutions-COG8` suppression for `/${backendStack.stackName}/UserPool/Resource` in `backend/bin/app.ts` and its mirror in `backend/test/cog2-suppression.test.ts`. The rule passes once the pool's plan is Plus. Leave the `GatewayUserPool` suppression: that pool is machine-to-machine and stays on Essentials.
+4. Update this section and the COG8 row, then run `npx cdk diff citadel-backend-<env>` from `backend/`. The `UserPool` must show an in-place update (`[~]`) that changes only the plan and the threat-protection add-on. If it shows a replacement (`[-]` and `[+]`, or `replace`), stop: a replaced user pool deletes its users.
+
+This switch was not tested. Whether Cognito changes the plan in place is unconfirmed; read the `cdk diff` before deploying.
 
 ## Support
 

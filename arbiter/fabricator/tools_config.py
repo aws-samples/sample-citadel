@@ -100,7 +100,7 @@ def load_config_from_dynamodb(org_id: str = ""):
         items.extend(page.get('Items', []))
 
     # Org-scoped filtering (§2.2-C): only include items whose orgId matches
-    # the caller's org. System records (orgId=='') are excluded here because
+    # the caller's org. Shared records ('All Organizations') are excluded here because
     # fabricator tools are always org-owned (allow_system=False).
     try:
         from common.tenant_guard import filter_by_org

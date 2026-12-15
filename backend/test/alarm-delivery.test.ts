@@ -19,6 +19,7 @@ import {
   resolveAlarmDeliveryConfig,
   attachAlarmDelivery,
   grantCloudWatchAlarmPublish,
+  grantSnsDeliveryDecrypt,
   isPlaceholderValue,
   isProdLikeEnvironment,
   type AlarmDeliveryConfig,
@@ -473,6 +474,48 @@ describe("attachAlarmDelivery — none mode", () => {
             Action: Match.arrayWith(["kms:Decrypt", "kms:GenerateDataKey*"]),
           }),
         ]),
+      },
+    });
+  });
+});
+
+describe("service-principal key statements carry a source condition (CIT-689)", () => {
+  function keyStatement(
+    grant: (key: kms.IKey) => void,
+    service: string,
+  ): Record<string, unknown> {
+    const app = new cdk.App();
+    const stack = new cdk.Stack(app, "ConditionTestStack", {
+      env: { account: "123456789012", region: "us-east-1" },
+    });
+    const key = new kms.Key(stack, "Key", { enableKeyRotation: true });
+    grant(key);
+    const keys = Template.fromStack(stack).findResources("AWS::KMS::Key");
+    const statements = Object.values(keys)[0].Properties.KeyPolicy
+      .Statement as Array<Record<string, unknown>>;
+    const found = statements.find(
+      (s) => (s.Principal as { Service?: string })?.Service === service,
+    );
+    expect(found).toBeDefined();
+    return found as Record<string, unknown>;
+  }
+
+  test("sns.amazonaws.com decrypt is limited to this account", () => {
+    const st = keyStatement(grantSnsDeliveryDecrypt, "sns.amazonaws.com");
+    expect(st.Condition).toEqual({
+      StringEquals: { "aws:SourceAccount": "123456789012" },
+    });
+  });
+
+  test("cloudwatch.amazonaws.com publish is limited to this account and to alarms in this region", () => {
+    const st = keyStatement(
+      grantCloudWatchAlarmPublish,
+      "cloudwatch.amazonaws.com",
+    );
+    expect(st.Condition).toEqual({
+      StringEquals: { "aws:SourceAccount": "123456789012" },
+      ArnLike: {
+        "aws:SourceArn": "arn:aws:cloudwatch:us-east-1:123456789012:alarm:*",
       },
     });
   });

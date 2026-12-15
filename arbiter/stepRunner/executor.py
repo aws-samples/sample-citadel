@@ -76,6 +76,9 @@ from common.metrics_constants import (
     METRIC_APPROVAL_DISPATCH_WOULD_BLOCK,
     METRIC_APPROVAL_DISPATCH_REFUSED,
     METRIC_APPROVAL_PARK_FAILED,
+    METRIC_AUTHORITY_DISPATCH_EVALUATED,
+    METRIC_AUTHORITY_DISPATCH_WOULD_BLOCK,
+    METRIC_AUTHORITY_DISPATCH_REFUSED,
     UNIT_MILLISECONDS,
     UNIT_COUNT,
     DIMENSION_WORKFLOW_ID,
@@ -86,26 +89,26 @@ from common.metrics_constants import (
 )
 
 # ---------------------------------------------------------------------------
-# Release-aware dispatch (this story) — governance package import.
+# Governance package import (release gate, approval gate, authority gate).
 #
 # Mirrors supervisor/index.py's ``_load_governance_package`` exactly (same
-# private-namespace loading technique, same fail-closed contract), but
-# loads only the three submodules this choke point needs: ``hierarchy``
+# private-namespace loading technique, same fail-closed contract). It loads the
+# submodules the three dispatch gates of this choke point need: ``hierarchy``
 # (mode + effective_at resolution), ``release_resolution`` (pointer/release
-# lookup), and ``grandfathering`` (the ported pure rule). The full
-# authority-graph engine (``engine``, ``ledger``, ``models``) is
-# deliberately NOT loaded here — this choke point gains ONLY the release
-# gate, not the DENY/ESCALATE authority machinery supervisor/index.py's
-# ``governed_process_agent_call`` already has (out of scope for this
-# story; see task scope).
+# lookup), ``grandfathering`` (the ported pure rule), ``record_approval`` and
+# ``release_gate_mode``, and, since CIT-817, the authority-graph machinery:
+# ``models``, ``engine``, ``ledger`` and ``dispatch_authority_mode``. Until
+# CIT-817 the engine, ledger and models were deliberately NOT loaded here, so
+# the supervisor's DENY/ESCALATE authority machinery never saw a workflow node.
 #
 # Deployment note: the Step Runner Lambda's asset is
 # `code.fromAsset(ARBITER_ROOT/stepRunner)` only (backend/lib/
 # arbiter-stack.ts's StepRunnerFunction) — unlike the Supervisor, which
 # widens its own `entry` to the arbiter/ root. governance/ is instead
 # staged into the shared `catalogLayer` (see arbiter-stack.ts's
-# ArbiterCatalogLayer bundling command) at /opt/python/governance/, so it
-# is loaded from the layer path rather than a sibling directory.
+# ArbiterCatalogLayer bundling command, which copies the whole directory) at
+# /opt/python/governance/, so it is loaded from the layer path rather than a
+# sibling directory.
 _stepRunner_dir = os.path.dirname(os.path.abspath(__file__))
 _arbiter_dir = os.path.dirname(_stepRunner_dir)
 
@@ -139,7 +142,13 @@ def _load_release_governance_modules():
     sys.modules[pkg_name] = pkg
     spec.loader.exec_module(pkg)
 
-    for submod in ('hierarchy', 'release_resolution', 'grandfathering', 'record_approval'):
+    # ``models`` first, as the supervisor loads it: hierarchy, engine and ledger
+    # import it relatively, and all of them must see this one module object.
+    for submod in (
+        'models', 'hierarchy', 'engine', 'ledger', 'release_resolution',
+        'grandfathering', 'record_approval', 'release_gate_mode',
+        'dispatch_authority_mode',
+    ):
         sub_file = os.path.join(pkg_dir, f'{submod}.py')
         if not os.path.isfile(sub_file):
             continue
@@ -161,6 +170,13 @@ try:
     ReleaseResolutionStatus = _gov_pkg.release_resolution.ReleaseResolutionStatus
     is_grandfathered_pure = _gov_pkg.grandfathering.is_grandfathered_pure
     decide_grandfathered = _gov_pkg.grandfathering.decide_grandfathered
+    decide_release_grandfathered = _gov_pkg.grandfathering.decide_release_grandfathered
+    # The release gate's own staged mode (CIT-734): the stricter of
+    # /citadel/governance/release-gate/{env} and the dispatching
+    # organisation's override. Same single-try/except load as the symbols
+    # above, so a packaging regression that drops release_gate_mode.py is the
+    # same fail-closed refusal, never a silent release-gate bypass.
+    resolve_release_gate_mode = _gov_pkg.release_gate_mode.resolve_release_gate_mode
     # Record-approval dispatch gate (this story). Same single-try/except
     # load as every other governance symbol above — a packaging
     # regression that drops record_approval.py surfaces as the SAME
@@ -170,9 +186,23 @@ try:
     approval_decide = _gov_pkg.record_approval.decide
     ApprovalStatus = _gov_pkg.record_approval.ApprovalStatus
     ApprovalStatusReadError = _gov_pkg.record_approval.ApprovalStatusReadError
+    # Authority-graph dispatch gate (CIT-817). Same single-try/except load as
+    # every other governance symbol above: a packaging regression that drops
+    # engine.py, ledger.py, models.py or dispatch_authority_mode.py is the same
+    # fail-closed refusal, never a silent authority-gate bypass.
+    GovernanceEngine = _gov_pkg.engine.GovernanceEngine
+    write_finding = _gov_pkg.ledger.write_finding
+    DispatchRequest = _gov_pkg.models.DispatchRequest
+    ArbitrationDecision = _gov_pkg.models.ArbitrationDecision
+    resolve_dispatch_authority_mode = (
+        _gov_pkg.dispatch_authority_mode.resolve_dispatch_authority_mode
+    )
     _RELEASE_GOVERNANCE_AVAILABLE = True
     _RELEASE_GOVERNANCE_IMPORT_ERROR: str | None = None
-except ImportError as e:
+except (ImportError, AttributeError) as e:
+    # AttributeError: ``_load_release_governance_modules`` skips a submodule
+    # whose file is missing, so a dropped file surfaces here as a missing
+    # attribute of the package, not as an ImportError.
     # Fail-closed (same doctrine as supervisor/index.py's
     # _GOVERNANCE_AVAILABLE gate): if the release-governance modules are
     # not present in the deployed asset/layer, the release gate refuses
@@ -335,7 +365,18 @@ def _log_event(action: str, **fields) -> None:
     trace_context = tracing.active_trace_context()
     if trace_context and trace_context.get('traceId'):
         payload['trace_id'] = trace_context['traceId']
-    print(json.dumps(payload))
+    try:
+        line = json.dumps(payload)
+    except RecursionError:
+        # A logged value taken from node output (``actual`` in
+        # condition_evaluated) can be a list nested deeper than the encoder's
+        # stack allows, although json.loads accepted it. Log its type instead
+        # so the log line cannot fail the caller.
+        line = json.dumps({
+            k: v if isinstance(v, (str, int, float, bool)) else '<%s>' % type(v).__name__
+            for k, v in payload.items()
+        })
+    print(line)
 
 
 def _duration_ms(started_at, completed_at) -> float | None:
@@ -379,31 +420,78 @@ def _emit_metric(metric_name: str, value: float, unit: str, *, workflow_id: str 
 # ---------------------------------------------------------------------------
 
 
+def _is_usable_created_at(value) -> bool:
+    return isinstance(value, str) and value != ''
+
+
+def _read_agent_row(agent_id: str) -> dict | None:
+    """GetItem on the agents table by ``agentId``. None when the row is absent;
+    raises on a failed read (the caller decides what that means)."""
+    table = _dynamodb.Table(AGENT_CONFIG_TABLE)
+    return table.get_item(Key={'agentId': agent_id}).get('Item')
+
+
 def _resolve_agent_created_at(agent_id: str) -> str | None:
-    """Best-effort per-agent creation timestamp for the grandfathering
-    check. Mirrors supervisor/index.py's identical helper: returns None
-    when no signal is available, which is the honest default in this
-    codebase today (see release_resolution.py's module docstring) — the
-    Step Runner's workflow node dict carries no createdAt either, and the
-    AgentCore Registry lookup that DOES expose one requires
-    REGISTRY_ENABLED + a resolvable recordId, neither of which is
-    guaranteed. A None return routes through grandfathering.py's
-    conservative-bypass branch, not a special case here.
+    """Creation time of the agent for the grandfathering check, from the
+    agent's own stored row.
+
+    The row is keyed by ``agentId``, the same key the record-approval gate
+    reads. A canonical row carries ``createdAt`` itself. A thin name-keyed
+    pointer row (the seeded agents, for example) carries only
+    ``_canonicalRecordId``, so its creation time is read from the canonical row
+    under that record id.
+
+    Returns None when no row, no non-empty string ``createdAt`` or a failed
+    read is all there is. The caller must not read None as "old": under strict,
+    ``decide_release_grandfathered`` refuses to grandfather it.
+
+    Before CIT-713 this asked the AgentCore Registry for a record whose id was
+    the node's agentId, and only when REGISTRY_ENABLED was set, so it returned
+    None and every agent was grandfathered.
     """
-    if os.environ.get('REGISTRY_ENABLED') != 'true':
-        return None
-    registry_id = os.environ.get('REGISTRY_ID')
-    if not registry_id or not agent_id:
+    if not agent_id:
         return None
     try:
-        from catalog.registry_client import get_agent_record
-        record = get_agent_record(registry_id, agent_id)
-    except Exception:
+        row = _read_agent_row(agent_id)
+        if row is not None and not _is_usable_created_at(row.get('createdAt')):
+            canonical_id = row.get('_canonicalRecordId')
+            if isinstance(canonical_id, str) and canonical_id and canonical_id != agent_id:
+                row = _read_agent_row(canonical_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable row is "unknown", never "old"
+        _logger.warning(
+            'agent createdAt read failed for target_agent=%s: %s', agent_id, type(exc).__name__,
+        )
         return None
-    if record is None:
+    created_at = (row or {}).get('createdAt')
+    return created_at if _is_usable_created_at(created_at) else None
+
+
+def _resolve_agent_org_id(agent_id: str) -> str | None:
+    """``orgId`` of the agent's canonical row, for the seed-scope fallback of
+    ``resolve_release``.
+
+    A thin name-keyed pointer row (the seeded agents, for example) carries only
+    ``_canonicalRecordId``, so the canonical row under that record id is read
+    and its ``orgId`` is the answer, never the pointer row's own. Returns None
+    when no row, no non-empty string ``orgId`` or a failed read is all there
+    is; the caller then reads only the dispatching organisation's pointer, so
+    an unreadable row can never widen the lookup.
+    """
+    if not agent_id:
         return None
-    created_at = record.get('createdAt')
-    return created_at if isinstance(created_at, str) and created_at else None
+    try:
+        row = _read_agent_row(agent_id)
+        if row is not None:
+            canonical_id = row.get('_canonicalRecordId')
+            if isinstance(canonical_id, str) and canonical_id and canonical_id != agent_id:
+                row = _read_agent_row(canonical_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable row never widens the lookup
+        _logger.warning(
+            'agent orgId read failed for target_agent=%s: %s', agent_id, type(exc).__name__,
+        )
+        return None
+    org_id = (row or {}).get('orgId')
+    return org_id if isinstance(org_id, str) and org_id else None
 
 
 def _emit_release_dispatch_metric(
@@ -436,6 +524,18 @@ def _emit_release_dispatch_metric(
                 'Unit': UNIT_COUNT,
                 'Dimensions': dimensions,
             })
+            if workflow_id:
+                # CIT-734: a CloudWatch alarm cannot SEARCH, and a metric only
+                # matches on its exact dimension set, so the per-workflow
+                # series above cannot be alarmed on as a whole. One more
+                # datapoint per would-block carries the mode alone; the
+                # ReleaseDispatchWouldBlock alarm (telemetry-stack.ts) sums it.
+                metric_data.append({
+                    'MetricName': METRIC_RELEASE_DISPATCH_WOULD_BLOCK,
+                    'Value': 1.0,
+                    'Unit': UNIT_COUNT,
+                    'Dimensions': [{'Name': DIMENSION_RELEASE_MODE, 'Value': mode}],
+                })
         if outcome == 'refused':
             metric_data.append({
                 'MetricName': METRIC_RELEASE_DISPATCH_REFUSED,
@@ -482,8 +582,12 @@ def _check_release_gate(
     ``org_id`` is the execution's organisation NAME. It decides only which
     enforcement mode and grandfathering cutoff apply (the stricter of the
     deployment values and that organisation's override, CIT-217 slice 2); an
-    unresolved org uses the deployment values. The pointer lookup below still
-    resolves releases for the single deployment org (``RELEASE_DEFAULT_ORG_ID``).
+    unresolved org uses the deployment values. It is also the organisation whose
+    release pointers are read: pointers are keyed (orgId, agentTargetId,
+    environment), so a pointer written for one organisation never resolves for
+    another. An execution with no organisation does no lookup at all: strict
+    refuses it (``release_org_unconfigured``) and shadow records a would-block.
+    ``RELEASE_DEFAULT_ORG_ID`` is not read here and is never substituted for it.
 
     Returns ``(refused, refusal_reason)``. ``refused`` is always False
     when ``RELEASE_DISPATCH_ENVIRONMENT`` is unset (the gate's own feature
@@ -513,31 +617,36 @@ def _check_release_gate(
         return True, 'release_governance_package_unavailable'
 
     state = load_governance_state(org_id=org_id) if org_id else load_governance_state()
-    enforcement_mode = getattr(state, 'enforcement_mode', 'strict')
+    # CIT-734: the release gate runs in its own staged mode, not the shared
+    # enforcement mode (every other gate keeps ``enforcement_mode``). The
+    # stricter of the release-gate parameter and the organisation's
+    # override; an unreadable parameter reads strict.
+    release_gate_mode = resolve_release_gate_mode(org_id or None)
 
-    release_org_id = os.environ.get('RELEASE_DEFAULT_ORG_ID') or ''
+    release_org_id = org_id or ''
     if not release_org_id:
-        # Org id is unconfigured — refuse in strict, would_block in shadow,
-        # without calling DynamoDB (no meaningful lookup can happen with an
-        # empty partition key).
-        outcome = 'refused' if enforcement_mode == 'strict' else 'proceed'
-        would_block = enforcement_mode != 'strict'
+        # The execution carries no organisation — refuse in strict,
+        # would_block in shadow, without calling DynamoDB (pointers are keyed
+        # by organisation, so no meaningful lookup can happen with an empty
+        # partition key, and the deployment default is not a stand-in).
+        outcome = 'refused' if release_gate_mode == 'strict' else 'proceed'
+        would_block = release_gate_mode != 'strict'
         _emit_release_dispatch_metric(
-            mode=enforcement_mode, outcome=outcome, would_block=would_block,
+            mode=release_gate_mode, outcome=outcome, would_block=would_block,
             workflow_id=workflow_id,
         )
-        if enforcement_mode == 'strict':
+        if release_gate_mode == 'strict':
             _logger.error(
-                "release dispatch refused: RELEASE_DEFAULT_ORG_ID is not "
-                "configured; set the RELEASE_DEFAULT_ORG_ID environment "
-                "variable; workflow_id=%s target_agent=%s",
+                "release dispatch refused: the execution carries no "
+                "organisation, so no release pointer can be read; "
+                "workflow_id=%s target_agent=%s",
                 workflow_id, agent_id,
             )
             return True, 'release_org_unconfigured'
         _logger.warning(
-            "release dispatch would_block: RELEASE_DEFAULT_ORG_ID is not "
-            "configured; set the RELEASE_DEFAULT_ORG_ID environment "
-            "variable; workflow_id=%s target_agent=%s",
+            "release dispatch would_block: the execution carries no "
+            "organisation, so no release pointer can be read; "
+            "workflow_id=%s target_agent=%s",
             workflow_id, agent_id,
         )
         return False, None
@@ -551,6 +660,10 @@ def _check_release_gate(
         # equivalent of the supervisor's orchestrationId; server-minted,
         # never client-supplied). Interim key — no conversationId threading.
         stickiness_key=execution_id or '',
+        # The orgId of the agent's own canonical row. The resolver falls back
+        # to the all-organisations pointer only when it is the sentinel (the
+        # seeded system agents) and the organisation has no pointer.
+        agent_org_id=_resolve_agent_org_id(agent_id),
     )
 
     if release_result.status == ReleaseResolutionStatus.RESOLVED:
@@ -561,24 +674,27 @@ def _check_release_gate(
         # Assert-or-refuse doctrine — see release_resolution.py's module
         # docstring and supervisor/index.py's identical branch. Never
         # excused by grandfathering.
-        outcome = 'refused' if enforcement_mode == 'strict' else 'proceed'
-        would_block = enforcement_mode != 'strict'
+        outcome = 'refused' if release_gate_mode == 'strict' else 'proceed'
+        would_block = release_gate_mode != 'strict'
     else:
         # NO_POINTER — clean backward-compat state. Strict refuses unless
         # grandfathered via the ported pure rule.
+        # The creation time comes from the agent's own stored row. A row that
+        # carries none is NOT read as "old": under strict it grandfathers
+        # nobody (reason created_at_unresolved).
         created_at = _resolve_agent_created_at(agent_id)
         # Mode-aware: under shadow/strict a missing cutoff grandfathers
         # nobody (reason cutoff_missing); permissive is unchanged.
-        grandfather = decide_grandfathered(
-            created_at, getattr(state, 'effective_at', None), enforcement_mode,
+        grandfather = decide_release_grandfathered(
+            created_at, getattr(state, 'effective_at', None), release_gate_mode,
         )
         grandfathered = grandfather.grandfathered
         grandfather_reason = grandfather.reason
-        outcome = 'refused' if (enforcement_mode == 'strict' and not grandfathered) else 'proceed'
-        would_block = enforcement_mode != 'strict'
+        outcome = 'refused' if (release_gate_mode == 'strict' and not grandfathered) else 'proceed'
+        would_block = release_gate_mode != 'strict'
 
     _emit_release_dispatch_metric(
-        mode=enforcement_mode, outcome=outcome, would_block=would_block,
+        mode=release_gate_mode, outcome=outcome, would_block=would_block,
         workflow_id=workflow_id,
     )
 
@@ -778,6 +894,294 @@ def _check_approval_gate(
     if approval_decision.refused:
         return True, approval_decision.reason
 
+    return False, None
+
+
+# The requester the step runner names when it asks the engine about a node
+# dispatch. It is the supervisor's own default (``requesting_agent_id`` in
+# ``governed_process_agent_call``): the authority units that cover a dispatch are
+# the ones bound to the requester plus the platform-wide ones, so a workflow
+# node is judged by the units that already judge the supervisor's dispatch of
+# the same agent, and an agent the supervisor may invoke is one a workflow may
+# invoke.
+AUTHORITY_REQUESTING_AGENT_ID = 'supervisor'
+
+# Execution or node statuses that mean the execution waits for a human decision.
+_UNCONFIRMED_EXECUTION_STATUSES = frozenset({'awaiting_approval'})
+
+
+def _emit_authority_dispatch_metric(
+    *, mode: str, outcome: str, would_block: bool, workflow_id: str = '',
+) -> None:
+    """Best-effort CloudWatch telemetry for the authority-graph dispatch gate.
+
+    Mirrors ``_emit_approval_dispatch_metric`` (same never-raises discipline,
+    same dimension shape) with the ``AuthorityDispatch*`` names, so the gate's
+    soak in shadow can be read apart from the release and approval gates. The
+    mode dimension is the gate's own staged mode.
+    """
+    try:
+        cw = _get_cloudwatch_client()
+        dimensions = [{'Name': DIMENSION_RELEASE_MODE, 'Value': mode}]
+        if workflow_id:
+            dimensions.append({'Name': DIMENSION_WORKFLOW_ID, 'Value': workflow_id})
+        outcome_dimensions = dimensions + [
+            {'Name': DIMENSION_RELEASE_OUTCOME, 'Value': outcome},
+        ]
+        metric_data = [{
+            'MetricName': METRIC_AUTHORITY_DISPATCH_EVALUATED,
+            'Value': 1.0,
+            'Unit': UNIT_COUNT,
+            'Dimensions': outcome_dimensions,
+        }]
+        if would_block:
+            metric_data.append({
+                'MetricName': METRIC_AUTHORITY_DISPATCH_WOULD_BLOCK,
+                'Value': 1.0,
+                'Unit': UNIT_COUNT,
+                'Dimensions': dimensions,
+            })
+        if outcome == 'refused':
+            metric_data.append({
+                'MetricName': METRIC_AUTHORITY_DISPATCH_REFUSED,
+                'Value': 1.0,
+                'Unit': UNIT_COUNT,
+                'Dimensions': dimensions,
+            })
+        cw.put_metric_data(Namespace=METRIC_NAMESPACE, MetricData=metric_data)
+    except Exception as exc:  # noqa: BLE001 — telemetry must never raise
+        _logger.warning('authority-dispatch metric emit failed: %s', exc)
+
+
+def _resolve_agent_authority_identity(agent_id: str) -> tuple[str, str]:
+    """The ``(name, domain)`` the engine knows the node's agent by.
+
+    The supervisor builds its request from the agent's config
+    (``supervisor/agent_config.py``): ``config['name']`` is the target agent id,
+    falling back to the row's identifiers, and ``config['domain']`` the domain,
+    ``'default'`` when it declares none. This reads the same two fields from the
+    agent's own row, keyed by ``agentId``; a thin name-keyed pointer row (the
+    seeded agents) carries no config and points at the canonical row under
+    ``_canonicalRecordId``. No row, or one that names nothing, is evaluated under
+    ``agent_id`` itself, as the supervisor falls back to an identifier. A failed
+    read raises: the caller treats that as a failed evaluation.
+    """
+    row = _read_agent_row(agent_id) if agent_id else None
+    if row is not None and row.get('config') is None:
+        canonical_id = row.get('_canonicalRecordId')
+        if isinstance(canonical_id, str) and canonical_id and canonical_id != agent_id:
+            row = _read_agent_row(canonical_id) or row
+    config = (row or {}).get('config')
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except (json.JSONDecodeError, TypeError):
+            config = None
+    if not isinstance(config, dict):
+        config = {}
+
+    name = config.get('name')
+    if not (isinstance(name, str) and name.strip()):
+        name = next(
+            (
+                candidate for candidate in (
+                    (row or {}).get('agentId'),
+                    (row or {}).get('registryRecordId'),
+                    (row or {}).get('_canonicalRecordId'),
+                )
+                if isinstance(candidate, str) and candidate.strip()
+            ),
+            agent_id,
+        )
+    domain = config.get('domain')
+    if not (isinstance(domain, str) and domain):
+        domain = 'default'
+    return name, domain
+
+
+def _execution_unconfirmed(item: dict | None, node_id: str = '') -> bool:
+    """True when the execution (or the dispatched node) waits for a human decision.
+
+    Mirrors ``workerWrapper/constitution_gate._execution_unconfirmed``, so the
+    step runner and the worker read one execution row the same way. An unreadable
+    status is not confirmed.
+    """
+    if item is None:
+        return False
+    try:
+        if item.get('status') in _UNCONFIRMED_EXECUTION_STATUSES:
+            return True
+        node = (item.get('nodeResults') or {}).get(node_id) or {}
+        return node.get('status') in _UNCONFIRMED_EXECUTION_STATUSES
+    except Exception:  # noqa: BLE001 — an unreadable status is not confirmed
+        return True
+
+
+def _evaluate_authority(
+    agent_id: str, workflow_id: str, execution_id: str,
+    org_id: str | None, run_id: str | None,
+):
+    """Run the engine on the request the supervisor would build for this node's
+    agent and return the finding (not yet written). Raises on any read or engine
+    failure.
+
+    Evidence comes from server-side facts only, as in the supervisor and the
+    worker: ``audit.record_produced`` is True only when the execution row
+    exists (one consistent GetItem), and ``scope.expansion_under_unconfirmed_state``
+    is True only when the execution waits for a human decision. The node's agent
+    is named by the workflow the execution was started from, so it is never a
+    dispatch outside the loaded set.
+    """
+    item = _executions_table.get_item(
+        Key={'executionId': execution_id}, ConsistentRead=True,
+    ).get('Item')
+    app_id = (item or {}).get('appId') or None
+    if org_id:
+        state = load_governance_state(registry_id=app_id, org_id=org_id)
+    else:
+        state = load_governance_state(registry_id=app_id)
+
+    name, domain = _resolve_agent_authority_identity(agent_id)
+
+    context = {
+        'audit.record_produced': item is not None,
+        'scope.expansion_under_unconfirmed_state': _execution_unconfirmed(item),
+    }
+    if item is not None:
+        context['audit_record_type'] = 'execution'
+        context['audit_record_id'] = execution_id
+    if run_id:
+        context['run_id'] = run_id
+    trace_id = None
+    try:
+        trace_context = tracing.active_trace_context()
+        if trace_context and trace_context.get('traceId'):
+            trace_id = trace_context['traceId']
+            context['trace_id'] = trace_id
+    except Exception:  # noqa: BLE001 — a missing trace never gates dispatch
+        _logger.debug('trace-id lookup for authority dispatch failed', exc_info=True)
+
+    request = DispatchRequest(
+        requesting_agent_id=AUTHORITY_REQUESTING_AGENT_ID,
+        target_agent_id=name,
+        action_type='invoke_agent',
+        domain=domain,
+        workflow_id=workflow_id,
+        agent_use_id=execution_id,
+        context=context,
+        agent_input={},
+    )
+    engine = GovernanceEngine(
+        authority_units=state.authority_units,
+        composition_contracts=state.composition_contracts,
+        case_law=state.case_law,
+        constitutional_layers=state.constitutional_layers,
+    )
+    finding = engine.evaluate(request)
+    if not finding.scope_evaluated:
+        finding.scope_evaluated = 'step-runner-dispatch'
+
+    # Correlation stamps: best-effort, never part of the decision.
+    if trace_id:
+        finding.trace_id = trace_id
+    if run_id:
+        finding.run_id = run_id
+    eval_run_id = (item or {}).get('evalRunId')
+    if isinstance(eval_run_id, str) and eval_run_id:
+        finding.eval_run_id = eval_run_id
+    if org_id:
+        finding.org_id = org_id
+    return finding
+
+
+def _check_authority_gate(
+    agent_id: str, workflow_id: str, execution_id: str = '',
+    org_id: str | None = None, run_id: str | None = None,
+) -> tuple[bool, str | None]:
+    """Evaluates the authority graph for one node dispatch (CIT-817).
+
+    The step runner dispatched a workflow node's agent after the release and
+    record-approval gates only, so the supervisor's authority engine (case law,
+    authority units, composition contracts, constitutional layers) never saw a
+    workflow node and a strict-mode DENY or ESCALATE never applied to it. This
+    runs the same engine on the same request the supervisor builds for the same
+    agent (``_evaluate_authority``) and writes the finding to the governance
+    ledger, as ``governed_process_agent_call`` does.
+
+    Mode: the gate's own staged parameter, ``resolve_dispatch_authority_mode``
+    (``DISPATCH_AUTHORITY_MODE_PARAMETER``, tightened by the execution's
+    organisation override), not the shared governance mode. In ``strict`` a
+    non-PERMIT decision, a failed evaluation (state, execution row, agent row or
+    engine) or a failed finding write refuses the node: the reason is
+    ``authority_denied:<finding reason>``,
+    ``authority_escalation_required:<finding reason>``,
+    ``authority_evaluation_failed`` or ``authority_finding_write_failed``. In
+    ``shadow`` and ``permissive`` the same cases dispatch and are counted as
+    ``AuthorityDispatchWouldBlock``. An escalation refuses the node in strict
+    rather than parking it: a workflow node has no escalation request to park.
+
+    A governance package that failed to load refuses in every mode, as the
+    approval gate does: there is nothing to evaluate against.
+
+    Returns ``(refused, refusal_reason)``.
+    """
+    if not _RELEASE_GOVERNANCE_AVAILABLE:
+        _logger.error(
+            "authority dispatch refused: governance package unavailable "
+            "(%s); workflow_id=%s target_agent=%s",
+            _RELEASE_GOVERNANCE_IMPORT_ERROR, workflow_id, agent_id,
+        )
+        return True, 'authority_governance_package_unavailable'
+
+    mode = resolve_dispatch_authority_mode(org_id or None)
+
+    finding = None
+    would_refuse_reason: str | None = None
+    try:
+        finding = _evaluate_authority(agent_id, workflow_id, execution_id, org_id, run_id)
+    except Exception as exc:  # noqa: BLE001 — an evaluation that cannot run never dispatches unchecked in strict
+        _logger.error(
+            "authority dispatch: evaluation failed (%s: %s); workflow_id=%s "
+            "target_agent=%s mode=%s",
+            type(exc).__name__, exc, workflow_id, agent_id, mode,
+        )
+        would_refuse_reason = 'authority_evaluation_failed'
+
+    if finding is not None:
+        try:
+            write_finding(finding)
+        except Exception as exc:  # noqa: BLE001 — fail closed in strict (D9)
+            _logger.error(
+                "authority dispatch: finding write failed (%s: %s); "
+                "workflow_id=%s target_agent=%s mode=%s",
+                type(exc).__name__, exc, workflow_id, agent_id, mode,
+            )
+            would_refuse_reason = 'authority_finding_write_failed'
+        else:
+            if finding.decision == ArbitrationDecision.DENY:
+                would_refuse_reason = f'authority_denied:{finding.reason}'
+            elif finding.decision != ArbitrationDecision.PERMIT:
+                would_refuse_reason = f'authority_escalation_required:{finding.reason}'
+
+    refused = would_refuse_reason is not None and mode == 'strict'
+    would_block = would_refuse_reason is not None and mode != 'strict'
+    _emit_authority_dispatch_metric(
+        mode=mode, outcome='refused' if refused else 'proceed',
+        would_block=would_block, workflow_id=workflow_id,
+    )
+
+    if refused:
+        _logger.error(
+            "authority dispatch refused: %s; workflow_id=%s target_agent=%s",
+            would_refuse_reason, workflow_id, agent_id,
+        )
+        return True, would_refuse_reason
+    if would_block:
+        _logger.warning(
+            "authority dispatch would_block: %s; workflow_id=%s target_agent=%s "
+            "mode=%s",
+            would_refuse_reason, workflow_id, agent_id, mode,
+        )
     return False, None
 
 
@@ -1342,6 +1746,17 @@ def invoke_node(
     # validator (workflow-resolver.validateDefinition) use the top-level
     # shape, so executor must read top-level too.
     agent_id = node.get('agentId', '')
+
+    # Authority-graph gate (CIT-817), first, in the order of the supervisor's
+    # governed_process_agent_call (authority, then release, then approval). A
+    # refusal writes a terminal node failure the same way the two gates below
+    # do.
+    _authority_refused, _authority_refusal_reason = _check_authority_gate(
+        agent_id, workflow_id, execution_id, org_id=org_id, run_id=run_id
+    )
+    if _authority_refused:
+        handle_node_failure(execution_id, node_id, _authority_refusal_reason)
+        return
 
     # Release-aware dispatch gate. Evaluated before any state mutation
     # (node status update, node.started event, SQS send). A strict-mode
@@ -2252,6 +2667,7 @@ def approve_execution(
     # decision metadata.
     _tool_approvals_clause = ''
     _tool_approvals_value = None
+    _rearmed_calls: list = []
     _record = _approval_requests.get(node_id)
     _pending_calls = sanitize_pending_calls(
         ((_record or {}).get('metadata') or {}).get('calls')
@@ -2281,18 +2697,40 @@ def approve_execution(
         # a node with two gated calls parks on them in turn forever. The
         # dispatch-time conditional consume spends them again, and the tool
         # idempotency ledger keeps an already-run call from running twice.
+        # CIT-808: the sibling keeps the decision of the approver who made it;
+        # this approver only re-armed it (rearmedBy / rearmedAt), and the
+        # request lists the re-armed calls so they are visible.
         _pending_keys = {_c['callKey'] for _c in _pending_calls}
         for _key, _sibling in list(_tool_approvals_value.items()):
             if _key in _pending_keys or not isinstance(_sibling, dict) or not _sibling.get('consumedAt'):
                 continue
-            _tool_approvals_value[_key] = {
-                'decidedBy': decided_by,
-                'decidedAt': now,
+            _rearmed_entry = {
+                'decidedBy': _sibling.get('decidedBy', ''),
+                'decidedAt': _sibling.get('decidedAt', ''),
                 'toolName': _sibling.get('toolName', ''),
                 'argsHash': _sibling.get('argsHash', ''),
+                'rearmedBy': decided_by,
+                'rearmedAt': now,
             }
+            _tool_approvals_value[_key] = _rearmed_entry
+            _rearmed_calls.append(
+                {
+                    'callKey': _key,
+                    'toolName': _rearmed_entry['toolName'],
+                    'argsHash': _rearmed_entry['argsHash'],
+                    'decidedBy': _rearmed_entry['decidedBy'],
+                    'decidedAt': _rearmed_entry['decidedAt'],
+                }
+            )
         _names['#toolApprovals'] = TOOL_APPROVALS_ATTR
         _tool_approvals_clause = ', nodeResults.#nid.#toolApprovals = :toolApprovals'
+        if _rearmed_calls:
+            # DynamoDB rejects an alias no expression uses, so declare it only
+            # on the branch that writes the attribute.
+            _names['#rearmedCalls'] = 'rearmedCalls'
+            _tool_approvals_clause += (
+                ', approvalRequests.#nid.#rearmedCalls = :rearmedCalls'
+            )
 
     # Execution-scope approvals (CIT-031 commit 2): a call whose policy has
     # ``cache: execution`` also approves the tool, with any arguments, for
@@ -2341,6 +2779,8 @@ def approve_execution(
     }
     if _tool_approvals_value is not None:
         _approve_values[':toolApprovals'] = _tool_approvals_value
+    if _rearmed_calls:
+        _approve_values[':rearmedCalls'] = _rearmed_calls
     if _exec_approvals_value is not None:
         _approve_values[':toolApprovalsExecution'] = _exec_approvals_value
     try:

@@ -136,6 +136,10 @@ publish gate only. The status is read before the binding write and is not part
 of the transaction, so an app published in the same instant as a bind is not
 caught.
 
+## Config schema limits
+
+An app's config schema is written by any editor of the app, so it is checked before Ajv compiles it (`backend/src/utils/app-config-validator.ts`, used by `setAppConfigSchema`, `setAppConfigValues` and the publish handler's config check). The schema is refused when it uses `pattern`, `patternProperties` or `format: "regex"` (they run a backtracking regular expression), nests deeper than 64 levels of objects and arrays, or is larger than 64 KB as JSON. The error names the keyword. A property that is only named `pattern` or `format` under `properties` is allowed, and so are the other formats such as `email` and `date-time`. A schema stored before this check that uses a refused keyword is refused the next time it is saved or used to validate values, and it blocks publishing the app until a new schema is set.
+
 ## Manifest write conflicts
 
 Every write to an app's registry manifest (agent components and bindings, permissions, config schema and values, auth config, access grants and revokes, `updateApp`) is a read-modify-write of the whole manifest. Writers therefore serialise on a per-app lock row in the AppsTable (`<appId>#LOCK`, `backend/src/utils/app-manifest-lock.ts`). The lock lives 15 s and is renewed before a slow write.
@@ -225,8 +229,13 @@ the app's key records (`backend/src/lambda/app-api-authorizer.ts`):
   atomically creates the replacement and revokes the old key, returning
   the new plaintext once; up to 10 keys may be `ACTIVE` per app.
 - A missing key is rejected with `401`; an unknown, revoked, or expired
-  key with `403`. Authorizer results are cached for 300 seconds, so a
-  rotated or revoked key may keep authorizing for up to 5 minutes.
+  key with `403`. The authorizer result cache is off (TTL 0,
+  `backend/src/utils/app-authorizer-ttl.ts`), so every request reads the key
+  row and a revoked, rotated or expired key stops working on the next
+  request. This costs one authorizer invocation and one key lookup per
+  request. Apps published before the cache was turned off still have a 300
+  second cache until `backend/scripts/set-app-authorizer-ttl.ts` is run (see
+  below).
 
 ### Calling the endpoint
 
@@ -284,6 +293,19 @@ the idempotent backfill script —
 default without `--apply`; no key rotation, no downtime) — or by
 re-publishing the app, which also works but rotates the default API key
 and changes the endpoint URL.
+
+### Apps published before the authorizer cache was turned off
+
+An app published earlier has an authorizer with a 300 second result cache
+keyed on the `x-api-key` value. A revoked, rotated or expired key can keep
+starting executions on that app for up to 5 minutes after the change. Run
+`npm run apps:set-authorizer-ttl --prefix backend -- --apply` (script
+`backend/scripts/set-app-authorizer-ttl.ts`; dry-run without `--apply`;
+needs `APPS_TABLE` and a region) to set every published app's authorizer to
+TTL 0. It calls `UpdateAuthorizer`, which is an AWS write, so the environment
+owner runs it. It changes only the TTL, needs no key rotation and no
+downtime, and a second run updates nothing. Re-publishing the app also fixes
+it but rotates the default key and changes the endpoint URL.
 
 The event contract behind this path is cataloged under App Invoke Events
 in [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md).

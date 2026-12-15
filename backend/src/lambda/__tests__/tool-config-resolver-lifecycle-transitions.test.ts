@@ -125,8 +125,13 @@ jest.mock("../../services/registry-service", () => ({
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("test-org-a"),
   isAdminFromEvent: jest.fn().mockReturnValue(true),
-  assertRowOrg: jest.fn().mockResolvedValue(undefined),
   canCallerSeeRow: jest.fn().mockResolvedValue(true),
+  // CIT-767: the by-id visibility check builds a viewer from the event.
+  deriveRoles: jest.fn().mockReturnValue([]),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
+  assertRowOrg: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock("../../utils/appsync", () => ({

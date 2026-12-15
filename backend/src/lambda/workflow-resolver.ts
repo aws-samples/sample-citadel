@@ -21,18 +21,21 @@ import { getUserId } from "../utils/appsync";
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   canCallerSeeRow,
   requireCallerOrg,
   CrossOrgAccessError,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import {
   auditCrossOrg,
   type PlatformAdminAccess,
 } from "../utils/platform-admin-audit";
 import { assertAppOwner, assertWriteAllowed } from "../utils/write-gate";
 import { PermissionError } from "./adapters/errors";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  commitWithAuditRow,
+  writeAuditRow,
+} from "../utils/governance-ledger-writer";
 import {
   assertEnabledCatalogModel,
   ModelCatalogValidationError,
@@ -330,7 +333,7 @@ async function getWorkflow(
   }
 
   // Admin cross-org read bypass (finding 4d69104a), mirroring the shared
-  // assertRowOrg gate (auth-event.ts): admins may read any org's workflow;
+  // assertRowOrg gate (row-org-access.ts): admins may read any org's workflow;
   // non-admins are reconciled against their server-derived org and denied
   // (fail-closed) when that org is unresolvable, matching assertRowOrg's
   // own contract rather than this function's previous fail-open behavior
@@ -579,6 +582,16 @@ async function updateWorkflow(
     throw new Error("Workflow not found");
   }
 
+  // CIT-756: everything below (PUBLISHED or not, bound app PUBLISHED or not)
+  // is decided from this row, so the write must be conditioned on this row's
+  // version and status, not on the version the client sent. A client that
+  // read an older or newer row is refused before anything is written.
+  if (input.version !== existing.version) {
+    throw new Error(
+      "Conflict: workflow was modified concurrently. Please retry.",
+    );
+  }
+
   const now = new Date().toISOString();
   const updateExpression: string[] = [];
   const expressionAttributeNames: Record<string, string> = {};
@@ -648,7 +661,6 @@ async function updateWorkflow(
       }
       resetToDraft = true;
       updateExpression.push("#status = :draftStatus");
-      expressionAttributeNames["#status"] = "status";
       expressionAttributeValues[":draftStatus"] = "DRAFT";
     }
     updateExpression.push("#definition = :definition");
@@ -674,8 +686,12 @@ async function updateWorkflow(
 
   updateExpression.push("#version = :nextVersion");
   expressionAttributeNames["#version"] = "version";
-  expressionAttributeValues[":nextVersion"] = input.version + 1;
-  expressionAttributeValues[":currentVersion"] = input.version;
+  expressionAttributeValues[":nextVersion"] = existing.version + 1;
+  // CIT-756: the condition names the version and status of the row that was
+  // read; a publish or unpublish that committed since makes this write fail.
+  expressionAttributeNames["#status"] = "status";
+  expressionAttributeValues[":existingVersion"] = existing.version;
+  expressionAttributeValues[":existingStatus"] = existing.status;
 
   try {
     const result = await docClient.send(
@@ -683,7 +699,8 @@ async function updateWorkflow(
         TableName: WORKFLOWS_TABLE,
         Key: { workflowId: input.workflowId },
         UpdateExpression: `SET ${updateExpression.join(", ")}`,
-        ConditionExpression: "version = :currentVersion",
+        ConditionExpression:
+          "#version = :existingVersion AND #status = :existingStatus",
         ExpressionAttributeNames: expressionAttributeNames,
         ExpressionAttributeValues: expressionAttributeValues,
         ReturnValues: "ALL_NEW",
@@ -1170,29 +1187,47 @@ export async function publishWorkflow(
   // workflow.version. The write is conditional on that version, so an
   // updateWorkflow that swapped in an unvalidated definition in between makes
   // it fail instead of publishing (and ledgering) a definition nobody checked.
+  //
+  // Governance-ledger audit row (scope 'workflow-publish-approval'), committed
+  // in the SAME TransactWriteItems call as the status write (CIT-698): either
+  // the workflow is PUBLISHED and the row exists, or neither was written. A
+  // LedgerWriteError fails the mutation and nothing is committed. The tenant is
+  // the workflow row's own org (never client input); a blank org is refused by
+  // the writer before any write.
   const now = new Date().toISOString();
-  let result;
+  const nextVersion = workflow.version + 1;
   try {
-    result = await docClient.send(
-      new UpdateCommand({
-        TableName: WORKFLOWS_TABLE,
-        Key: { workflowId },
-        UpdateExpression:
-          "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
-        ConditionExpression: "#version = :validatedVersion",
-        ExpressionAttributeNames: {
-          "#status": "status",
-          "#updatedAt": "updatedAt",
-          "#version": "version",
+    await commitWithAuditRow(
+      {
+        scope: "workflow-publish-approval",
+        decision: "permit",
+        requestingAgent: "workflow-publish-approval",
+        targetAgent: workflowId,
+        reason: `Workflow ${workflowId} published by ${userId}`,
+        orgId: workflow.orgId ?? "",
+        decidedBy: userId,
+        workflowId,
+      },
+      {
+        Update: {
+          TableName: WORKFLOWS_TABLE,
+          Key: { workflowId },
+          UpdateExpression:
+            "SET #status = :status, #updatedAt = :updatedAt, #version = :nextVersion",
+          ConditionExpression: "#version = :validatedVersion",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#updatedAt": "updatedAt",
+            "#version": "version",
+          },
+          ExpressionAttributeValues: {
+            ":status": "PUBLISHED",
+            ":updatedAt": now,
+            ":nextVersion": nextVersion,
+            ":validatedVersion": workflow.version,
+          },
         },
-        ExpressionAttributeValues: {
-          ":status": "PUBLISHED",
-          ":updatedAt": now,
-          ":nextVersion": workflow.version + 1,
-          ":validatedVersion": workflow.version,
-        },
-        ReturnValues: "ALL_NEW",
-      }),
+      },
     );
   } catch (error: unknown) {
     if (
@@ -1212,22 +1247,14 @@ export async function publishWorkflow(
     userId,
   });
 
-  // Governance-ledger audit row (scope 'workflow-publish-approval'). Written
-  // after the workflow is PUBLISHED, before the response. FAIL-CLOSED: a
-  // LedgerWriteError fails the mutation. The tenant is the workflow row's own
-  // org (never client input); a blank org is refused by the writer.
-  await writeAuditRow({
-    scope: "workflow-publish-approval",
-    decision: "permit",
-    requestingAgent: "workflow-publish-approval",
-    targetAgent: workflowId,
-    reason: `Workflow ${workflowId} published by ${userId}`,
-    orgId: workflow.orgId ?? "",
-    decidedBy: userId,
-    workflowId,
-  });
-
-  return result.Attributes;
+  // The transaction returns no item: the response is the row as read, with the
+  // three attributes the transaction set.
+  return {
+    ...workflow,
+    status: "PUBLISHED",
+    updatedAt: now,
+    version: nextVersion,
+  };
 }
 
 /**
@@ -1394,6 +1421,14 @@ async function updateWorkflowConfiguration(
     throw new Error("Workflow not found");
   }
 
+  // CIT-756: same rule as updateWorkflow: the client's version must be the
+  // version of the row that was read.
+  if (version !== existing.version) {
+    throw new Error(
+      "Conflict: workflow was modified concurrently. Please retry.",
+    );
+  }
+
   const existingConfig = existing.configuration
     ? typeof existing.configuration === "string"
       ? JSON.parse(existing.configuration)
@@ -1505,11 +1540,11 @@ export async function importBlueprint(
   }
 
   // Admin cross-org bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by getWorkflow: admins
+  // assertRowOrg gate (row-org-access.ts) already used by getWorkflow: admins
   // may import a blueprint into any org's app; non-admins are reconciled
   // against their server-derived org and denied (fail-closed) when that
   // org is unresolvable.
-  await assertRowOrg(app as { orgId?: unknown }, event);
+  await assertRowOrg(app as { orgId?: unknown }, event, "write");
   auditCrossOrg(event, "workflow-resolver#importBlueprint", "write", [
     blueprint.orgId,
     app.orgId,
@@ -1761,7 +1796,7 @@ async function listAppWorkflows(
   }
 
   // Admin cross-org read bypass (finding b7ef1a41), mirroring the shared
-  // assertRowOrg gate (auth-event.ts) already used by getWorkflow: admins
+  // assertRowOrg gate (row-org-access.ts) already used by getWorkflow: admins
   // may list any org's app workflows; non-admins are reconciled against
   // their server-derived org and denied (fail-closed) when that org is
   // unresolvable.

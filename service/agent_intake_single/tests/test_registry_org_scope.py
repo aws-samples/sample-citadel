@@ -10,7 +10,8 @@ Contract under test:
   - Own-org records are returned.
   - Other-org records are EXCLUDED — never surface in the prompt or become
     bindable.
-  - System records (orgId '') are always visible.
+  - Shared records (orgId 'All Organizations') are always visible; a blank
+    orgId is never shared.
   - A session without org_id fails closed (returns {}).
 
 Run with:
@@ -136,12 +137,12 @@ class TestCrossTenantExclusion:
 # ── System agent visible ───────────────────────────────────────────────
 
 class TestSystemRecordsVisible:
-    """Records with orgId '' (system/shared) are visible to every tenant."""
+    """Records with orgId 'All Organizations' are visible to every tenant."""
 
     def test_system_record_visible(self, monkeypatch):
         monkeypatch.setattr(fab, "REGISTRY_ID", "reg-1")
         records = [
-            _summary("system-agent", "rs", org_id=""),
+            _summary("system-agent", "rs", org_id="All Organizations"),
         ]
         monkeypatch.setattr(fab, "_get_registry_client", lambda: _client(records))
 
@@ -152,7 +153,7 @@ class TestSystemRecordsVisible:
     def test_system_and_own_org_both_visible(self, monkeypatch):
         monkeypatch.setattr(fab, "REGISTRY_ID", "reg-1")
         records = [
-            _summary("system-agent", "rs", org_id=""),
+            _summary("system-agent", "rs", org_id="All Organizations"),
             _summary("own-agent", "ro", org_id="org-1"),
             _summary("other-agent", "rx", org_id="org-other"),
         ]
@@ -161,6 +162,18 @@ class TestSystemRecordsVisible:
         result = fab._get_existing_agents()
 
         assert set(result.keys()) == {"system-agent", "own-agent"}
+
+    def test_blank_org_record_is_not_shared(self, monkeypatch):
+        monkeypatch.setattr(fab, "REGISTRY_ID", "reg-1")
+        records = [
+            _summary("blank-agent", "rb", org_id=""),
+            _summary("system-agent", "rs", org_id="All Organizations"),
+        ]
+        monkeypatch.setattr(fab, "_get_registry_client", lambda: _client(records))
+
+        result = fab._get_existing_agents()
+
+        assert set(result.keys()) == {"system-agent"}
 
     def test_record_without_descriptors_excluded(self, monkeypatch):
         """When the list summary omits descriptors entirely, orgId resolves
@@ -238,6 +251,6 @@ class TestExtractOrgFromSummary:
         assert fab._extract_org_from_summary(summary) is None
 
     def test_system_record_explicit_empty_org(self):
-        """A descriptor with explicit orgId '' is system — returns ''."""
+        """An explicit orgId '' is extracted as '' (the callers never treat it as shared)."""
         summary = _summary("sys", "rs", org_id="")
         assert fab._extract_org_from_summary(summary) == ""

@@ -43,6 +43,12 @@ jest.mock('../../services/documentService', () => ({
   listProjectDocuments: jest.fn().mockResolvedValue([]),
 }));
 
+jest.mock('../DesignAssessmentPanel', () => ({
+  DesignAssessmentPanel: ({ projectId }: { projectId: string }) => (
+    <div data-testid="design-assessment-panel">{projectId}</div>
+  ),
+}));
+
 jest.mock('../FabricationStatusPanel', () => ({
   FabricationStatusPanel: () => null,
 }));
@@ -107,5 +113,11 @@ describe('ProjectWorkspace — View trace deep-link', () => {
     expect(mockNavigate).toHaveBeenCalledWith(
       `/observability/trace/conversation/${encodeURIComponent('proj/42 x')}`,
     );
+  });
+
+  it('mounts the design-assessment panel for the open Project', () => {
+    render(<ProjectWorkspace project={baseProject} onBack={jest.fn()} />);
+
+    expect(screen.getByTestId('design-assessment-panel')).toHaveTextContent('proj-42');
   });
 });

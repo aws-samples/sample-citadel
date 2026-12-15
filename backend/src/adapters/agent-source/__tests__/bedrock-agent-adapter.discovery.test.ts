@@ -4,7 +4,6 @@
  * injected as a fake — these tests never reach AWS.
  */
 import { BedrockAgentAdapter } from "../bedrock-agent-adapter";
-import type { AgentInvocationBlock } from "../base";
 
 interface SentCommand {
   constructor: { name: string };
@@ -324,18 +323,5 @@ describe("BedrockAgentAdapter.healthCheck (US-IMP-009)", () => {
     const sender = { send: jest.fn(() => Promise.reject(denied)) };
     const adapter = new BedrockAgentAdapter({ controlSender: sender });
     await expect(adapter.healthCheck(REF)).rejects.toThrow("denied");
-  });
-});
-
-describe("BedrockAgentAdapter.vendCredentials", () => {
-  it("returns minimal credentials (no roleArn ⇒ no assume) instead of throwing", async () => {
-    const adapter = new BedrockAgentAdapter();
-    const invocation: AgentInvocationBlock = {
-      protocol: "BEDROCK_AGENT",
-      target: "AGENT123/ALIAS1",
-      auth: { mode: "SIGV4" },
-      mode: "sync",
-    };
-    await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
   });
 });

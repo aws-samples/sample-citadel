@@ -30,7 +30,7 @@ export function boundaryEnvProblem(
     return (
       `${(error as Error).message}\n` +
       `Set ${BOUNDARY_ARN_ENV_VAR[family]} to the ${family} boundary policy ARN, ` +
-      `for example arn:aws:iam::<account>:policy/citadel-boundary-${family === "datastore" ? "ds" : family === "agent" ? "agent" : "int"}-<environment>.`
+      `for example arn:aws:iam::<account>:policy/citadel-boundary-${{ datastore: "ds", agent: "agent", integration: "int", import: "imp" }[family]}-<environment>.`
     );
   }
 }

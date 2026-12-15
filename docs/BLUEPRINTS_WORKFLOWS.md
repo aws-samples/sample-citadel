@@ -219,7 +219,7 @@ Per-node execution overrides are consumed by the Worker Wrapper via exactly two 
 
 ### Canvas Toolbar and Catalog Round-Trip
 
-The canvas (Agentic Studio → Create Agent Blueprints) carries a toolbar implemented in `frontend/src/components/WorkflowToolbar.tsx`:
+The canvas (sidebar: Agentic Studio → Blueprints → the Create Agent Blueprints tab) carries a toolbar implemented in `frontend/src/components/WorkflowToolbar.tsx`:
 
 | Action | Behavior |
 |--------|----------|
@@ -342,6 +342,10 @@ Condition field: result.route
 
 Outputs that do not match the envelope shape (e.g. `{"result": {"status": "ok"}}`) bypass the unwrap and resolve via the standard dot-notation walk.
 
+#### Unparseable node output
+
+Condition evaluation never raises on node output. A string that `json.loads` rejects is an unresolvable field, whatever the reason: malformed JSON, an integer literal over Python's 4,300-digit limit (`ValueError`), or nesting deep enough to exhaust the stack (`RecursionError`). `resolve_field_path` returns `None`, `evaluate_condition` settles on that (false for every operator except `notEquals`, and except `equals` against a null value; this is the same result as for a missing field), and `diagnose_resolution_failure` reports `output_not_json`. When the condition is false, the edge's branch is skipped. The `condition_evaluated` event carries the reason. `arbiter/stepRunner/condition.py` catches `ValueError`, `TypeError` and `RecursionError` at its three `json.loads` sites; the step runner and the watchdog's `_reconcile_completed_edges` therefore get the same answer for the same stored output instead of failing on it every time.
+
 ## Naming Conventions
 
 | Entity | Pattern | Example |
@@ -372,7 +376,7 @@ Every resolver operation follows the same org-scoped access control pattern:
 
 Exception: `listBlueprints` is org-agnostic — blueprints are shared templates accessible to all organizations.
 
-Optimistic locking prevents concurrent modification conflicts. All state-mutating operations (`updateWorkflow`, `updateApp`) use a DynamoDB conditional expression requiring `version = :currentVersion` and increment `version` on success. On conflict, the resolver throws `"Conflict: workflow was modified concurrently. Please retry."`.
+Optimistic locking prevents concurrent modification conflicts. All state-mutating operations (`updateWorkflow`, `updateWorkflowConfiguration`, `updateApp`) use a DynamoDB conditional expression on `version` and increment `version` on success. On conflict, the resolver throws `"Conflict: workflow was modified concurrently. Please retry."`. `updateWorkflow` and `updateWorkflowConfiguration` first refuse a client `version` that differs from the version of the row they read. `updateWorkflow` then conditions its write on that row's `version` and `status` (CIT-756), because it decides from the read row whether the workflow is `PUBLISHED` and whether a bound app is `PUBLISHED`. An update that races `publishWorkflow` therefore fails with the same conflict error instead of writing a definition that publish validation never checked.
 
 Lambda functions receive least-privilege IAM policies:
 
@@ -427,7 +431,7 @@ Independent branches execute concurrently. If one branch fails, other independen
 
 The Workflow item stores an optional `timeout` field (seconds), and the timeout watchdog honours it. The execution timeout is the workflow's `timeout` when it is a positive number, clamped to `MAX_WORKFLOW_TIMEOUT_SECONDS` (86400 s, 24 hours, in `arbiter/stepRunner/timeout_watchdog.py`); otherwise it is the deployment-wide `WORKFLOW_TIMEOUT_SECONDS` environment variable of the watchdog (3600 seconds in `backend/lib/arbiter-stack.ts`; the code default is also 3600). The step runner pins the resolved value on the execution row when the run starts (`workflowTimeoutSnapshot` in `arbiter/stepRunner/executor.py`; `0` means the workflow had no usable timeout), and the watchdog reads that pin, so editing the workflow later does not move the deadline of a run already in flight. Only an execution without the attribute (started before pinning) reads the live workflow row; the watchdog logs one line for it and emits the `TimeoutSourceFallback` metric (`Citadel/StepRunner`). That fallback is removed once the longest allowed timeout (24 hours) has passed since the deploy that introduced the pin. Every 5 minutes the watchdog (`arbiter/stepRunner/timeout_watchdog.py`) checks the timeout before it re-drives anything: an execution whose running time (excluding paused time) exceeds its timeout is marked `failed` with a timeout error and a `workflow.failed` event is published, and none of its nodes are reconciled or re-dispatched. An execution inside its timeout first has a lost-event frontier reconciled, then a stalled node handled. An execution whose nodes are all terminal is still finalized past its timeout, because that dispatches nothing. The watchdog does not cancel nodes that are still running on the worker. Enforcement granularity is the 5-minute sweep.
 
-There is no per-node timeout setting (decision O6 defers it). The worker runs the agent subprocess with a 14-minute limit (`arbiter/workerWrapper/index.py`), and the watchdog treats a node that has been `running` for `NODE_STALL_TIMEOUT_SECONDS × NODE_STALL_FACTOR` (900 × 2 = 1800 seconds) with no recorded completion as stalled: it re-dispatches the node while retries remain in its `retryPolicy`, and otherwise fails it.
+There is no per-node timeout setting (decision O6 defers it). The worker has the agent runner function run the agent subprocess with a 14-minute limit (`AGENT_RUNNER_TIMEOUT_SECONDS` in `arbiter/workerWrapper/index.py`), and the watchdog treats a node that has been `running` for `NODE_STALL_TIMEOUT_SECONDS × NODE_STALL_FACTOR` (900 × 2 = 1800 seconds) with no recorded completion as stalled: it re-dispatches the node while retries remain in its `retryPolicy`, and otherwise fails it.
 
 ### Subscription Fan-out Resilience
 

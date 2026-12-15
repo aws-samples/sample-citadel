@@ -5,7 +5,7 @@ Contract:
   org-scoped agents from the DynamoDB agents cache (projection table) rather
   than issuing per-record GetRegistryRecord detail reads.
 - Projection rows carry: agentId, name, orgId, citadelKind, registryStatus,
-  description. The function filters citadelKind=="agent", orgId in {session_org, ""},
+  description. The function filters citadelKind=="agent", orgId in {session_org, "All Organizations"},
   registryStatus in {APPROVED, PENDING_APPROVAL}.
 - When the projection table is unavailable/empty, falls back to bounded
   sequential GetRegistryRecord detail reads (capped at _DETAIL_READ_CAP).
@@ -69,7 +69,8 @@ LIVE_DEFAULT_AGENTS = [
 ]
 
 OTHER_ORG_AGENT = _projection_row("rec010", "other-org-agent", "AcmeCorp", "APPROVED")
-SYSTEM_AGENT = _projection_row("rec020", "system-shared-agent", "", "APPROVED")
+SYSTEM_AGENT = _projection_row("rec020", "system-shared-agent", "All Organizations", "APPROVED")
+BLANK_ORG_AGENT = _projection_row("rec021", "blank-org-agent", "", "APPROVED")
 TOOL_ROW = _projection_row("rec030", "some-tool", "Default", "APPROVED", kind="tool")
 DRAFT_AGENT = _projection_row("rec040", "draft-agent", "Default", "DRAFT")
 REJECTED_AGENT = _projection_row("rec050", "rejected-agent", "Default", "REJECTED")
@@ -230,6 +231,35 @@ class TestProjectionPath:
         assert "system-shared-agent" in result
 
 
+class TestBlankOrgIsNotShared:
+    """A blank orgId is never a wildcard; only the session org and ALL_ORGS count."""
+
+    def test_blank_org_agent_hidden_from_other_tenant(self, projection_env):
+        mock_ddb, _ = projection_env
+        _bind_session("Default")
+        table = mock.MagicMock()
+        mock_ddb.Table.return_value = table
+        table.scan.return_value = {
+            "Items": LIVE_DEFAULT_AGENTS + [BLANK_ORG_AGENT, SYSTEM_AGENT],
+        }
+
+        result = fab._get_existing_agents()
+
+        assert "blank-org-agent" not in result
+        assert "system-shared-agent" in result
+
+    def test_all_organizations_agent_visible_to_every_tenant(self, projection_env):
+        mock_ddb, _ = projection_env
+        _bind_session("OrgB")
+        table = mock.MagicMock()
+        mock_ddb.Table.return_value = table
+        table.scan.return_value = {"Items": [SYSTEM_AGENT, BLANK_ORG_AGENT]}
+
+        result = fab._get_existing_agents()
+
+        assert set(result) == {"system-shared-agent"}
+
+
 # -----------------------------------------------------------------------
 # Path (C) fallback: projection table empty → detail reads
 # -----------------------------------------------------------------------
@@ -271,6 +301,29 @@ class TestDetailReadFallback:
         assert "agent-x" in result
         assert "agent-y" not in result  # OtherOrg excluded
         assert mock_client.get_registry_record.call_count == 2
+
+    def test_detail_read_blank_org_hidden_all_orgs_visible(self, projection_env, monkeypatch):
+        mock_ddb, mock_client = projection_env
+        _bind_session("Default")
+        table = mock.MagicMock()
+        mock_ddb.Table.return_value = table
+        table.scan.return_value = {"Items": []}
+        monkeypatch.setattr(fab.time, "sleep", lambda _: None)
+        mock_client.list_registry_records.return_value = {
+            "registryRecords": [
+                {"name": "blank-agent", "recordId": "rb", "status": "APPROVED"},
+                {"name": "shared-agent", "recordId": "rs", "status": "APPROVED"},
+            ],
+        }
+        orgs = {"rb": "", "rs": "All Organizations"}
+        mock_client.get_registry_record.side_effect = lambda **kw: {
+            "recordId": kw["recordId"],
+            "descriptors": {"custom": {"data": json.dumps({"orgId": orgs[kw["recordId"]]})}},
+        }
+
+        result = fab._get_existing_agents()
+
+        assert set(result) == {"shared-agent"}
 
     def test_falls_back_when_projection_table_unset(self, projection_env, monkeypatch):
         mock_ddb, mock_client = projection_env

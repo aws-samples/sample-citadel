@@ -6,9 +6,9 @@
  * its family's boundary. Roles minted before that have no boundary, so their
  * next policy write is refused until this script attaches it.
  *
- * It lists the citadel-agent-*, citadel-ds-* and citadel-int-* roles, reads
+ * It lists the citadel-agent-*, citadel-ds-*, citadel-int-* and citadel-imp-* roles, reads
  * each one's current boundary, and for a role with none attaches the boundary
- * of its family (citadel-boundary-<agent|ds|int>-<environment>). It also lists
+ * of its family (citadel-boundary-<agent|ds|int|imp>-<environment>). It also lists
  * the allowed actions of each role's inline policy that the boundary will cut,
  * so an operator sees what a legacy wildcard role loses before applying.
  *
@@ -28,7 +28,7 @@
  *   BOUNDARY_CHECK attached=<n> missing=<n> conflicts=<n> errors=<n>
  *
  * Rollout order (docs/POLICY_MANAGER.md, "Rolling out the boundaries"):
- *   1. deploy the backend stack (creates the three boundary policies);
+ *   1. deploy the backend stack (creates the four boundary policies);
  *   2. run this script with --apply;
  *   3. deploy the remaining stacks.
  *

@@ -23,10 +23,11 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import unicodedata
 from unittest.mock import patch
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 # Make sibling-dir import resilient regardless of pytest invocation path.
 _WORKER_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
@@ -198,6 +199,23 @@ def test_handler_explicit_empty_set_overrides_env(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def _canonical(name):
+    """Test-side oracle: the one canonical form of a tool name (strip
+    white space, lower-case, hyphen -> underscore), written out independently
+    of the handler so the property checks the handler against a spec."""
+    return name.strip().lower().replace('-', '_')
+
+
+def _cannot_be_tool_name(name):
+    """Test-side oracle: a name with nothing left after canonicalising, or
+    with a white-space, control, format, separator or unassigned character
+    in it, cannot be a tool name; the handler refuses it (fail closed)."""
+    canon = _canonical(name)
+    return canon == '' or any(
+        ch.isspace() or unicodedata.category(ch)[0] in ('C', 'Z') for ch in canon
+    )
+
+
 @settings(max_examples=200, deadline=None)
 @given(
     tool_name=st.text(
@@ -216,15 +234,28 @@ def test_handler_explicit_empty_set_overrides_env(monkeypatch):
         max_size=10,
     ),
 )
+# CIT-763: saved hypothesis example. The handler strips Unicode white space
+# (U+0085 included) before comparing, so '0\x85' IS the denied name '0'.
+@example(tool_name='0\x85', denied_set={'0'})
+@example(tool_name='0\x85', denied_set=set())
+@example(tool_name='\x85bash', denied_set={'bash'})
+@example(tool_name='bash\u2028', denied_set={'bash'})
+@example(tool_name='bash\x00', denied_set={'bash'})
+@example(tool_name='ba\u200bsh', denied_set={'bash'})
+@example(tool_name='Bash-Tool', denied_set={'bash_tool'})
 def test_preprocess_property_deny_iff_in_denied_set(tool_name, denied_set):
-    """Invariant: returns None iff tool_name NOT in denied_set;
-    otherwise returns a dict with status='error'."""
+    """Invariant: a call is refused iff its canonical name is a canonical
+    denied name, or the name cannot be a tool name; otherwise it returns
+    None. A refusal is a dict with status='error'."""
     handler = GovernedToolHandler(denied_tools=set(denied_set))
 
     with patch('governed_tool_handler.write_finding') as mock_write:
         result = handler.preprocess({'name': tool_name, 'toolUseId': 'tu'})
 
-    if tool_name in denied_set:
+    expect_deny = _cannot_be_tool_name(tool_name) or _canonical(tool_name) in {
+        _canonical(d) for d in denied_set
+    }
+    if expect_deny:
         assert isinstance(result, dict)
         assert result['status'] == 'error'
     else:
@@ -232,6 +263,42 @@ def test_preprocess_property_deny_iff_in_denied_set(tool_name, denied_set):
 
     # Exactly one finding written per invocation, regardless of decision.
     assert mock_write.call_count == 1
+
+
+@pytest.mark.parametrize('tool_name', [
+    '\x85bash', 'bash\x85', '\u2028bash', 'bash\u2029', '\u00a0bash\u00a0',
+    '\x1fbash', 'bash\x1c', ' BASH ', 'Bash',
+])
+def test_name_differing_from_denied_name_only_by_white_space_or_case_is_refused(tool_name):
+    handler = GovernedToolHandler(denied_tools={'bash'})
+    with patch('governed_tool_handler.write_finding'):
+        result = handler.preprocess({'name': tool_name, 'toolUseId': 'tu'})
+    assert isinstance(result, dict) and result['status'] == 'error'
+
+
+@pytest.mark.parametrize('tool_name', [
+    'bash\x00', '\x00bash', 'ba\x00sh', 'bash\x1b[0m', 'bash\x7f', 'ba\u200bsh',
+    '\ufeffbash', 'ba sh', 'bash\ue000', '', '   ', '\x85', '\x00',
+])
+def test_name_with_control_or_invisible_character_is_refused_even_when_not_denied(tool_name):
+    """A name that cannot be a tool name is refused (fail closed), whatever
+    the deny list holds, so a control character cannot be used to slip a
+    denied tool past the comparison."""
+    handler = GovernedToolHandler(denied_tools={'bash'})
+    with patch('governed_tool_handler.write_finding') as mock_write:
+        result = handler.preprocess({'name': tool_name, 'toolUseId': 'tu'})
+    assert isinstance(result, dict) and result['status'] == 'error'
+    assert mock_write.call_count == 1
+
+
+@pytest.mark.parametrize('tool_name', [
+    'read_file', 'Read-File', 'target___do_thing', 'mcp.server/tool', 'tool:v2',
+    'outil_é', 'a1',
+])
+def test_ordinary_tool_names_are_still_permitted(tool_name):
+    handler = GovernedToolHandler(denied_tools={'bash'})
+    with patch('governed_tool_handler.write_finding'):
+        assert handler.preprocess({'name': tool_name, 'toolUseId': 'tu'}) is None
 
 
 # ---------------------------------------------------------------------------

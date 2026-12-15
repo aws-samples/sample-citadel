@@ -66,13 +66,13 @@ METRIC_RETRY_GOVERNANCE_SMELL = 'RetryGovernanceSmell'
 # non-zero value means agent code tried to outlive its invocation.
 METRIC_WORKER_STRAY_PROCESSES_KILLED = 'WorkerStrayProcessesKilled'
 
-# Agent code key binding (CIT-625, Count): the worker loaded agent code from
-# the shared flat ``agents/{basename}`` key because the record carries neither
-# ``codeSha256`` nor ``codeKey``. Records bound by the fabricator never take
-# this path; a non-zero value counts legacy records still to be migrated, and
-# the metric is the signal for retiring the flat fallback. Dimensioned by Site,
-# the call site (the backend emits the same name from its own namespace).
-METRIC_LEGACY_AGENT_KEY_FALLBACK = 'LegacyAgentKeyFallback'
+# Agent code key binding (CIT-750, Count): the worker refused to load agent
+# code because the record carries no ``codeKey`` and ``codeSha256`` (or no
+# record id). Nothing is read from S3 in that case, and in particular never from
+# the shared flat ``agents/{basename}`` key. A non-zero value counts legacy
+# records whose owner must re-save their code (``updateAgentCode`` writes the
+# scoped key and stamps both fields). Dimensioned by Site, the call site.
+METRIC_UNBOUND_AGENT_CODE_REFUSED = 'UnboundAgentCodeRefused'
 
 # Governance outbox (Count): lines the worker dropped because the agent
 # subprocess wrote identity fields that disagree with the dispatch, or an
@@ -162,6 +162,17 @@ DIMENSION_RELEASE_ARM = 'ReleaseArm'
 METRIC_APPROVAL_DISPATCH_EVALUATED = 'ApprovalDispatchEvaluated'
 METRIC_APPROVAL_DISPATCH_WOULD_BLOCK = 'ApprovalDispatchWouldBlock'
 METRIC_APPROVAL_DISPATCH_REFUSED = 'ApprovalDispatchRefused'
+
+# Authority-graph dispatch gate of the step runner (CIT-817): the same counter
+# family and dimensions again (DIMENSION_RELEASE_MODE, DIMENSION_WORKFLOW_ID,
+# DIMENSION_RELEASE_OUTCOME), for the engine decision made on each workflow node
+# dispatch. The mode dimension is the gate's own staged mode, not the shared
+# governance mode. Evaluated: the gate ran. WouldBlock: shadow or permissive let
+# through a dispatch strict would have refused (the soak signal). Refused: strict
+# refused it.
+METRIC_AUTHORITY_DISPATCH_EVALUATED = 'AuthorityDispatchEvaluated'
+METRIC_AUTHORITY_DISPATCH_WOULD_BLOCK = 'AuthorityDispatchWouldBlock'
+METRIC_AUTHORITY_DISPATCH_REFUSED = 'AuthorityDispatchRefused'
 
 # CIT-030: Emitted when _park_node_awaiting_approval fails for any reason
 # other than a ConditionalCheckFailedException (the expected "already parked"

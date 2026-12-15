@@ -156,9 +156,11 @@ describe("Property 1: ToolConfig Binding Round-Trip", () => {
     return fc.assert(
       fc.asyncProperty(
         toolIdArb,
-        fc.array(integrationBindingArb, { minLength: 0, maxLength: 4 }),
-        fc.array(dataStoreBindingArb, { minLength: 0, maxLength: 4 }),
+        fc.array(integrationBindingArb, { minLength: 0, maxLength: 1 }),
+        fc.array(dataStoreBindingArb, { minLength: 0, maxLength: 1 }),
         async (toolId, integrationBindings, dataStoreBindings) => {
+          // CIT-702: a tool holds at most one external binding.
+          fc.pre(integrationBindings.length + dataStoreBindings.length <= 1);
           mockDynamoSend.mockReset();
 
           // Capture what PutCommand receives so we can return it from GetCommand
@@ -242,98 +244,77 @@ describe("Property 1: ToolConfig Binding Round-Trip", () => {
 /**
  * Property 2: ToolConfig Partial Update Preserves Unrelated Bindings
  *
- * For any existing ToolConfig with both integrationBindings and dataStoreBindings,
- * updating only integrationBindings via updateToolConfig should preserve the existing
- * dataStoreBindings unchanged, and vice versa.
+ * For any existing ToolConfig holding its one external binding, an
+ * updateToolConfig that sends only the OTHER binding list (empty, so the tool
+ * keeps at most one external binding, CIT-702) leaves the stored binding
+ * unchanged. The refusal of a second binding is covered in
+ * tool-config-resolver-single-binding.test.ts.
  *
  * **Validates: Requirements 1.4**
  */
 describe("Property 2: Partial Update Preserves Unrelated Bindings", () => {
+  const configFor = (toolId: string) => ({
+    name: `tool_${toolId}`,
+    filename: `${toolId}.py`,
+    version: "1",
+    description: "test",
+  });
+
+  const withStore = () => {
+    let storedItem: Record<string, unknown> | null = null;
+    mockDynamoSend.mockReset();
+    mockDynamoSend.mockImplementation((cmd: FakeCommand) => {
+      if (cmd._type === "Put") {
+        storedItem = { ...cmd.input.Item };
+        return Promise.resolve({});
+      }
+      if (cmd._type === "Get") {
+        // Return a deep copy so mutations don't leak
+        return Promise.resolve({
+          Item: storedItem ? JSON.parse(JSON.stringify(storedItem)) : undefined,
+        });
+      }
+      return Promise.resolve({});
+    });
+  };
+
+  const withDirection = <T extends { direction?: string }>(b: T) => ({
+    ...b,
+    direction: b.direction ? b.direction.toUpperCase() : "BIDIRECTIONAL",
+  });
+
   it("updating only integrationBindings preserves dataStoreBindings", () => {
     return fc.assert(
       fc.asyncProperty(
         toolIdArb,
-        fc.array(integrationBindingArb, { minLength: 1, maxLength: 4 }),
-        fc.array(dataStoreBindingArb, { minLength: 1, maxLength: 4 }),
-        fc.array(integrationBindingArb, { minLength: 1, maxLength: 4 }),
-        async (
-          toolId,
-          originalIntBindings,
-          originalDsBindings,
-          updatedIntBindings,
-        ) => {
-          mockDynamoSend.mockReset();
-
-          // In-memory store keyed by toolId
-          let storedItem: Record<string, unknown> | null = null;
-
-          mockDynamoSend.mockImplementation((cmd: FakeCommand) => {
-            if (cmd._type === "Put") {
-              storedItem = { ...cmd.input.Item };
-              return Promise.resolve({});
-            }
-            if (cmd._type === "Get") {
-              // Return a deep copy so mutations don't leak
-              return Promise.resolve({
-                Item: storedItem
-                  ? JSON.parse(JSON.stringify(storedItem))
-                  : undefined,
-              });
-            }
-            return Promise.resolve({});
-          });
-
-          const configObj = {
-            name: `tool_${toolId}`,
-            filename: `${toolId}.py`,
-            version: "1",
-            description: "test",
-          };
-
-          // Step 1: Create with both binding types
+        dataStoreBindingArb,
+        async (toolId, originalDsBinding) => {
+          withStore();
           await handler(
             makeEvent("createToolConfig", {
               input: {
                 toolId,
-                config: JSON.stringify(configObj),
-                integrationBindings: originalIntBindings,
-                dataStoreBindings: originalDsBindings,
+                config: JSON.stringify(configFor(toolId)),
+                dataStoreBindings: [originalDsBinding],
               },
             }),
           );
 
-          // Step 2: Update only integrationBindings (omit dataStoreBindings from input)
+          // Update only integrationBindings (omit dataStoreBindings from input)
           await handler(
             makeEvent("updateToolConfig", {
-              input: {
-                toolId,
-                integrationBindings: updatedIntBindings,
-              },
+              input: { toolId, integrationBindings: [] },
             }),
           );
 
-          // Step 3: Read back and verify
           const result = (await handler(
             makeEvent("getToolConfig", { toolId }),
           )) as ToolConfigResult;
 
-          // integrationBindings should reflect the update
-          const expectedUpdatedInt = updatedIntBindings.map((b) => ({
-            ...b,
-            direction: b.direction
-              ? b.direction.toUpperCase()
-              : "BIDIRECTIONAL",
-          }));
-          expect(result.integrationBindings).toEqual(expectedUpdatedInt);
-
-          // dataStoreBindings should be preserved unchanged
-          const expectedOriginalDs = originalDsBindings.map((b) => ({
-            ...b,
-            direction: b.direction
-              ? b.direction.toUpperCase()
-              : "BIDIRECTIONAL",
-          }));
-          expect(result.dataStoreBindings).toEqual(expectedOriginalDs);
+          expect(result.integrationBindings ?? null).toBeNull();
+          expect(result.dataStoreBindings).toEqual([
+            withDirection(originalDsBinding),
+          ]);
         },
       ),
       { numRuns: 100 },
@@ -344,85 +325,34 @@ describe("Property 2: Partial Update Preserves Unrelated Bindings", () => {
     return fc.assert(
       fc.asyncProperty(
         toolIdArb,
-        fc.array(integrationBindingArb, { minLength: 1, maxLength: 4 }),
-        fc.array(dataStoreBindingArb, { minLength: 1, maxLength: 4 }),
-        fc.array(dataStoreBindingArb, { minLength: 1, maxLength: 4 }),
-        async (
-          toolId,
-          originalIntBindings,
-          originalDsBindings,
-          updatedDsBindings,
-        ) => {
-          mockDynamoSend.mockReset();
-
-          let storedItem: Record<string, unknown> | null = null;
-
-          mockDynamoSend.mockImplementation((cmd: FakeCommand) => {
-            if (cmd._type === "Put") {
-              storedItem = { ...cmd.input.Item };
-              return Promise.resolve({});
-            }
-            if (cmd._type === "Get") {
-              return Promise.resolve({
-                Item: storedItem
-                  ? JSON.parse(JSON.stringify(storedItem))
-                  : undefined,
-              });
-            }
-            return Promise.resolve({});
-          });
-
-          const configObj = {
-            name: `tool_${toolId}`,
-            filename: `${toolId}.py`,
-            version: "1",
-            description: "test",
-          };
-
-          // Step 1: Create with both binding types
+        integrationBindingArb,
+        async (toolId, originalIntBinding) => {
+          withStore();
           await handler(
             makeEvent("createToolConfig", {
               input: {
                 toolId,
-                config: JSON.stringify(configObj),
-                integrationBindings: originalIntBindings,
-                dataStoreBindings: originalDsBindings,
+                config: JSON.stringify(configFor(toolId)),
+                integrationBindings: [originalIntBinding],
               },
             }),
           );
 
-          // Step 2: Update only dataStoreBindings (omit integrationBindings from input)
+          // Update only dataStoreBindings (omit integrationBindings from input)
           await handler(
             makeEvent("updateToolConfig", {
-              input: {
-                toolId,
-                dataStoreBindings: updatedDsBindings,
-              },
+              input: { toolId, dataStoreBindings: [] },
             }),
           );
 
-          // Step 3: Read back and verify
           const result = (await handler(
             makeEvent("getToolConfig", { toolId }),
           )) as ToolConfigResult;
 
-          // dataStoreBindings should reflect the update
-          const expectedUpdatedDs = updatedDsBindings.map((b) => ({
-            ...b,
-            direction: b.direction
-              ? b.direction.toUpperCase()
-              : "BIDIRECTIONAL",
-          }));
-          expect(result.dataStoreBindings).toEqual(expectedUpdatedDs);
-
-          // integrationBindings should be preserved unchanged
-          const expectedOriginalInt = originalIntBindings.map((b) => ({
-            ...b,
-            direction: b.direction
-              ? b.direction.toUpperCase()
-              : "BIDIRECTIONAL",
-          }));
-          expect(result.integrationBindings).toEqual(expectedOriginalInt);
+          expect(result.dataStoreBindings ?? null).toBeNull();
+          expect(result.integrationBindings).toEqual([
+            withDirection(originalIntBinding),
+          ]);
         },
       ),
       { numRuns: 100 },
@@ -472,14 +402,16 @@ describe("Property 3: Direction Field Round-Trip", () => {
       fc.asyncProperty(
         toolIdArb,
         fc.array(integrationBindingWithDirectionArb, {
-          minLength: 1,
-          maxLength: 4,
+          minLength: 0,
+          maxLength: 1,
         }),
         fc.array(dataStoreBindingWithDirectionArb, {
-          minLength: 1,
-          maxLength: 4,
+          minLength: 0,
+          maxLength: 1,
         }),
         async (toolId, integrationBindings, dataStoreBindings) => {
+          // CIT-702: exactly one external binding per tool.
+          fc.pre(integrationBindings.length + dataStoreBindings.length === 1);
           mockDynamoSend.mockReset();
 
           let storedItem: Record<string, unknown> | null = null;
@@ -524,35 +456,35 @@ describe("Property 3: Direction Field Round-Trip", () => {
           )) as ToolConfigResult;
 
           // Assert integration bindings direction round-trip
-          expect(result.integrationBindings).toBeDefined();
-          expect(result.integrationBindings).toHaveLength(
+          const returned_integrationBindings = result.integrationBindings ?? [];
+          expect(returned_integrationBindings).toHaveLength(
             integrationBindings.length,
           );
           for (let i = 0; i < integrationBindings.length; i++) {
-            expect(result.integrationBindings[i].direction).toBe(
+            expect(returned_integrationBindings[i].direction).toBe(
               integrationBindings[i].direction,
             );
-            expect(result.integrationBindings[i].integrationId).toBe(
+            expect(returned_integrationBindings[i].integrationId).toBe(
               integrationBindings[i].integrationId,
             );
-            expect(result.integrationBindings[i].integrationType).toBe(
+            expect(returned_integrationBindings[i].integrationType).toBe(
               integrationBindings[i].integrationType,
             );
           }
 
           // Assert data store bindings direction round-trip
-          expect(result.dataStoreBindings).toBeDefined();
-          expect(result.dataStoreBindings).toHaveLength(
+          const returned_dataStoreBindings = result.dataStoreBindings ?? [];
+          expect(returned_dataStoreBindings).toHaveLength(
             dataStoreBindings.length,
           );
           for (let i = 0; i < dataStoreBindings.length; i++) {
-            expect(result.dataStoreBindings[i].direction).toBe(
+            expect(returned_dataStoreBindings[i].direction).toBe(
               dataStoreBindings[i].direction,
             );
-            expect(result.dataStoreBindings[i].dataStoreId).toBe(
+            expect(returned_dataStoreBindings[i].dataStoreId).toBe(
               dataStoreBindings[i].dataStoreId,
             );
-            expect(result.dataStoreBindings[i].dataStoreType).toBe(
+            expect(returned_dataStoreBindings[i].dataStoreType).toBe(
               dataStoreBindings[i].dataStoreType,
             );
           }

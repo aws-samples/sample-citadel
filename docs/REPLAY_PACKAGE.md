@@ -29,13 +29,30 @@ layers:
    (`CrossOrgRowError` if any sourced row disagrees with the resolved org).
 3. The sanitisation gate itself (see below) — a fail-closed backstop.
 
+Inside the org, `sections.agentConfig` follows the by-id read rule of agent
+records (`canReadRecordById`, CIT-738), judged against the caller's JWT claims
+(`sub`, `custom:organization`, `cognito:groups`): another member's `DRAFT`
+config, and a `PENDING_APPROVAL` config for a caller who is not an architect,
+is `null`. The creator and admins get their own `DRAFT`; `APPROVED`,
+`REJECTED` and `DEPRECATED` configs stay readable by the org. The internal eval
+pipeline builds packages without a caller (no `viewer` argument) and is not
+filtered this way; it never returns the package to a user.
+
 ## The fail-closed secret gate
 
 Every string in the assembled bundle — at every nesting depth, including
 JSON-encoded-string fields — is redacted for PII (`redact-pii.ts`) and
 secrets (`secret-patterns.ts`, the single shared pattern module covering
 private keys, JWTs, GitHub/Slack/Stripe/Google tokens, DB connection URIs,
-and generic key/secret/password/token assignments). After redaction, the
+and generic key/secret/password/token assignments). A string field that holds a
+JSON object or array is unwrapped, redacted and encoded again, also when it is
+encoded more than once (up to 8 layers, shared helper
+`backend/src/utils/redact-json-string.ts`). If the unwrapped content still
+contains a secret pattern that needs its key (`{"password":"..."}`), or the
+field is wrapped deeper than 8 layers, the whole field becomes
+`[REDACTED:json-string]`; a value nested deeper than 64 levels in the bundle
+becomes that marker too. Object keys are not touched and
+the set of secret patterns is unchanged. After redaction, the
 **entire serialized bundle is re-scanned** by `assertBundleSecretFree`
 (`replay-sanitize.ts`). Any hit throws `ReplaySecretLeakError` — the handler
 never writes to S3 and never returns a URL on that path. Publication is

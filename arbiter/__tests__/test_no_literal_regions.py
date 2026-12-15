@@ -21,10 +21,17 @@ _REGION_ID = re.compile(
 )
 
 # (repo-relative path, literal) pairs. Prefix tables only.
-_ALLOWLIST = {
-    ("arbiter/common/region.py", "ap-southeast-2"),
-    ("service/agent_intake_single/region.py", "ap-southeast-2"),
-}
+_TABLE_FILES = ("arbiter/common/region.py", "service/agent_intake_single/region.py")
+# ap-southeast-2 is the one region with its own prefix ('au'); the four US
+# commercial regions are the only ones that map to 'us' (CIT-708).
+_TABLE_REGIONS = (
+    "ap-southeast-2",
+    "us-east-1",
+    "us-east-2",
+    "us-west-1",
+    "us-west-2",
+)
+_ALLOWLIST = {(path, region) for path in _TABLE_FILES for region in _TABLE_REGIONS}
 
 _SKIP_DIRS = {"__tests__", "tests", "__pycache__", "node_modules", ".venv", "venv"}
 

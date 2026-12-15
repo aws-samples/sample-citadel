@@ -26,6 +26,10 @@
 #                        authz mode parameter whose value could not be read
 #                        beforehand (default: refuse; --allow-deletions does
 #                        not override it)
+#   --allow-failed-stack-delete
+#                        Delete a stack left in ROLLBACK_COMPLETE or DELETE_FAILED
+#                        so it can be deployed again (default: refuse;
+#                        --allow-deletions does not override it)
 #   --admin-email <addr>  Admin email for initial user (overrides ADMIN_EMAIL env var)
 #   --help               Show this help message
 #
@@ -43,8 +47,10 @@
 #                                four are operator-supplied; SMOKE_TOOL_ID is
 #                                optional and defaults to smoke-echo-tool, the
 #                                id the seeder registers. Missing in dev/test:
-#                                the smoke is skipped with a warning. Missing
-#                                elsewhere: the run fails unless --no-verify.
+#                                the smoke is skipped with a warning and
+#                                Citadel/Deploy SmokeSkipped=1 is published.
+#                                Missing elsewhere: the run fails unless
+#                                --no-verify.
 #                                SMOKE_TIMEOUT_SECONDS caps the smoke
 #                                (default 600).
 
@@ -920,10 +926,12 @@ is_production_like_environment() {
 # --- Warn when a go-live mode parameter still reads shadow or permissive ---
 # N7. A production-like environment is seeded `shadow` for three parameters:
 # /citadel/governance/enforce/<env>, /citadel/authz/role-gate/<env> and
-# /citadel/authz/live-membership/<env>. Nothing else tells an operator that a
+# /citadel/authz/live-membership/<env>, and for a fourth, the release gate
+# /citadel/governance/release-gate/<env> (CIT-734), unless its name starts
+# with `prod` (seeded `strict`). Nothing else tells an operator that a
 # go-live left one of them in shadow, so this prints one warning per parameter
 # whose value is `shadow` or `permissive` and names the checklist
-# (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md, "The three mode parameters"). A
+# (docs/GOVERNANCE_ROLLOUT_RUNBOOK.md, "The four mode parameters"). A
 # deliberate shadow still warns: the warning is a reminder to record the
 # decision, not a verdict. Skips (no AWS call) outside production-like
 # environments. Read-only (ssm get-parameter): it NEVER writes a parameter and
@@ -935,13 +943,14 @@ warn_if_modes_still_shadow() {
   [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
   local checklist="docs/GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-mode-parameters"
 
-  log "Checking go-live mode parameters (governance enforce, role gate, live membership)..."
+  log "Checking go-live mode parameters (governance enforce, role gate, live membership, release gate)..."
 
   # name|label
   local specs=(
     "/citadel/governance/enforce/${ENVIRONMENT}|governance enforce"
     "/citadel/authz/role-gate/${ENVIRONMENT}|role gate"
     "/citadel/authz/live-membership/${ENVIRONMENT}|live membership"
+    "/citadel/governance/release-gate/${ENVIRONMENT}|release gate"
   )
   local spec param_name label value stderr_file stderr_output rc
   for spec in ${specs[@]+"${specs[@]}"}; do
@@ -1181,6 +1190,59 @@ stack_region() {
   esac
 }
 
+# --- Delete a stack that failed to create or delete (CIT-707) ---
+# A stack in ROLLBACK_COMPLETE or DELETE_FAILED cannot be updated, so a retry
+# needs it deleted first. Deleting a stack is destructive and sits outside
+# deletion_gate (which reads cdk diff), so it needs its own explicit flag:
+# --allow-failed-stack-delete. Resources the failed create left behind (fixed
+# names, retained resources) are printed first, so the operator sees what the
+# next create will collide with. A failed delete-stack call or a failed
+# stack-delete-complete wait is an error, not something to carry on past.
+# Args: stack name, region, profile flag ("" or "--profile <name>"), status.
+# Returns 0 when the stack is gone; 1 when refused or the delete failed.
+delete_failed_stack() {
+  local stack_name="$1"
+  local stack_region_arg="$2"
+  local profile_arg="$3"
+  local stack_state="$4"
+
+  local remaining
+  remaining=$(aws cloudformation list-stack-resources \
+    --stack-name "$stack_name" \
+    --region "$stack_region_arg" \
+    $profile_arg \
+    --query "StackResourceSummaries[?ResourceStatus!='DELETE_COMPLETE'].[LogicalResourceId,ResourceType,ResourceStatus,PhysicalResourceId]" \
+    --output text 2>/dev/null || echo "")
+  if [ -n "$remaining" ]; then
+    warn "$stack_name still holds these resources (logical id, type, status, physical id):"
+    echo "$remaining" | sed 's/^/    /' | tee -a "$DEPLOY_LOG"
+  fi
+
+  if [ "${ALLOW_FAILED_STACK_DELETE:-false}" != "true" ]; then
+    err "$stack_name is in $stack_state and must be deleted before it can be deployed again. Refusing to delete it without --allow-failed-stack-delete."
+    err "Check the resources above, then re-run with --allow-failed-stack-delete to delete the stack and deploy it fresh (docs/DEPLOYMENT.md, \"Failed stacks\")."
+    return 1
+  fi
+
+  warn "$stack_name is in $stack_state — deleting it (--allow-failed-stack-delete)..."
+  if ! aws cloudformation delete-stack \
+      --stack-name "$stack_name" \
+      --region "$stack_region_arg" \
+      $profile_arg; then
+    err "delete-stack failed for $stack_name — not deploying."
+    return 1
+  fi
+  if ! aws cloudformation wait stack-delete-complete \
+      --stack-name "$stack_name" \
+      --region "$stack_region_arg" \
+      $profile_arg; then
+    err "$stack_name did not finish deleting (stack-delete-complete failed); it may be in DELETE_FAILED. Fix the blocking resource and re-run."
+    return 1
+  fi
+  ok "$stack_name deleted"
+  return 0
+}
+
 # --- Deploy a single stack with retry ---
 deploy_stack() {
   local stack_name="$1"
@@ -1197,7 +1259,8 @@ deploy_stack() {
   local profile_flag=""
   [ -n "${AWS_PROFILE:-}" ] && profile_flag="--profile $AWS_PROFILE"
 
-  # Pre-check: if stack is in ROLLBACK_COMPLETE, delete it first
+  # Pre-check: a stack in ROLLBACK_COMPLETE or DELETE_FAILED cannot be updated.
+  # Delete it first, but only with --allow-failed-stack-delete (CIT-707).
   local stack_status
   stack_status=$(aws cloudformation describe-stacks \
     --stack-name "$stack_name" \
@@ -1207,15 +1270,7 @@ deploy_stack() {
     --output text 2>/dev/null || echo "NOT_FOUND")
 
   if [ "$stack_status" = "ROLLBACK_COMPLETE" ] || [ "$stack_status" = "DELETE_FAILED" ]; then
-      warn "$stack_name is in $stack_status — deleting before redeploy..."
-      aws cloudformation delete-stack \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag
-      aws cloudformation wait stack-delete-complete \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag 2>/dev/null || true
+      delete_failed_stack "$stack_name" "$stack_deploy_region" "$profile_flag" "$stack_status" || return 1
       ok "$stack_name deleted, proceeding with fresh deploy"
     elif [ "$stack_status" = "REVIEW_IN_PROGRESS" ]; then
       # REVIEW_IN_PROGRESS means a first change set was created but never
@@ -1308,15 +1363,8 @@ deploy_stack() {
       --output text 2>/dev/null || echo "NOT_FOUND")
 
     if [ "$stack_status" = "ROLLBACK_COMPLETE" ]; then
-      warn "$stack_name rolled back to ROLLBACK_COMPLETE — cleaning up..."
-      aws cloudformation delete-stack \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag
-      aws cloudformation wait stack-delete-complete \
-        --stack-name "$stack_name" \
-        --region "$stack_deploy_region" \
-        $profile_flag 2>/dev/null || true
+      warn "$stack_name rolled back to ROLLBACK_COMPLETE."
+      delete_failed_stack "$stack_name" "$stack_deploy_region" "$profile_flag" "$stack_status" || return 1
     fi
 
     if [ $attempt -lt $max_attempts ]; then
@@ -1635,7 +1683,7 @@ PY
   return 1
 }
 
-# --- Smoke result metric (CIT-647) ---
+# --- Smoke result metrics (CIT-647, CIT-729) ---
 # Publishes one datapoint of Citadel/Deploy SmokeFailed (Count, dimension
 # Environment): 1 for a failed smoke, 0 for a passed one. The telemetry
 # stack's citadel-deploy-smoke-failed-<env> alarm reads it, so a failed probe
@@ -1675,11 +1723,52 @@ publish_smoke_result() {
   return 0
 }
 
+# CIT-729: one datapoint of Citadel/Deploy SmokeSkipped (Count, dimension
+# Environment): 1 when the smoke was skipped for missing configuration (dev and
+# test), 0 when the smoke ran. No alarm reads it; it lets an operator tell "no
+# failure" from "no smoke", because a skipped smoke publishes no SmokeFailed.
+# Same rules as publish_smoke_result: best effort (a failed publish warns and
+# returns 0, so the smoke result and the exit code never change) and no publish
+# in dry-run mode. It is kept as its own function, not a shared helper, because
+# backend/test/telemetry-stack-deploy-smoke-alarm.test.ts pins the literal
+# `--metric-name SmokeFailed` in publish_smoke_result.
+publish_smoke_skipped() {
+  local value="$1" put_err first_line
+  if [ "${DRY_RUN:-false}" = true ]; then
+    return 0
+  fi
+  put_err=$(mktemp "${TMPDIR:-/tmp}/deploy-smoke-metric.XXXXXX" 2>/dev/null) || put_err=""
+  if [ -z "$put_err" ]; then
+    warn "Could not publish the SmokeSkipped metric (no temp file); Citadel/Deploy will not show whether this run skipped the smoke"
+    return 0
+  fi
+  if aws cloudwatch put-metric-data \
+      --namespace Citadel/Deploy \
+      --metric-name SmokeSkipped \
+      --dimensions "Environment=$ENVIRONMENT" \
+      --value "$value" \
+      --unit Count \
+      --region "$CDK_DEFAULT_REGION" \
+      --cli-connect-timeout 10 --cli-read-timeout 20 \
+      ${AWS_PROFILE:+--profile "$AWS_PROFILE"} \
+      >/dev/null 2> "$put_err"; then
+    log "Published smoke skipped metric (Citadel/Deploy SmokeSkipped=$value, Environment=$ENVIRONMENT)"
+  else
+    first_line=$(head -n 1 "$put_err" 2>/dev/null || true)
+    warn "Could not publish the SmokeSkipped metric (needs cloudwatch:PutMetricData on namespace Citadel/Deploy): ${first_line:-no error output}. The smoke result and exit code are unchanged."
+  fi
+  rm -f "$put_err"
+  return 0
+}
+
 # Runs the post-deploy smoke (execute_deployed_smoke) and publishes its
-# result: 0 when it passed, 1 when it returned non-zero (a failed check, a
-# timeout, missing stack outputs, or fixtures not configured outside dev/test:
-# in each the stacks are deployed but not verified). A smoke that did not run
-# (skipped in dev/test) publishes nothing. Returns the smoke's own status.
+# result. SmokeFailed: 0 when it passed, 1 when it returned non-zero (a failed
+# check, a timeout, missing stack outputs, or fixtures not configured outside
+# dev/test: in each the stacks are deployed but not verified); a smoke skipped
+# in dev/test publishes no SmokeFailed. SmokeSkipped (CIT-729): 1 when the
+# smoke was skipped, 0 when it passed or failed; fixtures not configured
+# outside dev/test publish none (the run is refused, not skipped). Returns the
+# smoke's own status.
 run_post_deploy_smoke() {
   local smoke_rc=0
   execute_deployed_smoke || smoke_rc=$?
@@ -1688,6 +1777,10 @@ run_post_deploy_smoke() {
   elif [ "$SMOKE_STATUS" = "passed" ]; then
     publish_smoke_result 0
   fi
+  case "$SMOKE_STATUS" in
+    skipped)       publish_smoke_skipped 1 ;;
+    passed|failed) publish_smoke_skipped 0 ;;
+  esac
   return $smoke_rc
 }
 
@@ -2148,6 +2241,7 @@ print_usage() {
   echo "  --no-verify          Skip post-deploy health checks and the post-deploy smoke"
   echo "  --expect-ref <ref>   Abort unless HEAD resolves to <ref> (branch name, full or short sha)"
   echo "  --allow-deletions    Proceed even if cdk diff shows resource DELETIONS (default: refuse)"
+  echo "  --allow-failed-stack-delete Delete a stack left in ROLLBACK_COMPLETE or DELETE_FAILED so it can be deployed again (default: refuse; --allow-deletions does not override it)"
   echo "  --allow-replacements Proceed even if cdk diff shows hard resource REPLACEMENTS (default: refuse; Lambda layer/version replacements are not gated)"
   echo "  --allow-unbounded-roles Deploy the gateway and arbiter stacks even if minted roles lack their permissions boundary (default: refuse)"
   echo "  --allow-unsnapshotted-mode-parameters Proceed even if the diff deletes a mode parameter whose value could not be read beforehand (default: refuse; --allow-deletions does not override it)"
@@ -2186,6 +2280,7 @@ NO_VERIFY=false
 ADMIN_EMAIL_ARG=""
 EXPECT_REF=""
 ALLOW_DELETIONS=false
+ALLOW_FAILED_STACK_DELETE=false
 ALLOW_REPLACEMENTS=false
 ALLOW_UNBOUNDED_ROLES=false
 ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=false
@@ -2206,6 +2301,7 @@ while [[ $# -gt 0 ]]; do
     --no-verify)      NO_VERIFY=true; shift ;;
     --expect-ref)     EXPECT_REF="$2"; shift 2 ;;
     --allow-deletions) ALLOW_DELETIONS=true; shift ;;
+    --allow-failed-stack-delete) ALLOW_FAILED_STACK_DELETE=true; shift ;;
     --allow-replacements) ALLOW_REPLACEMENTS=true; shift ;;
     --allow-unbounded-roles) ALLOW_UNBOUNDED_ROLES=true; shift ;;
     --allow-unsnapshotted-mode-parameters) ALLOW_UNSNAPSHOTTED_MODE_PARAMETERS=true; shift ;;

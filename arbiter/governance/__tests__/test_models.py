@@ -430,15 +430,12 @@ def test_composition_contract_defaults() -> None:
     assert contract.conflict_resolution is ConflictResolution.DEFAULT_DENY
     assert contract.scope.decision_type == "*"
     assert contract.scope.domain == "*"
-    assert contract.stop_rights == []
     assert contract.escalation_path is None
 
 
 def test_constitutional_layer_defaults() -> None:
-    layer = ConstitutionalLayer(layer_id="l-1", layer_type="global")
-    assert layer.applies_to == []
+    layer = ConstitutionalLayer(layer_id="l-1")
     assert layer.rules == []
-    assert layer.parent_layer_id is None
 
 
 def test_case_law_entry_defaults() -> None:

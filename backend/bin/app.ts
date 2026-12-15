@@ -170,6 +170,7 @@ const registryStack = new RegistryStack(
     projectsTable: backendStack.projectsTable,
     userOrgMembershipTable: backendStack.userOrgMembershipTable,
     executionsTable: backendStack.executionsTable,
+    agentMessageHandlerRoleArn: backendStack.agentMessageHandlerRoleArn,
   },
 );
 registryStack.addStackDependency(backendStack);
@@ -802,13 +803,15 @@ if (app.node.tryGetContext("nag") !== "false") {
   );
 
   // COG8 — Cognito threat protection needs FeaturePlan.PLUS, which adds a
-  // per-MAU cost. Not enabled; the decision and its review date are recorded
-  // in docs/DEPLOYMENT.md ("Edge hardening decisions"). Tracked: AAF-NAG-COG8-plus.
+  // per-MAU cost. Owner decision 2026-12-08: both pools stay on ESSENTIALS.
+  // The decision, the cost of Plus and how to switch are recorded in
+  // docs/DEPLOYMENT.md ("Edge hardening decisions", "Cognito Plus (not
+  // enabled)"). Tracked: AAF-NAG-COG8-plus.
   const cog8Suppression = [
     {
       id: "AwsSolutions-COG8",
       reason:
-        "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
+        "Owner decision 2026-12-08: both pools stay on the Essentials feature plan (FeaturePlan.ESSENTIALS) because threat protection needs FeaturePlan.PLUS (per-MAU cost). The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions, Cognito Plus (not enabled)). Review before self sign-up opens. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
     },
   ];
   NagSuppressions.addResourceSuppressionsByPath(
@@ -964,6 +967,66 @@ if (app.node.tryGetContext("nag") !== "false") {
           "IAM-enforced: the grant carries a Null sts:ExternalId=false condition, so an assume " +
           "without an ExternalId is denied; target role must trust Citadel under that ExternalId",
         appliesTo: [{ regex: "/^Resource::arn:aws:iam::\\*:role\\/\\*$/g" }],
+      },
+    ],
+  );
+
+  // IAM5 — CIT-689: the handler's AgentCore invoke grant. The runtime id comes
+  // from SSM or from an imported agent's record at run time, so the id segment
+  // stays a wildcard. The account is fixed to this account (a cross-account
+  // runtime is reached through the assumed invoke role above, not this grant).
+  // The region stays a wildcard because an imported same-account runtime can be
+  // in another region (InvokeAgentRuntime takes the region from the agent's
+  // record, agent-message-handler.ts sendMessageToAgentCore).
+  NagSuppressions.addResourceSuppressionsByPath(
+    backendStack,
+    `/${backendStack.stackName}/AgentMessageHandlerFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "bedrock-agentcore:InvokeAgentRuntime only, on runtime ARNs of this account. " +
+          "The runtime id is read from SSM or an imported agent record at run time, so it cannot be named at synth time. " +
+          "The region is a wildcard because an imported same-account runtime can sit in another region. " +
+          "Cross-account runtimes are invoked through the assumed invoke role, not through this statement. " +
+          "Tracked: CIT-689.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock-agentcore:\\*:.*:runtime\\/\\*$/g",
+          },
+        ],
+      },
+    ],
+  );
+
+  // IAM5 — CIT-689: the intake runtime's model invoke grant. Region is a
+  // wildcard because a cross-region inference profile routes to the model in
+  // other regions, so the foundation-model ARN of the profile's target is not
+  // in this stack's region. The model families (anthropic.claude-*, amazon.*)
+  // match the other model-invoking roles in arbiter-stack.ts; the profile
+  // wildcard is limited to this account's inference profiles.
+  NagSuppressions.addResourceSuppressionsByPath(
+    servicesStack,
+    `/${servicesStack.stackName}/AgentIntakeSingleRuntime/ExecutionRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "bedrock:InvokeModel and InvokeModelWithResponseStream on anthropic.claude-* and amazon.* foundation models and on this account's inference profiles. " +
+          "The model id is chosen by the operator in the model catalog, so the version suffix is a wildcard. " +
+          "The region is a wildcard because a cross-region inference profile routes to the model in other regions. " +
+          "Tracked: CIT-689.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock:\\*::foundation-model\\/.+\\*$/g",
+          },
+          {
+            regex:
+              "/^Resource::arn:aws:bedrock:\\*:.*:inference-profile\\/\\*$/g",
+          },
+        ],
       },
     ],
   );
@@ -1136,6 +1199,16 @@ if (app.node.tryGetContext("nag") !== "false") {
     [arbiterStack, "WorkerAgentWrapper", ["agent"]],
     [arbiterStack, "GovernanceUiResolverFn", ["agent", "ds", "int"]],
     [backendStack, "DataStoreResolverFunction", ["ds"]],
+    // CIT-782: the integration resolver mints and manages citadel-int-* roles
+    // and the gateway registration handler deletes them.
+    [backendStack, "IntegrationResolverFunction", ["int"]],
+    [backendStack, "GatewayRegistrationHandler", ["int"]],
+    // CIT-218: the import resolver mints and manages citadel-imp-* roles and
+    // assumes them for a test or probe; the agent configuration resolver
+    // deletes them with the record; the message handler assumes them.
+    [registryStack, "AgentImportResolverFunction", ["imp"]],
+    [backendStack, "AgentConfigResolverFunction", ["imp"]],
+    [backendStack, "AgentMessageHandlerFunction", ["imp"]],
     [gatewayStack, "AppPublishHandler", ["agent"]],
     [servicesStack, "HealthMonitorFunction", ["ds"]],
   ];
@@ -1159,6 +1232,28 @@ if (app.node.tryGetContext("nag") !== "false") {
       ],
     );
   }
+
+  // IAM5 — the integration resolver's one read on the platform brokers' function
+  // URLs (CIT-813). `lambda:GetFunctionUrlConfig` on citadel-cap-*-<env> names
+  // the broker functions of this account, region and environment; the
+  // wildcard is the broker name. Only that function holds it.
+  NagSuppressions.addResourceSuppressionsByPath(
+    backendStack,
+    `/${backendStack.stackName}/IntegrationResolverFunction/ServiceRole/DefaultPolicy/Resource`,
+    [
+      {
+        id: "AwsSolutions-IAM5",
+        reason:
+          "lambda:GetFunctionUrlConfig on the platform capability brokers (citadel-cap-*-<environment>) in this account and region. The wildcard is the broker name; the action is a read and the integration resolver holds no invoke action on them.",
+        appliesTo: [
+          {
+            regex:
+              "/^Resource::arn:aws:lambda:[a-z0-9-]+:([0-9]{12}|<AWS::AccountId>):function:citadel-cap-\\*-[a-z0-9]+$/g",
+          },
+        ],
+      },
+    ],
+  );
 
   // IAM5 — Registry ARN wildcards for AgentCore registry CRUD operations.
   //
@@ -1352,34 +1447,6 @@ if (app.node.tryGetContext("nag") !== "false") {
         id: "AwsSolutions-IAM5",
         reason: "read-only ECS/ELB discovery requires * resource",
         appliesTo: ["Resource::*"],
-      },
-    ],
-  );
-
-  // IAM5 — AgentImportResolverFunction pre-activation TEST-INVOKE
-  // (testImportedAgent). The admin/architect-gated dry-run invokes an
-  // operator-supplied import candidate; the target is arbitrary, so
-  // the invoke actions are scoped to THIS ACCOUNT (lambda function:*,
-  // bedrock agent-alias/*, execute-api) rather than bare Resource::*.
-  // The bedrock-agentcore runtime/* and /citadel/agents/* (GetSecretValue)
-  // wildcards are already covered by the stack-level IAM5 suppression.
-  // Additive to the discovery suppression registered just above.
-  NagSuppressions.addResourceSuppressionsByPath(
-    registryStack,
-    `/${registryStack.stackName}/AgentImportResolverFunction/ServiceRole/DefaultPolicy/Resource`,
-    [
-      {
-        id: "AwsSolutions-IAM5",
-        reason:
-          "admin/architect-gated pre-activation test-invoke against " +
-          "operator-supplied targets; account-scoped (lambda function:*, " +
-          "bedrock agent-alias/*, execute-api), never bare Resource::*. " +
-          "Tracked: AAF-NAG-IAM5-testinvoke.",
-        appliesTo: [
-          { regex: "/^Resource::arn:aws:lambda:\\*:.*:function:\\*$/g" },
-          { regex: "/^Resource::arn:aws:bedrock:\\*:.*:agent-alias\\/\\*$/g" },
-          { regex: "/^Resource::arn:aws:execute-api:\\*:.*:\\*$/g" },
-        ],
       },
     ],
   );

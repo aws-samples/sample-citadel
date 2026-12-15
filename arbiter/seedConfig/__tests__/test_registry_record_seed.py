@@ -271,7 +271,7 @@ class TestRegistryLinkageStamped:
         assert len(canonical) == 1
         assert canonical[0]["registryStatus"] == "APPROVED"
         assert canonical[0]["registryRecordId"] == "echo-rec-001"
-        assert canonical[0]["createdAt"] == "2026-09-29T12:00:00Z"
+        assert canonical[0]["createdAt"] == "2026-09-29T12:00:00.000Z"
         # Pointer also carries registryStatus
         pointer = [i for i in items if i.get("agentId") == "demo-echo-agent"]
         assert len(pointer) == 1
@@ -291,7 +291,7 @@ class TestRegistryLinkageStamped:
         assert len(canonical) == 1
         assert canonical[0]["registryStatus"] == "APPROVED"
         assert canonical[0]["registryRecordId"] == "fab-rec-001"
-        assert canonical[0]["createdAt"] == "2026-09-29T12:00:00Z"
+        assert canonical[0]["createdAt"] == "2026-09-29T12:00:00.000Z"
 
     def test_linkage_from_existing_approved_record(self):
         """When a record already exists as APPROVED, stamp that status."""
@@ -313,7 +313,7 @@ class TestRegistryLinkageStamped:
         assert len(canonical) == 1
         assert canonical[0]["registryStatus"] == "APPROVED"
         assert canonical[0]["registryRecordId"] == "approved-001"
-        assert canonical[0]["createdAt"] == "2026-01-01T00:00:00Z"
+        assert canonical[0]["createdAt"] == "2026-01-01T00:00:00.000Z"
 
     def test_registry_denied_leaves_linkage_absent(self):
         """When registry is unavailable, the three linkage fields are absent."""
@@ -707,7 +707,7 @@ class TestSmokeLinkage:
         assert len(smoke_canonical) == 1
         assert smoke_canonical[0]["registryStatus"] == "DRAFT"
         assert smoke_canonical[0]["registryRecordId"] == "smoke-rec-001"
-        assert smoke_canonical[0]["createdAt"] == "2026-09-30T01:00:00Z"
+        assert smoke_canonical[0]["createdAt"] == "2026-09-30T01:00:00.000Z"
         # Pointer row
         smoke_pointer = [i for i in items
                          if i.get("agentId") == "smoke-idempotency-agent"]

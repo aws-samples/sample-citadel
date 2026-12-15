@@ -8,8 +8,10 @@
  * on that satellite's shared per-stack async DLQ, keyed by satellite
  * logical ID in move-manifest.ts's ALLOWED_SATELLITE_ADDED_STATEMENTS).
  * Prevents a hand-authored satellite role from silently broadening
- * privilege (new Action, widened Resource) relative to what backend
- * granted, beyond what's explicitly allowlisted.
+ * privilege (new Action, widened Resource, a dropped or changed condition,
+ * a NotAction/NotResource in place of Action/Resource) relative to what
+ * backend granted, beyond what's explicitly allowlisted. Conditions are
+ * compared by operator, key and value (CIT-692).
  *
  * The manifest is name-mapped (baseline Lambda logical ID -> satellite
  * Lambda logical ID) because recreate-in-satellite drops functionName
@@ -30,23 +32,123 @@ export interface MovedLambdaMapping {
 }
 
 /**
- * A statement `a` is "covered by" statement `b` when a's actions are a
- * subset of b's actions and a's resources are a subset of b's resources.
+ * The set of actions (or resources) a statement names: either the listed
+ * items (`Action` / `Resource`) or everything except the listed items
+ * (`NotAction` / `NotResource`).
+ */
+interface Scope {
+  negated: boolean;
+  items: string[];
+}
+
+/**
+ * Read a statement's Action (or Resource) side. A statement that names both
+ * the plain and the negated form is not valid IAM, so it has no scope and is
+ * never covered. Committed baselines pre-date `notActions` / `notResources`;
+ * a missing field reads as empty.
+ */
+function scopeOf(
+  plain: string[] | undefined,
+  negated: string[] | undefined,
+): Scope | null {
+  const plainItems = plain ?? [];
+  const negatedItems = negated ?? [];
+  if (plainItems.length > 0 && negatedItems.length > 0) return null;
+  if (negatedItems.length > 0) return { negated: true, items: negatedItems };
+  return { negated: false, items: plainItems };
+}
+
+/**
+ * Whether every action (resource) in `inner` is also in `outer`. Literal
+ * comparison, no wildcard expansion, so an answer of `false` can mean
+ * "cannot show it", never the reverse. A listed set sits inside a negated
+ * set only when it is empty, because a literal comparison cannot show that
+ * a wildcard such as `iam:*` leaves the listed items out.
+ */
+function isWithin(inner: Scope, outer: Scope): boolean {
+  if (!inner.negated && inner.items.length === 0) return true;
+  if (!inner.negated && !outer.negated) {
+    return inner.items.every((i) => outer.items.includes(i));
+  }
+  if (inner.negated && outer.negated) {
+    // "everything except N_inner" sits inside "everything except N_outer"
+    // when N_outer is part of N_inner
+    return outer.items.every((i) => inner.items.includes(i));
+  }
+  return false;
+}
+
+/**
+ * The condition strings of a statement, or null when they cannot be known:
+ * a baseline statement captured before values were recorded that still
+ * lists condition keys. Such a statement is never covered and never covers,
+ * so the rail fails closed instead of reading it as unconditioned.
+ */
+function conditionsOf(s: NormalizedPolicyStatement): string[] | null {
+  if (s.conditions) return s.conditions;
+  return (s.conditionKeys ?? []).length === 0 ? [] : null;
+}
+
+/**
+ * A satellite statement `s` is "covered by" a candidate statement `c` when
+ * `s` grants no more than `c` (Allow) or takes away no less than `c`
+ * (Deny), on all of: effect, actions (Action/NotAction), resources
+ * (Resource/NotResource) and conditions (operator, key and values).
+ *
+ * Allow: s's actions and resources lie within c's, and s carries every
+ * condition c carries (extra conditions only narrow the grant).
+ * Deny: c's actions and resources lie within s's, and every condition s
+ * carries is also on c (an extra condition on a Deny makes it apply less).
+ *
  * This is deliberately conservative — it does not attempt semantic IAM
- * evaluation (wildcard expansion, condition operator semantics).
+ * evaluation (wildcard expansion, condition operator semantics, set
+ * operators such as ForAllValues), so equivalent statements written
+ * differently can fail and must then be allowlisted with a reason.
  */
 function isCoveredByAny(
   statement: NormalizedPolicyStatement,
   candidates: NormalizedPolicyStatement[],
 ): boolean {
+  const sActions = scopeOf(statement.actions, statement.notActions);
+  const sResources = scopeOf(statement.resources, statement.notResources);
+  const sConditions = conditionsOf(statement);
+  if (!sActions || !sResources || !sConditions) return false;
+  const isDeny = statement.effect === "Deny";
+
   return candidates.some((c) => {
     if (c.effect !== statement.effect) return false;
-    const actionsSubset = statement.actions.every((a) => c.actions.includes(a));
-    const resourcesSubset = statement.resources.every((r) =>
-      c.resources.includes(r),
+    const cActions = scopeOf(c.actions, c.notActions);
+    const cResources = scopeOf(c.resources, c.notResources);
+    const cConditions = conditionsOf(c);
+    if (!cActions || !cResources || !cConditions) return false;
+    if (isDeny) {
+      return (
+        isWithin(cActions, sActions) &&
+        isWithin(cResources, sResources) &&
+        sConditions.every((x) => cConditions.includes(x))
+      );
+    }
+    return (
+      isWithin(sActions, cActions) &&
+      isWithin(sResources, cResources) &&
+      cConditions.every((x) => sConditions.includes(x))
     );
-    return actionsSubset && resourcesSubset;
   });
+}
+
+function describeStatement(s: NormalizedPolicyStatement): string {
+  const parts = [`effect=${s.effect}`];
+  if ((s.actions ?? []).length > 0)
+    parts.push(`actions=[${s.actions.join(",")}]`);
+  if ((s.notActions ?? []).length > 0)
+    parts.push(`notActions=[${s.notActions.join(",")}]`);
+  if ((s.resources ?? []).length > 0)
+    parts.push(`resources=[${s.resources.join(",")}]`);
+  if ((s.notResources ?? []).length > 0)
+    parts.push(`notResources=[${s.notResources.join(",")}]`);
+  const conditions = s.conditions ?? s.conditionKeys ?? [];
+  parts.push(`conditions=[${conditions.join(",")}]`);
+  return parts.join(" ");
 }
 
 export function runIamEquivalence(
@@ -115,7 +217,7 @@ export function runIamEquivalence(
           message:
             `Satellite Lambda "${mapping.satelliteLogicalId}" in ${mapping.satelliteStackName} ` +
             `has a policy statement not covered by the baseline role for "${mapping.baselineLogicalId}": ` +
-            `actions=[${stmt.actions.join(",")}] resources=[${stmt.resources.join(",")}].`,
+            `${describeStatement(stmt)}.`,
         });
       }
     }

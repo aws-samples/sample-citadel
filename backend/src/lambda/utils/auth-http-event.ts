@@ -18,6 +18,7 @@
  */
 
 import type { APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
+import type { Viewer } from "../../utils/record-visibility-policy";
 
 type JwtClaims = Record<string, unknown>;
 
@@ -62,18 +63,41 @@ export function extractOrgFromHttpEvent(
 export function isAdminFromHttpEvent(
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
 ): boolean {
-  const claims = readClaims(event);
+  return readGroupsFromHttpEvent(event).includes("admin");
+}
 
-  const groups = claims["cognito:groups"];
+/** The caller's `cognito:groups`, in either claim shape (see above). */
+function readGroupsFromHttpEvent(
+  event: APIGatewayProxyEventV2WithJWTAuthorizer,
+): string[] {
+  const groups = readClaims(event)["cognito:groups"];
   if (Array.isArray(groups)) {
-    return groups.some((g) => typeof g === "string" && g === "admin");
+    return groups.filter((g): g is string => typeof g === "string");
   }
   if (typeof groups === "string") {
-    return groups
-      .split(",")
-      .map((s) => s.trim())
-      .includes("admin");
+    return groups.split(",").map((s) => s.trim());
   }
+  return [];
+}
 
-  return false;
+/**
+ * The caller as a record-visibility {@link Viewer} (CIT-819): admin and roles
+ * from `cognito:groups` only (never `custom:role`), the user id from `sub`
+ * (else `username`), the organisation from `custom:organization`. A missing
+ * identity is `null`, which never matches a record's creator.
+ */
+export function viewerFromHttpEvent(
+  event: APIGatewayProxyEventV2WithJWTAuthorizer,
+): Viewer {
+  const claims = readClaims(event);
+  const roles = Array.from(new Set(readGroupsFromHttpEvent(event)));
+  const id = [claims["sub"], claims["username"]].find(
+    (v): v is string => typeof v === "string" && v.length > 0,
+  );
+  return {
+    isAdmin: roles.includes("admin"),
+    roles,
+    orgId: extractOrgFromHttpEvent(event),
+    userId: id ?? null,
+  };
 }

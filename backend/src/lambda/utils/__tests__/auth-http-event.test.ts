@@ -8,6 +8,7 @@
 import {
   extractOrgFromHttpEvent,
   isAdminFromHttpEvent,
+  viewerFromHttpEvent,
 } from "../auth-http-event";
 import type { APIGatewayProxyEventV2WithJWTAuthorizer } from "aws-lambda";
 
@@ -117,5 +118,49 @@ describe("isAdminFromHttpEvent", () => {
   test("false when authorizer/jwt/claims is entirely missing", () => {
     const event = {} as unknown as APIGatewayProxyEventV2WithJWTAuthorizer;
     expect(isAdminFromHttpEvent(event)).toBe(false);
+  });
+});
+
+describe("viewerFromHttpEvent (CIT-819)", () => {
+  test("reads user, organisation and groups from the verified claims", () => {
+    const viewer = viewerFromHttpEvent(
+      makeEvent({
+        sub: "user-1",
+        "custom:organization": "org-1",
+        "cognito:groups": ["architect", "architect", "admin"],
+      }),
+    );
+    expect(viewer).toEqual({
+      isAdmin: true,
+      roles: ["architect", "admin"],
+      orgId: "org-1",
+      userId: "user-1",
+    });
+  });
+
+  test("accepts the comma-separated groups shape and falls back to username", () => {
+    const viewer = viewerFromHttpEvent(
+      makeEvent({ username: "u-name", "cognito:groups": "architect, qa" }),
+    );
+    expect(viewer.roles).toEqual(["architect", "qa"]);
+    expect(viewer.isAdmin).toBe(false);
+    expect(viewer.userId).toBe("u-name");
+  });
+
+  test("no identity claims gives a null user and org, and no roles", () => {
+    expect(viewerFromHttpEvent(makeEvent({}))).toEqual({
+      isAdmin: false,
+      roles: [],
+      orgId: null,
+      userId: null,
+    });
+  });
+
+  test("custom:role never grants a role", () => {
+    const viewer = viewerFromHttpEvent(
+      makeEvent({ sub: "u", "custom:role": "admin" }),
+    );
+    expect(viewer.isAdmin).toBe(false);
+    expect(viewer.roles).toEqual([]);
   });
 });

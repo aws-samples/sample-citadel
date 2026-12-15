@@ -74,8 +74,10 @@ import {
   AdminGetUserCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 import { v4 as uuidv4 } from "uuid";
-import Ajv from "ajv";
-import addFormats from "ajv-formats";
+import {
+  validateConfigSchemaDocument,
+  validateConfigValues,
+} from "../utils/app-config-validator";
 import { getUserId } from "../utils/appsync";
 import { assertWriteAllowed } from "../utils/write-gate";
 import {
@@ -93,12 +95,14 @@ import {
   requireCallerOrg,
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { publishAppStatusEvent as publishAppStatusSubscription } from "../utils/appsync-publish";
 import {
   RegistryService,
   TypeMismatchError,
   RegistryLifecycleError,
   RecordResolutionTimeoutError,
+  type RecordResolutionScope,
   type RegistryRecord,
   type RegistryRecordStatusValue,
   type AgentCustomMetadata,
@@ -146,10 +150,12 @@ import {
   type AppMetaRow,
 } from "../utils/apps-table-meta";
 import { resolveKind } from "../utils/citadel-kind";
+import { recordDeleteAudit } from "../utils/governance-ledger-writer";
 import {
-  recordDeleteAudit,
-  writeAuditRow,
-} from "../utils/governance-ledger-writer";
+  beginPendingAudit,
+  completePendingAudit,
+  type PendingAudit,
+} from "../utils/pending-audit";
 import {
   countRunningExecutions,
   deleteAppProjectionRow,
@@ -1082,7 +1088,7 @@ function projectAgentApp(record: RegistryRecord): ProjectedAgentApp {
   return {
     ...base,
     status: record.status ?? "DRAFT",
-    orgId: manifest.orgId ?? descriptor.orgId ?? "",
+    orgId: readAppOrgId(record) ?? "",
     createdBy: manifest.createdBy ?? descriptor.createdBy ?? "",
     version: toIntVersion(manifest.version ?? descriptor.version),
     // The app's workflow list is owned by the AppsTable #META row. The
@@ -1383,6 +1389,23 @@ function readAppOrgId(record: RegistryRecord): string | undefined {
 }
 
 /**
+ * The scope for resolving a bound agent's NAME (CIT-737): the app's
+ * organisation, compared the way the binding guard compares it. A name
+ * resolves only to a record of that organisation or of ALL_ORGS; a miss falls
+ * through to the legacy agents row. Throws when the app has no organisation
+ * (callers run it after, or instead of, the guard that fails closed on that).
+ */
+export function appResolutionScope(
+  appRecord: RegistryRecord,
+): RecordResolutionScope {
+  const orgId = readAppOrgId(appRecord);
+  if (!orgId) {
+    throw new Error("ValidationError: the app's organisation is unknown");
+  }
+  return { orgId, matchOrg: newOrgMatcher() };
+}
+
+/**
  * Binding guard shared by `addAppComponent` (agent) and `updateAgentBinding`
  * (CIT-486). Runs inside `commitManifestMutation`'s plan, so it sees the app
  * record read under the lock. The bound record must:
@@ -1423,7 +1446,12 @@ export async function assertAgentBindableToApp(
   const registry = getRegistryService();
   let agentRecord: RegistryRecord | null = null;
   try {
-    const targetRecordId = await registry.resolveRecordId("agent", agentId);
+    // Scoped to the app's organisation (CIT-737): another organisation's
+    // record with this name must not hide the legacy row below.
+    const targetRecordId = await registry.resolveRecordId("agent", agentId, {
+      orgId: appOrgId,
+      matchOrg,
+    });
     agentRecord = await registry.getResource("agent", targetRecordId);
   } catch (err) {
     if (err instanceof TypeMismatchError) {
@@ -2052,7 +2080,7 @@ async function assertSourceProjectInCallerOrg(
   event: unknown,
 ): Promise<void> {
   try {
-    await assertProjectAccess(sourceProjectId, userId, event);
+    await assertProjectAccess(sourceProjectId, userId, event, "write");
   } catch (err) {
     if (err instanceof ProjectAccessDeniedError) {
       throw new Error(
@@ -2263,7 +2291,13 @@ async function assertPublishStateOwnerOnly(
   event: unknown,
 ): Promise<void> {
   if (input.status === undefined) return;
-  if (await callerMeetsManifestRole(record, event, "owner")) return;
+  if (
+    await callerMeetsManifestRole(record, event, "owner", {
+      platformDecision: isPlatformDecisionOnly(input),
+    })
+  ) {
+    return;
+  }
 
   const ownerDenied = new Error(
     `Access denied: requires owner role for app ${input.appId} to change its publish state`,
@@ -2292,6 +2326,25 @@ async function assertPublishStateOwnerOnly(
   }
 }
 
+/**
+ * A status-only approve or reject is the platform's decision, not an edit by
+ * an editor of the organisation (the preflight of updateApp admits it for an
+ * admin only), so it is not confined to the admin's own organisation (CIT-657
+ * PR 6; approvals stay platform-wide, ADR 0003 group (b)). Any content field
+ * in the same request keeps the confinement.
+ */
+function isPlatformDecisionOnly(input: UpdateAppInput): boolean {
+  return (
+    input.status !== undefined &&
+    DECISION_STATUSES.has(input.status) &&
+    input.orgId === undefined &&
+    input.name === undefined &&
+    input.description === undefined &&
+    input.routingConfig === undefined &&
+    input.sourceProjectId === undefined
+  );
+}
+
 async function updateApp(
   input: UpdateAppInput,
   userId: string,
@@ -2307,7 +2360,9 @@ async function updateApp(
   // map, not the ACCESS# DDB rows). Content edits, status transitions, and
   // decisions below all flow through this single write path, so gating here
   // covers the entire function.
-  await assertManifestAccess(input.appId, existing, event, "editor");
+  await assertManifestAccess(input.appId, existing, event, "editor", {
+    platformDecision: isPlatformDecisionOnly(input),
+  });
 
   // Every check between the read and the write lives here so the write path
   // can re-run it against the record read under the app's write lock (see
@@ -2456,7 +2511,6 @@ async function updateApp(
 
     const isDecision = isStatusChange && DECISION_STATUSES.has(input.status!);
     return {
-      existingManifest,
       existingVersion,
       currentStatus,
       isStatusChange,
@@ -2467,7 +2521,6 @@ async function updateApp(
   };
   const pre = await preflight(existing);
   const {
-    existingManifest,
     isContentChange,
     isDecision,
     currentStatus: decisionBaseStatus,
@@ -2495,7 +2548,39 @@ async function updateApp(
       );
     }
 
+    // The ledger row needs the record's own organisation (CIT-770). Resolved
+    // the way the read path does (readAppOrgId: the manifest's, else the
+    // descriptor's top-level orgId that createAgentConfig writes), from the
+    // stored record and never from the request. Checked BEFORE the first
+    // write: a decision that could not be recorded is not applied.
+    const decisionOrgId = readAppOrgId(existing);
+    if (!decisionOrgId) {
+      throw new Error(
+        `Cannot ${input.status === "APPROVED" ? "approve" : "reject"} app ${input.appId}: it has no organisation, so the decision cannot be recorded.`,
+      );
+    }
+
     const callerUserId = getUserId(event.identity);
+
+    // Governance-ledger audit row (scope 'registry-approval', CIT-698). The
+    // registry transition below is not a DynamoDB write, so it cannot share a
+    // transaction with the ledger row: a PENDING row is written BEFORE it
+    // (decideRecord's beforeApply hook, after the transition has been
+    // validated) and a completed row after it (utils/pending-audit.ts).
+    // FAIL-CLOSED: when the pending row cannot be written (LedgerWriteError)
+    // the transition is not attempted. The tenant is the record's own org
+    // (decisionOrgId, never client input); a decision on a record without one
+    // was refused above.
+    const decisionAudit = {
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.appId,
+      orgId: decisionOrgId,
+      decidedBy: callerUserId,
+      workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
+    } as const;
+    let pendingAudit: PendingAudit | undefined;
 
     const result = await decideRecord(getRegistryService(), {
       recordType: "agent",
@@ -2504,6 +2589,14 @@ async function updateApp(
       reason: input.statusReason,
       decidedBy: callerUserId,
       expectedStatus: decisionBaseStatus,
+      beforeApply: async () => {
+        pendingAudit = await beginPendingAudit({
+          ...decisionAudit,
+          reason:
+            `App ${input.appId} ${input.status} by ${callerUserId}` +
+            (input.statusReason ? `: ${input.statusReason}` : ""),
+        });
+      },
     });
 
     // Persist decision metadata into the manifest (customDescriptorContent)
@@ -2621,23 +2714,16 @@ async function updateApp(
       }
     }
 
-    // Governance-ledger audit row (scope 'registry-approval'). Written after
-    // the registry transition AND the decision metadata/approval cache above,
-    // so a ledger failure cannot leave the stores half-updated, and before
-    // the response. FAIL-CLOSED: a LedgerWriteError fails the mutation. The
-    // tenant is the app manifest's own org (never client input); a blank org
-    // is refused by the writer.
-    await writeAuditRow({
-      scope: "registry-approval",
-      decision: input.status === "APPROVED" ? "permit" : "deny",
-      requestingAgent: "registry-approval",
-      targetAgent: input.appId,
+    // The completed ledger row, after the registry transition AND the decision
+    // metadata/approval cache above. It never throws: the transition has been
+    // applied and the pending row written before it already names it, so a
+    // failed write is logged, counted (LedgerWriteError metric) and the
+    // decision stands.
+    await completePendingAudit(pendingAudit!, {
+      ...decisionAudit,
       reason:
         `App ${input.appId} ${input.status} by ${callerUserId}` +
         (result.statusReason ? `: ${result.statusReason}` : ""),
-      orgId: existingManifest.orgId ?? "",
-      decidedBy: callerUserId,
-      workflowId: `AUDIT#registry-approval#agent#${input.appId}`,
     });
 
     // Re-fetch so the returned projection carries the post-transition status.
@@ -3249,6 +3335,7 @@ export async function updateAgentBinding(
           const targetRecordId = await getRegistryService().resolveRecordId(
             "agent",
             input.agentId,
+            appResolutionScope(record),
           );
           targetAgent = await getRegistryService().getResource(
             "agent",
@@ -3698,19 +3785,9 @@ async function setAppConfigSchema(
       ) {
         throw new Error("Invalid JSON Schema: schema must be a JSON object");
       }
-      // ajv 8 compat for user-supplied schemas: strictSchema is relaxed because
-      // config schemas are authored by API callers and may carry benign unknown
-      // keywords (silently ignored by ajv 6, which this endpoint accepted and
-      // stored). addFormats restores the `format` validation built into ajv 6.
-      const ajv = new Ajv({ strictSchema: false });
-      addFormats(ajv);
-      const isValid = ajv.validateSchema(schema);
-      if (!isValid) {
-        const errors =
-          ajv.errors?.map((e) => e.message).join("; ") ||
-          "unknown validation error";
-        throw new Error(`Invalid JSON Schema: ${errors}`);
-      }
+      // Refuses regex keywords and oversized schemas, then runs the
+      // meta-schema check (backend/src/utils/app-config-validator.ts).
+      validateConfigSchemaDocument(schema);
 
       return {
         mutate: (m) => {
@@ -3749,24 +3826,10 @@ async function setAppConfigValues(
         typeof valuesInput === "string" ? JSON.parse(valuesInput) : valuesInput;
 
       if (manifest.configSchema) {
-        // ajv 8 compat: stored schemas were accepted under ajv 6, which ignored
-        // unknown keywords and validated `format` built-in. strictSchema: false +
-        // addFormats preserves that behavior so previously stored schemas keep
-        // compiling instead of throwing at this call site.
-        const ajv = new Ajv({ allErrors: true, strictSchema: false });
-        addFormats(ajv);
-        const validate = ajv.compile(manifest.configSchema);
-        const valid = validate(values);
-        if (!valid) {
-          const errors = (validate.errors || [])
-            .map((e) => {
-              const path =
-                e.instancePath ||
-                ((e.params as { missingProperty?: string }).missingProperty ??
-                  "");
-              return `${path ? path + ": " : ""}${e.message}`;
-            })
-            .join("; ");
+        // A stored schema that uses a refused keyword is refused here too,
+        // before it is compiled.
+        const errors = validateConfigValues(manifest.configSchema, values);
+        if (errors !== null) {
           throw new Error(`Config validation failed: ${errors}`);
         }
       }
@@ -3817,6 +3880,15 @@ async function setAppAuthConfig(
 }
 
 /**
+ * `platformDecision`: the request is a status-only approve or reject, which
+ * the platform admin decides for every organisation (ADR 0003 group (b)), so
+ * the admin's own-organisation confinement does not apply to it.
+ */
+interface ManifestAccessOptions {
+  platformDecision?: boolean;
+}
+
+/**
  * Shared manifest-access gate (finding 8b0e32a7 / CRE item 4, generalized
  * for finding 8f8fd119). Originally `assertManifestOwnerAccess` — hardcoded
  * to 'owner' for grantAppAccess/revokeAppAccess. Parameterised on
@@ -3849,7 +3921,9 @@ async function setAppAuthConfig(
  * Fails closed: any missing identity, missing app, or Cognito lookup
  * failure (via extractOrgFromEvent) results in a thrown "Access denied"
  * BEFORE any manifest read is used to authorize a write. Admin group
- * bypasses. Same-org membership alone is NOT sufficient — the caller must
+ * bypasses the role check; its write on another organisation's app is
+ * confined to the admin's own organisation (CIT-657 PR 6, staged by the
+ * role-gate mode), except a status-only approve or reject. Same-org membership alone is NOT sufficient — the caller must
  * hold `requiredRole` (or higher) in the manifest's `access` map, or (for
  * apps created before the owner-gate fix, whose manifests never had an
  * owner entry populated) be the app's recorded `createdBy` — see the
@@ -3860,8 +3934,9 @@ export async function assertManifestAccess(
   record: RegistryRecord,
   event: unknown,
   requiredRole: "viewer" | "editor" | "owner",
+  options?: ManifestAccessOptions,
 ): Promise<void> {
-  if (!(await callerMeetsManifestRole(record, event, requiredRole))) {
+  if (!(await callerMeetsManifestRole(record, event, requiredRole, options))) {
     throw new Error(
       `Access denied: requires ${requiredRole} role for app ${appId}`,
     );
@@ -3880,9 +3955,23 @@ async function callerMeetsManifestRole(
   record: RegistryRecord,
   event: unknown,
   requiredRole: "viewer" | "editor" | "owner",
+  options?: ManifestAccessOptions,
 ): Promise<boolean> {
   if (isAdminFromEvent(event)) {
-    // A viewer-role check guards a read; editor and owner guard a write.
+    // A viewer-role check guards a read; editor and owner guard a write. A
+    // platform admin's write on another organisation's app is confined to the
+    // admin's own organisation (CIT-657 PR 6), staged by the role-gate mode.
+    if (
+      requiredRole !== "viewer" &&
+      !options?.platformDecision &&
+      (await adminWriteRefused(
+        event,
+        "registry-agent-record-resolver#callerMeetsManifestRole",
+        () => readManifest(record).orgId,
+      ))
+    ) {
+      return false;
+    }
     auditCrossOrg(
       event,
       "registry-agent-record-resolver#callerMeetsManifestRole",

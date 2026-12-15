@@ -56,6 +56,7 @@
  */
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
+import { isSeedScope } from "../utils/seed-scope";
 import type { PreTokenGenerationTriggerEvent } from "aws-lambda";
 
 /**
@@ -96,7 +97,11 @@ export function deriveOrgClaim(
   row: Record<string, unknown> | null | undefined,
 ): string | undefined {
   const orgName = row?.orgName;
-  return typeof orgName === "string" && orgName.length > 0
+  // The all-organisations sentinel is the seeder's release scope (CIT-744):
+  // no user holds it as an organisation claim, whatever a membership row says.
+  return typeof orgName === "string" &&
+    orgName.length > 0 &&
+    !isSeedScope(orgName)
     ? orgName
     : undefined;
 }

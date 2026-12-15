@@ -248,3 +248,107 @@ describe('top-level description field propagation', () => {
     expect(result[0].description).toBeUndefined();
   });
 });
+describe('a null list element (CIT-802)', () => {
+  const good = (id: string) => ({
+    agentId: id,
+    config: JSON.stringify({ name: id }),
+    state: 'active',
+    categories: [],
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    clearQueryCache();
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('listAgentConfigs skips a null element and returns the other agents', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [good('a-1'), null, good('a-2')],
+    });
+
+    const result = await agentConfigService.listAgentConfigs();
+
+    expect(result.map((a) => a.agentId)).toEqual(['a-1', 'a-2']);
+  });
+
+  it('listAgentConfigs reports how many elements it skipped', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [good('a-1'), null, null],
+    });
+
+    const result = await agentConfigService.listAgentConfigs();
+
+    expect(result.skippedCount).toBe(2);
+  });
+
+  it('listAgentConfigs reports zero skipped when every element is present', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [good('a-1')],
+    });
+
+    const result = await agentConfigService.listAgentConfigs();
+
+    expect(result.skippedCount ?? 0).toBe(0);
+  });
+
+  it('listAgentConfigs returns an empty list when every element is null', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [null, null],
+    });
+
+    const result = await agentConfigService.listAgentConfigs();
+
+    expect(result).toEqual([]);
+    expect(result.skippedCount).toBe(2);
+  });
+
+  it('listAgentConfigs keeps the count in the cached list', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [good('a-1'), null],
+    });
+
+    await agentConfigService.listAgentConfigs();
+    const second = await agentConfigService.listAgentConfigs();
+
+    expect(serverService.query).toHaveBeenCalledTimes(1);
+    expect(second.skippedCount).toBe(1);
+  });
+
+  it('listAgentConfigs logs the skipped count', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      listAgentConfigs: [good('a-1'), null],
+    });
+
+    await agentConfigService.listAgentConfigs();
+
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('1'), expect.anything());
+  });
+
+  it('searchAgentConfigs skips a null element and reports the count', async () => {
+    (serverService.query as jest.Mock).mockResolvedValue({
+      searchAgentConfigs: [good('a-1'), null],
+    });
+
+    const result = await agentConfigService.searchAgentConfigs('a');
+
+    expect(result.map((a) => a.agentId)).toEqual(['a-1']);
+    expect(result.skippedCount).toBe(1);
+  });
+
+  it('the client-side search fallback skips a null element too', async () => {
+    (serverService.query as jest.Mock).mockImplementation((q: string) =>
+      q.includes('searchAgentConfigs')
+        ? Promise.reject(new Error('search unavailable'))
+        : Promise.resolve({ listAgentConfigs: [good('a-1'), null] }),
+    );
+
+    const result = await agentConfigService.searchAgentConfigs('a-1');
+
+    expect(result.map((a) => a.agentId)).toEqual(['a-1']);
+  });
+});

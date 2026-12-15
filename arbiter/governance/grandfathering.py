@@ -158,3 +158,42 @@ def decide_grandfathered(
     return GrandfatherDecision(
         grandfathered=is_grandfathered_pure(created_at, effective_at)
     )
+
+
+# ---------------------------------------------------------------------------
+# Release dispatch gate: an unreadable creation time grandfathers nobody (CIT-713)
+#
+# Also OUTSIDE the parity-guarded region. ``is_grandfathered_pure`` treats an
+# absent or malformed ``created_at`` as "predates the cutoff" so a data defect
+# never becomes a hard failure. The release gate used to feed it a ``created_at``
+# that was always absent, which made that bypass the only outcome. Under strict
+# the gate must not read "could not tell when this agent was created" as
+# "created before the cutoff", so it goes through this wrapper instead.
+# ---------------------------------------------------------------------------
+
+# ``grandfather_reason`` on a refusal caused by a ``created_at`` the gate could
+# not read from the agent's stored row.
+CREATED_AT_UNRESOLVED = "created_at_unresolved"
+
+
+def decide_release_grandfathered(
+    created_at: Any,
+    effective_at: str | None,
+    mode: str | None,
+) -> GrandfatherDecision:
+    """:func:`decide_grandfathered`, except that strict refuses an agent whose
+    ``created_at`` is not a non-empty string.
+
+    A missing cutoff keeps its own reason (``cutoff_missing``). Permissive and
+    shadow are unchanged: the gate only records a would-block there.
+    """
+    decision = decide_grandfathered(created_at, effective_at, mode)
+    if (
+        mode == "strict"
+        and decision.reason is None
+        and (not isinstance(created_at, str) or created_at == "")
+    ):
+        return GrandfatherDecision(
+            grandfathered=False, reason=CREATED_AT_UNRESOLVED
+        )
+    return decision

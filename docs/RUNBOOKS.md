@@ -17,12 +17,15 @@ Arbiter
 - [citadel-supervisor-watchdog-errors](#citadel-supervisor-watchdog-errors)
 - [citadel-ledger-export-lag](#citadel-ledger-export-lag)
 - [citadel-ledger-export-errors](#citadel-ledger-export-errors)
+- [citadel-cap-mail-bounce-rate](#citadel-cap-mail-bounce-rate)
 - [citadel-supervisor-errors](#citadel-supervisor-errors)
 - [citadel-fabricator-errors](#citadel-fabricator-errors)
 - [citadel-eval-judge-errors](#citadel-eval-judge-errors)
 - [citadel-fabricator-stale-pending-claim](#citadel-fabricator-stale-pending-claim)
 - [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved)
 - [citadel-worker-errors](#citadel-worker-errors)
+- [citadel-agent-runner-errors](#citadel-agent-runner-errors)
+- [citadel-agent-runner-throttles](#citadel-agent-runner-throttles)
 - [citadel-offfrontier-escalations](#citadel-offfrontier-escalations)
 
 Backend
@@ -53,9 +56,13 @@ Telemetry
 - [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)
 - [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled)
 - [citadel-cost-drift-high](#citadel-cost-drift-high)
+- [citadel-model-prices-stale](#citadel-model-prices-stale)
 - [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved)
 - [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved)
 - [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write)
+- [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block)
+- [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block)
+- [citadel-ledger-write-error](#citadel-ledger-write-error)
 - [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler)
 - [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper)
 - [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed)
@@ -67,6 +74,10 @@ Procedures
 - [Mode parameters after a deploy](#mode-parameters-after-deploy)
 - [S3 datastore bucket tag scan](#s3-datastore-bucket-tag-scan)
 - [Worker-state ttl backfill](#worker-state-ttl-backfill)
+- [Binding unbound agent code](#binding-unbound-agent-code)
+- [Platform check (deploy verification under the strict live-membership mode)](#platform-check)
+- [Set up the cap-mail sender](#cap-mail-sender-setup)
+- [Stack in ROLLBACK_COMPLETE or DELETE_FAILED](#failed-stack-delete)
 
 ## Shared Lambda error triage
 
@@ -89,6 +100,7 @@ filter @type = "REPORT"
 Record the first failing `@requestId`, the exception type, and whether a deploy happened in the preceding hour.
 
 <a id="citadel-step-runner-errors"></a>
+
 ## citadel-step-runner-errors
 
 Deployed only when the arbiter stack receives the workflows table, executions table and AppSync endpoint.
@@ -119,6 +131,7 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 **Escalation.** Record the failing `executionId`s, the first failing request id, and the deploy that preceded the failures in the incident channel. The platform on-call engineer owns triage; the arbiter service owner decides whether to roll back or hotfix.
 
 <a id="citadel-workflow-timeout-watchdog-errors"></a>
+
 ## citadel-workflow-timeout-watchdog-errors
 
 Deployed only when the arbiter stack receives the workflows table, executions table and AppSync endpoint.
@@ -146,6 +159,7 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 **Escalation.** Record how many executions were left stuck and for how long. The platform on-call engineer triages; the arbiter service owner approves manual state changes to executions.
 
 <a id="citadel-worker-dlq-depth"></a>
+
 ## citadel-worker-dlq-depth
 
 **Symptom.** The `citadel-worker-agent-dlq` queue holds at least one visible message. A worker agent invocation exhausted its retries and the event was parked.
@@ -167,6 +181,7 @@ Deployed only when the arbiter stack receives the workflows table, executions ta
 **Escalation.** Record the message count, the affected execution ids, and the redrive decision (redrive, discard, or hold) with the reason. The platform on-call engineer decides on redrive for SAFE consumers; NEEDS-RECONCILE rows require the arbiter service owner's approval.
 
 <a id="citadel-stalled-orchestrations"></a>
+
 ## citadel-stalled-orchestrations
 
 **Symptom.** `Citadel/Arbiter StalledOrchestrations` (dimension `Component=SupervisorWatchdog`) was 1 or more in a 5 minute period. The supervisor watchdog failed at least one orchestration that could no longer finish, and sent its caller a `task.response` with `status: failed`. Two causes produce the metric:
@@ -199,6 +214,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Escalation.** Record the orchestration ids, the error type, the node names and the org. The platform on-call engineer triages; the owning team of the failing agent or tool fixes it; the arbiter service owner decides on any manual resubmission for an affected tenant.
 
 <a id="citadel-supervisor-watchdog-errors"></a>
+
 ## citadel-supervisor-watchdog-errors
 
 **Symptom.** The supervisor watchdog Lambda, which runs every 5 minutes, errored at least once in a period. A sweep ran, or part of it did: the handler finishes every row it can and re-raises at the end when any row failed, so some stuck orchestrations may not have been failed yet. Every write is conditional, so the next sweep is safe.
@@ -225,6 +241,7 @@ The orchestration row in `citadel-agent-orchestration-<env>` now has `status = f
 **Escalation.** Record how many sweeps failed and how long stuck orchestrations went unreaped. The platform on-call engineer triages; the arbiter service owner approves manual edits to orchestration rows.
 
 <a id="citadel-ledger-export-lag"></a>
+
 ## citadel-ledger-export-lag
 
 **Symptom.** `Citadel/Arbiter LedgerExportLagSeconds` (dimension `Component=LedgerExport`) was above 36 hours for four 6 hour periods in a row (state `ALARM`), or the alarm went to `INSUFFICIENT_DATA` after it had been `OK` (the exporter stopped reporting). The scheduled ledger export copies every row inserted into `citadel-governance-ledger-<env>` to the `citadel-ledger-export-<env>-<account>-<region>` bucket. Every run emits the metric: the time since the end of the newest completed export, or, until the first export completes, the time since the exporter's first run (the first run stores that time once, as `firstRunAt` in the state parameter, with a create-only write, and emits 0; `firstRunAt` stays null on an environment whose first export completed before CIT-638, where the watermark dates the lag). A first full export that never completes therefore makes the lag grow until the alarm fires. Ledger rows expire from the table after the retention window (`LEDGER_RETENTION_DAYS`, 365 days by default and never less than 30), so an export that stays down for weeks puts audit rows at risk of being lost.
@@ -282,6 +299,8 @@ What it proves, in order, each as a named check in the JSON report on stdout:
 
 The report is `{environment, exportArn, kind, checks: [{name, status, detail}], passed}`. Exit code 0 means every check passed, 1 that a check failed, 2 bad arguments, 3 skipped. The command only reads, apart from invoking the export function: it never deletes, puts or modifies an object, parameter or table.
 
+**Nothing new to export.** When the state parameter held a pending export before the invocation, the invocation finished it (the watermark moved to that export's end time) and the new watermark is under 15 minutes old, the export function starts no further export: it waits that long between incremental exports. The `state` check then passes with a detail that begins `nothing new to export`, the run ends there with exit code 0, and no export was verified. Run the command again at least 15 minutes after that watermark to see an export land. The 15 minutes are `MIN_INCREMENTAL_WINDOW` in the export function (`arbiter/ledgerExport/index.py`); the script holds the same value as `MIN_INCREMENTAL_WINDOW_SECONDS`, and a test fails when the two differ. Any other missing export still fails the `state` check with `no pending export in the state parameter after the invocation`: nothing was pending before the invocation, the pending export did not complete (the watermark did not move), or the 15 minutes had passed and the function still started none.
+
 Permissions the operator needs: `lambda:InvokeFunction` on the export function (not with `--no-invoke`), `ssm:GetParameter` on the state parameter, `dynamodb:DescribeExport` and `dynamodb:DescribeTable`, `s3:ListBucket`, `s3:GetObject`, `s3:GetObjectRetention` and `s3:GetBucketObjectLockConfiguration` on the export bucket, `kms:Decrypt` on the export key, and `cloudformation:DescribeStacks`.
 
 Expected runtime: a few minutes for a small ledger, up to the timeout (25 minutes by default) for a large one, almost all of it spent waiting for DynamoDB. Run it once in a non-production environment before the first production deploy, once after that deploy, and with `--incremental` (at least 15 minutes after the first export completed) to see an incremental export land. If an export is already `IN_PROGRESS`, the run verifies that export instead of starting another.
@@ -289,6 +308,7 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Escalation.** Record the lag, the watermark, the failing export's status and the time it was first noticed. The platform on-call engineer triages; the governance lead decides whether any rows that expired un-archived need to be reconstructed from other sources.
 
 <a id="citadel-ledger-export-errors"></a>
+
 ## citadel-ledger-export-errors
 
 **Symptom.** The ledger export Lambda, which runs every 6 hours, errored at least once in a 5 minute period. A run could not start an export (the error is re-raised, the state is not changed) or could not read or describe the pending one. It is safe to retry: the client token of an export derives from its window, so the same window is the same export.
@@ -310,7 +330,30 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 
 **Escalation.** Record how many runs failed and the exception. The platform on-call engineer triages; the arbiter service owner approves any change to the archive bucket or its key.
 
+<a id="citadel-cap-mail-bounce-rate"></a>
+
+## citadel-cap-mail-bounce-rate
+
+**Symptom.** The SES bounce rate of the account (`AWS/SES`, `Reputation.BounceRate`, hourly maximum) reached 5 percent. Amazon SES puts an account under review at 5 percent and can pause its sending at 10 percent. The alarm exists only in an environment where `CAP_MAIL_FROM_ADDRESS` is set. The metric is the whole account's, so mail that other systems send from the same account counts too ([CAP_MAIL.md](CAP_MAIL.md)).
+
+**First checks.**
+
+1. Read the bounce and complaint notifications on the bounce topic ([Set up the cap-mail sender](#cap-mail-sender-setup), step 4) for the recipient addresses and the bounce type. If no topic is attached, attach it first; until then the bounces are not visible.
+2. Find the integration: a `capability-call` ledger row records each admitted call (`details.integrationId`, `details.capability` = `mail`), and the `citadel-cap-mail-{env}` function log shows the calls.
+3. Check the account's sending state: `aws sesv2 get-account` (`SendingEnabled`, `EnforcementStatus`).
+
+**Likely causes.**
+
+- An integration whose `allowedRecipientDomains` lists a domain with many dead mailboxes.
+- Agent code that sends to addresses it has guessed or generated.
+- Mail from another system in the same SES account.
+
+**Remediation.** Remove the domain from the integration's `allowedRecipientDomains` (the next call to it is refused). To stop all agent mail at once, clear `CAP_MAIL_FROM_ADDRESS` and deploy the arbiter stack through the normal release path ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)); every call then answers `not_configured`. Suppressed addresses are listed with `aws sesv2 list-suppressed-destinations`.
+
+**Escalation.** Record the rate, the integration, the domain and the time. The platform on-call engineer triages; the owner of the organisation decides whether the integration may keep a mail allowlist.
+
 <a id="citadel-supervisor-errors"></a>
+
 ## citadel-supervisor-errors
 
 **Symptom.** The Supervisor Lambda, which decomposes requests and routes them to workers, reported 3 or more errors in 5 minutes. New requests are not being dispatched.
@@ -338,6 +381,7 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Escalation.** Record the error class, the model id in use, and the governance mode at the time. The platform on-call engineer triages; the arbiter service owner decides on a model switch or rollback; the governance lead decides on any mode change.
 
 <a id="citadel-fabricator-errors"></a>
+
 ## citadel-fabricator-errors
 
 **Symptom.** The Fabricator Lambda, which generates agents and tools from specifications, reported 3 or more errors in 5 minutes. Fabrication requests are failing or being redelivered.
@@ -365,6 +409,7 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Escalation.** Record the fabrication ids affected and whether any partially registered agents exist. The platform on-call engineer triages; the arbiter service owner approves cleanup of partial registry records.
 
 <a id="citadel-eval-judge-errors"></a>
+
 ## citadel-eval-judge-errors
 
 **Symptom.** The eval_judge Lambda, which scores agent outputs for the eval pipeline, reported 3 or more errors in 5 minutes. Eval scores stop arriving and drift detection loses its input.
@@ -390,6 +435,7 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Escalation.** Record the time window with no scores so the eval owner can discount it. The platform on-call engineer triages; the eval or governance lead decides whether the gap needs backfilling.
 
 <a id="citadel-fabricator-stale-pending-claim"></a>
+
 ## citadel-fabricator-stale-pending-claim
 
 **Symptom.** The custom metric `CitadelArbiter FabricatorStalePendingClaim` (dimension `Consumer=fabricator`) was greater than 0. The Fabricator received a redelivered message while a prior attempt for the same fabrication was still in `PENDING`. The message was acknowledged, not sent to the DLQ, so nothing will retry it automatically. This is a poisoned or wedged fabrication.
@@ -411,6 +457,7 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 **Escalation.** Record each stuck fabrication id, the chosen disposition, and who requested the fabrication. The platform on-call engineer performs the scan; the arbiter service owner decides the disposition for each stuck row.
 
 <a id="citadel-governance-mode-unresolved"></a>
+
 ## citadel-governance-mode-unresolved
 
 **Symptom.** The sum of `Citadel/Workflows GovernanceModeUnresolved` across the reasons `environment_unset`, `ssm_error`, `invalid_value`, `org_read_error` and `cutoff_missing` was greater than 0. A governance gate could not read its enforcement mode from SSM and fell back to the last known good value or to `strict`, or (`org_read_error`) it could not read an organisation's enforcement override and used the last known good override or the deployment mode, or (`cutoff_missing`) the effective mode is `shadow` or `strict` but `effective_at` is absent, `__EMPTY__` or not a timestamp. Agents may be blocked unexpectedly, or an organisation may be enforced at the deployment mode instead of its own stricter mode.
@@ -434,9 +481,9 @@ Expected runtime: a few minutes for a small ledger, up to the timeout (25 minute
 <a id="governance-cutoff-missing"></a>
 **`cutoff_missing`.** The mode is `shadow` or `strict` (both the Python gates and the TypeScript project gates use the effective, merged deployment and organisation mode, `backend/src/utils/is-grandfathered.ts` `isGrandfatheredDecision`) and `/citadel/governance/effective_at/<env>` holds no usable cutoff: the parameter is absent, holds the seeded `__EMPTY__`, an empty value, or something that is not an ISO-8601 timestamp, and no organisation cutoff fills the gap. Both runtimes then grandfather nothing and carry the decision reason `cutoff_missing`. Under `strict` the Python dispatch gates refuse (the release gate refuses an agent with no release pointer, the record-approval gate refuses a record with no approval status). Under `shadow` the Python gates (release gate, record-approval) record would-block only, and so do the TypeScript project phase gates C3, C7 and C10 (`backend/src/lambda/project-resolver.ts`, `runPhaseGate`): a project that lacks the required artefact is allowed and counted in `ProjectPhaseGateWouldBlock` (dimensions `Gate`, `Mode`). Under `strict` the TypeScript gates reject every such project with a `ValidationError`, so stamp `effective_at` BEFORE moving `enforce` to `strict`. `permissive` is unchanged and still treats a missing cutoff as "grandfather everyone", so it never emits this reason. A missing `ENVIRONMENT` counts as `environment_unset`, not as this reason. One datapoint is emitted per container about every 30 seconds while the state lasts.
 
-- *Cause.* The mode was flipped outside `setGovernanceMode`, for example `aws ssm put-parameter --overwrite` on `enforce`, which does not stamp `effective_at`. The `GovernanceEffectiveAtTrigger` custom resource only stamps it on a deploy that changes the seed.
-- *Effect.* Nothing is grandfathered until `effective_at` is stamped. Projects and agents that predate the gates are held to them.
-- *Fix.* Stamp the cutoff, then let the readers refresh. Either run `setGovernanceMode` for a mode change (it stamps a cutoff that is still `__EMPTY__` when the target is `shadow` or `strict`), or write the timestamp yourself:
+- _Cause._ The mode was flipped outside `setGovernanceMode`, for example `aws ssm put-parameter --overwrite` on `enforce`, which does not stamp `effective_at`. The `GovernanceEffectiveAtTrigger` custom resource only stamps it on a deploy that changes the seed.
+- _Effect._ Nothing is grandfathered until `effective_at` is stamped. Projects and agents that predate the gates are held to them.
+- _Fix._ Stamp the cutoff, then let the readers refresh. Either run `setGovernanceMode` for a mode change (it stamps a cutoff that is still `__EMPTY__` when the target is `shadow` or `strict`), or write the timestamp yourself:
 
   ```bash
   aws ssm put-parameter --name /citadel/governance/effective_at/<env> --type String --overwrite \
@@ -452,19 +499,21 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 **Escalation.** Record the reason dimension, the parameter value found, and what mode gates were effectively enforcing during the window. The platform on-call engineer fixes the plumbing; the governance lead decides whether any blocked or waved-through decisions need review.
 
 <a id="citadel-governance-policy-invalid"></a>
+
 ## citadel-governance-policy-invalid
 
 **Symptom.** `Citadel/Workflows GovernancePolicyInvalid` (the series without dimensions) was greater than 0 in a 5 minute window. The governance loader found a policy row it cannot trust. In `strict` mode the row stops granting authority or every dispatch is refused; in `shadow` and `permissive` it is kept, counted and logged.
 
 **First checks.**
 
-1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`) or `table` for an unset table variable; `Reason` is the defect.
+1. In the CloudWatch metrics console open `Citadel/Workflows GovernancePolicyInvalid` with the `Kind` and `Reason` dimensions. `Kind` is the table (`unit`, `rule`, `case_law`, `contract`) or `table` for an unset table variable; `Reason` is the defect.
 2. In the log group of the Supervisor, the worker wrapper or the step runner, filter on `governance_policy_invalid`. Each WARNING carries `policy_kind`, `policy_id` and `policy_reason`, and its `action` is `fail_closed`, `skipped` or `kept`.
 3. Match the reason to the row:
    - `expiry_not_numeric` (`unit`): the authority unit's `expiryTimestamp` is not a finite epoch-seconds number (text, a date string, NaN or infinity). Strict drops the unit, so the agent loses that authority. Write the expiry as epoch seconds, or remove the attribute for a unit that must not expire.
    - `rules_missing`, `rules_unparsable`, `rules_not_list` (`rule`): the constitutional layer has no `rules` attribute, or one that is not a JSON list. Strict denies every dispatch the other steps would permit. Write `rules` as a list; an explicit empty list means the layer has no rules.
    - `unknown_operator`, `missing_field`, `non_numeric_operand` (`rule`): fix the rule, or remove it.
    - `empty_pattern`, `unknown_pattern_key` (`case_law`): see [GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md).
+   - `unknown_conflict_resolution`, `invariants_not_list`, `invariants_unparsable`, `stop_rights_not_list`, `stop_rights_unparsable` (`contract`): the composition contract row holds a value the loader cannot use. Strict keeps the contract and denies every request it governs, with a reason that starts `composition_contract_invalid:`. Write `conflictResolution` as `halt_and_escalate`, `default_deny` or `precedence_resolution`, and `invariants` and `stopRights` as lists. `invalid_party_a` and `invalid_party_b` (`contract`): `partyA` or `partyB` is not a non-empty string; the loader skips the row in every mode, so correct or delete it.
    - `table_unset` (`table`): one of `AUTHORITY_UNITS_TABLE`, `COMPOSITION_CONTRACTS_TABLE`, `CASE_LAW_TABLE` or `CONSTITUTIONAL_LAYERS_TABLE` is missing on a function that evaluates governance. Strict refuses every dispatch from that function with a reason that ends in `policy_table_unset:<variable>`. Restore the variable on the function in the arbiter stack and redeploy.
 4. After correcting the row, the next state load (within 5 minutes, or at once with a new container) stops counting it.
 
@@ -479,6 +528,7 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 **Escalation.** Record the `Kind`, `Reason`, the row id from the log, who last wrote it, and which dispatches were refused or kept. The governance lead decides whether any refused or kept decision needs review.
 
 <a id="citadel-worker-errors"></a>
+
 ## citadel-worker-errors
 
 **Symptom.** The worker agent wrapper Lambda reported 3 or more errors in 5 minutes. Workflow nodes executed by workers are failing.
@@ -505,7 +555,60 @@ An organisation's own override reaches a warm Python Lambda up to 5 minutes afte
 
 **Escalation.** Record the worker agent ids, the tool or integration involved, and the affected executions. The platform on-call engineer triages; the owning team of the failing integration or data store fixes it; the arbiter service owner approves redrive for NEEDS-RECONCILE consumers.
 
+<a id="citadel-agent-runner-errors"></a>
+
+## citadel-agent-runner-errors
+
+**Symptom.** The agent runner Lambda (`citadel-agent-runner-<env>`, the function that runs agent code for the worker) reported 3 or more errors in 5 minutes. Agent runs are failing inside the runner.
+
+**First checks.**
+
+1. Run the shared Lambda error query against the agent runner's log group.
+2. In the worker's log group, search for `AgentRunnerUnavailable`, `AgentRunnerError` and `AgentRunnerBadResponse` to see which executions and nodes were hit.
+3. Check whether [citadel-agent-runner-throttles](#citadel-agent-runner-throttles) fired in the same window.
+4. A workflow-node run that fails here is reported to the step runner as `node.failed`. The worker returns normally, so [citadel-worker-errors](#citadel-worker-errors) and the worker DLQ do not show it; check [citadel-workflow-node-failure](#citadel-workflow-node-failure).
+
+**Likely causes.**
+
+- Agent code raising or exceeding its 840 s limit.
+- A runner timeout (the function limit is 15 minutes) or a lost response.
+- A code regression in the runner host or the shared layer.
+
+**Remediation.**
+
+1. Fix the agent or roll back a regression ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)).
+2. Re-run the workflow from the app's Workflows tab.
+3. `AgentRunnerUnavailable` is not retried by default: the worker cannot tell a throttle (the runner never started) from a lost answer (the runner may have run), and a retry could run the agent twice, so mail or writes could happen twice. An author may list `AgentRunnerUnavailable` in a node's `retryableErrors` (at most 5 retries, backoff up to 900 s); do that only for an agent whose run is safe to repeat.
+
+**Escalation.** Record the agent ids, the execution ids and the error class. The platform on-call engineer triages; the agent's author decides whether it is safe to retry.
+
+<a id="citadel-agent-runner-throttles"></a>
+
+## citadel-agent-runner-throttles
+
+**Symptom.** The agent runner Lambda was throttled at least once in 5 minutes. A throttled invoke is a failed run: it is not retried, so the node fails with `AgentRunnerUnavailable` and is not run later.
+
+**First checks.**
+
+1. In the Lambda console, compare the runner's `ConcurrentExecutions` with its reserved concurrency of 10. If it sits at 10, the reservation is the limit.
+2. If `ConcurrentExecutions` is below 10, the account concurrency quota is exhausted by other functions; check the account-wide `ConcurrentExecutions` against the quota.
+3. Check the worker queue's `ApproximateAgeOfOldestMessage` and [citadel-workflow-queue-wait](#citadel-workflow-queue-wait). The queue's maximum concurrency is 8, so a worker should not meet a full runner unless runs are overrunning (a runner can keep running after its worker timed out).
+
+**Likely causes.**
+
+- A burst of runs together with runs that overran their worker's 15 minute timeout.
+- The account's unreserved pool is exhausted, or the quota is too low for the reservations.
+
+**Remediation.**
+
+1. Re-run the failed nodes after the load subsides.
+2. If load is sustained, raise the runner's reserved concurrency and the queue's maximum concurrency together (the queue's value stays two below the runner's). The reservation takes from the unreserved pool; AWS keeps 100 unreserved, so request a quota increase first if needed.
+3. Do not list `AgentRunnerUnavailable` in `retryableErrors` to hide throttling: a lost answer takes the same class, and the agent could run twice.
+
+**Escalation.** Record the peak `ConcurrentExecutions`, the account quota and the affected executions. The platform on-call engineer can raise concurrency; the arbiter service owner approves account-level quota requests.
+
 <a id="citadel-offfrontier-escalations"></a>
+
 ## citadel-offfrontier-escalations
 
 This alarm notifies the `citadel-governance-escalations` SNS topic, not the general alarm topic.
@@ -532,6 +635,7 @@ This alarm notifies the `citadel-governance-escalations` SNS topic, not the gene
 **Escalation.** Record the escalation ids, the human decision taken, and whether the task should stay off the AI frontier. The governance lead owns the decision; the platform on-call engineer only confirms the pipeline delivered the escalation.
 
 <a id="citadel-workflow-fanout-publish-failure"></a>
+
 ## citadel-workflow-fanout-publish-failure
 
 **Symptom.** `Citadel/Workflows FanoutPublishFailure` reached 1 or more in a period. The workflow progress fan-out failed to publish an update to AppSync, either a transport error or a GraphQL error. Users stop seeing live node progress even though the workflow may still be running.
@@ -558,6 +662,7 @@ This alarm notifies the `citadel-governance-escalations` SNS topic, not the gene
 **Escalation.** Record the error body and the executions whose progress was lost. The platform on-call engineer triages; the backend service owner decides on rollback.
 
 <a id="citadel-function-errors"></a>
+
 ## citadel-\<Function\>-errors
 
 Shared section for the backend per-function error alarms. Covered functions: `AgentMessageHandler`, `GatewayRegistration`, `IntegrationResolver`. Alarm names follow `citadel-<Function>-errors`. The `ProjectResolver` alarm lives in the projects stack and has [its own section](#citadel-projectresolver-errors) with the same procedure.
@@ -598,6 +703,7 @@ Shared section for the backend per-function error alarms. Covered functions: `Ag
 **Escalation.** Record the function name, error type histogram, and whether the impact is one tenant or all. The platform on-call engineer triages; the backend service owner decides on rollback.
 
 <a id="citadel-function-throttles"></a>
+
 ## citadel-\<Function\>-throttles
 
 Shared section for the backend per-function throttle alarms. Covered functions: `AgentMessageHandler`, `GatewayRegistration`, `IntegrationResolver`. Alarm names follow `citadel-<Function>-throttles`. `ProjectResolver` has [its own section](#citadel-projectresolver-throttles) with the same procedure.
@@ -625,6 +731,7 @@ Shared section for the backend per-function throttle alarms. Covered functions: 
 **Escalation.** Record the peak concurrency, the account limit, and the traffic source. The platform on-call engineer can raise reserved concurrency; the backend service owner approves account-level quota requests.
 
 <a id="citadel-table-read-throttles"></a>
+
 ## citadel-\<Table\>-read-throttles
 
 Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `Projects`, `Conversations`, `AgentConfig`, `Integrations`. Alarm names follow `citadel-<Table>-read-throttles`.
@@ -652,6 +759,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the table, the hot key if found, and the capacity change made. The platform on-call engineer can change capacity; the backend service owner decides on schema or access pattern changes.
 
 <a id="citadel-appsync-4xx"></a>
+
 ## citadel-appsync-4xx
 
 **Symptom.** AppSync returned 50 or more 4XX errors in each of 2 consecutive 5 minute periods. Clients are sending requests the API rejects: authentication failures, authorization denials, or validation errors.
@@ -686,6 +794,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the top error types, the fields, and the caller identity if identifiable. The platform on-call engineer triages; the backend service owner decides on rollback; the security architect reviews any cross-tenant access attempts.
 
 <a id="citadel-provisioner-role-sweeper"></a>
+
 ## citadel-provisioner-role-sweeper
 
 **Symptom.** The sum of `Citadel/Reconciler ProvisionerRoleSweepErrors` (dimension `Environment`) was 1 or more in a 1 hour period. The scheduled `ProvisionerRoleSweeperFunction` (hourly) removes orphaned transient provisioner roles `citadel-ds-prov-<dataStoreId>`: roles that `createDataStore` created to provision a resource and failed to delete (see [POLICY_MANAGER.md](POLICY_MANAGER.md#transient-provisioner-role)). The metric counts a role it could not delete and a run that could not list roles. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-telemetry-async-dlq` (see [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared)). The same run publishes `ProvisionerRolesSwept`, the number of roles it deleted; a value above 0 means a `finally` delete failed or a resolver invocation died since the last run, which is worth a look even when the alarm is OK.
@@ -709,9 +818,10 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the role names and the IAM error. The platform on-call engineer owns the IAM grant and the resolver failure. A `citadel-ds-prov-*` role whose trust policy names a principal other than the datastore resolver role goes to the security owner.
 
 <a id="citadel-deploy-smoke-failed"></a>
+
 ## citadel-deploy-smoke-failed
 
-**Symptom.** The maximum of `Citadel/Deploy SmokeFailed` (dimension `Environment`) was 1 in a 5 minute period. `deploy.sh` publishes that metric once after every post-deploy smoke that ran: 1 when the smoke step failed, 0 when it passed. The step fails when a check fails, the run exceeds `SMOKE_TIMEOUT_SECONDS`, a `citadel-backend-<env>` stack output is missing, or the smoke fixtures are not configured in an environment other than `dev` and `test`. In each case `deploy.sh` exited 1 and the stacks are deployed but not verified. Missing data does not breach: no deploy means no datapoint, and the alarm returns to OK once the period passes with no new failure. A smoke that did not run (`--no-verify`, a frontend-only or single-stack deploy, `dev` or `test` without fixtures) and `--dry-run` publish nothing. The publish is best effort: if the deploying principal lacks `cloudwatch:PutMetricData` for the `Citadel/Deploy` namespace, `deploy.sh` prints a warning, the alarm sees nothing, and the exit code and the manifest are the only signals ([DEPLOYMENT.md, smoke result metric](DEPLOYMENT.md#smoke-result-metric)).
+**Symptom.** The maximum of `Citadel/Deploy SmokeFailed` (dimension `Environment`) was 1 in a 5 minute period. `deploy.sh` publishes that metric once after every post-deploy smoke that ran: 1 when the smoke step failed, 0 when it passed. The step fails when a check fails, the run exceeds `SMOKE_TIMEOUT_SECONDS`, a `citadel-backend-<env>` stack output is missing, or the smoke fixtures are not configured in an environment other than `dev` and `test`. In each case `deploy.sh` exited 1 and the stacks are deployed but not verified. Missing data does not breach: no deploy means no datapoint, and the alarm returns to OK once the period passes with no new failure. A smoke that did not run (`--no-verify`, a frontend-only or single-stack deploy) and `--dry-run` publish nothing. A `dev` or `test` deploy that skips the smoke because a fixture variable is unset publishes no `SmokeFailed` either, so this alarm stays silent for it; that deploy publishes `SmokeSkipped` 1 instead (see [A skipped smoke](#a-skipped-smoke-citadel-deploy-smokeskipped) below). The publish is best effort: if the deploying principal lacks `cloudwatch:PutMetricData` for the `Citadel/Deploy` namespace, `deploy.sh` prints a warning, the alarm sees nothing, and the exit code and the manifest are the only signals ([DEPLOYMENT.md, smoke result metric](DEPLOYMENT.md#smoke-result-metric)).
 
 **First checks.**
 
@@ -731,7 +841,16 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 
 **Escalation.** Record the failed check names, the commit and the environment. The platform on-call engineer owns the fix-forward or rollback decision. A failing authorizer probe (the negative subscription check) goes to the security owner before the environment is used again.
 
+<a id="a-skipped-smoke-citadel-deploy-smokeskipped"></a>
+
+### A skipped smoke (`Citadel/Deploy SmokeSkipped`)
+
+No alarm reads this metric. Use it to tell "the last deploy had no failure" from "the last deploy had no smoke". `deploy.sh` publishes one datapoint of `Citadel/Deploy` `SmokeSkipped` (Count, dimension `Environment`) per deploy whose smoke was skipped or ran: 1 when the smoke was skipped, 0 when it ran (passed or failed). Only `dev` and `test` skip. A skip means `SMOKE_USERNAME`, `SMOKE_PASSWORD`, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` was unset in the shell that ran `deploy.sh`; the warning names the missing variables, and `deployment-manifest.json` records `smoke` as `skipped`. Nothing was probed, so `citadel-deploy-smoke-failed-<env>` has no datapoint and stays OK. `SMOKE_TOOL_ID` is optional (default `smoke-echo-tool`) and never causes a skip. Outside `dev` and `test` a missing variable fails the run instead (`not_configured`, `SmokeFailed` 1, no `SmokeSkipped` datapoint).
+
+To turn a skip into a smoke, export the four variables before the next deploy (`backend/scripts/smoke/README.md` lists the variables and the fixtures they name). To see the history, graph `Citadel/Deploy` `SmokeSkipped` for the environment (maximum, 5 minute period): a datapoint of 1 is a deploy with no smoke. `--no-verify`, a frontend-only or single-stack deploy and `--dry-run` publish nothing, as for `SmokeFailed`. The publish is best effort and needs the same `cloudwatch:PutMetricData` permission for the `Citadel/Deploy` namespace.
+
 <a id="citadel-governance-notifier-outcome-write-failure"></a>
+
 ## citadel-governance-notifier-outcome-write-failure
 
 **Symptom.** `Citadel/Governance NotifierOutcomeWriteFailure` reached 1 or more. The governance notifier delivered a governance event (over WebSocket and, for CRITICAL tier, the SNS backstop) but failed to write its durable outcome-audit row. The event was delivered; the audit record is missing. This is an audit-completeness problem, not a missed notification.
@@ -757,6 +876,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the event ids with missing audit rows and whether they were backfilled. The platform on-call engineer fixes the write path; the governance lead decides whether the audit gap needs to be disclosed in the program review.
 
 <a id="citadel-auto-rollback-finding-write-failure"></a>
+
 ## citadel-auto-rollback-finding-write-failure
 
 **Symptom.** `Citadel/Governance AutoRollbackFindingWriteFailure` reached 1 or more. The auto-rollback evaluator moved a release pointer back, and the move is recorded in the release history row, but writing the analyst-facing GovernanceFinding failed. The rollback happened; the finding that explains it to analysts is missing.
@@ -777,6 +897,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the release ids involved, the metric that triggered the rollback, and the backfilled finding id. The platform on-call engineer backfills; the release owner reviews the rollback itself.
 
 <a id="citadel-projectresolver-errors"></a>
+
 ## citadel-ProjectResolver-errors
 
 **Symptom.** The ProjectResolver Lambda reported 5 or more errors in 5 minutes. Project CRUD and listing GraphQL operations fail.
@@ -786,6 +907,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Likely causes, Remediation, Escalation.** Same as [citadel-\<Function\>-errors](#citadel-function-errors); the projects service owner decides on rollback of the projects stack.
 
 <a id="citadel-projectresolver-throttles"></a>
+
 ## citadel-ProjectResolver-throttles
 
 **Symptom.** Lambda throttled 3 or more ProjectResolver invocations in 5 minutes.
@@ -793,6 +915,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **First checks, Likely causes, Remediation, Escalation.** Same as [citadel-\<Function\>-throttles](#citadel-function-throttles); the projects service owner approves quota changes for the projects stack.
 
 <a id="citadel-eval-drift"></a>
+
 ## citadel-eval-drift
 
 **Symptom.** `Citadel/EvalDrift DriftDelta` (maximum per hour) stayed above 0.15 for 3 consecutive hours. Live agent output quality, as scored by the eval judge, has moved away from the baseline for at least one agent and dimension.
@@ -828,6 +951,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the agent id, dimension, delta, and the suspected cause. The eval owner confirms the drift is real; the release owner decides on rollback.
 
 <a id="citadel-workflow-node-failure"></a>
+
 ## citadel-workflow-node-failure
 
 **Symptom.** The Metrics Insights expression `SELECT SUM("NodeFailure") FROM SCHEMA("Citadel/Workflows", WorkflowId, AgentId)` returned 1 or more in at least one of 3 periods. A workflow node reached a terminal failure after exhausting its retries.
@@ -854,33 +978,35 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the `WorkflowId`, `AgentId`, `executionId` and the fault message. The platform on-call engineer triages; the app owner decides whether to re-run.
 
 <a id="citadel-workflow-queue-wait"></a>
+
 ## citadel-workflow-queue-wait
 
 **Symptom.** `SELECT MAX("NodeQueueWaitMs") FROM SCHEMA("Citadel/Workflows", WorkflowId, AgentId)` exceeded 30000 ms (30 seconds) for 3 consecutive 5 minute periods. Nodes are waiting too long between being scheduled and starting on a worker. Workflows are slow but not failing.
 
 **First checks.**
 
-1. In the Lambda console, check the worker agent wrapper's `Throttles` and `ConcurrentExecutions` against its reserved concurrency.
+1. In the Lambda console, check the agent runner's `Throttles` and `ConcurrentExecutions` against its reserved concurrency of 10, and the worker's `ConcurrentExecutions` against the queue's maximum concurrency of 8. The worker function itself has no reserved concurrency.
 2. Check the worker dispatch SQS queue's `ApproximateNumberOfMessagesVisible` and `ApproximateAgeOfOldestMessage`.
 3. Check worker `Duration`; long-running nodes hold concurrency and starve the queue.
 4. Group the Metrics Insights query by `WorkflowId` to see whether one workflow is monopolising workers.
 
 **Likely causes.**
 
-- Reserved concurrency on the worker wrapper is too low for current load.
+- The cap is reached: at most 8 runs go at once (the worker queue's maximum concurrency, below the agent runner's reserved concurrency of 10), and a ninth waits in the queue.
 - A burst of workflow runs (bulk publish or a scheduled fan-out).
 - Slow downstream tools stretching node duration.
 - Bedrock throttling making each node slower.
 
 **Remediation.**
 
-1. Raise reserved concurrency on the worker agent wrapper.
+1. Raise the agent runner's reserved concurrency and the worker queue's maximum concurrency together, keeping the queue's value two below the runner's (`backend/lib/arbiter-stack.ts`). The reservation takes its amount from the account's unreserved pool, and AWS keeps 100 unreserved, so the account's concurrency quota must be at least 100 more than the sum of all reservations; request an increase first if it is not.
 2. If one workflow is the hog, pause it from its app until load subsides.
 3. Address the slow downstream dependency.
 
 **Escalation.** Record the peak queue age, worker concurrency, and the workflows involved. The platform on-call engineer can raise concurrency; the arbiter service owner approves account-level quota requests.
 
 <a id="citadel-appsync-5xx"></a>
+
 ## citadel-appsync-5xx
 
 **Symptom.** AppSync returned 5 or more 5XX errors in a 5 minute period. Resolvers are failing server-side; users see generic errors across the UI.
@@ -914,6 +1040,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the failing fields and the resolver's first failing request id. The platform on-call engineer triages; the backend service owner decides on rollback.
 
 <a id="citadel-dlq-not-empty"></a>
+
 ## citadel-dlq-not-empty
 
 **Symptom.** The summed visible message count across the dedicated consumer DLQs reached 1 or more. Queues covered: `citadel-worker-agent-dlq`, `citadel-fabricator-dlq`, `citadel-governance-graph-snapshot-on-change-dlq`, `citadel-governance-finding-fanout-dlq`, `citadel-governance-notifier-dlq`, `citadel-registry-sync-dlq`, `citadel-eval-dispatch-dlq`. A consumer exhausted retries on at least one event.
@@ -931,6 +1058,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the queue, message count, event types, and the redrive decision. The platform on-call engineer redrives SAFE consumers; NEEDS-RECONCILE consumers need the owning service owner's approval, as listed in the matrix.
 
 <a id="citadel-dlq-not-empty-shared"></a>
+
 ## citadel-dlq-not-empty-shared
 
 **Symptom.** The summed visible message count across the per-stack shared async DLQs reached 1 or more. Queues covered: `citadel-arbiter-async-dlq`, `citadel-backend-async-dlq`, `citadel-telemetry-async-dlq`, `citadel-governance-async-dlq`, `citadel-registry-async-dlq`, `citadel-projects-async-dlq`, `citadel-services-async-dlq`. These queues are shared by several EventBridge consumers in a stack, so the queue name alone does not identify the failing handler.
@@ -948,6 +1076,7 @@ Shared section for the backend DynamoDB read-throttle alarms. Covered tables: `P
 **Escalation.** Record the queue, the `detail-type`s found, the owning consumer, and the redrive decision. The platform on-call engineer redrives SAFE consumers; the owning service owner approves NEEDS-RECONCILE redrives.
 
 <a id="citadel-cost-reconciler-stalled"></a>
+
 ## citadel-cost-reconciler-stalled
 
 This is the only alarm that treats missing data as breaching. Absence of the metric is the failure.
@@ -977,6 +1106,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Escalation.** Record the gap duration and the number of windows reconciled on catch-up. The platform on-call engineer fixes the schedule or function; the finance or cost owner decides whether reports for the gap need re-publication.
 
 <a id="citadel-cost-drift-high"></a>
+
 ## citadel-cost-drift-high
 
 **Symptom.** `Citadel/CostReconciler AbsEstimateDriftPct` (maximum per hour) exceeded 25 percent for 3 consecutive hours. The ledger's estimated Bedrock cost and the actual billed cost disagree by more than a quarter. Budget alerts and per-app cost figures are unreliable.
@@ -1002,7 +1132,38 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 
 **Escalation.** Record the drift percentage, the unmatched models, and the catalog fix applied. The platform on-call engineer fixes the catalog; the cost owner decides whether published cost figures need correction.
 
+<a id="citadel-model-prices-stale"></a>
+
+## citadel-model-prices-stale
+
+This alarm treats missing data as breaching. Absence of the metric is the failure.
+
+**Symptom.** `Citadel/CostReconciler ModelPricesRefreshed` (sum per day) was below 1 for 3 consecutive days. The daily model-catalog sync (`ModelCatalogSyncFunction`) publishes one datapoint, the number of catalog rows it priced from the AWS Price List API, after every run that read the API and wrote the catalog. A run whose price step failed publishes nothing and leaves every price as it was, so the catalog keeps its last prices and nothing is guessed. The prices drift from the AWS price list, and a new model stays on its flagged placeholder. A run that read the API but priced no model publishes 0 and counts as well. A new environment, and a deploy that first creates the alarm, start with no datapoint, so the alarm is in ALARM from its first evaluation until the first successful run (within 24 hours); that is expected and clears by itself.
+
+**First checks.**
+
+1. Open the log group of `ModelCatalogSyncFunction` and find the line `[model-catalog-sync] price step skipped (<reason>)` of the last runs. The run's summary line, `[model-catalog-sync] summary:`, carries `"pricing":{"status":"failed","reason":"<reason>"}` or `"pricing":{"status":"ok","priced":<n>,"stale":<n>}`.
+2. Read the reason: `client_error` (the call failed: look at the message, for example `AccessDeniedException` or a throttling error), `empty` (the API answered with no items for the region), `call_cap` (more than 30 calls were needed), `timeout` (a call took over 15 seconds or the step used its 90 seconds), `no_region` (the function has no `AWS_REGION`).
+3. If the status is `ok` with `"priced":0`, the API answered and no model matched: check the join (a Bedrock model name that no longer equals the API's `model` attribute) and the alias file.
+4. Check that the schedule rule `ModelCatalogSyncRule` is enabled and that the function was invoked at all (`filter @type = "START"`); a function that times out or fails before the price step also publishes nothing. Failed runs also land in `citadel-backend-async-dlq`.
+
+**Likely causes.**
+
+- The role lost `pricing:GetProducts` (a deploy changed the policy) or a service control policy denies the Price List API. The endpoint is `us-east-1`, so a policy that limits regions must allow `pricing:GetProducts` there.
+- The Price List API is slow or throttled, or egress to its endpoint is blocked.
+- The region has more price items than 30 calls of 100 can read (`call_cap`): the cap is `MAX_PRICE_LIST_CALLS` in `backend/src/lambda/utils/aws-price-list.ts`.
+- AWS changed item attributes (for example the feature or token-kind text), so no item passes the plain on-demand filter and every model is reported without a match.
+
+**Remediation.**
+
+1. Fix the cause the log names. A code change (the cap, the filter, an alias) goes through the release path.
+2. After the fix, run `syncModelCatalog` once (the admin mutation) or wait for the next scheduled run, and confirm a `ModelPricesRefreshed` datapoint of 1 or more and `"pricing":{"status":"ok"}` in the log.
+3. In the meantime nothing needs to be edited by hand: every row keeps its last price. A row that must be corrected now can be set by an operator (`pricingSource: operator`), which the sync never changes. Do not edit a price to silence the alarm.
+
+**Escalation.** Record the failure reason, the number of days without a refresh and the fix. The platform on-call engineer fixes the grant, the schedule or the code; the cost owner decides whether cost figures for the gap need a note. See [MODEL_SELECTION.md](MODEL_SELECTION.md#price-list-api).
+
 <a id="citadel-role-gate-mode-unresolved"></a>
+
 ## citadel-role-gate-mode-unresolved
 
 **Symptom.** The sum of `Citadel/Authz RoleGateModeUnresolved` across the reasons `ssm_error`, `invalid_value` and `not_configured` was 1 or more in a 5 minute period. A role gate could not read its mode parameter `/citadel/authz/role-gate/<ENVIRONMENT>` and failed closed to `strict`. Writes to projects, workflows, tool configs and executions from roles without the permission are refused with `UnauthorizedError` or `Access denied` until the parameter is readable again. Missing data does not breach, because a healthy gate emits nothing.
@@ -1025,6 +1186,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Escalation.** Record the reason, how long the gate read `strict`, and which writes were refused in the window (`role_gate_denied` log lines with `"mode":"strict"`). The platform on-call engineer restores the parameter; the owner of the affected projects decides whether refused writes need to be re-run.
 
 <a id="citadel-live-membership-mode-unresolved"></a>
+
 ## citadel-live-membership-mode-unresolved
 
 **Symptom.** The sum of `Citadel/Authz LiveMembershipModeUnresolved` across the reasons `ssm_error`, `invalid_value` and `not_configured` was 1 or more in a 5 minute period. A reader could not read the live-membership mode parameter `/citadel/authz/live-membership/<ENVIRONMENT>` and fell back to the last known good value, or to `shadow` when there is none. Unlike the role gate, the fallback is the weaker mode: the live-role check and the role gate's live role are logged and counted but not enforced, so a `strict` flip has silently stopped applying. Nothing is refused because of this alarm, which is why it pages. Missing data does not breach, because a healthy reader emits nothing.
@@ -1048,9 +1210,10 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Escalation.** Record the reason, how long the reader fell back, and the mode the parameter held before. The platform on-call engineer restores the parameter; the security owner decides whether writes accepted while a `strict` flip was not applying need review.
 
 <a id="citadel-platform-admin-cross-org-write"></a>
+
 ## citadel-platform-admin-cross-org-write
 
-**Symptom.** The sum of `Citadel/Authz PlatformAdminCrossOrgAccess` with dimension `Access` = `write` was 1 or more in a 5 minute period. A platform admin (Cognito group `admin`) changed, or started a change to, a row or project of an organisation other than its own. The platform admin tier may do this today (ADR 0003, group (c); `docs/RISK_REGISTER.md` RR-08), and the alarm is the audit signal that makes each use visible. Reads use the same metric with `Access` = `read` and do not alarm. Missing data does not breach: a platform where no admin writes across organisations emits nothing.
+**Symptom.** The sum of `Citadel/Authz PlatformAdminCrossOrgAccess` with dimension `Access` = `write` was 1 or more in a 5 minute period. A platform admin (Cognito group `admin`) changed, or started a change to, a row or project of an organisation other than its own. Since CIT-657 PRs 4 to 6 the role-gate mode `strict` refuses such a write before it happens and emits no `PlatformAdminCrossOrgAccess` metric for it, so under `strict` this alarm firing means a write path the confinement does not cover: open a finding with the `site`. Under `shadow` or `permissive` the write goes through, `PlatformAdminWriteWouldBlock` counts it too, and this alarm is the audit signal that makes each use visible (ADR 0003, group (c); `docs/RISK_REGISTER.md` RR-08). Reads use the same metric with `Access` = `read` and do not alarm. Missing data does not breach: a platform where no admin writes across organisations emits nothing.
 
 **First checks.**
 
@@ -1066,11 +1229,92 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 - A script or integration test running with the admin token against a real tenant.
 - A stolen or misused admin token. This is the case the alarm exists for.
 
-**Remediation.** There is nothing to roll back: the alarm records a use that the code allowed. If the use was not intended, treat the admin token as exposed: disable the user (`aws cognito-idp admin-disable-user`), revoke its sessions (`admin-user-global-sign-out`), and review what the site changed from the resolver logs and from CloudTrail for the AWS calls it made. The alarm returns to OK after the next 5 minute period with no datapoint.
+**Remediation.** There is nothing to roll back: the alarm records a use that the code allowed. Since CIT-657 PR 4 and PR 5 a platform admin write on another organisation's row (`assertRowOrg`) or Project (`assertProjectAccess`, `assertProjectOrgAccess`) is allowed only while the role-gate mode is `shadow` or `permissive` (`PlatformAdminWriteWouldBlock` counts the same writes); under `strict` it is refused and does not raise this alarm. If the use was not intended, treat the admin token as exposed: disable the user (`aws cognito-idp admin-disable-user`), revoke its sessions (`admin-user-global-sign-out`), and review what the site changed from the resolver logs and from CloudTrail for the AWS calls it made. The alarm returns to OK after the next 5 minute period with no datapoint.
 
-**Escalation.** Record the site, the two organisations and the reason. The security owner decides whether the target organisation is told. Confinement of these writes to the admin's own organisation is staged in later pull requests of CIT-657, which this alarm helps schedule.
+**Escalation.** Record the site, the two organisations and the reason. The security owner decides whether the target organisation is told. Confinement of these writes to the admin's own organisation is staged under the role-gate mode: `assertRowOrg` since PR 4, the project helpers since PR 5, the resolver-local writes in a later pull request of CIT-657, which this alarm helps schedule.
+
+<a id="citadel-release-dispatch-would-block"></a>
+
+## citadel-release-dispatch-would-block
+
+**Symptom.** The sum of `Citadel/Workflows ReleaseDispatchWouldBlock` on the mode-only series (dimension `ReleaseDispatchMode` = `shadow` or `permissive`) was 1 or more in a 15 minute period. The release gate (Supervisor step 5b and Step Runner `_check_release_gate`) runs in its own mode, the SSM parameter `/citadel/governance/release-gate/<ENVIRONMENT>`, and that mode is not `strict`. A dispatch went ahead that `strict` would have refused: the agent has no release pointer for the dispatching organisation and environment, or the pointer lookup failed. Nothing was refused. The alarm says that flipping the parameter to `strict` now would refuse live traffic. Missing data does not breach: a gate in `strict` emits `ReleaseDispatchRefused` instead, and a platform with no dispatches emits nothing.
+
+The counter also counts agents that predate the cutoff. In `shadow` every dispatch with no pointer emits it, grandfathered or not, because the gate does not apply the cutoff to the metric. In an environment whose agents have no pointers the alarm therefore stays in ALARM, which is the expected state until pointers exist or the operator decides to stay in `shadow`. It is not a fault.
+
+**First checks.**
+
+1. Read the mode: `aws ssm get-parameter --name /citadel/governance/release-gate/<ENVIRONMENT> --query Parameter.Value --output text`. `shadow` is the seed outside production; production seeds `strict` and does not raise this alarm.
+2. Find which workflows: in CloudWatch namespace `Citadel/Workflows`, graph `ReleaseDispatchWouldBlock` by `WorkflowId` (dimensions `ReleaseDispatchMode`, `WorkflowId`). `ReleaseDispatchEvaluated` with `ReleaseDispatchOutcome` = `proceed` is the total the gate saw.
+3. Find which agents: the metric has no agent dimension, so take the agents those workflows dispatch and count the ones created at or after `/citadel/governance/effective_at/<ENVIRONMENT>` (or with no `createdAt`) that have no row in `EnvironmentReleasePointersTable` for the organisation and environment ([RELEASE_RUNBOOK.md, section 11](RELEASE_RUNBOOK.md#11-arbiter-env-scoped-dispatch-g3)). Those are the agents `strict` would refuse.
+4. Check `GovernanceModeUnresolved` is 0. An unreadable release-gate parameter reads `strict` and is counted there (`Reason` = `ssm_error` or `invalid_value`), so a gate that unexpectedly refuses is a different case: see [citadel-governance-mode-unresolved](#citadel-governance-mode-unresolved).
+
+**Likely causes.**
+
+- The environment is new or the gate is newly deployed and no agent has a release pointer yet.
+- A new agent was created after the cutoff and has not been cut and promoted.
+- A seeded agent (`fabricator`, `demo-echo-agent`, `demo-router-agent`) that no organisation can cut a release for.
+
+**Remediation.** Cut and promote a release for each agent that must keep running ([RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md)), or decide in the change ticket to stay in `shadow`. When the counter is explained, flip the gate: `aws ssm put-parameter --name /citadel/governance/release-gate/<ENVIRONMENT> --type String --value strict --overwrite --region <region>`. A warm container sees it within 5 minutes (300 second cache). To roll back, write `shadow` with the same command. The alarm returns to OK after the next 15 minute period with no would-block datapoint.
+
+**Escalation.** Record the workflows and agents that would be refused. The platform on-call engineer decides between cutting releases and staying in `shadow`; the owner of the environment signs off the flip to `strict`.
+
+<a id="citadel-separation-of-duties-would-block"></a>
+
+## citadel-separation-of-duties-would-block
+
+**Symptom.** The sum of `Citadel/Authz SeparationOfDutiesWouldBlock` (no dimension) was 1 or more in a 15 minute period. The rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it runs in its own mode, the SSM parameter `/citadel/governance/separation-of-duties/<ENVIRONMENT>`, and that mode is `shadow` or `permissive`. An approval went through that `strict` would have refused. Nothing was refused. The alarm says that flipping the parameter to `strict` now would refuse someone's real work. Missing data does not breach: in `strict` the metric `SeparationOfDutiesRefused` is emitted instead and has no alarm, and a platform where nobody approves their own work emits nothing.
+
+**First checks.**
+
+1. Read the mode: `aws ssm get-parameter --name /citadel/governance/separation-of-duties/<ENVIRONMENT> --query Parameter.Value --output text`. `shadow` is the seed outside production; production seeds `strict` and does not raise this alarm.
+2. Find which path: in CloudWatch namespace `Citadel/Authz`, graph `SeparationOfDutiesWouldBlock` by `Path` (`execution_spec` or `release_promotion`).
+3. Find who and what: search the log groups of `ExecSpecResolverFunction` and `EnvironmentReleasePointerResolverFunction` for `separation_of_duties_would_block`. Each line names the path, the specification or release id and the user id (`userId`).
+4. Count the eligible approvers of each organisation involved: the `admin` and `architect` rows of `UserOrgMembership` (index `orgName-index`). An organisation with one eligible approver cannot approve its own work under `strict`; a platform admin cannot write to another organisation's project under the role gate (`strict`), so it is no second approver there.
+5. Check `SeparationOfDutiesModeUnresolved` is 0. An unreadable parameter reads `strict` and is counted there (`Reason` = `ssm_error`, `invalid_value` or `not_configured`), so approvals that are unexpectedly refused are a different case.
+
+**Likely causes.**
+
+- A single approver in an organisation approves what they created or cut. Add a second approver (`assignUserRole`) before flipping.
+- A test or demo organisation approves its own specifications.
+- A seeded or scripted release flow authored and approved by one identity.
+
+**Remediation.** Give each organisation that approves a second eligible approver, or decide in the change ticket to stay in `shadow`. When no would-block datapoint is left unexplained over the soak window, flip the rule: `aws ssm put-parameter --name /citadel/governance/separation-of-duties/<ENVIRONMENT> --type String --value strict --overwrite --region <region>`. A warm container sees it within 5 minutes (300 second cache). To roll back, write `shadow` with the same command. The alarm returns to OK after the next 15 minute period with no would-block datapoint. See [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697).
+
+**Escalation.** Record the organisations and users. The security owner decides between adding approvers and staying in `shadow`, and signs off the flip to `strict`.
+
+<a id="citadel-ledger-write-error"></a>
+
+## citadel-ledger-write-error
+
+**Symptom.** The sum of `Citadel/Governance LedgerWriteError` (no dimension) was 1 or more in a 5 minute period. A governance-ledger audit row could not be written. Every `LedgerWriteError` raised by `backend/src/utils/governance-ledger-writer.ts` counts, whether the row was refused (a blank field, an unconfigured `GOVERNANCE_LEDGER_TABLE`) or the write itself failed (throttling, an IAM or KMS error, a cancelled transaction). The metric is also published per `Scope` (the ledger scope, for example `workflow-publish-approval`), so the series by scope names the decision that was affected. Missing data does not breach: a platform with no failed ledger write emits nothing.
+
+What a failure did depends on the scope:
+
+- `workflow-publish-approval`, `org-enforcement-mode`, `org-trusted-accounts`: the change and its ledger row commit in one DynamoDB transaction. The caller got an error and **nothing was committed**: the workflow is still DRAFT, the organisation row is unchanged. The user can retry.
+- `registry-approval` (approve or reject of an agent, app or tool record): a `PENDING:` row is written before the registry transition. If that write failed, the transition was **not attempted** and the record is unchanged. If the later completed row failed, the transition **was applied** and the pending row (`details.phase` = `pending`) is the only ledger record of it; the caller saw success.
+- `app-delete`, `agent-delete`, `approval-policy-put`, `approval-policy-delete`, `user-role-assignment`, `datastore-delete-trust-refused`: the row is written before the change (the existing audit-first rule), so a failure stopped the change.
+- `capability-call` (a capability broker call): the admitted row commits with the call's daily counter before the capability runs. A failure means the call was refused with a 503 and **nothing ran**; a refusal row that failed to write also answers 503. The caller can retry.
+- `app-publish-approval`, `workflow-unpublish`, `intake-privileged-mutation`: the row is still written after the change and CIT-698 did not move it. The metric counts the failure and the caller got an error, but the change may already be applied. Check the record.
+
+**First checks.**
+
+1. Find the scope: graph `LedgerWriteError` by `Scope` in namespace `Citadel/Governance`, or search the resolver log groups (Logs Insights over `/aws/lambda/*`) for `Ledger audit row not recorded` and `Ledger audit row and decision not committed`. The message names the scope and the underlying error.
+2. Read the underlying error. `GOVERNANCE_LEDGER_TABLE is not configured` is a deployment fault (the function environment lost the variable). `AccessDeniedException` or a KMS error means the function role cannot write the ledger table or use its key. `ProvisionedThroughputExceeded` or `ThrottlingException` is capacity. `TransactionCanceledException` with a reason on the second item is the ledger put failing inside a transaction.
+3. For `registry-approval`, find rows that stand alone: in the ledger, a row whose reason starts `PENDING:` with no later row for the same target whose `details.pendingFindingId` is that row's `findingId`. Open the record (agent, app or tool) and read its status. If it moved to the decided status, the completed row is missing; if it did not, the decision was not applied.
+
+**Likely causes.**
+
+- The ledger table is throttled or unavailable.
+- A role or key policy change removed `dynamodb:PutItem` on the ledger table or `kms:GenerateDataKey` on its key from a resolver.
+- `GOVERNANCE_LEDGER_TABLE` is missing from a function's environment after a deploy.
+- A caller sent a decision with no organisation, which the writer refuses.
+
+**Remediation.** Fix the cause (capacity, role, key policy or environment), then ask the user to repeat the change. A change refused for a ledger failure has no ledger row and no effect, so a retry is safe. For a `registry-approval` pending row with no completed row and an applied status, the pending row stands as the audit record; do not write a second row by hand (the ledger is write-once), and note the case in the incident. The alarm returns to OK after the next 5 minute period with no datapoint.
+
+**Escalation.** Record the scope, the error and the time window. If decisions were applied with only a pending row, tell the security owner, who decides whether the audit record needs a supplementary entry. A failing ledger blocks every human decision it guards, so treat a sustained alarm as an outage of approvals and publishing.
 
 <a id="citadel-apps-meta-reconciler"></a>
+
 ## citadel-apps-meta-reconciler
 
 **Symptom.** The sum of `Citadel/Reconciler Refused` and `Citadel/Reconciler Errors` (dimension `Environment`) was 1 or more over the 6 hour run period. The scheduled apps-meta reconciler (`ReconcileAppsMetaScheduledFunction`, every 6 hours) returns success even when it refused records or counted errors, so the Lambda error alarms do not fire. `Refused` counts app records whose server-stamped `orgId` or `createdBy` is absent, or whose manifest `orgId` or `createdBy` disagrees with the server-stamped value. Each refused record is not mirrored into the AppsTable `#META` mirror, so it does not appear in `listApps`. `Errors` counts failed registry listings, `#META` reads or writes and scans, and a run that threw publishes `Errors` = 1. Missing data does not breach: a run that never started publishes nothing, and its failed event lands in `citadel-backend-async-dlq` (see [citadel-dlq-not-empty](#citadel-dlq-not-empty)).
@@ -1093,6 +1337,7 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Escalation.** Record the refused app ids and reason codes. The platform on-call engineer owns the backfill and error causes. A `manifest-mismatch` goes to the security owner before any record is changed.
 
 <a id="citadel-slo-subsystem-alarms"></a>
+
 ## citadel-slo-\<subsystem\> (composite roll-ups)
 
 **Symptom.** One of the composite alarms `citadel-slo-workflow`, `citadel-slo-api`, `citadel-slo-cost` or `citadel-slo-governance` is in ALARM. A composite is in ALARM while any of its member alarms is, so it is a roll-up of state, not a separate signal. It has no notification action: each member already notifies the `citadel-alarms` topic, so a person is told about the member, not about the composite. The composites are on the `citadel-platform-health` dashboard under "SLO roll-up per subsystem".
@@ -1103,8 +1348,8 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 2. Go to the runbook section of each member in ALARM:
    - `citadel-slo-workflow`: [citadel-workflow-node-failure](#citadel-workflow-node-failure), [citadel-workflow-queue-wait](#citadel-workflow-queue-wait), [citadel-dlq-not-empty](#citadel-dlq-not-empty), [citadel-dlq-not-empty-shared](#citadel-dlq-not-empty-shared).
    - `citadel-slo-api`: [citadel-appsync-5xx](#citadel-appsync-5xx), [citadel-apps-meta-reconciler](#citadel-apps-meta-reconciler), [citadel-provisioner-role-sweeper](#citadel-provisioner-role-sweeper), [citadel-deploy-smoke-failed](#citadel-deploy-smoke-failed).
-   - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high).
-   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write).
+   - `citadel-slo-cost`: [citadel-cost-reconciler-stalled](#citadel-cost-reconciler-stalled), [citadel-cost-drift-high](#citadel-cost-drift-high), [citadel-model-prices-stale](#citadel-model-prices-stale).
+   - `citadel-slo-governance`: [citadel-eval-drift](#citadel-eval-drift), [citadel-role-gate-mode-unresolved](#citadel-role-gate-mode-unresolved), [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved), [citadel-platform-admin-cross-org-write](#citadel-platform-admin-cross-org-write), [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block), [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block), [citadel-ledger-write-error](#citadel-ledger-write-error).
 
 **Likely causes.** See the member sections. A composite returns to OK when its last member does.
 
@@ -1113,11 +1358,12 @@ This is the only alarm that treats missing data as breaching. Absence of the met
 **Escalation.** As for the member alarm. Paging only on the composite would need a second SNS topic that separates paging from ticketing; that is not set up (see [adr/0001-per-environment-alarm-thresholds.md](adr/0001-per-environment-alarm-thresholds.md)).
 
 <a id="role-gate-strict-flip"></a>
+
 ## Role gate: flip to strict, roll back and metrics
 
 This is a procedure, not an alarm. It covers the SSM parameter `/citadel/authz/role-gate/<ENVIRONMENT>` that stages enforcement of the project, workflow, tool-config, execution, intake message, consent record and data store write gate (`backend/src/utils/write-gate.ts`; model in [GOVERNANCE_POLICY_MODEL.md section 5.4](GOVERNANCE_POLICY_MODEL.md#54-role-gate-mode-write-authorization)). Values are `permissive`, `shadow` and `strict`. Only `strict` refuses a write; the other two log and count the denial and let the write proceed.
 
-**What a deploy does.** CDK seeds `shadow` only when the parameter is absent and never overwrites an existing value. A new environment starts in `shadow`. Changing the mode is an operator action with `aws ssm put-parameter`, recorded in the parameter history and CloudTrail. No code change or redeploy is needed.
+**What a deploy does.** CDK seeds the parameter only when it is absent and never overwrites an existing value. A new environment starts in `strict` when its name starts with `prod` and in `shadow` otherwise. A new production environment therefore enforces from its first deploy, and the seeded admin needs a membership before it can write ([TENANCY.md](TENANCY.md)). Changing the mode is an operator action with `aws ssm put-parameter`, recorded in the parameter history and CloudTrail. No code change or redeploy is needed.
 
 **Before the flip.**
 
@@ -1125,6 +1371,7 @@ This is a procedure, not an alarm. It covers the SSM parameter `/citadel/authz/r
 2. Check the would-block evidence over a window with real write traffic. In CloudWatch namespace `Citadel/Authz`, query `RoleGateDenied` for each `Kind` and `Field`. A denial counted on the plain `Kind, Field` series is one that strict will refuse. Cross-check with a Logs Insights filter on `role_gate_denied` in the workflow, execution, tool-config, project and document-upload resolver log groups.
 3. Confirm `RoleGateModeUnresolved` is 0. A non-zero count means a gate could not read the parameter and is already acting as `strict` (see the metric section below).
 4. Treat zero denials as evidence only if the window contained gated writes. A quiet environment proves nothing.
+5. The same parameter stages the confinement of platform-admin writes (CIT-657 PR 4 and PR 5, [TENANCY.md](TENANCY.md)). Query `PlatformAdminWriteWouldBlock` (namespace `Citadel/Authz`, dimension `Site`) over the same window: each datapoint is a platform admin write on another organisation's row or Project that `strict` will refuse, and `Site` names the resolver. Under `strict`, an admin without a `UserOrgMembership` row cannot write any organisation's rows, so count the admins that have one first (the command is in [TENANCY.md](TENANCY.md)). A refusal logs `platform_admin_write_refused` and reaches the caller as `Access denied`. Platform-admin reads of another organisation's chatter stream or trace (CIT-657 PR 7) and of its project content (conversations, documents, report links, transcripts, ADRs, specifications, event streams: PR 8) are staged by the same parameter: query `PlatformAdminContentReadWouldBlock` (same namespace and dimension) the same way, and know that under `strict` a refusal logs `platform_admin_content_read_refused` and the caller gets a 403 (trace), a refused subscribe (chatter) or `Access denied` (project content). An admin with no membership row reads no organisation's chatter, trace or project content.
 
 **Flip to strict.**
 
@@ -1149,19 +1396,20 @@ A warm Lambda container re-reads the parameter after its 300 second cache expire
 **Stack deletion.** The seed has no delete call, so deleting the backend stack leaves the parameter in place. Delete it by hand if the environment is being retired.
 
 <a id="mode-parameters-after-deploy"></a>
+
 ## Mode parameters after a deploy
 
 This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode that an operator flips: `/citadel/authz/role-gate/<ENVIRONMENT>` (see [Role gate](#role-gate-strict-flip)), `/citadel/authz/live-membership/<ENVIRONMENT>`, `/citadel/governance/enforce/<ENVIRONMENT>` and `/citadel/governance/effective_at/<ENVIRONMENT>`. The governance pair is written by the `setGovernanceMode` mutation; the others by `aws ssm put-parameter --overwrite`.
 
-**What a deploy does.** Each one is a create-only seed (`backend/lib/create-only-ssm-seed.ts`): a custom resource that calls `ssm:PutParameter` with `Overwrite=false` and tolerates `ParameterAlreadyExists`. It defines no update or delete call, so a redeploy, a change to the seed value, or removing the seed from the template never writes or deletes the parameter. An operator's `strict` survives every deploy. The seed value only matters for a new environment (`shadow` for role-gate and live-membership; for `enforce`, `permissive` in dev and test and `shadow` in a production-like environment; `__EMPTY__` for `effective_at`; see [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-checklist-for-a-production-like-environment)). Earlier templates managed these as CloudFormation `AWS::SSM::Parameter` resources, and a deploy rewrote them with the template value because the `GitSha` tag changes on every commit.
+**What a deploy does.** Each one is a create-only seed (`backend/lib/create-only-ssm-seed.ts`): a custom resource that calls `ssm:PutParameter` with `Overwrite=false` and tolerates `ParameterAlreadyExists`. It defines no update or delete call, so a redeploy, a change to the seed value, or removing the seed from the template never writes or deletes the parameter. An operator's `strict` survives every deploy. The seed value only matters for a new environment (`strict` in a production environment and `shadow` otherwise for role-gate, `shadow` for live-membership; for `enforce`, `permissive` in dev and test and `shadow` in a production-like environment; `__EMPTY__` for `effective_at`; see [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#go-live-checklist-for-a-production-like-environment)). Earlier templates managed these as CloudFormation `AWS::SSM::Parameter` resources, and a deploy rewrote them with the template value because the `GitSha` tag changes on every commit.
 
 **First deploy after the change (existing environments).** The seed finds the parameter and skips. CloudFormation then deletes the old managed parameter in the update's cleanup phase, because the resource left the template. The three parameters are therefore absent after that one deploy, and the role gate parameter was the same when it moved. What a missing parameter does until it is restored:
 
-| Parameter | Reads as when missing |
-| --- | --- |
-| `/citadel/governance/enforce/<env>` | `strict` (fail closed): the governance gates can refuse dispatches. `GovernanceModeUnresolved` fires. |
+| Parameter                                | Reads as when missing                                                                                                                                                                                                                                                                            |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/citadel/governance/enforce/<env>`      | `strict` (fail closed): the governance gates can refuse dispatches. `GovernanceModeUnresolved` fires.                                                                                                                                                                                            |
 | `/citadel/governance/effective_at/<env>` | no cutoff. Under `permissive` every project counts as grandfathered, so the newer gates apply to none. Under `shadow` or `strict` nothing is grandfathered and `GovernanceModeUnresolved` fires with `Reason=cutoff_missing` ([citadel-governance-mode-unresolved](#governance-cutoff-missing)). |
-| `/citadel/authz/live-membership/<env>` | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires and pages [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved). |
+| `/citadel/authz/live-membership/<env>`   | `shadow` (logged, not enforced): a `strict` flip stops applying. `LiveMembershipModeUnresolved` fires and pages [citadel-live-membership-mode-unresolved](#citadel-live-membership-mode-unresolved).                                                                                             |
 
 **Steps.**
 
@@ -1179,9 +1427,16 @@ This is a procedure, not an alarm. Four SSM parameters hold an enforcement mode 
 
 **Later deploys.** No action. The `deploy.sh` check stays quiet while all parameters exist.
 
+**Release gate parameter (CIT-734).** `/citadel/governance/release-gate/<ENVIRONMENT>` is a fifth operator-flipped mode, a create-only seed in the governance stack (`ReleaseGateModeSeed`, `backend/lib/release-gate-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs the release gate only; every other gate keeps `/citadel/governance/enforce/<ENVIRONMENT>`. A missing or invalid value reads `strict` (fail closed) and counts in `GovernanceModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [citadel-release-dispatch-would-block](#citadel-release-dispatch-would-block) and [RELEASE_RUNBOOK.md](RELEASE_RUNBOOK.md#6-enforcement-modes-per-environment).
+
+**Authority gate parameter (CIT-817).** `/citadel/governance/dispatch-authority/<ENVIRONMENT>` is an operator-flipped mode, a create-only seed in the governance stack (`DispatchAuthorityModeSeed`, `backend/lib/dispatch-authority-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs only the step runner's evaluation of the authority graph for a workflow node's agent; every other gate keeps `/citadel/governance/enforce/<ENVIRONMENT>`. A missing or invalid value reads `strict` (fail closed) and counts in `GovernanceModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [GOVERNANCE_ROLLOUT_RUNBOOK.md](GOVERNANCE_ROLLOUT_RUNBOOK.md#the-authority-gate-parameter-cit-817).
+
+**Separation-of-duties parameter (CIT-697).** `/citadel/governance/separation-of-duties/<ENVIRONMENT>` is a sixth operator-flipped mode, a create-only seed in the governance stack (`SeparationOfDutiesModeSeed`, `backend/lib/separation-of-duties-mode.ts`). It is new, so no CloudFormation-managed copy is deleted and there is nothing to restore after the first deploy. It seeds `strict` when the environment name starts with `prod` and `shadow` otherwise. It governs only the rule that the requester of an execution specification, and the author of a release promoted under strict governance, may not approve it. A missing or invalid value reads `strict` (fail closed) and counts in `SeparationOfDutiesModeUnresolved`. Flip and roll back with `aws ssm put-parameter --overwrite`: see [citadel-separation-of-duties-would-block](#citadel-separation-of-duties-would-block).
+
 **Stack deletion.** The seeds have no delete call, so deleting the backend or governance stack leaves the parameters in place. Delete them by hand if the environment is being retired.
 
 <a id="s3-datastore-bucket-tag-scan"></a>
+
 ## S3 datastore bucket tag scan
 
 This is a detective procedure, not an alarm. Before CIT-624, an S3 `CREATE_NEW` datastore whose bucket name was a mixed-case spelling of an existing `citadel-*` bucket passed the ownership preflight, and on us-east-1 `CreateBucket` then answered 200 for the bucket the account already owned. The adapter overwrote that bucket's tags with the caller's `citadel:dataStoreId` and `citadel:orgId`, and the datastore role got access to it. The adapter now normalises the name once, reads `GetBucketTagging` after `CreateBucket` and refuses any existing TagSet that does not name this datastore and organisation (`backend/src/lambda/adapters/s3-adapter.ts`). Buckets hijacked before that fix are still tagged wrongly, so run the scan once per environment and region, us-east-1 first.
@@ -1193,17 +1448,18 @@ npm run datastores:scan-s3-tags -- --env <env> --region <region>
 
 The scan is read-only (`s3:ListAllMyBuckets`, `s3:GetBucketTagging`, `dynamodb:Scan`); it has no `--apply`. It prints one `[FINDING] <reason> bucket=<name> dataStoreId=<id>` line per finding and a count per reason, and never prints organisation or tag values. Exit code 1 means a finding or a read error.
 
-| Finding | Meaning | Action |
-| --- | --- | --- |
-| `platform-bucket-tagged` | A platform bucket (CDK tags `Project=Citadel`, `ManagedBy=cdk`) carries `citadel:dataStoreId`. This is the takeover signature. | Treat as an incident. Read the bucket's tags and CloudTrail `PutBucketTagging` events, restore the platform tags, delete the datastore row and its `citadel-ds-<id>` role, and review the bucket's objects. |
-| `tag-unknown-datastore`, `tag-org-mismatch`, `tag-bucket-mismatch` | The bucket's datastore tag names no row, a row of another organisation, or a row that records a different bucket. | Find the writer of the tags in CloudTrail. Do not retag until you know which datastore owns the bucket. |
-| `row-tag-points-elsewhere`, `row-bucket-untagged` | A datastore row whose bucket is tagged for someone else, or not tagged. | The row's role may reach a bucket it does not own. Disconnect the datastore, then re-provision. |
-| `row-bucket-missing` | The row names a `citadel-*` bucket that is not in this region. | Usually a deleted bucket or a row in another region; confirm and clean up the row. |
-| `tags-unreadable` | `GetBucketTagging` failed for a reason other than "no tags". | Fix the permission or region and run the scan again. |
+| Finding                                                            | Meaning                                                                                                                        | Action                                                                                                                                                                                                      |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `platform-bucket-tagged`                                           | A platform bucket (CDK tags `Project=Citadel`, `ManagedBy=cdk`) carries `citadel:dataStoreId`. This is the takeover signature. | Treat as an incident. Read the bucket's tags and CloudTrail `PutBucketTagging` events, restore the platform tags, delete the datastore row and its `citadel-ds-<id>` role, and review the bucket's objects. |
+| `tag-unknown-datastore`, `tag-org-mismatch`, `tag-bucket-mismatch` | The bucket's datastore tag names no row, a row of another organisation, or a row that records a different bucket.              | Find the writer of the tags in CloudTrail. Do not retag until you know which datastore owns the bucket.                                                                                                     |
+| `row-tag-points-elsewhere`, `row-bucket-untagged`                  | A datastore row whose bucket is tagged for someone else, or not tagged.                                                        | The row's role may reach a bucket it does not own. Disconnect the datastore, then re-provision.                                                                                                             |
+| `row-bucket-missing`                                               | The row names a `citadel-*` bucket that is not in this region.                                                                 | Usually a deleted bucket or a row in another region; confirm and clean up the row.                                                                                                                          |
+| `tags-unreadable`                                                  | `GetBucketTagging` failed for a reason other than "no tags".                                                                   | Fix the permission or region and run the scan again.                                                                                                                                                        |
 
 Escalation: any `platform-bucket-tagged` finding goes to the security owner at once.
 
 <a id="worker-state-ttl-backfill"></a>
+
 ## Worker-state ttl backfill
 
 This is a one-time procedure, not an alarm. The supervisor watchdog scans `citadel-worker-state-<env>` every 5 minutes. The Scan is kept because the table is TTL-bounded ([ADR 0004](adr/0004-watchdog-tracking-table-scan.md)), but a tracking row written before PR #822 has no `ttl`, never expires and is read by every scan. `backend/scripts/backfill-worker-state-ttl.ts` gives each such row `ttl = now + 7 days`, the lifetime the supervisor gives a new row (`TRACKING_ROW_TTL_SECONDS` in `arbiter/supervisor/index.py`; a unit test keeps the two equal).
@@ -1222,16 +1478,170 @@ The script refuses to run without `--environment` and without a region (`--regio
 
 **Expected output.** A JSON summary and up to five sample request ids; no other row attribute is read or printed.
 
-| Field | Meaning |
-| --- | --- |
-| `scanned` | Rows read. |
-| `eligible` | Rows with no `ttl` attribute. After `--apply`, this is what the run tried to update. |
-| `updated` | Rows given a `ttl` (`--apply` only). |
-| `skipped` | Eligible rows that another writer stamped, or deleted, before the update. The write is conditional on the row existing and having no `ttl`, so the writer wins and nothing is recreated. |
-| `failed` | Updates that errored, or rows without a `requestId`. |
+| Field      | Meaning                                                                                                                                                                                  |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scanned`  | Rows read.                                                                                                                                                                               |
+| `eligible` | Rows with no `ttl` attribute. After `--apply`, this is what the run tried to update.                                                                                                     |
+| `updated`  | Rows given a `ttl` (`--apply` only).                                                                                                                                                     |
+| `skipped`  | Eligible rows that another writer stamped, or deleted, before the update. The write is conditional on the row existing and having no `ttl`, so the writer wins and nothing is recreated. |
+| `failed`   | Updates that errored, or rows without a `requestId`.                                                                                                                                     |
 
 Exit codes: 0 nothing left to do; 1 a failure (re-run, and read the `ERROR` lines); 3 a dry run found rows that `--apply` would update. After a successful `--apply`, a second dry run reports `eligible` 0 and exits 0.
 
 **What it does not do.** It never changes a row that has a `ttl`, and it does not skip open rows: a legacy open row has no `createdAt`, so the watchdog could never fail it, and a new row gets the same 7 days whether it is open, complete or parked. DynamoDB deletes a row some time after its `ttl` passes, so a row is not removed at the moment the ttl is set or reached.
 
 **Escalation.** A non-zero `failed` after a re-run goes to the platform on-call engineer. Record the environment, the counts and the first error line.
+
+<a id="binding-unbound-agent-code"></a>
+
+## Binding unbound agent code
+
+This is a one-time procedure per organisation, not an alarm. A tenant agent record made before code binding (CIT-625) does not carry both a `codeKey` and a `codeSha256` (one of them alone, or an empty value, counts as unbound). Its code sits in a file directly under `agents/` of the code bucket, a location that records of every organisation could read. CIT-750 makes such a record fail closed: the worker refuses it and the editor shows a placeholder. `backend/scripts/bind-flat-agent-code.ts` gives each such record its own copy at `agents/<recordId>/<basename>` and stamps that key and the copy's SHA-256 on the registry record ([AGENT_RECORDS.md, Agent Code Binding](AGENT_RECORDS.md#agent-code-binding)).
+
+**When.** In each environment that holds unbound tenant agents, once per organisation, by the platform owner, as soon as CIT-750 is deployed there or about to be: until a record is bound it fails closed. Never in a production environment: the script refuses an `--environment` that starts with `prod`. It also refuses a missing `--org` and the all-organisations sentinel.
+
+**Credentials.** The operator's principal needs `s3:GetObject` on the flat keys and `s3:PutObject` on `agents/<recordId>/*` in the code bucket (plus the KMS rights of the bucket's key, if it has one), registry get and update on the record, and `dynamodb:Scan` on `citadel-agents-<env>`. It needs no delete right and the script never deletes.
+
+**Dry run.** From `backend/`:
+
+```bash
+npm run agents:bind-flat-code -- --environment <env> --org <orgId> --region <region> \
+  --registry-id <registryId> --bucket <code bucket> --ledger <file>
+```
+
+The dry run reads the table, the flat objects and the registry records and writes nothing to AWS. The console shows a JSON summary with counts only; the ledger file lists each record with the digest it would stamp. `--registry-id` and `--bucket` can come from `REGISTRY_ID` and `AGENT_BUCKET_NAME`. The ledger is a local JSON file (mode 0600); each run appends a run object. If the table scan fails (for example, access denied), the console shows only that the scan failed; the cause is in the `fatal` field of that run in the ledger, so pass `--ledger` on a dry run too when you need it.
+
+| Count          | Meaning                                                                                                                                                                             |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scanned`      | Rows of the organisation read.                                                                                                                                                      |
+| `excluded`     | Rows left out: seeded rows, pointer rows and their targets, rows that already carry both a key and a digest.                                                                        |
+| `candidates`   | Unbound canonical rows.                                                                                                                                                             |
+| `wouldBind`    | Records `--apply` would bind (dry run).                                                                                                                                             |
+| `bound`        | Records bound (`--apply`).                                                                                                                                                          |
+| `notBindable`  | The row has no file name, or no object exists under `agents/<basename>`. There is no code to bind; the record is left alone.                                                        |
+| `skipped`      | See the `reason` in the ledger: the registry already holds the record bound, its status is not DRAFT, APPROVED or PENDING_APPROVAL, the target holds other bytes, or a read failed. |
+| `failed`       | A write step failed. The run stopped there.                                                                                                                                         |
+| `notAttempted` | Candidates after a failure.                                                                                                                                                         |
+
+Exit codes: 0 nothing left to do; 1 a failure, a read failure or a target that holds other bytes (read the ledger); 3 a dry run found records that `--apply` would bind.
+
+**Apply.** Add `--apply` (the ledger is then required):
+
+```bash
+npm run agents:bind-flat-code -- --environment <env> --org <orgId> --region <region> \
+  --registry-id <registryId> --bucket <code bucket> --ledger <file> --apply
+```
+
+For each record, in this order: (i) an APPROVED or PENDING_APPROVAL record goes back to DRAFT through the function the editor's save uses, and the record is left alone if the registry still reports it approved; (ii) `agents/<basename>` is copied to `agents/<recordId>/<basename>` (a target with the same bytes needs no copy; a target with other bytes makes the script skip the record before step (i)); (iii) the SHA-256 of the copied object is stamped with the key on the registry record through the function the editor's save uses; (iv) the record is read back: DRAFT, with the key and digest as written. The script never deletes or changes a flat object and never writes the agents table; registry-sync mirrors the stamped record into the row. A record whose registry status is REJECTED or DEPRECATED is skipped.
+
+**If a run stops.** The first write failure stops the run and the ledger shows how far that record got (`steps`). Fix the cause and run the same command again: a record the registry already holds bound is skipped, and a DRAFT record with a copy and no stamp is finished. A dry run after a successful apply reports `wouldBind` 0.
+
+**What owners and approvers do afterwards.**
+
+1. The owner of each demoted agent resubmits it for approval. The registry approves it at once when auto-approval is on; otherwise it waits in PENDING_APPROVAL.
+2. An approver reads the code in the editor before approving. The flat location was shared, so the bytes were never reviewed as belonging to this record; the digest now pins them, and approval is the first time anyone reviews them as such.
+3. When every bound record is back in service and CIT-750 is deployed, the flat files under `agents/` that no record needs can be deleted by the owner. The script does not delete them. Seeded agents keep their flat files.
+
+**What it cannot do.** A record whose file is gone, or whose row has no file name, has no code to bind. The ledger lists it as `not-bindable`; the owner re-creates the agent or pastes its code in the editor.
+
+**Escalation.** A `failed` count that stays above 0 after a second run, or a ledger record with `target-exists-with-other-bytes`, goes to the platform on-call engineer. Record the environment, the counts and the ledger reason.
+
+<a id="platform-check"></a>
+
+## Platform check (deploy verification under the strict live-membership mode)
+
+This is a read-only check, not an alarm. Under `/citadel/authz/live-membership/<env>` = `strict`, a caller that has no membership row is refused by every resolver that runs the live check, so an operator host with no Cognito user cannot send the agent list query or the query behind an agent's Code tab (CIT-815). The platform check function answers the same two questions server-side, with its own identity, and returns counts and states only. It cannot write, approve or register anything: write steps stay with a signed-in admin.
+
+**Who can call it.** Only an IAM principal that holds `lambda:InvokeFunction` on it. It has no AppSync data source, no function URL, no resource policy and no trigger, and a synth guard (`backend/test/registry-stack-platform-check.guard.test.ts`) fails when any of them appears. The operator's identity policy needs `lambda:InvokeFunction` on the function and `cloudformation:DescribeStacks` to read its name.
+
+**What it can read.** Its role holds `dynamodb:Scan` on the agents table, `s3:GetObject` on `agents/*/*` of the code bucket (record-scoped keys only, the same scope as the agent code resolver) and `s3:ListBucket` on that bucket, which turns a missing key into a 404. Nothing else. It reads the agents table's cache rows, not the registry, so a row that lags its registry record shows the cache state (the lag report is a separate check).
+
+**Invoke.** The function's name is the output `PlatformCheckFunctionName` of `citadel-registry-<env>`:
+
+```bash
+FN=$(aws cloudformation describe-stacks --stack-name citadel-registry-<env> \
+  --query "Stacks[0].Outputs[?OutputKey=='PlatformCheckFunctionName'].OutputValue" --output text)
+aws lambda invoke --function-name "$FN" --cli-binary-format raw-in-base64-out \
+  --cli-read-timeout 330 --payload '{"check":"all"}' out.json && cat out.json
+```
+
+`check` is `list-agents`, `code-binding` or `all` (the default). Any other value answers `{"overall":"ERROR","reason":"unknown_check"}` and reads nothing.
+
+**The answer.** `{version, environment, generatedAt, overall, checks}`. Every string in it is `PASS`, `FAIL`, `ERROR`, a fixed reason code, the environment name or a time; no agent id, name, organisation, code or error text can appear (a handler test feeds hostile row values and asserts it). `overall` is `ERROR` when any check is, else `FAIL` when any check is, else `PASS`.
+
+| Check          | Fields                                                                                                                                                                                                                                                                         | `FAIL` when                                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `list-agents`  | `rows`; `rowsWithoutAgentId`; `stored` (counts of stored state: `active`, `inactive`, `maintenance`, `absent`, `pending`, `unmapped`); `notRunnable` (= `unmapped`, served `inactive`)                                                                                         | `rowsWithoutAgentId` is above 0: the list drops such a row                                                                  |
+| `code-binding` | `totals`, `byClass` (`system`, `tenant`, `unknown` organisation) with `rows`, `unbound`, `boundOk`, `objectMissing`, `keyMismatch`, `digestMismatch`, `invalidKey`, `readError`, `notChecked`; `byStatus` (`rows`, `bound`, `unbound` per registry status, `none` and `other`) | `keyMismatch`, `digestMismatch`, `invalidKey` or `readError` is above 0: `getAgentCode` would raise an error for such a row |
+
+The `code-binding` steps follow `getAgentCode` (`backend/src/lambda/agent-code-resolver.ts`): derive the record-scoped key, read the binding, compare the key, read the object, compare its SHA-256. An `unbound` row and an `objectMissing` row are counted and do not fail the check, because `getAgentCode` answers the placeholder code for them. `notChecked` counts bound rows past the read cap (`PLATFORM_CHECK_MAX_OBJECTS`, default 2000); with any, the check is `ERROR` (`object_cap_reached`) unless a row already failed it. A scan that fails or does not finish in 500 pages answers `ERROR` with `scan_failed` or `scan_incomplete`.
+
+**Reading it for the deploy verification.** The agent list check passes when `list-agents` is `PASS`; report `rows` and `notRunnable`. The Code tab check passes when `code-binding` is `PASS`; a sentinel (seeded) agent that names a code file is bound with its object when `byClass.system` shows `boundOk` for it and no `objectMissing`. A `FAIL` names no row: find it by the class and status counts, then read the agent's record with an admin sign-in.
+
+**Escalation.** A `FAIL` that stays after a second invocation goes to the platform on-call engineer with the JSON answer, which holds no tenant content.
+
+<a id="cap-mail-sender-setup"></a>
+
+## Set up the cap-mail sender
+
+The mail broker (`citadel-cap-mail-{env}`, [CAP_MAIL.md](CAP_MAIL.md)) answers `not_configured` and makes no SES call until `CAP_MAIL_FROM_ADDRESS` is set. These steps are done once per environment by the account owner. The stack never creates or verifies an SES identity, and a code change cannot do these steps for you. Replace `{region}`, `{env}` and `example.org` with your values.
+
+1. **Verified domain with DKIM.** Create the domain identity and publish the three DKIM CNAME records it returns:
+
+   ```bash
+   aws sesv2 create-email-identity --email-identity example.org --region {region}
+   aws sesv2 get-email-identity --email-identity example.org --region {region}
+   ```
+
+   Wait until `VerifiedForSendingStatus` is `true` and `DkimAttributes.Status` is `SUCCESS`.
+
+2. **Production access.** A new SES account is in the sandbox, where only verified recipients can be written to. Request production access and wait for the answer:
+
+   ```bash
+   aws sesv2 put-account-details --production-access-enabled --mail-type TRANSACTIONAL \
+     --website-url https://example.org --use-case-description "<what Citadel agents send and to whom>" --region {region}
+   ```
+
+   `aws sesv2 get-account` shows `ProductionAccessEnabled`.
+
+3. **Set the sender and deploy.** Put `CAP_MAIL_FROM_ADDRESS=noreply@example.org` (an address on the verified domain) in `backend/.env` and deploy the arbiter stack through the normal release path. The deploy creates the configuration set `citadel-cap-mail-{env}`, grants the broker `ses:SendEmail` for that one address, and creates the `citadel-cap-mail-bounce-rate-{env}` alarm.
+
+4. **Bounce topic.** Create an SNS topic, subscribe an address that someone reads, let SES publish to it, and send bounce and complaint events from the configuration set to it. The topic policy needs a statement that allows `sns:Publish` to the principal `ses.amazonaws.com`, with the condition `aws:SourceAccount` equal to your account and `aws:SourceArn` equal to `arn:aws:ses:{region}:<account>:configuration-set/citadel-cap-mail-{env}`. Then:
+
+   ```bash
+   aws sesv2 create-configuration-set-event-destination --configuration-set-name citadel-cap-mail-{env} \
+     --event-destination-name bounces --region {region} \
+     --event-destination '{"Enabled":true,"MatchingEventTypes":["BOUNCE","COMPLAINT"],"SnsDestination":{"TopicArn":"<topic arn>"}}'
+   ```
+
+5. **Allow recipient domains.** On each `AWS_LAMBDA` integration that names `citadel-cap-mail-{env}`, set `allowedRecipientDomains` in its configuration ([INTEGRATION_SETUP.md](INTEGRATION_SETUP.md)). With no list, no recipient is allowed.
+
+6. **Check.** Send one message from an agent to an allowed address and confirm a `messageId` comes back. To turn mail off again, clear `CAP_MAIL_FROM_ADDRESS` and deploy.
+
+<a id="failed-stack-delete"></a>
+
+## Stack in ROLLBACK_COMPLETE or DELETE_FAILED
+
+This is a procedure, not an alarm. `./deploy.sh` stops with `<stack> is in ROLLBACK_COMPLETE (or DELETE_FAILED) and must be deleted before it can be deployed again` and exits non-zero. It has not deleted anything and has not started `cdk deploy` for that stack (CIT-707). A deploy that carries `--allow-deletions` still stops here; the two flags are separate ([DEPLOYMENT.md, Failed stacks](DEPLOYMENT.md#failed-stacks)).
+
+**Why.** CloudFormation cannot update a stack whose first create rolled back (`ROLLBACK_COMPLETE`) or whose delete failed (`DELETE_FAILED`), so the stack must be deleted first. The delete is destructive and is not in `cdk diff`, so the script asks for its own flag.
+
+**Steps.**
+
+1. Read the resource list `deploy.sh` printed (logical id, type, status, physical id). Anything not `DELETE_COMPLETE` is still there. To list it again:
+
+   ```bash
+   aws cloudformation list-stack-resources --stack-name <stack> --region <region> \
+     --query "StackResourceSummaries[?ResourceStatus!='DELETE_COMPLETE'].[LogicalResourceId,ResourceType,ResourceStatus,PhysicalResourceId]" --output table
+   ```
+
+   The edge stack lives in `us-east-1`; every other stack is in the deploy region.
+
+2. Find why the stack failed: `aws cloudformation describe-stack-events --stack-name <stack> --region <region>` and look for the first `CREATE_FAILED` or `DELETE_FAILED` event. Fix the cause in code or configuration first, or the next create fails the same way.
+3. Decide about each remaining resource that has a fixed name (an S3 bucket, a log group, a DynamoDB table, a role). A new create with the same name fails while the old one exists. Empty and delete it by hand if its data is disposable. If it holds data you need, stop and escalate to the stack owner.
+4. Re-run the same command with the flag added, for example `./deploy.sh --all --allow-deletions --allow-failed-stack-delete --expect-ref <sha>`. The script deletes the stack, waits for `stack-delete-complete`, then deploys it fresh.
+5. If the script reports `delete-stack failed` or `did not finish deleting (stack-delete-complete failed)`, the stack is now `DELETE_FAILED`. Read the `DELETE_FAILED` event for the blocking resource, remove that resource or retain it (`aws cloudformation delete-stack --stack-name <stack> --retain-resources <logical-id>`, only for a resource you accept to leave behind), then run step 4 again.
+
+**What this does not do.** It does not touch stacks in any other state, and it does not delete a stack that is healthy; a normal stack deletion remains the `cdk diff` deletion gate and `--allow-deletions`.
+
+Escalation: a `DELETE_FAILED` stack that holds a datastore, a bucket with data or a KMS key goes to the stack owner before anything is retained or removed.

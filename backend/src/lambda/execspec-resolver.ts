@@ -94,6 +94,7 @@ import { LifecycleManager, EXECSPEC_TRANSITIONS } from "../adapters/lifecycle";
 import { emitGovernanceEvent } from "../utils/notifier-base";
 import { hasPermission } from "../utils/auth";
 import { assertProjectOrgAccess } from "../utils/project-org-access";
+import { enforceSeparationOfDuties } from "../utils/separation-of-duties";
 import type {
   AuthContext,
   ExecutionSpecification,
@@ -194,7 +195,7 @@ export async function createExecutionSpecification(
     throw new Error("ValidationError: projectId is required");
   }
   if (event !== undefined) {
-    await assertProjectOrgAccess(input.projectId, event);
+    await assertProjectOrgAccess(input.projectId, event, "write");
   }
   if (!Array.isArray(input.sourceAdrIds) || input.sourceAdrIds.length === 0) {
     throw new Error("ValidationError: sourceAdrIds must be a non-empty array");
@@ -235,7 +236,7 @@ export async function getExecutionSpecification(
   );
   const spec = (res.Item as ExecutionSpecification | undefined) ?? null;
   if (spec && event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event, "read");
+    await assertProjectOrgAccess(spec.projectId, event, "content-read");
   }
   return spec;
 }
@@ -245,7 +246,7 @@ export async function listExecutionSpecifications(
   event?: unknown,
 ): Promise<ExecutionSpecification[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   const res = await docClient.send(
     new QueryCommand({
@@ -310,11 +311,13 @@ export async function submitExecutionSpecification(
   const spec = await getExecutionSpecification(specId);
   if (!spec) throw new Error(`ExecutionSpecification not found: ${specId}`);
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   execSpecLifecycle.validateTransition(spec.status, "PENDING_REVIEW");
   return updateStatus(specId, spec.version, spec.status, "PENDING_REVIEW", {
     submittedAt: new Date().toISOString(),
+    // CIT-818: recorded so the approver check can refuse the submitter.
+    submittedBy: authContext.userId,
   });
 }
 
@@ -333,11 +336,26 @@ export async function approveExecutionSpecification(
   // in the module (approval changes a governance decision's state), so
   // nothing state-changing may happen before this gate passes.
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   // Strict: an APPROVED spec must not be approved again (that would rewrite
   // approvedAt/approvedBy and re-emit the approval event).
   execSpecLifecycle.validateStrictTransition(spec.status, "APPROVED");
+  // CIT-697: the requester of a specification may not approve it. CIT-818: nor
+  // may anyone who revised it (a revise rewrites the content) or submitted it.
+  // Staged by /citadel/governance/separation-of-duties/<env>; strict refuses
+  // here, before any write or event. A row written before CIT-818 has neither
+  // attribute and is checked against createdBy alone.
+  await enforceSeparationOfDuties({
+    path: "execution_spec",
+    requesterId: spec.createdBy,
+    contributorIds: [
+      spec.submittedBy,
+      ...(Array.isArray(spec.revisedBy) ? spec.revisedBy : []),
+    ],
+    approverId: authContext.userId,
+    resourceId: spec.specId,
+  });
   const now = new Date().toISOString();
   const updated = await updateStatus(
     specId,
@@ -425,7 +443,7 @@ export async function rejectExecutionSpecification(
   let orgAccessError: unknown;
   if (spec && event !== undefined) {
     try {
-      await assertProjectOrgAccess(spec.projectId, event);
+      await assertProjectOrgAccess(spec.projectId, event, "write");
     } catch (err) {
       orgAccessError = err;
     }
@@ -499,13 +517,20 @@ export async function reviseExecutionSpecification(
   const spec = await getExecutionSpecification(specId);
   if (!spec) throw new Error(`ExecutionSpecification not found: ${specId}`);
   if (event !== undefined) {
-    await assertProjectOrgAccess(spec.projectId, event);
+    await assertProjectOrgAccess(spec.projectId, event, "write");
   }
   execSpecLifecycle.validateTransition(spec.status, "DRAFT");
+
+  // CIT-818: every identity that rewrote the content, kept once and in order.
+  const earlier = Array.isArray(spec.revisedBy) ? spec.revisedBy : [];
+  const revisedBy = earlier.includes(authContext.userId)
+    ? earlier
+    : [...earlier, authContext.userId];
 
   return updateStatus(specId, spec.version, spec.status, "DRAFT", {
     structuredPayload: input.structuredPayload,
     narrativeS3Uri: input.narrativeS3Uri,
+    revisedBy,
   });
 }
 

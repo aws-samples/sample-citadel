@@ -27,6 +27,7 @@ import { diffLines, type Change } from 'diff';
 import { FabricationStatusPanel } from './FabricationStatusPanel';
 import { FabricationStatusCard } from './FabricationStatusCard';
 import { PhaseProgressBar } from './PhaseProgressBar';
+import { DesignAssessmentPanel } from './DesignAssessmentPanel';
 import { consentActionForId, recordIntakeConsent } from '../services/intakeConsentService';
 import { useVersionCheck } from '../hooks/useVersionCheck';
 import { useFabricationQueue } from '../hooks/useFabricationQueue';
@@ -718,6 +719,8 @@ export function ProjectWorkspace({ project, onBack }: ProjectWorkspaceProps) {
                 <PhaseProgressBar progress={progress} />
               </div>
             )}
+
+            <DesignAssessmentPanel projectId={project.id} />
 
             {/* Version skew banner */}
             {versionStale && (

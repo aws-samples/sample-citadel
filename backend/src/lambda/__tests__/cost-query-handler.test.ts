@@ -91,6 +91,37 @@ describe("cost-query-handler routing", () => {
     expect(body.buckets[0].key).toBe("app-1");
   });
 
+  test("GET /cost/summary reports how many priced rows use a placeholder price (CIT-709)", async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        ledgerRow({ pricingSource: "placeholder" }),
+        ledgerRow({ pricingSource: "operator" }),
+      ],
+    });
+    const res = await handler(
+      makeEvent({
+        routeKey: "GET /cost/summary",
+        rawPath: "/cost/summary",
+        queryStringParameters: { groupBy: "app" },
+      } as Partial<APIGatewayProxyEventV2WithJWTAuthorizer>),
+    );
+    expect(JSON.parse(res.body!).placeholderPricedRows).toBe(1);
+  });
+
+  test("GET /cost/series reports how many priced rows use a placeholder price (CIT-709)", async () => {
+    ddbMock.on(QueryCommand).resolves({
+      Items: [ledgerRow(), ledgerRow({ pricingSource: "operator" })],
+    });
+    const res = await handler(
+      makeEvent({
+        routeKey: "GET /cost/series",
+        rawPath: "/cost/series",
+        queryStringParameters: { dimension: "org", bucket: "day" },
+      } as Partial<APIGatewayProxyEventV2WithJWTAuthorizer>),
+    );
+    expect(JSON.parse(res.body!).placeholderPricedCount).toBe(1);
+  });
+
   test("GET /cost/summary rejects an invalid groupBy with 400", async () => {
     const event = makeEvent({
       routeKey: "GET /cost/summary",

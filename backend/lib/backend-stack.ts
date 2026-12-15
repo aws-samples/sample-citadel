@@ -38,8 +38,13 @@ import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 import { externalIdLegacyCutoffEnv } from "./external-id-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { crossAccountHopsParameterPath } from "../src/utils/cross-account-hops";
-import { grantLiveRoleRead } from "./live-membership";
+import { docparseBrokerRoleParamName } from "../src/capabilities/docparse/constants";
+import { grantLiveRoleRead, wireLiveMembershipReads } from "./live-membership";
 import { createOnlySsmSeed } from "./create-only-ssm-seed";
+import {
+  roleGateParameterName as roleGateName,
+  roleGateSeedValue,
+} from "./role-gate-mode";
 import {
   PermissionsBoundaries,
   boundaryEnvironment,
@@ -234,6 +239,11 @@ export class BackendStack extends cdk.Stack {
   public readonly programReviewsTable: dynamodb.Table;
   public readonly adrReopenAttemptsTable: dynamodb.Table;
   public readonly registryArn: string;
+  /**
+   * Role of the agent message handler. The invoke role of an approved
+   * platform-account import trusts it (CIT-218); RegistryStack mints the roles.
+   */
+  public agentMessageHandlerRoleArn!: string;
   public readonly registryId: string;
   // Exposed for TelemetryStack (pass-1 cost ledger): the writer Lambda needs
   // read access to model pricing metadata (pass-2 cost computation).
@@ -260,6 +270,7 @@ export class BackendStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: BackendStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // CIT-557: one managed permissions boundary per minted-role family. This
     // is the stack deployed first, so the policies exist before any later
@@ -899,6 +910,32 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
+    // Model prices (CIT-816): the daily sync reads the AWS Price List API
+    // (pricing:GetProducts) and publishes one refresh datapoint per run. The
+    // Price List actions have no resource-level permission or condition key, so
+    // the grant is on "*"; it is held to the one read action the sync calls,
+    // and the sync pins the endpoint region (us-east-1) in code. PutMetricData
+    // has no resource-level scoping either, so the cloudwatch:namespace
+    // condition narrows it to the one namespace the sync writes. The
+    // citadel-model-prices-stale alarm in telemetry-stack.ts reads that metric.
+    modelCatalogSyncFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["pricing:GetProducts"],
+        resources: ["*"],
+      }),
+    );
+    modelCatalogSyncFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["cloudwatch:PutMetricData"],
+        resources: ["*"],
+        conditions: {
+          StringEquals: { "cloudwatch:namespace": "Citadel/CostReconciler" },
+        },
+      }),
+    );
+
     // cdk-nag: the Bedrock discovery actions above are account/region-level
     // enumeration APIs. bedrock:ListFoundationModels and
     // bedrock:ListInferenceProfiles have no resource-level scoping (they
@@ -917,7 +954,12 @@ export class BackendStack extends cdk.Stack {
             "Bedrock discovery actions (ListFoundationModels/ListInferenceProfiles/" +
             "GetFoundationModel/GetInferenceProfile) are read-only and have no " +
             "resource-level scoping; the model set is discovered dynamically each " +
-            "run, so target ARNs are not known ahead of time.",
+            "run, so target ARNs are not known ahead of time. pricing:GetProducts " +
+            "reads the public AWS Price List and the Price List actions have no " +
+            "resource-level permission or condition key, so the grant is on * " +
+            "limited to that one read action (docs/RISK_REGISTER.md). " +
+            "cloudwatch:PutMetricData has no resource-level scoping; the " +
+            "cloudwatch:namespace condition limits it to Citadel/CostReconciler.",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -1203,6 +1245,13 @@ export class BackendStack extends cdk.Stack {
     // backend-stack-split phase 1 (see backend/lib/projects-stack.ts).
     // agentStatusTable stays here (shared with the unmoved
     // agentMessageHandlerFunction) and is passed to ProjectsStack as a prop.
+    // Role-gate mode parameter (seeded below, see "Role gate: flip to strict").
+    // Hoisted because the agent-config resolver reads it too: assertRowOrg
+    // (utils/row-org-access.ts) stages the platform-admin write confinement
+    // by this mode (CIT-657 PR 4).
+    const roleGateParameterName = roleGateName(props.environment);
+    const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
+
     const agentConfigResolverFunction = new lambda.Function(
       this,
       "AgentConfigResolverFunction",
@@ -1252,6 +1301,10 @@ export class BackendStack extends cdk.Stack {
           GOVERNANCE_LEDGER_TABLE: `citadel-governance-ledger-${props.environment}`,
           // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
           ...ledgerRetentionEnv(),
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode on an admin write to another
+          // organisation's row. Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         memorySize: 512,
         timeout: cdk.Duration.seconds(30),
@@ -1303,8 +1356,10 @@ export class BackendStack extends cdk.Stack {
     // (backend-stack-split phase 2, decision 30e6d067).
 
     // Role-gate enforcement mode for project / workflow / tool writes
-    // (utils/write-gate.ts). Seeded at 'shadow' ONLY WHEN ABSENT (decision
-    // 78894f36): a Create-only custom resource calls ssm:PutParameter with
+    // (utils/write-gate.ts). Seeded ONLY WHEN ABSENT (decision 78894f36) with
+    // roleGateSeedValue: 'strict' when the environment name starts with
+    // 'prod', 'shadow' otherwise (lib/role-gate-mode.ts, the release gate's
+    // rule; CIT-657 PR 4): a Create-only custom resource calls ssm:PutParameter with
     // Overwrite=false and tolerates ParameterAlreadyExists, and defines no
     // Update or Delete call. The template deliberately holds no
     // AWS::SSM::Parameter for it, because CloudFormation reapplies a managed
@@ -1313,23 +1368,23 @@ export class BackendStack extends cdk.Stack {
     // mode with `aws ssm put-parameter --overwrite` (docs/RUNBOOKS.md,
     // "Role gate: flip to strict"). An unreadable parameter reads as strict
     // (utils/role-gate-mode.ts), so the seed matters for new environments only.
-    // Consumers (this stack's workflow, tool-config, execution and datastore
-    // resolvers, and the projects stack's project, document-upload,
+    // Consumers (this stack's workflow, tool-config, execution, datastore,
+    // agent-config and integration resolvers, the registry stack's agent-code
+    // resolver, the governance stack's eval and eval-run resolvers, and the
+    // projects stack's project, document-upload,
     // conversation and intake-consent resolvers) reference it by
     // deterministic name.
-    const roleGateParameterName = `/citadel/authz/role-gate/${props.environment}`;
-    const roleGateParameterArn = `arn:aws:ssm:${this.region}:${this.account}:parameter${roleGateParameterName}`;
     new cr.AwsCustomResource(this, "RoleGateModeSeed", {
       onCreate: {
         service: "SSM",
         action: "putParameter",
         parameters: {
           Name: roleGateParameterName,
-          Value: "shadow",
+          Value: roleGateSeedValue(props.environment),
           Type: "String",
           Overwrite: false,
           Description:
-            "Role-gate enforcement mode for project, workflow and tool writes: permissive | shadow | strict",
+            "Role-gate enforcement mode for project, workflow and tool writes and platform-admin write confinement: permissive | shadow | strict. Seeded strict in a production environment, shadow otherwise.",
         },
         physicalResourceId: cr.PhysicalResourceId.of(roleGateParameterName),
         ignoreErrorCodesMatching: "ParameterAlreadyExists",
@@ -1499,6 +1554,14 @@ export class BackendStack extends cdk.Stack {
     this.agentConfigTable.grantReadWriteData(agentConfigResolverFunction);
     // Tag-policy enforcement: read-only access to the organisations table.
     organisationTable.grantReadData(agentConfigResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    agentConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
     // Attestation analysis-role hop: assumes the customer's role with the
     // organisation's external id, so its role is a trust policy principal.
     publishCrossAccountHop(
@@ -1544,6 +1607,17 @@ export class BackendStack extends cdk.Stack {
     // getGovernanceEnforce defaults to 'shadow' internally, so a missing
     // parameter or denied read can never hard-fail an activation.
     this.agentEventBus.grantPutEventsTo(agentConfigResolverFunction);
+
+    // CIT-218: deleting an imported agent deletes its citadel-imp-<id> invoke
+    // role (the policy first, then the role). Delete only: this function cannot
+    // create a role, write a policy or assume one.
+    agentConfigResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["iam:DeleteRole", "iam:DeleteRolePolicy"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
+      }),
+    );
 
     // CIT-244: ListSource metric emission (best-effort). PutMetricData has no
     // resource-level scoping, so Resource must be "*"; the
@@ -1839,8 +1913,19 @@ export class BackendStack extends cdk.Stack {
           // a redeploy if a future runtime SSM read is wired in P3.A.
           OAUTH_DEFAULT_RETURN_URL: oauthReturnUrlValue,
           OAUTH_RETURN_URL_SSM_PARAM: oauthReturnUrlParamName,
+          // CIT-782: PolicyManager sets this boundary on the citadel-int-*
+          // role it mints for an AWS_LAMBDA integration.
+          ...boundaryEnvironment(
+            ["integration"],
+            this.account,
+            props.environment,
+          ),
           // Tag-policy enforcement at create time (CIT-674).
           ORGANIZATIONS_TABLE: organisationTable.tableName,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode on an admin write to another
+          // organisation's row. Unset, the mode resolves to strict.
+          ROLE_GATE_PARAMETER: roleGateParameterName,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "IntegrationResolverFunctionLogs", {
@@ -1889,6 +1974,14 @@ export class BackendStack extends cdk.Stack {
     // CIT-674: createIntegration loads the org tag policy (read-only) and the
     // governance enforcement mode before it writes anything.
     organisationTable.grantReadData(integrationResolverFunction);
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [roleGateParameterArn],
+      }),
+    );
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2010,14 +2103,42 @@ export class BackendStack extends cdk.Stack {
     // re-fetch the live value via the AWS SDK without a redeploy.
     oauthReturnUrlParam.grantRead(integrationResolverFunction);
 
-    // The integration resolver mints no IAM role (it never calls
-    // PolicyManager.ensureRole), so it holds no citadel-int-* minting grant
-    // and is told no boundary ARN (CIT-595). The managed IntegrationRoleBoundary
-    // policy stays: PolicyManager's integration scope and
-    // scripts/attach-permissions-boundaries.ts still name it.
+    // The integration resolver mints the citadel-int-<id> role of an AWS_LAMBDA
+    // integration that names a capability broker (CIT-782): create or write a
+    // role only under the integration boundary, and manage (read, tag, delete)
+    // citadel-int-* roles, which it needs to put a role back when an update or
+    // a create fails. The boundary allows lambda:InvokeFunctionUrl on
+    // citadel-cap-* functions only, so the role can reach nothing else.
+    for (const statement of roleMintingStatements({
+      family: "integration",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      integrationResolverFunction.addToRolePolicy(statement);
+    }
 
-    // The resolver holds no sts:AssumeRole on citadel-int-* either (CIT-643):
-    // no code mints such a role and the resolver never calls PolicyManager.
+    // testIntegration checks a capability broker integration by reading the
+    // broker's function URL configuration (CIT-813): that it exists and
+    // requires AWS_IAM signing. One read action, on the platform's own brokers
+    // of this environment only. It does not invoke a broker.
+    integrationResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["lambda:GetFunctionUrlConfig"],
+        resources: [
+          `arn:aws:lambda:${this.region}:${this.account}:function:citadel-cap-*-${props.environment}`,
+        ],
+      }),
+    );
+
+    // The resolver holds no sts:AssumeRole on citadel-int-* (CIT-643): it
+    // never assumes the roles it mints, and nothing else in this stack does.
     integrationResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -2043,13 +2164,40 @@ export class BackendStack extends cdk.Stack {
         ],
       }),
     );
+    // CIT-740: deleteIntegration emits integration.disconnect.requested with
+    // keepResources=false; this handler then deletes the integration's secret
+    // and its SSM parameters (both named /citadel/integrations/<org>/<type>-<id>)
+    // before the row. Without these grants the deletes were denied and the
+    // credentials outlived the integration. Delete only, same name prefix.
     gatewayRegistrationHandler.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["secretsmanager:GetSecretValue"],
+        actions: [
+          "secretsmanager:GetSecretValue",
+          "secretsmanager:DeleteSecret",
+        ],
         resources: [
           `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*`,
         ],
+      }),
+    );
+    gatewayRegistrationHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:DeleteParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/integrations/*`,
+        ],
+      }),
+    );
+    // CIT-782: deleting an AWS_LAMBDA integration deletes its citadel-int-<id>
+    // role (the policy first, then the role). Delete only: this handler cannot
+    // create a role or write a policy.
+    gatewayRegistrationHandler.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["iam:DeleteRole", "iam:DeleteRolePolicy"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-int-*`],
       }),
     );
     gatewayRegistrationHandler.addToRolePolicy(
@@ -2988,8 +3136,9 @@ export class BackendStack extends cdk.Stack {
     // scoped to the cross-account IAM role namespace (arn:aws:iam::*:role/*).
     // The runtime confused-deputy control is the externalId threaded into the
     // AssumeRole call — the target role must trust Citadel under sts:ExternalId.
-    // Same-account invokes never assume. The role/* wildcard is suppressed
-    // (AwsSolutions-IAM5) in bin/app.ts. The Null condition makes the
+    // A same-account record assumes only its own citadel-imp-* role (below,
+    // CIT-218). The role/* wildcard is suppressed (AwsSolutions-IAM5) in
+    // bin/app.ts. The Null condition makes the
     // externalId an IAM-enforced requirement: an AssumeRole without
     // sts:ExternalId is denied at the STS layer.
     agentMessageHandlerFunction.addToRolePolicy(
@@ -3003,16 +3152,41 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
-    // Grant permissions to invoke Bedrock AgentCore Runtime
+    // CIT-218: an administrator-approved platform-account import is invoked
+    // under its own citadel-imp-<id> role, which names that one target. The
+    // handler assumes only roles of that family; the role's trust policy names
+    // this handler, and the permissions boundary caps what any of them can do.
+    // The external-id Null condition above does not apply: the role is in this
+    // account and is not operator-supplied.
     agentMessageHandlerFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock-agentcore:InvokeAgent",
-          "bedrock:InvokeModel",
-        ],
-        resources: ["*"], // AgentCore agents can be in different regions
+        actions: ["sts:AssumeRole"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
+      }),
+    );
+    this.agentMessageHandlerRoleArn = agentMessageHandlerFunction.role!.roleArn;
+
+    // Grant permissions to invoke Bedrock AgentCore Runtime (CIT-689).
+    // The handler's only Bedrock call is InvokeAgentRuntimeCommand
+    // (agent-message-handler.ts sendMessageToAgentCore, plus the imported
+    // AgentCore adapter), so that is the only action granted. The handler
+    // never calls InvokeModel, and "bedrock-agentcore:InvokeAgent" is not an
+    // AgentCore action. The runtime ARN of the platform's own agents comes
+    // from SSM and is unknown at synth time, so the grant is pinned to
+    // runtime ARNs of THIS account in any region (the account segment cannot
+    // be widened). An IAM wildcard also matches the runtime-endpoint segment
+    // the DEFAULT qualifier adds. Imported runtimes do not use this grant
+    // (CIT-218): a cross-account runtime is reached by assuming the
+    // operator's invoke role, and an approved same-account runtime by
+    // assuming its own citadel-imp-* role (the two sts:AssumeRole statements
+    // above). The runtime/* wildcard is suppressed in bin/app.ts with this
+    // reasoning.
+    agentMessageHandlerFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["bedrock-agentcore:InvokeAgentRuntime"],
+        resources: [`arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`],
       }),
     );
 
@@ -3688,6 +3862,11 @@ export class BackendStack extends cdk.Stack {
           ),
           ENVIRONMENT: props.environment,
           HEALTH_MONITOR_ROLE_PARAM: `/citadel/health-monitor-role-${props.environment}`,
+          // CIT-787: the read-only twin of an S3 store trusts the cap-docparse
+          // broker's role; the arbiter stack writes the ARN to this parameter.
+          DOCPARSE_BROKER_ROLE_PARAM: docparseBrokerRoleParamName(
+            props.environment,
+          ),
           // Organisation-minted STS external id (utils/external-id.ts): the
           // cross-account hops read it from the organisations table. Also
           // tag-policy enforcement at create time (CIT-674).
@@ -3698,6 +3877,11 @@ export class BackendStack extends cdk.Stack {
           ROLE_GATE_PARAMETER: roleGateParameterName,
           // Live role (CIT-551): mode parameter and the membership table.
           ...gateLiveRoleEnv,
+          // deleteDataStore writes a 'datastore-delete-trust-refused' ledger
+          // row when the trust guard refuses the customer-role hop (CIT-652).
+          GOVERNANCE_LEDGER_TABLE: auditLedgerTableName,
+          // Row TTL: the LEDGER_RETENTION_DAYS setting (CIT-649).
+          ...ledgerRetentionEnv(),
         },
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
@@ -3788,6 +3972,33 @@ export class BackendStack extends cdk.Stack {
         resources: [`arn:aws:iam::${this.account}:role/citadel-ds-*`],
       }),
     );
+    // deleteDataStore writes one ledger row when the trust guard refuses the
+    // customer-role hop (CIT-652). PutItem only, like the other ledger writers.
+    dataStoreResolverFunction.addToRolePolicy(auditLedgerPutItemStatement());
+    // CIT-652: the customer-role hop of a cross-account store (hop 1 of
+    // create, connect, test, disconnect and delete; the health monitor does
+    // not take it) and the read-only analysis role the trust guard reads the
+    // customer role's trust policy through. The roles are operator-supplied
+    // and may live in any account, so the grant covers every role outside
+    // this account: NotResource excludes `role/*` of the platform account.
+    // That keeps the platform's own roles (which may trust the account root)
+    // out of reach of this statement. The same-account path does not use it:
+    // it assumes citadel-ds-* through the unconditioned statement above, and
+    // allows in an identity policy add up, so this exclusion narrows only
+    // this statement. The Null condition makes the external id an
+    // IAM-enforced requirement (an assume without one is denied at STS),
+    // behind the runtime check in PolicyManager and the trust guard. cdk-nag
+    // AwsSolutions-IAM5 reads only Resource, so no suppression is needed.
+    dataStoreResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["sts:AssumeRole"],
+        notResources: [`arn:aws:iam::${this.account}:role/*`],
+        conditions: {
+          Null: { "sts:ExternalId": "false" },
+        },
+      }),
+    );
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -3796,13 +4007,15 @@ export class BackendStack extends cdk.Stack {
       }),
     );
 
-    // Grant SSM read for health monitor role ARN lookup
+    // Grant SSM read for the health monitor and cap-docparse broker role ARN lookups
     dataStoreResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["ssm:GetParameter"],
         resources: [
           `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/health-monitor-role-${props.environment}`,
+          // CIT-787: the broker role the read-only twin roles trust.
+          `arn:aws:ssm:${this.region}:${this.account}:parameter${docparseBrokerRoleParamName(props.environment)}`,
         ],
       }),
     );

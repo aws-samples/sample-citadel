@@ -22,13 +22,8 @@ import type {
   InvokeRequest,
   InvokeResponse,
   JsonSchema,
-  VendedCredentials,
 } from "./base";
-import {
-  NO_RESPONSE_TEXT,
-  authHeaderScheme,
-  vendImportCredentials,
-} from "./invoke-support";
+import { NO_RESPONSE_TEXT, authHeaderScheme } from "./invoke-support";
 import type { AuthHeader } from "./invoke-support";
 import { safeFetch } from "../../utils/url-safety";
 import type { DnsLookupFn, SafeFetchTransport } from "../../utils/url-safety";
@@ -263,12 +258,6 @@ export class McpAdapter implements AgentSourceAdapter {
     } catch (err) {
       return { reachable: false, detail: errMessage(err) };
     }
-  }
-
-  async vendCredentials(
-    invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return vendImportCredentials(invocation);
   }
 
   /** POST a JSON-RPC request and return its `result` object ({} on any miss). */

@@ -6,6 +6,19 @@
  * idempotence property. Mirrors the mocking style of
  * agent-config-resolver-registry-crud.test.ts.
  */
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
+// The platform-admin write confinement (CIT-657 PR 6) has its own suite
+// (agent-import-resolver-admin-write-confinement.test.ts); these tests use an
+// auth-event fake that does not carry the claim readers it needs.
+jest.mock("../../utils/platform-admin-confinement", () => ({
+  adminWriteRefused: jest.fn().mockResolvedValue(false),
+}));
+
 import * as fc from "fast-check";
 import { parseLambdaFunctionArn } from "../../utils/import-invoke-identity";
 
@@ -70,7 +83,11 @@ jest.mock("../../services/registry-service", () => {
 const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
+// CIT-775: the conflict match applies the by-id visibility rule, which builds a
+// viewer from the event (roles come from deriveRoles).
+const mockDeriveRoles = jest.fn((..._args: unknown[]): string[] => []);
 jest.mock("../../utils/auth-event", () => ({
+  deriveRoles: (...args: unknown[]) => mockDeriveRoles(...args),
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrgFromEvent(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdminFromEvent(...args),
   hasRoleFromEvent: (...args: unknown[]) => mockHasRoleFromEvent(...args),
@@ -300,16 +317,21 @@ function existingRecord(opts: {
   name: string;
   sourceArn?: string;
   orgId?: string;
+  status?: string;
+  createdBy?: string;
+  kind?: "agent" | "app";
 }) {
   return {
     recordId: opts.recordId,
     name: opts.name,
     description: '{"name":"' + opts.name + '"}',
-    status: "DRAFT",
+    status: opts.status ?? "DRAFT",
     customDescriptorContent: JSON.stringify({
       orgId: opts.orgId ?? ORG,
       manifest: {},
       origin: { sourceArn: opts.sourceArn, ownership: "external" },
+      ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
+      ...(opts.kind ? { citadelKind: opts.kind } : {}),
     }),
     createdAt: new Date("2026-01-01"),
     updatedAt: new Date("2026-01-01"),
@@ -339,6 +361,7 @@ beforeEach(() => {
   // authorized caller set these explicitly.
   mockIsAdminFromEvent.mockReturnValue(false);
   mockHasRoleFromEvent.mockReturnValue(false);
+  mockDeriveRoles.mockReturnValue([]);
   mockListResourcesChecked.mockResolvedValue({
     items: [],
     partial: false,
@@ -743,6 +766,191 @@ describe("importAgent — conflict resolution", () => {
   });
 });
 
+// ── importAgent: conflict match visibility (CIT-775) ─────────────────────
+// The conflict match must be a record the caller may touch through the agent
+// mutators: kind agent only, and another user's DRAFT only for an admin. A match
+// that fails the rule counts as no match, so it is never returned (existingId),
+// linked or replaced.
+describe("importAgent — conflict match visibility (CIT-775)", () => {
+  const callerEvent = {
+    identity: { claims: { "custom:organization": ORG }, sub: "user-1" },
+  };
+  const listOf = (...items: unknown[]) =>
+    mockListResourcesChecked.mockResolvedValue({
+      items,
+      partial: false,
+      droppedCount: 0,
+      throttled: false,
+    });
+  // A non-admin architect who has to supply an invoke role (CIT-477).
+  const asArchitect = () => {
+    mockIsAdminFromEvent.mockReturnValue(false);
+    mockHasRoleFromEvent.mockReturnValue(true);
+    mockDeriveRoles.mockReturnValue(["architect"]);
+  };
+  const architectInput = (overrides: Overrides = {}) =>
+    crossAccountInput({
+      name: "PaymentsAgent",
+      origin: {
+        sourceArn: CROSS_ACCOUNT_RUNTIME_ARN,
+        substrate: "agentcore_runtime",
+        discoveredAt: "2026-06-26T00:00:00.000Z",
+        ownership: "external",
+      },
+      ...overrides,
+    });
+  const othersDraft = (extra: Record<string, unknown> = {}) =>
+    existingRecord({
+      recordId: "rec-hidden",
+      name: "PaymentsAgent",
+      sourceArn: CROSS_ACCOUNT_RUNTIME_ARN,
+      status: "DRAFT",
+      createdBy: "user-2",
+      kind: "agent",
+      ...extra,
+    });
+
+  beforeEach(() => {
+    mockCreateResource.mockImplementation(async (_t: string, id: string) =>
+      existingRecord({ recordId: "rec-new", name: id }),
+    );
+  });
+
+  it("does not overwrite another user's DRAFT agent on replace", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    await importAgent(architectInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not return another user's DRAFT agent on link", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    const result = await importAgent(
+      architectInput({ onConflict: "link" }),
+      callerEvent,
+    );
+
+    expect(mockMapToAgentConfig).not.toHaveBeenCalledWith(
+      expect.objectContaining({ recordId: "rec-hidden" }),
+    );
+    expect(result).not.toEqual(
+      expect.objectContaining({ agentId: "rec-hidden" }),
+    );
+  });
+
+  it("returns no existingId for another user's DRAFT agent", async () => {
+    asArchitect();
+    listOf(othersDraft());
+
+    const result = await importAgent(architectInput(), callerEvent);
+
+    expect(result).not.toHaveProperty("conflict");
+    expect(result).not.toHaveProperty("existingId");
+  });
+
+  it("treats a hidden source-ARN match like a name match: no match", async () => {
+    asArchitect();
+    listOf(othersDraft({ name: "SomethingElse" }));
+
+    const result = await importAgent(architectInput(), callerEvent);
+
+    expect(result).not.toHaveProperty("existingId");
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to a visible name match when the source-ARN match is hidden", async () => {
+    asArchitect();
+    listOf(
+      othersDraft({ name: "SomethingElse" }),
+      existingRecord({
+        recordId: "rec-visible",
+        name: "PaymentsAgent",
+        sourceArn: "arn:other",
+        status: "APPROVED",
+        createdBy: "user-2",
+        kind: "agent",
+      }),
+    );
+
+    const result = (await importAgent(
+      architectInput(),
+      callerEvent,
+    )) as ImportConflictResult;
+
+    expect(result.existingId).toBe("rec-visible");
+    expect(result.reason).toBe("name");
+  });
+
+  it.each(["replace", "link", undefined])(
+    "never matches an app record, even for an admin (onConflict=%s)",
+    async (onConflict) => {
+      mockIsAdminFromEvent.mockReturnValue(true);
+      mockDeriveRoles.mockReturnValue(["admin"]);
+      listOf(
+        existingRecord({
+          recordId: "rec-app",
+          name: "PaymentsAgent",
+          sourceArn: SOURCE_ARN,
+          status: "APPROVED",
+          kind: "app",
+        }),
+      );
+
+      const result = await importAgent(
+        validInput(onConflict ? { onConflict } : {}),
+        callerEvent,
+      );
+
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+      expect(result).not.toHaveProperty("existingId");
+      expect(mockMapToAgentConfig).not.toHaveBeenCalledWith(
+        expect.objectContaining({ recordId: "rec-app" }),
+      );
+    },
+  );
+
+  it("still replaces the caller's own DRAFT agent", async () => {
+    asArchitect();
+    const own = othersDraft({ createdBy: "user-1" });
+    listOf(own);
+    mockUpdateResource.mockResolvedValue(own);
+
+    await importAgent(architectInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    expect(mockUpdateResource.mock.calls[0][1]).toBe("rec-hidden");
+  });
+
+  it("still links another user's APPROVED agent", async () => {
+    asArchitect();
+    const approved = othersDraft({ status: "APPROVED" });
+    listOf(approved);
+
+    await importAgent(architectInput({ onConflict: "link" }), callerEvent);
+
+    expect(mockMapToAgentConfig).toHaveBeenCalledWith(approved);
+    expect(mockCreateResource).not.toHaveBeenCalled();
+  });
+
+  it("lets an admin replace another user's DRAFT agent", async () => {
+    mockIsAdminFromEvent.mockReturnValue(true);
+    mockDeriveRoles.mockReturnValue(["admin"]);
+    const draft = othersDraft({ sourceArn: SOURCE_ARN });
+    listOf(draft);
+    mockUpdateResource.mockResolvedValue(draft);
+
+    await importAgent(validInput({ onConflict: "replace" }), callerEvent);
+
+    expect(mockUpdateResource).toHaveBeenCalledTimes(1);
+    expect(mockUpdateResource.mock.calls[0][1]).toBe("rec-hidden");
+  });
+});
+
 // ── importAgent: invocation auth-secret storage (US-IMP) ─────────────────
 // On a record-creating import (create / replace / copy) a caller-submitted RAW
 // invocationSecret is persisted to Secrets Manager (mocked credential-manager)
@@ -890,24 +1098,31 @@ describe("importAgent — invocation auth-secret storage", () => {
     warnSpy.mockRestore();
   });
 
-  it("uses a pre-existing invocationSecretRef as-is and does NOT call the secret store", async () => {
-    mockCreateResource.mockResolvedValue(
-      existingRecord({
-        recordId: "rec-1",
-        name: "PaymentsAgent",
-        sourceArn: SOURCE_ARN,
-      }),
-    );
-
-    await importAgent(
-      withAuth({ mode: "API_KEY", secretRef: "preexisting-ref-1" }),
-      eventWithOrg,
-    );
+  it("refuses a caller-supplied secretRef: no secret store call, no record written (CIT-776)", async () => {
+    await expect(
+      importAgent(
+        withAuth({ mode: "API_KEY", secretRef: "preexisting-ref-1" }),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
 
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
-    expect(stampedMeta()?.invocation?.auth?.secretRef).toBe(
-      "preexisting-ref-1",
-    );
+    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(mockUpdateResource).not.toHaveBeenCalled();
+  });
+
+  it("refuses a caller-supplied secretRef sent together with a raw secret", async () => {
+    await expect(
+      importAgent(
+        withAuth(
+          { mode: "API_KEY", secretRef: "preexisting-ref-1" },
+          { invocationSecret: "raw-secret-value" },
+        ),
+        eventWithOrg,
+      ),
+    ).rejects.toThrow(/invocationSecretRef/);
+    expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
+    expect(mockCreateResource).not.toHaveBeenCalled();
   });
 
   it("stores nothing and sets no secretRef when neither raw secret nor ref is provided", async () => {
@@ -1189,20 +1404,21 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
   });
 
-  it("rejects a client-supplied invocationExternalId and writes nothing", async () => {
+  it("does not copy a stray flat invocationExternalId (the schema refuses the field before the resolver)", async () => {
     created();
 
-    await expect(
-      importAgent(
-        validInput({
-          invocationRoleArn: INVOKE_ROLE_ARN,
-          invocationExternalId: INVOKE_EXTERNAL_ID,
-        }),
-        eventWithOrg,
-      ),
-    ).rejects.toThrow(MINTED);
+    await importAgent(
+      validInput({
+        invocationRoleArn: INVOKE_ROLE_ARN,
+        invocationExternalId: INVOKE_EXTERNAL_ID,
+      }),
+      eventWithOrg,
+    );
 
-    expect(mockCreateResource).not.toHaveBeenCalled();
+    expect(stampedInvocation()?.roleArn).toBe(INVOKE_ROLE_ARN);
+    expect(stampedInvocation()?.externalId).toBeUndefined();
+    expect(stampedInvocation()?.externalIdRef).toBeUndefined();
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
     expect(mockStoreAgentInvocationSecret).not.toHaveBeenCalled();
   });
 
@@ -1217,22 +1433,22 @@ describe("importAgent — invocation roleArn / organisation external id", () => 
     expect(persistedPayload()).not.toContain("nested-ext-9");
   });
 
-  it("handler: a flat invocationExternalId is rejected end-to-end", async () => {
+  it("handler: a stray flat invocationExternalId is not persisted end-to-end", async () => {
     created();
 
-    await expect(
-      handler({
-        info: { fieldName: "importAgent" },
-        arguments: {
-          input: validFlatInput({
-            invocationRoleArn: INVOKE_ROLE_ARN,
-            invocationExternalId: INVOKE_EXTERNAL_ID,
-          }),
-        },
-        identity: eventWithOrg.identity,
-      }),
-    ).rejects.toThrow(MINTED);
-    expect(mockCreateResource).not.toHaveBeenCalled();
+    await handler({
+      info: { fieldName: "importAgent" },
+      arguments: {
+        input: validFlatInput({
+          invocationRoleArn: INVOKE_ROLE_ARN,
+          invocationExternalId: INVOKE_EXTERNAL_ID,
+        }),
+      },
+      identity: eventWithOrg.identity,
+    });
+
+    expect(mockCreateResource).toHaveBeenCalledTimes(1);
+    expect(persistedPayload()).not.toContain(INVOKE_EXTERNAL_ID);
   });
 
   it("a cross-account role needs no client id: the org id must resolve, nothing is stored", async () => {
@@ -1787,7 +2003,7 @@ describe("buildImportDescriptor", () => {
     ).toBe(false);
   });
 
-  it("carries invocationRoleArn + invocationExternalId as top-level descriptor fields (and omits when absent)", () => {
+  it("carries invocationRoleArn as a top-level descriptor field, never invocationExternalId (and omits when absent)", () => {
     const withRole = buildImportDescriptor(
       validFlatInput({
         invocationRoleArn: INVOKE_ROLE_ARN,
@@ -1795,7 +2011,8 @@ describe("buildImportDescriptor", () => {
       }),
     );
     expect(withRole.invocationRoleArn).toBe(INVOKE_ROLE_ARN);
-    expect(withRole.invocationExternalId).toBe(INVOKE_EXTERNAL_ID);
+    // A stray flat external id is not copied onto the descriptor.
+    expect("invocationExternalId" in withRole).toBe(false);
     // Not pre-nested into invocation at the mapping layer — importAgent stamps it.
     const inv = withRole.invocation as {
       roleArn?: string;

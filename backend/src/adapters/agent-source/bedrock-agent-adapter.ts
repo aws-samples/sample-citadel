@@ -48,7 +48,6 @@ import type {
   InvokeRequest,
   InvokeResponse,
   JsonSchema,
-  VendedCredentials,
 } from "./base";
 import type { CommandSender } from "./invoke-support";
 import {
@@ -56,7 +55,6 @@ import {
   bytesToString,
   collectOpenApi,
   isAsyncIterable,
-  vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
 import { authorizeImportInvoke } from "../../utils/import-invoke-identity";
@@ -393,12 +391,6 @@ export class BedrockAgentAdapter implements AgentSourceAdapter {
       }
       throw err;
     }
-  }
-
-  async vendCredentials(
-    invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return vendImportCredentials(invocation);
   }
 
   /** Resolve the control-plane sender, building a real client when none injected. */

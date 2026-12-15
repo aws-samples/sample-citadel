@@ -49,6 +49,8 @@ export interface CostSummaryResponse {
   totalCostMicros: number;
   pricedRows: number;
   unpricedRows: number;
+  /** Priced rows costed with a placeholder price that has no dated source. Absent from older API deployments. */
+  placeholderPricedRows?: number;
   estimate: true;
   truncated: boolean;
   buckets: CostSummaryBucket[];
@@ -72,6 +74,8 @@ export interface CostSeriesResponse {
   estimate: true;
   truncated: boolean;
   unpricedCount: number;
+  /** Priced rows costed with a placeholder price that has no dated source. Absent from older API deployments. */
+  placeholderPricedCount?: number;
   points: CostSeriesPoint[];
 }
 

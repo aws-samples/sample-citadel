@@ -4,15 +4,20 @@ Resolves the effective model for a requested slot by walking a precedence
 chain of configured defaults, validating each candidate against the slot's
 requirements, and mapping the chosen catalog entry to a region-appropriate
 inference profile. No I/O, no AWS clients, no environment reads, no global
-state. The fallback default is supplied by the caller as an argument rather
-than hardcoded here, and every cross-region prefix is derived from
-``cross_region_prefix``.
+state, apart from the counted warning for an unlisted region
+(``count_unlisted_region``). The fallback default is supplied by the caller as
+an argument rather than hardcoded here, and every cross-region prefix is
+derived from ``known_region_prefix``.
 """
 from __future__ import annotations
 
 from typing import Mapping, Optional
 
-from region import cross_region_prefix, known_region_prefix
+from region import (
+    count_unlisted_region,
+    known_region_prefix,
+    refuse_strict_unlisted_region,
+)
 from model_types import (
     CatalogEntry,
     InvocationMode,
@@ -70,18 +75,39 @@ def resolve_profile(
 
     Under strict locality only a known regional profile is acceptable, and a
     region whose prefix is not recognised is rejected rather than mapped to
-    'us'; otherwise a regional profile is preferred, a global profile is the next
-    fallback, and finally an id is constructed from the region prefix and the
-    entry's base model id.
+    'us'. Outside strict locality a regional profile is preferred, a global
+    profile is the next fallback, and finally an id is constructed from the
+    region prefix and the entry's base model id.
+
+    A region the table does not list (including ``us-gov-*`` and ``cn-*``) has
+    no prefix and never maps to 'us'. Outside strict locality such a region
+    uses the entry's global profile with a counted warning; an entry without a
+    global profile is rejected (``None``) so resolution falls through to the
+    next candidate, and no id is constructed.
     """
-    if locality_mode == LocalityMode.STRICT and known_region_prefix(region) is None:
+    prefix = known_region_prefix(region)
+
+    if prefix is None:
+        if locality_mode == LocalityMode.STRICT:
+            return (
+                None,
+                ProfileScope.NONE,
+                (f"unrecognised region '{region}' has no known regional profile prefix under strict data locality",),
+            )
+        count_unlisted_region(region, 'resolver')
+        global_profile = entry.region_profiles.get('global')
+        if global_profile:
+            return (
+                global_profile,
+                ProfileScope.GLOBAL,
+                (f"unrecognised region '{region}' has no regional profile prefix; using global profile",),
+            )
         return (
             None,
             ProfileScope.NONE,
-            (f"unrecognised region '{region}' has no known regional profile prefix under strict data locality",),
+            (f"unrecognised region '{region}' has no regional profile prefix and the model has no global profile",),
         )
 
-    prefix = cross_region_prefix(region)
     regional = entry.region_profiles.get(prefix)
     global_profile = entry.region_profiles.get('global')
 
@@ -128,7 +154,10 @@ def resolve_model(
     Walks the precedence chain and returns the first candidate that is
     present in the catalog, valid for the slot, and resolvable to a profile.
     If nothing resolves, returns the caller-supplied bootstrap default. Total
-    for valid dataclass inputs: never raises for normal input.
+    for valid dataclass inputs, with one exception: under strict data locality
+    in a region the prefix table does not list, the bootstrap default is a
+    global id that could leave the region, so this counts the refusal and
+    raises ``StrictLocalityUnavailableError`` instead of returning it.
     """
     for source, key in candidate_chain(slot, agent_id, config):
         entry = catalog.get(key)
@@ -144,6 +173,9 @@ def resolve_model(
             profile_scope=scope,
             warnings=warnings,
         )
+
+    if config.locality_mode == LocalityMode.STRICT and known_region_prefix(region) is None:
+        refuse_strict_unlisted_region(region, 'resolver')
 
     return ResolvedModel(
         model_id=bootstrap_default_model_id,

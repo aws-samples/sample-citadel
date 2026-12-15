@@ -17,6 +17,8 @@
  * per org, matching the model-catalog's per-model single-currency rows).
  */
 
+import { isPlaceholderPricingSource } from "./pricing-source";
+
 export type SummaryGroupBy = "app" | "agent" | "model" | "project";
 export type SeriesBucket = "hour" | "day";
 
@@ -33,6 +35,10 @@ export interface CostLedgerRowForAggregation {
   tokenCost: number | null;
   currency: string | null;
   priced: boolean;
+  /** CIT-709, additive/nullable: where the price used for this row came from.
+   * A priced row whose source is not "operator" (or has none) is counted as
+   * placeholder priced: its price has no dated source. */
+  pricingSource?: string | null;
   /** CIT-102 §5, additive/nullable: true on rows written by an eval-run
    * dispatch. Rows carrying this flag are excluded from org rollups here —
    * eval spend must never enter a customer-facing cost summary/series. */
@@ -60,6 +66,8 @@ export interface SummaryResult {
   totalCostMicros: number;
   pricedRows: number;
   unpricedRows: number;
+  /** Priced rows whose price has no dated source (CIT-709). */
+  placeholderPricedRows: number;
   buckets: SummaryBucket[];
 }
 
@@ -74,6 +82,8 @@ export interface SeriesPoint {
 export interface SeriesResult {
   points: SeriesPoint[];
   unpricedCount: number;
+  /** Priced rows whose price has no dated source (CIT-709). */
+  placeholderPricedCount: number;
 }
 
 const UNASSIGNED = "unassigned";
@@ -107,6 +117,7 @@ export function aggregateSummary(
   let totalCostMicros = 0;
   let pricedRows = 0;
   let unpricedRows = 0;
+  let placeholderPricedRows = 0;
 
   for (const row of rows) {
     // CIT-102 §5: eval-context rows never enter org rollups — skip before
@@ -139,6 +150,9 @@ export function aggregateSummary(
       bucket.tokenCost += row.tokenCost ?? 0;
       totalCostMicros += row.costMicros;
       pricedRows += 1;
+      if (isPlaceholderPricingSource(row.pricingSource)) {
+        placeholderPricedRows += 1;
+      }
     } else {
       bucket.unpricedRows += 1;
       unpricedRows += 1;
@@ -149,6 +163,7 @@ export function aggregateSummary(
     totalCostMicros,
     pricedRows,
     unpricedRows,
+    placeholderPricedRows,
     buckets: Array.from(buckets.values()).sort((a, b) =>
       a.key.localeCompare(b.key),
     ),
@@ -178,6 +193,7 @@ export function aggregateSeries(
   const keyFor = bucket === "hour" ? hourBucketKey : dayBucketKey;
   const points = new Map<string, SeriesPoint>();
   let unpricedCount = 0;
+  let placeholderPricedCount = 0;
 
   for (const row of rows) {
     // CIT-102 §5: eval-context rows never enter org time series — skip
@@ -199,6 +215,9 @@ export function aggregateSeries(
 
     if (row.priced && row.costMicros !== null) {
       point.costMicros += row.costMicros;
+      if (isPlaceholderPricingSource(row.pricingSource)) {
+        placeholderPricedCount += 1;
+      }
     } else {
       point.unpricedRows += 1;
       unpricedCount += 1;
@@ -208,5 +227,6 @@ export function aggregateSeries(
   return {
     points: Array.from(points.values()).sort((a, b) => a.t.localeCompare(b.t)),
     unpricedCount,
+    placeholderPricedCount,
   };
 }

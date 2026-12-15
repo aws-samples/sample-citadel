@@ -6,16 +6,16 @@
   "type": "commonjs",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "smoke": "ts-node run-smoke.ts"
+    "build": "tsc",
+    "smoke": "npm run build && node dist/run-smoke.js"
   },
   "dependencies": {
-    "@aws-sdk/client-cognito-identity-provider": "3.1185.0",
-    "@aws-sdk/client-dynamodb": "3.1185.0",
-    "@aws-sdk/lib-dynamodb": "3.1185.0"
+    "@aws-sdk/client-cognito-identity-provider": "3.1189.0",
+    "@aws-sdk/client-dynamodb": "3.1189.0",
+    "@aws-sdk/lib-dynamodb": "3.1189.0"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
-    "ts-node": "10.9.2",
+    "@types/node": "26.6.12",
     "typescript": "7.0.2"
   }
 }

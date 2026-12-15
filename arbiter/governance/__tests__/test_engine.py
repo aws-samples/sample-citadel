@@ -213,7 +213,6 @@ def test_constitutional_eq_violation_overrides_permit() -> None:
     unit = make_unit("unit-ok")
     layer = ConstitutionalLayer(
         layer_id="global-constitution",
-        layer_type="global",
         rules=[{"field": "x", "operator": "eq", "value": True}],
     )
     engine = GovernanceEngine(
@@ -238,7 +237,6 @@ def test_constitutional_review_returns_none_when_all_rules_pass() -> None:
     unit = make_unit("unit-ok")
     layer = ConstitutionalLayer(
         layer_id="global-constitution",
-        layer_type="global",
         rules=[{"field": "x", "operator": "eq", "value": True}],
     )
     engine = GovernanceEngine(
@@ -285,7 +283,6 @@ def test_constitutional_operators(operator, ctx_value, rule_value, should_deny) 
     unit = make_unit("u")
     layer = ConstitutionalLayer(
         layer_id="layer-1",
-        layer_type="global",
         rules=[{"field": "metric", "operator": operator, "value": rule_value}],
     )
     engine = GovernanceEngine(
@@ -347,7 +344,6 @@ def test_case_law_permit_is_reviewed_by_constitution() -> None:
     )
     layer = ConstitutionalLayer(
         layer_id="safety-layer",
-        layer_type="global",
         rules=[{"field": "safety_checked", "operator": "eq", "value": True}],
     )
     engine = GovernanceEngine(
@@ -376,7 +372,6 @@ def test_case_law_permit_survives_when_constitution_passes() -> None:
     )
     layer = ConstitutionalLayer(
         layer_id="safety-layer",
-        layer_type="global",
         rules=[{"field": "safety_checked", "operator": "eq", "value": True}],
     )
     engine = GovernanceEngine(
@@ -404,7 +399,6 @@ def test_case_law_deny_does_not_run_constitutional_review() -> None:
     # Add a constitutional rule that WOULD pass — but we never reach it.
     layer = ConstitutionalLayer(
         layer_id="layer-1",
-        layer_type="global",
         rules=[{"field": "x", "operator": "eq", "value": True}],
     )
     engine = GovernanceEngine(

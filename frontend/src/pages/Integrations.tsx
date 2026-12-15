@@ -35,7 +35,7 @@ import { integrationServiceBackend, Integration as BackendIntegration } from "@/
 import { IntegrationCard } from "@/components/IntegrationCard";
 import { ConnectorTypeSelector } from "@/components/ConnectorTypeSelector";
 import { DynamicConnectorForm, type ConnectorFormData } from "@/components/DynamicConnectorForm";
-import { type ConnectorType, getConnectorDefinition, type IntegrationType } from "@/config/connectorRegistry";
+import { type ConnectorType, getConnectorDefinition, isBrokerFunctionArn, type IntegrationType } from "@/config/connectorRegistry";
 import { PageContainer } from "@/components/PageContainer";
 import { SearchInput } from "@/components/SearchInput";
 import { navigateExternal } from "@/utils/navigation";
@@ -351,7 +351,17 @@ export function Integrations() {
       
       console.log('createIntegration returned successfully:', result);
       
-      setMessage({ type: 'success', text: `${formData.name} created successfully! Your credentials are securely saved. Click "Test Connection" to verify, then "Connect" to activate.` });
+      // A capability broker integration holds no credentials and is not
+      // connected to the gateway: it is usable once created, and the test only
+      // checks that the broker exists.
+      const isBrokerIntegration =
+        selectedConnectorType.id === 'AWS_LAMBDA' && isBrokerFunctionArn(config.lambdaArn);
+      setMessage({
+        type: 'success',
+        text: isBrokerIntegration
+          ? `${formData.name} created successfully! A capability broker integration needs no Connect step. Click "Test Connection" to check that the broker exists.`
+          : `${formData.name} created successfully! Your credentials are securely saved. Click "Test Connection" to verify, then "Connect" to activate.`,
+      });
       setAddDialogOpen(false);
       setSelectedConnectorType(null);
       setShowConnectorSelector(true);

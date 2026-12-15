@@ -19,10 +19,12 @@ only path that reserves against the ledger and can be fenced by
 resolver that synchronously `RequestResponse`-invokes the arbiter worker
 wrapper with a `{kind: 'tool-run'}` request. The worker's
 `tool_run_handler.process_tool_run` reuses the SAME governance
-(`record_governance_decision`) and idempotency (`execute_idempotent`
-reserve→execute→finalize) seams as an in-agent tool call, so a console "Run
-tool" and an autonomous agent's tool call can never diverge on auditability
-(board task 10c3bf48). This replaced the ungoverned in-Lambda `vm` sandbox
+(`record_governance_decision`, the organisation's approval policies as the
+supervisor path evaluates them, and the `APPROVAL_REQUIRED_TOOLS` set, all
+keyed on the tool's name; see `GOVERNANCE_POLICY_MODEL.md` section 9.3) and
+idempotency (`execute_idempotent` reserve→execute→finalize) seams as an
+in-agent tool call, so a console "Run tool" and an autonomous agent's tool
+call can never diverge on auditability (board task 10c3bf48, CIT-741). This replaced the ungoverned in-Lambda `vm` sandbox
 (`backend/src/lambda/tool-sandbox.ts`, deleted in Slice 2), which ran a
 tool's code directly in a Node `vm` with no ledger reservation at all.
 
@@ -69,6 +71,38 @@ tool's code directly in a Node `vm` with no ledger reservation at all.
   ∧ no bypass path ∧ a generation actually threaded. It is not a standalone
   guarantee for a call that never reserves.
 - Concurrent-loser *result delivery* (not *execution*) remains best-effort.
+- A call that holds **no node-scope approval grant** is deduplicated by its
+  position in the attempt only. A replayed model run that issues one other call
+  first lands such a call at a new `callIndex`, misses its row and runs it
+  again. A call that holds a grant has the identity row below.
+
+## Replay by call identity (approved calls)
+
+An approved call is re-armed when a later approval on the same node is decided
+(`GOVERNANCE_POLICY_MODEL.md` section 9.5), because the node's unfinished turn
+is replayed from its start and the replay must pass the gate again. Position
+alone cannot tell the replay that the call already ran, so a call whose call
+key is among the node-scope grants of the dispatch (`CITADEL_APPROVED_TOOL_CALLS`)
+is also recorded under a second row of the same partition:
+
+`nodeId#toolName#argsHash#<occurrence>`
+
+`occurrence` counts the identical calls (same tool, same canonical arguments)
+the attempt has made, starting at 0, so two identical calls stay two calls. The
+hook reads the identity row first and returns the recorded result when it is
+`completed`. Otherwise it reserves the positional row, then the identity row,
+runs the tool, and finalizes both. An identity row that is `in_flight` refuses
+the call (retryable, no side effect, the positional reservation is released). A
+`failed` identity row does not block a later call. A `bypass` tool and a
+compensation call keep their positional key only. The identity key cannot equal
+a positional or a compensation key for any node id: it ends in `#<digits>`, so
+its last 64 characters hold a `#`, which a positional key's last 64 hex digits
+never do.
+
+The client token of a grant-holding call is `sha256(pk|identity sk)`, so a
+target that deduplicates on it sees the same token wherever the replay issues
+the call. After the rollout, a call that was approved before it sees one new
+token for the same call.
 
 ## Client-token passthrough (optional, per tool)
 

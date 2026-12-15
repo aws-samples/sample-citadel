@@ -260,6 +260,8 @@ When a tool is created that uses an integration, the tool's `ToolConfig` include
 }
 ```
 
+A tool configuration may hold at most one external binding, counted across `integrationBindings` and `dataStoreBindings` together (one integration or one data store). The tool circuit breaker resolves a tool to its first external binding only (`arbiter/governance/tool_breaker_logic.py`), so `createToolConfig` and `updateToolConfig` refuse a configuration with a second one with a validation error that names this rule. An update is checked against the bindings the tool will hold afterwards (the bindings the request sends, and the stored ones for a list it leaves out), and only when the request sends a binding list; a stored tool that already has more than one binding is not rewritten, and an update that sends no binding list (for example a state change) still succeeds. The check lives in the resolver, so tools written by the Fabricator are not covered by it.
+
 Each binding declares:
 
 - Which integration the tool uses (`integrationId`)
@@ -281,7 +283,7 @@ The direction field lives on bindings, not on DataStore or Integration items. Th
 
 ### Scoped IAM Roles
 
-Each integration gets a dedicated IAM role: `citadel-int-{integrationId}`. When an agent runs a tool with integration bindings, the Worker_Wrapper aggregates all binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials.
+Each data store gets a dedicated IAM role: `citadel-ds-{dataStoreId}`. Only an `AWS_LAMBDA` integration that names a capability broker gets a scoped role, `citadel-int-{integrationId}` (CIT-782): it may invoke that one broker's function URL, is deleted with the integration, and no agent role may assume it (CIT-678). Every other integration has no role. When an agent runs a tool with data store bindings, the Worker_Wrapper aggregates the binding IDs and passes them to the Credential Vender, which assumes the scoped roles via STS to provide least-privilege temporary credentials. A tool with integration bindings and no data store binding gets no scoped credentials: the governed tool run refuses it with `CREDENTIAL_VEND_FAILED`, and the Credential Vender refuses an integration-only request. Set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets it today, so an operator edits the tool record.
 
 ### S3 Bucket Names and Ownership (CREATE_NEW)
 
@@ -313,11 +315,22 @@ Trust policy to give the customer for the role named in `crossAccountRoleArn`. T
 
 Each deployment has its own role ARN, so do not type it from this page. An admin opens Team > Organisations, loads the Trust policy under the organisation's External ID control, and copies the live ARNs and id from there (the same policy lists every cross-account hop's role; a data store role needs only the `datastore` one). Recreating the platform role changes its ARN, so re-apply the policy afterwards. The query behind the panel is `Query.organizationTrustPolicy`; see [Organisation External Id](AGENT_IMPORT.md#organisation-external-id).
 
-Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `testDataStoreConnection`. Not covered: `disconnectDataStore`, `deleteDataStore` and the health monitor assume `citadel-ds-{id}` without the customer-role hop or an id; that behaviour predates this change and is unchanged. Integrations have no cross-account role hop today, so nothing changes for them.
+Covered hops: `createDataStore` (provision and connect), `connectDataStore`, `testDataStoreConnection`, `disconnectDataStore` and `deleteDataStore`. Create, connect and test fail closed when the hop cannot be set up. Disconnect and delete act on a record that already exists:
 
-**Trust-policy inspection.** Before hop 1 assumes `crossAccountRoleArn`, Citadel reads that role's trust policy and refuses the role when a statement that lets the platform assume it has no `sts:ExternalId` condition equal to the organisation's id, or trusts the platform account root instead of the published hop roles (`utils/cross-account-trust-guard.ts`, run inside `PolicyManager.assumeScopedRole`). The policy is read through an optional read-only analysis role in the same account, named by `config.analysisRoleArn` (an IAM role ARN in the account of `crossAccountRoleArn`; anything else fails validation at create, connect and test). The analysis role's own trust policy is checked first, with the same rules. Under `strict` governance mode an unsafe role, or one Citadel cannot read (no analysis role, an analysis role it cannot assume), is refused with an error that lists the findings; under `shadow` and `permissive` the store proceeds and the refusal is counted as `CrossAccountTrustWouldBlock` (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). An administrator can register the exact `crossAccountRoleArn` for the organisation with `Mutation.setOrganizationTrustedRoleArns` (its analysis role needs no registration: the guard never decides on it for a data store); a registered role skips the inspection and is counted as `CrossAccountTrustAllowlisted`, while another role in the same account is still inspected. The earlier account-level allowlist (`setOrganizationTrustedAccounts`) exempts nothing now: a data store whose role sat in a listed account is inspected again. Because the data store resolver cannot assume the analysis role (below), under `strict` such a data store is refused from the deploy until its `crossAccountRoleArn` is registered by ARN, whatever its trust policy says. Registering needs the new mutation or panel, which exist only after the deploy (`npm run organizations:scan-trusted-accounts` lists the roles to re-enter; run it before the deploy). Findings, modes, metrics and the allowlist are described in [Trust-policy inspection before a cross-account assume](AGENT_IMPORT.md#trust-policy-inspection-before-a-cross-account-assume).
+- **`disconnectDataStore`** takes the same two hops as connect, with the external id of the store's organisation (`lambda/datastore-cross-account.ts`, shared with the other paths). Under `strict`, when the trust guard refuses the customer role, the call fails with the guard's error before the adapter is called and before the status changes. Under `shadow` and `permissive` the refusal is only counted, as for connect. A stored cross-account configuration that fails validation (a malformed `crossAccountRoleArn`, or a `config.analysisRoleArn` that is not an IAM role in the account of `crossAccountRoleArn`) is treated the same way under `strict`: the call is refused and nothing changes. Any other failure to obtain credentials (STS answering AccessDenied, or a hop that cannot be set up because the organisation has no external id) is logged and the call goes on without scoped credentials, as before.
+- **`deleteDataStore`** takes the same hop. When the trust guard refuses the customer role under `strict`, the delete still finishes, so a store whose customer role has become untrustworthy can be removed. It writes one governance-ledger row first (scope `datastore-delete-trust-refused`, `deny`, filed under the store's organisation; ids and the store type only, no role ARN or account id). If that row cannot be written, the delete fails and nothing has been removed. Then it skips only the customer-side `adapter.disconnect`, and completes the platform-side clean-up as before: deprovision of infrastructure Citadel created, the secret, the `citadel-ds-{id}` role and the record. After the guard refuses, nothing more reaches the customer's account: the customer role is not assumed and `adapter.disconnect` is not called. The guard's own read-only inspection (an assume of `config.analysisRoleArn` and `iam:GetRole`) runs before it refuses, unless the refusal comes from a missing analysis role or a cached verdict. The result message says the disconnect was skipped. A stored cross-account configuration that fails validation (see `analysisRoleArn` below) is handled the same way under `strict`: the ledger row, then the platform-side clean-up, with no customer-side call. Under `shadow`, `permissive` or a role registered for the organisation the hop is not refused and the delete runs as before.
+- **The health monitor does not take the hop.** It runs on a schedule with no caller. A store whose `crossAccountRoleArn` is in another account is not probed: the monitor assumes no role, calls no trust guard, reads no organisation row and leaves the stored status unchanged (`CONNECTED` stays `CONNECTED`, `ERROR` stays `ERROR`). The reason, `not probed (cross-account)`, is the `notProbedReason` property of the store's log line (`component` `HealthMonitor`), and the run summary counts these stores as `notProbed`, not as healthy or unhealthy. A cross-account store is therefore tested only by `testDataStoreConnection`, and its status changes only through connect and disconnect: `testDataStoreConnection` returns its result without writing the status. The monitor learns that the role is in another account from its own function ARN, so this takes no STS call.
+- A store with no `crossAccountRoleArn` makes a single assume of `citadel-ds-{id}` from the platform identity, with no external id, on every path. A store whose `crossAccountRoleArn` is in the platform account makes the calls it made before: create, connect and test assume that role first, without an external id; delete, disconnect and the health monitor assume `citadel-ds-{id}` directly.
 
-The datastore resolver's IAM role can assume only `citadel-ds-*` roles today (`backend/lib/backend-stack.ts`), not a customer's analysis role, so under `strict` a cross-account data store whose role is not registered by ARN is refused until that grant exists. Granting it is a separate IAM change.
+`config.crossAccountRoleArn` is fixed when the data store is created. `updateDataStore` refuses a config that sets, changes or removes it, with the message `Config field "crossAccountRoleArn" cannot be set, changed or removed after the data store is created`. To use a different role, delete the data store and create it again.
+
+The endpoint fields of a store whose adapter sends the stored credential are fixed in the same way (CIT-807): Databricks `host` and `httpPath`; Snowflake `accountIdentifier`, `warehouse` and `database`; `host`, `port` and `baseUrl` of the external types (`EXTERNAL_*`). `updateDataStore` keeps a recorded value that the new config omits and refuses a different value with `Config field "<key>" cannot be changed after the data store is created`, before it reads the stored secret or writes anything. Without the pin a member who passed the write gate could point a colleague's Databricks `host` at a server they run and call `testDataStoreConnection`, which sends the stored token there. A host that differs only in case or surrounding spaces counts as the same host (the recorded spelling is kept); a trailing dot is a different value. To use a different endpoint, delete the data store and create it again. The pin does not check that a host is public: that check, and the DNS-pinning limits of the Databricks SDK, are not part of this change.
+
+`updateDataStore` validates `config.analysisRoleArn` with the check create and connect run: it must be an IAM role ARN in the account of the (fixed) `crossAccountRoleArn`, which is not the platform account, and the organisation must have an external id. An invalid value is refused with a `ValidationError` and nothing is written. Clearing the value is allowed. A value on a store whose role is not in another account is refused, because nothing reads it there; a row stored before this check may send back the value it already holds. Rows written before this check can still hold an invalid value, which is why delete and disconnect treat it as above.
+
+**Trust-policy inspection.** Before hop 1 assumes `crossAccountRoleArn`, Citadel reads that role's trust policy and refuses the role when a statement that lets the platform assume it has no `sts:ExternalId` condition equal to the organisation's id, or trusts the platform account root instead of the published hop roles (`utils/cross-account-trust-guard.ts`, run inside `PolicyManager.assumeScopedRole`). The policy is read through an optional read-only analysis role in the same account, named by `config.analysisRoleArn` (an IAM role ARN in the account of `crossAccountRoleArn`; anything else fails validation at create, connect and test). The analysis role's own trust policy is checked first, with the same rules. Under `strict` governance mode an unsafe role, or one Citadel cannot read (no analysis role, an analysis role it cannot assume), is refused with an error that lists the findings; under `shadow` and `permissive` the store proceeds and the refusal is counted as `CrossAccountTrustWouldBlock` (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). An administrator can register the exact `crossAccountRoleArn` for the organisation with `Mutation.setOrganizationTrustedRoleArns` (its analysis role needs no registration: the guard never decides on it for a data store); a registered role skips the inspection and is counted as `CrossAccountTrustAllowlisted`, while another role in the same account is still inspected. The earlier account-level allowlist (`setOrganizationTrustedAccounts`) exempts nothing now: a data store whose role sat in a listed account is inspected again. The data store resolver can assume the analysis role once this change is deployed (below), so under `strict` a data store whose role is not registered is inspected and refused only when the guard finds the role unsafe or cannot read it. Registering needs the new mutation or panel, which exist only after the deploy (`npm run organizations:scan-trusted-accounts` lists the roles to re-enter; run it before the deploy). Findings, modes, metrics and the allowlist are described in [Trust-policy inspection before a cross-account assume](AGENT_IMPORT.md#trust-policy-inspection-before-a-cross-account-assume).
+
+The datastore resolver's role may assume any IAM role outside the platform account (the grant uses `NotResource` on `role/*` of the platform account) only when the call carries an external id: the grant has a `Null` condition on `sts:ExternalId`, so IAM denies an assume without one. That covers the customer role and the analysis role the trust guard reads, and it is what turns cross-account create, connect and test on: before this grant IAM refused every such assume. The grant excludes the platform account's own roles, so it cannot reach a platform role that trusts the account root. The same-account path is not affected, because it uses the separate, unconditioned `citadel-ds-*` grant (allows in an identity policy add up, so the exclusion narrows only the new statement). The limit that remains is the condition: `Null sts:ExternalId = false` requires only that the call carries an external id. It does not look at the target role, and a role whose trust policy has no `sts:ExternalId` condition accepts any id. IAM allows the assume only when the role's trust policy lets the resolver's role (or the account root of the platform account) assume it; the organisation's external id binds only when that policy has an `sts:ExternalId` condition. The trust guard requires one under `strict` and only counts its absence under `shadow` and `permissive`. In code, a `crossAccountRoleArn` outside the platform account is assumed only when it is an IAM role ARN (`assertCrossAccountRole`) and only with the organisation's external id (or, during the opt-in grace period under Migration below, the stored id of a data store created before org-minted ids); one in the platform account takes the same-account path without an external id, so this grant never applies to it. The pin above stops `updateDataStore` from pointing a stored record at another role. The resolver's role also has `dynamodb:PutItem` on the governance-ledger table (no other action) for the delete row. The health monitor's role has no wildcard assume. The same-account `citadel-ds-*` grant is unchanged. See RR-15 in [RISK_REGISTER.md](RISK_REGISTER.md).
 
 **Migration.** A data store created before org-minted ids keeps a stored `config.externalId`. **Citadel refuses such a data store by default**: connect and test fail and ask for re-attestation, and nothing is assumed. The refusal applies whenever `EXTERNAL_ID_LEGACY_CUTOFF` is unset, blank, unparseable or in the past. A cross-account data store therefore needs an organisation-minted id, which an admin issues for the organisation (the first admin read of `Query.organizationExternalId` mints it). To keep stored ids working for a limited time, opt into a grace period by setting `EXTERNAL_ID_LEGACY_CUTOFF` to a future ISO date in `backend/.env` or the shell when you run `./deploy.sh` (it reaches the synth as deploy context `externalIdLegacyCutoff`, and only when the variable is set). Until that date the stored id is used and each use emits the `ExternalIdLegacyUsed` metric (namespace `Citadel/Authz`, dimension `Hop` = `datastore`). To migrate: add the organisation's id to the customer role's trust policy (`StringEquals` may list both ids during the overlap), then remove `externalId` from the data store's config so the next connect re-creates `citadel-ds-{id}` with the organisation's id.
 
@@ -465,7 +478,7 @@ It denies `sts:AssumeRole` on the matching roles to any caller outside the custo
 | Tool Run Resolver | `backend/src/lambda/tool-run-resolver.ts` | Governed tool execution via synchronous worker-wrapper invoke (`{kind:'tool-run'}`) |
 | Operations Registry | `backend/src/utils/operations-registry.ts` | Static mapping of types to operation descriptors |
 | Adapter Registry | `backend/src/lambda/adapters/registry.ts` | Type → adapter instance mapping (26 data store adapters + 10 integration adapters) |
-| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption; creates `citadel-int-{id}` IAM roles |
+| PolicyManager | `backend/src/utils/policy-manager.ts` | Scoped IAM role creation and assumption for the datastore, agent, eval and integration scopes (only the integration resolver mints `citadel-int-{id}` roles, and only for a capability broker) |
 | policy-helpers | `backend/src/utils/policy-helpers.ts` | `computeIntegrationPolicies()` for per-integration scoped policies |
 | Credential Vender | `arbiter/workerWrapper/` | Scoped credential resolution for integration bindings |
 | Fabricator | `arbiter/fabricator/tools_config.py` | Directional code generation instructions for integration bindings |
@@ -546,7 +559,7 @@ AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. 
 1. EventBridge triggers the Health Monitor Lambda every 15 minutes
 2. The Lambda scans DynamoDB for stores with status `CONNECTED` or `ERROR`
 3. Stores are processed in parallel batches of 10 using `Promise.allSettled`
-4. For each store, the adapter's `testConnection` method is called
+4. For each store, the adapter's `testConnection` method is called. A store whose `crossAccountRoleArn` is in another account is skipped with its status unchanged and the reason logged
 5. On success: if previously `ERROR`, status updates to `CONNECTED` and `errorMessage` is cleared
 6. On failure: status updates to `ERROR` with the error message
 7. Each store is independent — one failure doesn't block others
@@ -567,7 +580,7 @@ AWS stores (`IAM_ROLE` auth) connect through the scoped `citadel-ds-{id}` role. 
 2. The Worker_Wrapper loads the agent's tool configs from DynamoDB (using `BatchGetItem` for efficiency)
 3. It aggregates all `integrationBindings` from all tools, collecting unique `integrationId` values
 4. These are merged with agent-level `requiredPermissions.integrations`
-5. The Credential Vender generates `sts:AssumeRole` statements for each `citadel-int-{id}` role
+5. The Credential Vender generates `sts:AssumeRole` statements for each `citadel-ds-{id}` role; integration ids add no statement, and a request with no statement at all is refused
 6. The agent subprocess receives scoped temporary credentials
 
 ## Data Flows
@@ -642,10 +655,10 @@ User → IntegrationToolWizard
 SQS → Worker_Wrapper
   → Load agent config from DynamoDB
   → Load tool configs via BatchGetItem
-  → aggregate_tool_bindings() → { integrations: ["int-abc123"] }
+  → aggregate_tool_bindings() → { integrations: ["int-abc123"], dataStores: ["ds-abc123"] }
   → Merge with agent-level requiredPermissions
   → Credential Vender → computeAgentPolicies()
-      → sts:AssumeRole on arn:aws:iam::{account}:role/citadel-int-int-abc123
+      → sts:AssumeRole on arn:aws:iam::{account}:role/citadel-ds-ds-abc123 (none for the integration)
   → Agent subprocess runs with scoped credentials
 ```
 
@@ -658,7 +671,7 @@ SQS → Worker_Wrapper
 | DataStore Secrets Manager | `/citadel/datastores/{orgId}/{type}-{id}` | `/citadel/datastores/org-001/s3-ds-abc123` |
 | Integration Secrets Manager | `/citadel/integrations/{orgId}/{type}-{id}` | `/citadel/integrations/org-001/confluence-int-abc123` |
 | Scoped IAM role (datastore) | `citadel-ds-{dataStoreId}` | `citadel-ds-ds-abc123` |
-| Scoped IAM role (integration) | `citadel-int-{integrationId}` | `citadel-int-int-abc123` |
+| Scoped IAM role (integration) | `citadel-int-{integrationId}`, only for an `AWS_LAMBDA` integration that names a capability broker | |
 | Scoped IAM role (agent) | `citadel-agent-{agentId}` | `citadel-agent-agent-001` |
 | Health Monitor Lambda | `citadel-health-monitor-{env}` | `citadel-health-monitor-dev` |
 | Tool Run Resolver Lambda | `citadel-tool-run-resolver-{env}` | `citadel-tool-run-resolver-dev` |
@@ -751,6 +764,7 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 | Adapter error during connect | The existing record is kept and set to `status: ERROR` with the same kind of `errorMessage`. The role rolls back as before. The secret stays. The error is re-thrown |
 | Error during update (for example a DynamoDB throttle) | The record is left unchanged. The error is re-thrown |
 | Deleting a record | Only `deleteDataStore` deletes a data store record |
+| `deprovision` fails during `deleteDataStore` | The record, the secret and the `citadel-ds-{id}` role are kept. The record is set to `status: ERROR` with a redacted `errorMessage` that starts `Delete failed:`, and its `resourceArn` is left as it was, so a retry can use it. The call fails with that message instead of returning success. A retry that deprovisions cleanly deletes the secret, the role and the record. An ownership refusal (`ResourceOwnershipError`) is the exception: the platform will not touch that resource, so the record is still removed and the refusal is logged. The S3 and knowledge base adapters build their `deprovision` client from scoped credentials, which `deleteDataStore` does not pass, so deleting a `CREATE_NEW` store of those two types currently ends this way until they move to the platform path |
 
 ### Tool Config Resolver
 
@@ -765,6 +779,7 @@ All state-mutating operations use version-based optimistic locking. DynamoDB con
 | Scenario | Behavior |
 |----------|----------|
 | Individual store connection failure | Status updated to ERROR, other stores unaffected |
+| Cross-account store (`crossAccountRoleArn` in another account) | Not probed, status unchanged, reason `not probed (cross-account)` in the log line, other stores unaffected |
 | Adapter not found for type | Store skipped with warning log, status unchanged |
 | Credentials unavailable | Store skipped, status updated to ERROR |
 | Lambda timeout | Already-processed stores keep updated status |
@@ -857,8 +872,8 @@ Integration-related errors also use structured JSON:
   "agentId": "agent-001",
   "toolId": "search_confluence",
   "integrationId": "int-abc123",
-  "error": "Role citadel-int-int-abc123 does not exist",
-  "action": "skipped"
+  "error": "Vend refused: the declared permissions grant nothing...",
+  "action": "refused"
 }
 ```
 
@@ -890,7 +905,7 @@ All implementation follows strict Test-Driven Development (TDD). Property-based 
 - Direction Backward Compatibility (Integrations): Same file — Legacy integration bindings default to BIDIRECTIONAL
 - Operations Registry: Coverage for all SaaS types, lookup consistency, empty for unknown types (`backend/src/utils/__tests__/operations-registry.property.test.ts`)
 - Binding Aggregation: Worker_Wrapper collects all unique integration IDs (`arbiter/workerWrapper/__tests__/test_binding_aggregation_properties.py`)
-- Agent Policies: `computeAgentPolicies` includes `sts:AssumeRole` for all `citadel-int-{id}` roles (`backend/src/utils/__tests__/policy-helpers.property.test.ts`)
+- Agent Policies: `computeAgentPolicies` grants `sts:AssumeRole` on `citadel-ds-{id}` for every data store id and on no `citadel-int-{id}` role (`backend/src/utils/__tests__/policy-helpers.property.test.ts`)
 - Fabricator Persistence: `store_tool_config_dynamo` persists integration bindings correctly (`arbiter/fabricator/__tests__/test_tools_config_binding_properties.py`)
 
 ### Running Tests
@@ -968,7 +983,7 @@ arbiter/
 
 ### Security
 
-- **Least Privilege**: Scoped IAM roles per integration (`citadel-int-{id}`) and per data store (`citadel-ds-{id}`) grant only the permissions for declared operations. INPUT bindings get read-only permissions, OUTPUT get write-only, BIDIRECTIONAL gets both.
+- **Least Privilege**: Scoped IAM roles per data store (`citadel-ds-{id}`) grant only the permissions for declared operations. INPUT bindings get read-only permissions, OUTPUT get write-only, BIDIRECTIONAL gets both.
 - **Defense in Depth**: Usage and direction validated at GraphQL enum layer, resolver layer, and frontend TypeScript type. Binding fields validated at GraphQL enum layer, resolver layer, and frontend TypeScript type.
 
 ### Reliability

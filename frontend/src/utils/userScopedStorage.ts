@@ -7,6 +7,8 @@
  *   - AgentBlueprints' canvas autosave draft (workflow-autosave:<userId>)
  *   - useWorkflowPersistence's offline save fallback
  *     (workflow-offline:<userId>:<organization>:<workflowId>)
+ *   - DesignAssessmentForm's unsubmitted draft
+ *     (citadel:design-assessment-draft:<userId>:<projectId>)
  *
  * Every key namespaces itself with the signed-in user's id (Cognito sub,
  * surfaced as OrganizationContext's currentUser.userId); the offline draft is
@@ -21,6 +23,7 @@
 export const RUN_INPUT_PREFIX = 'citadel:run-input:';
 export const WORKFLOW_AUTOSAVE_PREFIX = 'workflow-autosave:';
 export const WORKFLOW_OFFLINE_PREFIX = 'workflow-offline:';
+export const DESIGN_ASSESSMENT_DRAFT_PREFIX = 'citadel:design-assessment-draft:';
 /** Pre-CIT-602 offline key prefix (`workflow-<workflowId>`); cleared, never written. */
 export const LEGACY_WORKFLOW_OFFLINE_PREFIX = 'workflow-';
 /** Records which user the user-bound keys above belong to. Not itself user data. */
@@ -57,6 +60,14 @@ export function workflowOfflineStorageKey(scope: DraftScope, workflowId: string)
 }
 
 /**
+ * Build the key for a design-assessment form draft (CIT-735), one per user and
+ * Project. Segments are URI-encoded so a ':' cannot shift the boundaries.
+ */
+export function designAssessmentDraftKey(userId: string, projectId: string): string {
+  return `${DESIGN_ASSESSMENT_DRAFT_PREFIX}${encodeURIComponent(userId)}:${encodeURIComponent(projectId)}`;
+}
+
+/**
  * Remove every localStorage entry under a user-bound prefix. Call on
  * sign-out, session expiry, and user change so a different user signing in on the same browser never
  * restores the previous user's remembered run input or canvas draft, and
@@ -72,6 +83,7 @@ export function clearSignedOutUserStorage(): void {
         (key.startsWith(RUN_INPUT_PREFIX) ||
           key.startsWith(WORKFLOW_AUTOSAVE_PREFIX) ||
           key.startsWith(WORKFLOW_OFFLINE_PREFIX) ||
+          key.startsWith(DESIGN_ASSESSMENT_DRAFT_PREFIX) ||
           key.startsWith(LEGACY_WORKFLOW_OFFLINE_PREFIX))
       ) {
         keysToRemove.push(key);

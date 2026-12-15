@@ -107,17 +107,26 @@ describe("agent-resolver", () => {
       },
     }) as unknown as HandlerEvent;
 
-  /** Admin caller: `cognito:groups` includes 'admin', org claim irrelevant. */
+  /**
+   * Admin caller: `cognito:groups` includes 'admin'. Reads ignore the org
+   * claim; a write is confined to the admin's own organisation (CIT-657 PR 6,
+   * agent-resolver-admin-write-confinement.test.ts), so a write test names it.
+   */
   const makeAdminEvent = (
     fieldName: string,
     args: Record<string, unknown>,
+    orgId?: string,
   ): HandlerEvent =>
     ({
       info: { fieldName },
       arguments: args,
       identity: {
         sub: "admin-user",
-        claims: { sub: "admin-user", "cognito:groups": ["admin"] },
+        claims: {
+          sub: "admin-user",
+          "cognito:groups": ["admin"],
+          ...(orgId ? { "custom:organization": orgId } : {}),
+        },
       },
     }) as unknown as HandlerEvent;
 
@@ -379,17 +388,21 @@ describe("agent-resolver", () => {
       expect(eventBridgeMock.commandCalls(PutEventsCommand)).toHaveLength(0);
     });
 
-    test("admin caller bypasses the org check and writes cross-org agent status", async () => {
+    test("admin caller bypasses the project-membership check and writes its own organisation's agent status", async () => {
       mockDynamoGets({ id: "proj-1", organization: "org-other" }, undefined);
       dynamoMock.on(PutCommand).resolves({});
       eventBridgeMock.on(PutEventsCommand).resolves({});
 
       const result = await invoke(
-        makeAdminEvent("updateAgentStatus", {
-          projectId: "proj-1",
-          agentId: "agent-1",
-          status: { status: "COMPLETED", progress: 100 },
-        }),
+        makeAdminEvent(
+          "updateAgentStatus",
+          {
+            projectId: "proj-1",
+            agentId: "agent-1",
+            status: { status: "COMPLETED", progress: 100 },
+          },
+          "org-other",
+        ),
       );
 
       expect(result.status).toBe("COMPLETED");
@@ -404,20 +417,23 @@ describe("agent-resolver", () => {
       dynamoMock.on(PutCommand).resolves({});
       eventBridgeMock.on(PutEventsCommand).resolves({});
 
-      // Admin event so the cross-org call succeeds (caller has no org
-      // matching 'server-org').
+      // Admin of 'server-org' (the claim is not what the event carries).
       await invoke(
-        makeAdminEvent("updateAgentStatus", {
-          projectId: "proj-1",
-          agentId: "agent-1",
-          status: {
-            status: "COMPLETED",
-            progress: 100,
-            // Attacker might try to slip orgId into metadata — must be
-            // ignored because emitEvent reads project.organization.
-            metadata: { orgId: "attacker-org" },
+        makeAdminEvent(
+          "updateAgentStatus",
+          {
+            projectId: "proj-1",
+            agentId: "agent-1",
+            status: {
+              status: "COMPLETED",
+              progress: 100,
+              // Attacker might try to slip orgId into metadata — must be
+              // ignored because emitEvent reads project.organization.
+              metadata: { orgId: "attacker-org" },
+            },
           },
-        }),
+          "server-org",
+        ),
       );
 
       const ebCall = eventBridgeMock.commandCalls(PutEventsCommand)[0];

@@ -72,14 +72,26 @@ describe("cross-account assume call sites are guarded (CIT-573)", () => {
         "lambda/datastore-resolver.ts",
         // in-account only
         "lambda/health-monitor.ts",
+        // cross-account (CIT-652): delete and disconnect assume through
+        // assumeStoreScopedRole, which passes datastoreTrust(config, org) for
+        // a cross-account store
+        "lambda/datastore-cross-account.ts",
         // cross-account: passes { hop, org, analysisRoleArn }
         "adapters/agent-source/invoke-support.ts",
+        // in-account only (CIT-218): the citadel-imp-<id> role of an approved
+        // platform-account import; no cross-account role is named
+        "utils/import-invoke-role.ts",
       ].sort(),
     );
   });
 
   it("no other module builds an AssumeRoleCommand", () => {
     expect(filesMatching(/new AssumeRoleCommand\s*\(/)).toEqual([
+      // cap-docparse assumes the read-only twin role (citadel-ds-ro-<id>) of
+      // one data store of THIS account, with a one-object session policy
+      // (CIT-787). In-account: it never names a cross-account role, and the
+      // handler refuses a store that has one before the reader is called.
+      "capabilities/docparse/reader.ts",
       // integration connection tests assume an execution role named in the
       // integration config; not one of the CROSS_ACCOUNT_HOPS (follow-up)
       "utils/connection-tester.ts",
@@ -105,5 +117,34 @@ describe("cross-account assume call sites are guarded (CIT-573)", () => {
     for (const call of crossCalls) {
       expect(call.slice(0, 500)).toMatch(/datastoreTrust\(/);
     }
+  });
+
+  it("every cross-account assumeScopedRole call in the shared datastore hop passes the trust context", () => {
+    const text = fs.readFileSync(
+      path.join(SRC, "lambda/datastore-cross-account.ts"),
+      "utf8",
+    );
+    const calls = text.split("pm.assumeScopedRole(").slice(1);
+    const crossCalls = calls.filter((call) =>
+      call.slice(0, 400).includes("crossAccountRoleArn"),
+    );
+    expect(crossCalls).toHaveLength(1);
+    expect(crossCalls[0].slice(0, 500)).toMatch(/datastoreTrust\(/);
+    // The only other call is the direct assume of a same-account store.
+    expect(calls).toHaveLength(2);
+  });
+
+  it("delete and disconnect reach the scoped role only through the shared datastore hop, and the health monitor never takes it (CIT-652)", () => {
+    const monitor = fs.readFileSync(
+      path.join(SRC, "lambda/health-monitor.ts"),
+      "utf8",
+    );
+    expect(monitor).not.toMatch(/assumeStoreScopedRole\(/);
+    expect(monitor).not.toMatch(/datastoreTrust\(/);
+    const resolver = fs.readFileSync(
+      path.join(SRC, "lambda/datastore-resolver.ts"),
+      "utf8",
+    );
+    expect(resolver.match(/assumeStoreScopedRole\(/g)).toHaveLength(2);
   });
 });

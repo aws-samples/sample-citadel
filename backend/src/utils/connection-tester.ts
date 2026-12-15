@@ -10,6 +10,7 @@ import {
   AuthenticationMethod,
 } from "./connector-registry";
 import { NotImplementedError } from "../adapters/errors";
+import { capabilityBrokerArn, type BrokerContext } from "./integration-role";
 import {
   parsePublicHttpsUrl,
   emitUrlRefused,
@@ -430,6 +431,65 @@ export async function testBearerTokenConnection(
       success: false,
       message: `Connection error: ${error instanceof Error ? error.message : String(error)}`,
       details: { error: String(error) },
+    };
+  }
+}
+
+/**
+ * Test a capability broker integration (CIT-813). A read-only check: the broker
+ * must exist, have a function URL, and require IAM signing. It does not call
+ * the broker, assume a role or invoke anything, so it proves less than a call
+ * and says so. The ARN is rebuilt from the parsed broker name, so only a
+ * broker of this account, region and environment is asked about.
+ */
+export async function testBrokerConnection(
+  lambdaArn: string,
+  ctx: BrokerContext,
+): Promise<TestResult> {
+  const brokerArn = capabilityBrokerArn(lambdaArn, ctx);
+  if (!brokerArn) {
+    return {
+      success: false,
+      message:
+        "The Lambda ARN does not name a capability broker of this platform",
+      details: {},
+    };
+  }
+  const functionName = brokerArn.split(":")[6];
+  try {
+    const { LambdaClient, GetFunctionUrlConfigCommand } =
+      await import("@aws-sdk/client-lambda");
+    const client = new LambdaClient({ region: ctx.region });
+    const response = await client.send(
+      new GetFunctionUrlConfigCommand({ FunctionName: brokerArn }),
+    );
+    if (response.AuthType !== "AWS_IAM") {
+      return {
+        success: false,
+        message: `The broker function URL does not require AWS_IAM signing (auth type ${response.AuthType ?? "unknown"})`,
+        details: { functionName },
+      };
+    }
+    return {
+      success: true,
+      message:
+        "The broker exists and its function URL requires AWS_IAM signing. This check does not call the broker.",
+      details: { functionName },
+    };
+  } catch (error: unknown) {
+    const name = error instanceof Error ? error.name : "Error";
+    if (name === "ResourceNotFoundException") {
+      return {
+        success: false,
+        message: "The broker function or its function URL was not found",
+        details: { functionName },
+      };
+    }
+    console.error("Broker connection test error:", name);
+    return {
+      success: false,
+      message: `Broker connection test failed: ${name}`,
+      details: { functionName, error: name },
     };
   }
 }

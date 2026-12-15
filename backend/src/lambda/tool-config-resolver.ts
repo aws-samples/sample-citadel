@@ -21,19 +21,28 @@ import {
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   canCallerSeeRow,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { getUserId } from "../utils/appsync";
 import { assertWriteAllowed } from "../utils/write-gate";
 import { surfaceUnlessNotFound } from "../utils/sdk-error";
 import { REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
-import { isRecordVisible, viewerFromEvent } from "../utils/record-visibility";
+import {
+  assertMayWriteRecordById,
+  callerMayReadRecordById,
+  isRecordVisible,
+  viewerFromEvent,
+} from "../utils/record-visibility";
 import { ALL_ORGS as ALL_ORGS_ORG_ID } from "../utils/org-constants";
 import { normaliseTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
-import { writeAuditRow } from "../utils/governance-ledger-writer";
+import {
+  beginPendingAudit,
+  completePendingAudit,
+  type PendingAudit,
+} from "../utils/pending-audit";
 import {
   CloudWatchClient,
   PutMetricDataCommand,
@@ -425,6 +434,51 @@ export function validateDataStoreBindings(
         'Validation error: dataStoreBinding missing required field "dataStoreType"',
       );
     }
+  }
+}
+
+/**
+ * CIT-702 (decision 34441a33, option A): a tool configuration may carry at
+ * most ONE external binding (an integration or a data store). The tool
+ * circuit breaker (arbiter/governance/tool_breaker_logic.py,
+ * resolve_breaker_target) resolves a tool to its first external binding only,
+ * so a second binding would never be isolated and its failures would open the
+ * breaker of the healthy first target. Counting rule matches the breaker: an
+ * entry counts when it is an object with a non-empty integrationId or
+ * dataStoreId.
+ */
+export const SINGLE_EXTERNAL_BINDING_RULE =
+  "a tool configuration may have at most one external binding (one integration or one data store), because the circuit breaker gates a tool on its first binding only";
+
+function countExternalBindings(
+  integrationBindings: unknown,
+  dataStoreBindings: unknown,
+): number {
+  const count = (list: unknown, idKey: string): number =>
+    Array.isArray(list)
+      ? list.filter(
+          (b) =>
+            b !== null &&
+            typeof b === "object" &&
+            !Array.isArray(b) &&
+            Boolean((b as Record<string, unknown>)[idKey]),
+        ).length
+      : 0;
+  return (
+    count(integrationBindings, "integrationId") +
+    count(dataStoreBindings, "dataStoreId")
+  );
+}
+
+export function assertSingleExternalBinding(
+  integrationBindings: unknown,
+  dataStoreBindings: unknown,
+): void {
+  const total = countExternalBindings(integrationBindings, dataStoreBindings);
+  if (total > 1) {
+    throw new Error(
+      `Validation error: ${SINGLE_EXTERNAL_BINDING_RULE}; got ${total}`,
+    );
   }
 }
 
@@ -1008,6 +1062,18 @@ export async function getToolConfigRegistry(
     if (!admin && (!mapped.orgId || mapped.orgId !== callerOrgId)) {
       return null;
     }
+    // CIT-738: a by-id read follows the visibility rule too, so existence of
+    // a DRAFT or PENDING_APPROVAL record does not leak either.
+    if (
+      event !== undefined &&
+      !(await callerMayReadRecordById(event, {
+        status: mapped.registryStatus ?? undefined,
+        orgId: mapped.orgId,
+        createdBy: mapped.createdBy,
+      }))
+    ) {
+      return null;
+    }
     auditCrossOrg(
       event,
       "tool-config-resolver#getToolConfigRegistry",
@@ -1020,6 +1086,16 @@ export async function getToolConfigRegistry(
   const legacy = await getToolConfig(toolId);
   if (!legacy) return null;
   if (!admin && (!legacy.orgId || legacy.orgId !== callerOrgId)) {
+    return null;
+  }
+  if (
+    event !== undefined &&
+    !(await callerMayReadRecordById(event, {
+      status: legacy.registryStatus ?? undefined,
+      orgId: legacy.orgId,
+      createdBy: legacy.createdBy,
+    }))
+  ) {
     return null;
   }
   auditCrossOrg(
@@ -1052,6 +1128,10 @@ export async function createToolConfigRegistry(
   if (input.dataStoreBindings && Array.isArray(input.dataStoreBindings)) {
     validateDataStoreBindings(input.dataStoreBindings);
   }
+  assertSingleExternalBinding(
+    input.integrationBindings,
+    input.dataStoreBindings,
+  );
 
   const registryService = getRegistryService();
 
@@ -1244,7 +1324,42 @@ export async function updateToolConfigRegistry(
   // updateDataStore gate (finding ca76d041) — fetch-then-verify via the
   // shared assertRowOrg helper, admin bypass included, fail closed on a
   // missing/unresolvable org on either side.
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
+
+  // CIT-767: a write by id follows the by-id read rule (CIT-738) for a DRAFT.
+  // Only the creator or an admin may change another user's DRAFT; anyone else
+  // gets the text of a missing record, so existence does not leak and nothing
+  // is written. A record that is not DRAFT is unchanged.
+  if (
+    event !== undefined &&
+    existing.status === "DRAFT" &&
+    !(await callerMayReadRecordById(event, {
+      status: existing.status,
+      orgId: existingMeta.orgId,
+      createdBy: existingMeta.createdBy,
+      orgUnknown: existingMeta.orgId === undefined,
+    }))
+  ) {
+    throw new Error(`Tool config not found: ${input.toolId}`);
+  }
+
+  // CIT-702: the bindings the record will carry after this update (input
+  // wins per field, as in the merge below) must hold at most one external
+  // binding. An update that does not touch bindings is not checked, so an
+  // existing multi-binding tool can still be deactivated or retagged.
+  if (
+    input.integrationBindings !== undefined ||
+    input.dataStoreBindings !== undefined
+  ) {
+    assertSingleExternalBinding(
+      input.integrationBindings !== undefined
+        ? input.integrationBindings
+        : existingMeta.integrationBindings,
+      input.dataStoreBindings !== undefined
+        ? input.dataStoreBindings
+        : existingMeta.dataStoreBindings,
+    );
+  }
 
   // Preserve existing orgId; fall back to caller for legacy records.
   // Never derive orgId from input — that field is backend-owned.
@@ -1303,6 +1418,26 @@ export async function updateToolConfigRegistry(
       event!.identity as Parameters<typeof getUserId>[0],
     );
 
+    // Governance-ledger audit row (scope 'registry-approval', CIT-698). The
+    // registry transition below is not a DynamoDB write, so it cannot share a
+    // transaction with the ledger row: a PENDING row is written BEFORE it
+    // (decideRecord's beforeApply hook, after the transition has been
+    // validated) and a completed row after it (utils/pending-audit.ts).
+    // FAIL-CLOSED: when the pending row cannot be written (LedgerWriteError)
+    // the transition is not attempted. The tenant is the tool record's own org
+    // (never client input); a blank org is refused by the writer before any
+    // write.
+    const decisionAudit = {
+      scope: "registry-approval",
+      decision: input.status === "APPROVED" ? "permit" : "deny",
+      requestingAgent: "registry-approval",
+      targetAgent: input.toolId,
+      orgId: preservedOrgId ?? "",
+      decidedBy,
+      workflowId: `AUDIT#registry-approval#tool#${input.toolId}`,
+    } as const;
+    let pendingAudit: PendingAudit | undefined;
+
     // Shared status-only helper — lifecycle validation, rejection-reason
     // check, and updateResourceStatus are all handled inside.
     const result = await decideRecord(registryService, {
@@ -1312,6 +1447,14 @@ export async function updateToolConfigRegistry(
       reason: input.statusReason,
       decidedBy,
       expectedStatus: currentStatus,
+      beforeApply: async () => {
+        pendingAudit = await beginPendingAudit({
+          ...decisionAudit,
+          reason:
+            `Tool ${input.toolId} ${input.status} by ${decidedBy}` +
+            (input.statusReason ? `: ${input.statusReason}` : ""),
+        });
+      },
     });
 
     // Persist decision metadata to DynamoDB (approval-cache pattern). This
@@ -1342,22 +1485,16 @@ export async function updateToolConfigRegistry(
       statusReason: result.statusReason || undefined,
     });
 
-    // Governance-ledger audit row (scope 'registry-approval'). Written after
-    // the registry transition and the decision metadata/projection above,
-    // before the response. FAIL-CLOSED: a LedgerWriteError fails the
-    // mutation. The tenant is the tool record's own org (never client
-    // input); a blank org is refused by the writer.
-    await writeAuditRow({
-      scope: "registry-approval",
-      decision: input.status === "APPROVED" ? "permit" : "deny",
-      requestingAgent: "registry-approval",
-      targetAgent: input.toolId,
+    // The completed ledger row, after the registry transition and the decision
+    // metadata/projection above. It never throws: the transition has been
+    // applied and the pending row written before it already names it, so a
+    // failed write is logged, counted (LedgerWriteError metric) and the
+    // decision stands.
+    await completePendingAudit(pendingAudit!, {
+      ...decisionAudit,
       reason:
         `Tool ${input.toolId} ${input.status} by ${decidedBy}` +
         (result.statusReason ? `: ${result.statusReason}` : ""),
-      orgId: preservedOrgId ?? "",
-      decidedBy,
-      workflowId: `AUDIT#registry-approval#tool#${input.toolId}`,
     });
 
     // Re-fetch for consistent return
@@ -1423,6 +1560,10 @@ export async function updateToolConfigRegistry(
           ? input.dataStoreBindings
           : existingMeta.dataStoreBindings;
       const mergedMeta = registryService.serializeCustomMetadata({
+        // Server-stamped kind, re-written on every update: this rebuild keeps
+        // only the fields named here, so a stamp left out is a stamp lost (and
+        // a caller-supplied appId would then make the tool read as an app).
+        citadelKind: "tool" as const,
         categories:
           input.categories !== undefined
             ? input.categories
@@ -1494,6 +1635,8 @@ export async function updateToolConfigRegistry(
 
   // Merge custom metadata
   const updatedMeta = registryService.serializeCustomMetadata({
+    // Server-stamped kind, re-written on every update (see mergedMeta above).
+    citadelKind: "tool" as const,
     categories:
       input.categories !== undefined
         ? input.categories
@@ -1649,14 +1792,51 @@ export async function deleteToolConfigRegistry(
   // to reconcile against), rather than silently no-op'ing past the check.
   const existing = await registryService.getResource("tool", toolId);
   const existingMeta = existing
-    ? registryService.deserializeCustomMetadata<{ orgId?: string }>(
-        existing.customDescriptorContent ?? null,
-        { orgId: undefined },
-      )
-    : { orgId: undefined };
-  await assertRowOrg({ orgId: existingMeta.orgId }, event);
+    ? registryService.deserializeCustomMetadata<{
+        orgId?: string;
+        createdBy?: string;
+      }>(existing.customDescriptorContent ?? null, {
+        orgId: undefined,
+        createdBy: undefined,
+      })
+    : { orgId: undefined, createdBy: undefined };
+  await assertRowOrg({ orgId: existingMeta.orgId }, event, "write");
+
+  // CIT-822: a DRAFT tool may be deleted only by its creator or an admin (the
+  // by-id read rule, as update CIT-767 and the agent delete CIT-774). Anyone
+  // else gets `Tool config not found` (the text updateToolConfig gives; a
+  // missing tool on delete still answers `Access denied` from assertRowOrg
+  // above), and no row or record is deleted.
+  // A record that is not DRAFT is unchanged.
+  if (existing) {
+    await assertMayWriteRecordById(
+      event,
+      {
+        status: existing.status,
+        orgId: existingMeta.orgId,
+        createdBy: existingMeta.createdBy,
+        orgUnknown: existingMeta.orgId === undefined,
+      },
+      `Tool config not found: ${toolId}`,
+    );
+  }
 
   try {
+    // CIT-799: remove the tools-table projection row and the `decision#` side
+    // row BEFORE the registry record. The record is the only thing that lets a
+    // retry pass assertRowOrg above, so a row delete that fails after the
+    // record is gone would leave an orphan no API call can remove. A failed
+    // row delete throws here, leaves the record in place and reports failure.
+    // Without these deletes a deleted tool stays listed, testTool runs it via
+    // the legacy-table fallback and the worker keeps merging its bindings.
+    for (const rowKey of [toolId, `decision#${toolId}`]) {
+      await docClient.send(
+        new DeleteCommand({
+          TableName: TOOLS_CONFIG_TABLE,
+          Key: { toolId: rowKey },
+        }),
+      );
+    }
     await registryService.deleteResource("tool", toolId);
     return {
       success: true,
@@ -1855,6 +2035,14 @@ async function getToolConfig(
     dataStoreBindings: sanitizeDataStoreBindings(result.Item.dataStoreBindings),
     createdAt: result.Item.createdAt,
     updatedAt: result.Item.updatedAt,
+    // CIT-738: carry the governance status and owner so getToolConfigRegistry
+    // can apply the by-id visibility rule to the legacy fallback.
+    ...(typeof result.Item.registryStatus === "string"
+      ? { registryStatus: result.Item.registryStatus }
+      : {}),
+    ...(typeof result.Item.createdBy === "string"
+      ? { createdBy: result.Item.createdBy }
+      : {}),
   };
 
   if (event === undefined) return item;
@@ -1881,6 +2069,10 @@ async function createToolConfig(
   if (input.dataStoreBindings && Array.isArray(input.dataStoreBindings)) {
     validateDataStoreBindings(input.dataStoreBindings);
   }
+  assertSingleExternalBinding(
+    input.integrationBindings,
+    input.dataStoreBindings,
+  );
 
   // Org scoping (finding 13065e38): ToolConfigMutationInput carries no
   // client-supplied orgId field at all, so there is no client value to
@@ -1971,7 +2163,25 @@ async function updateToolConfig(
   // caller BEFORE any write. Mirrors datastore-resolver.ts's updateDataStore
   // gate (finding ca76d041) — fetch-then-verify, admin bypass, fail closed
   // on a missing/unresolvable org on either side.
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
+
+  // CIT-702: the bindings the record will carry after this update (input
+  // wins per field, as in the merge below) must hold at most one external
+  // binding. An update that does not touch bindings is not checked, so an
+  // existing multi-binding tool can still be deactivated or retagged.
+  if (
+    input.integrationBindings !== undefined ||
+    input.dataStoreBindings !== undefined
+  ) {
+    assertSingleExternalBinding(
+      input.integrationBindings !== undefined
+        ? input.integrationBindings
+        : existing.integrationBindings,
+      input.dataStoreBindings !== undefined
+        ? input.dataStoreBindings
+        : existing.dataStoreBindings,
+    );
+  }
 
   // Validate bindings before persistence
   if (input.integrationBindings && Array.isArray(input.integrationBindings)) {
@@ -2083,7 +2293,7 @@ async function deleteToolConfig(
   // Org scoping (finding 13065e38): fetch-then-verify BEFORE the delete.
   // A missing row fails closed via assertRowOrg (no orgId to reconcile).
   const existing = await getToolConfig(toolId);
-  await assertRowOrg(existing, event);
+  await assertRowOrg(existing, event, "write");
 
   try {
     await docClient.send(

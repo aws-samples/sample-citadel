@@ -678,10 +678,12 @@ function TerminalDecisionCard({
 // ---------------------------------------------------------------------------
 // Decision -> runtime trace link (design task 9b3f4f78, §4/§5).
 //
-// Primary: finding.traceId (stamped X-Ray trace id) -> admin-only
-//   /observability/trace/traceId/<id>. Post-deploy findings only — the
-//   ledger is write-once, so a pre-stamp finding has traceId===null forever.
-// Fallback: finding.workflowId -> /observability/trace/execution/<id>
+// finding.traceId (stamped X-Ray trace id, post-deploy findings only — the
+//   ledger is write-once, so a pre-stamp finding has traceId===null forever)
+//   is shown as a copyable id. The raw trace id route was removed in
+//   CIT-657 PR 7 (a raw trace id has no organisation to check), so nothing
+//   opens it.
+// Link: finding.workflowId -> /observability/trace/execution/<id>
 //   (ownership-gated by-execution route). NOTE (join-key deviation, see
 //   docs/OBSERVABILITY.md Known-limitation section): workflowId is the
 //   supervisor's own orchestrationId, which is NOT guaranteed to equal a
@@ -690,7 +692,6 @@ function TerminalDecisionCard({
 // ---------------------------------------------------------------------------
 
 function RuntimeTraceLink({ finding }: { finding: GovernanceFinding }) {
-  const { isAdmin } = useOrganization();
   const navigate = useNavigate();
   const traceConfigured = traceService.isAvailable();
 
@@ -706,31 +707,14 @@ function RuntimeTraceLink({ finding }: { finding: GovernanceFinding }) {
     return null;
   }
 
-  if (hasTraceId && isAdmin) {
+  if (hasTraceId) {
+    // Offer a copyable id plus the ownership-gated by-execution link when
+    // available.
     return (
-      <Button
-        variant="outline"
-        size="sm"
-        data-testid="tracer-view-runtime-trace"
-        onClick={() =>
-          navigate(`/observability/trace/traceId/${encodeURIComponent(finding.traceId as string)}`)
-        }
-      >
-        <ExternalLink className="size-3" />
-        View runtime trace
-      </Button>
-    );
-  }
-
-  if (hasTraceId && !isAdmin) {
-    // Non-admin: traceId exists but /traces/{traceId} is admin-only (no org
-    // entry key for a raw trace id). Offer a copyable id plus the
-    // ownership-gated by-execution fallback when available.
-    return (
-      <div className="flex items-center gap-2" data-testid="tracer-runtime-trace-nonadmin">
+      <div className="flex items-center gap-2" data-testid="tracer-runtime-trace-with-id">
         <span
           className="font-mono text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground"
-          title="Full runtime trace view requires admin (trace data is account-wide)."
+          title="The raw trace id is not opened in the console (it names no organisation)."
           data-testid="tracer-runtime-trace-id-copyable"
         >
           {finding.traceId}

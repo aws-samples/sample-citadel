@@ -1,7 +1,8 @@
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { AppSidebar, navigationItems } from '../AppSidebar';
+import { AppSidebar } from '../AppSidebar';
+import { navigationItems } from '../../navigation';
 import { SidebarProvider } from '../ui/sidebar';
 
 // jsdom doesn't implement matchMedia — required by useMobile hook in Sidebar
@@ -40,24 +41,26 @@ function renderSidebar(props: Partial<React.ComponentProps<typeof AppSidebar>> =
 }
 
 describe('Property 9: Active nav item has aria-current', () => {
-  it('active menu button has data-active=true', () => {
+  it('active nav link has aria-current=page and data-active=true', () => {
     renderSidebar({ activeItem: 'dashboard' });
-    const activeButton = screen.getByRole('button', { name: 'Dashboard' });
-    expect(activeButton.getAttribute('data-active')).toBe('true');
+    const activeLink = screen.getByRole('link', { name: 'Dashboard' });
+    expect(activeLink.getAttribute('aria-current')).toBe('page');
+    expect(activeLink.getAttribute('data-active')).toBe('true');
   });
 
-  it('non-active menu buttons have data-active=false', () => {
+  it('non-active nav links have no aria-current and data-active=false', () => {
     renderSidebar({ activeItem: 'dashboard' });
-    const integrationsBtn = screen.getByRole('button', { name: 'Integrations' });
-    expect(integrationsBtn.getAttribute('data-active')).toBe('false');
+    const integrationsLink = screen.getByRole('link', { name: 'Integrations' });
+    expect(integrationsLink.hasAttribute('aria-current')).toBe(false);
+    expect(integrationsLink.getAttribute('data-active')).toBe('false');
   });
 });
 
 describe('Accessibility unit tests', () => {
-  it('renders all navigation items as buttons', () => {
+  it('renders all navigation items as links', () => {
     renderSidebar();
     for (const item of navigationItems.filter((i) => !i.adminOnly)) {
-      expect(screen.getByRole('button', { name: item.label })).toBeTruthy();
+      expect(screen.getByRole('link', { name: item.label })).toBeTruthy();
     }
   });
 
@@ -66,14 +69,14 @@ describe('Accessibility unit tests', () => {
     const lists = container.querySelectorAll('[data-slot="sidebar-menu"]');
     expect(lists.length).toBeGreaterThan(0);
     const menuItems = container.querySelectorAll('[data-slot="sidebar-menu-item"]');
-    // At least the navigation items + org selector + settings
+    // At least the navigation items + the organisation selector
     expect(menuItems.length).toBeGreaterThanOrEqual(navigationItems.length);
   });
 
-  it('each nav button is clickable and calls onNavigate', () => {
+  it('each nav link is clickable and calls onNavigate', () => {
     const onNavigate = jest.fn();
     renderSidebar({ onNavigate });
-    screen.getByRole('button', { name: 'Integrations' }).click();
+    screen.getByRole('link', { name: 'Integrations' }).click();
     expect(onNavigate).toHaveBeenCalledWith('integrations');
   });
 });

@@ -23,6 +23,7 @@ import { GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
   orgNameReservationKey,
   assertOrgNameExists,
+  assertOrgNameNotReserved,
   type NameReservationItem,
 } from "../org-name";
 
@@ -133,4 +134,39 @@ describe("assertOrgNameExists", () => {
       Key: { orgId: "NAME# Acme " },
     });
   });
+});
+
+describe("the all-organisations sentinel is not an organisation name (CIT-744)", () => {
+  test.each(["All Organizations", "all organizations", "  ALL ORGANIZATIONS "])(
+    "assertOrgNameExists refuses %j before any lookup, even when a row exists",
+    async (name) => {
+      mockSend.mockResolvedValue({
+        Item: {
+          orgId: `NAME#${name}`,
+          itemType: "name_reservation",
+          name,
+          createdAt: "2024-01-01T00:00:00Z",
+        } satisfies NameReservationItem,
+      });
+
+      await expect(
+        assertOrgNameExists(fakeDoc, "test-orgs", name),
+      ).rejects.toThrow(/reserved/i);
+      expect(mockSend).not.toHaveBeenCalled();
+    },
+  );
+
+  test("assertOrgNameNotReserved passes an ordinary name", () => {
+    expect(() =>
+      assertOrgNameNotReserved("All Organizations Inc"),
+    ).not.toThrow();
+    expect(() => assertOrgNameNotReserved("Acme")).not.toThrow();
+  });
+
+  test.each(["All Organizations", "all organizations", " All  Organizations "])(
+    "assertOrgNameNotReserved refuses %j",
+    (name) => {
+      expect(() => assertOrgNameNotReserved(name)).toThrow(/reserved/i);
+    },
+  );
 });

@@ -1,183 +1,19 @@
 /**
- * Record-visibility policy for catalog registry records.
+ * Record-visibility policy for catalog registry records, plus the bridge from
+ * an AppSync resolver event to a {@link Viewer}.
  *
- * Pure, dependency-free module that encodes the visibility matrix defined in
- * decision fa3f8363, as updated by PR-3 (Continuum CRITICAL: blank orgId
- * was being treated as a cross-tenant wildcard).
- *
- * Statuses governed by the registry lifecycle:
- *   DRAFT, PENDING_APPROVAL, APPROVED, REJECTED, DEPRECATED
- *
- * Records with NO status (legacy DynamoDB items not yet migrated to the
- * registry) are always visible — they predate the governance model and are
- * surfaced unchanged until migration adds a status.
+ * The pure policy (Viewer, isRecordVisible, canReadRecordById, ...) lives in
+ * ./record-visibility-policy and is re-exported here unchanged; see there for
+ * the visibility matrix (decision fa3f8363, PR-3, CIT-738).
  */
+import {
+  canReadRecordById,
+  isOpenToOrganisation,
+  type Viewer,
+  type VisibleRecord,
+} from "./record-visibility-policy";
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-import { ALL_ORGS } from "./org-constants";
-
-export interface Viewer {
-  isAdmin: boolean;
-  roles: string[];
-  orgId: string | null;
-  userId: string | null;
-}
-
-export interface VisibleRecord {
-  status?: string;
-  orgId?: string;
-  createdBy?: string;
-  /**
-   * Explicit "this record's org could not be resolved" flag, carried by
-   * mappers/projections when the underlying metadata never stamped an
-   * orgId. When set, the record is NEVER shared and NEVER org-matched,
-   * regardless of what (if anything) `orgId` happens to hold.
-   */
-  orgUnknown?: boolean;
-}
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/** All statuses that the registry lifecycle governs. */
-const GOVERNED_STATUSES = new Set([
-  "DRAFT",
-  "PENDING_APPROVAL",
-  "APPROVED",
-  "REJECTED",
-  "DEPRECATED",
-]);
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function isArchitect(viewer: Viewer): boolean {
-  return viewer.roles.includes("architect");
-}
-
-/**
- * Whether the record is the explicit system-shared marker. Only the
- * `ALL_ORGS` sentinel qualifies — there is no empty-string alias. A record
- * flagged `orgUnknown` is never shared even if its `orgId` happens to equal
- * `ALL_ORGS` (defensive: a contradictory/corrupt record fails closed).
- */
-function isSystemShared(record: VisibleRecord): boolean {
-  if (record.orgUnknown === true) return false;
-  return record.orgId === ALL_ORGS;
-}
-
-/**
- * Whether the record's org matches the viewer's org. Fail-closed: a blank,
- * absent, or `orgUnknown` orgId on the record NEVER matches any viewer —
- * it is not treated as a wildcard. The only wildcard is the explicit
- * `ALL_ORGS` marker (see {@link isSystemShared}).
- */
-function orgMatch(viewer: Viewer, record: VisibleRecord): boolean {
-  if (record.orgUnknown === true) return false;
-  if (isSystemShared(record)) return true;
-  if (record.orgId === undefined || record.orgId === "") return false;
-  if (viewer.orgId === null || viewer.orgId === "") return false;
-  return record.orgId === viewer.orgId;
-}
-
-/**
- * Whether the viewer owns the record.
- * Fallback: when `createdBy` is undefined (agent records that don't yet carry
- * the field), org-match is used as a proxy until the backfill lands. This
- * fallback is fail-closed exactly like `orgMatch` — it never treats a
- * blank/absent/orgUnknown org as a match.
- */
-function ownerMatch(viewer: Viewer, record: VisibleRecord): boolean {
-  if (record.createdBy === undefined) {
-    return orgMatch(viewer, record);
-  }
-  return record.createdBy === viewer.userId;
-}
-
-// ---------------------------------------------------------------------------
-// Core policy
-// ---------------------------------------------------------------------------
-
-/**
- * Returns `true` when `viewer` is allowed to see `record`.
- *
- * Matrix (decision fa3f8363, PR-3 update):
- *
- * | Status            | admin | architect (same-org / owner / ALL_ORGS) | everyone else |
- * |-------------------|-------|-------------------------------------------|---------------|
- * | (none / legacy)   | ✓     | ✓                                         | ✓             |
- * | APPROVED          | ✓     | ✓                                         | ✓             |
- * | PENDING_APPROVAL  | ✓     | same-org or ALL_ORGS                      | ✗             |
- * | DRAFT             | ✓     | owner (or org fallback)                   | ✗             |
- * | REJECTED          | ✓     | ✗                                         | ✗             |
- * | DEPRECATED        | ✓     | ✗                                         | ✗             |
- *
- * A record with a blank, absent, or `orgUnknown` orgId is NEVER treated as
- * shared or org-matching — it fails closed immediately, for every status
- * and every non-admin persona.
- */
-export function isRecordVisible(
-  viewer: Viewer,
-  record: VisibleRecord,
-): boolean {
-  // Admin bypass — sees everything.
-  if (viewer.isAdmin) return true;
-
-  const status = record.status;
-
-  // Legacy records (no status) are always visible.
-  if (status === undefined) return true;
-
-  // Non-governed status (defensive) — treat as invisible to non-admins.
-  if (!GOVERNED_STATUSES.has(status)) return false;
-
-  // APPROVED is universally visible.
-  if (status === "APPROVED") return true;
-
-  // Everything below is admin-only for non-architects.
-  if (!isArchitect(viewer)) return false;
-
-  // Architect-specific visibility.
-  switch (status) {
-    case "PENDING_APPROVAL":
-      return orgMatch(viewer, record);
-    case "DRAFT":
-      return ownerMatch(viewer, record);
-    case "REJECTED":
-    case "DEPRECATED":
-      return false;
-    default:
-      return false;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Derived helper — useful for documentation & test oracles
-// ---------------------------------------------------------------------------
-
-/**
- * Returns the set of governed statuses a viewer can potentially see,
- * assuming the most favourable org/owner match.  Useful for generating
- * query filters and for test oracles.
- */
-export function visibleStatusesFor(viewer: Viewer): string[] {
-  if (viewer.isAdmin) {
-    return Array.from(GOVERNED_STATUSES);
-  }
-
-  const result: string[] = ["APPROVED"];
-
-  if (isArchitect(viewer)) {
-    result.push("PENDING_APPROVAL", "DRAFT");
-  }
-
-  return result;
-}
+export * from "./record-visibility-policy";
 
 // ---------------------------------------------------------------------------
 // Event → Viewer factory — bridges the AppSync identity to the Viewer type
@@ -208,4 +44,46 @@ export async function viewerFromEvent(event: unknown): Promise<Viewer> {
     orgId,
     userId: extractUserIdFromEvent(event),
   };
+}
+
+/**
+ * By-id read gate for an AppSync resolver event: true when the caller may read
+ * `record` (see {@link canReadRecordById}). Call it AFTER the organisation
+ * check. Builds the viewer only for a status that needs it, so a read of an
+ * APPROVED record costs nothing extra.
+ */
+export async function callerMayReadRecordById(
+  event: unknown,
+  record: VisibleRecord,
+): Promise<boolean> {
+  if (isOpenToOrganisation(record.status)) return true;
+  return canReadRecordById(await viewerFromEvent(event), record);
+}
+
+/**
+ * By-id write gate for an AppSync resolver event (CIT-774): a write to a DRAFT
+ * record follows the by-id read rule, so only its creator or an admin may
+ * change it. A caller who fails gets `notFoundMessage` (the text the resolver
+ * gives for a missing record), so the record's existence does not leak, and
+ * nothing may be written. A record that is not DRAFT is not judged here: the
+ * caller's own role gate decides (an architect may still change an APPROVED
+ * agent, which returns it to DRAFT).
+ *
+ * Every by-id agent mutator calls this after its organisation check and kind
+ * guard; `agent-mutator-draft-guard.test.ts` fails when one does not. Fails
+ * closed on a missing event.
+ */
+export async function assertMayWriteRecordById(
+  event: unknown,
+  record: VisibleRecord,
+  notFoundMessage: string,
+): Promise<void> {
+  if (record.status !== "DRAFT") return;
+  if (
+    event === undefined ||
+    event === null ||
+    !(await callerMayReadRecordById(event, record))
+  ) {
+    throw new Error(notFoundMessage);
+  }
 }

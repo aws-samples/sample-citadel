@@ -10,7 +10,7 @@
  * "system-shared" must be migrated (via the backfill script) to stamp
  * `ALL_ORGS` explicitly BEFORE this change is deployed.
  *
- * Mirrors the Python-side contract already shipped in
+ * Mirrors the Python-side contract in
  * `arbiter/common/tenant_guard.py` (`ALL_ORGS` / `_is_system_org`), which
  * this module brings the TypeScript read side into parity with. See
  * `org-constants.parity.test.ts` for the cross-language assertion.

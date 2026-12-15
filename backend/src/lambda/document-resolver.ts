@@ -128,7 +128,7 @@ export const handler: AppSyncResolverHandler<
   ]);
   if (knownFields.has(fieldName)) {
     const userId = getUserId(identity);
-    await assertProjectAccess(projectId, userId, event, "read");
+    await assertProjectAccess(projectId, userId, event, "content-read");
   }
 
   switch (fieldName) {

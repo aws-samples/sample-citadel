@@ -116,12 +116,10 @@ def test_two_layer_passing_permit_stands() -> None:
     unit = _make_unit("unit-ok")
     layer_a = ConstitutionalLayer(
         layer_id="layer-a",
-        layer_type="global",
         rules=[{"field": "safety_checked", "operator": "eq", "value": True}],
     )
     layer_b = ConstitutionalLayer(
         layer_id="layer-b",
-        layer_type="domain",
         rules=[{"field": "amount", "operator": "lt", "value": 1000}],
     )
     engine = GovernanceEngine(
@@ -157,7 +155,6 @@ def test_unknown_operator_safe_defaults_and_warns(caplog) -> None:
     unit = _make_unit("unit-ok")
     layer = ConstitutionalLayer(
         layer_id="unknown-op-layer",
-        layer_type="global",
         rules=[{"field": "pattern", "operator": "matches", "value": ".*"}],
     )
     engine = GovernanceEngine(
@@ -228,7 +225,6 @@ def test_property_violated_rule_always_yields_deny(
     unit = _make_unit("unit-ok")
     layer = ConstitutionalLayer(
         layer_id="prop-layer",
-        layer_type="global",
         rules=rules,
     )
     engine = GovernanceEngine(

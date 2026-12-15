@@ -18,6 +18,7 @@ import {
   CrossOrgRowError,
 } from "../replay-package-builder";
 import { scanForSecrets } from "../../../utils/secret-patterns";
+import type { Viewer } from "../../../utils/record-visibility-policy";
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 
@@ -1067,5 +1068,159 @@ describe("assembleReplayPackage — org-less related rows are not exposed (execu
     await expect(
       assembleReplayPackage("org-1", "execution", "exec-1"),
     ).rejects.toThrow(CrossOrgRowError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CIT-819: the agentConfig section follows the by-id read rule of CIT-738
+// (canReadRecordById), so a member of the organisation cannot export a
+// colleague's DRAFT or PENDING_APPROVAL agent config (prompt, tool bindings).
+// ---------------------------------------------------------------------------
+describe("assembleReplayPackage — agentConfig by-id visibility (CIT-819)", () => {
+  const SECRET_PROMPT = "PRIVATE-DRAFT-PROMPT-DO-NOT-EXPORT";
+
+  function agentRow(extra: Record<string, unknown>) {
+    return {
+      agentId: "agent-1",
+      orgId: "org-1",
+      createdBy: "user-a",
+      config: { prompt: SECRET_PROMPT },
+      ...extra,
+    };
+  }
+
+  function wire(row: Record<string, unknown>) {
+    mockLinkedGets({
+      "executions-test": fullyLinkedExecutionItem("org-1"),
+      "agent-config-test": row,
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+  }
+
+  const viewer = (over: Partial<Viewer> = {}): Viewer => ({
+    isAdmin: false,
+    roles: [],
+    orgId: "org-1",
+    userId: "user-b",
+    ...over,
+  });
+
+  test("another member's DRAFT agent config is withheld (null) and its prompt is absent from the package", async () => {
+    wire(agentRow({ registryStatus: "DRAFT" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer(),
+    );
+    expect(result.sections.agentConfig).toBeNull();
+    expect(JSON.stringify(result)).not.toContain(SECRET_PROMPT);
+    expect(result.sections.nodes).toHaveLength(1);
+  });
+
+  test("another member's PENDING_APPROVAL agent config is withheld from a non-architect", async () => {
+    wire(agentRow({ registryStatus: "PENDING_APPROVAL" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer(),
+    );
+    expect(result.sections.agentConfig).toBeNull();
+  });
+
+  test("another member's DRAFT is withheld from an architect too (a DRAFT stays with its creator)", async () => {
+    wire(agentRow({ registryStatus: "DRAFT" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer({ roles: ["architect"] }),
+    );
+    expect(result.sections.agentConfig).toBeNull();
+  });
+
+  test("an architect of the organisation still gets another member's PENDING_APPROVAL config", async () => {
+    wire(agentRow({ registryStatus: "PENDING_APPROVAL" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer({ roles: ["architect"] }),
+    );
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
+  });
+
+  test("the creator gets their own DRAFT", async () => {
+    wire(agentRow({ registryStatus: "DRAFT" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer({ userId: "user-a" }),
+    );
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
+  });
+
+  test("an admin gets another member's DRAFT", async () => {
+    wire(agentRow({ registryStatus: "DRAFT" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer({ isAdmin: true }),
+    );
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
+  });
+
+  test.each(["APPROVED", "REJECTED", "DEPRECATED"])(
+    "a %s agent config is included for any member",
+    async (registryStatus) => {
+      wire(agentRow({ registryStatus }));
+      const result = await assembleReplayPackage(
+        "org-1",
+        "execution",
+        "exec-1",
+        viewer(),
+      );
+      expect(result.sections.agentConfig).toMatchObject({
+        agentId: "agent-1",
+      });
+    },
+  );
+
+  test("a row with no registryStatus (legacy) is included", async () => {
+    wire(agentRow({}));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer(),
+    );
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
+  });
+
+  test("an unknown status fails closed for a non-admin", async () => {
+    wire(agentRow({ registryStatus: "SOMETHING_NEW" }));
+    const result = await assembleReplayPackage(
+      "org-1",
+      "execution",
+      "exec-1",
+      viewer(),
+    );
+    expect(result.sections.agentConfig).toBeNull();
+  });
+
+  test("a foreign-organisation row is still refused before the visibility rule", async () => {
+    wire(agentRow({ registryStatus: "APPROVED", orgId: "org-OTHER" }));
+    await expect(
+      assembleReplayPackage("org-1", "execution", "exec-1", viewer()),
+    ).rejects.toThrow(CrossOrgRowError);
+  });
+
+  test("a build with no viewer (internal eval pipeline, no end user) keeps the section", async () => {
+    wire(agentRow({ registryStatus: "DRAFT" }));
+    const result = await assembleReplayPackage("org-1", "execution", "exec-1");
+    expect(result.sections.agentConfig).toMatchObject({ agentId: "agent-1" });
   });
 });

@@ -423,22 +423,32 @@ export const handler: AppSyncResolverHandler<
     // trusts a value assembled from the same untrusted key.
     switch (fieldName) {
       case "generateDocumentUploadUrl":
-        await assertProjectAccess(args.input.projectId, userId, event);
+        await assertProjectAccess(args.input.projectId, userId, event, "write");
         await assertWriteAllowed("project", event, {
           action: "upload",
           projectId: args.input.projectId,
         });
         return await generateUploadUrl(args.input, userId);
       case "listProjectDocuments":
-        await assertProjectAccess(args.projectId, userId, event, "read");
+        await assertProjectAccess(
+          args.projectId,
+          userId,
+          event,
+          "content-read",
+        );
         return await listProjectDocuments(args.projectId);
       case "getDocumentIngestionStatus":
-        await assertProjectAccess(args.projectId, userId, event, "read");
+        await assertProjectAccess(
+          args.projectId,
+          userId,
+          event,
+          "content-read",
+        );
         return await getDocumentIngestionStatus(
           resolveProjectDocumentKey(args.projectId, args.documentKey),
         );
       case "deleteDocument":
-        await assertProjectAccess(args.projectId, userId, event);
+        await assertProjectAccess(args.projectId, userId, event, "write");
         await assertWriteAllowed("project", event, {
           action: "delete",
           projectId: args.projectId,

@@ -29,7 +29,6 @@ Degrades to a no-op import when ``strands`` is unavailable (dev/CI), mirroring
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import threading
@@ -41,7 +40,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from tool_idempotency import args_hash  # noqa: E402
+# ``tool_call_key`` lives in tool_idempotency (the pure module the idempotency
+# hook also needs) and is re-exported here for its existing importers.
+from tool_idempotency import args_hash, tool_call_key  # noqa: E402,F401
 from governed_tool_handler import (  # noqa: E402
     SCOPE_WORKER_TOOL_HANDLER,  # re-exported for symmetric reference
     DeniedSelectors,
@@ -64,25 +65,6 @@ from governed_tool_handler import (  # noqa: E402
 )
 
 logger = logging.getLogger(__name__)
-
-
-def tool_call_key(tool_name: str, tool_input: Any) -> str:
-    """Identity of "the same tool call" across a park and its re-dispatch.
-
-    SHA-256 hex of the tool name and the canonical-input hash (the same
-    canonicalisation the idempotency ledger uses, ``tool_idempotency.args_hash``,
-    so the approval and the ledger agree on what a call is). It deliberately
-    excludes ``toolUseId`` (the model mints a new one on every re-run) and the
-    per-attempt call index (a re-run may order its calls differently).
-
-    Raises ``tool_idempotency.CanonicalizationError`` for an input that cannot
-    be canonicalised; callers must refuse such a call (fail-closed).
-    """
-    digest = hashlib.sha256()
-    digest.update(tool_name.encode('utf-8'))
-    digest.update(b'\x00')
-    digest.update(args_hash(tool_input).encode('ascii'))
-    return digest.hexdigest()
 
 
 # --- D2 SECURITY CONDITION: token-gated denylist→approval split --------------

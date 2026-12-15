@@ -26,8 +26,12 @@ import {
   Bucket,
   ObjectLockRetention,
 } from "aws-cdk-lib/aws-s3";
+import { CapMailBroker } from "./cap-mail-broker";
 import { resolveLedgerExportConfig } from "./ledger-export-config";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import { CapabilityBroker, CapabilityCountersTable } from "./capability-broker";
+import { HTTP_CAPABILITY } from "../src/capabilities/http/constants";
+import { MCP_CAPABILITY } from "../src/capabilities/mcp/constants";
 import { Construct } from "constructs";
 import { NagSuppressions } from "./nag-suppressions-compat";
 import {
@@ -53,6 +57,9 @@ import {
   defaultApprovalGateEnabled,
   isGovernedByDefaultEnvironment,
 } from "./governance-seed-mode";
+import { releaseGateParameterName } from "./release-gate-mode";
+import { dispatchAuthorityParameterName } from "./dispatch-authority-mode";
+import { SEED_SCOPE_ORG_ID } from "../src/utils/seed-scope";
 import { describeAlarm } from "./runbook-links";
 import { orchestrationTableName } from "./orchestration-table-name";
 import {
@@ -60,6 +67,8 @@ import {
   roleMintingStatements,
 } from "./permissions-boundaries";
 import type { PythonFunctionProps } from "@aws-cdk/aws-lambda-python-alpha";
+import { wireLiveMembershipReads } from "./live-membership";
+import { DocparseCapability } from "./docparse-capability";
 
 // ---------------------------------------------------------------------------
 // CIT-305: PythonFunction factory that skips Docker under the flag.
@@ -203,9 +212,11 @@ export { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
 // ---------------------------------------------------------------------------
 // Python bundling image — imported from ./runtime-constants.ts
 // ---------------------------------------------------------------------------
-// PYTHON_RUNTIME and PYTHON_BUILD_IMAGE are derived from a single constant
-// so the Lambda runtime and the bundling image can never diverge.  Uses the
-// official Lambda base image (public.ecr.aws/lambda/python:3.15) because
+// PYTHON_RUNTIME names the Lambda runtime.  The bundling image's tag is a
+// literal in backend/lib/python-build-image/Dockerfile (so Dependabot can
+// bump it), and backend/lib/__tests__/runtime-constants.test.ts fails when
+// it differs from PYTHON_RUNTIME, so the two cannot diverge unnoticed.  Uses
+// the official Lambda base image (public.ecr.aws/lambda/python:3.15) because
 // the SAM build image does not exist for 3.15 yet.  The previous fallback
 // to the 3.14 SAM image caused a pydantic_core C-extension ABI mismatch
 // (#525 regression).
@@ -215,10 +226,10 @@ export { PYTHON_ASSET_EXCLUDES } from "./python-asset-excludes";
 // ---------------------------------------------------------------------------
 // The seed custom resource (SeedAgentConfigResource, below) uploads agent
 // module files from arbiter/seedConfig/ to the code bucket at
-// agents/<filename> — today demo_echo_agent.py AND smoke_idempotency_agent.py
-// (both ride this exact path), plus any future sibling module the seed handler
-// uploads. Historically the custom resource's ONLY change-detection input was
-// a hand-bumped `Version` string, so editing a module's SOURCE changed no
+// agents/<recordId>/<filename> — today demo_echo_agent.py, demo_router_agent.py
+// AND smoke_idempotency_agent.py (all ride this exact path), plus any future
+// sibling module the seed handler uploads. Historically the custom resource's
+// ONLY change-detection input was a hand-bumped `Version` string, so editing a module's SOURCE changed no
 // custom-resource property: CloudFormation reported the resource unchanged and
 // never re-invoked the handler, so a repository fix to a module never reached
 // S3 (the module stayed at whatever bytes were last uploaded). This is the
@@ -454,6 +465,7 @@ export class ArbiterStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: ArbiterStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     // ----------------------------------------------------------------
     // Approval-gate deployment toggles — env → context → default
@@ -663,6 +675,37 @@ export class ArbiterStack extends cdk.Stack {
       );
     };
 
+    // CIT-734: the release gate (the Supervisor's step 5b and the Step Runner's
+    // _check_release_gate) runs in its own staged mode, not the shared
+    // /citadel/governance/enforce/{env}. Moving the shared mode to strict used to
+    // switch the gate on for every agent before any agent had a release
+    // pointer. The parameter is operator-owned and seeded create-only by
+    // GovernanceStack (lib/release-gate-mode.ts: strict when the environment
+    // name starts with `prod`, shadow otherwise); this stack only names it and
+    // grants the two roles that run the gate GetParameter on it.
+    // arbiter/governance/release_gate_mode.py reads it, and reads an unreadable
+    // one as strict.
+    const releaseGateParameter = releaseGateParameterName(props.environment);
+    // CIT-817: the Step Runner's authority gate runs in its own staged mode too,
+    // for the same reason: the shared mode is already strict in dev. Seeded
+    // create-only by GovernanceStack (lib/dispatch-authority-mode.ts); this stack
+    // only names it and grants the Step Runner GetParameter on it.
+    const dispatchAuthorityParameter = dispatchAuthorityParameterName(
+      props.environment,
+    );
+    // GetParameter on that one parameter, for the two roles that run the gate.
+    const grantReleaseGateModeRead = (fn: lambda.Function): void => {
+      fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${releaseGateParameter}`,
+          ],
+        }),
+      );
+    };
+
     const supervisorLambda = makePythonFunction(this, "SupervisorAgent", {
       runtime: PYTHON_RUNTIME,
       architecture: LAMBDA_ARCHITECTURE,
@@ -708,6 +751,9 @@ export class ArbiterStack extends cdk.Stack {
         // /citadel/governance/enforce/{ENVIRONMENT}. Without it the mode
         // silently defaults to 'shadow' and all governance gates are inert.
         ENVIRONMENT: props.environment,
+        // CIT-734: where the release gate reads its own mode
+        // (arbiter/governance/release_gate_mode.py).
+        RELEASE_GATE_MODE_PARAMETER: releaseGateParameter,
         // Configurable model selection: the supervisor resolves its model
         // from these two tables via the shared pure resolver, falling back to
         // its previous default on any miss.
@@ -1364,7 +1410,10 @@ export class ArbiterStack extends cdk.Stack {
     grantOrgEnforcementRead(workerAgentWrapperLambda);
     props.agentEventBus.grantPutEventsTo(workerAgentWrapperLambda);
     props.agentConfigTable.grantReadData(workerAgentWrapperLambda);
-    props.codeBucket.grantRead(workerAgentWrapperLambda);
+    // Record-scoped agent code only: the worker loads agents/<recordId>/<file>
+    // from the key its record names, never a key directly under agents/
+    // (CIT-759).
+    props.codeBucket.grantRead(workerAgentWrapperLambda, "agents/*/*");
     credentialVenderLambda.grantInvoke(workerAgentWrapperLambda);
     // Smoke echo fixture (board task 10c3bf48 Slice 2 follow-up): the
     // seeded tool declares credentialMode: 'none', so the worker invokes
@@ -1673,10 +1722,80 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    // Agent runner (CIT-812, decision D8 option C). The worker above holds the
+    // broad execution role and runs NO agent code. The agent child runs in this
+    // function, which the worker invokes synchronously with the request, the
+    // scoped credentials it vended and the files the child needs (see
+    // arbiter/workerWrapper/agent_runner_host.py). Its execution role is the
+    // default one the construct creates: CloudWatch Logs through
+    // AWSLambdaBasicExecutionRole and, from the tracing aspect, X-Ray. It is
+    // given NO other grant, no environment variable and no trigger, so agent
+    // code that reads this function's environment or memory finds nothing it
+    // can use against the platform. Do not add a grant here without an owner
+    // decision: arbiter-stack-agent-runner.test.ts fails on any data, identity,
+    // lambda or event permission.
+    //
+    // Same code asset and layer as the worker (the child runs agent_runner.py
+    // and its siblings), handler in agent_runner_host.py.
+    //
+    // Capacity (CIT-814, consensus decision D12 option A): the runner is
+    // reserved 10 concurrent executions and the worker queue's event source
+    // runs at most 8 workers at once, so two runner slots stay free for a
+    // runner that is still finishing after its worker timed out. The
+    // reservation is a ceiling and also keeps agent runs from using up the
+    // account pool the resolvers share; it takes 10 from the pool (the
+    // account's concurrency quota must be at least 110: AWS keeps 100
+    // unreserved). A ninth run waits in the queue. Staging and production
+    // need their own numbers.
+    const agentRunnerLambda = makePythonFunction(this, "AgentRunner", {
+      functionName: `citadel-agent-runner-${props.environment}`,
+      runtime: PYTHON_RUNTIME,
+      architecture: LAMBDA_ARCHITECTURE,
+      entry: path.join(ARBITER_ROOT, "workerWrapper"),
+      index: "agent_runner_host.py",
+      handler: "lambda_handler",
+      layers: [catalogLayer],
+      bundling: pythonBundlingOverrides({
+        assetHashType: cdk.AssetHashType.SOURCE,
+        commandHooks: stripLayerPackagesHook,
+        assetExcludes: [...PYTHON_ASSET_EXCLUDES],
+      }),
+      timeout: cdk.Duration.minutes(15),
+      memorySize: 1024,
+      reservedConcurrentExecutions: 10,
+    });
+    // The only principal that may invoke the runner, on exactly its ARN (no
+    // `:*` qualifier wildcard; the worker invokes it by name). No resource
+    // policy is added for anyone else.
+    //
+    // A separate managed policy, not `grantInvoke` / `addToRolePolicy`: the
+    // worker's inline policy is already close to the size at which the
+    // construct library starts merging statements, and one more statement made
+    // it merge the single-action PutItem grants that
+    // arbiter-stack-step-runner.test.ts pins as distinct. Managed policies do
+    // not count towards the role's inline policy limit.
+    new iam.ManagedPolicy(this, "WorkerInvokeAgentRunnerPolicy", {
+      description:
+        "Lets the worker function invoke the agent runner function, and nothing else.",
+      statements: [
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["lambda:InvokeFunction"],
+          resources: [agentRunnerLambda.functionArn],
+        }),
+      ],
+      roles: [workerAgentWrapperLambda.role!],
+    });
+    workerAgentWrapperLambda.addEnvironment(
+      "AGENT_RUNNER_FUNCTION",
+      agentRunnerLambda.functionName,
+    );
+
     workerAgentWrapperLambda.addEventSource(
       new SqsEventSource(workerAgentQueue, {
         batchSize: 1, // Process one message at a time
         reportBatchItemFailures: true, // Enable partial batch responses
+        maxConcurrency: 8, // CIT-814: below the runner's reserved 10
       }),
     );
 
@@ -1882,6 +2001,26 @@ export class ArbiterStack extends cdk.Stack {
       props.agentDesignAssessmentsTable.grantReadData(fabricatorLambda);
     }
 
+    // CIT-681 / CIT-714: a request without a Project id is judged by the
+    // enforcement mode (arbiter/fabricator/design_assessment_gate.py): strict
+    // refuses and writes a ledger finding, shadow writes a would-block finding
+    // and proceeds. The gate takes the mode from
+    // governance/hierarchy.py resolve_enforcement_mode_for_org, which reads the
+    // `enforce` parameter (ENVIRONMENT is set above) and the organisation's
+    // override. It reads no grandfathering cutoff, so there is no `effective_at`
+    // grant. Without these grants the mode is unreadable and counts as strict.
+    // The ledger env var and PutItem are added where the ledger table exists.
+    grantOrgEnforcementRead(fabricatorLambda);
+    fabricatorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
+        ],
+      }),
+    );
+
     // Grant Fabricator permission to call Registry APIs
     if (registryArn) {
       fabricatorLambda.addToRolePolicy(
@@ -1901,15 +2040,17 @@ export class ArbiterStack extends cdk.Stack {
       );
     }
 
-    // The fabricator emits best-effort metrics into three namespaces:
+    // The fabricator emits best-effort metrics into four namespaces:
     //   - CitadelArbiter: FabricatorStalePendingClaim
     //     (fabricator/index.py, STALE_PENDING_METRIC_NAMESPACE).
     //   - Citadel/Fabricator: SparseConfigSkipped, LegacyToolKeyFallback
     //     (fabricator/index.py, fabricator/tools_config.py).
     //   - Citadel/Arbiter: tenant-guard metrics, common/tenant_guard.py
     //     (filter_by_org, called from fabricator/tools_config.py).
+    //   - Citadel/Workflows: GovernanceModeUnresolved
+    //     (governance/hierarchy.py, read by the design-assessment gate).
     // PutMetricData has no resource-level scoping, so Resource must be "*";
-    // the cloudwatch:namespace condition narrows the grant to these three.
+    // the cloudwatch:namespace condition narrows the grant to these four.
     fabricatorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -1921,6 +2062,7 @@ export class ArbiterStack extends cdk.Stack {
               "Citadel/Fabricator",
               "CitadelArbiter",
               "Citadel/Arbiter",
+              "Citadel/Workflows",
             ],
           },
         },
@@ -1935,8 +2077,8 @@ export class ArbiterStack extends cdk.Stack {
             "cloudwatch:PutMetricData has no resource-level scoping, so " +
             "Resource must be *; the statement is narrowed by a " +
             "cloudwatch:namespace StringEquals condition to CitadelArbiter, " +
-            "Citadel/Fabricator and Citadel/Arbiter, the only namespaces " +
-            "the fabricator writes.",
+            "Citadel/Fabricator, Citadel/Arbiter and Citadel/Workflows, the " +
+            "only namespaces the fabricator writes.",
           appliesTo: ["Resource::*"],
         },
       ],
@@ -1960,6 +2102,18 @@ export class ArbiterStack extends cdk.Stack {
         resources: [workerAgentQueue.queueArn, fabricatorQueue.queueArn],
       }),
     );
+    // CIT-772: the Supervisor picks the dispatch queue itself (the system
+    // fabricator agent -> the fabricator queue, every other agent -> the
+    // worker queue) instead of trusting the agent config's action.target.
+    // Added here because the fabricator queue is created after the Supervisor.
+    supervisorLambda.addEnvironment(
+      "WORKER_QUEUE_URL",
+      workerAgentQueue.queueUrl,
+    );
+    supervisorLambda.addEnvironment(
+      "FABRICATOR_QUEUE_URL",
+      fabricatorQueue.queueUrl,
+    );
 
     // Governance enforcement-mode: hierarchy.py reads the SSM parameters
     // /citadel/governance/enforce/{env} and /citadel/governance/effective_at/{env}
@@ -1975,6 +2129,8 @@ export class ArbiterStack extends cdk.Stack {
         ],
       }),
     );
+
+    grantReleaseGateModeRead(supervisorLambda);
 
     // The supervisor emits best-effort metrics with no grant behind them, so
     // every put_metric_data call failed with AccessDenied inside its catch:
@@ -2056,11 +2212,82 @@ export class ArbiterStack extends cdk.Stack {
           // SMOKE_FIXTURES_ENABLED check (arbiter/seedConfig/index.py) skips
           // the whole block.
           ...(isNonProdSmokeEnv && { SMOKE_FIXTURES_ENABLED: "true" }),
+          // CIT-744: the seeder writes a seed release and the pointer of this
+          // environment for each seeded system agent, so a strict release gate
+          // can dispatch them (arbiter/seedConfig/seed_release.py). Both
+          // tables and the switch travel together; without the release tables
+          // the seeder skips the step.
+          ...(props.agentReleasesTable &&
+            props.environmentReleasePointersTable && {
+              AGENT_RELEASES_TABLE: props.agentReleasesTable.tableName,
+              ENVIRONMENT_RELEASE_POINTERS_TABLE:
+                props.environmentReleasePointersTable.tableName,
+              RELEASE_DISPATCH_ENVIRONMENT: props.environment.toUpperCase(),
+            }),
         },
       },
     );
 
     props.agentConfigTable.grantWriteData(seedAgentConfigLambda);
+    // CIT-744: the seeder's grants on the two release tables, the narrowest
+    // that the seed step needs (arbiter/seedConfig/seed_release.py).
+    //  * Releases are keyed by releaseId (a content hash), so no key
+    //    condition can tie a row to the all-organisations scope. PutItem
+    //    only: a release is create-only (the code's attribute_not_exists
+    //    condition), so the seeder is never granted UpdateItem or DeleteItem.
+    //  * Pointers are keyed by orgId. GetItem (read the current pointer, to
+    //    skip an unchanged one and to take its version) and PutItem
+    //    (create it, or move it under the version lock), both limited by
+    //    dynamodb:LeadingKeys to the all-organisations partition: the seeder
+    //    can neither read nor write another organisation's pointer.
+    // The pointer history table gets no grant. Nobody else writes the scope
+    // either: the TypeScript stores refuse it (src/utils/seed-scope.ts).
+    if (props.agentReleasesTable && props.environmentReleasePointersTable) {
+      seedAgentConfigLambda.addToRolePolicy(
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [props.agentReleasesTable.tableArn],
+        }),
+      );
+      seedAgentConfigLambda.addToRolePolicy(
+        new PolicyStatement({
+          effect: Effect.ALLOW,
+          actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+          resources: [props.environmentReleasePointersTable.tableArn],
+          conditions: {
+            "ForAllValues:StringEquals": {
+              "dynamodb:LeadingKeys": [SEED_SCOPE_ORG_ID],
+            },
+          },
+        }),
+      );
+    }
+    // The seed rewrites each canonical row whole. When the registry gives no
+    // createdAt it first reads the one the row holds, so a re-seed never
+    // erases it (CIT-742, `_existing_created_at` in arbiter/seedConfig/
+    // index.py). GetItem only, and only the createdAt attribute:
+    // `dynamodb:Attributes` limits the projection, and `Null: false` makes a
+    // ProjectionExpression mandatory (ForAllValues alone is vacuously true
+    // for a request that names no attributes). Keep the attribute list in
+    // sync with the ProjectionExpression of that function (pinned by
+    // test/arbiter-stack-seed-created-at-read.test.ts).
+    seedAgentConfigLambda.addToRolePolicy(
+      new PolicyStatement({
+        effect: Effect.ALLOW,
+        actions: ["dynamodb:GetItem"],
+        resources: [props.agentConfigTable.tableArn],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "dynamodb:Attributes": ["createdAt"],
+          },
+          Null: { "dynamodb:Attributes": "false" },
+          StringEqualsIfExists: {
+            "dynamodb:Select": "SPECIFIC_ATTRIBUTES",
+          },
+        },
+      }),
+    );
 
     // Registry surface for the demo-agent record seed: the seed path calls
     // ListRegistryRecords (idempotency lookup), CreateRegistryRecord,
@@ -2383,6 +2610,13 @@ export class ArbiterStack extends cdk.Stack {
           // /citadel/governance/enforce/{ENVIRONMENT}. Without it the mode
           // silently defaults to 'shadow' and all governance gates are inert.
           ENVIRONMENT: props.environment,
+          // CIT-734: where the release gate reads its own mode
+          // (arbiter/governance/release_gate_mode.py).
+          RELEASE_GATE_MODE_PARAMETER: releaseGateParameter,
+          // CIT-817: where the authority gate reads its own mode
+          // (arbiter/governance/dispatch_authority_mode.py). Unset, it reads
+          // strict.
+          DISPATCH_AUTHORITY_MODE_PARAMETER: dispatchAuthorityParameter,
           // URL of the worker agent queue. The Step Runner dispatches a
           // workflow node to the worker by sending a discriminated message to
           // this SQS queue; the worker runs the agent and emits the node
@@ -2483,6 +2717,21 @@ export class ArbiterStack extends cdk.Stack {
           resources: [
             `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/enforce/${props.environment}`,
             `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/governance/effective_at/${props.environment}`,
+          ],
+        }),
+      );
+
+      grantReleaseGateModeRead(stepRunnerFunction);
+
+      // CIT-817: the authority gate's own mode parameter. GetParameter on that
+      // one parameter, which GovernanceStack seeds (lib/dispatch-authority-mode.ts);
+      // this stack never writes it.
+      stepRunnerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["ssm:GetParameter"],
+          resources: [
+            `arn:aws:ssm:${this.region}:${this.account}:parameter${dispatchAuthorityParameter}`,
           ],
         }),
       );
@@ -3250,6 +3499,48 @@ export class ArbiterStack extends cdk.Stack {
       }),
     );
 
+    // Agent runner alarms (CIT-814). The runner is the function that runs
+    // agent code, so its own Errors and Throttles are the signal that an
+    // agent run is failing or is being refused capacity. A workflow-node run
+    // that fails here comes back to the worker as node.failed and the worker
+    // returns normally, so the worker Errors alarm above and the DLQ never see
+    // it. The worker does not retry the invoke (a retry could run the agent
+    // twice), so a throttle is a failed run, not a delayed one: one throttle
+    // in 5 minutes is enough to alarm. Same pattern as the alarm above:
+    // 5-minute period, 1 evaluation, NOT_BREACHING.
+    operationalAlarms.push(
+      new cloudwatch.Alarm(this, "AgentRunnerErrorAlarm", {
+        alarmName: `citadel-agent-runner-errors-${props.environment}`,
+        metric: agentRunnerLambda.metricErrors({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 3,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Agent runner Lambda error rate exceeded threshold",
+          "citadel-agent-runner-errors",
+        ),
+      }),
+      new cloudwatch.Alarm(this, "AgentRunnerThrottleAlarm", {
+        alarmName: `citadel-agent-runner-throttles-${props.environment}`,
+        metric: agentRunnerLambda.metricThrottles({
+          period: cdk.Duration.minutes(5),
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator:
+          cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        alarmDescription: describeAlarm(
+          "Agent runner Lambda was throttled; the run failed and is not retried",
+          "citadel-agent-runner-throttles",
+        ),
+      }),
+    );
+
     // ============================================================
     // Jagged-Frontier escalation alarm (follow-up #8)
     // ============================================================
@@ -3937,6 +4228,49 @@ export class ArbiterStack extends cdk.Stack {
       supervisorLambda.addEnvironment(name, value);
     }
     supervisorLambda.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:PutItem"],
+        resources: [governanceLedgerTable.tableArn],
+      }),
+    );
+    // CIT-817: the Step Runner's authority gate writes one finding per node
+    // dispatch, as the supervisor's gate does, so it needs the same shape:
+    // the env var, the retention setting and PutItem on the single ledger table
+    // ARN, nothing else. Without them the gate's finding write fails, and in
+    // strict that refuses the node (fail closed). Patched in here, where the
+    // ledger table exists, because the Step Runner is defined earlier in the
+    // constructor.
+    if (stepRunnerFunction) {
+      stepRunnerFunction.addEnvironment(
+        "GOVERNANCE_LEDGER_TABLE",
+        governanceLedgerTable.tableName,
+      );
+      for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+        stepRunnerFunction.addEnvironment(name, value);
+      }
+      stepRunnerFunction.addToRolePolicy(
+        new iam.PolicyStatement({
+          effect: iam.Effect.ALLOW,
+          actions: ["dynamodb:PutItem"],
+          resources: [governanceLedgerTable.tableArn],
+        }),
+      );
+    }
+    // CIT-681 / CIT-714: the fabricator's design-assessment gate writes a
+    // finding when a request carries no Project id (a deny under strict, a
+    // would-block record under shadow). Same shape as the supervisor's grant:
+    // the env var, the retention setting and PutItem on the single ledger
+    // table ARN, nothing else. A fabricator without them cannot write the
+    // finding, and the gate then refuses the request (fail closed).
+    fabricatorLambda.addEnvironment(
+      "GOVERNANCE_LEDGER_TABLE",
+      governanceLedgerTable.tableName,
+    );
+    for (const [name, value] of Object.entries(ledgerRetentionEnv())) {
+      fabricatorLambda.addEnvironment(name, value);
+    }
+    fabricatorLambda.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ["dynamodb:PutItem"],
@@ -5158,6 +5492,96 @@ export class ArbiterStack extends cdk.Stack {
     governanceGraphSnapshotSchedule.addTarget(
       new targets.LambdaFunction(governanceGraphSnapshotFn),
     );
+
+    // ============================================================
+    // Capability brokers (CIT-783 framework, CIT-785 cap-http)
+    // ============================================================
+    //
+    // One counters table for every broker, and the HTTP broker
+    // citadel-cap-http-<env> behind an AWS_IAM function URL. The framework role
+    // holds Query on IntegrationIdIndex, UpdateItem on the counters table and
+    // PutItem on the ledger table, and nothing else. The HTTP broker adds one
+    // grant: it reads the credential of an endpoint, and only a secret named
+    // /citadel/integrations/<org>/cap-http/<name>. The organisation segment
+    // cannot be pinned in IAM (one role serves every organisation), so the
+    // handler pins it to the caller's own organisation before it asks
+    // (src/capabilities/http/endpoints.ts). The stack sits here, not in the
+    // backend stack: the backend template is removals-only under the split
+    // gates, and this stack already owns the ledger table the brokers write.
+    const capabilityCounters = new CapabilityCountersTable(
+      this,
+      "CapabilityCounters",
+      { environment: props.environment },
+    );
+    new DocparseCapability(this, "CapDocparse", {
+      environment: props.environment,
+      arbiterRoot: ARBITER_ROOT,
+      countersTable: capabilityCounters.table,
+    });
+    // CIT-786: the mail broker; with no CAP_MAIL_FROM_ADDRESS it holds no SES grant.
+    new CapMailBroker(this, "CapMailBroker", {
+      environment: props.environment,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      countersTable: capabilityCounters.table,
+      alarmTopic: operationalAlarmTopic,
+      from: process.env.CAP_MAIL_FROM_ADDRESS,
+    });
+    const capHttpBroker = new CapabilityBroker(this, "CapHttpBroker", {
+      environment: props.environment,
+      capability: HTTP_CAPABILITY,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      handler: "cap-http-broker.handler",
+      countersTable: capabilityCounters.table,
+      integrationsTableName: `citadel-integrations-${props.environment}`,
+      governanceLedgerTableName: `citadel-governance-ledger-${props.environment}`,
+    });
+    // The handler pins a registered secret to this account and region.
+    capHttpBroker.function.addEnvironment("ACCOUNT_ID", this.account);
+    capHttpBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [
+          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*/cap-http/*`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "CapHttpBrokerUrl", {
+      value: capHttpBroker.functionUrl.url,
+      description:
+        "Function URL of the cap-http broker (AWS_IAM; reach it by assuming the citadel-int-<id> role of an AWS_LAMBDA integration that names this function).",
+    });
+
+    // CIT-788: the MCP broker citadel-cap-mcp-<env>. An agent reaches a
+    // customer-run MCP server (an IMAP mail server, say) through it: the agent
+    // names a registered endpoint and one of its listed tools, and the broker
+    // holds the credential. Its one extra grant is the same shape as cap-http's,
+    // on a path of its own, so neither broker can read the other's secrets.
+    const capMcpBroker = new CapabilityBroker(this, "CapMcpBroker", {
+      environment: props.environment,
+      capability: MCP_CAPABILITY,
+      code: lambda.Code.fromAsset("dist/lambda"),
+      handler: "cap-mcp-broker.handler",
+      countersTable: capabilityCounters.table,
+      integrationsTableName: `citadel-integrations-${props.environment}`,
+      governanceLedgerTableName: `citadel-governance-ledger-${props.environment}`,
+    });
+    // The handler pins a registered secret to this account and region.
+    capMcpBroker.function.addEnvironment("ACCOUNT_ID", this.account);
+    capMcpBroker.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["secretsmanager:GetSecretValue"],
+        resources: [
+          `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/citadel/integrations/*/cap-mcp/*`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "CapMcpBrokerUrl", {
+      value: capMcpBroker.functionUrl.url,
+      description:
+        "Function URL of the cap-mcp broker (AWS_IAM; reach it by assuming the citadel-int-<id> role of an AWS_LAMBDA integration that names this function).",
+    });
 
     // ============================================================
     // Wave 4.E.A.2 — on-change snapshot Lambda (DDB streams → snapshot)

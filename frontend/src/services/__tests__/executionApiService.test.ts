@@ -48,6 +48,19 @@ describe('executionApiService', () => {
       );
       expect(result.items).toEqual(mockItems);
     });
+
+    it('sends limit and nextToken only when given', async () => {
+      (serverService.query as jest.Mock).mockResolvedValue({
+        listExecutions: { items: [], nextToken: null },
+      });
+
+      await executionApiService.listExecutions('wf-1', { limit: 20, nextToken: 'tok-1' });
+
+      expect(serverService.query).toHaveBeenCalledWith(
+        expect.stringMatching(/\$limit: Int[\s\S]*\$nextToken: String/),
+        { workflowId: 'wf-1', limit: 20, nextToken: 'tok-1' }
+      );
+    });
   });
 
   describe('startExecution', () => {

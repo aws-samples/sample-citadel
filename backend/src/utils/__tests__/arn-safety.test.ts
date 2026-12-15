@@ -9,6 +9,7 @@ import {
   parseArn,
   assertSameAccountArn,
   assertCrossAccountRole,
+  usesCrossAccountRole,
   ArnRejectedError,
 } from "../arn-safety";
 
@@ -228,5 +229,39 @@ describe("assertCrossAccountRole", () => {
 
   it.each(rejections)("rejects: $label", ({ arn, opts }) => {
     expect(() => assertCrossAccountRole(arn, opts)).toThrow(ArnRejectedError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// usesCrossAccountRole (CIT-652)
+// ---------------------------------------------------------------------------
+
+describe("usesCrossAccountRole", () => {
+  const PLATFORM = "123456789012";
+  const role = (account: string) => `arn:aws:iam::${account}:role/R`;
+
+  it.each([
+    [
+      "a role in another account",
+      { crossAccountRoleArn: role("999888777666") },
+    ],
+    ["a malformed ARN", { crossAccountRoleArn: "not-an-arn" }],
+    [
+      "an ARN of the platform account that is not IAM",
+      {
+        crossAccountRoleArn: `arn:aws:lambda:us-east-1:${PLATFORM}:function:f`,
+      },
+    ],
+  ])("is true for %s", (_name, config) => {
+    expect(usesCrossAccountRole(config, PLATFORM)).toBe(true);
+  });
+
+  it.each([
+    ["a role in the platform account", { crossAccountRoleArn: role(PLATFORM) }],
+    ["no crossAccountRoleArn", { bucketName: "b" }],
+    ["an empty crossAccountRoleArn", { crossAccountRoleArn: "" }],
+    ["a non-string crossAccountRoleArn", { crossAccountRoleArn: 42 }],
+  ])("is false for %s", (_name, config) => {
+    expect(usesCrossAccountRole(config, PLATFORM)).toBe(false);
   });
 });

@@ -169,6 +169,14 @@ jest.mock("../../utils/agent-referrers", () => ({
   findAgentReferrers: jest.fn().mockResolvedValue([]),
 }));
 
+// assertRowOrg stages the platform-admin write confinement by the role-gate
+// mode (CIT-657 PR 4); the mode is stubbed so each test names it.
+const mockRoleGateMode = jest.fn();
+jest.mock("../../utils/role-gate-mode", () => ({
+  ...jest.requireActual("../../utils/role-gate-mode"),
+  getRoleGateMode: () => mockRoleGateMode(),
+}));
+
 // ── Mock the project-org-access gate for activateProjectAgents dispatch ──
 const mockAssertProjectOrgAccess = jest.fn();
 jest.mock("../../utils/project-org-access", () => ({
@@ -249,6 +257,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
     };
     _resetRegistryService();
     jest.clearAllMocks();
+    mockRoleGateMode.mockResolvedValue("shadow");
     dynamoMock.reset();
     cwMock.reset();
     // Default: GSI query returns empty (tests that need records override this)
@@ -305,7 +314,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(result.success).toBe(false);
     });
 
-    test("admin bypasses org AND role gate", async () => {
+    test("admin of another org passes the org and role gate while the role gate is shadow", async () => {
       mockGetResource.mockResolvedValue(recordWithOrg("agent-1", "other-org"));
       mockDeleteResource.mockResolvedValue(undefined);
 
@@ -368,7 +377,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(result.agentId).toBe("agent-1");
     });
 
-    test("admin bypasses org AND role gate", async () => {
+    test("admin of another org passes the org and role gate while the role gate is shadow", async () => {
       const record = recordWithOrg("agent-1", "other-org");
       mockGetResource.mockResolvedValue(record);
       mockUpdateResource.mockResolvedValue(record);
@@ -474,17 +483,28 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
     // agent-config-resolver-update-role-gate.test.ts; these two pin the org
     // gate's same-org pass for a DRAFT (any member) and an APPROVED record
     // (architect).
-    test("same-org caller is allowed to edit a DRAFT record", async () => {
+    test("same-org caller who created the DRAFT is allowed to edit it", async () => {
+      // CIT-767: a DRAFT is changed only by its creator or an admin.
+      const base = recordWithOrg("agent-1", "test-org-a");
       const record = {
-        ...recordWithOrg("agent-1", "test-org-a"),
+        ...base,
         status: "DRAFT",
+        customDescriptorContent: JSON.stringify({
+          ...JSON.parse(base.customDescriptorContent as string),
+          createdBy: "user-creator",
+        }),
       };
       mockGetResource.mockResolvedValue(record);
       mockUpdateResource.mockResolvedValue(record);
 
       const result = await updateAgentConfigRegistry(
         { agentId: "agent-1", categories: ["x"] },
-        sameOrgEvent,
+        {
+          identity: {
+            sub: "user-creator",
+            claims: { "custom:organization": "test-org-a" },
+          },
+        },
       );
 
       expect(mockUpdateResource).toHaveBeenCalled();
@@ -505,7 +525,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(result.agentId).toBe("agent-1");
     });
 
-    test("admin bypasses the org gate", async () => {
+    test("admin of another org passes the org gate while the role gate is shadow", async () => {
       const record = recordWithOrg("agent-1", "other-org");
       mockGetResource.mockResolvedValue(record);
       mockUpdateResource.mockResolvedValue(record);
@@ -587,7 +607,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       identity: Record<string, unknown> = {},
     ) => ({ info: { fieldName }, arguments: args, identity });
 
-    test("dispatch calls assertProjectOrgAccess(projectId, event) BEFORE activation runs", async () => {
+    test('dispatch calls assertProjectOrgAccess(projectId, event, "write") BEFORE activation runs', async () => {
       mockAssertProjectOrgAccess.mockResolvedValue(undefined);
       // Provide one GSI row so the zero-records ValidationError does not fire.
       dynamoMock.on(QueryCommand).resolves({
@@ -626,6 +646,7 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       expect(mockAssertProjectOrgAccess).toHaveBeenCalledWith(
         "proj-1",
         expect.anything(),
+        "write",
       );
     });
 
@@ -876,6 +897,73 @@ describe("agent-config-resolver — tenancy + role gate (finding 1fcfd11e)", () 
       // Omitting the organisation here skips the row filter (see the
       // dispatch tests above); intake passes its own organisation.
       expect(mockAssertProjectOrgAccess).not.toHaveBeenCalled();
+    });
+  });
+  // ─── CIT-657 PR 4: platform-admin writes are confined (strict) ────────
+
+  describe("platform-admin write confinement (strict)", () => {
+    const adminNoOrgEvent = {
+      identity: { claims: { "cognito:groups": ["admin"] } },
+    };
+
+    test("deleteAgentConfigRegistry: refuses an admin of another org before any delete", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockGetResource.mockResolvedValue(recordWithOrg("agent-1", "other-org"));
+
+      const result = await deleteAgentConfigRegistry("agent-1", adminEvent);
+
+      expect(result.success).toBe(false);
+      expect(mockDeleteResource).not.toHaveBeenCalled();
+    });
+
+    test("publishAgentManifestRegistry: refuses an admin of another org before any update", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockGetResource.mockResolvedValue(recordWithOrg("agent-1", "other-org"));
+
+      await expect(
+        publishAgentManifestRegistry("agent-1", validManifest, adminEvent),
+      ).rejects.toThrow("Access denied");
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+    });
+
+    test("updateAgentConfigRegistry: refuses an admin of another org before any update", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockGetResource.mockResolvedValue(recordWithOrg("agent-1", "other-org"));
+
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          adminEvent,
+        ),
+      ).rejects.toThrow("Access denied");
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+    });
+
+    test("updateAgentConfigRegistry: refuses an admin with no organisation claim", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      mockGetResource.mockResolvedValue(recordWithOrg("agent-1", "other-org"));
+
+      await expect(
+        updateAgentConfigRegistry(
+          { agentId: "agent-1", categories: ["x"] },
+          adminNoOrgEvent,
+        ),
+      ).rejects.toThrow("Access denied");
+      expect(mockUpdateResource).not.toHaveBeenCalled();
+    });
+
+    test("updateAgentConfigRegistry: passes an admin on a record of its own org", async () => {
+      mockRoleGateMode.mockResolvedValue("strict");
+      const record = recordWithOrg("agent-1", "admin-home-org");
+      mockGetResource.mockResolvedValue(record);
+      mockUpdateResource.mockResolvedValue(record);
+
+      await updateAgentConfigRegistry(
+        { agentId: "agent-1", categories: ["x"] },
+        adminEvent,
+      );
+
+      expect(mockUpdateResource).toHaveBeenCalled();
     });
   });
 });

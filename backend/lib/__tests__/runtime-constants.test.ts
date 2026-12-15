@@ -15,8 +15,8 @@
  *    appear in any backend/lib/*.ts file outside runtime-constants.ts and
  *    this test file, enforcing that the constants cannot be bypassed.
  *
- * 3. **Derivation guard** — PYTHON_BUILD_IMAGE Dockerfile is derived from
- *    PYTHON_RUNTIME.name and uses --platform.
+ * 3. **Pin guard** — the PYTHON_BUILD_IMAGE Dockerfile's literal tag equals
+ *    PYTHON_RUNTIME.name's version, and it uses --platform.
  *
  * 4. **Full-fleet arm64 guard** — all Lambda functions, layers, and
  *    container images across ALL stacks target arm64.
@@ -294,10 +294,10 @@ describe("Runtime consistency (grep guard)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Category 3: Derivation guard
+// Category 3: Pin guard
 // ---------------------------------------------------------------------------
-describe("Python build image derivation", () => {
-  it("PYTHON_BUILD_IMAGE is derived from PYTHON_RUNTIME.name", () => {
+describe("Python build image pin", () => {
+  it("PYTHON_BUILD_IMAGE Dockerfile pins a literal tag equal to PYTHON_RUNTIME.name", () => {
     const dockerfilePath = path.resolve(
       __dirname,
       "..",
@@ -306,11 +306,28 @@ describe("Python build image derivation", () => {
     );
     const dockerfile = fs.readFileSync(dockerfilePath, "utf-8");
     const version = PYTHON_RUNTIME.name.replace("python", "");
-    expect(dockerfile).toContain(
-      `public.ecr.aws/lambda/python:\${LAMBDA_BASE_TAG}`,
+    // The tag is a literal so Dependabot (.github/dependabot.yml, docker
+    // ecosystem) can resolve and bump it; a ${VAR} in the image reference
+    // is invisible to it. The test pins the literal to the runtime.
+    const from = dockerfile.match(
+      /^FROM\s+--platform=\$\{TARGETPLATFORM\}\s+(\S+)\s*$/m,
     );
-    expect(dockerfile).toContain(`ARG LAMBDA_BASE_TAG=${version}`);
+    expect(from).not.toBeNull();
+    expect(from![1]).toMatch(
+      new RegExp(
+        `^public\\.ecr\\.aws/lambda/python:${version.replace(".", "\\.")}@sha256:[0-9a-f]{64}$`,
+      ),
+    );
+    expect(dockerfile).not.toContain("LAMBDA_BASE_TAG");
     expect(dockerfile).toMatch(/ENTRYPOINT\s+\[\]/);
+  });
+
+  it("runtime-constants.ts passes no LAMBDA_BASE_TAG build arg (the Dockerfile owns the tag)", () => {
+    const source = fs.readFileSync(
+      path.resolve(__dirname, "..", "runtime-constants.ts"),
+      "utf-8",
+    );
+    expect(source).not.toContain("LAMBDA_BASE_TAG");
   });
 
   it("Dockerfile FROM uses --platform for architecture pinning", () => {

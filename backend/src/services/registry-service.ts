@@ -27,9 +27,13 @@ import { LifecycleManager, REGISTRY_TRANSITIONS } from "../adapters/lifecycle";
 import { ConnectorError } from "../adapters/errors";
 import type { Viewer } from "../utils/record-visibility";
 import { isRecordVisible } from "../utils/record-visibility";
-import { resolveKind, inferKindFromParsed } from "../utils/citadel-kind";
+import { resolveKind, resolveKindFromParsed } from "../utils/citadel-kind";
 import type { CitadelKind } from "../utils/citadel-kind";
-import { redactInvocationExternalIdFromConfig } from "../utils/invocation-redact";
+import {
+  redactInvocationExternalIdFromConfig,
+  redactInvocationSecretRefFromConfig,
+} from "../utils/invocation-redact";
+import { isSystemOrg } from "../utils/org-constants";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -135,6 +139,28 @@ export class RecordResolutionTimeoutError extends ConnectorError {
     );
     this.name = "RecordResolutionTimeoutError";
   }
+}
+
+/**
+ * Restricts {@link RegistryService.resolveRecordId} to one tenant (CIT-737).
+ * A name is shared registry-wide, so another organisation can register a
+ * record under the name of this organisation's legacy-only agent. With a
+ * scope, a name resolves only to a record of `orgId` or of the
+ * all-organisations scope (`ALL_ORGS`); any other match is ignored as if it
+ * did not exist.
+ */
+export interface RecordResolutionScope {
+  /** The caller's organisation (the app's organisation). Must be non-empty. */
+  orgId: string;
+  /**
+   * Compares two organisation names beyond exact equality (names that differ
+   * only by letter case; see utils/org-identity.ts). Without it only exact
+   * equality and `ALL_ORGS` match.
+   */
+  matchOrg?: (
+    recordOrgId: string | undefined,
+    scopeOrgId: string | undefined,
+  ) => Promise<boolean>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,16 +1091,16 @@ export class RegistryService {
 
       const customDescriptorContent = result.descriptors?.custom?.data;
 
-      // Enforce requested type vs descriptor content. Tools store their
-      // config in the `description` field and have no manifest; agents
-      // always have a manifest. Mismatches indicate the caller is reading
-      // a record of the wrong type — throw rather than leaking mis-typed
-      // data to the UI.
+      // Enforce requested type vs descriptor content. The kind is the
+      // server's `citadelKind` stamp; a record written before the stamp
+      // existed falls back to its shape (an agent carries a manifest, a tool
+      // does not). Mismatches indicate the caller is reading a record of the
+      // wrong type — throw rather than leaking mis-typed data to the UI.
       const meta = customDescriptorContent
         ? JSON.parse(customDescriptorContent)
         : {};
-      const inferredKind = inferKindFromParsed(meta);
-      const isAgentOrApp = inferredKind === "agent" || inferredKind === "app";
+      const recordKind = resolveKindFromParsed(meta);
+      const isAgentOrApp = recordKind === "agent" || recordKind === "app";
       if (type === "agent" && !isAgentOrApp) {
         throw new TypeMismatchError(
           `Record ${recordId} exists but is not an agent (no manifest)`,
@@ -1155,8 +1181,21 @@ export class RegistryService {
    *      comes first. Exhausting either bound throws a structured
    *      {@link RecordResolutionTimeoutError} rather than continuing to
    *      retry into the Lambda's own timeout.
+   *
+   * `scope` (CIT-737) limits a NAME to the caller's organisation or
+   * `ALL_ORGS`: each exact-name match is fetched (a handful at most, since
+   * names are unique) and kept only when its organisation is allowed, the
+   * organisation is part of the cache key, and a miss throws the same
+   * not-found error, so a caller falls through to the legacy agents row.
+   * Without a scope the behaviour is unchanged (any organisation's record).
+   * A recordId or ARN is never scoped here; callers check the organisation of
+   * the record they read.
    */
-  async resolveRecordId(type: ResourceType, id: string): Promise<string> {
+  async resolveRecordId(
+    type: ResourceType,
+    id: string,
+    scope?: RecordResolutionScope,
+  ): Promise<string> {
     // Fast path 1: already a recordId. Do not cache — already O(1).
     if (/^[a-zA-Z0-9]{12}$/.test(id)) {
       return id;
@@ -1169,8 +1208,19 @@ export class RegistryService {
       return arnRecordId;
     }
 
-    // Cache hit?
-    const cacheKey = `${type}:${id}`;
+    if (scope !== undefined && !scope.orgId) {
+      // A scope with no organisation would match nothing safely; refuse it
+      // rather than fall back to the unscoped lookup.
+      throw new Error(
+        `Registry record not found for ${type}: ${id} (no organisation scope)`,
+      );
+    }
+
+    // Cache hit? A scoped lookup never shares an entry with an unscoped one or
+    // with another organisation's: the organisation is part of the key.
+    const cacheKey = scope
+      ? `scoped:${type}:${encodeURIComponent(scope.orgId)}:${encodeURIComponent(id)}`
+      : `${type}:${id}`;
     const hit = this.cacheGet(cacheKey);
     if (hit) return hit;
 
@@ -1212,7 +1262,9 @@ export class RegistryService {
         (r) => r.name === id && r.recordId,
       );
       if (nameMatches.length > 0) {
-        const resolvedId = await this.pickBestNameMatch(type, nameMatches);
+        const resolvedId = scope
+          ? await this.pickNameMatchInScope(type, nameMatches, scope)
+          : await this.pickBestNameMatch(type, nameMatches);
         if (resolvedId) {
           this.cacheSet(cacheKey, resolvedId);
           return resolvedId;
@@ -1223,6 +1275,65 @@ export class RegistryService {
     } while (nextToken);
 
     throw new Error(`Registry record not found for ${type}: ${id}`);
+  }
+
+  /**
+   * The scoped counterpart of {@link pickBestNameMatch} (CIT-737): returns the
+   * first exact-name match that is a `type` record of the scope's
+   * organisation or of `ALL_ORGS`, or undefined when none is (the caller then
+   * keeps paging, and finally reports not-found). Summaries carry no
+   * descriptor, so each candidate is fetched; a candidate of the wrong type or
+   * one deleted since the list is skipped. Any other lookup failure is
+   * rethrown so the caller fails closed: swallowing it would let the legacy
+   * row answer while an own-organisation record exists.
+   */
+  private async pickNameMatchInScope(
+    type: ResourceType,
+    nameMatches: RegistryRecordSummary[],
+    scope: RecordResolutionScope,
+  ): Promise<string | undefined> {
+    for (const candidate of nameMatches) {
+      const candidateId = candidate.recordId;
+      if (!candidateId) continue;
+      let record: RegistryRecord | null;
+      try {
+        record = await this.getResource(type, candidateId);
+      } catch (err) {
+        if (err instanceof TypeMismatchError) continue;
+        throw err;
+      }
+      if (!record) continue;
+      if (await RegistryService.recordInScope(record, scope)) {
+        return candidateId;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a record's own `orgId` (read raw from its descriptor: a record
+   * with none belongs to no organisation and fails closed) is the scope's
+   * organisation or `ALL_ORGS`.
+   */
+  private static async recordInScope(
+    record: RegistryRecord,
+    scope: RecordResolutionScope,
+  ): Promise<boolean> {
+    let recordOrgId: string | undefined;
+    try {
+      const meta = record.customDescriptorContent
+        ? JSON.parse(record.customDescriptorContent)
+        : undefined;
+      if (meta && typeof meta === "object" && typeof meta.orgId === "string") {
+        recordOrgId = meta.orgId;
+      }
+    } catch {
+      // Unparseable descriptor: no organisation, so out of scope.
+      return false;
+    }
+    if (!recordOrgId) return false;
+    if (recordOrgId === scope.orgId || isSystemOrg(recordOrgId)) return true;
+    return scope.matchOrg ? scope.matchOrg(recordOrgId, scope.orgId) : false;
   }
 
   /**
@@ -1925,17 +2036,15 @@ export class RegistryService {
               createdAt: detail.createdAt,
               updatedAt: detail.updatedAt,
             };
-            // Filter by type using authoritative kind inference:
-            // agents and apps both carry a `manifest` in
-            // customDescriptorContent; tools do not. The shared
-            // inferKindFromParsed helper applies the canonical decision
-            // tree (app-only fields vs agent-only shape).
+            // Filter by type with the same decision getResource applies:
+            // the server's `citadelKind` stamp, else the shape (agents and
+            // apps carry a `manifest`, tools do not) through the shared
+            // resolveKindFromParsed helper.
             const meta = full.customDescriptorContent
               ? JSON.parse(full.customDescriptorContent)
               : {};
-            const inferredKind = inferKindFromParsed(meta);
-            const isAgentOrApp =
-              inferredKind === "agent" || inferredKind === "app";
+            const recordKind = resolveKindFromParsed(meta);
+            const isAgentOrApp = recordKind === "agent" || recordKind === "app";
             const typeMatches = type === "agent" ? isAgentOrApp : !isAgentOrApp;
             outcomes[i] = typeMatches
               ? { kind: "full", record: full }
@@ -2476,8 +2585,12 @@ export class RegistryService {
     // The external id of an imported agent's cross-account role is never
     // returned to clients (records imported before it moved to Secrets Manager
     // still carry it inline in the description).
-    const enrichedConfig = redactInvocationExternalIdFromConfig(
-      RegistryService.ensureConfigDescription(configJson, description),
+    // The reference to a stored invocation secret is not returned either
+    // (CIT-776); the invoke path reads it from the record.
+    const enrichedConfig = redactInvocationSecretRefFromConfig(
+      redactInvocationExternalIdFromConfig(
+        RegistryService.ensureConfigDescription(configJson, description),
+      ),
     );
 
     return {
@@ -2608,6 +2721,13 @@ export interface DecideRecordInput {
   expectedStatus: string;
   /** Optional audit-trail discriminator so the decision row distinguishes agent/app/tool. */
   citadelKind?: CitadelKind;
+  /**
+   * Called after the transition and the rejection reason have been validated
+   * and BEFORE the registry write. The caller writes its pending ledger row
+   * here (CIT-698), so a decision the registry would refuse leaves no pending
+   * row. If it throws, nothing has been written and the error propagates.
+   */
+  beforeApply?: () => Promise<void>;
 }
 
 /**
@@ -2631,6 +2751,8 @@ export interface DecideRecordResult {
  * agent-config-resolver) to approve or reject a record. It:
  *   1. Validates the transition via REGISTRY_TRANSITIONS.
  *   2. Requires a non-empty reason when rejecting.
+ *   2b. Awaits the caller's optional `beforeApply` hook (the pending ledger
+ *      row), so a failure there stops the decision before any write.
  *   3. Calls `updateResourceStatus` — never `updateResource` — so the
  *      registry does not demote the record back to DRAFT (the root cause of
  *      the approval-status-first defect).
@@ -2662,6 +2784,8 @@ export async function decideRecord(
       "ValidationError: statusReason is required to reject a record",
     );
   }
+
+  await input.beforeApply?.();
 
   const decidedAt = new Date().toISOString();
   const statusReason = (input.reason ?? "").trim();

@@ -277,6 +277,45 @@ Execute custom business logic via Lambda functions as MCP tools.
 **Required IAM Permissions:**
 - `lambda:InvokeFunction` - To invoke the Lambda function
 
+**Capability brokers (a broker integration):** when the Lambda Function ARN names a platform capability broker (a function called `citadel-cap-<name>-<environment>` in the platform account, region and environment), the integration is a broker integration. Brokers are called through their own function URL with a signed request, never through the AgentCore gateway, so a broker integration skips the gateway path:
+
+- It needs only `config.lambdaArn` and the broker's own keys (below). It takes no execution role, no tool schema and no region. The `credentials` argument is required by the GraphQL schema, so send `{}`; anything sent in it is not stored.
+- Citadel creates no secret, no SSM parameters and no gateway target, and emits no `integration.connect.requested` event. The row starts `CONFIGURED`, which a broker already accepts.
+- Citadel creates the role `citadel-int-<integrationId>`, which may call that one broker's function URL (`lambda:InvokeFunctionUrl`) and nothing else. Deleting the integration deletes the role. Any other Lambda ARN gets no role and takes the gateway path above.
+- **Test Connection** reads the broker's function URL configuration (`lambda:GetFunctionUrlConfig`) and passes when the broker exists and its URL requires `AWS_IAM` signing. It moves the integration to `TESTED`. It does not call the broker, so it proves that the broker is deployed and locked, not that a call works. There is no Connect step: `connectIntegration` is refused for a broker integration, and a `CONFIGURED` or `TESTED` one is already usable.
+- An update may change the broker's keys or point the integration at another broker. Pointing it at a function that is not a broker is refused: create a new integration instead.
+- An integration that names a broker only by a wrong account, region or environment is not a broker integration, so it fails validation as a gateway integration would.
+
+In the console the Lambda form switches to broker mode as soon as the ARN looks like `citadel-cap-<name>-<environment>`: it hides the execution role, tool schema and region, and shows one JSON field for the broker's keys.
+
+```graphql
+mutation {
+  createIntegration(input: {
+    integrationType: AWS_LAMBDA
+    name: "Docs reader"
+    orgId: "<your organisation id>"
+    credentials: "{}"
+    config: "{\"lambdaArn\": \"arn:aws:lambda:<region>:<account>:function:citadel-cap-docparse-<environment>\"}"
+  }) { integrationId status }
+}
+```
+
+Who may do this: a signed-in architect of the organisation (the `registry:create` and `registry:update` permissions), or a platform admin for their own organisation. The `org-admin` role alone does not hold them. See [POLICY_MANAGER.md](POLICY_MANAGER.md#integration-roles-for-capability-brokers-cit-782).
+
+**Mail broker:** an integration whose Lambda Function ARN names `citadel-cap-mail-<environment>` carries `config.allowedRecipientDomains`, the exact domains its agents may send mail to. Without it no recipient is allowed. See [CAP_MAIL.md](CAP_MAIL.md).
+
+**HTTP broker:** an integration whose Lambda Function ARN names `citadel-cap-http-<environment>` also carries `config.endpoints`, the list of HTTPS APIs its agents may call: a base URL, the allowed methods and, optionally, the Secrets Manager secret that holds the credential. The secret must be named `/citadel/integrations/<orgId>/cap-http/<name>` and hold `{"value": "<header value>"}`. The agent names an endpoint and a path, never a URL, and the broker refuses private, metadata and redirected targets. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-http-broker-cap-http-cit-785).
+
+**MCP broker (IMAP and other customer-run MCP servers):** an integration whose Lambda Function ARN names `citadel-cap-mcp-<environment>` lets its agents call tools of an MCP server that the customer runs, for example an IMAP mail server. Citadel holds no mailbox credential: the customer's server logs in to the mailbox. Per environment, an operator:
+
+1. creates an `AWS_LAMBDA` integration (not an `MCP Server` one) whose Lambda Function ARN is the broker's, and adds `config.endpoints`: for each server a name, its HTTPS MCP URL (`baseUrl`), the `tools` its agents may call (list the tools that read mail, not the ones that delete or move it), and optionally `secretArn` and `authHeader`;
+2. creates the secret named `/citadel/integrations/<orgId>/cap-mcp/<name>` with `{"value": "<the whole Authorization header value>"}`, and puts its ARN in `secretArn`;
+3. keeps the integration id and the secret name, to undo it: deleting the integration deletes its role, and the secret is deleted separately.
+
+The agent names an endpoint and a tool, never a URL, and the broker refuses private, metadata and redirected targets and any tool that is not listed. Servers that need OAuth 2.0 are not supported. The format and every check are in [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md#the-mcp-broker-cap-mcp-cit-788).
+
+**Document broker:** an integration whose Lambda Function ARN names `citadel-cap-docparse-<environment>` needs no configuration keys. The broker reads a document of an S3 data store of the organisation, through the read-only twin role (`citadel-ds-ro-<id>`) of that store; stores connected before the twin roles existed need the backfill script first. See [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md).
+
 **Troubleshooting:**
 - **Error: "Invalid Lambda ARN format"** - Ensure your Lambda ARN follows the format: `arn:aws:lambda:region:account:function:function-name`
 - **Error: "Execution role lacks necessary permissions"** - Add `lambda:InvokeFunction` permission to the execution role
@@ -369,6 +408,8 @@ Direct integration with AWS services like DynamoDB, S3, Lambda, SQS, and SNS.
 ### MCP Server
 
 Connect to external MCP-compatible servers for specialized tools and third-party services.
+
+**Not callable from an agent run:** an MCP Server integration feeds the shared AgentCore Gateway only. An agent's code cannot call it. To let agent code call a customer-run MCP server (for example an IMAP server), use the MCP broker described under [AWS Lambda](#aws-lambda).
 
 **Authentication Method:** Configurable (API Key, OAuth 2.0, or Custom)
 

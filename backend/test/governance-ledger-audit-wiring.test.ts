@@ -4,7 +4,7 @@
  *
  *   tool-config-resolver, workflow-resolver,
  *   organization-resolver, agent-config-resolver,
- *   user-management-resolver                  (BackendStack)
+ *   user-management-resolver, datastore-resolver (BackendStack)
  *   registry-agent-record-resolver            (RegistryStack)
  *   app-publish-handler                       (GatewayStack)
  *   intake-orchestration-resolver             (ServicesStack)
@@ -157,6 +157,9 @@ describe("governance ledger audit wiring — BackendStack", () => {
     // assignUserRole writes a 'user-role-assignment' row before it changes
     // anything (CIT-568).
     "user-management-resolver.handler",
+    // deleteDataStore writes a 'datastore-delete-trust-refused' row when the
+    // trust guard refuses the customer-role hop (CIT-652).
+    "datastore-resolver.handler",
   ])("%s has GOVERNANCE_LEDGER_TABLE and a PutItem-only grant", (handler) => {
     expectLedgerWiring(template, handler);
   });

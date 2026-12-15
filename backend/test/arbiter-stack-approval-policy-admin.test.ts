@@ -201,7 +201,7 @@ describe("ArbiterStack — approval policy admin API (CIT-031)", () => {
     expect(JSON.stringify(stmts[0].Resource)).not.toContain("/index/");
   });
 
-  test("its only statements are the policies table, the ledger and the log group", () => {
+  test("its only statements are the policies table, the ledger, the log group and the live-membership check", () => {
     const [id] = resolverFnEntry();
     const others = statementsOfFunction(id).filter(
       (s) =>
@@ -209,7 +209,11 @@ describe("ArbiterStack — approval policy admin API (CIT-031)", () => {
         !mentions(s, ledgerTableId()) &&
         !actionsOf(s).every((a) => a.startsWith("logs:")),
     );
-    expect(others).toEqual([]);
+    // CIT-801: one parameter read and GetItem on the membership row.
+    expect(others.map((s) => actionsOf(s).join(",")).sort()).toEqual([
+      "dynamodb:GetItem",
+      "ssm:GetParameter",
+    ]);
   });
 
   test("the policies table is granted to the worker (read-only) and this resolver, and to no one else", () => {

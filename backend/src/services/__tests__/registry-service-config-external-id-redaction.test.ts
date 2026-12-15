@@ -77,4 +77,52 @@ describe("RegistryService.mapToAgentConfig: external id redaction", () => {
     expect(cfg.invocation.externalIdRef).toBe(REF);
     expect(cfg.invocation.externalId).toBeUndefined();
   });
+
+  // CIT-776: the ARN of a stored invocation secret is the handle the test and
+  // probe paths used to accept from a client, so it is not returned either.
+  it("strips invocation.auth.secretRef from the returned config and keeps the rest of auth", () => {
+    const record = importedRecord({
+      protocol: "HTTP_ENDPOINT",
+      target: "https://agent.example.com/invoke",
+      auth: { mode: "API_KEY", secretRef: REF, header: "x-api-key" },
+      mode: "sync",
+    });
+
+    const out = service.mapToAgentConfig(record);
+
+    expect(JSON.stringify(out)).not.toContain(REF);
+    const cfg = JSON.parse(out.config as string);
+    expect(cfg.invocation.auth).toEqual({
+      mode: "API_KEY",
+      header: "x-api-key",
+    });
+    expect(cfg.invocation.target).toBe("https://agent.example.com/invoke");
+  });
+
+  it("leaves the stored record untouched (the invoke path still reads the ref from the record)", () => {
+    const record = importedRecord({
+      protocol: "HTTP_ENDPOINT",
+      target: "https://agent.example.com/invoke",
+      auth: { mode: "API_KEY", secretRef: REF },
+      mode: "sync",
+    });
+    const before = record.description;
+
+    service.mapToAgentConfig(record);
+
+    expect(record.description).toBe(before);
+    expect(record.customDescriptorContent).toContain(REF);
+  });
+
+  it("returns a config with no auth block unchanged", () => {
+    const record = importedRecord({
+      protocol: "LAMBDA_INVOKE",
+      target: "arn:aws:lambda:us-east-1:999988887777:function:f",
+      mode: "sync",
+    });
+
+    const cfg = JSON.parse(service.mapToAgentConfig(record).config as string);
+
+    expect(cfg.invocation.auth).toBeUndefined();
+  });
 });

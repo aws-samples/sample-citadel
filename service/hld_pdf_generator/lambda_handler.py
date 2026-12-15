@@ -65,7 +65,14 @@ def run_pandoc_with_timeout(cmd, env, context=None):
 # Disable raw_tex, raw_html, and raw_attribute extensions so LLM-generated
 # markdown cannot inject TeX commands (\input, \write18) or HTML into the
 # xelatex pipeline.  This is defence layer 1 of 4 (see build_pandoc_command).
-PANDOC_INPUT_FORMAT = 'markdown+hard_line_breaks-raw_tex-raw_html-raw_attribute'
+# The TeX math extensions are off too: pandoc writes the text of a Math node to
+# the LaTeX output unescaped, so ``$\def\x{\x}\x$`` would run as TeX in xelatex
+# (CIT-751).  ``tex_math_dollars`` is a default markdown extension; the two
+# backslash forms are listed so the rule survives a change of pandoc defaults.
+PANDOC_INPUT_FORMAT = (
+    'markdown+hard_line_breaks-raw_tex-raw_html-raw_attribute'
+    '-tex_math_dollars-tex_math_single_backslash-tex_math_double_backslash'
+)
 
 # Lua pattern for the only image targets allowed through the filter: the
 # diagrams this job renders itself (see extract_and_render_dot_diagrams).
@@ -79,8 +86,9 @@ IMAGE_ALLOWLIST_LUA_PATTERN = '^diagram_%d+%.svg$'
 def write_lua_filter(tmp_dir):
     """Write a Lua filter that inserts page breaks before H2 headers and
     strips any raw TeX/HTML blocks that survive the input-format restriction
-    (defence layer 3 — belt-and-suspenders). It also replaces every image
-    outside the diagram allowlist with its alt text."""
+    (defence layer 3 — belt-and-suspenders). It renders Math nodes as plain
+    code text, so no TeX from the document reaches xelatex. It also replaces
+    every image outside the diagram allowlist with its alt text."""
     lua_filter = r'''
 -- Defence layer 3: strip raw blocks/inlines regardless of format flags
 function RawBlock(el)
@@ -95,6 +103,13 @@ function RawInline(el)
     return {}
   end
   return el
+end
+
+-- Math nodes are written to the LaTeX output unescaped, so none may reach the
+-- writer whatever the input-format flags say (CIT-751): render the source as
+-- plain code text, which the writer escapes.
+function Math(el)
+  return pandoc.Code(el.text)
 end
 
 -- Only job-rendered diagrams may be embedded; anything else becomes alt text.
@@ -225,55 +240,56 @@ def handler(event, context):
             print(f"Skipping non-markdown file: {key}")
             return {'statusCode': 200, 'body': 'Skipped'}
         
-        # Create temp directory for diagrams
-        tmp_dir = tempfile.mkdtemp()
+        # Work directory for diagrams, markdown and PDF. It is removed when the
+        # with-block exits, on the success path and on every error path (CIT-795).
+        with tempfile.TemporaryDirectory() as tmp_dir:
         
-        # Download markdown from S3
-        response = s3.get_object(Bucket=bucket, Key=key)
-        markdown_content = response['Body'].read().decode('utf-8')
+            # Download markdown from S3
+            response = s3.get_object(Bucket=bucket, Key=key)
+            markdown_content = response['Body'].read().decode('utf-8')
         
-        # Extract and render DOT diagrams
-        markdown_content = extract_and_render_dot_diagrams(markdown_content, tmp_dir)
+            # Extract and render DOT diagrams
+            markdown_content = extract_and_render_dot_diagrams(markdown_content, tmp_dir)
         
-        # Write processed markdown to temp file
-        tmp_md_path = os.path.join(tmp_dir, 'input.md')
-        with open(tmp_md_path, 'w') as f:
-            f.write(markdown_content)
+            # Write processed markdown to temp file
+            tmp_md_path = os.path.join(tmp_dir, 'input.md')
+            with open(tmp_md_path, 'w') as f:
+                f.write(markdown_content)
         
-        # Generate PDF path
-        tmp_pdf_path = os.path.join(tmp_dir, 'output.pdf')
+            # Generate PDF path
+            tmp_pdf_path = os.path.join(tmp_dir, 'output.pdf')
         
-        lua_filter_path = write_lua_filter(tmp_dir)
+            lua_filter_path = write_lua_filter(tmp_dir)
         
-        # Run pandoc to generate PDF
-        cmd = build_pandoc_command(tmp_md_path, tmp_pdf_path, lua_filter_path, tmp_dir)
-        env = build_pandoc_env()
+            # Run pandoc to generate PDF
+            cmd = build_pandoc_command(tmp_md_path, tmp_pdf_path, lua_filter_path, tmp_dir)
+            env = build_pandoc_env()
         
-        result = run_pandoc_with_timeout(cmd, env, context=context)
+            result = run_pandoc_with_timeout(cmd, env, context=context)
         
-        # E23-c: log only exit code, not stdout/stderr which may contain
-        # document text.
-        print(f"Pandoc succeeded: exit_code=0")
+            # E23-c: log only exit code, not stdout/stderr which may contain
+            # document text.
+            print(f"Pandoc succeeded: exit_code=0")
         
-        # Upload PDF to S3
-        pdf_key = key.replace('.md', '.pdf')
-        with open(tmp_pdf_path, 'rb') as pdf_file:
-            s3.put_object(
-                Bucket=bucket,
-                Key=pdf_key,
-                Body=pdf_file.read(),
-                ContentType='application/pdf'
-            )
+            # Upload PDF to S3
+            pdf_key = key.replace('.md', '.pdf')
+            with open(tmp_pdf_path, 'rb') as pdf_file:
+                s3.put_object(
+                    Bucket=bucket,
+                    Key=pdf_key,
+                    Body=pdf_file.read(),
+                    ContentType='application/pdf'
+                )
         
-        print(f"✅ PDF generated: s3://{bucket}/{pdf_key}")
+            print(f"✅ PDF generated: s3://{bucket}/{pdf_key}")
         
-        return {
-            'statusCode': 200,
-            'body': json.dumps({
-                'message': 'PDF generated successfully',
-                'pdf_location': f's3://{bucket}/{pdf_key}'
-            })
-        }
+            return {
+                'statusCode': 200,
+                'body': json.dumps({
+                    'message': 'PDF generated successfully',
+                    'pdf_location': f's3://{bucket}/{pdf_key}'
+                })
+            }
         
     except subprocess.CalledProcessError as e:
         # E23-c: stderr may contain document text — log only exit code,

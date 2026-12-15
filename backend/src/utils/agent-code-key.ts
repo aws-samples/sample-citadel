@@ -7,27 +7,23 @@
  *
  * ## Key Shapes
  *
- * The fabricator writes at `agents/{recordId}/{basename}` (scoped key).
- * The worker reads scoped-first with legacy fallback to `agents/{basename}`.
- * The seeder writes at `agents/{basename}` (legacy flat key — no recordId).
+ * Agent code lives at `agents/{recordId}/{basename}` (the scoped key): the
+ * fabricator, `updateAgentCode` and the seeder all write it there. The
+ * resolver ALWAYS serves the record-scoped key for reads and writes.
  *
- * This resolver ALWAYS serves the record-scoped key for reads and writes.
- * On a read, if the scoped key is absent the resolver falls back to the
- * legacy flat key ONLY when the config's own filename matches (i.e. the
- * basename derived from config.filename lives under `agents/{basename}`).
- * This supports the seeder's flat keys and pre-scoped-key agents while
- * ensuring new writes always land at the scoped path.
+ * ## Code binding (CIT-625, CIT-750)
  *
- * ## Bound records (CIT-625)
+ * A record names its code with two fields in its custom metadata (and on its
+ * cache row): `codeKey` (the scoped key) and `codeSha256` (the digest of the
+ * object). A read serves a record's code only when it carries BOTH, `codeKey`
+ * equals the record's own scoped key, and the object's SHA-256 equals
+ * `codeSha256`. A record without both has no code to serve: it fails closed
+ * and nothing is read from S3.
  *
- * The fabricator copies a fabricated agent's code to `agents/{recordId}/
- * {basename}` and stamps `codeKey` (that key) and `codeSha256` into the
- * record's custom metadata. A record that carries either field is "bound":
- * it is read from its own scoped key ONLY (no flat fallback), a `codeKey`
- * naming any other key is refused, and the object's SHA-256 must equal
- * `codeSha256`. Records with neither field keep the legacy fallback and count
- * each flat read in the `LegacyAgentKeyFallback` metric until they are
- * migrated.
+ * There is no flat `agents/{basename}` key any more. The basename comes from
+ * `config.filename`, which the creator of a record chooses, so reading the
+ * flat key would let one tenant read another tenant's pre-scoped object by
+ * guessing its file name.
  */
 
 import { createHash } from "crypto";
@@ -85,78 +81,52 @@ export function emitAgentCodeKeyRefused(site: string): void {
   }
 }
 
-/**
- * Emit a `Citadel/AgentCodeKey LegacyAgentKeyFallback` CloudWatch EMF metric:
- * one read of the shared flat `agents/{basename}` key for a record that carries
- * neither `codeSha256` nor `codeKey` (CIT-625). A persistent non-zero value
- * counts legacy records still to be migrated. Never throws.
- */
-export function emitLegacyAgentKeyFallback(site: string): void {
-  try {
-    console.log(
-      JSON.stringify({
-        _aws: {
-          Timestamp: Date.now(),
-          CloudWatchMetrics: [
-            {
-              Namespace: "Citadel/AgentCodeKey",
-              Dimensions: [["Site"]],
-              Metrics: [{ Name: "LegacyAgentKeyFallback", Unit: "Count" }],
-            },
-          ],
-        },
-        Site: site,
-        LegacyAgentKeyFallback: 1,
-      }),
-    );
-  } catch {
-    // metrics must never break the caller
-  }
-}
-
 // ---------------------------------------------------------------------------
-// Code binding (CIT-625)
+// Code binding (CIT-625, CIT-750)
 // ---------------------------------------------------------------------------
 
-/** The code binding a record's custom metadata carries, if any. */
+/** The code binding of a record: the key of its code and the digest of it. */
 export interface AgentCodeBinding {
-  /** True when the record carries `codeSha256` or `codeKey`. */
-  bound: boolean;
-  /** Value of `codeSha256`, lower-cased; absent when the record has none. */
-  codeSha256?: string;
-  /** Value of `codeKey`; absent when the record has none. */
-  codeKey?: string;
+  /** Value of `codeKey`; must equal the record's own scoped key. */
+  codeKey: string;
+  /** Value of `codeSha256`, lower-cased. */
+  codeSha256: string;
 }
 
 /**
- * Read the code binding from a record's `customDescriptorContent` JSON.
- *
- * A present but malformed field (non-string, empty) still marks the record
- * bound, so a tampered value fails the digest or key check instead of
- * turning the record back into a legacy one.
+ * The binding a pair of raw values forms, or `undefined` when either is
+ * missing, empty or not a string: a record that does not name both its code
+ * key and its digest has no binding. `fields` is a record's custom metadata or
+ * its cache row.
+ */
+export function agentCodeBindingFromFields(
+  fields: unknown,
+): AgentCodeBinding | undefined {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+    return undefined;
+  }
+  const { codeKey, codeSha256 } = fields as Record<string, unknown>;
+  if (typeof codeKey !== "string" || codeKey === "") return undefined;
+  if (typeof codeSha256 !== "string" || codeSha256 === "") return undefined;
+  return { codeKey, codeSha256: codeSha256.toLowerCase() };
+}
+
+/**
+ * Read the code binding from a record's `customDescriptorContent` JSON, or
+ * `undefined` when the content is absent, not a JSON object, or does not name
+ * both `codeKey` and `codeSha256`.
  */
 export function readAgentCodeBinding(
   customDescriptorContent: string | undefined | null,
-): AgentCodeBinding {
-  if (!customDescriptorContent) return { bound: false };
+): AgentCodeBinding | undefined {
+  if (!customDescriptorContent) return undefined;
   let meta: unknown;
   try {
     meta = JSON.parse(customDescriptorContent);
   } catch {
-    return { bound: false };
+    return undefined;
   }
-  if (typeof meta !== "object" || meta === null || Array.isArray(meta)) {
-    return { bound: false };
-  }
-  const raw = meta as Record<string, unknown>;
-  const hasSha = raw.codeSha256 !== undefined && raw.codeSha256 !== null;
-  const hasKey = raw.codeKey !== undefined && raw.codeKey !== null;
-  if (!hasSha && !hasKey) return { bound: false };
-  return {
-    bound: true,
-    codeSha256: hasSha ? String(raw.codeSha256).toLowerCase() : undefined,
-    codeKey: hasKey ? String(raw.codeKey) : undefined,
-  };
+  return agentCodeBindingFromFields(meta);
 }
 
 /** SHA-256 (hex) of the given bytes or UTF-8 string. */
@@ -228,95 +198,22 @@ function safeBasename(raw: string): string {
 // Public API
 // ---------------------------------------------------------------------------
 
-/**
- * Legacy (flat) key resolution — kept only for backward-compatible tests.
- * New call sites should use {@link resolveRecordScopedAgentCodeKey}.
- *
- * @throws {AgentCodeKeyError} on any safety violation.
- */
-export function resolveAgentCodeKey(
-  agentId: string,
-  filename?: string,
-): string {
-  if (!agentId) throw new AgentCodeKeyError("agentId must be non-empty");
-
-  const raw = filename || `${agentId}.py`;
-
-  // Decode percent-encoded characters.
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(raw);
-  } catch {
-    throw new AgentCodeKeyError("filename contains invalid percent-encoding");
-  }
-
-  // Control characters
-  if (CONTROL_CHAR_RE.test(decoded)) {
-    throw new AgentCodeKeyError("filename contains control characters");
-  }
-
-  // Path traversal
-  if (decoded.includes("..")) {
-    throw new AgentCodeKeyError('filename must not contain ".."');
-  }
-
-  // Leading slash (absolute path)
-  if (decoded.startsWith("/")) {
-    throw new AgentCodeKeyError('filename must not start with "/"');
-  }
-
-  // Double slashes (ambiguous)
-  if (decoded.includes("//")) {
-    throw new AgentCodeKeyError('filename must not contain "//"');
-  }
-
-  // Trailing slash (directory, not a file)
-  if (decoded.endsWith("/")) {
-    throw new AgentCodeKeyError('filename must not end with "/"');
-  }
-
-  // Ensure the filename is non-empty after decoding
-  if (!decoded) {
-    throw new AgentCodeKeyError("filename resolves to empty");
-  }
-
-  const key = `${PREFIX}${decoded}`;
-
-  // Belt-and-suspenders: canonical key must start with the prefix.
-  if (!key.startsWith(PREFIX)) {
-    throw new AgentCodeKeyError(
-      "filename normalises outside the agents/ prefix",
-    );
-  }
-
-  return key;
-}
-
-/**
- * Record-scoped key result. The resolver should try {@link scopedKey}
- * first; on a NoSuchKey error during reads it may fall back to
- * {@link legacyKey} (for seeded or pre-scoped agents).
- */
+/** The record-scoped key of an agent's code object. */
 export interface RecordScopedKeys {
-  /** `agents/{recordId}/{basename}` — the canonical key for new writes. */
+  /** `agents/{recordId}/{basename}` — the key for reads and writes. */
   scopedKey: string;
-  /** `agents/{basename}` — fallback for legacy/seeded agents (read only). */
-  legacyKey: string;
   /** The bare filename component (no directories). */
   basename: string;
 }
 
 /**
- * Resolve record-scoped S3 keys for an agent code object.
- *
- * Produces a scoped key (`agents/{recordId}/{basename}`) and a legacy
- * fallback key (`agents/{basename}`). The scoped key MUST be used for all
- * writes. On reads the caller may fall back to the legacy key when the
- * scoped key returns NoSuchKey.
+ * Resolve the record-scoped S3 key of an agent code object:
+ * `agents/{recordId}/{basename}`. It is the only key an agent's code is read
+ * from or written to.
  *
  * @param recordId - the owning Registry record's id (agentId).
  * @param filename - the filename from the DynamoDB config (may be undefined).
- * @returns the scoped and legacy key pair.
+ * @returns the scoped key and the basename.
  * @throws {AgentCodeKeyError} on any safety violation.
  */
 export function resolveRecordScopedAgentCodeKey(
@@ -337,14 +234,13 @@ export function resolveRecordScopedAgentCodeKey(
   const bn = safeBasename(raw);
 
   const scopedKey = `${PREFIX}${recordId}/${bn}`;
-  const legacyKey = `${PREFIX}${bn}`;
 
   // Belt-and-suspenders
-  if (!scopedKey.startsWith(PREFIX) || !legacyKey.startsWith(PREFIX)) {
+  if (!scopedKey.startsWith(PREFIX)) {
     throw new AgentCodeKeyError(
       "filename normalises outside the agents/ prefix",
     );
   }
 
-  return { scopedKey, legacyKey, basename: bn };
+  return { scopedKey, basename: bn };
 }

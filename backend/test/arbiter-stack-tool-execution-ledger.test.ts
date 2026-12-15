@@ -287,9 +287,19 @@ describe("ArbiterStack — tool-execution idempotency ledger (PR1)", () => {
     // must be scoped to a concrete table ARN (never "*") and must NOT carry
     // the FGAC dynamodb:Attributes condition (that belongs only to the
     // write/ConditionCheck statements — the GetItem grant must not touch it).
+    // The seed function's role is excluded: its GetItem (CIT-742, createdAt
+    // only) is attribute-limited on purpose and is pinned by
+    // arbiter-stack-seed-created-at-read.test.ts.
     const policies = template.findResources("AWS::IAM::Policy");
     let sawBareGetItem = false;
     for (const policy of Object.values(policies) as any[]) {
+      if (
+        JSON.stringify(policy.Properties.Roles ?? []).includes(
+          "SeedAgentConfigFunctionServiceRole",
+        )
+      ) {
+        continue;
+      }
       for (const stmt of policy.Properties.PolicyDocument.Statement) {
         if (stmt.Action === "dynamodb:GetItem") {
           sawBareGetItem = true;

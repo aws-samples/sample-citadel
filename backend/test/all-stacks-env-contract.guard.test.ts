@@ -382,18 +382,20 @@ const UNREACHED_SECURITY: Classified[] = [
   ...classify(
     "gateway",
     "app-publish-handler",
-    [
-      "ROLE_GATE_PARAMETER",
-      "LIVE_MEMBERSHIP_PARAMETER",
-      "USER_ORG_MEMBERSHIP_TABLE",
-    ],
-    "Reached via registry-agent-record-resolver -> write-gate, but assertWriteAllowed runs only in that module's bindWorkflowToApp (CIT-721), which is not exported; the publish handler imports only assertAgentBindableToApp, assertManifestAccess and getLegacyAgentRow. The live-role read sits behind the same call.",
+    ["LIVE_MEMBERSHIP_PARAMETER", "USER_ORG_MEMBERSHIP_TABLE"],
+    "Reached via registry-agent-record-resolver -> write-gate, but assertWriteAllowed runs only in that module's bindWorkflowToApp (CIT-721), which is not exported; the publish handler imports only assertAgentBindableToApp, assertManifestAccess and getLegacyAgentRow. The live-role read sits behind the same call. ROLE_GATE_PARAMETER is reached and set: assertManifestAccess reads the role-gate mode for a platform admin's owner check (CIT-657 PR 6).",
   ),
   ...classify(
     "services",
     "intake-orchestration-resolver",
     ["ROLE_GATE_PARAMETER", "LIVE_MEMBERSHIP_PARAMETER"],
     "Reached via workflow-resolver -> write-gate, but assertWriteAllowed runs only in workflow-resolver's AppSync dispatch, which intake never uses (it calls createWorkflow/publishWorkflow/importBlueprint directly). The live-role read (CIT-551) sits behind the same call.",
+  ),
+  ...classify(
+    "governance",
+    "program-review-resolver",
+    ["SEPARATION_OF_DUTIES_PARAMETER"],
+    "Reached via execspec-resolver, which the program-review resolver imports for listExecutionSpecifications only. The separation-of-duties mode (CIT-697) is read only by approveExecutionSpecification, which this handler never calls, so the read is never reached and the function gets no SSM grant for it.",
   ),
 ];
 

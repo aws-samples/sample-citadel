@@ -6,15 +6,11 @@
  * (arbiter/common/tenant_guard.py), so the two sides of the system can never
  * silently drift onto different "system-shared" marker strings.
  *
- * Deliberate semantic divergence (NOT a drift bug, documented here so a
- * future reader doesn't "fix" it): tenant_guard.py's `_is_system_org` still
- * accepts the deprecated empty-string alias for backward compatibility
- * during the transition window (its own docstring says so explicitly). The
- * TypeScript side (org-constants.ts `isSystemOrg`) does NOT accept that
- * alias — per this PR's explicit orchestrator override, blank/absent orgId
- * is fail-closed immediately on the TS read path, with no
- * ACCEPT_EMPTY_AS_SHARED flag. This test pins the SHARED CONSTANT STRING
- * only; it does not assert identical accept-the-same-inputs behavior.
+ * Accept set (CIT-753): the Python `_is_system_org` and the intake catalogue
+ * no longer accept the empty-string alias, so all three runtimes accept only
+ * the session organisation and `ALL_ORGS`. The cross-language accept-set test
+ * is `service/agent_intake_single/tests/test_org_accept_set_parity.py`. This
+ * file pins the shared constant string.
  */
 import * as fs from "fs";
 import * as path from "path";

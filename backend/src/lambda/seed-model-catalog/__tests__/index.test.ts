@@ -48,7 +48,7 @@ describe("seed-model-catalog Lambda", () => {
     expect(input.ConditionExpression).toContain("attribute_not_exists");
   });
 
-  test('seeds catalog item with baseline pricing fields and pricingSource "seed"', async () => {
+  test('seeds catalog item with baseline pricing fields and pricingSource "placeholder" per 1k tokens', async () => {
     ddbMock.on(PutCommand).resolves({});
 
     await seedModelCatalog(makeDoc(), CATALOG_TABLE, CONFIG_TABLE);
@@ -60,7 +60,9 @@ describe("seed-model-catalog Lambda", () => {
     expect(item.inputPer1kTokens).toEqual(expect.any(Number));
     expect(item.outputPer1kTokens).toEqual(expect.any(Number));
     expect(item.currency).toEqual(expect.any(String));
-    expect(item.pricingSource).toBe("seed");
+    expect(item.inputPer1kTokens).toBe(0.003);
+    expect(item.outputPer1kTokens).toBe(0.015);
+    expect(item.pricingSource).toBe("placeholder");
     expect(item.pricingUpdatedAt).toEqual(expect.any(String));
   });
 

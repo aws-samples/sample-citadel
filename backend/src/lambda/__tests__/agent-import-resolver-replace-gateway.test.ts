@@ -41,6 +41,12 @@ const mockMapToAgentConfig = jest.fn(
   }),
 );
 
+// CIT-218: no IAM or STS call from a suite that is not about the invoke role.
+jest.mock("../../utils/import-invoke-role", () =>
+  jest
+    .requireActual("./fixtures/import-invoke-role-mock")
+    .importInvokeRoleMockFactory(),
+);
 jest.mock("../../services/registry-service", () => {
   class _RegistryThrottledError extends Error {
     retryAfterMs: number;
@@ -72,6 +78,8 @@ const mockExtractOrgFromEvent = jest.fn();
 const mockIsAdminFromEvent = jest.fn(() => false);
 const mockHasRoleFromEvent = jest.fn(() => false);
 jest.mock("../../utils/auth-event", () => ({
+  // CIT-775: the conflict match builds a viewer from the event.
+  deriveRoles: () => [] as string[],
   extractOrgFromEvent: (...args: unknown[]) => mockExtractOrgFromEvent(...args),
   isAdminFromEvent: (...args: unknown[]) => mockIsAdminFromEvent(...args),
   hasRoleFromEvent: (...args: unknown[]) => mockHasRoleFromEvent(...args),

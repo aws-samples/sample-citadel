@@ -148,7 +148,7 @@ describe("live-membership CDK wiring", () => {
         .filter(
           (st) =>
             actionsOf(st).includes("ssm:PutParameter") &&
-            JSON.stringify(st.Resource).includes("authz/live-membership"),
+            JSON.stringify(st.Resource ?? "").includes("authz/live-membership"),
         );
       expect(puts).toHaveLength(1);
       expect(JSON.stringify(puts[0].Resource)).toContain(
@@ -222,7 +222,7 @@ describe("live-membership CDK wiring", () => {
       const granted = roleStatements(functionByHandler(HANDLER)).some(
         (s) =>
           actionsOf(s).includes(action) &&
-          JSON.stringify(s.Resource).includes(tableId),
+          JSON.stringify(s.Resource ?? "").includes(tableId),
       );
       expect(granted).toBe(true);
     },
@@ -264,7 +264,7 @@ describe("live-membership CDK wiring", () => {
       const granted = roleStatements(functionByHandler(ORG_HANDLER)).some(
         (s) =>
           actionsOf(s).includes("dynamodb:GetItem") &&
-          JSON.stringify(s.Resource).includes(tableId),
+          JSON.stringify(s.Resource ?? "").includes(tableId),
       );
       expect(granted).toBe(true);
     });
@@ -296,7 +296,7 @@ describe("live-membership CDK wiring", () => {
         const reads = roleStatements(functionByHandler(handler)).filter(
           (s) =>
             actionsOf(s).includes("ssm:GetParameter") &&
-            JSON.stringify(s.Resource).includes("live-membership"),
+            JSON.stringify(s.Resource ?? "").includes("live-membership"),
         );
         expect(reads).toHaveLength(1);
         expect(actionsOf(reads[0])).toEqual(["ssm:GetParameter"]);
@@ -309,7 +309,7 @@ describe("live-membership CDK wiring", () => {
       (handler) => {
         const tableId = membershipTableLogicalId();
         const onTable = roleStatements(functionByHandler(handler)).filter((s) =>
-          JSON.stringify(s.Resource).includes(tableId),
+          JSON.stringify(s.Resource ?? "").includes(tableId),
         );
         expect(onTable.flatMap(actionsOf).sort()).toEqual(["dynamodb:GetItem"]);
       },

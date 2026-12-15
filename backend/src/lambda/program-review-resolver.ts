@@ -618,7 +618,7 @@ export async function runProgramReview(
   // rounds, or agent design assessment — and BEFORE the PutCommand that
   // persists the review row.
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event);
+    await assertProjectOrgAccess(projectId, event, "write");
   }
 
   // Fetch the four evidence sources in parallel. listInterrogationRounds
@@ -690,7 +690,7 @@ export async function getProgramReview(
   );
   const review = (res.Item as ProgramReview | undefined) ?? null;
   if (review && event !== undefined) {
-    await assertProjectOrgAccess(review.projectId, event, "read");
+    await assertProjectOrgAccess(review.projectId, event, "content-read");
   }
   return review;
 }
@@ -700,7 +700,7 @@ export async function listProgramReviewsForProject(
   event?: unknown,
 ): Promise<ProgramReview[]> {
   if (event !== undefined) {
-    await assertProjectOrgAccess(projectId, event, "read");
+    await assertProjectOrgAccess(projectId, event, "content-read");
   }
   const res = await docClient.send(
     new QueryCommand({

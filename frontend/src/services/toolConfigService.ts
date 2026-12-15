@@ -64,6 +64,18 @@ const listToolConfigsQuery = `
   }
 `;
 
+// The organisation of each tool, apart from the list: see listAgentOrgIdsQuery
+// in agentConfigService (`orgId` is non-null in the schema, absent on an
+// unstamped record, and would null that row in the list query).
+const listToolOrgIdsQuery = `
+  query ListToolOrgIds {
+    listToolConfigs {
+      toolId
+      orgId
+    }
+  }
+`;
+
 const getToolConfigQuery = `
   query GetToolConfig($toolId: String!) {
     getToolConfig(toolId: $toolId) {
@@ -193,6 +205,18 @@ export const toolConfigService = {
         throw error;
       }
     });
+  },
+
+  /** toolId -> organisation, for the tools that have one. */
+  async listToolOrgIds(): Promise<Record<string, string>> {
+    const response = await serverService.query<{
+      listToolConfigs: ({ toolId: string; orgId: string } | null)[] | null;
+    }>(listToolOrgIdsQuery);
+    const orgIds: Record<string, string> = {};
+    for (const row of response.listToolConfigs ?? []) {
+      if (row?.toolId && row.orgId) orgIds[row.toolId] = row.orgId;
+    }
+    return orgIds;
   },
 
   async getToolConfig(toolId: string): Promise<ToolConfig | null> {

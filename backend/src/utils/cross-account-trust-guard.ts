@@ -365,6 +365,22 @@ async function defaultMode(
     : getGovernanceEnforce(process.env.ENVIRONMENT || "unknown");
 }
 
+/**
+ * True when the organisation's enforcement mode is strict. An unreadable mode
+ * counts as strict, as it does for the guard's own decision: it never weakens
+ * a check. Used by paths that must treat a cross-account configuration they
+ * cannot validate the way a strict refusal is treated (CIT-731).
+ */
+export async function isStrictForOrg(
+  org: string | undefined,
+): Promise<boolean> {
+  try {
+    return (await defaultMode(org)) === "strict";
+  } catch {
+    return true;
+  }
+}
+
 let _doc: DynamoDBDocumentClient | undefined;
 function doc(): DynamoDBDocumentClient {
   _doc ??= DynamoDBDocumentClient.from(new DynamoDBClient({}));

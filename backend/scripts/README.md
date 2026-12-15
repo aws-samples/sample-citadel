@@ -289,6 +289,117 @@ Output is one `[FINDING] integrationId=... type=... organisation=...` line per
 row and a count by type; credentials, configuration and secret ARNs are never
 printed. Exit code 1 when any row has an unknown type, else 0.
 
+## count-release-gate-refusals
+
+Read-only count (CIT-732). There is no `--apply`, and the script imports no
+write command. It lists the agents a `strict` release gate would refuse: rows
+whose `createdAt` is at or after the `/citadel/governance/effective_at/<env>`
+cutoff, or missing, with no release pointer for their organisation and the
+environment (docs/RELEASE_RUNBOOK.md section 11). A seeded platform agent
+(`orgId` = `All Organizations`) is looked up under that scope. Thin name-keyed
+rows (`_canonicalRecordId`) are skipped. Run it before flipping the gate to
+`strict`.
+
+```bash
+npm run release-gate:count-refusals -- --env <env> --region <region>
+```
+
+Flags: `--env` (required), `--agents-table` and `--pointers-table` (override
+`citadel-agents-<env>` and `citadel-environment-release-pointers-<env>`),
+`--region` (see Region requirement). Permissions: `ssm:GetParameter`,
+`dynamodb:Scan` on the agents table, `dynamodb:GetItem` on the pointers table.
+
+Output is one `[FINDING] agentId=... name=... organisation=... createdAt=...`
+line per agent and a summary. The deployment cutoff is used; an
+organisation-specific cutoff override is not covered. When the cutoff is absent,
+empty, `__EMPTY__` or not an ISO-8601 timestamp, the gate grandfathers nobody
+under `shadow` or `strict`, so the script grandfathers no row either and prints
+`cutoff unusable (<value>)`. Exit code 1 only when a read failed.
+
+## report-projects-without-assessment
+
+Read-only report (CIT-735). There is no `--apply`, and the script imports no
+write command. It counts, per organisation, the Projects whose design assessment
+is not completed (no row, or a row without `completedAt`), the condition the C3
+phase gate checks. Complete each one in the UI (Project page, **Complete design
+assessment**).
+
+```bash
+npm run report:projects-without-assessment -- --env <env> --region <region> [--verbose]
+npm run report:projects-without-assessment -- --projects-table <t> --assessments-table <t> --region <region>
+```
+
+`--env` derives `citadel-projects-<env>` and
+`citadel-agent-design-assessments-<env>`; an explicit table flag wins.
+Permissions: `dynamodb:Scan` on both tables. Output is
+`organisation=... without=<n> of=<total>` per organisation (a Project with no
+`organization` is listed under `(no organisation)`), and `--verbose` adds
+`projectId=...` lines. Exit code 1 only when the report failed.
+
+## report-registry-status-drift
+
+Read-only report (CIT-780). There is no `--apply`, and the script imports no
+write command. It scans the agents table and, for each row that has a registry
+record, compares the row's `registryStatus` with the status the registry holds
+(`GetRegistryRecord`, one call at a time). A row behind the registry is one the
+old same-second stale-event guard left on an earlier status, for example
+`PENDING_APPROVAL` after the approval.
+
+```bash
+npm run report:registry-status-drift -- --table <agents table> --registry-id <id> --region <region>
+```
+
+Permissions: `dynamodb:Scan` on the table and `GetRegistryRecord` on the
+registry. Output is `agentId=<id> row=<status> registry=<status>` per row
+behind and a summary (rows checked, legacy rows skipped, records not in the
+registry, lookup errors). A row keyed by the record id is repaired, one record
+at a time, by the owner-run `backfill-list-projection.ts --record-id <id>`
+(next section); do not repair it with the whole-table `--apply`. A row keyed by
+the agent name is repaired by the owner-run `reconcile-approval-cache.ts
+--apply`, which copies the approval fields from the record-id row, so run it
+after that row is current. Any later registry event for the record also
+repairs both rows. Exit code 1 only when a lookup failed.
+
+## backfill-list-projection --record-id (CIT-806)
+
+Repairs the agents-table row of ONE agent record that lags the registry, the
+way `registry-sync` would have if its event had not been dropped. It calls
+`registry-sync`'s `handleGaUpsert`, an UpdateItem merge that sets the status,
+state, `lastRegistryEventAt` and `registryRecordUpdatedAt` and never removes
+`codeKey` or `codeSha256`, the code binding the worker reads from this row.
+
+Do not use the whole-table `backfill-list-projection.ts --apply` for this. It
+replaces each row (except a seeder-owned one) with a PutItem built from the
+registry record. That item carries no `codeKey`, `codeSha256` or
+`lastRegistryEventAt`, so a bound agent loses its binding and the worker
+refuses it until a later registry event writes the row again.
+
+```bash
+# dry run (the default): reads the record and the row, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/backfill-list-projection.ts \
+  --registry-id <id> --table-agents <agents table> --record-id <recordId> --region <region>
+# the same, writing the one row
+npx ts-node --project tsconfig.scripts.json scripts/backfill-list-projection.ts \
+  --registry-id <id> --table-agents <agents table> --record-id <recordId> --region <region> --apply
+```
+
+`--record-id` takes exactly one registry record id (12 letters or digits). A
+missing value, a second `--record-id`, a list, a wildcard, a name, and a
+combination with `--limit` or `--seeded-names` are refused. The run refuses,
+before any write, a record that is not in the registry, is not an agent record,
+or whose row is seeder-owned (a `createdBy=seedConfig` row, or one a seeder
+pointer row names). `--table-tools` is not needed and no tools row is touched.
+
+Before `--apply`, save the row (`aws dynamodb get-item` on the agents table with
+key `agentId`); putting that document back undoes the repair. The dry run prints
+the status fields it would change and the names of the other attributes it
+sets. After `--apply` the script reads the row back and exits 1 if the row
+still holds another status or lost its code binding. Run
+`report:registry-status-drift` afterwards to confirm no row is behind. A row
+keyed by the agent name, if one exists, is repaired by
+`reconcile-approval-cache.ts`. Permissions: read on the registry record, and
+`dynamodb:GetItem` and `dynamodb:UpdateItem` on the agents table.
+
 ## scan-trusted-account-entries
 
 Read-only scan (CIT-651). There is no `--apply`, and the script imports no write command. The per-organisation cross-account allowlist used to hold whole accounts (`trustedCrossAccountIds`) and now exempts exact role ARNs (`trustedCrossAccountRoleArns`); a stored account entry exempts nothing, so roles in a previously listed account are inspected again at deploy, and under strict an unsafe one is refused until it is fixed or registered by ARN. The scan lists, for each organisation that still stores account entries, those accounts and the cross-account role ARNs its data stores (`config.crossAccountRoleArn` only; the guard never decides on a data store's analysis role) and imported agents (`invocation.roleArn`, `invocation.analysisRoleArn`) use in them, so an administrator can register them in Team, Manage Organizations, Trusted Roles. Run it before the deploy that carries CIT-651, and keep its output: registering needs the new mutation or panel, which exist only after that deploy, and under strict a data store whose `crossAccountRoleArn` is in a previously listed account is refused from the deploy until it is registered (see `docs/DATASTORES_INTEGRATIONS.md`).
@@ -330,6 +441,63 @@ npx ts-node --project tsconfig.scripts.json scripts/resync-datastore-roles.ts \
 ```
 
 Flags: `--table` (required), `--apply`, `--dry-run` (default). Idempotent.
+
+## backfill-datastore-read-twins
+
+Makes the read-only twin role `citadel-ds-ro-{id}` (`s3:GetObject` on the store's bucket, nothing else) of each connected S3 data store that has none (CIT-787, part 2). The `cap-docparse` broker reads documents through it ([docs/DOCUMENT_BROKER.md](../../docs/DOCUMENT_BROKER.md#how-the-object-is-read)). The data store resolver makes the twin of a store created or connected after the resolver is deployed; this script covers the stores that already exist.
+
+It creates missing twins, writes the policy again when a twin names another bucket, **reports** a twin whose trust is not `[resolver role, broker role]` and changes nothing about it, and **lists** twin roles that no connected S3 store names (orphans). It never deletes a role and never changes the trust of an existing one. A store with a `crossAccountRoleArn`, or a bucket name that is not a plain bucket name, is skipped.
+
+```bash
+# Dry run: reads the table and IAM, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/backfill-datastore-read-twins.ts \
+  --table <datastores-table> \
+  --resolver-role-arn <role arn of the datastore resolver function> \
+  --broker-role-arn <role arn of the citadel-cap-docparse function>
+
+# One store first, then all
+PERMISSIONS_BOUNDARY_ARN_DATASTORE=<citadel-boundary-ds-env policy arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/backfill-datastore-read-twins.ts \
+  --table <datastores-table> --resolver-role-arn <arn> --broker-role-arn <arn> \
+  --data-store-id <id> --apply
+```
+
+Flags: `--table`, `--resolver-role-arn`, `--broker-role-arn` (all required; both roles must be roles of the account and not `citadel-agent-*`), `--data-store-id` (one store; no orphan listing), `--apply`, `--dry-run` (default). `--apply` needs `PERMISSIONS_BOUNDARY_ARN_DATASTORE`. The operator running it is not put in any trust policy: the trusted principals are exactly the two roles named. Idempotent: a second run finds every twin as it should be and changes nothing. Exit code 1 when a store failed.
+
+## mint-import-invoke-roles (CIT-218, CIT-824)
+
+Makes the invoke role `citadel-imp-<recordId>` of each existing imported agent that has none. An import written after PR #1037 gets its role when the import resolver writes the record; a record imported before it has the platform-account marker (`invocation.platformTargetApproval`) but no role, and it fails to invoke until it has one. See [AGENT_IMPORT.md](../../docs/AGENT_IMPORT.md) and [POLICY_MANAGER.md](../../docs/POLICY_MANAGER.md#import-invoke-roles-cit-218).
+
+**What it reads.** The agent records of the Registry, one record at a time (`scripts/lib/registry-sequential-reader.ts`, as the other backfill scripts do): a pause of `--delay-ms` between reads and a backoff on throttling. A record that cannot be read stops the run with "The registry listing is incomplete (n record(s) not read). Nothing was changed; run again.", exit code 1, before any IAM call. It also reads IAM (`GetRole`, `GetRolePolicy`, and without `--record-id` `ListRoles`).
+
+**What it writes (only with `--apply`).** For each record that has the server-stamped approval of a platform-account `AGENTCORE_RUNTIME`, `LAMBDA_INVOKE` or `BEDROCK_AGENT` target:
+
+- no role: creates `citadel-imp-<recordId>`. Trust is the import resolver role and the message handler role, and nothing else; the permissions boundary is `PERMISSIONS_BOUNDARY_ARN_IMPORT`; the one inline policy `DataStoreAccess` allows the one invoke action of the protocol on the one approved target.
+- role exists and its policy differs: **rewrites the one-statement policy** with the one the record needs.
+- role exists and its trust is not `[resolver role, handler role]`: reports it and changes nothing about it, policy included.
+
+A record without the approval (cross-account, HTTP, MCP, other protocols) gets no role. It never deletes a role: without `--record-id` it lists `citadel-imp-*` roles that no record needs (orphans) and leaves them. It never changes the trust or the boundary of an existing role, and writes no registry record, table or event.
+
+```bash
+# Dry run: reads the Registry and IAM, writes nothing
+npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <registry id> \
+  --resolver-role-arn <role arn of the import resolver function> \
+  --handler-role-arn <role arn of the agent message handler function>
+
+# Canary: one record
+PERMISSIONS_BOUNDARY_ARN_IMPORT=<citadel-boundary-imp-env policy arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <id> --resolver-role-arn <arn> --handler-role-arn <arn> \
+  --record-id <recordId> --apply
+
+# Then all
+PERMISSIONS_BOUNDARY_ARN_IMPORT=<arn> \
+  npx ts-node --project tsconfig.scripts.json scripts/mint-import-invoke-roles.ts \
+  --registry-id <id> --resolver-role-arn <arn> --handler-role-arn <arn> --apply
+```
+
+Flags: `--registry-id`, `--resolver-role-arn`, `--handler-role-arn` (all required; both must be IAM role ARNs, different, and not `citadel-agent-*`), `--record-id` (one record; no orphan listing; the Registry is still read in full first), `--apply`, `--dry-run` (default), `--delay-ms` (pause between registry reads, default 250). Env: `AWS_REGION` or `AWS_DEFAULT_REGION`; `--apply` also needs `PERMISSIONS_BOUNDARY_ARN_IMPORT`. The operator running it is not put in any trust policy. Idempotent: a second run finds every role as it should be and changes nothing. Exit code 1 when the Registry could not be read in full or a record failed.
 
 ## reconcile-seeded-rows
 

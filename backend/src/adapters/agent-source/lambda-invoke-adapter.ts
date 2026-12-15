@@ -35,7 +35,6 @@ import type {
   HealthCheckResult,
   InvokeRequest,
   InvokeResponse,
-  VendedCredentials,
 } from "./base";
 import type { AgentInvocationMode } from "../../services/registry-service";
 import type { CommandSender } from "./invoke-support";
@@ -44,7 +43,6 @@ import {
   bytesToString,
   extractTextOutput,
   getPlatformAccountId,
-  vendImportCredentials,
 } from "./invoke-support";
 import type { AdapterCredentialProvider } from "./invoke-support";
 import {
@@ -374,12 +372,6 @@ export class LambdaInvokeAdapter implements AgentSourceAdapter {
       }
       throw err;
     }
-  }
-
-  async vendCredentials(
-    invocation: AgentInvocationBlock,
-  ): Promise<VendedCredentials> {
-    return vendImportCredentials(invocation);
   }
 
   // --- management-path helpers ---------------------------------------------

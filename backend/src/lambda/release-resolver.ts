@@ -101,6 +101,7 @@ import { hasPermission } from "../utils/auth";
 import { extractOrgFromEvent, deriveRoles } from "../utils/auth-event";
 import { lookupOwnerOrganization } from "../utils/org-membership";
 import { putRelease } from "./release-store";
+import { assertNotSeedScope } from "../utils/seed-scope";
 import {
   agentProjectIdFromMeta,
   assertRecordBoundToAgent,
@@ -334,6 +335,9 @@ export async function cutAgentRelease(
   // other work (matches execspec-resolver.ts's approveExecutionSpecification
   // convention: "Permission check FIRST").
   requireReleaseCutPermission(authContext);
+  // The all-organisations scope is the seeder's (CIT-744): a caller whose
+  // organisation is the sentinel cuts nothing, whatever the descriptor says.
+  assertNotSeedScope(callerOrgId, "cut a release");
 
   // ---- Registry record (agent config) validation ----
   const record = await getRegistryService().getResource(
@@ -445,6 +449,25 @@ export async function cutAgentRelease(
   if (evalSuite.version !== evalRun.suiteVersion) {
     throw new Error(
       `ValidationError: eval run ${input.evalRunId}'s suiteVersion (${evalRun.suiteVersion}) does not match the current suite version (${evalSuite.version})`,
+    );
+  }
+
+  // CIT-766: the eval run is the release's evidence, so it must have started
+  // after the record's content last changed. A run that began earlier
+  // evaluated other content (or no content change was ever evaluated). Both
+  // times must be readable; a missing or unparsable one refuses (fail closed).
+  // The error names no id. Before the snapshot, putRelease and the suite
+  // freeze, so a refused cut leaves nothing behind.
+  const recordUpdatedMs =
+    record.updatedAt === undefined ? NaN : new Date(record.updatedAt).getTime();
+  const runStartedMs = Date.parse(evalRun.startedAt);
+  if (
+    Number.isNaN(recordUpdatedMs) ||
+    Number.isNaN(runStartedMs) ||
+    runStartedMs < recordUpdatedMs
+  ) {
+    throw new Error(
+      "ValidationError: eval run did not start after the agent record's last change; start a new eval run for the current content (use a new idempotencyKey or agentTargetVersion, because a repeat start returns the old run) and cut again",
     );
   }
 

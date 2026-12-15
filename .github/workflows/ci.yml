@@ -520,6 +520,13 @@ jobs:
       - name: Install workspaces (root lockfile)
         run: npm ci
 
+      # The release-path smoke harness is its own package (own lockfile, not a
+      # root workspace). scripts/__tests__/release-smoke-harness-entrypoint.test.js
+      # builds and starts it with its own tsc (CIT-736); no AWS, no network use.
+      - name: Install release-path smoke harness dependencies
+        working-directory: scripts/smoke/release-path
+        run: npm ci
+
       - name: deploy.sh gate tests
         run: bash scripts/test-deploy-sh.sh
 

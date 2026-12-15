@@ -62,4 +62,29 @@ describe('CostOverTimeChart', () => {
     );
     expect(screen.getByText('3 unpriced')).toBeInTheDocument();
   });
+
+  it('renders the placeholder-price chip when placeholderPricedCount > 0 (CIT-709)', () => {
+    render(
+      <CostOverTimeChart
+        data={makeSeries({
+          points: [{ t: '2026-07-20', costMicros: 5_000_000, totalTokens: 100, rows: 3, unpricedRows: 0 }],
+          placeholderPricedCount: 3,
+        })}
+        loading={false}
+      />,
+    );
+    expect(screen.getByText('3 placeholder-priced')).toBeInTheDocument();
+  });
+
+  it('shows no placeholder-price chip when the count is absent or 0 (CIT-709)', () => {
+    render(
+      <CostOverTimeChart
+        data={makeSeries({
+          points: [{ t: '2026-07-20', costMicros: 5_000_000, totalTokens: 100, rows: 3, unpricedRows: 0 }],
+        })}
+        loading={false}
+      />,
+    );
+    expect(screen.queryByText(/placeholder-priced/)).not.toBeInTheDocument();
+  });
 });

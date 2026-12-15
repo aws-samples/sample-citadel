@@ -17,6 +17,7 @@ import {
   type ConnectorType,
   type ConnectorFormField,
   getConnectorDefinition,
+  isBrokerFunctionArn,
 } from '@/config/connectorRegistry';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -41,7 +42,11 @@ import {
 export interface ConnectorFormData {
   name: string;
   credentials: Record<string, string | string[]>;
-  config: Record<string, string>;
+  /**
+   * Strings from the form fields. A capability broker integration also carries
+   * the broker's own settings (arrays and objects) parsed from JSON.
+   */
+  config: Record<string, unknown>;
 }
 
 /**
@@ -133,6 +138,17 @@ export function DynamicConnectorForm({
         initialConfig[field.name] = '';
       }
     });
+    // A broker integration keeps its own settings next to lambdaArn: show them
+    // as the JSON settings field.
+    if (isBrokerFunctionArn(initialConfig.lambdaArn) && initialValues?.config) {
+      const known = new Set(connectorDef.formConfig.configFields.map((f) => f.name));
+      const own = Object.fromEntries(
+        Object.entries(initialValues.config).filter(([key]) => !known.has(key)),
+      );
+      if (Object.keys(own).length > 0) {
+        initialConfig.brokerSettings = JSON.stringify(own, null, 2);
+      }
+    }
     setConfig(initialConfig);
   }, [initialValues, connectorDef, mode]);
 
@@ -168,7 +184,9 @@ export function DynamicConnectorForm({
     if (field.visibleWhen) {
       // Predicate is evaluated against the credentials map (where MCP_SERVER
       // OAuth2 fields live); fall back to config map for config-only fields.
-      const valuesForPredicate = isCredential ? credentials : config;
+      // A credential field may also look at a config value (the AWS_LAMBDA
+      // broker mode reads lambdaArn); a credential key wins on a clash.
+      const valuesForPredicate = isCredential ? { ...config, ...credentials } : config;
       if (!field.visibleWhen(valuesForPredicate)) {
         return false;
       }
@@ -290,6 +308,8 @@ export function DynamicConnectorForm({
           newErrors[field.name] = 'Invalid AWS region code. Must be a valid region like us-east-1, eu-west-1';
         } else if (field.name === 'serverUrl' && !isValidHttpsUrl(value)) {
           newErrors[field.name] = 'MCP Server URL must be a valid HTTPS URL';
+        } else if (field.name === 'brokerSettings' && parseBrokerSettings(value) === null) {
+          newErrors[field.name] = 'Broker settings must be a JSON object';
         }
       }
     });
@@ -371,10 +391,23 @@ export function DynamicConnectorForm({
         finalCredentials.scopes = parseScopes(finalCredentials.scopes);
       }
 
+      // A broker integration sends only lambdaArn and the broker's own
+      // settings (no credentials, no gateway fields); the ARN field wins over
+      // a lambdaArn typed into the settings.
+      const finalConfig: Record<string, unknown> =
+        connectorDef.type === 'AWS_LAMBDA' && isBrokerFunctionArn(config.lambdaArn)
+          ? {
+              ...(parseBrokerSettings(config.brokerSettings) ?? {}),
+              lambdaArn: config.lambdaArn,
+            }
+          : Object.fromEntries(
+              Object.entries(config).filter(([key]) => key !== 'brokerSettings'),
+            );
+
       await onSubmit({
         name: name.trim(),
         credentials: finalCredentials,
-        config,
+        config: finalConfig,
       });
     } catch (error: any) {
       setSubmitError(error.message || 'Failed to save integration');
@@ -688,6 +721,22 @@ export function DynamicConnectorForm({
       </div>
     </form>
   );
+}
+
+/**
+ * The broker settings field as an object: `{}` when empty, `null` when the text
+ * is not a JSON object.
+ */
+function parseBrokerSettings(text: string | undefined): Record<string, unknown> | null {
+  if (!text || !text.trim()) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

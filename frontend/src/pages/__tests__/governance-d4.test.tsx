@@ -147,6 +147,8 @@ interface ReportOverrides {
   overlap?: number;
   overlapRatio?: number;
   windowDays?: number;
+  windowStart?: number;
+  windowEnd?: number;
   generatedAt?: number;
 }
 
@@ -154,8 +156,8 @@ function makeReport(overrides: ReportOverrides = {}) {
   const nowSec = Math.floor(Date.now() / 1000);
   return {
     generatedAt: overrides.generatedAt ?? nowSec,
-    windowStart: nowSec - 30 * 86400,
-    windowEnd: nowSec,
+    windowStart: overrides.windowStart ?? nowSec - 30 * 86400,
+    windowEnd: overrides.windowEnd ?? nowSec,
     windowDays: overrides.windowDays ?? 30,
     insufficientEvidence: overrides.insufficientEvidence ?? false,
     counts: {
@@ -321,6 +323,44 @@ describe('GovernanceD4Retrospective', () => {
       ).toBe(recommendation);
     },
   );
+
+  it('insufficient evidence names the missing deny finding, the window and the counts', async () => {
+    setOrg(true);
+    (
+      governanceService.getD4RetrospectiveReport as jest.Mock
+    ).mockResolvedValue(
+      makeReport({
+        insufficientEvidence: true,
+        recommendation: 'deferred-90d',
+        preFilterTotal: 4,
+        toolHandlerTotal: 0,
+        windowDays: 30,
+        windowStart: Date.UTC(2026, 10, 14) / 1000,
+        windowEnd: Date.UTC(2026, 11, 14) / 1000,
+      }),
+    );
+
+    await act(async () => {
+      render(React.createElement(GovernanceD4Retrospective));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('d4-recommendation-subline')).toBeInTheDocument();
+    });
+    const subline = screen.getByTestId('d4-recommendation-subline');
+    expect(subline).toHaveTextContent(/deny finding/i);
+    expect(subline).toHaveTextContent('2026-11-14');
+    expect(subline).toHaveTextContent('2026-12-14');
+    expect(subline).toHaveTextContent('30 days');
+    expect(subline).toHaveTextContent(/4 worker-pre-filter/);
+    expect(subline).toHaveTextContent(/0 worker-tool-handler/);
+    expect(subline).not.toHaveTextContent(
+      'Fewer than 1 worker-tool-handler finding observed',
+    );
+    expect(screen.getByTestId('d4-venn-insufficient')).toHaveTextContent(
+      /no worker-tool-handler deny finding/i,
+    );
+  });
 
   it('Venn diagram renders 2 circles when insufficientEvidence=false', async () => {
     setOrg(true);

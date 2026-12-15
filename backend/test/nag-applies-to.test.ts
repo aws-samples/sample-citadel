@@ -339,6 +339,14 @@ describe("the stack-wide set and its registration", () => {
     ).toBe(true);
   });
 
+  test("the set allows the record-scoped agent code key of an imported bucket and no deeper or other prefix (CIT-759)", () => {
+    const bucket =
+      "Resource::citadel-backend-dev:ExportsOutputFnGetAttCodeBucketFF4C7AD6ArnE8FAACAF";
+    expect(allowedByStackWideSet(`${bucket}/agents/*/*`)).toBe(true);
+    expect(allowedByStackWideSet(`${bucket}/agents/*/x/*`)).toBe(false);
+    expect(allowedByStackWideSet(`${bucket}/tools/*/*`)).toBe(false);
+  });
+
   test("bin/app.ts registers AwsSolutionsChecks through AppliesToAwareChecks", () => {
     expect(appSource).toMatch(
       /new AppliesToAwareChecks\(\s*new AwsSolutionsChecks\(/,

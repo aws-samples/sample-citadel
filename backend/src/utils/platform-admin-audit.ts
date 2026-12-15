@@ -36,7 +36,9 @@ import {
   DIMENSION_ACCESS,
   DIMENSION_SITE,
   METRIC_NAMESPACE_AUTHZ,
+  METRIC_PLATFORM_ADMIN_CONTENT_READ_WOULD_BLOCK,
   METRIC_PLATFORM_ADMIN_CROSS_ORG_ACCESS,
+  METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK,
   UNIT_COUNT,
 } from "./metrics-constants";
 import { ALL_ORGS } from "./org-constants";
@@ -57,13 +59,32 @@ const MAX_LOGGED_ORGS = 20;
 
 export type PlatformAdminAccess = "read" | "write";
 
+/**
+ * What the audit records: the access kinds of the shared helpers plus
+ * `content-read`, a read of tenant content (conversations, documents, report
+ * links, transcripts, chatter, traces). A platform admin's `content-read` of
+ * another organisation's data is confined like a write (CIT-657 PR 7,
+ * platform-admin-confinement.ts), while a metadata `read` stays open and
+ * audited.
+ */
+export type PlatformAdminAuditAccess = PlatformAdminAccess | "content-read";
+
+/**
+ * What a caller of the two project helpers (`assertProjectAccess`,
+ * `assertProjectOrgAccess`) says it does with a Project. There is no plain
+ * `read`: every read caller of a Project reaches tenant content, so a platform
+ * admin's read of another organisation's Project is confined like a write
+ * (CIT-657 PR 8, decisions 1bdd694c P2 B and 67cfcecc P7 B).
+ */
+export type ProjectAccess = Exclude<PlatformAdminAuditAccess, "read">;
+
 /** What was already reported for one event, so one call is one report. */
 const reported = new WeakMap<object, Set<string>>();
 
 function alreadyReported(
   event: unknown,
   site: string,
-  access: PlatformAdminAccess,
+  access: PlatformAdminAuditAccess | "would-block",
 ): boolean {
   if (typeof event !== "object" || event === null) return false;
   const key = `${site}|${access}`;
@@ -74,7 +95,10 @@ function alreadyReported(
   return false;
 }
 
-function foreignOrgs(callerOrg: string | null, target: unknown): string[] {
+export function foreignOrgs(
+  callerOrg: string | null,
+  target: unknown,
+): string[] {
   const resolved = typeof target === "function" ? target() : target;
   const candidates: unknown[] = Array.isArray(resolved) ? resolved : [resolved];
   const foreign = new Set<string>();
@@ -95,10 +119,12 @@ function emit(
   event: unknown,
   callerOrg: string | null,
   site: string,
-  access: PlatformAdminAccess,
+  access: PlatformAdminAuditAccess,
   target: unknown,
 ): void {
-  if (access !== "read" && access !== "write") return;
+  if (access !== "read" && access !== "write" && access !== "content-read") {
+    return;
+  }
   if (typeof site !== "string" || site.length === 0) return;
   const targets = foreignOrgs(callerOrg, target);
   if (targets.length === 0) return;
@@ -157,7 +183,7 @@ function emit(
 export function auditCrossOrg(
   event: unknown,
   site: string,
-  access: PlatformAdminAccess,
+  access: PlatformAdminAuditAccess,
   target: unknown,
 ): void {
   try {
@@ -172,7 +198,7 @@ export function auditCrossOrg(
 export function auditCrossOrgHttp(
   event: APIGatewayProxyEventV2WithJWTAuthorizer,
   site: string,
-  access: PlatformAdminAccess,
+  access: PlatformAdminAuditAccess,
   target: unknown,
 ): void {
   try {
@@ -180,5 +206,77 @@ export function auditCrossOrgHttp(
     emit(event, extractOrgFromHttpEvent(event), site, access, target);
   } catch (err) {
     console.error("platform-admin-audit: failed", err);
+  }
+}
+
+/**
+ * Record that a platform-admin write on another organisation's row would be
+ * refused under the role-gate mode `strict` (CIT-657 PR 4), and was allowed
+ * because the mode is shadow or permissive. One metric
+ * `PlatformAdminWriteWouldBlock` (namespace `Citadel/Authz`, dimension `Site`)
+ * and one WARN log line `platform_admin_write_would_block` with the site, the
+ * mode, the caller's organisation and the target organisations. Never row
+ * content. One report per site per event. Never throws. A `content-read`
+ * (CIT-657 PR 7) records `PlatformAdminContentReadWouldBlock` and
+ * `platform_admin_content_read_would_block` the same way.
+ */
+export function auditWriteWouldBlock(
+  event: unknown,
+  site: string,
+  mode: string,
+  callerOrg: string | null,
+  targets: string[],
+  access: "write" | "content-read" = "write",
+): void {
+  try {
+    if (typeof site !== "string" || site.length === 0) return;
+    if (targets.length === 0 || alreadyReported(event, site, "would-block")) {
+      return;
+    }
+    const contentRead = access === "content-read";
+    const metric = contentRead
+      ? METRIC_PLATFORM_ADMIN_CONTENT_READ_WOULD_BLOCK
+      : METRIC_PLATFORM_ADMIN_WRITE_WOULD_BLOCK;
+    console.log(
+      JSON.stringify({
+        _aws: {
+          Timestamp: Date.now(),
+          CloudWatchMetrics: [
+            {
+              Namespace: METRIC_NAMESPACE_AUTHZ,
+              Dimensions: [[DIMENSION_SITE]],
+              Metrics: [
+                {
+                  Name: metric,
+                  Unit: UNIT_COUNT,
+                },
+              ],
+            },
+          ],
+        },
+        [DIMENSION_SITE]: site,
+        [metric]: 1,
+      }),
+    );
+    console.warn(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "WARN",
+        message: contentRead
+          ? "Platform admin read of another organisation's content allowed; strict would refuse it"
+          : "Platform admin write on another organisation's row allowed; strict would refuse it",
+        type: contentRead
+          ? "platform_admin_content_read_would_block"
+          : "platform_admin_write_would_block",
+        site,
+        mode,
+        callerOrg,
+        targetOrg: targets[0],
+        targetOrgs: targets.slice(0, MAX_LOGGED_ORGS),
+        targetOrgCount: targets.length,
+      }),
+    );
+  } catch (err) {
+    console.error("platform-admin-audit: would-block emit failed", err);
   }
 }

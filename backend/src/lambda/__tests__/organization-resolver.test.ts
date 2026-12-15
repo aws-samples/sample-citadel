@@ -116,6 +116,38 @@ describe("organization-resolver", () => {
     "cognito:groups": ["project_manager"],
   };
 
+  describe("createOrganization — the all-organisations sentinel is reserved (CIT-744)", () => {
+    // An organisation named like the sentinel would give its members a
+    // custom:organization claim equal to it, the organisation under which the
+    // seeder alone writes seed releases and pointers.
+    test.each([
+      "All Organizations",
+      "all organizations",
+      "  ALL  ORGANIZATIONS ",
+    ])("refuses the name %j before any DynamoDB write", async (name) => {
+      await expect(
+        handler(
+          makeEvent("createOrganization", { input: { name } }, adminIdentity),
+        ),
+      ).rejects.toThrow(/reserved/i);
+
+      expect(dynamoMock.commandCalls(PutCommand)).toHaveLength(0);
+      expect(dynamoMock.commandCalls(UpdateCommand)).toHaveLength(0);
+    });
+
+    test("still creates an organisation whose name only contains the words", async () => {
+      const result = await handler(
+        makeEvent(
+          "createOrganization",
+          { input: { name: "All Organizations Inc" } },
+          adminIdentity,
+        ),
+      );
+
+      expect((result as { name: string }).name).toBe("All Organizations Inc");
+    });
+  });
+
   describe("createOrganization — admin authorization gate (finding c79cd4f6)", () => {
     // RED: a non-admin caller must be refused BEFORE any AWS call — zero
     // Cognito and zero DynamoDB calls on the refusal path.

@@ -33,12 +33,14 @@
  * silently dropped, so the caller's ordering choice is not undermined by
  * a swallowed exception here.
  *
- * findingId is derived deterministically from
- * `{orgId}#{agentTargetId}#{environment}#{releaseId}#{decision}` (a
- * stable hash, not a fresh UUID) — same idempotency discipline as
+ * findingId is derived deterministically (a stable hash, not a fresh
+ * UUID) by release-finding-key.ts from
+ * `{orgId}#{agentTargetId}#{environment}#{releaseId}#{decision}
+ * #v{pointerVersion}#{decidedBy}` — same idempotency discipline as
  * eval-drift-finding-writer.ts's `findingIdFor`. A promotion attempt that
- * is retried against the SAME release+environment+decision collides on
- * PutItem rather than producing a duplicate finding row.
+ * is retried (same pointer version, same user) collides on PutItem rather
+ * than producing a duplicate finding row; a later promotion of the same
+ * release, or another approver, writes its own row (CIT-754).
  *
  * Trace/run stamping (decision-to-trace join): `traceId`/`runId` are
  * OPTIONAL input fields, mirroring Python's `_serialize_finding` camelCase
@@ -52,7 +54,6 @@
  * current fact, not a gap to close in this module — a caller with a
  * genuine run identifier can pass it through once one exists.
  */
-import { createHash } from "crypto";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, PutCommand } from "@aws-sdk/lib-dynamodb";
 import type { GovernanceEnforce } from "../../utils/governance-flag";
@@ -60,6 +61,7 @@ import type { DimensionAggregate } from "./eval-score-aggregate";
 import type { EnvironmentLiteral } from "../../types";
 import type { ReleaseGateReason } from "./release-gate";
 import { ledgerRetentionDays } from "../../utils/ledger-retention";
+import { releaseFindingId } from "./release-finding-key";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -84,6 +86,10 @@ export interface ReleaseGateFindingInput {
    * caller-supplied input. */
   decidedBy: string;
   decision: ReleaseGateDecision;
+  /** Version of the environment pointer this decision was taken against
+   * (null when there is no pointer yet). Part of the finding id, so a later
+   * promotion of the same release gets its own row (CIT-754). */
+  expectedPointerVersion: number | null;
   /** Machine-readable reasons from ReleaseGateVerdict.reasons — carried
    * verbatim, not summarized, so the exact gate outcome is
    * reconstructable from the finding alone. */
@@ -133,8 +139,7 @@ export interface ReleaseGateFindingInput {
 }
 
 function findingIdFor(input: ReleaseGateFindingInput): string {
-  const raw = `${input.orgId}#${input.agentTargetId}#${input.environment}#${input.releaseId}#${input.decision}`;
-  return createHash("sha256").update(raw).digest("hex");
+  return releaseFindingId(input);
 }
 
 function workflowIdFor(input: ReleaseGateFindingInput): string {
@@ -168,7 +173,8 @@ function buildReason(input: ReleaseGateFindingInput): string {
 /**
  * Writes one write-once GovernanceFinding row for a release-promotion
  * gate decision. Idempotent per (orgId, agentTargetId, environment,
- * releaseId, decision) — see module doc. Rethrows any error other than
+ * releaseId, decision, pointer version, decider) — see release-finding-key.ts.
+ * Rethrows any error other than
  * the expected write-once dedupe rejection — see module doc for why this
  * writer must NOT swallow errors the way eval-drift-finding-writer.ts
  * does.

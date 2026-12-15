@@ -23,7 +23,13 @@
  * org is checked against the request org. Any mismatch or unresolvable id
  * REJECTS the whole request (never silently dropped) — this is the only
  * gate that prevents a cross-org agent from being granted AssumeRole on
- * another org's citadel-ds-{id} / citadel-int-{id} role.
+ * another org's citadel-ds-{id} role.
+ *
+ * CIT-678: integrations get no AssumeRole grant, because no agent role may
+ * assume a citadel-int-{id} role (the roles CIT-782 mints are for capability
+ * brokers and are not assumed by an agent role). A vend whose declared permissions produce no policy
+ * statement (an integration-only request) is refused with a clear error
+ * instead of assuming a role that holds nothing.
  */
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
@@ -324,6 +330,20 @@ export async function handler(
       accountId,
       region,
     );
+
+    if (policies.length === 0) {
+      const reason =
+        "Vend refused: the declared permissions grant nothing. Integrations " +
+        "have no scoped credential role an agent can assume (no agent role " +
+        "may assume a citadel-int role), so an " +
+        "integration-only request cannot receive credentials; declare a " +
+        "model or datastore, or set credentialMode to none.";
+      console.error("Failed to vend agent credentials: empty policy set", {
+        agentId,
+        org,
+      });
+      return { credentials: null, error: reason };
+    }
 
     // CIT-723: bind this session to the permissions computed for THIS vend.
     // The role keeps one inline policy per agent, so a concurrent vend can

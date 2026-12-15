@@ -49,9 +49,12 @@ reached by clicking **View trace**:
 
 Both deep links land on `/observability/trace/:kind/:id`, which resolves the
 execution or conversation to your organization and fetches the matching
-X-Ray trace(s). Non-admin users can only open traces for executions and
-conversations owned by their own organization (server-enforced 403
-otherwise — see the authorization matrix in `docs/TRACING_RUNBOOK.md`).
+X-Ray trace(s). A user can only open traces for executions and conversations
+owned by their own organization (server-enforced 403 otherwise). A platform
+admin is held to the same rule once the role-gate mode is `strict`; under
+`shadow` or `permissive` it can open another organization's trace, and each
+such read is counted (see the authorization matrix in
+`docs/TRACING_RUNBOOK.md`).
 
 ## Reading the waterfall
 
@@ -76,8 +79,7 @@ The viewer never fakes data. If a trace can't be shown, you'll see one of:
 - **Empty** — no trace was recorded (a sampling miss, or the flow's tracing
   hasn't been stitched yet).
 - **Not authorized** — you don't have access to this execution/conversation's
-  trace (cross-org, or you tried the admin-only raw trace-id route without
-  admin rights).
+  trace (another organization's, a platform admin's under `strict` included).
 - **Unavailable** — the trace API isn't configured for this deployment.
 
 **Troubleshooting a browser-only failure that `curl` doesn't reproduce:**
@@ -103,21 +105,20 @@ health dashboard's widgets read (see "Platform-Health Dashboard + SLO
 Alarms" below) — one telemetry pipeline feeding both the aggregate
 dashboard and the per-execution inspection view.
 
-## Admin: raw trace-id lookup
+## No raw trace-id lookup
 
-Administrators additionally see an **Observability** entry in the sidebar
-with a **Raw trace ID (admin)** sub-entry, and a raw-trace-id input directly
-on the Observability page. A raw X-Ray trace id has no organization it can be
-checked against (unlike an execution or conversation id), so looking one up
-directly is restricted to admins — this is the same reasoning used for other
-account-wide reads in the governance UI.
+There is no way to open a trace by its raw X-Ray trace id. The console had an
+admin-only input and sidebar entry for it, and the API had
+`GET /traces/{traceId}`. A raw trace id has no organization it can be checked
+against (unlike an execution or conversation id), so the route returned any
+organization's trace to an admin. CIT-657 PR 7 (decision 1bdd694c P6 B) removed
+the input, the sidebar entry, the route and the handler branch.
 
 ## Execution replay package (CIT-026)
 
 A "Download replay package" button appears next to "View trace" on
 execution inspection, and above the waterfall for execution/conversation
-deep links (never for the raw trace-id kind — a replay package always needs
-an ownership entry key). Unlike the raw trace-id lookup above, replay
+deep links (a replay package always needs an ownership entry key). Replay
 package download is **not** admin-only — every member of the owning org can
 download it, since ownership is resolved the same way as
 `by-execution`/`by-conversation`. See `docs/REPLAY_PACKAGE.md` for the full
@@ -126,8 +127,7 @@ eval-ingestion contract.
 
 ## Configuration note: `aws_cost_api_url` reuse
 
-The trace query routes (`/traces/by-execution/{id}`, `/traces/by-conversation/{id}`,
-`/traces/{traceId}`) were added to the **same** API Gateway HTTP API that
+The trace query routes (`/traces/by-execution/{id}`, `/traces/by-conversation/{id}`) were added to the **same** API Gateway HTTP API that
 already serves the cost dashboards (`TelemetryStack`'s `costHttpApi`), behind
 the same Cognito JWT authorizer and CORS configuration. The frontend
 `traceService` therefore reads the **same** configuration key the cost
@@ -181,20 +181,18 @@ was made inside of (architect task `9b3f4f78`). Full contract in
 user-facing summary.
 
 **From a governance finding -> "what actually ran"** (Governance ->
-Tracer): the finding header shows a **View runtime trace** action.
+Tracer): the finding header shows the runtime trace link, as follows.
 
 - If the finding carries a stamped `traceId` (X-Ray trace id captured at
-  the moment the finding was written) and you're an admin, it deep-links
-  straight to `/observability/trace/traceId/<id>` — the same admin-only raw
-  trace-id route described above.
-- If you're not an admin, the `traceId` is shown as a copyable string
-  instead (trace data is account-wide, so the raw-id route can't be
-  ownership-checked for anyone) with a note explaining why, plus a
-  **View execution trace** fallback using the finding's `workflowId`
-  through the ownership-gated by-execution route.
+  the moment the finding was written), the `traceId` is shown as a copyable
+  string for everyone, an admin included: there is no raw trace-id route to
+  open it (a raw id can't be ownership-checked), so the console doesn't link
+  to one. A **View execution trace** fallback using the finding's
+  `workflowId` goes through the ownership-gated by-execution route.
 - If the finding predates this feature (the ledger is write-once — old
-  rows can never be retro-stamped), the primary button is disabled with a
-  tooltip saying so, and the same `workflowId` fallback is offered.
+  rows can never be retro-stamped), a disabled **View runtime trace**
+  button shows a tooltip saying so, and the same `workflowId` fallback is
+  offered.
 - If the trace API isn't configured for this deployment, the link is
   hidden entirely rather than shown broken.
 
@@ -272,7 +270,7 @@ Six sections, top to bottom (on-call reads the health strip first):
 | 2 | Workflow health | `NodeDurationMs`/`NodeQueueWaitMs` p50/p90 (`SEARCH()`), `NodeFailure` breakdown, `NodeColdStart`, worker/supervisor/fabricator Lambda Errors/Throttles/Duration |
 | 3 | Cost & reconciliation | `AbsEstimateDriftPct` (with a 25% SLO annotation), `WindowsReconciled`, `UnmatchedLedgerModels`, `LedgerTokens` vs `MetricTokens`, `TierBActive` |
 | 4 | Governance | `OffFrontierEscalations` + an `AlarmStatusWidget` referencing the existing (arbiter-stack-owned) escalation alarm |
-| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, the platform-health `AlarmStatusWidget` (A1 to A6; the stack has 14 alarms, see below) and the SLO roll-up `AlarmStatusWidget` (the four composite alarms, see below) |
+| 5 | DLQ / error budget | DLQ depth + oldest-message age (`SEARCH()`, `citadel-*dlq*`), DynamoDB throttles/errors, the platform-health `AlarmStatusWidget` (A1 to A6; the stack has 18 alarms, see below) and the SLO roll-up `AlarmStatusWidget` (the four composite alarms, see below) |
 
 All `Citadel/Workflows` metric-name/namespace/dimension strings are imported
 from `backend/src/utils/metrics-constants.ts` — never retyped. That module
@@ -284,7 +282,7 @@ into it; the TS side just didn't have these three yet). Cross-dimension
 **widgets** use `SEARCH()`; cross-dimension **alarms** use CloudWatch
 Metrics Insights, because `SEARCH()` results are not alarmable.
 
-## Alarms (14 — all → the existing `citadel-alarms-${env}` topic)
+## Alarms (18 — all → the existing `citadel-alarms-${env}` topic)
 
 No new SNS topic was created. `BackendStack.alarmTopic` (previously a local
 `const`) was promoted to `public readonly` and threaded into
@@ -300,19 +298,25 @@ BackendStack, so this added zero new stack edges.
 | A4 | `citadel-dlq-not-empty-${env}` (see DLQ-alarm note below) | Math expression: sum of `ApproximateNumberOfMessagesVisible` (Maximum) across the explicit, test-drift-guarded list of every `citadel-*dlq*` queue (CloudWatch rejects an Insights `LIKE` filter at alarm create) | ≥ 1 | 5m × 1 (1) | `notBreaching` | Per-consumer redrive procedure: [runbooks/DLQ_REDRIVE.md](runbooks/DLQ_REDRIVE.md) |
 | A5 | `citadel-cost-reconciler-stalled-${env}` | `Citadel/CostReconciler WindowsReconciled` (dim `Environment`) | < 1 | 1h × 3 (3) | **`breaching`** — absence IS the failure | Check reconciler Lambda/schedule |
 | A6 | `citadel-cost-drift-high-${env}` | `Citadel/CostReconciler AbsEstimateDriftPct` (dim `Environment`) | > 25% | 1h × 3 (3) | `notBreaching` | Pricing catalog freshness |
+| – | `citadel-model-prices-stale-${env}` | `Citadel/CostReconciler ModelPricesRefreshed` (Sum, dim `Environment`), published by the daily model-catalog sync once per run that read the AWS Price List API and wrote the catalog: the number of rows priced | < 1 | 1d × 3 (3) | **`breaching`** — absence IS the failure | Read the price step's reason in the `ModelCatalogSyncFunction` log; see [RUNBOOKS.md](RUNBOOKS.md#citadel-model-prices-stale) |
 | A8 | `citadel-role-gate-mode-unresolved-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Authz RoleGateModeUnresolved` (Sum, dim `Reason` = `ssm_error` \| `invalid_value` \| `not_configured`) | ≥ 1 | 5m × 1 (1) | `notBreaching` | Parameter exists? Re-put per the role gate section of [RUNBOOKS.md](RUNBOOKS.md#citadel-role-gate-mode-unresolved) |
 | – | `citadel-live-membership-mode-unresolved-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Authz LiveMembershipModeUnresolved` (Sum, dim `Reason` = `ssm_error` \| `invalid_value` \| `not_configured`) | ≥ 1 | 5m × 1 (1) | `notBreaching` | Parameter exists? Re-put per [RUNBOOKS.md](RUNBOOKS.md#citadel-live-membership-mode-unresolved). The fallback is `shadow`, so a `strict` flip has stopped applying |
 | A9 | `citadel-apps-meta-reconciler-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Reconciler Refused` and `Citadel/Reconciler Errors` (Sum, dim `Environment`) | ≥ 1 | 6h × 1 (1) | `notBreaching` | Find refused app ids and reason codes in the reconciler log; see [RUNBOOKS.md](RUNBOOKS.md#citadel-apps-meta-reconciler) |
 | – | `citadel-deploy-smoke-failed-${env}` | `Citadel/Deploy SmokeFailed` (Maximum, dim `Environment`), published by `deploy.sh` after every post-deploy smoke that ran: 1 failed, 0 passed | ≥ 1 | 5m × 1 (1) | `notBreaching` (no deploy, no datapoint) | Read the failed check names and `deployment-smoke-report.json`; see [RUNBOOKS.md](RUNBOOKS.md#citadel-deploy-smoke-failed) |
 | – | `citadel-platform-admin-cross-org-write-${env}` | `Citadel/Authz PlatformAdminCrossOrgAccess` (Sum, dim `Access` = `write`), emitted by `backend/src/utils/platform-admin-audit.ts` when a platform admin changes another organisation's data | ≥ 1 | 5m × 1 (1) | `notBreaching` (no cross-organisation write, no datapoint) | Find the `Site` and both organisations in the `platform_admin_cross_org_access` log lines; see [RUNBOOKS.md](RUNBOOKS.md#citadel-platform-admin-cross-org-write) |
+| – | `citadel-release-dispatch-would-block-${env}` | Math expression: `FILL(.., 0)` sum of `Citadel/Workflows ReleaseDispatchWouldBlock` on the mode-only series (Sum, dim `ReleaseDispatchMode` = `shadow` \| `permissive`), emitted by the Supervisor and Step Runner release gate when it dispatches an agent that `strict` would refuse | ≥ 1 | 15m × 1 (1) | `notBreaching` (a gate in `strict` emits `ReleaseDispatchRefused`, a platform with no dispatch emits nothing) | Read the per-`WorkflowId` series, cut releases for the agents that must run, then flip `/citadel/governance/release-gate/<env>`; see [RUNBOOKS.md](RUNBOOKS.md#citadel-release-dispatch-would-block) |
+| – | `citadel-separation-of-duties-would-block-${env}` | `Citadel/Authz SeparationOfDutiesWouldBlock` (Sum, no dimension), emitted by `backend/src/utils/separation-of-duties.ts` when an approver who requested an execution specification, or authored a release promoted under strict governance, was allowed because `/citadel/governance/separation-of-duties/<env>` is `shadow` or `permissive` (also published per `Path` = `execution_spec` \| `release_promotion`) | ≥ 1 | 15m × 1 (1) | `notBreaching` (strict emits `SeparationOfDutiesRefused` with no alarm; nobody approving their own work emits nothing) | Read the `separation_of_duties_would_block` log lines and the per-`Path` series, check each organisation has a second approver, then flip the parameter; see [RUNBOOKS.md](RUNBOOKS.md#citadel-separation-of-duties-would-block) and [APPROVAL_GATING.md](APPROVAL_GATING.md#separation-of-duties-for-execution-specifications-and-strict-release-promotions-cit-697) |
+| – | `citadel-ledger-write-error-${env}` | `Citadel/Governance LedgerWriteError` (Sum, no dimension), emitted by `backend/src/utils/governance-ledger-writer.ts` on every `LedgerWriteError` (also published per `Scope`) | ≥ 1 | 5m × 1 (1) | `notBreaching` (no failed ledger write, no datapoint) | Find the scope and the underlying error; see [RUNBOOKS.md](RUNBOOKS.md#citadel-ledger-write-error) |
 
-The table lists 11 of the 14 alarms `backend/lib/telemetry-stack.ts` creates. The numbering follows the telemetry stack tests. A7 is `citadel-eval-drift-${env}` and the shared-DLQ alarm `citadel-dlq-not-empty-shared-${env}` has no letter; both are triaged in [RUNBOOKS.md](RUNBOOKS.md). The live-membership alarm (the row without a letter) sits beside A8 for the same reason. `scripts/verify-doc-claims.js` counts the `alarmName` entries in that file and fails when this heading or the README states another number. A8 sits beside A1–A6 because it pages on the fail-closed role gate fallback, which otherwise leaves writes refused with nothing alerting. A9 pages on the scheduled apps-meta reconciler, which returns success even when it refused records or counted errors. The deploy smoke alarm (the second row without a letter) pages on a failed post-deploy smoke, which otherwise reaches only the person who ran `deploy.sh` (the Deploy workflow is disabled).
+The table lists 15 of the 18 alarms `backend/lib/telemetry-stack.ts` creates. The numbering follows the telemetry stack tests. A7 is `citadel-eval-drift-${env}` and the shared-DLQ alarm `citadel-dlq-not-empty-shared-${env}` has no letter; both are triaged in [RUNBOOKS.md](RUNBOOKS.md). The live-membership alarm (the row without a letter) sits beside A8 for the same reason. `scripts/verify-doc-claims.js` counts the `alarmName` entries in that file and fails when this heading or the README states another number. A8 sits beside A1–A6 because it pages on the fail-closed role gate fallback, which otherwise leaves writes refused with nothing alerting. A9 pages on the scheduled apps-meta reconciler, which returns success even when it refused records or counted errors. The deploy smoke alarm (the second row without a letter) pages on a failed post-deploy smoke, which otherwise reaches only the person who ran `deploy.sh` (the Deploy workflow is disabled). The release-dispatch-would-block alarm (the last row) pages when the release gate, staged in `shadow` under its own parameter, dispatched an agent that `strict` would have refused; it is the signal to read before flipping the gate (CIT-734). The separation-of-duties-would-block alarm (the row after it) pages when an approver who requested an execution specification, or authored a release, was allowed because the rule runs in `shadow` under its own parameter; it is the signal to read before flipping the rule to `strict` (CIT-697). The ledger-write-error alarm (the row after that) pages when a human decision could not be recorded in the governance ledger: the publish, approval or mode change was refused, or, for a registry approval, applied with only its pending row (CIT-698).
+
+**Model price metric.** Each run of `ModelCatalogSyncFunction` (daily) that read the AWS Price List API and wrote the catalog publishes one `ModelPricesRefreshed` datapoint to `Citadel/CostReconciler` (Count, dimension `Environment`): the number of catalog rows priced from the API in that run. A run whose price step failed (API error, empty answer, call cap, time cap, no region) publishes nothing and leaves every price as it was. Only the absence alarms (`citadel-model-prices-stale`, member of the `citadel-slo-cost` roll-up). The function's role may write to that one namespace only (`cloudwatch:namespace` condition in `backend/lib/backend-stack.ts`); the contract constants are in `backend/src/utils/model-price-metrics-constants.ts`.
 
 **Reconciler metrics (A9).** Each run of `ReconcileAppsMetaScheduledFunction` (every 6 hours) publishes `InSync`, `Orphan`, `Refused`, `Errors` and `SkippedNonApp` to the `Citadel/Reconciler` namespace (Count, dimension `Environment`); a run that throws publishes `Errors` = 1 and zeros for the rest. Only `Refused` and `Errors` alarm. The function's role may write to that one namespace only (`cloudwatch:namespace` condition). The alarm period is one run, so a synthetic datapoint takes up to 6 hours to move the alarm.
 
-**Deploy smoke metric.** `deploy.sh` publishes one datapoint of `Citadel/Deploy` `SmokeFailed` (Count, dimension `Environment`) after every post-deploy smoke that ran: 1 when the smoke step failed (a failed check, a timeout, a missing stack output, or fixtures not configured outside `dev` and `test`), 0 when it passed. A skipped smoke and `--dry-run` publish nothing. The publish is best effort and never changes the smoke result or the exit code, and the deploying principal needs `cloudwatch:PutMetricData` for that namespace ([DEPLOYMENT.md](DEPLOYMENT.md#smoke-result-metric)). The namespace and metric name are pinned between `deploy.sh` and `backend/src/utils/metrics-constants.ts` by `backend/test/telemetry-stack-deploy-smoke-alarm.test.ts`. The alarm period is 5 minutes and it returns to OK on its own, so an OK state does not show that the last deploy was verified; the manifest's `smoke` field does. The first datapoint of an environment appears on its next deploy that runs the smoke.
+**Deploy smoke metric.** `deploy.sh` publishes one datapoint of `Citadel/Deploy` `SmokeFailed` (Count, dimension `Environment`) after every post-deploy smoke that ran: 1 when the smoke step failed (a failed check, a timeout, a missing stack output, or fixtures not configured outside `dev` and `test`), 0 when it passed. A skipped smoke and `--dry-run` publish no `SmokeFailed`. The publish is best effort and never changes the smoke result or the exit code, and the deploying principal needs `cloudwatch:PutMetricData` for that namespace ([DEPLOYMENT.md](DEPLOYMENT.md#smoke-result-metric)). The namespace and metric name are pinned between `deploy.sh` and `backend/src/utils/metrics-constants.ts` by `backend/test/telemetry-stack-deploy-smoke-alarm.test.ts`. The alarm period is 5 minutes and it returns to OK on its own, so an OK state does not show that the last deploy was verified; the manifest's `smoke` field does. The first datapoint of an environment appears on its next deploy that runs the smoke. `deploy.sh` also publishes `Citadel/Deploy` `SmokeSkipped` (Count, dimension `Environment`) once per deploy whose smoke was skipped or ran: 1 when the smoke was skipped because `SMOKE_USERNAME`, `SMOKE_PASSWORD`, `SMOKE_PROJECT_ID` or `SMOKE_ECHO_WORKFLOW_ID` was unset (only `dev` and `test` skip), 0 when the smoke ran (passed or failed). Fixtures missing in any other environment publish `SmokeFailed` 1 and no `SmokeSkipped`. No alarm reads it, and it is not part of the alarm table; it shows that a quiet `SmokeFailed` means no smoke ran. The same best-effort rule and the same `cloudwatch:PutMetricData` permission apply, and `--dry-run` publishes nothing ([RUNBOOKS.md](RUNBOOKS.md#a-skipped-smoke-citadel-deploy-smokeskipped)).
 
-**Projection orphan sweep.** The registry sends no delete signal that `registry-sync` handles (the GA "Registry Record State changed to <State>" detail-types have no deleted state), so a record deleted in the registry leaves its row in the agents or tools table. The same scheduled function sweeps those rows after the apps-meta run and publishes `ProjectionOrphanAgents`, `ProjectionOrphanTools`, `ProjectionOrphanDeleted`, `ProjectionOrphanRefused` and `ProjectionSweepErrors` to `Citadel/Reconciler` (Count, dimension `Environment`). It is a dry run by default: it counts and logs `would delete` lines, and `ProjectionOrphanDeleted` stays 0. Deploy with `-c projectionOrphanSweepApply=true` to delete; that is also the only setting that grants the role `dynamodb:DeleteItem`. A row is deleted only when it is a projection row keyed by its own record id, its record is absent from a registry listing made after the table scan, and its `projectedAt` is unchanged. An empty listing, or more than 25 orphans in one run, is refused (`ProjectionOrphanRefused`) rather than deleted. No alarm watches these metrics yet.
+**Projection orphan sweep.** The registry sends no delete signal that `registry-sync` handles (the GA "Registry Record State changed to <State>" detail-types have no deleted state), so a record deleted in the registry leaves its row in the agents or tools table. The `deleteToolConfig` mutation removes the tool's row and its `decision#` row before it deletes the registry record, and reports failure without deleting the record when a row delete fails; the sweep covers records deleted by other means. The same scheduled function sweeps those rows after the apps-meta run and publishes `ProjectionOrphanAgents`, `ProjectionOrphanTools`, `ProjectionOrphanDeleted`, `ProjectionOrphanRefused` and `ProjectionSweepErrors` to `Citadel/Reconciler` (Count, dimension `Environment`). It is a dry run by default: it counts and logs `would delete` lines, and `ProjectionOrphanDeleted` stays 0. Deploy with `-c projectionOrphanSweepApply=true` to delete; that is also the only setting that grants the role `dynamodb:DeleteItem`. A row is deleted only when it is a projection row keyed by its own record id, its record is absent from a registry listing made after the table scan, and its `projectedAt` is unchanged. An empty listing, or more than 25 orphans in one run, is refused (`ProjectionOrphanRefused`) rather than deleted. No alarm watches these metrics yet.
 
 **DLQ-alarm note (A4):** the shared async-DLQ change (branch
 `feat/eventbridge-shared-dlqs`, unmerged as of 2026-08-31) adds seven
@@ -421,6 +425,7 @@ The last column is the 14 day dev observation from
 | | A8 `citadel-role-gate-mode-unresolved` | Role gate mode reads that fell back | ≥ 1 | 0 |
 | | `citadel-live-membership-mode-unresolved` | Live-membership mode reads that fell back | ≥ 1 | not observed (alarm added after the observation window) |
 | | `citadel-platform-admin-cross-org-write` | Platform-admin writes on another organisation's data | ≥ 1 in 5 minutes | not observed (alarm added after the observation window) |
+| | `citadel-separation-of-duties-would-block` | Approvals by the requester that strict would refuse, while the rule is in shadow | ≥ 1 in 15 minutes | not observed (alarm added after the observation window) |
 
 ## Tuning path (binding procedure, not a one-time calibration)
 

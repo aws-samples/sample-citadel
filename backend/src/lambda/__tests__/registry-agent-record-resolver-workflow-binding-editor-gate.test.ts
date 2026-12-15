@@ -391,7 +391,7 @@ describe("registry-agent-record-resolver — workflow binding editor gate (findi
             makeEvent(
               op.fieldName,
               { appId: APP_ID, workflowId: "wf-1" },
-              { userId: "admin-1", orgId: "unrelated-org", groups: ["admin"] },
+              { userId: "admin-1", orgId: APP_ORG, groups: ["admin"] },
             ),
           ),
         ).resolves.toBeDefined();

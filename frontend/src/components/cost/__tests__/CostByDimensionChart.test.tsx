@@ -75,4 +75,29 @@ describe('CostByDimensionChart', () => {
     );
     expect(screen.getByText(/multiple currencies/i)).toBeInTheDocument();
   });
+
+  it('renders the placeholder-price chip when placeholderPricedRows > 0 (CIT-709)', () => {
+    render(
+      <CostByDimensionChart
+        data={makeSummary({
+          buckets: [{ key: 'app-1', label: 'app-1', costMicros: 1_000_000, tokenCost: 1, totalTokens: 10, rows: 2, unpricedRows: 0 }],
+          placeholderPricedRows: 2,
+        })}
+        loading={false}
+      />,
+    );
+    expect(screen.getByText('2 placeholder-priced')).toBeInTheDocument();
+  });
+
+  it('shows no placeholder-price chip when the count is absent (CIT-709)', () => {
+    render(
+      <CostByDimensionChart
+        data={makeSummary({
+          buckets: [{ key: 'app-1', label: 'app-1', costMicros: 1_000_000, tokenCost: 1, totalTokens: 10, rows: 2, unpricedRows: 0 }],
+        })}
+        loading={false}
+      />,
+    );
+    expect(screen.queryByText(/placeholder-priced/)).not.toBeInTheDocument();
+  });
 });

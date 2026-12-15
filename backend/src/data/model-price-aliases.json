@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "aliases": [
+    {
+      "modelKey": "deepseek-r1-v1-0",
+      "model": "R1"
+    },
+    {
+      "modelKey": "deepseek-v3-v1-0",
+      "model": "DeepSeek V3.1"
+    },
+    {
+      "modelKey": "mistral-pixtral-large-2502-v1-0",
+      "model": "Pixtral Large 25.02"
+    },
+    {
+      "modelKey": "openai-gpt-5-4",
+      "model": "OpenAI GPT-5.4"
+    },
+    {
+      "modelKey": "openai-gpt-5-5",
+      "model": "OpenAI GPT-5.5"
+    },
+    {
+      "modelKey": "openai-gpt-5-6-luna",
+      "model": "OpenAI GPT-5.6 Luna"
+    },
+    {
+      "modelKey": "openai-gpt-5-6-sol",
+      "model": "OpenAI GPT-5.6 Sol"
+    },
+    {
+      "modelKey": "openai-gpt-5-6-terra",
+      "model": "OpenAI GPT-5.6 Terra"
+    },
+    {
+      "modelKey": "openai-gpt-6-astra",
+      "model": "OpenAI GPT-6 Astra"
+    },
+    {
+      "modelKey": "openai-gpt-6-1-sol",
+      "model": "OpenAI GPT-6.1 Sol"
+    },
+    {
+      "modelKey": "openai-gpt-6-1-terra",
+      "model": "OpenAI GPT-6.1 Terra"
+    },
+    {
+      "modelKey": "openai-gpt-6-2-astra",
+      "model": "OpenAI GPT-6.2 Astra"
+    },
+    {
+      "modelKey": "openai-gpt-6-2-sol",
+      "model": "OpenAI GPT-6.2 Sol"
+    },
+    {
+      "modelKey": "openai-gpt-6-3-astra",
+      "model": "OpenAI GPT-6.3 Astra"
+    }
+  ]
+}

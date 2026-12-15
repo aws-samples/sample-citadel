@@ -85,7 +85,7 @@ _UNIT_ALL = AuthorityUnit(
     registry_id='*GLOBAL*',
 )
 _LAYER = ConstitutionalLayer(
-    layer_id='global-constitution', layer_type='global',
+    layer_id='global-constitution',
     rules=[
         {'field': 'audit.record_produced', 'operator': 'eq', 'value': True,
          'description': _RULE_TEXT},
@@ -181,7 +181,7 @@ def _layers(draw):
         return []
     if kind == 1:
         return [ConstitutionalLayer(
-            layer_id='trace', layer_type='global',
+            layer_id='trace',
             rules=[{'field': 'trace_id', 'operator': 'exists', 'description': 'trace'}],
         )]
     return [_LAYER]
@@ -691,7 +691,9 @@ class TestTableInTheFile:
 # ---------------------------------------------------------------------------
 # The child decides from the table
 # ---------------------------------------------------------------------------
-def _enforcing(monkeypatch, tmp_path, path, *, mode='strict', outbox=True, digest=True):
+def _enforcing(
+    monkeypatch, tmp_path, path, *, mode='strict', outbox=True, digest=True, bypass='false',
+):
     outbox_path = str(tmp_path / 'outbox.jsonl')
     open(outbox_path, 'w').close()
     monkeypatch.setenv('CITADEL_EXECUTION_ID', 'exec-1')
@@ -699,7 +701,7 @@ def _enforcing(monkeypatch, tmp_path, path, *, mode='strict', outbox=True, diges
     monkeypatch.setenv('CITADEL_ORG_ID', 'org-1')
     monkeypatch.setenv('CITADEL_RUN_ID', 'run-1')
     monkeypatch.setenv('CITADEL_DECLARED_TOOLS', 'echo')
-    monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'false')
+    monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', bypass)
     monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_FILE', path)
     if digest:
         monkeypatch.setenv('CITADEL_GOVERNANCE_STATE_SHA256', snapshot_sha256(path))
@@ -963,6 +965,22 @@ class TestTheTableCannotBeTrusted:
         self, monkeypatch, tmp_path,
     ):
         path = _prepared(tmp_path)
+        gate, _ = _enforcing(monkeypatch, tmp_path, path, bypass='true')
+        with open(path, 'ab') as fh:
+            fh.write(b'x')
+        try:
+            verdict = gate.evaluate('echo', 'tu-1', {})
+        finally:
+            remove_governance_snapshot(path)
+
+        assert verdict.refuse is False
+
+    def test_agent_code_setting_the_bypass_after_build_does_not_lift_a_refusal(
+        self, monkeypatch, tmp_path,
+    ):
+        # CIT-755: the switch is read when the gate is built. Agent code runs in
+        # this process and can write os.environ once the gate exists.
+        path = _prepared(tmp_path)
         gate, _ = _enforcing(monkeypatch, tmp_path, path)
         monkeypatch.setenv('ARBITER_GOVERNANCE_BYPASS', 'true')
         with open(path, 'ab') as fh:
@@ -972,7 +990,7 @@ class TestTheTableCannotBeTrusted:
         finally:
             remove_governance_snapshot(path)
 
-        assert verdict.refuse is False
+        assert verdict.refuse is True
 
     def test_no_outbox_is_refused_in_every_mode(self, monkeypatch, tmp_path):
         path = _prepared(tmp_path, _state('shadow'))

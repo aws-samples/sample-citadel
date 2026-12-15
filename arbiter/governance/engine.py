@@ -308,6 +308,19 @@ class GovernanceEngine:
         if contract is None:
             return None
 
+        if contract.fail_closed:
+            # Strict mode flagged this row as invalid (``validate_contract``).
+            # Refuse what it governs instead of applying a guessed pattern.
+            return GovernanceFinding.create(
+                workflow_id=request.workflow_id,
+                decision=ArbitrationDecision.DENY,
+                requesting_agent=request.requesting_agent_id,
+                target_agent=request.target_agent_id,
+                reason=f"composition_contract_invalid:{contract.contract_id}",
+                scope_evaluated=best_unit.unit_id,
+                contract_evaluated=contract.contract_id,
+            )
+
         # Gather target-side covering units once; every pattern needs them
         # to know whether the target is permitted to act in this domain.
         target_units = [

@@ -7,6 +7,7 @@ import {
   diffScoreVectorChange,
   assertConstituentKeyCoverage,
   MAX_CONSTITUENT_DIFF_BYTES,
+  MAX_LINE_DIFF_CELLS,
   type ReleaseDiffChange,
 } from "../release-diff";
 import type {
@@ -638,6 +639,113 @@ describe("truncation path", () => {
     const { changes } = releaseDiff(before, after);
     const change = changes.find((c) => c.kind === "agentConfig")!;
     expect(change.truncated).toBeFalsy();
+  });
+});
+
+describe("truncation path: line diff is skipped above the cost cap (CIT-820)", () => {
+  const baseConstituents = (): AgentReleaseConstituents => ({
+    agentConfig: { sourceId: "reg-1", content: "small", digest: "d0" },
+    promptVersions: {},
+    execSpecId: "spec-1",
+    execSpecVersion: 1,
+    modelConfigSnapshots: [],
+    toolConfigs: [],
+    policySnapshot: {
+      enforcementMode: "shadow",
+      ruleSetVersion: "v1",
+      authorityUnitGrantIds: [],
+    },
+    evalEvidence: {
+      evalRunId: "run-1",
+      evalSuiteId: "suite-1",
+      evalSuiteVersion: 1,
+    },
+  });
+  // Both sides stay far below MAX_CONSTITUENT_DIFF_BYTES, but the line
+  // count product (the LCS table size) is above MAX_LINE_DIFF_CELLS.
+  const lines = Math.ceil(Math.sqrt(MAX_LINE_DIFF_CELLS)) + 100;
+  const manyLines = "\n".repeat(lines);
+  const manyLinesOther = "a" + "\n".repeat(lines);
+
+  it("sanity: the many-line texts are under the byte cap", () => {
+    expect(manyLines.length + manyLinesOther.length).toBeLessThan(
+      MAX_CONSTITUENT_DIFF_BYTES,
+    );
+  });
+
+  it("returns a truncated agentConfig summary without computing a line diff", () => {
+    const before = baseConstituents();
+    const after: AgentReleaseConstituents = {
+      ...before,
+      agentConfig: { sourceId: "reg-1", content: manyLines, digest: "d1" },
+    };
+    const withOther: AgentReleaseConstituents = {
+      ...before,
+      agentConfig: { sourceId: "reg-1", content: manyLinesOther, digest: "d2" },
+    };
+    const { changes } = releaseDiff(after, withOther);
+    const change = changes.find((c) => c.kind === "agentConfig")!;
+    expect(change.truncated).toBe(true);
+    expect(change.lineDiff).toBeUndefined();
+  });
+
+  it("returns a truncated prompt summary without computing a line diff", () => {
+    const before = baseConstituents();
+    const a: AgentReleaseConstituents = {
+      ...before,
+      promptVersions: {
+        p: { sourceId: "pv-1", content: manyLines, digest: "d1" },
+      },
+    };
+    const b: AgentReleaseConstituents = {
+      ...before,
+      promptVersions: {
+        p: { sourceId: "pv-1", content: manyLinesOther, digest: "d2" },
+      },
+    };
+    const { changes } = releaseDiff(a, b);
+    const change = changes.find((c) => c.kind === "prompt")!;
+    expect(change.truncated).toBe(true);
+    expect(change.lineDiff).toBeUndefined();
+  });
+
+  it("skips the line diff when the two texts together exceed the byte cap", () => {
+    const half = "x".repeat(MAX_CONSTITUENT_DIFF_BYTES / 2 + 10);
+    const before = baseConstituents();
+    const a: AgentReleaseConstituents = {
+      ...before,
+      agentConfig: { sourceId: "reg-1", content: half, digest: "d1" },
+    };
+    const b: AgentReleaseConstituents = {
+      ...before,
+      agentConfig: { sourceId: "reg-1", content: half + "y", digest: "d2" },
+    };
+    const change = releaseDiff(a, b).changes.find(
+      (c) => c.kind === "agentConfig",
+    )!;
+    expect(change.truncated).toBe(true);
+    expect(change.lineDiff).toBeUndefined();
+  });
+
+  it("still computes the line diff for a normal prompt", () => {
+    const before = baseConstituents();
+    const a: AgentReleaseConstituents = {
+      ...before,
+      promptVersions: {
+        p: { sourceId: "pv-1", content: "a\nb", digest: "d1" },
+      },
+    };
+    const b: AgentReleaseConstituents = {
+      ...before,
+      promptVersions: {
+        p: { sourceId: "pv-1", content: "a\nc", digest: "d2" },
+      },
+    };
+    const change = releaseDiff(a, b).changes.find((c) => c.kind === "prompt")!;
+    expect(change.truncated).toBeFalsy();
+    expect(
+      change.lineDiff?.some((e) => e.type === "added" && e.text === "c"),
+    ).toBe(true);
   });
 });
 

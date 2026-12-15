@@ -18,9 +18,10 @@ import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import {
   extractOrgFromHttpEvent,
   isAdminFromHttpEvent,
+  viewerFromHttpEvent,
 } from "./auth-http-event";
 
-export { extractOrgFromHttpEvent, isAdminFromHttpEvent };
+export { extractOrgFromHttpEvent, isAdminFromHttpEvent, viewerFromHttpEvent };
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);

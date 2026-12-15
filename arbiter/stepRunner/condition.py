@@ -7,6 +7,12 @@ All functions are pure (no side effects, no AWS calls).
 
 import json
 
+# Every way ``json.loads`` can reject node output. ``JSONDecodeError`` is a
+# ``ValueError``; a bare ``ValueError`` also comes from an integer literal over
+# the interpreter's 4,300-digit limit, and ``RecursionError`` from deeply nested
+# input. Condition evaluation must never raise on node output (CIT-739).
+_PARSE_ERRORS = (ValueError, TypeError, RecursionError)
+
 
 def evaluate_condition(condition: dict, source_output: dict) -> bool:
     """Evaluate a conditional edge expression against source node output.
@@ -59,7 +65,7 @@ def _try_parse_json(s):
         return None
     try:
         return json.loads(s)
-    except (json.JSONDecodeError, TypeError):
+    except _PARSE_ERRORS:
         return None
 
 
@@ -192,7 +198,7 @@ def _diagnose_walk(obj, path: str) -> str:
         if isinstance(current, str):
             try:
                 current = json.loads(current)
-            except (json.JSONDecodeError, TypeError):
+            except _PARSE_ERRORS:
                 return 'output_not_json'
         if not isinstance(current, dict) or part not in current:
             return 'field_missing'
@@ -209,7 +215,7 @@ def _resolve_path(obj, path: str):
         if isinstance(current, str):
             try:
                 current = json.loads(current)
-            except (json.JSONDecodeError, TypeError):
+            except _PARSE_ERRORS:
                 return None
         if not isinstance(current, dict) or part not in current:
             return None

@@ -40,7 +40,11 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
   {
     id: "cost",
     title: "Cost reconciliation",
-    alarms: ["citadel-cost-reconciler-stalled", "citadel-cost-drift-high"],
+    alarms: [
+      "citadel-cost-reconciler-stalled",
+      "citadel-cost-drift-high",
+      "citadel-model-prices-stale",
+    ],
   },
   {
     id: "governance",
@@ -50,6 +54,9 @@ export const SLO_SUBSYSTEMS: readonly SloSubsystem[] = Object.freeze([
       "citadel-role-gate-mode-unresolved",
       "citadel-live-membership-mode-unresolved",
       "citadel-platform-admin-cross-org-write",
+      "citadel-release-dispatch-would-block",
+      "citadel-separation-of-duties-would-block",
+      "citadel-ledger-write-error",
     ],
   },
 ]);

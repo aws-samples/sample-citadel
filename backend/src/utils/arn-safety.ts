@@ -142,6 +142,38 @@ export function assertSameAccountArn(
 }
 
 /**
+ * True when `config.crossAccountRoleArn` (CIT-652) names a role that is not an
+ * IAM ARN of the platform account, so the store is reachable only through the
+ * customer's role. The test `validateCrossAccountConfig` applies: a malformed
+ * ARN counts as cross-account. No ARN at all is not.
+ */
+export function usesCrossAccountRole(
+  config: Record<string, unknown>,
+  platformAccountId: string,
+): boolean {
+  const arn = config.crossAccountRoleArn;
+  if (!arn || typeof arn !== "string") return false;
+  return !isSameAccountIamArn(arn, platformAccountId);
+}
+
+/** True when the ARN is an IAM ARN of the platform account. */
+export function isSameAccountIamArn(
+  arn: string,
+  platformAccountId: string,
+): boolean {
+  try {
+    assertSameAccountArn(arn, {
+      platformAccountId,
+      allowedServices: ["iam"],
+    });
+    return true;
+  } catch {
+    // intentional-empty-catch: not same-account; callers treat it as cross-account
+    return false;
+  }
+}
+
+/**
  * Assert an ARN is a cross-account IAM role, requiring an external-id and
  * that the account differs from the platform's own.
  *

@@ -301,6 +301,16 @@ const TARGETS: Target[] = [
       // to build the SSM path for enforce/effective_at parameters. Loaded
       // dynamically by executor.py's _load_release_governance_modules().
       "governance/hierarchy.py",
+      // The release gate's own mode (CIT-734): release_gate_mode.py reads
+      // RELEASE_GATE_MODE_PARAMETER, so the function must carry it.
+      "governance/release_gate_mode.py",
+      // The authority gate (CIT-817): dispatch_authority_mode.py reads
+      // DISPATCH_AUTHORITY_MODE_PARAMETER, and the finding it writes goes
+      // through ledger.py (GOVERNANCE_LEDGER_TABLE) and retention.py
+      // (LEDGER_RETENTION_DAYS), so the function must carry all three.
+      "governance/dispatch_authority_mode.py",
+      "governance/ledger.py",
+      "governance/retention.py",
     ],
     optional: new Set<string>([
       "REGISTRY_ENABLED", // registry feature gate; default off
@@ -325,7 +335,15 @@ const TARGETS: Target[] = [
   {
     name: "FabricatorAgent",
     logicalIdPrefix: "FabricatorAgent",
-    sources: ["fabricator"],
+    // The design-assessment gate (fabricator/design_assessment_gate.py) reads
+    // the enforcement mode (hierarchy.py) and writes a ledger finding
+    // (ledger.py, retention.py) when a request carries no Project id.
+    sources: [
+      "fabricator",
+      "governance/hierarchy.py",
+      "governance/ledger.py",
+      "governance/retention.py",
+    ],
     optional: new Set<string>([]),
   },
   {
@@ -351,6 +369,9 @@ const TARGETS: Target[] = [
       "governance/release_resolution.py",
       "governance/grandfathering.py",
       "governance/record_approval.py",
+      // The release gate's own mode (CIT-734): release_gate_mode.py reads
+      // RELEASE_GATE_MODE_PARAMETER, so the function must carry it.
+      "governance/release_gate_mode.py",
     ],
     optional: new Set<string>([]),
   },
@@ -405,7 +426,6 @@ const TARGETS: Target[] = [
     knownGaps: {
       AGENT_CONFIG_TABLE: "approval gate GetItem target; role has no grant",
       APPROVAL_GATE_ENABLED: "executor module-level pause/park switch",
-      RELEASE_DEFAULT_ORG_ID: "release gate org id",
       RELEASE_DISPATCH_ENVIRONMENT: "release gate feature switch",
     },
   },
@@ -685,6 +705,38 @@ describe("ArbiterStack — handler env-var parity (deployment contract)", () => 
       ).Properties?.Environment?.Variables ?? {};
     expect(vars).toHaveProperty("AGENT_LOG_LEVEL");
     expect(vars.AGENT_LOG_LEVEL).toBe("INFO");
+  });
+
+  // -----------------------------------------------------------------
+  // CIT-772: the Supervisor chooses the dispatch queue from its own
+  // environment instead of the agent's config, so the function must carry
+  // both queue URLs, each the same queue the seed function is given, and the
+  // two must differ.
+  // -----------------------------------------------------------------
+  test("supervisor carries the worker and fabricator queue URLs", () => {
+    const envOf = (prefix: string): Record<string, unknown> => {
+      const fns = template.findResources("AWS::Lambda::Function");
+      const match = Object.entries(fns).find(([id]) => id.startsWith(prefix));
+      expect(match).toBeDefined();
+      return (
+        (
+          match![1] as {
+            Properties?: {
+              Environment?: { Variables?: Record<string, unknown> };
+            };
+          }
+        ).Properties?.Environment?.Variables ?? {}
+      );
+    };
+    const supervisor = envOf("SupervisorAgent");
+    const seed = envOf("SeedAgentConfigFunction");
+    expect(supervisor.WORKER_QUEUE_URL).toBeDefined();
+    expect(supervisor.FABRICATOR_QUEUE_URL).toBeDefined();
+    expect(supervisor.WORKER_QUEUE_URL).toEqual(seed.WORKER_QUEUE_URL);
+    expect(supervisor.FABRICATOR_QUEUE_URL).toEqual(seed.FABRICATOR_QUEUE_URL);
+    expect(supervisor.WORKER_QUEUE_URL).not.toEqual(
+      supervisor.FABRICATOR_QUEUE_URL,
+    );
   });
 
   // -----------------------------------------------------------------

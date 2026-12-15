@@ -155,7 +155,7 @@ describe.each(BOUNDARY_FAMILIES)("%s boundary document", (family) => {
 describe("agent boundary", () => {
   const doc = docOf("agent");
 
-  test("allows model invocation and assuming only this account's ds and int roles", () => {
+  test("allows model invocation and assuming only this account's ds roles", () => {
     const actions = allows(doc).flatMap((s) => s.Action);
     expect(actions.sort()).toEqual(
       [
@@ -167,17 +167,25 @@ describe("agent boundary", () => {
     const assume = allows(doc).find((s) => s.Action.includes("sts:AssumeRole"));
     expect(assume?.Resource).toEqual([
       `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.datastore}*`,
-      `arn:aws:iam::${ACCOUNT}:role/${BOUNDARY_ROLE_PREFIX.integration}*`,
     ]);
   });
 
-  test("denies sts for every resource except those two role families", () => {
+  test("denies sts for every resource except the datastore role family", () => {
     const deny = denies(doc).find((s) => s.Sid.startsWith("DenyAssume"));
     expect(deny?.Action).toEqual(["sts:*"]);
     expect(deny?.NotResource).toEqual([
       `arn:aws:iam::${ACCOUNT}:role/citadel-ds-*`,
-      `arn:aws:iam::${ACCOUNT}:role/citadel-int-*`,
     ]);
+  });
+
+  test("an agent role cannot assume a citadel-int role (CIT-678)", () => {
+    expect(
+      boundaryPermits(
+        doc,
+        "sts:AssumeRole",
+        `arn:aws:iam::${ACCOUNT}:role/citadel-int-i1`,
+      ),
+    ).toBe(false);
   });
 
   test("an agent role cannot assume an agent role or another account's role", () => {
@@ -245,6 +253,70 @@ describe("datastore and integration boundaries", () => {
         }
       }
     }
+  });
+});
+
+describe("integration boundary and capability brokers (CIT-782)", () => {
+  const broker = `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-http-dev`;
+
+  test("the integration boundary allows lambda:InvokeFunctionUrl on a citadel-cap function", () => {
+    expect(
+      boundaryPermits(docOf("integration"), "lambda:InvokeFunctionUrl", broker),
+    ).toBe(true);
+  });
+
+  test.each([
+    [
+      "a customer function",
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "a function of another account",
+      `arn:aws:lambda:${REGION}:999999999999:function:citadel-cap-http-dev`,
+    ],
+    [
+      "a function of another region",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:citadel-cap-http-dev`,
+    ],
+    [
+      "a name that only contains the prefix",
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:x-citadel-cap-http-dev`,
+    ],
+  ])(
+    "the integration boundary refuses lambda:InvokeFunctionUrl on %s",
+    (_l, arn) => {
+      expect(
+        boundaryPermits(docOf("integration"), "lambda:InvokeFunctionUrl", arn),
+      ).toBe(false);
+    },
+  );
+
+  test("lambda:InvokeFunctionUrl is allowed by exactly one statement, and only on citadel-cap-*", () => {
+    const urlStatements = allows(docOf("integration")).filter((s) =>
+      s.Action.some((a) => /InvokeFunctionUrl|^lambda:\*$|^\*$/.test(a)),
+    );
+    expect(urlStatements).toHaveLength(1);
+    expect(urlStatements[0].Action).toEqual(["lambda:InvokeFunctionUrl"]);
+    expect(urlStatements[0].Resource).toEqual([
+      `arn:aws:lambda:${REGION}:${ACCOUNT}:function:citadel-cap-*`,
+    ]);
+  });
+
+  test.each(["agent", "datastore"] as const)(
+    "the %s boundary allows no lambda action",
+    (family) => {
+      expect(
+        boundaryPermits(docOf(family), "lambda:InvokeFunctionUrl", broker),
+      ).toBe(false);
+      expect(
+        boundaryPermits(docOf(family), "lambda:InvokeFunction", broker),
+      ).toBe(false);
+    },
+  );
+
+  test("the integration boundary still denies every sts action and the control plane", () => {
+    const sids = denies(docOf("integration")).map((s) => s.Sid);
+    expect(sids).toEqual(["DenyControlPlane", "DenyAllRoleAssumption"]);
   });
 });
 
@@ -405,6 +477,113 @@ describe("datastore boundary covers every adapter policy that is minted onto a r
         `arn:aws:rds:${REGION}:${ACCOUNT}:cluster:c1`,
       ),
     ).toBe(false);
+  });
+});
+
+describe("import boundary (CIT-218)", () => {
+  const doc = docOf("import");
+
+  test("is the fourth family: its own prefix, policy name, variable and scope", () => {
+    expect(BOUNDARY_FAMILIES).toContain("import");
+    expect(BOUNDARY_ROLE_PREFIX.import).toBe("citadel-imp-");
+    expect(boundaryPolicyName("import", "dev")).toBe(
+      "citadel-boundary-imp-dev",
+    );
+    expect(BOUNDARY_ARN_ENV_VAR.import).toBe("PERMISSIONS_BOUNDARY_ARN_IMPORT");
+    expect(boundaryFamilyForScope("import")).toBe("import");
+    expect(boundaryFamilyForRoleName("citadel-imp-rec-1")).toBe("import");
+  });
+
+  test("a citadel-imp role never falls in another family, and the others never in this one", () => {
+    expect(boundaryFamilyForRoleName("citadel-int-x")).toBe("integration");
+    expect(boundaryFamilyForRoleName("citadel-agent-imp-x")).toBe("agent");
+    expect(boundaryFamilyForRoleName("citadel-impx")).toBeUndefined();
+  });
+
+  test.each([
+    [
+      "lambda:InvokeFunction",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "bedrock-agentcore:InvokeAgentRuntime",
+      `arn:aws:bedrock-agentcore:eu-west-1:${ACCOUNT}:runtime/r1/runtime-endpoint/DEFAULT`,
+    ],
+    [
+      "bedrock:InvokeAgent",
+      `arn:aws:bedrock:eu-west-1:${ACCOUNT}:agent-alias/A1/B1`,
+    ],
+  ])(
+    "allows %s on a resource of this account in any region",
+    (action, resource) => {
+      expect(boundaryPermits(doc, action, resource)).toBe(true);
+    },
+  );
+
+  test.each([
+    [
+      "lambda:InvokeFunction",
+      "arn:aws:lambda:eu-west-1:999999999999:function:orders",
+    ],
+    [
+      "bedrock-agentcore:InvokeAgentRuntime",
+      "arn:aws:bedrock-agentcore:eu-west-1:999999999999:runtime/r1",
+    ],
+    [
+      "bedrock:InvokeAgent",
+      "arn:aws:bedrock:eu-west-1:999999999999:agent-alias/A1/B1",
+    ],
+    [
+      "lambda:InvokeFunctionUrl",
+      `arn:aws:lambda:eu-west-1:${ACCOUNT}:function:orders`,
+    ],
+    [
+      "execute-api:Invoke",
+      `arn:aws:execute-api:eu-west-1:${ACCOUNT}:api/stage/GET/x`,
+    ],
+    ["bedrock:InvokeModel", `arn:aws:bedrock:eu-west-1::foundation-model/m`],
+    [
+      "secretsmanager:GetSecretValue",
+      `arn:aws:secretsmanager:eu-west-1:${ACCOUNT}:secret:s`,
+    ],
+    ["sts:AssumeRole", `arn:aws:iam::${ACCOUNT}:role/citadel-ds-x`],
+  ])("does not allow %s on %s", (action, resource) => {
+    expect(boundaryPermits(doc, action, resource)).toBe(false);
+  });
+
+  test("denies the invoke of every Project=Citadel-tagged function, runtime and agent alias", () => {
+    const deny = denies(doc).find(
+      (s) => s.Sid === "DenyInvokeOfPlatformResources",
+    );
+    expect(deny).toBeDefined();
+    expect(deny!.Condition).toEqual({
+      StringEquals: { "aws:ResourceTag/Project": "Citadel" },
+    });
+    expect([...deny!.Action].sort()).toEqual([
+      "bedrock-agentcore:InvokeAgentRuntime",
+      "bedrock:InvokeAgent",
+      "lambda:InvokeFunction",
+    ]);
+    // Same actions as the allows: nothing the role may do is outside the deny.
+    const allowed = allows(doc)
+      .flatMap((s) => s.Action)
+      .sort();
+    expect(allowed).toEqual([...deny!.Action].sort());
+  });
+
+  test("denies every sts action and the control planes", () => {
+    const ids = denies(doc).map((s) => s.Sid);
+    expect(ids).toEqual(
+      expect.arrayContaining(["DenyControlPlane", "DenyAllRoleAssumption"]),
+    );
+  });
+
+  test("no other family document carries the import statements", () => {
+    for (const family of ["agent", "datastore", "integration"] as const) {
+      const text = JSON.stringify(docOf(family));
+      expect(text).not.toContain("AllowImportedLambdaInvoke");
+      expect(text).not.toContain("DenyInvokeOfPlatformResources");
+    }
   });
 });
 

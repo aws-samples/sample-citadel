@@ -664,8 +664,11 @@ export async function tierBReconcile(
       typeof row.modelId === "string" && row.modelId.length > 0
         ? row.modelId
         : "";
-    const { pricing, reason: unpricedFallbackReason } =
-      await resolvePricing(modelId);
+    const {
+      pricing,
+      reason: unpricedFallbackReason,
+      pricingSource,
+    } = await resolvePricing(modelId);
     const cost = computeTokenCost(
       actual.inputTokens,
       actual.outputTokens,
@@ -684,6 +687,7 @@ export async function tierBReconcile(
             "SET inputTokens = :inputTokens, outputTokens = :outputTokens, " +
             "totalTokens = :totalTokens, tokenCost = :tokenCost, " +
             "costMicros = :costMicros, currency = :currency, priced = :priced, " +
+            "pricingSource = :pricingSource, " +
             "estimate = :estimate, reconciledAt = :reconciledAt",
           ConditionExpression: "attribute_exists(PK) AND estimate = :true",
           ExpressionAttributeValues: {
@@ -694,6 +698,7 @@ export async function tierBReconcile(
             ":costMicros": cost.costMicros,
             ":currency": cost.currency,
             ":priced": cost.priced,
+            ":pricingSource": cost.priced ? (pricingSource ?? null) : null,
             ":estimate": false,
             ":reconciledAt": reconciledAt,
             ":true": true,

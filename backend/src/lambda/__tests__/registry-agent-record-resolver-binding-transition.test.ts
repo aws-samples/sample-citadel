@@ -293,7 +293,10 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
       }),
     );
 
-    expect(resolveRecordIdMock).toHaveBeenCalledWith("agent", AGENT_RECORD_ID);
+    expect(resolveRecordIdMock).toHaveBeenCalledWith("agent", AGENT_RECORD_ID, {
+      orgId: "org-1",
+      matchOrg: expect.any(Function),
+    });
     expect(result).toMatchObject({
       agentBindings: [
         expect.objectContaining({
@@ -344,7 +347,10 @@ describe("updateAgentBinding — READY transition agentId resolution", () => {
     );
 
     // resolveRecordId was consulted for the binding's human name…
-    expect(resolveRecordIdMock).toHaveBeenCalledWith("agent", AGENT_NAME);
+    expect(resolveRecordIdMock).toHaveBeenCalledWith("agent", AGENT_NAME, {
+      orgId: "org-1",
+      matchOrg: expect.any(Function),
+    });
     // …and the subsequent getResource call used the resolved recordId, never
     // the raw name (this is the branch that previously hit the SDK regex).
     const agentLookup = getResourceMock.mock.calls.find(

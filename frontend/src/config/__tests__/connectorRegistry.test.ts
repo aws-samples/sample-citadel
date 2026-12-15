@@ -296,7 +296,8 @@ describe('Connector Registry', () => {
       expect(lambda.isPopular).toBe(true);
       expect(lambda.formConfig.authFields).toHaveLength(1);
       expect(lambda.formConfig.authFields[0].name).toBe('executionRoleArn');
-      expect(lambda.formConfig.configFields).toHaveLength(3);
+      // lambdaArn, toolSchema, region and the optional brokerSettings (CIT-813)
+      expect(lambda.formConfig.configFields).toHaveLength(4);
       expect(lambda.formConfig.configFields.map((f) => f.name)).toContain('lambdaArn');
       expect(lambda.formConfig.configFields.map((f) => f.name)).toContain('toolSchema');
       expect(lambda.formConfig.configFields.map((f) => f.name)).toContain('region');

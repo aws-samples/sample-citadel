@@ -120,9 +120,18 @@ export interface StackBaseline {
 
 export interface NormalizedPolicyStatement {
   effect: string;
+  /** From `Action` only. */
   actions: string[];
+  /** From `Resource` only. */
   resources: string[];
+  /** From `NotAction`: the statement covers every action except these. */
+  notActions: string[];
+  /** From `NotResource`: the statement covers every resource except these. */
+  notResources: string[];
+  /** `<operator>:<key>` for each condition; kept for the committed baselines. */
   conditionKeys: string[];
+  /** `<operator>:<key>=<sorted values as JSON>` for each condition (CIT-692). */
+  conditions: string[];
 }
 
 export interface RailViolation {

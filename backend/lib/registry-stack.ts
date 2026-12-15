@@ -97,16 +97,31 @@ import { buildImportDiscoveryPolicy } from "../src/utils/agent-import-policy";
 import { importInvokeLegacyCutoffEnv } from "./import-invoke-legacy-cutoff";
 import { publishCrossAccountHop } from "./cross-account-hops";
 import { ledgerRetentionEnv } from "./ledger-retention-config";
+import {
+  grantRoleGateModeRead,
+  roleGateModeEnvironment,
+} from "./role-gate-mode";
 import { REGISTRY_GENERATION } from "./registry-generation";
 import {
   grantLiveRoleRead,
   liveMembershipParameterName,
+  wireLiveMembershipReads,
 } from "./live-membership";
 import { LAMBDA_ARCHITECTURE, NODE_RUNTIME } from "./runtime-constants";
+import {
+  boundaryEnvironment,
+  roleMintingStatements,
+} from "./permissions-boundaries";
 import { USER_SUB_INVALIDATION_FILTER_VTL } from "./subscription-invalidation";
 
 export interface RegistryStackProps extends cdk.StackProps {
   environment: string;
+  /**
+   * Role of the agent message handler, trusted by the invoke role of every
+   * approved platform-account import (CIT-218). Optional so stack fixtures
+   * that predate it keep synthesizing; bin/app.ts always passes it.
+   */
+  agentMessageHandlerRoleArn?: string;
   appSyncApi: appsync.GraphqlApi;
   agentEventBus: events.IEventBus;
   appsTable: dynamodb.ITable;
@@ -141,6 +156,7 @@ export interface RegistryStackProps extends cdk.StackProps {
 export class RegistryStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: RegistryStackProps) {
     super(scope, id, props);
+    wireLiveMembershipReads(this, props.environment);
 
     const registryId = ssm.StringParameter.valueForStringParameter(
       this,
@@ -369,13 +385,28 @@ export class RegistryStack extends cdk.Stack {
           EVENT_BUS_NAME: props.agentEventBus.eventBusName,
           AUTHORITY_UNITS_TABLE: `citadel-authority-units-${props.environment}`,
           ACCOUNT_ID: this.account,
+          // CIT-218: PolicyManager sets this boundary on the citadel-imp-* role
+          // it mints for an approved platform-account import, and the message
+          // handler (which invokes imports) is trusted by every such role.
+          ...boundaryEnvironment(["import"], this.account, props.environment),
+          ...(props.agentMessageHandlerRoleArn
+            ? {
+                IMPORT_INVOKE_TRUSTED_ROLE_ARNS:
+                  props.agentMessageHandlerRoleArn,
+              }
+            : {}),
           FABRICATOR_QUEUE_URL: `https://sqs.${this.region}.amazonaws.com/${this.account}/citadel-fabricator-queue-${props.environment}`,
           ADRS_TABLE: props.adrsTable.tableName,
           GATEWAY_ID_PARAM: `/citadel/gateway-id-${props.environment}`,
           // Tag-policy enforcement: reads the caller's organisation policy row
           // and the governance enforcement mode.
           ORGANIZATIONS_TABLE: props.organisationTable.tableName,
-          ENVIRONMENT: props.environment,
+          // Platform-admin write confinement (CIT-657 PR 6): the import
+          // write sites read the role-gate mode (owned by BackendStack,
+          // referenced by deterministic name) when an admin writes to another
+          // organisation's import. ENVIRONMENT labels the metric. Unset, the
+          // mode resolves to strict.
+          ...roleGateModeEnvironment(props.environment),
           // Legacy window for the test-invoke / probe adapter path
           // (utils/import-invoke-identity.ts); unset by default.
           ...importInvokeLegacyCutoffEnv(this),
@@ -389,6 +420,13 @@ export class RegistryStack extends cdk.Stack {
     );
 
     props.agentEventBus.grantPutEventsTo(agentImportResolverFunction);
+    // Platform-admin write confinement (CIT-657 PR 6): read the role-gate
+    // mode parameter only.
+    grantRoleGateModeRead(agentImportResolverFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     // Cross-account hops this function runs: each assumes a customer role with
     // the organisation's external id, so its role is a trust policy principal.
@@ -435,81 +473,36 @@ export class RegistryStack extends cdk.Stack {
         ],
       }),
     );
-    // Invoke grants for imported-agent dry-runs (CIT-176 scoping).
-    //
-    // Targets are operator-supplied per import and unknowable at synth
-    // time, so the resource segment is wildcard WITHIN this account
-    // (function:*, execute-api:*, runtime/*, agent-alias/*). Split into
-    // two statements so each pair carries its own condition set:
-    //
-    //   (1) lambda:InvokeFunction + execute-api:Invoke — pinned to this
-    //       account via aws:ResourceAccount as defense-in-depth (a
-    //       confused-deputy cannot redirect invoke traffic out-of-account
-    //       even if the ARN pattern were ever broadened). Tag-based
-    //       conditions are not feasible because operator-owned functions
-    //       do not carry Citadel-managed tags; this is the tightest
-    //       feasible scope for external agent invocations.
-    //
-    //   (2) bedrock-agentcore:InvokeAgentRuntime + bedrock:InvokeAgent —
-    //       already account-scoped by the ARN pattern; no additional
-    //       condition needed (Bedrock resources are Citadel-managed).
+    // Invoke grants for imported agents (CIT-218). The resolver holds NO invoke
+    // action of its own: the account-wide allows on function:*, execute-api:*,
+    // runtime/* and agent-alias/* (and the Project=Citadel deny that narrowed
+    // them) are gone. An approved platform-account import is invoked under its
+    // own citadel-imp-<id> role, minted when the record is written and scoped
+    // to that one target; a test or probe mints a short-lived one. The role may
+    // be created only under the import permissions boundary, which allows the
+    // three invoke actions in this account and denies Project=Citadel
+    // resources. Cross-account targets are reached by assuming the operator's
+    // role (the sts:AssumeRole statement below).
+    for (const statement of roleMintingStatements({
+      family: "import",
+      account: this.account,
+      environment: props.environment,
+      managementActions: [
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:DeleteRolePolicy",
+        "iam:TagRole",
+      ],
+    })) {
+      agentImportResolverFunction.addToRolePolicy(statement);
+    }
+    // The resolver assumes the roles it mints (test and probe) and nothing
+    // else of this family; the same-account assume needs no external id.
     agentImportResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
-        actions: ["lambda:InvokeFunction", "execute-api:Invoke"],
-        resources: [
-          `arn:aws:lambda:*:${this.account}:function:*`,
-          `arn:aws:execute-api:*:${this.account}:*`,
-        ],
-        conditions: {
-          StringEquals: { "aws:ResourceAccount": this.account },
-        },
-      }),
-    );
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.ALLOW,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ],
-        resources: [
-          `arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`,
-          `arn:aws:bedrock:*:${this.account}:agent-alias/*`,
-        ],
-      }),
-    );
-    // Same-account import test/probe/describe run under THIS role, and the
-    // Allow grants above are account-wide wildcards. An explicit Deny keeps the
-    // role away from Citadel's own functions and runtimes: every Citadel
-    // resource carries Project=Citadel (bin/app.ts `Tags.of(app)`), and an
-    // explicit Deny wins over any Allow. Operator-owned targets, which do not
-    // carry that tag, stay reachable. Split by service so each statement keeps
-    // its own action family, like the Allow statements.
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.DENY,
-        actions: ["lambda:InvokeFunction"],
-        resources: [`arn:aws:lambda:*:${this.account}:function:*`],
-        conditions: {
-          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
-        },
-      }),
-    );
-    agentImportResolverFunction.addToRolePolicy(
-      new iam.PolicyStatement({
-        effect: iam.Effect.DENY,
-        actions: [
-          "bedrock-agentcore:InvokeAgentRuntime",
-          "bedrock:InvokeAgent",
-        ],
-        resources: [
-          `arn:aws:bedrock-agentcore:*:${this.account}:runtime/*`,
-          `arn:aws:bedrock:*:${this.account}:agent-alias/*`,
-        ],
-        conditions: {
-          StringEquals: { "aws:ResourceTag/Project": "Citadel" },
-        },
+        actions: ["sts:AssumeRole"],
+        resources: [`arn:aws:iam::${this.account}:role/citadel-imp-*`],
       }),
     );
     agentImportResolverFunction.addToRolePolicy(
@@ -815,10 +808,17 @@ export class RegistryStack extends cdk.Stack {
           // Org/role gate (finding 1a9181a4): the resolver fetches the
           // agent's Registry record via RegistryService before any S3 or
           // DynamoDB access, reconciling its orgId against the caller via
-          // the shared assertRowOrg gate (auth-event.ts) — mirrors the
+          // the shared assertRowOrg gate (row-org-access.ts) — mirrors the
           // publish handler's REGISTRY_ID wiring in gateway-stack.ts.
           REGISTRY_ID: registryId,
           REGISTRY_GENERATION,
+          // Platform-admin write confinement (CIT-657 PR 4): assertRowOrg
+          // reads the role-gate mode (owned by BackendStack, referenced by
+          // deterministic name) on an admin write to another organisation's
+          // agent. Unset, the mode resolves to strict. ENVIRONMENT labels the
+          // metric dimension in utils/emf.ts.
+          ROLE_GATE_PARAMETER: `/citadel/authz/role-gate/${props.environment}`,
+          ENVIRONMENT: props.environment,
         },
         timeout: cdk.Duration.seconds(30),
         logGroup: new logs.LogGroup(this, "AgentCodeResolverFunctionLogs", {
@@ -837,6 +837,16 @@ export class RegistryStack extends cdk.Stack {
     // UpdateRegistryRecordStatus — scoped to this registry's ARN (the gate
     // mirrors gateway-stack.ts's publish-handler owner gate, finding
     // 13a58234).
+    // Role gate (CIT-657 PR 4): read the enforcement-mode parameter only.
+    agentCodeResolverFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:aws:ssm:${this.region}:${this.account}:parameter/citadel/authz/role-gate/${props.environment}`,
+        ],
+      }),
+    );
     agentCodeResolverFunction.addToRolePolicy(
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
@@ -868,7 +878,10 @@ export class RegistryStack extends cdk.Stack {
         ],
         resources: [
           `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}`,
-          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*`,
+          // Record-scoped keys only (agents/<recordId>/<basename>). A key
+          // directly under agents/ belongs to no record and is not readable
+          // or writable here (CIT-759).
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*/*`,
         ],
       }),
     );
@@ -891,6 +904,84 @@ export class RegistryStack extends cdk.Stack {
       "updateAgentCode",
       agentCodeLambdaDataSource,
     );
+
+    // ============================================================
+    // Platform check function (CIT-815, decision D15 option A)
+    // ============================================================
+    //
+    // Under the strict live-membership mode a host with no Cognito user
+    // cannot reach the agent list or the Code tab's query, so the deploy
+    // verification lost those two checks. This function answers them
+    // server-side with its own identity and returns counts and states only
+    // (platform-check.ts). It is read-only: Scan on the agents table and
+    // GetObject on record-scoped code objects, nothing that writes.
+    //
+    // Invocable only with IAM: no AppSync data source, no function URL, no
+    // resource policy, no trigger. The operator's own identity policy needs
+    // lambda:InvokeFunction on this function (docs/RUNBOOKS.md, Platform
+    // check). The name is generated, as for the other functions of this
+    // stack; the output below carries it.
+    const platformCheckFunction = new lambda.Function(
+      this,
+      "PlatformCheckFunction",
+      {
+        runtime: NODE_RUNTIME,
+        architecture: LAMBDA_ARCHITECTURE,
+        handler: "platform-check.handler",
+        code: lambda.Code.fromAsset("dist/lambda"),
+        description:
+          "Read-only platform check for the deploy verification (CIT-815); invoke with IAM",
+        environment: {
+          AGENT_BUCKET_NAME: `citadel-code-${props.environment}-${this.account}-${this.region}`,
+          AGENT_CONFIG_TABLE: props.agentConfigTable.tableName,
+          ENVIRONMENT: props.environment,
+          // Ceiling on code objects read per invocation (platform-check.ts).
+          PLATFORM_CHECK_MAX_OBJECTS: "2000",
+        },
+        timeout: cdk.Duration.minutes(5),
+        memorySize: 512,
+        logGroup: new logs.LogGroup(this, "PlatformCheckFunctionLogs", {
+          retention: logs.RetentionDays.ONE_WEEK,
+          removalPolicy: cdk.RemovalPolicy.DESTROY,
+        }),
+      },
+    );
+    // Scan only, on the table itself (not its indexes). The grantReadData
+    // helper would add Query, GetItem and BatchGetItem as well.
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["dynamodb:Scan"],
+        resources: [props.agentConfigTable.tableArn],
+      }),
+    );
+    // Record-scoped keys only (agents/<recordId>/<basename>), as the agent
+    // code resolver's read grant (CIT-759). ListBucket on the bucket is what
+    // turns a missing key into a 404 instead of a 403; the handler never
+    // lists.
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:GetObject"],
+        resources: [
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}/agents/*/*`,
+        ],
+      }),
+    );
+    platformCheckFunction.addToRolePolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ["s3:ListBucket"],
+        resources: [
+          `arn:aws:s3:::citadel-code-${props.environment}-${this.account}-${this.region}`,
+        ],
+      }),
+    );
+    new cdk.CfnOutput(this, "PlatformCheckFunctionName", {
+      value: platformCheckFunction.functionName,
+      description:
+        'Read-only platform check function (CIT-815). Invoke with IAM: aws lambda invoke --function-name <this value> --payload \'{"check":"all"}\' --cli-binary-format raw-in-base64-out out.json',
+    });
 
     // ============================================================
     // Fabricator Request + Queue Resolvers
@@ -1144,6 +1235,9 @@ export class RegistryStack extends cdk.Stack {
           // Cognito; USER_ORG_MEMBERSHIP_TABLE replaces the AdminGetUser
           // grant below.
           USER_ORG_MEMBERSHIP_TABLE: props.userOrgMembershipTable.tableName,
+          // Platform-admin content-read confinement (CIT-657 PR 7): see the
+          // chatter authorizer in projects-stack.ts.
+          ...roleGateModeEnvironment(props.environment),
         },
         timeout: cdk.Duration.seconds(10),
         logGroup: new logs.LogGroup(
@@ -1163,6 +1257,11 @@ export class RegistryStack extends cdk.Stack {
     props.userOrgMembershipTable.grantReadData(
       fabricationEventSubscriptionAuthorizerFunction,
     );
+    grantRoleGateModeRead(fabricationEventSubscriptionAuthorizerFunction, {
+      environment: props.environment,
+      region: this.region,
+      account: this.account,
+    });
 
     const fabricationEventSubscriptionAuthorizerDataSource =
       makeLambdaDataSource(

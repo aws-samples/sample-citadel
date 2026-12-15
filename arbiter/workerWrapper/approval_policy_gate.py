@@ -157,6 +157,11 @@ class ApprovalPolicyGate:
         # scope key (``cache: execution``) stays reusable by design.
         self._consumed_call_keys: set = set()
         self._consume_lock = threading.Lock()
+        # Read once, here, before the agent module is imported: agent or tool
+        # code in this process can write ``os.environ`` afterwards (CIT-755).
+        self._bypass = (
+            os.environ.get('ARBITER_GOVERNANCE_BYPASS', 'false').lower() == 'true'
+        )
 
     # -- helpers ----------------------------------------------------------
 
@@ -217,8 +222,7 @@ class ApprovalPolicyGate:
             return self._refuse_unavailable('approval_policy_state_unavailable')
 
         mode = _normalise_mode(source.mode)
-        bypass = os.environ.get('ARBITER_GOVERNANCE_BYPASS', 'false').lower() == 'true'
-        enforcing = mode not in _NON_ENFORCING_MODES and not bypass
+        enforcing = mode not in _NON_ENFORCING_MODES and not self._bypass
 
         if source.error or source.rows is None:
             if enforcing:

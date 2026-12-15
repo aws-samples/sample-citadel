@@ -135,7 +135,7 @@ describe("every CloudWatch alarm links to an existing runbook section", () => {
   });
 
   test("ArbiterStack: every alarm links to a documented runbook anchor", () => {
-    arbiterTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 15);
+    arbiterTemplate.resourceCountIs("AWS::CloudWatch::Alarm", 17);
     expect(findRunbookProblems(arbiterTemplate.toJSON().Resources)).toEqual([]);
   });
 });
@@ -165,9 +165,9 @@ describe("source guard: governance and telemetry alarms are routed through descr
           .match(/alarmDescription:\s*describeAlarm\(/g) ?? []
       ).length;
     expect(count("governance-stack.ts")).toBe(2);
-    // 14 alarms, plus the one site shared by the four SLO composite alarms
+    // 18 alarms, plus the one site shared by the four SLO composite alarms
     // (a loop over lib/slo-subsystems.ts).
-    expect(count("telemetry-stack.ts")).toBe(15);
+    expect(count("telemetry-stack.ts")).toBe(19);
   });
 });
 

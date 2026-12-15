@@ -71,6 +71,9 @@ import { toast } from 'sonner';
 import serverService from '../services/server';
 import { replayService } from '../services/replayService';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { useOtherOrgReadOnly } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice, ReadOnlyNote } from '../components/ReadOnlyNote';
+import { readOnlyControlProps } from '../utils/otherOrgReadOnly';
 import { cn } from '../components/ui/utils';
 import { BoundAgentCard } from '../components/BoundAgentCard';
 import { hasPlaceholderNodes, shortId, sortByNameThenDate, parseDefinitionNodes } from '../utils/workflowListHelpers';
@@ -507,6 +510,10 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
 
   // Bind workflow dialog
   const { canApproveExecutions, loading: orgLoading, selectedOrganization, isAdmin, currentUser } = useOrganization();
+  // A platform admin may not change another organisation's app (CIT-657).
+  const { reasonFor } = useOtherOrgReadOnly();
+  const readOnlyReason = reasonFor(app?.orgId);
+  const lock = readOnlyControlProps(readOnlyReason, 'app-read-only');
   const [bindWorkflowDialogOpen, setBindWorkflowDialogOpen] = useState(false);
   const [unboundWorkflows, setUnboundWorkflows] = useState<Array<{ workflowId: string; name: string; status: string; version: number; createdAt: string; shortId: string; hasPlaceholders: boolean; appId?: string | null }>>([]);
   const [loadingUnboundWorkflows, setLoadingUnboundWorkflows] = useState(false);
@@ -1351,6 +1358,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             variant="outline"
             size="sm"
             className="gap-1 text-xs"
+            {...lock}
             onClick={() => {
               loadAvailableAgents();
               setAddAgentDialogOpen(true);
@@ -1368,6 +1376,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               variant="outline"
               size="sm"
               className="gap-1 text-xs"
+              {...lock}
               onClick={() => {
                 loadAvailableAgents();
                 setAddAgentDialogOpen(true);
@@ -1395,6 +1404,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                     });
                   }}
                   onUnbind={handleRemoveAgent}
+                  lock={lock}
                 />
               );
             })}
@@ -1415,6 +1425,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             className="gap-1 text-xs"
             disabled={appPublished}
             title={appPublished ? frozenHint : undefined}
+            {...lock}
             onClick={() => {
               loadUnboundWorkflows();
               setBindWorkflowDialogOpen(true);
@@ -1439,6 +1450,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               className="gap-1 text-xs"
               disabled={appPublished}
               title={appPublished ? frozenHint : undefined}
+              {...lock}
               onClick={() => {
                 loadUnboundWorkflows();
                 setBindWorkflowDialogOpen(true);
@@ -1506,6 +1518,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                       className="text-xs text-muted-foreground hover:text-foreground h-7 px-2"
                       aria-label={`Run ${wf.name}`}
                       disabled={!isPublished || startingRun === wf.workflowId || (isActiveRun && (runStatus === 'running' || runStatus === 'pending'))}
+                      {...lock}
                       onClick={() => setRunDialogWorkflowId(wf.workflowId)}
                     >
                       {startingRun === wf.workflowId
@@ -1533,6 +1546,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                         className="text-xs h-7 px-2"
                         aria-label={`Publish ${wf.name}`}
                         disabled={publishingWorkflowId === wf.workflowId}
+                        {...lock}
                         onClick={() => handlePublishWorkflow(wf.workflowId)}
                       >
                         {publishingWorkflowId === wf.workflowId
@@ -1551,6 +1565,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                         aria-label={`Unpublish workflow ${wf.name}`}
                         disabled={unpublishingWorkflowId === wf.workflowId || app?.status === 'PUBLISHED'}
                         title={app?.status === 'PUBLISHED' ? 'Unpublish the app first: a published app serves this workflow' : undefined}
+                        {...lock}
                         onClick={() => handleUnpublishWorkflow(wf.workflowId)}
                       >
                         {unpublishingWorkflowId === wf.workflowId
@@ -1573,6 +1588,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                       aria-label={`Unbind ${wf.name}`}
                       disabled={appPublished}
                       title={appPublished ? frozenHint : undefined}
+                      {...lock}
                       onClick={() => handleUnbindWorkflow(wf.workflowId)}
                     >
                       <Trash2 className="size-3 mr-1" /> Unbind
@@ -1599,6 +1615,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             variant="outline"
             size="sm"
             className="gap-1 text-xs"
+            {...lock}
             onClick={() => setAddPermDialogOpen(true)}
           >
             <Plus className="size-3" /> Add Permission
@@ -1614,6 +1631,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               variant="outline"
               size="sm"
               className="gap-1 text-xs"
+              {...lock}
               onClick={() => setAddPermDialogOpen(true)}
             >
               <Plus className="size-3" /> Add Permission
@@ -1647,6 +1665,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                         variant="ghost"
                         size="sm"
                         className="text-destructive hover:text-destructive h-7 px-2"
+                        {...lock}
                         onClick={() => handleRemovePermission(perm.permissionId)}
                       >
                         <Trash2 className="size-3" />
@@ -1690,7 +1709,10 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               placeholder="admin@example.com"
               defaultValue={parsedValues.adminEmail || ''}
               className="text-xs h-8 bg-transparent border-border text-foreground"
+              readOnly={!!readOnlyReason}
+              aria-describedby={lock['aria-describedby']}
               onKeyDown={async (e) => {
+                if (readOnlyReason) return;
                 if (e.key === 'Enter' && app) {
                   const email = (e.target as HTMLInputElement).value.trim();
                   if (!email) return;
@@ -1702,6 +1724,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
             <Button
               size="sm"
               className="text-xs h-8 bg-primary hover:bg-primary text-foreground"
+              {...lock}
               onClick={async () => {
                 const input = document.getElementById('admin-email-input') as HTMLInputElement;
                 const email = input?.value?.trim();
@@ -1736,6 +1759,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 variant="ghost"
                 size="sm"
                 className="text-xs text-muted-foreground hover:text-foreground h-7 px-2"
+                {...lock}
                 onClick={() => {
                   const raw = app?.configValues;
                   try {
@@ -2054,6 +2078,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               variant="outline"
               size="sm"
               className="gap-1 text-xs"
+              {...lock}
               onClick={() => setCreateKeyDialogOpen(true)}
             >
               <Plus className="size-3" /> Create API Key
@@ -2099,6 +2124,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                               variant="ghost"
                               size="sm"
                               className="text-destructive hover:text-destructive h-7 px-2 text-xs"
+                              {...lock}
                               onClick={() => handleRevokeApiKey(key.keyId)}
                             >
                               Revoke
@@ -2405,6 +2431,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 onClick={() => !transition.disabled && openTransitionDialog(transition)}
                 disabled={transition.disabled}
                 title={transition.disabled ? transition.disabledReason : undefined}
+                {...lock}
                 data-testid={transition.testId}
               >
                 <transition.icon className="size-4" />
@@ -2415,6 +2442,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               <Button
                 size="sm"
                 className="gap-1 text-xs flex-shrink-0 ml-2 bg-chart-5 hover:bg-chart-5 text-foreground"
+                {...lock}
                 onClick={() => {
                   setPublishError(null);
                   setPublishResult(null);
@@ -2438,6 +2466,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 <Button
                   size="sm"
                   className="gap-1 text-xs flex-shrink-0 ml-2 bg-destructive hover:bg-destructive text-foreground"
+                  {...lock}
                   onClick={() => {
                     setUnpublishWarnings([]);
                     setUnpublishDialogOpen(true);
@@ -2453,6 +2482,7 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
                 variant="outline"
                 size="sm"
                 className="gap-1 text-xs flex-shrink-0 ml-6 text-destructive border-destructive/50 hover:bg-destructive/10"
+                {...lock}
                 onClick={() =>
                   setDeleteTarget({
                     appId: app.appId,
@@ -2469,6 +2499,9 @@ export function AppDetailView({ appId, onBack, onNavigate, onPublishSuccess, ini
               </Button>
             )}
           </div>
+
+          {readOnlyReason && <ReadOnlyNote id="app-read-only" reason={readOnlyReason} />}
+          <NoMembershipNotice />
 
           {/* Tabs */}
           <Tabs value={activeTab} onValueChange={setActiveTab}>

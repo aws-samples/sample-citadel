@@ -2,12 +2,15 @@ import { useState, useEffect, useMemo } from 'react';
 import { Filter, BarChart3, Palette, Code, FileText, Eye, Briefcase, Download, Save, Bot, Users } from 'lucide-react';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
-import { agentConfigService, AgentConfig } from '../services/agentConfigService';
+import { agentConfigService, AgentConfig, AgentConfigList } from '../services/agentConfigService';
+import { SkippedAgentsNotice } from '../components/SkippedAgentsNotice';
 import { AgentDetails } from '../components/AgentDetails';
 import { CreateAgentWizard } from '../components/CreateAgentWizard';
 import { AgentCard } from '../components/AgentCard';
 import { TaskRunner } from '../components/TaskRunner';
 import { useOrganization } from '../contexts/OrganizationContext';
+import { useOtherOrgReadOnly, useRowOrgIds } from '../hooks/useOtherOrgReadOnly';
+import { NoMembershipNotice } from '../components/ReadOnlyNote';
 import { FabricationButton } from '../components/FabricationButton';
 import { summarizeFabricationQueue } from '../components/fabricationGrouping';
 import { FabricationTray } from '../components/FabricationTray';
@@ -40,9 +43,14 @@ export function AgentCatalog() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [agents, setAgents] = useState<AgentConfig[]>([]);
+  // Null list elements the agent service skipped (CIT-802).
+  const [skippedCount, setSkippedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isFabricationTrayOpen, setIsFabricationTrayOpen] = useState(false);
+  // A platform admin may not change another organisation's agent (CIT-657).
+  const { reasonFor } = useOtherOrgReadOnly();
+  const agentOrgIds = useRowOrgIds(agentConfigService.listAgentOrgIds, agents);
   
   // Integrate fabricator queue hook with callback to refresh agents on completion
   const { queueItems, reload: reloadQueue, addPendingItem } = useFabricatorQueue({
@@ -66,6 +74,7 @@ export function AgentCatalog() {
       console.debug('First agent config:', data[0]?.config);
       console.debug('First agent config type:', typeof data[0]?.config);
       setAgents(data);
+      setSkippedCount((data as AgentConfigList).skippedCount ?? 0);
     } catch (err: any) {
       console.error('Failed to load agents:', err);
       setError(err.message || 'Failed to load agents');
@@ -329,6 +338,7 @@ export function AgentCatalog() {
         
         {activeTab === 'agents' && (
           <div className="flex flex-col gap-6">
+            <NoMembershipNotice />
             <div className="flex items-center justify-between px-2">
           <div>
             <h1 className="text-2xl font-semibold text-foreground">AI Agents</h1>
@@ -422,6 +432,8 @@ export function AgentCatalog() {
           </div>
         )}
 
+        <SkippedAgentsNotice count={skippedCount} />
+
         {/* Loading State */}
         {loading ? (
           <div className="flex items-center justify-center py-12">
@@ -463,6 +475,7 @@ export function AgentCatalog() {
                 onDelete={handleDelete}
                 onConfigure={handleConfigureAgent}
                 userRole={currentUser?.role}
+                readOnlyReason={reasonFor(agentOrgIds[agent.agentId])}
               />
             ))}
           </div>

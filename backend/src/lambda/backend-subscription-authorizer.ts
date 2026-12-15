@@ -1,7 +1,8 @@
 import { AppSyncResolverEvent } from "aws-lambda";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
-import { assertRowOrg, isAdminFromEvent } from "../utils/auth-event";
+import { isAdminFromEvent } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
 import { checkLiveAuthority } from "../utils/live-authz-read";
 
@@ -105,7 +106,7 @@ async function authorizeWorkflowProgress(
 
     // Executions carry orgId — use assertRowOrg for org-level check
     try {
-      await assertRowOrg(execution as { orgId?: unknown }, event);
+      await assertRowOrg(execution as { orgId?: unknown }, event, "read");
     } catch {
       console.warn("onWorkflowProgress subscription refused", {
         executionId,
@@ -169,7 +170,7 @@ async function authorizeAppStatusChange(
     }
 
     try {
-      await assertRowOrg(app as { orgId?: unknown }, event);
+      await assertRowOrg(app as { orgId?: unknown }, event, "read");
     } catch {
       console.warn("onAppStatusChange subscription refused", { appId });
       throw new BackendSubscriptionError();

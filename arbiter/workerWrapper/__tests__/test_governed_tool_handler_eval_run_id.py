@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from unittest.mock import patch
 
 from hypothesis import given, settings, strategies as st
@@ -107,7 +108,15 @@ def test_property_forbidden_tool_never_executes(tool_name, forbidden_tools, eval
     with patch('governed_tool_handler.write_finding') as mock_write:
         result = handler.preprocess({'name': tool_name, 'toolUseId': 'tu', **tool_args})
 
-    if tool_name in forbidden_tools:
+    canon = tool_name.strip().lower().replace('-', '_')
+    # CIT-763: the handler compares canonical names, and refuses a name that
+    # cannot be a tool name (empty, or with a white-space/control character in it).
+    refused = canon == '' or any(
+        ch.isspace() or unicodedata.category(ch)[0] in ('C', 'Z') for ch in canon
+    )
+    if refused or canon in {
+        t.strip().lower().replace('-', '_') for t in forbidden_tools
+    }:
         # DENY short-circuit: a non-None ToolResult-shaped dict is returned,
         # which is precisely what makes Strands skip the real tool handler.
         assert isinstance(result, dict)

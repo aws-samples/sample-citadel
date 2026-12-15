@@ -207,6 +207,7 @@ describe("intake-consent-resolver role gate", () => {
         "proj-linked",
         "user-1",
         expect.anything(),
+        "write",
       );
       expect(putCalls()).toHaveLength(1);
     });

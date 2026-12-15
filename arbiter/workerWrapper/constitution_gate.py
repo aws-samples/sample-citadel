@@ -1328,6 +1328,10 @@ class ConstitutionGate:
         self._load_table_fn = load_table_fn
         self._fallback_mode = fallback_mode or ''
         self._table: ConstitutionVerdictTable | None = None
+        # Read once, here, before the agent module is imported: agent or tool
+        # code in this process can write ``os.environ`` afterwards (CIT-755;
+        # same reasoning as the deny selectors in governance_tool_hook.py).
+        self._bypass = _governance_bypass()
 
     # -- evidence ---------------------------------------------------------
 
@@ -1389,7 +1393,7 @@ class ConstitutionGate:
         finding_id = str(uuid.uuid4())
         if table is None:
             decision = ArbitrationDecision.DENY
-            refuse = _refuses(decision, self._fallback_mode, _governance_bypass())
+            refuse = _refuses(decision, self._fallback_mode, self._bypass)
             reason = REASON_TABLE_UNAVAILABLE
         else:
             entry = table.entry_for(tool_name)
@@ -1520,7 +1524,7 @@ class ConstitutionGate:
             )
 
         permitted = finding.decision == ArbitrationDecision.PERMIT
-        bypass = _governance_bypass()
+        bypass = self._bypass
         if permitted:
             return ConstitutionVerdict(
                 refuse=False, decision=finding.decision, reason=finding.reason,

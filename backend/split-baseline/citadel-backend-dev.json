@@ -4902,6 +4902,9 @@
         ],
         "conditionKeys": [
           "StringEquals:iam:AWSServiceName"
+        ],
+        "conditions": [
+          "StringEquals:iam:AWSServiceName=[\"bedrock-agentcore.amazonaws.com\"]"
         ]
       }
     ],

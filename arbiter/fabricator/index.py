@@ -19,7 +19,11 @@ from tools_config import (
     validate_code_tool_binding,
     assert_spec_approved,
 )
-from design_assessment_gate import check_design_assessment, DesignAssessmentMissingError
+from design_assessment_gate import (
+    check_design_assessment,
+    DesignAssessmentMissingError,
+    ProjectIdRequiredError,
+)
 from manifest_proposal import (
     propose_agent_manifest,
     sanitize_text,
@@ -58,18 +62,17 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from common.agent_config_contract import agent_config_problem
-from common.region import cross_region_prefix, deployment_region
+from common.region import bootstrap_model_id, deployment_region
 from common.workflow_tracking import RESERVED_WORKFLOW_TRACKING_KEYS
 from model_config_loader import load_model_id
 
 _REGION = deployment_region()
-_MODEL_PREFIX = cross_region_prefix(_REGION)
 # Configurable model selection: resolve the fabricator's model from the
 # platform model-config + catalog tables via the shared pure resolver,
 # falling back to the previous default on any miss.
 FABRICATOR_MODEL_ID = load_model_id(
     region=_REGION,
-    fallback_model_id=f"{_MODEL_PREFIX}.anthropic.claude-sonnet-4-6",
+    fallback_model_id=bootstrap_model_id(_REGION, 'anthropic.claude-sonnet-4-6'),
 )
 
 # CIT-125 slice B: shared idempotency table (backend-stack.ts:178-ish,
@@ -3090,12 +3093,25 @@ def process_event(event, context, request_type=None):
                 )
     grandfathered = bool(request.get('grandfathered', False))
     try:
-        check_design_assessment(project_id, grandfathered=grandfathered)
+        check_design_assessment(
+            project_id,
+            grandfathered=grandfathered,
+            org_id=org_id,
+            workflow_id=orchestration_id,
+            agent_name=agent_use_id,
+        )
     except DesignAssessmentMissingError as exc:
         # Surface as an explicit error back to the caller. SQS events with
         # no ack will naturally retry -- caller must either supply a valid
         # projectId + completed assessment or set grandfathered=True.
         print(f"fabrication refused: {exc}")
+        if isinstance(exc, ProjectIdRequiredError):
+            # A request with no Project id can never pass on a retry. Say so
+            # on the job row instead of leaving it PENDING.
+            _write_fabrication_status(
+                orchestration_id, agent_use_id, "FAILED",
+                error_message=str(exc), agent_name=agent_use_id, org_id=org_id,
+            )
         raise
 
     # Deadline-aware execution (kill→poison→kill fix, live 2026-07-23): wrap

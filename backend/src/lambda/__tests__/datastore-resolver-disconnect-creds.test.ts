@@ -78,6 +78,9 @@ jest.mock("../../utils/policy-manager", () => ({
 jest.mock("../../utils/auth-event", () => ({
   extractOrgFromEvent: jest.fn().mockResolvedValue("org-1"),
   isAdminFromEvent: jest.fn().mockReturnValue(false),
+}));
+// assertRowOrg lives in utils/row-org-access.ts since CIT-657 PR 4.
+jest.mock("../../utils/row-org-access", () => ({
   assertRowOrg: jest.fn().mockResolvedValue(undefined),
 }));
 

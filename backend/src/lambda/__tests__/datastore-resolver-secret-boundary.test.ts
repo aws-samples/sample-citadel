@@ -126,6 +126,30 @@ describe("deepRedactSecrets — property test", () => {
     );
   });
 
+  // deepRedactSecrets parses any string value that holds a JSON object or
+  // array and re-serialises it compactly, so that secrets inside it can be
+  // redacted. Such a value is rewritten by design ("[ ]" becomes "[]"), so the
+  // "preserved verbatim" property below only applies to the other strings.
+  const isJsonContainer = (s: string): boolean => {
+    try {
+      const parsed: unknown = JSON.parse(s);
+      return typeof parsed === "object" && parsed !== null;
+    } catch {
+      return false;
+    }
+  };
+
+  test('a JSON-object or JSON-array string value is re-serialised compactly, with its content kept (CI run 48223073905: seed 811465200, counterexample {" ":"[ ]"})', () => {
+    const redacted = deepRedactSecrets({
+      " ": "[ ]",
+      list: "[ 1, 2 ]",
+      obj: '{ "a" : 1 }',
+    }) as Record<string, unknown>;
+    expect(redacted[" "]).toBe("[]");
+    expect(redacted.list).toBe("[1,2]");
+    expect(redacted.obj).toBe('{"a":1}');
+  });
+
   test("non-secret keys are preserved", () => {
     fc.assert(
       fc.property(
@@ -133,7 +157,9 @@ describe("deepRedactSecrets — property test", () => {
           fc
             .string({ minLength: 1, maxLength: 20 })
             .filter((k) => !SECRET_FIELD_KEYS.has(k) && k !== "credentials"),
-          fc.string({ minLength: 0, maxLength: 50 }),
+          fc
+            .string({ minLength: 0, maxLength: 50 })
+            .filter((v) => !isJsonContainer(v)),
           { minKeys: 1, maxKeys: 5 },
         ),
         (obj) => {

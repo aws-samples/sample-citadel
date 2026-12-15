@@ -1,9 +1,10 @@
 """Per-organisation enforcement mode at the step runner's dispatch gates.
 
-CIT-217 slice 2. The release gate and the record-approval gate read the mode
-through ``load_governance_state``; both now pass the execution's organisation
-so the mode is the stricter of the deployment mode and the org override, and
-an unresolved org uses the deployment mode.
+CIT-217 slice 2. The record-approval gate reads the mode through
+``load_governance_state`` and passes the execution's organisation, so the mode
+is the stricter of the deployment mode and the org override, and an unresolved
+org uses the deployment mode. The release gate has its own mode (CIT-734) and
+asks ``resolve_release_gate_mode`` for the same organisation.
 """
 import os
 import sys
@@ -98,43 +99,69 @@ class TestApprovalGate:
 
 
 class TestReleaseGate:
-    def test_org_tightened_to_strict_refuses_when_the_release_org_is_unconfigured(self):
+    """The release gate's mode comes from ``resolve_release_gate_mode`` (CIT-734),
+    which applies the organisation override itself. The shared state is still
+    loaded for the cutoff. The mode reader's own rules are pinned in
+    ``arbiter/governance/__tests__/test_release_gate_mode.py``."""
+
+    def test_strict_refuses_when_the_execution_has_no_org_to_read_pointers_for(self):
         import executor
-        loader = _org_aware_loader()
+        loader = _org_aware_loader(deployment='shadow')
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
 
         with patch.object(executor, 'load_governance_state', loader), \
+             patch.object(executor, 'resolve_release_gate_mode',
+                          return_value='strict') as gate_mode, \
              patch.object(executor, 'resolve_release') as resolve, \
              patch.object(executor, '_emit_release_dispatch_metric') as metric:
-            refused, reason = executor._check_release_gate(
-                'agent-A', 'wf-1', 'exec-1', org_id='acme',
-            )
+            refused, reason = executor._check_release_gate('agent-A', 'wf-1', 'exec-1')
 
         assert (refused, reason) == (True, 'release_org_unconfigured')
         assert metric.call_args.kwargs['mode'] == 'strict'
+        gate_mode.assert_called_once_with(None)
         resolve.assert_not_called()
-        loader.assert_called_once_with(org_id='acme')
 
-    def test_unresolved_org_uses_the_deployment_mode(self):
+    def test_unresolved_org_uses_the_release_gate_mode_without_an_override(self):
         import executor
-        loader = _org_aware_loader()
+        loader = _org_aware_loader(deployment='strict')
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
 
         with patch.object(executor, 'load_governance_state', loader), \
+             patch.object(executor, 'resolve_release_gate_mode',
+                          return_value='shadow') as gate_mode, \
              patch.object(executor, 'resolve_release'), \
              patch.object(executor, '_emit_release_dispatch_metric') as metric:
             refused, _reason = executor._check_release_gate('agent-A', 'wf-1', 'exec-1')
 
         assert refused is False
         assert metric.call_args.kwargs['mode'] == 'shadow'
+        gate_mode.assert_called_once_with(None)
         loader.assert_called_once_with()
 
-    def test_the_pointer_lookup_still_uses_the_default_release_org(self):
+    def test_the_release_gate_mode_is_read_for_the_execution_org(self):
+        import executor
+        os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
+
+        with patch.object(executor, 'load_governance_state', _org_aware_loader()), \
+             patch.object(executor, 'resolve_release_gate_mode',
+                          return_value='strict') as gate_mode, \
+             patch.object(executor, 'resolve_release') as resolve, \
+             patch.object(executor, '_emit_release_dispatch_metric'):
+            resolve.return_value = MagicMock(status=MagicMock(name='RESOLVED'))
+            try:
+                executor._check_release_gate('agent-A', 'wf-1', 'exec-1', org_id='acme')
+            except Exception:  # noqa: BLE001 - only the mode lookup matters here
+                pass
+
+        gate_mode.assert_called_once_with('acme')
+
+    def test_the_pointer_lookup_uses_the_execution_org_not_the_default_release_org(self):
         import executor
         os.environ['RELEASE_DISPATCH_ENVIRONMENT'] = 'PROD'
         os.environ['RELEASE_DEFAULT_ORG_ID'] = 'Default'
 
         with patch.object(executor, 'load_governance_state', _org_aware_loader()), \
+             patch.object(executor, 'resolve_release_gate_mode', return_value='shadow'), \
              patch.object(executor, 'resolve_release') as resolve, \
              patch.object(executor, '_emit_release_dispatch_metric'):
             resolve.return_value = MagicMock(status=MagicMock(name='RESOLVED'))
@@ -143,7 +170,7 @@ class TestReleaseGate:
             except Exception:  # noqa: BLE001 - only the lookup arguments matter here
                 pass
 
-        assert resolve.call_args.kwargs['org_id'] == 'Default'
+        assert resolve.call_args.kwargs['org_id'] == 'acme'
 
 
 class TestInvokeNodeThreadsTheOrg:

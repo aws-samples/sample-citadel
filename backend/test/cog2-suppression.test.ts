@@ -114,7 +114,7 @@ function applyBackendStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-COG8",
         reason:
-          "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
+          "Owner decision 2026-12-08: both pools stay on the Essentials feature plan (FeaturePlan.ESSENTIALS) because threat protection needs FeaturePlan.PLUS (per-MAU cost). The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions, Cognito Plus (not enabled)). Review before self sign-up opens. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
       },
     ],
   );
@@ -145,7 +145,7 @@ function applyServicesStackSpecificSuppressions(stack: cdk.Stack): void {
       {
         id: "AwsSolutions-COG8",
         reason:
-          "Threat protection needs FeaturePlan.PLUS (per-MAU cost); the pools stay on ESSENTIALS. The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions). Revisit before enabling external sign-up. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
+          "Owner decision 2026-12-08: both pools stay on the Essentials feature plan (FeaturePlan.ESSENTIALS) because threat protection needs FeaturePlan.PLUS (per-MAU cost). The WAF on the CloudFront distribution does not cover Cognito endpoints, so this is an accepted gap recorded in docs/DEPLOYMENT.md (Edge hardening decisions, Cognito Plus (not enabled)). Review before self sign-up opens. Tracked: AAF-NAG-COG8-plus. reviewBy: 2027-03-31.",
       },
     ],
   );

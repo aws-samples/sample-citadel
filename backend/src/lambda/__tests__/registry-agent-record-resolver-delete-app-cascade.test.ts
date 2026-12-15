@@ -159,7 +159,7 @@ const adminEvent = () =>
   makeEvent(
     "deleteApp",
     { appId: APP_ID },
-    { userId: "admin-1", orgId: "other-org", groups: ["admin"] },
+    { userId: "admin-1", orgId: APP_ORG, groups: ["admin"] },
   );
 
 function seedApp(

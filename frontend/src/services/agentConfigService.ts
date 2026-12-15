@@ -72,6 +72,19 @@ const listAgentConfigsQuery = `
   }
 `;
 
+// The organisation of each agent, apart from the list. `orgId` is non-null in
+// the schema, but the resolver leaves it out on an unstamped (legacy) record,
+// and selecting it in the list query would null that row for the admin. Here
+// such a row comes back null and is skipped, so it is only left unnamed.
+const listAgentOrgIdsQuery = `
+  query ListAgentOrgIds {
+    listAgentConfigs {
+      agentId
+      orgId
+    }
+  }
+`;
+
 const getAgentConfigQuery = `
   query GetAgentConfig($agentId: String!) {
     getAgentConfig(agentId: $agentId) {
@@ -206,24 +219,76 @@ function parseAgentConfig(raw: unknown): Record<string, unknown> {
   }
 }
 
+/**
+ * A list of agents that also says how many null elements the read skipped.
+ * `skippedCount` is not enumerable, so the list compares and serialises like
+ * a plain array; it is absent when nothing was skipped.
+ */
+export type AgentConfigList = AgentConfig[] & { readonly skippedCount?: number };
+
+/**
+ * AppSync answers `null` for a list element it cannot serialise (one bad row
+ * out of many). Drop such elements instead of letting one of them throw, log
+ * how many there were, and carry the count on the returned list so a page can
+ * tell the user.
+ */
+function skipNullAgentRows(
+  rows: readonly (AgentConfig | null | undefined)[] | null | undefined,
+  source: string
+): { agents: AgentConfig[]; skipped: number } {
+  const all = rows || [];
+  const agents = all.filter((row): row is AgentConfig => row != null);
+  const skipped = all.length - agents.length;
+  if (skipped > 0) {
+    console.warn(
+      `agentConfigService.${source}: skipped ${skipped} null agent row(s) of ${all.length} in the response`,
+      { skipped, total: all.length }
+    );
+  }
+  return { agents, skipped };
+}
+
+function withSkippedCount(agents: AgentConfig[], skipped: number): AgentConfigList {
+  if (skipped > 0) {
+    Object.defineProperty(agents, 'skippedCount', { value: skipped, enumerable: false });
+  }
+  return agents;
+}
+
 export const agentConfigService = {
-  async listAgentConfigs(): Promise<AgentConfig[]> {
+  async listAgentConfigs(): Promise<AgentConfigList> {
     return cached('agentConfigs:list', async () => {
       try {
-        const response = await serverService.query<{ listAgentConfigs: AgentConfig[] }>(
-          listAgentConfigsQuery
+        const response = await serverService.query<{
+          listAgentConfigs: (AgentConfig | null)[] | null;
+        }>(listAgentConfigsQuery);
+
+        const { agents, skipped } = skipNullAgentRows(response.listAgentConfigs, 'listAgentConfigs');
+        return withSkippedCount(
+          agents.map((agent: any) => ({
+            ...agent,
+            config: parseAgentConfig(agent.config),
+            tags: typeof agent.tags === 'string' ? JSON.parse(agent.tags) : agent.tags,
+          })),
+          skipped
         );
-        
-        return (response.listAgentConfigs || []).map((agent: any) => ({
-          ...agent,
-          config: parseAgentConfig(agent.config),
-          tags: typeof agent.tags === 'string' ? JSON.parse(agent.tags) : agent.tags,
-        }));
       } catch (error) {
         console.error('Error listing agent configs:', error);
         throw error;
       }
     });
+  },
+
+  /** agentId -> organisation, for the agents that have one. */
+  async listAgentOrgIds(): Promise<Record<string, string>> {
+    const response = await serverService.query<{
+      listAgentConfigs: ({ agentId: string; orgId: string } | null)[] | null;
+    }>(listAgentOrgIdsQuery);
+    const orgIds: Record<string, string> = {};
+    for (const row of response.listAgentConfigs ?? []) {
+      if (row?.agentId && row.orgId) orgIds[row.agentId] = row.orgId;
+    }
+    return orgIds;
   },
 
   async getAgentConfig(agentId: string): Promise<AgentConfig | null> {
@@ -247,25 +312,28 @@ export const agentConfigService = {
     }
   },
 
-  async searchAgentConfigs(query: string): Promise<AgentConfig[]> {
+  async searchAgentConfigs(query: string): Promise<AgentConfigList> {
     try {
-      const response = await serverService.query<{ searchAgentConfigs: AgentConfig[] }>(
-        searchAgentConfigsQuery,
-        { query }
-      );
+      const response = await serverService.query<{
+        searchAgentConfigs: (AgentConfig | null)[] | null;
+      }>(searchAgentConfigsQuery, { query });
 
-      return (response.searchAgentConfigs || []).map((agent: any) => ({
-        ...agent,
-        config: parseAgentConfig(agent.config),
-        tags: typeof agent.tags === 'string' ? JSON.parse(agent.tags) : agent.tags,
-      }));
+      const { agents, skipped } = skipNullAgentRows(response.searchAgentConfigs, 'searchAgentConfigs');
+      return withSkippedCount(
+        agents.map((agent: any) => ({
+          ...agent,
+          config: parseAgentConfig(agent.config),
+          tags: typeof agent.tags === 'string' ? JSON.parse(agent.tags) : agent.tags,
+        })),
+        skipped
+      );
     } catch (error) {
       console.warn('Semantic search failed, falling back to client-side filtering:', error);
       const all = await this.listAgentConfigs();
       const normalized = (query || '').trim().toLowerCase();
       if (!normalized) return all;
 
-      return all.filter((agent) => {
+      return withSkippedCount(all.filter((agent) => {
         const haystacks: string[] = [agent.agentId];
         if (agent.config && typeof agent.config === 'object') {
           const cfg = agent.config as Record<string, any>;
@@ -276,7 +344,7 @@ export const agentConfigService = {
           haystacks.push(...agent.categories);
         }
         return haystacks.some((h) => typeof h === 'string' && h.toLowerCase().includes(normalized));
-      });
+      }), all.skippedCount ?? 0);
     }
   },
 

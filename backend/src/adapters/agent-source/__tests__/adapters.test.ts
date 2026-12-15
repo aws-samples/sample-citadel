@@ -2,8 +2,8 @@
  * Unit tests for the minimal per-protocol AgentSourceAdapters and the default
  * registry factory (invocation-dispatcher story).
  *
- * Each adapter implements ONLY invoke() for now; discover/describe/healthCheck/
- * vendCredentials throw the shared NotImplementedError. SDK clients are
+ * Each adapter implements ONLY invoke() for now; discover/describe/healthCheck
+ * throw the shared NotImplementedError. SDK clients are
  * injected as fakes so these tests never reach AWS and do not depend on the
  * bedrock-agent-runtime package (which is not installed).
  */
@@ -14,7 +14,7 @@ import { HttpEndpointAdapter } from "../http-endpoint-adapter";
 import { BedrockAgentAdapter } from "../bedrock-agent-adapter";
 import { McpAdapter } from "../mcp-adapter";
 import { buildDefaultAgentSourceRegistry } from "../registry-factory";
-import { UnknownProtocolError, type AgentSourceAdapter } from "../base";
+import { UnknownProtocolError } from "../base";
 import type {
   AgentCapabilityDescriptor,
   AgentInvocationBlock,
@@ -67,32 +67,6 @@ describe("NotImplementedError", () => {
     expect(err.name).toBe("NotImplementedError");
     expect(err.message).toBe("implemented in a later story");
   });
-});
-
-describe("adapter vendCredentials delegates to the shared vend helper", () => {
-  // vendCredentials is now implemented on every adapter (Phase 2, agent-import):
-  // each delegates to the shared vendImportCredentials helper. With no roleArn on
-  // the invocation the helper assumes nothing and returns minimal creds, so these
-  // prove the delegation path is wired and no longer throws NotImplementedError.
-  const adapters: AgentSourceAdapter[] = [
-    new AgentCoreRuntimeAdapter({ send: jest.fn() }),
-    new LambdaInvokeAdapter({ send: jest.fn() }),
-    new HttpEndpointAdapter(),
-    new BedrockAgentAdapter(),
-    new McpAdapter(),
-  ];
-
-  for (const adapter of adapters) {
-    it(`${adapter.protocol}: returns minimal credentials (no roleArn ⇒ no assume)`, async () => {
-      const invocation: AgentInvocationBlock = {
-        protocol: adapter.protocol,
-        target: "target",
-        auth: { mode: "NONE" },
-        mode: "sync",
-      };
-      await expect(adapter.vendCredentials(invocation)).resolves.toEqual({});
-    });
-  }
 });
 
 describe("AgentCoreRuntimeAdapter.invoke", () => {

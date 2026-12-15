@@ -14,7 +14,13 @@ scaffoldBackendAssetDirs(["src/schema", "src/lambda/cognito-secret-handler"]);
 // Ensure Dockerfiles exist for DockerImageFunction constructs
 scaffoldServiceDockerfiles();
 
-import { ServicesStack, crossRegionPrefix } from "../lib/services-stack";
+import * as fs from "fs";
+import * as path from "path";
+import {
+  ServicesStack,
+  bootstrapModelPrefix,
+  crossRegionPrefix,
+} from "../lib/services-stack";
 
 describe("ServicesStack", () => {
   let app: cdk.App;
@@ -308,8 +314,123 @@ describe("crossRegionPrefix", () => {
     expect(crossRegionPrefix("af-south-1")).toBe("af");
   });
 
-  test('unknown regions default to "us"', () => {
-    expect(crossRegionPrefix("xx-unknown-9")).toBe("us");
+  test("an unlisted region has no prefix (never \"us\")", () => {
+    expect(crossRegionPrefix("xx-unknown-9")).toBeUndefined();
+    expect(crossRegionPrefix("")).toBeUndefined();
+  });
+
+  test.each(["us-gov-west-1", "us-gov-east-1", "cn-north-1", "cn-northwest-1"])(
+    "%s (other AWS partition) is not \"us\"",
+    (region) => {
+      expect(crossRegionPrefix(region)).toBeUndefined();
+    },
+  );
+
+  // CIT-708 parity: the Python table (arbiter/common/region.py) is tested
+  // against the same fixture in arbiter/common/__tests__/test_unlisted_region.py.
+  const cases: Array<{ region: string; prefix: string | null }> = JSON.parse(
+    fs.readFileSync(
+      path.resolve(
+        __dirname,
+        "../../arbiter/common/__tests__/region-prefix-cases.json",
+      ),
+      "utf-8",
+    ),
+  ).cases;
+
+  test.each(cases.map((c) => [c.region, c.prefix] as const))(
+    "matches the shared Python/TypeScript table for %p",
+    (region, prefix) => {
+      expect(crossRegionPrefix(region) ?? null).toBe(prefix);
+    },
+  );
+
+  test("bootstrapModelPrefix is the listed prefix, else \"global\" (never \"us\")", () => {
+    expect(bootstrapModelPrefix("eu-west-1")).toBe("eu");
+    expect(bootstrapModelPrefix("us-west-2")).toBe("us");
+    expect(bootstrapModelPrefix("us-gov-west-1")).toBe("global");
+    expect(bootstrapModelPrefix("xx-unknown-9")).toBe("global");
+  });
+});
+
+describe("ServicesStack in an unlisted region (CIT-708)", () => {
+  const WARNING_ID = "citadel:unlisted-region-no-inference-prefix";
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    saved.AGENT_MODEL = process.env.AGENT_MODEL;
+    saved.EXTRACTION_MODEL = process.env.EXTRACTION_MODEL;
+    delete process.env.AGENT_MODEL;
+    delete process.env.EXTRACTION_MODEL;
+  });
+
+  afterEach(() => {
+    for (const key of ["AGENT_MODEL", "EXTRACTION_MODEL"]) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  function build(region: string) {
+    const app = new cdk.App();
+    const prereq = new cdk.Stack(app, "UnlistedPrereq", {
+      env: { account: "123456789012", region },
+    });
+    const bus = new events.EventBus(prereq, "UnlistedBus", {
+      eventBusName: "unlisted-bus",
+    });
+    const bucket = new s3.Bucket(prereq, "UnlistedDocBucket");
+    const stack = new ServicesStack(app, "citadel-services-dev", {
+      environment: "dev",
+      agentEventBus: bus,
+      documentBucket: bucket,
+      userOrgMembershipTable: dynamodb.Table.fromTableName(
+        prereq,
+        "UserOrgMembership",
+        "citadel-user-org-membership-dev",
+      ),
+      env: { account: "123456789012", region },
+    });
+    const warnings = stack.node.metadata
+      .filter((m) => m.type === "aws:cdk:warning")
+      .map((m) => String(m.data))
+      .filter((d) => d.includes(WARNING_ID));
+    return { stack, warnings };
+  }
+
+  test.each(["us-gov-west-1", "cn-north-1"])(
+    "%s warns at synth and names the region",
+    (region) => {
+      const { warnings } = build(region);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(region);
+      expect(warnings[0]).toContain("global");
+    },
+  );
+
+  test("a listed region does not warn", () => {
+    expect(build("eu-west-1").warnings).toEqual([]);
+    expect(build("us-west-2").warnings).toEqual([]);
+  });
+
+  test("the runtime model defaults are global profiles, not us.", () => {
+    const { stack } = build("us-gov-west-1");
+    const template = cdk.assertions.Template.fromStack(stack);
+    template.hasResourceProperties("AWS::BedrockAgentCore::Runtime", {
+      EnvironmentVariables: cdk.assertions.Match.objectLike({
+        AGENT_MODEL: "global.anthropic.claude-sonnet-4-6",
+        EXTRACTION_MODEL: "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+      }),
+    });
+    const runtimes = template.findResources("AWS::BedrockAgentCore::Runtime");
+    for (const runtime of Object.values(runtimes)) {
+      const env =
+        (runtime.Properties as { EnvironmentVariables?: Record<string, unknown> })
+          .EnvironmentVariables ?? {};
+      for (const value of Object.values(env)) {
+        if (typeof value === "string") expect(value.startsWith("us.")).toBe(false);
+      }
+    }
   });
 });
 

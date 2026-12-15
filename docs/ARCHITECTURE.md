@@ -73,7 +73,8 @@ User request (via EventBridge or SQS)
   → Worker Wrapper (workerWrapper/index.py)
       → Loads agent config + tool configs from DynamoDB
       → Calls Credential Vender Lambda for scoped IAM credentials
-      → Spawns isolated subprocess (agent_runner.py) with scoped creds
+      → Invokes the agent runner function (agent_runner_host.py) with scoped creds;
+        its subprocess (agent_runner.py) runs the agent code
       → Publishes completion event to EventBridge
   → Fabricator (fabricator/index.py)
       → Uses Bedrock to generate Python tool/agent code
@@ -145,8 +146,9 @@ Worker Wrapper receives task from SQS
       → PolicyManager.assumeScopedRole(agentId, accountId, 'agent')
           → STS AssumeRole with retry + exponential backoff
           → Returns temporary credentials (1-hour session)
-  → Worker Wrapper spawns subprocess with scoped creds in child env
-  → Parent process retains original Lambda IAM role (never modified)
+  → Worker Wrapper invokes the agent runner function with the scoped creds
+  → Agent runner starts the subprocess with scoped creds in child env only
+  → Worker keeps its Lambda IAM role and sends none of it to the runner
 ```
 
 ## DynamoDB Tables
@@ -195,7 +197,7 @@ PipelineStack — standalone (CI/CD CodePipeline, self-mutating, multi-env)
 
 - **Cost query HttpApi** (`citadel-cost-api-{env}`) — a Cognito-JWT-authorized HTTP API (`GET /cost/summary`, `GET /cost/series`, `GET`/`PUT /budgets`) fronting a single `cost-query-handler` Lambda. Every non-admin read is a base-table `Query` keyed on `PK=ORG#<verified JWT claim>` — never a Scan, never a dimension GSI — so org isolation lives in the DynamoDB key condition itself. The stack exposes `costApiUrl` (the HttpApi endpoint), threaded into `FrontendStack` as `aws_cost_api_url` in `aws-exports.json` (see [COST_QUERY.md](./COST_QUERY.md)).
 - **Budget alerts** — budget rows share the ledger table under `SK=BUDGET#ORG` / `BUDGET#APP#<appId>` (disjoint from the ISO-timestamped cost rows), enumerated via a sparse `BudgetIndex` GSI. A separate hourly-scheduled `cost-budget-evaluator` Lambda computes period-to-date spend and publishes `cost.budget.threshold.crossed` / `cost.budget.breached` to the shared event bus — making `TelemetryStack` an EventBridge **publisher** for the first time (it was consume-only before). See [EVENTBRIDGE_CATALOG.md](./EVENTBRIDGE_CATALOG.md#cost-budget-events).
-- **Trace query API** — three read-only routes (`GET /traces/by-execution/{executionId}`, `GET /traces/by-conversation/{conversationId}`, `GET /traces/{traceId}`) added to the **same** `costHttpApi`, behind the same Cognito JWT authorizer and CORS/access-log stage. `trace-query-handler.ts` dispatches on the `TRACE_BACKEND` env var — a supported adopter choice (`xray` | `spans`, default `xray`) set via `backend/.env` — the `xray` path queries the X-Ray `GetTraceSummaries`/`BatchGetTraces` APIs; the `spans` path queries CloudWatch Logs Insights over `aws/spans` and shapes results into the same response types, so the frontend cannot tell which backend answered. Selecting `spans` requires CloudWatch Transaction Search already enabled in the target account/region — without it the viewer returns empty results, not an error. See [TRACING_RUNBOOK.md](./TRACING_RUNBOOK.md) for the propagation contract, the account-level Transaction Search constraint, and the cutover procedure.
+- **Trace query API** — two read-only routes (`GET /traces/by-execution/{executionId}`, `GET /traces/by-conversation/{conversationId}`) added to the **same** `costHttpApi`, behind the same Cognito JWT authorizer and CORS/access-log stage. `trace-query-handler.ts` dispatches on the `TRACE_BACKEND` env var — a supported adopter choice (`xray` | `spans`, default `xray`) set via `backend/.env` — the `xray` path queries the X-Ray `GetTraceSummaries`/`BatchGetTraces` APIs; the `spans` path queries CloudWatch Logs Insights over `aws/spans` and shapes results into the same response types, so the frontend cannot tell which backend answered. Selecting `spans` requires CloudWatch Transaction Search already enabled in the target account/region — without it the viewer returns empty results, not an error. See [TRACING_RUNBOOK.md](./TRACING_RUNBOOK.md) for the propagation contract, the account-level Transaction Search constraint, and the cutover procedure.
 - **Replay package handler** — a dedicated route + a dedicated S3 bucket (`ReplayPackageBucket`) backing downloadable, sanitised execution/conversation replay packages (fail-closed sanitisation gate, ≤300s presigned-URL TTL). See [REPLAY_PACKAGE.md](./REPLAY_PACKAGE.md).
 - **Platform-health dashboard + SLO alarms** — the `citadel-platform-health-${env}` CloudWatch dashboard (six sections: health strip, API health, workflow health, cost & reconciliation, governance, DLQ/error budget) and six new CloudWatch alarms, all wired to the existing `citadel-alarms-${env}` SNS topic (no new topic — `BackendStack.alarmTopic` was promoted to `public readonly` and threaded into `TelemetryStackProps`, alongside `appSyncApiId` for the AppSync 5XX alarm's `GraphQLAPIId` dimension). See [OBSERVABILITY.md](./OBSERVABILITY.md#platform-health-dashboard--slo-alarms).
 
@@ -207,9 +209,9 @@ This keeps the TelemetryStack itself at a fixed surface (BackendStack, ServicesS
 
 All 26 datastore types and 10 integration types implement the same `ConnectorAdapter` interface from `backend/src/adapters/base.ts`. This provides a consistent lifecycle (provision → connect → test → disconnect → deprovision) and policy declaration (`requiredPolicies()`) across every connector type. The `UnifiedRegistry` singleton maps type strings to adapter instances.
 
-### Subprocess Isolation
+### Agent Runner Isolation
 
-Worker agents run user-uploaded Python code in an isolated subprocess (`subprocess.run(env=child_env)`). Scoped credentials are passed only to the child process environment — the parent Lambda's `os.environ` is never modified. This prevents credential exfiltration, cross-agent leakage, and cleanup fragility.
+Worker agents run user-uploaded Python code in a subprocess (`subprocess.Popen(env=child_env)`) of a separate function, the agent runner (`citadel-agent-runner-<env>`), not of the worker. The worker holds the broad execution role and sends the runner only the request, the scoped credentials and its configuration without credentials. The runner's execution role holds no data permissions, so agent code that reads its parent's environment or memory finds nothing to use against the platform. Scoped credentials are passed only to the child process environment. This prevents credential exfiltration, cross-agent leakage, and cleanup fragility, and it removes the need for the process hardening the Lambda sandbox refuses (CIT-812). See [AGENT_PERMISSIONS.md](AGENT_PERMISSIONS.md).
 
 ### Circuit Breaker
 
@@ -268,6 +270,20 @@ All state-mutating operations on workflows, apps, and config use version-based o
 
 The Bedrock model each arbiter role uses is resolved at runtime rather than hardcoded. At cold start the Supervisor, Fabricator, and the intake/extraction agents read a platform config row and a model catalog from DynamoDB (`citadel-model-config-{env}` and `citadel-model-catalog-{env}`) and run a pure, dependency-free resolver. The resolver walks a precedence chain (agent override → org default → slot default → global default), validates the candidate against the slot's requirements (modality, tool use, Converse), and maps it to a cross-region Bedrock inference profile for the deployment region. Every failure mode — missing config, malformed row, disabled model, or read error — falls back to a caller-supplied default, so model configuration can never break dispatch. The catalog is kept current by a daily EventBridge-scheduled sync against the live Bedrock inventory (also triggerable on demand) and curated through an admin-only Model Configuration UI. See [MODEL_SELECTION.md](./MODEL_SELECTION.md).
 
+### Console Navigation
+
+The console's side navigation is drawn by `frontend/src/components/AppSidebar.tsx` from the data in `frontend/src/navigation.ts`. Dashboard and Intake Requests sit above three collapsible groups (decision D6, CIT-810):
+
+| Group | Items, in order | Visible to |
+|-------|-----------------|------------|
+| Agentic Studio | Blueprints, Agent Apps, Agent Catalog, Agent Tools, Model Config, Data Stores, Integrations | every role; Model Config is hidden from an org-admin |
+| Operations | Observability, Governance, Approvals | every role; Approvals only to a platform admin, and only once the profile has loaded |
+| Admin | Team | every role |
+
+Blueprints is the former Agentic Studio page (the blueprint list and the workflow canvas). A group with no visible item is not drawn. Navigation is not access control: each item keeps the visibility it had before the grouping, no URL changed, and the route guards in `App.tsx` and the resolver checks decide who may open a page. The Settings entry that had no page was removed.
+
+The navigation is one `nav` landmark named Main navigation. Each group header is a button with `aria-expanded`, items are links with an `href`, and the current page carries `aria-current="page"`. The group that holds the current page is expanded after each navigation. In the icon rail every item stays reachable, and the sidebar's transitions are off under `prefers-reduced-motion`. On a small screen the navigation opens as a sheet with the same groups.
+
 ## Authentication and Authorization
 
 ### User Authentication
@@ -304,7 +320,8 @@ The `PolicyManager` creates dedicated IAM roles per resource:
 | Scope | Role Pattern | Created By |
 |-------|-------------|------------|
 | Datastore | `citadel-ds-{dataStoreId}` | Datastore resolver on connect/provision |
-| Integration | `citadel-int-{integrationId}` | No function today: the integration resolver mints no role and holds no `sts:AssumeRole` on `citadel-int-*` |
+| Integration | `citadel-int-{integrationId}` | The integration resolver, for an `AWS_LAMBDA` integration that names a capability broker; the gateway registration handler deletes it. No function holds `sts:AssumeRole` on `citadel-int-*` |
+| Import | `citadel-imp-{recordId}` | The import resolver, for an imported agent whose platform-account target an administrator approved (CIT-218); the agent configuration resolver deletes it with the record. The message handler assumes it to invoke that one target |
 | Agent | `citadel-agent-{agentId}` | Credential vender on agent execution |
 | App | `citadel-agent-{appId}` | App resolver on publish |
 

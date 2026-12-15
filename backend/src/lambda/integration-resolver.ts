@@ -28,8 +28,12 @@ import {
   getConnectorSpec,
   validateCredentials,
   validateConfiguration,
+  validateBrokerConfiguration,
 } from "../utils/connector-registry";
-import { testConnection } from "../utils/connection-tester";
+import {
+  testConnection,
+  testBrokerConnection,
+} from "../utils/connection-tester";
 import {
   validateTransition,
   getStatusAfterSuccessfulTest,
@@ -43,12 +47,17 @@ import { storeCredentials } from "../utils/credential-manager";
 import {
   extractOrgFromEvent,
   isAdminFromEvent,
-  assertRowOrg,
   deriveRoles,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
 import { hasPermission } from "../utils/auth";
 import { redactAuth } from "../utils/redact-auth";
+import {
+  MAX_REDACT_DEPTH,
+  redactJsonEncodedString,
+} from "../utils/redact-json-string";
 import { parseProvisioningTags } from "../utils/tag-policy";
 import { enforceTagPolicy } from "./tag-policy-check";
 import {
@@ -60,6 +69,15 @@ import {
   updateGatewayTarget,
 } from "../utils/gateway-target-manager";
 import { PermissionError } from "./adapters/errors";
+import { PolicyManager } from "../utils/policy-manager";
+import {
+  capabilityBrokerArn,
+  isBrokerIntegrationRow,
+  mintIntegrationRole,
+  removeIntegrationRole,
+  syncIntegrationRole,
+  type BrokerContext,
+} from "../utils/integration-role";
 import {
   parseAndEnforceUrl,
   emitUrlRefused,
@@ -70,6 +88,7 @@ const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const secretsManager = new SecretsManagerClient({});
 const ssm = new SSMClient({});
 const eventBridge = new EventBridgeClient({});
+const policyManager = new PolicyManager();
 
 const INTEGRATIONS_TABLE = process.env.INTEGRATIONS_TABLE!;
 const ENVIRONMENT = process.env.ENVIRONMENT || "dev";
@@ -86,9 +105,39 @@ const AGENTCORE_INTEGRATION_TYPES = new Set([
   "MCP_SERVER",
 ]);
 
+/**
+ * Where this stack's capability brokers live (CIT-782). An AWS_LAMBDA
+ * integration gets a `citadel-int-<id>` role only when its `lambdaArn` names
+ * a broker in this account, region and environment.
+ */
+function brokerContext(): BrokerContext {
+  return { accountId: ACCOUNT_ID, region: REGION, environment: ENVIRONMENT };
+}
+
 function isAgentCoreType(integrationType: string): boolean {
   return AGENTCORE_INTEGRATION_TYPES.has(integrationType);
 }
+
+/**
+ * A capability broker integration (CIT-813) is an AWS_LAMBDA integration
+ * whose `lambdaArn` names a broker of this account, region and environment
+ * (the same test that decides whether it gets a citadel-int role). Brokers are
+ * called through their function URL with a signed request, never through the
+ * AgentCore gateway, so a broker integration skips the gateway path: no
+ * secret, no parameters, no connect event, no gateway target.
+ */
+function namesCapabilityBroker(config: unknown): boolean {
+  if (config === null || typeof config !== "object") return false;
+  return (
+    capabilityBrokerArn(
+      (config as Record<string, unknown>).lambdaArn,
+      brokerContext(),
+    ) !== undefined
+  );
+}
+
+const BROKER_ONLY_MESSAGE =
+  "A capability broker integration must name a capability broker of this platform; create a new integration for another function";
 
 /**
  * Connector types that need a synchronously-provisioned AgentCore Identity
@@ -291,6 +340,8 @@ interface AppSyncEvent extends Omit<
   identity?: AppSyncEventIdentity;
 }
 
+const REDACTED_MARKER = "[REDACTED]";
+
 /**
  * Sanitize event arguments before logging to prevent credential leakage
  * Redacts all sensitive credential fields including IAM role ARNs
@@ -307,13 +358,25 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
     "rolearn",
   ];
 
-  const sanitizeObject = (obj: unknown): unknown => {
+  // Keys match case-insensitively (`lowerKey`). A string value that holds a
+  // JSON document is unwrapped, redacted and encoded again; a value nested
+  // deeper than MAX_REDACT_DEPTH is replaced (fail closed).
+  const sanitizeObject = (obj: unknown, depth: number): unknown => {
+    if (typeof obj === "string") {
+      return (
+        redactJsonEncodedString(obj, depth, sanitizeObject, REDACTED_MARKER) ??
+        obj
+      );
+    }
     if (!obj || typeof obj !== "object") {
       return obj;
     }
+    if (depth > MAX_REDACT_DEPTH) {
+      return REDACTED_MARKER;
+    }
 
     if (Array.isArray(obj)) {
-      return obj.map((item) => sanitizeObject(item));
+      return obj.map((item) => sanitizeObject(item, depth + 1));
     }
 
     const sanitized: Record<string, unknown> = {};
@@ -323,13 +386,9 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
         lowerKey.includes(field),
       );
 
-      if (isSensitive) {
-        sanitized[key] = "[REDACTED]";
-      } else if (typeof value === "object" && value !== null) {
-        sanitized[key] = sanitizeObject(value);
-      } else {
-        sanitized[key] = value;
-      }
+      sanitized[key] = isSensitive
+        ? REDACTED_MARKER
+        : sanitizeObject(value, depth + 1);
     }
     return sanitized;
   };
@@ -337,7 +396,13 @@ function sanitizeEventForLogging(event: AppSyncEvent): unknown {
   // Field-name redaction above covers integration credentials; redactAuth
   // additionally masks the caller's bearer token (request.headers.authorization)
   // and any JWT/Bearer-shaped value.
-  return redactAuth(sanitizeObject(event));
+  try {
+    return redactAuth(sanitizeObject(event, 0));
+  } catch {
+    // Fail closed: e.g. a throwing getter in the event. Never throw into the
+    // resolver from a logging helper.
+    return REDACTED_MARKER;
+  }
 }
 
 /**
@@ -562,6 +627,18 @@ async function createIntegration(
         "Access denied: orgId does not match caller's organization",
       );
     }
+  } else if (
+    // A platform admin creates only for its own organisation (CIT-657 PR 6),
+    // staged by the role-gate mode; refused before any write.
+    await adminWriteRefused(
+      event,
+      "integration-resolver#createIntegration",
+      input.orgId,
+    )
+  ) {
+    throw new Error(
+      "Access denied: orgId does not match caller's organization",
+    );
   }
   auditCrossOrg(
     event,
@@ -592,22 +669,40 @@ async function createIntegration(
     throw new Error(`Unknown connector type: ${input.integrationType}`);
   }
 
-  const credValidation = validateCredentials(
-    input.integrationType,
-    input.credentials,
-  );
-  if (!credValidation.valid) {
-    throw new Error(`Invalid credentials: ${credValidation.errors.join(", ")}`);
-  }
+  // A broker integration (CIT-813) needs only lambdaArn and the broker's own
+  // keys; it has no credentials and no gateway fields. Credentials sent by an
+  // older client are ignored and never stored.
+  const brokerKind =
+    input.integrationType === "AWS_LAMBDA" &&
+    namesCapabilityBroker(input.config);
 
-  const configValidation = validateConfiguration(
-    input.integrationType,
-    input.config,
-  );
-  if (!configValidation.valid) {
-    throw new Error(
-      `Invalid configuration: ${configValidation.errors.join(", ")}`,
+  if (brokerKind) {
+    const brokerValidation = validateBrokerConfiguration(input.config);
+    if (!brokerValidation.valid) {
+      throw new Error(
+        `Invalid configuration: ${brokerValidation.errors.join(", ")}`,
+      );
+    }
+  } else {
+    const credValidation = validateCredentials(
+      input.integrationType,
+      input.credentials,
     );
+    if (!credValidation.valid) {
+      throw new Error(
+        `Invalid credentials: ${credValidation.errors.join(", ")}`,
+      );
+    }
+
+    const configValidation = validateConfiguration(
+      input.integrationType,
+      input.config,
+    );
+    if (!configValidation.valid) {
+      throw new Error(
+        `Invalid configuration: ${configValidation.errors.join(", ")}`,
+      );
+    }
   }
 
   // Collapse the camelCase and kebab-case spellings of each endpoint field to
@@ -619,10 +714,12 @@ async function createIntegration(
   // write (same rule as updateIntegration).
   input.config = canonicalizeEndpointConfig(input.config);
 
-  const isAgentCore = isAgentCoreType(input.integrationType);
-  const needsProvider = Boolean(
-    getCredentialProviderType(input.integrationType, input.credentials),
-  );
+  const isAgentCore = !brokerKind && isAgentCoreType(input.integrationType);
+  const needsProvider =
+    !brokerKind &&
+    Boolean(
+      getCredentialProviderType(input.integrationType, input.credentials),
+    );
   const usesUnifiedAsyncFlow =
     isAgentCore || input.integrationType === "CONFLUENCE";
 
@@ -631,21 +728,46 @@ async function createIntegration(
   let agentCoreCallbackUrl: string | undefined;
   let secretArn: string | undefined;
   let ssmParameterPrefix: string | undefined;
+  let roleMinted = false;
 
   try {
-    // 1. Store credentials in Secrets Manager (and configuration in SSM).
-    const stored = await storeCredentials(
-      input.integrationType,
-      integrationId,
-      input.orgId,
-      input.credentials,
-      input.config,
-    );
-    secretArn = stored.secretArn;
-    ssmParameterPrefix = stored.ssmParameterPrefix;
+    // 0. An AWS_LAMBDA integration that names a capability broker gets its
+    //    citadel-int-<id> role first (CIT-782). A create that cannot get the
+    //    role is refused before any secret, parameter or row exists.
+    if (input.integrationType === "AWS_LAMBDA") {
+      // Mark the role as possibly existing before the mint: CreateRole can
+      // succeed and PutRolePolicy fail, which would leave an empty role.
+      // Removing a role that does not exist is success.
+      roleMinted =
+        capabilityBrokerArn(input.config.lambdaArn, brokerContext()) !==
+        undefined;
+      await mintIntegrationRole(
+        policyManager,
+        {
+          integrationId,
+          orgId: input.orgId,
+          lambdaArn: input.config.lambdaArn,
+        },
+        brokerContext(),
+      );
+    }
+
+    // 1. Store credentials in Secrets Manager (and configuration in SSM). A
+    //    broker integration has neither: its settings live in the row.
+    if (!brokerKind) {
+      const stored = await storeCredentials(
+        input.integrationType,
+        integrationId,
+        input.orgId,
+        input.credentials,
+        input.config,
+      );
+      secretArn = stored.secretArn;
+      ssmParameterPrefix = stored.ssmParameterPrefix;
+    }
 
     // Email is non-sensitive metadata for display — surface in config.
-    if (input.credentials.email) {
+    if (!brokerKind && input.credentials.email) {
       input.config.email = input.credentials.email;
     }
 
@@ -704,8 +826,8 @@ async function createIntegration(
       createdAt: timestamp,
       updatedAt: timestamp,
       config: input.config,
-      secretArn,
-      ssmParameterPrefix,
+      ...(secretArn ? { secretArn } : {}),
+      ...(ssmParameterPrefix ? { ssmParameterPrefix } : {}),
       metadata: {
         version: "1.0",
         protocol: isAgentCore ? "MCP" : "REST",
@@ -778,6 +900,23 @@ async function createIntegration(
       integrationType: input.integrationType,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (roleMinted) {
+      // The role is named after an id that no row will ever hold: remove it.
+      try {
+        await removeIntegrationRole(policyManager, integrationId);
+      } catch (cleanupErr) {
+        console.warn(
+          "Failed to remove the integration role after a failed create:",
+          {
+            integrationId,
+            error:
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : String(cleanupErr),
+          },
+        );
+      }
+    }
     throw error;
   }
 }
@@ -1438,11 +1577,25 @@ async function updateIntegration(
 
   // Org scoping (finding ca76d041): reconcile BEFORE any Secrets Manager
   // read/write, SSM write, or the final DynamoDB Put.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   const spec = getConnectorSpec(integration.integrationType);
   if (!spec) {
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
+  }
+
+  // A broker integration (CIT-813) holds no secret and no parameters, so the
+  // request's credentials are ignored and the SSM writes are skipped. It stays
+  // on a broker: pointing it at any other function is refused before a write.
+  const brokerRow = isBrokerIntegrationRow(integration, brokerContext());
+  const credentialsIn = brokerRow ? undefined : input.credentials;
+  if (
+    brokerRow &&
+    input.config &&
+    "lambdaArn" in input.config &&
+    !namesCapabilityBroker(input.config)
+  ) {
+    throw new Error(BROKER_ONLY_MESSAGE);
   }
 
   // Endpoint-change gate. The stored secret is sent to whatever host the
@@ -1455,7 +1608,7 @@ async function updateIntegration(
   const changedEndpointFields = findChangedEndpointFields(
     integration.config,
     config,
-    input.credentials,
+    credentialsIn,
   );
   const endpointChanged = changedEndpointFields.length > 0;
   if (endpointChanged) {
@@ -1465,18 +1618,18 @@ async function updateIntegration(
         spec.hostPattern,
         field,
         isCredentialEndpointField(field)
-          ? input.credentials?.[field]
+          ? credentialsIn?.[field]
           : config?.[field],
       );
     }
-    if (!input.credentials) {
+    if (!credentialsIn) {
       throw new Error(
         `Invalid credentials: credentials must be supplied in the same request when changing ${changedEndpointFields.join(", ")}`,
       );
     }
     const credValidation = validateCredentials(
       integration.integrationType,
-      input.credentials,
+      credentialsIn,
     );
     if (!credValidation.valid) {
       throw new Error(
@@ -1513,7 +1666,7 @@ async function updateIntegration(
   const compensations: CompensationStep[] = [];
 
   try {
-    if (endpointChanged && input.credentials) {
+    if (endpointChanged && credentialsIn) {
       // The AgentCore credential provider holds its own copy of the API key /
       // OAuth client and the gateway sends it to the integration's host, so
       // it has to move to the fresh credentials together with the endpoint,
@@ -1521,13 +1674,13 @@ async function updateIntegration(
       // CIT-600).
       await applyEndpointChange(
         integration,
-        input.credentials,
-        buildSecretValue(input.credentials),
+        credentialsIn,
+        buildSecretValue(credentialsIn),
         { ...integration.config, ...config },
         compensations,
       );
-    } else if (input.credentials) {
-      const secretValue = buildSecretValue(input.credentials);
+    } else if (credentialsIn) {
+      const secretValue = buildSecretValue(credentialsIn);
       const { secretString, versionId } = await readSecretForRollback(
         integration.secretArn,
       );
@@ -1550,11 +1703,17 @@ async function updateIntegration(
     if (config) {
       integration.config = { ...integration.config, ...config };
 
-      if (input.credentials?.email) {
-        integration.config.email = input.credentials.email;
+      if (credentialsIn?.email) {
+        integration.config.email = credentialsIn.email;
       }
 
-      for (const paramName of spec.configuration.ssmParameters) {
+      if (integration.integrationType === "AWS_LAMBDA") {
+        await moveLambdaRole(integration, previousRow, compensations);
+      }
+
+      for (const paramName of brokerRow
+        ? []
+        : spec.configuration.ssmParameters) {
         const camelCaseKey = paramName.replace(/-([a-z])/g, (g) =>
           g[1].toUpperCase(),
         );
@@ -1568,10 +1727,10 @@ async function updateIntegration(
           );
         }
       }
-    } else if (input.credentials?.email) {
+    } else if (credentialsIn?.email) {
       integration.config = {
         ...integration.config,
-        email: input.credentials.email,
+        email: credentialsIn.email,
       };
     }
 
@@ -1585,7 +1744,7 @@ async function updateIntegration(
       integration.status = input.status;
     }
 
-    if (input.credentials && !input.status) {
+    if (credentialsIn && !input.status) {
       validateTransition(integration.status as IntegrationStatus, "CONFIGURED");
       integration.status = "CONFIGURED";
     }
@@ -1639,6 +1798,34 @@ async function updateIntegration(
 }
 
 /**
+ * Keep the role of an AWS_LAMBDA integration on the function its row names
+ * (CIT-782). When an update changes `lambdaArn`, the role is rewritten to the
+ * new broker, or removed when the new function is not a broker, so the old
+ * broker is never callable through a row that no longer names it. The undo is
+ * registered first: both directions are safe to repeat.
+ */
+async function moveLambdaRole(
+  integration: IntegrationRow,
+  previousRow: IntegrationRow,
+  compensations: CompensationStep[],
+): Promise<void> {
+  const before = previousRow.config?.lambdaArn;
+  const after = integration.config?.lambdaArn;
+  if (before === after) return;
+  const roleFor = (lambdaArn: unknown) => ({
+    integrationId: integration.integrationId,
+    orgId: integration.orgId,
+    lambdaArn,
+  });
+  compensations.push({
+    step: "integration role",
+    undo: () =>
+      syncIntegrationRole(policyManager, roleFor(before), brokerContext()),
+  });
+  await syncIntegrationRole(policyManager, roleFor(after), brokerContext());
+}
+
+/**
  * Re-derive an integration's provider binding and gateway target from its
  * stored row and secret (CIT-600). It is the repair for an update that
  * reported a partial failure, and is safe to run again: the credential
@@ -1659,10 +1846,30 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE reading the secret or
   // touching the provider, the gateway or the row.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!getConnectorSpec(integration.integrationType)) {
     throw new Error(`Unknown connector type: ${integration.integrationType}`);
+  }
+
+  // The role of an AWS_LAMBDA integration follows its row (CIT-782): this
+  // repairs one that a partly failed update left on the wrong broker.
+  if (integration.integrationType === "AWS_LAMBDA") {
+    await syncIntegrationRole(
+      policyManager,
+      {
+        integrationId: integration.integrationId,
+        orgId: integration.orgId,
+        lambdaArn: integration.config?.lambdaArn,
+      },
+      brokerContext(),
+    );
+  }
+
+  // A broker integration (CIT-813) has no secret, provider or gateway target:
+  // the role repair above is all there is to reconcile.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    return sanitizeIntegrationForResponse(integration);
   }
 
   const stored = await secretsManager.send(
@@ -1740,6 +1947,48 @@ async function reconcileIntegration(integrationId: string, event: unknown) {
   return sanitizeIntegrationForResponse(integration);
 }
 
+/**
+ * Store the outcome of a connection test on the row: a pass moves it to
+ * TESTED, a failure keeps its status and records the message.
+ */
+async function recordTestResult(
+  integration: IntegrationRow,
+  testResult: Awaited<ReturnType<typeof testConnection>>,
+) {
+  integration.lastTestAt = new Date().toISOString();
+
+  if (testResult.success) {
+    integration.errorMessage = undefined;
+    const newStatus = getStatusAfterSuccessfulTest(
+      integration.status as IntegrationStatus,
+    );
+    validateTransition(integration.status as IntegrationStatus, newStatus);
+    integration.status = newStatus;
+  } else {
+    integration.errorMessage = testResult.message;
+    const newStatus = getStatusAfterFailedTest(
+      integration.status as IntegrationStatus,
+    );
+    integration.status = newStatus;
+  }
+
+  await dynamodb.send(
+    new PutCommand({
+      TableName: INTEGRATIONS_TABLE,
+      Item: integration,
+    }),
+  );
+
+  console.log("Integration test completed:", {
+    integrationId: integration.integrationId,
+    integrationType: integration.integrationType,
+    success: testResult.success,
+    status: integration.status,
+  });
+
+  return testResult;
+}
+
 async function testIntegration(integrationId: string, event: unknown) {
   requireRegistryWritePermission(event, "registry:update", "test integration");
 
@@ -1747,13 +1996,23 @@ async function testIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE reading the secret,
   // reading SSM parameters, or calling testConnection.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!canTest(integration.status as IntegrationStatus)) {
     throw new Error(
       `Cannot test integration in status ${integration.status}. ` +
         `Integration must be in CONFIGURED, TESTED, CONNECTED, DISCONNECTED, or CONNECTION_FAILED status.`,
     );
+  }
+
+  // A broker integration (CIT-813) is tested with a read-only check of the
+  // broker's function URL: no secret, no parameters, no gateway.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    const brokerResult = await testBrokerConnection(
+      String(integration.config?.lambdaArn),
+      brokerContext(),
+    );
+    return recordTestResult(integration, brokerResult);
   }
 
   const secret = await secretsManager.send(
@@ -1820,36 +2079,7 @@ async function testIntegration(integrationId: string, event: unknown) {
       config,
     );
 
-    integration.lastTestAt = new Date().toISOString();
-
-    if (testResult.success) {
-      integration.errorMessage = undefined;
-      const newStatus = getStatusAfterSuccessfulTest(
-        integration.status as IntegrationStatus,
-      );
-      validateTransition(integration.status as IntegrationStatus, newStatus);
-      integration.status = newStatus;
-    } else {
-      integration.errorMessage = testResult.message;
-      const newStatus = getStatusAfterFailedTest(
-        integration.status as IntegrationStatus,
-      );
-      integration.status = newStatus;
-    }
-
-    await dynamodb.send(
-      new PutCommand({
-        TableName: INTEGRATIONS_TABLE,
-        Item: integration,
-      }),
-    );
-
-    console.log("Integration test completed:", {
-      integrationId,
-      integrationType: integration.integrationType,
-      success: testResult.success,
-      status: integration.status,
-    });
+    await recordTestResult(integration, testResult);
 
     return testResult;
   } catch (error: unknown) {
@@ -1884,7 +2114,15 @@ async function connectIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
   // connect-requested event or writing CONNECTING status to DynamoDB.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
+
+  // A broker integration (CIT-813) is called through its function URL, not the
+  // gateway, so there is nothing to connect.
+  if (isBrokerIntegrationRow(integration, brokerContext())) {
+    throw new Error(
+      "A capability broker integration is not connected to the gateway; run the connection test instead. A CONFIGURED or TESTED broker integration is already usable.",
+    );
+  }
 
   if (!canConnect(integration.status as IntegrationStatus)) {
     throw new Error(
@@ -1969,7 +2207,7 @@ async function disconnectIntegration(integrationId: string, event: unknown) {
 
   // Org scoping (finding ca76d041): reconcile BEFORE publishing the
   // disconnect-requested event or writing DISCONNECTED status to DynamoDB.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   if (!canDisconnect(integration.status as IntegrationStatus)) {
     throw new Error(
@@ -2107,7 +2345,7 @@ async function deleteIntegration(integrationId: string, event: unknown) {
   // the Secrets Manager secret, and deletes the DynamoDB row — so the gate
   // must run before the event that drives all of that is ever emitted, not
   // just before the local DynamoDB status update below.
-  await assertRowOrg(integration, event);
+  await assertRowOrg(integration, event, "write");
 
   try {
     await emitIntegrationEvent("integration.disconnect.requested", {

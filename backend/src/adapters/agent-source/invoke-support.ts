@@ -275,8 +275,10 @@ function accountFromArn(arn: string): string | undefined {
 
 /**
  * Vend short-lived, least-privilege credentials for invoking an imported
- * (possibly cross-account) agent — the single helper every agent-source
- * adapter's `vendCredentials` delegates to.
+ * (possibly cross-account) agent — the single helper the import resolver and
+ * the agent message handler call before they build an adapter, so the
+ * cross-account assume happens in one place and adapters only ever receive
+ * ready credentials.
  *
  *   - `invocation.roleArn` set  → assume that customer-provided role via
  *     {@link PolicyManager.assumeScopedRole} under the `agent` scope, forwarding
@@ -287,8 +289,7 @@ function accountFromArn(arn: string): string | undefined {
  *     identity; return a minimal descriptor carrying no separate credentials.
  *
  * The {@link PolicyManager} is injectable for testing; production callers omit
- * `deps`. NOTE: this helper is not yet wired into the discover/invoke call
- * paths — the consumer lands in a later increment.
+ * `deps`.
  */
 export async function vendImportCredentials(
   invocation: AgentInvocationBlock,

@@ -1,5 +1,5 @@
 import { Pause, Play, Wrench, AlertTriangle, Send, ExternalLink } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Button } from './ui/button';
 import { Badge } from './ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './ui/card';
@@ -25,6 +25,8 @@ import { ToolTestingSandbox } from './ToolTestingSandbox';
 import { ErrorBoundary } from './ErrorBoundary';
 import { useOrganization } from '../contexts/OrganizationContext';
 import { registryStatusLabel, TRANSIENT_STATUSES } from './registry-status-label';
+import { ReadOnlyNote } from './ReadOnlyNote';
+import { readOnlyControlProps } from '../utils/otherOrgReadOnly';
 
 interface ToolCardProps {
   tool: ToolConfig;
@@ -45,6 +47,12 @@ interface ToolCardProps {
    * unspecified; pass false once a ToolDetails view exists.
    */
   configureDisabled?: boolean;
+  /**
+   * Set when the record may not be changed by this caller (a platform admin
+   * looking at another organisation's tool). Every write, and the test run,
+   * is disabled and the text is shown. The page decides.
+   */
+  readOnlyReason?: string | null;
 }
 
 /**
@@ -89,7 +97,9 @@ function toRenderableConfig(raw: unknown): RenderableToolConfig {
     : {};
 }
 
-export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSubmitForReview, userRole: _userRole, orgId, submitSuccess, configureDisabled: _configureDisabled = true }: ToolCardProps) {
+export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSubmitForReview, userRole: _userRole, orgId, submitSuccess, configureDisabled: _configureDisabled = true, readOnlyReason }: ToolCardProps) {
+  const noteId = useId();
+  const lock = readOnlyControlProps(readOnlyReason, noteId);
   const { selectedOrganization } = useOrganization();
   const resolvedOrgId = orgId || selectedOrganization || 'default';
   const [showSandbox, setShowSandbox] = useState(false);
@@ -292,6 +302,7 @@ export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSub
                 variant="outline"
                 size="sm"
                 className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+                {...lock}
                 onClick={() => onSubmitForReview?.(tool)}
                 data-testid="submit-for-review"
               >
@@ -346,6 +357,7 @@ export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSub
                 variant="outline"
                 size="sm"
                 className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+                {...lock}
                 onClick={() => setShowDeprecateConfirm(true)}
               >
                 <AlertTriangle className="size-4 mr-1" />
@@ -375,6 +387,7 @@ export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSub
               variant="outline"
               size="sm"
               className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+              {...lock}
               onClick={() => onToggleState(tool)}
             >
               <Pause className="size-4 mr-1" />
@@ -386,6 +399,7 @@ export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSub
               variant="outline"
               size="sm"
               className="flex-1 bg-transparent border-border text-foreground hover:bg-accent"
+              {...lock}
               onClick={() => onToggleState(tool)}
             >
               <Play className="size-4 mr-1" />
@@ -400,11 +414,14 @@ export function ToolCard({ tool, onToggleState, onConfigure: _onConfigure, onSub
             variant="outline"
             size="sm"
             className="bg-transparent border-border text-foreground hover:bg-accent"
+            {...lock}
             onClick={() => setShowSandbox(!showSandbox)}
           >
             <Play className="size-4" />
           </Button>
         </div>
+
+        {readOnlyReason && <ReadOnlyNote id={noteId} reason={readOnlyReason} />}
 
         {/* Tool Testing Sandbox (Req 7.1, 11.5) */}
         {showSandbox && (

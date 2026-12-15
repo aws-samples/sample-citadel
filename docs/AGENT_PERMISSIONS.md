@@ -1,6 +1,6 @@
 # Agent Scoped Credentials
 
-Fabricated worker agents run user-uploaded Python code inside a shared Lambda. Without scoping, every agent gets the Lambda's full IAM permissions (`bedrock:InvokeModel *`, S3 read, DynamoDB read, EventBridge put). The agent credential vending system restricts each agent to only the AWS permissions it declares, and runs agent code in an isolated subprocess so credentials never touch the parent process.
+Fabricated worker agents run user-uploaded Python code inside a shared Lambda. Without scoping, every agent gets the Lambda's full IAM permissions (`bedrock:InvokeModel *`, S3 read, DynamoDB read, EventBridge put). The agent credential vending system restricts each agent to only the AWS permissions it declares, and runs agent code in a separate function, the agent runner, so the worker's own credentials never enter the process that runs it.
 
 ## Architecture
 
@@ -14,17 +14,25 @@ Fabricated worker agents run user-uploaded Python code inside a shared Lambda. W
                    DynamoDB, checks               │PolicyManager│
                    requiredPermissions            └─────┬──────┘
                             │                           │
-                   spawns subprocess              creates/assumes
-                   with scoped creds              citadel-agent-{id}
-                   in child env only              IAM role via STS
+                   invokes the runner with        creates/assumes
+                   scoped creds in the event      citadel-agent-{id}
+                   (the worker runs no agent      IAM role via STS
+                   code and never sends its
+                   own credentials)
                             │
-                   ┌────────▼────────┐
-                   │  Subprocess     │
-                   │  agent_runner.py│
-                   │  (isolated env) │
-                   │  boto3 uses     │
-                   │  scoped creds   │
-                   └─────────────────┘
+                   ┌────────▼───────────┐
+                   │  Agent Runner      │   execution role: logs and
+                   │  (Python Lambda,   │   traces only, no data access
+                   │  citadel-agent-    │
+                   │  runner-<env>)     │
+                   │  ┌──────────────┐  │
+                   │  │ subprocess   │  │
+                   │  │ agent_runner │  │
+                   │  │ .py: boto3   │  │
+                   │  │ uses scoped  │  │
+                   │  │ creds        │  │
+                   │  └──────────────┘  │
+                   └────────────────────┘
 ```
 
 ## Why Subprocess Isolation
@@ -39,12 +47,34 @@ An earlier approach set scoped credentials as environment variables on the paren
 
 4. **Cleanup fragility** — The `finally` block that removes env vars can be bypassed if the process crashes or the agent code calls `os._exit()`.
 
-Subprocess isolation eliminates all of these risks:
+A separate process (the subprocess) eliminates all of these risks:
 
-- Scoped credentials are passed only to the **child process's environment** via `subprocess.run(env=child_env)`. The parent's `os.environ` is never modified.
+- Scoped credentials are passed only to the **child process's environment** (`subprocess.Popen(env=child_env)`). The parent's `os.environ` is never modified.
 - When the subprocess exits, its environment is destroyed by the OS. No cleanup code needed.
-- The parent retains its original Lambda IAM role credentials throughout, so post-processing (EventBridge events) always works.
-- Even if the agent code reads `os.environ` in the subprocess, it only sees the scoped credentials — never the parent Lambda's ambient permissions.
+- Even if the agent code reads `os.environ` in the subprocess, it only sees the scoped credentials, never the ambient permissions of the function that started it.
+
+## Why the subprocess runs in its own function
+
+A same-user child can read its parent's credentials unless something stops it: `/proc/<ppid>/environ`, `/proc/<ppid>/mem`, or ptrace (finding CIT-409). While the worker spawned the child, the parent held the worker's execution role, which reaches the governance, model and agent tables, the code bucket, the agents event bus and the credential vender.
+
+The first control was `prctl(PR_SET_DUMPABLE, 0)` in the worker (commit ff1f1249, 2026-11-28). The Lambda sandbox refuses that call with errno 1 and the guard failed closed, so the worker raised `ParentHardeningError` at every cold start (seen in dev on 2026-12-13, the first invocation after the change) and no agent could run (CIT-812). No test caught it: the unit tests mocked `prctl`, and the one probe against a real kernel ran on a build host.
+
+Now the worker runs no agent code and never calls `prctl`. It invokes the **agent runner function** (`citadel-agent-runner-<env>`, `arbiter/workerWrapper/agent_runner_host.py`), and the child is a subprocess of that function:
+
+- The runner's execution role holds no data permissions: CloudWatch Logs and X-Ray only, no environment variable that names a resource, no trigger, no VPC. `backend/test/arbiter-stack-agent-runner.test.ts` fails on any DynamoDB, S3, IAM, STS, Lambda, EventBridge, KMS, SQS, SNS, SSM, Secrets Manager, Bedrock or CloudWatch permission on that role. Agent code that reads the runner's environment or memory finds that role and the scoped credentials it was already given.
+- Only the worker's role may invoke the runner (one managed policy on the worker role, exact function ARN, no resource policy for anyone else).
+- The event carries the request, the scoped credentials (or none, for `credentialMode: "none"`), the worker's environment **without any ambient AWS credential key**, the governance and configuration overrides, the agent module source, the governance snapshot and a flag that asks for the findings outbox. The worker's own credentials are never sent (`test_worker_agent_runner_dispatch.py` checks the serialised event for every ambient key, and runs the runner in a separate process to check that nothing of the worker's is in that process's environment, command line or, where the kernel permits, memory).
+- The runner builds the child's environment with `credential_guard.build_agent_credential_env` from its own environment with its role credentials removed, so the child holds the scoped credentials only. A request that sets an ambient credential key in the overrides is refused.
+- The runner keeps the per-invocation private directory, the stray-process sweep and the process-group kill that the worker used to keep (CIT-453), because the runner's execution environment is warm and shared between tenants in the same way.
+- The answer is the same envelope as before (exit status, output, queued governance findings). The worker writes the findings to its own outbox file and drains them with its own role.
+
+What the change does not do: the runner's function has the default Lambda network (open egress, RR-17), a run now costs two function invocations and two cold starts, the invoke payload and the response are limited to about 5.5 MB (a larger request or answer fails the run with `AgentRunnerPayloadTooLarge` or an error from the runner), and the runner has no reserved concurrency (the cap is an owner decision).
+
+## Network access of agent code
+
+The subprocess isolates credentials and the process, not the network. The agent child runs in the execution environment of the agent runner function, so it has that function's network. The runner function (`citadel-agent-runner-<env>`) is not attached to a VPC (`backend/test/arbiter-stack-agent-runner.test.ts` pins this; `backend/test/arbiter-stack-worker-network.test.ts` pins the same for the worker), which means the default Lambda network with outbound internet access, and no code in the runner restricts it. The code validator refuses `socket`, `urllib.request`, `urllib3`, `httpx`, `smtplib` and `imaplib`, but it allows `requests` and `boto3`, so agent code can reach any host: with `requests`, or with a `boto3` client given another `endpoint_url`. The scoped credentials limit what the child can do in AWS; they do not limit where it can send data.
+
+This is recorded as RR-17 in [RISK_REGISTER.md](RISK_REGISTER.md). To read the live network path of a deployed runner (read-only: `lambda get-function-configuration` and `ec2 describe-*` calls), run `node scripts/report-worker-egress.mjs --function citadel-agent-runner-<env>` with credentials that may make those calls. It reports `open`, `closed` or `unknown` from the function's subnets, route tables and security groups (egress to a restricted public range, a prefix list or another group, or a route that is not the default route, gives `unknown`, to be checked by hand); it counts TCP egress on any port (agent code can use any port), reads `$LATEST` only, and does not look at UDP or ICMP egress, network ACLs, a network firewall, a DNS firewall, an egress proxy or the VPC settings of a published version or alias. A `::/0` route through an internet gateway counts only when the function has `Ipv6AllowedForDualStack` set; a `0.0.0.0/0` route through one never does, because a Lambda interface has no public IPv4 address.
 
 ## How It Works
 
@@ -72,7 +102,7 @@ When an agent is created (via the Fabricator or manually), its config in DynamoD
 |-------|------|--------|
 | `models` | `string[]` | Grants `bedrock:InvokeModel` scoped to the ARNs of those models, built from the model catalog. Each id must be an `enabled` catalog model (see below) |
 | `dataStores` | `string[]` | Grants `sts:AssumeRole` on the datastore's scoped role (`citadel-ds-{id}`) |
-| `integrations` | `string[]` | Grants `sts:AssumeRole` on the integration's scoped role (`citadel-int-{id}`) |
+| `integrations` | `string[]` | Grants nothing: no agent role may assume a `citadel-int-{id}` role, whether or not the integration has one (see IAM Role Naming). Each id is still checked against the request's organisation. A vend whose permissions produce no grant (for example integrations only) is refused (see below) |
 
 ### 2. Worker wrapper invokes the credential vender
 
@@ -93,28 +123,37 @@ The TypeScript credential vender Lambda (`backend/src/lambda/agent-credential-ve
 4. Calls `PolicyManager.assumeScopedRole(agentId, accountId, 'agent')` to get temporary STS credentials for that role
 5. Returns the credentials to the worker wrapper
 
-### 4. Agent code runs in an isolated subprocess
+### 4. Agent code runs in the agent runner function
 
-The worker wrapper spawns `agent_runner.py` as a subprocess:
+The worker wrapper sends the run to the agent runner function and waits for the answer (`index.run_agent_in_subprocess`, which keeps its name and its return value):
 
 ```python
-result = subprocess.run(
-    [sys.executable, AGENT_RUNNER_PATH],
-    input=runner_input,       # agent module path + request as JSON via stdin
-    capture_output=True,
-    text=True,
-    timeout=840,              # 14 minutes (Lambda timeout is 15)
-    env=child_env,            # scoped credentials ONLY in child env
-)
+payload = _build_agent_runner_payload(request, scoped_credentials, extra_env, credential_mode)
+result = _invoke_agent_runner(payload)   # synchronous Lambda invoke, never retried
 ```
 
-The child environment is a copy of the parent's env with AWS credential keys overwritten (if scoped credentials exist) or removed (if not). The parent's `os.environ` is never modified.
+The runner (`agent_runner_host.lambda_handler`) writes the agent module and the governance snapshot into a private directory, builds the child environment (scoped credentials only) and starts the child:
+
+```python
+subprocess.Popen(
+    [sys.executable, AGENT_RUNNER_PATH],
+    stdin=PIPE, stdout=PIPE, stderr=PIPE, text=True,
+    env=child_env,              # scoped credentials ONLY in child env
+    cwd=private_dir,
+    start_new_session=True,     # the process group is killed afterwards
+)
+# timeout=840: 14 minutes; the function limit is 15
+```
+
+The child environment starts from the runner's own environment with its role credentials removed, adds the worker's configuration where the runner sets no value of its own, then has every ambient AWS credential key scrubbed and exactly the scoped credentials (or none) injected. The worker's `os.environ` is never modified and never sent with its credentials.
 
 The `agent_runner.py` script:
 1. Reads the module path and request from stdin
 2. Loads and executes the agent module
 3. Writes the response as JSON to stdout
 4. Exits — the OS destroys the child's environment
+
+The worker invoke is not retried (a retry would run the agent twice). The runner has a reserved concurrency of 10 and the worker queue's event source runs at most 8 workers at once, so a ninth run waits in the queue. `AgentRunnerUnavailable` is not retried: the worker cannot tell a throttle (the runner never started) from a lost answer (the runner may have run). A workflow author may list it in a node's `retryableErrors`, which retries at most 5 times with backoff up to 900 s; a retry after a lost answer runs the agent a second time, so mail or writes may repeat. The alarms `citadel-agent-runner-errors` and `citadel-agent-runner-throttles` report failures and throttles ([RUNBOOKS.md](RUNBOOKS.md#citadel-agent-runner-errors)). A timeout in the runner kills the child's process group and comes back as `subprocess.TimeoutExpired`; a failed invoke, a function error or a malformed response fails the run with `AgentRunnerUnavailable`, `AgentRunnerError` or `AgentRunnerBadResponse`, and a worker without `AGENT_RUNNER_FUNCTION` refuses the run (`AgentRunnerNotConfigured`) instead of running agent code itself.
 
 ### 5. Backward compatibility
 
@@ -127,7 +166,7 @@ The PolicyManager uses scoped prefixes to keep roles organized:
 | Scope | Role name pattern | Created by |
 |-------|-------------------|------------|
 | Datastore | `citadel-ds-{dataStoreId}` | Datastore resolver on connect/provision |
-| Integration | `citadel-int-{integrationId}` | Integration resolver (future) |
+| Integration | `citadel-int-{integrationId}` | Integration resolver, when an `AWS_LAMBDA` integration names a capability broker (`citadel-cap-<name>-<environment>` in this account and region); deleted with the integration. The role may call that one function URL (`lambda:InvokeFunctionUrl`) and nothing else. No agent role may assume it and no function assumes it today |
 | Agent | `citadel-agent-{agentId}` | Credential vender on agent execution |
 
 Each role gets a trust policy allowing the creating Lambda's execution role to assume it, and an inline policy with only the declared permissions.
@@ -137,7 +176,7 @@ Each role gets a trust policy allowing the creating Lambda's execution role to a
 Every `citadel-agent-*` role is created with the managed policy `citadel-boundary-agent-<environment>` as its permissions boundary. The boundary is a cap, not a grant: whatever inline policy an agent role carries (including an app's `PERMISSION#` rows, which the publish handler also writes onto an agent role), the role can do no more than:
 
 - `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on foundation models and this account's inference profiles;
-- `sts:AssumeRole` on this account's `citadel-ds-*` and `citadel-int-*` roles, which is how `dataStores` and `integrations` reach their data.
+- `sts:AssumeRole` on this account's `citadel-ds-*` roles, which is how `dataStores` reach their data. No `citadel-int-*` role is allowed (CIT-678): the integration roles that exist (CIT-782) are not assumed by an agent role.
 
 It explicitly denies `iam:*`, `organizations:*` and `account:*`, and every `sts` action on any other resource, so an agent role cannot assume another agent role or a role in another account. `requiredPermissions` only declares models, data stores and integrations, all of which fit inside the cap; the cap matters for anything else that reaches an agent role's inline policy.
 
@@ -182,13 +221,11 @@ Returns:
   {
     "actions": ["sts:AssumeRole"],
     "resources": ["arn:aws:iam::123456789012:role/citadel-ds-ds-abc"]
-  },
-  {
-    "actions": ["sts:AssumeRole"],
-    "resources": ["arn:aws:iam::123456789012:role/citadel-int-int-xyz"]
   }
 ]
 ```
+
+`integrations: ['int-xyz']` adds no statement. When the declared permissions produce no statement at all (for example `integrations` alone), the credential vender refuses the vend with an error that says no integration credential role exists, and returns no credentials. A governed tool run whose tool has integration bindings and no data store binding is refused the same way, before the vender is called, with `CREDENTIAL_VEND_FAILED`; set `credentialMode: 'none'` on a tool that needs no AWS credentials. No UI or API sets `credentialMode` today, so an operator edits the tool record.
 
 ## Example: Restricting an Agent to a Single Model
 
@@ -237,7 +274,7 @@ The workflow-execution grants per function:
 | `WorkerAgentWrapper` | `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` | `arn:aws:bedrock:*::foundation-model/anthropic.claude-*`, `arn:aws:bedrock:*::foundation-model/amazon.*`, `arn:aws:bedrock:*:{account}:inference-profile/*` | Scoped model ARNs — never a blanket `*` |
 | | `events:PutEvents` | `citadel-agents-{env}` bus | Emits `workflow.node.completed` / `workflow.node.failed` |
 | | DynamoDB read | Agent config and execution specifications tables | Config load plus a read-only dispatch-time spec check |
-| | S3 read | Agent code bucket | Downloads the agent code for subprocess execution from `agents/{recordId}/{basename}` (legacy records fall back to `agents/{basename}`; see [AGENT_RECORDS.md](AGENT_RECORDS.md#agent-code-binding)) |
+| | S3 read | Agent code bucket, record-scoped keys `agents/*/*` only | Downloads the agent code for subprocess execution from the key its record names, `agents/{recordId}/{basename}`, and checks the record's digest; a record without a code key and digest is refused and nothing is read (see [AGENT_RECORDS.md](AGENT_RECORDS.md#agent-code-binding)) |
 | | `lambda:InvokeFunction` | Credential vender | Scoped-credential vending (see [How It Works](#how-it-works)) |
 | | `iam:CreateRole`, `PutRolePolicy` (only with the agent permissions boundary), `iam:DeleteRole` / `GetRole` / `DeleteRolePolicy` / `TagRole`, `sts:AssumeRole` | `arn:aws:iam::{account}:role/citadel-agent-*` | PolicyManager role lifecycle (the wrapper itself never mints a role; it asks the credential vender); `sts:GetCallerIdentity` on `*` |
 | | `bedrock-agentcore:GetRegistryRecord`, `bedrock-agentcore:ListRegistryRecords` | Registry ARN (when the registry is enabled) | Read-only registry lookups |
@@ -270,7 +307,7 @@ The Step Runner and its rules, the worker, the watchdog, the fan-out rule, and `
 
 ### Governance of workflow-dispatched agents
 
-Workflow node dispatch reuses the subprocess isolation described above. The worker's `_process_workflow_node` builds the child environment via `worker_governance.build_subprocess_env`, which installs three governance variables:
+Workflow node dispatch reuses the agent runner isolation described above. The worker's `_process_workflow_node` builds the child environment via `worker_governance.build_subprocess_env`, which installs three governance variables:
 
 | Variable | Value | Effect |
 |----------|-------|--------|
@@ -280,6 +317,103 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 
 `systemPromptAddition` is appended to the agent's system prompt before dispatch, capped at `WORKER_MAX_PROMPT_ADDITION_CHARS` (the arbiter stack does not set the variable, so deployed environments use the default of 4000); oversized values are skipped with a warning, never truncated. The supervisor path's `DENIED_TOOLS` denial list is not populated on the workflow path. Scoped credentials from the credential vender are passed only into the child subprocess environment — the parent Lambda's environment is never modified.
 
+## Capability brokers
+
+A capability broker is a platform Lambda behind a function URL with auth type `AWS_IAM`. An agent reaches it by assuming the `citadel-int-{integrationId}` role of an `AWS_LAMBDA` integration and signing the request. This section describes the framework every broker is built on (CIT-783) and the brokers built on it: `cap-http` (CIT-785), `cap-mail` ([CAP_MAIL.md](CAP_MAIL.md), CIT-786), `cap-mcp` (CIT-788), which reaches a customer-run MCP server, and the document broker `cap-docparse` ([DOCUMENT_BROKER.md](DOCUMENT_BROKER.md), CIT-787). The role minter is CIT-782; the agent-side helper (CIT-784) is described below.
+
+`createCapabilityBroker` (`backend/src/capabilities/broker.ts`) wraps a capability's `handle` function in five steps. Each one refuses on failure, and the caller gets only a status code and a short code.
+
+1. **Identity** (`identity.ts`). The caller is the SigV4 identity the function URL verified, read from `requestContext.authorizer.iam.userArn`. Only an assumed role named `citadel-int-<lowercase uuid>` of the broker's own account and partition resolves; an unsigned call, a user, another role family, another account and a near-miss name are refused with the same opaque 403. The payload, headers, query string and session name are never read as identity.
+2. **Integration** (`integration-store.ts`). The integration id is looked up on `IntegrationIdIndex`. The row must be an `AWS_LAMBDA` integration whose `config.lambdaArn` names this broker (same partition, account and function name), in status `CONFIGURED`, `TESTED` or `CONNECTED`, with one organisation on which its key and its `orgId` agree. The organisation always comes from this row. One integration per agent gives per-agent limits and attribution, because session names are chosen by the caller.
+3. **Admission** (`counters.ts`, `governance-ledger-writer.ts`). A one-minute window counter and a UTC-day counter, per capability and integration, are raised with conditional updates on `citadel-capability-counters-{env}` (key `pk`, `ttl` prunes it). The day counter and the call's ledger row commit in one transaction, so a call is admitted only when its row is written. A call over a cap writes a `deny` row and answers 429 (`rate_limited` or `daily_cap`). A failed lookup, counter or ledger write answers 503 and nothing runs.
+4. **Request**. The body (256 KiB by default) must be a JSON object. The keys `integrationId`, `orgId`, `organizationId`, `organisationId` and `__proto__` are removed before the capability sees it.
+5. **Capability**. `handle(ctx, request)` runs with `ctx.integrationId`, `ctx.orgId` and `ctx.config` taken from steps 1 and 2. A `CapabilityError(status, code)` is passed on as is; any other error answers 502 `capability_failed` without its message.
+
+Every call that reaches step 3 leaves one `capability-call` ledger row ([GOVERNANCE_POLICY_MODEL.md](GOVERNANCE_POLICY_MODEL.md#human-approval-and-intake-audit-rows)). A call refused in step 1 or 2 has no organisation to file a row under, so it leaves a log line with the reason (never the caller ARN).
+
+Limits to know. The identity is trustworthy only because the function URL is the only way in: a principal that holds `lambda:InvokeFunction` on a broker can hand it a forged request context. The construct adds no invoke permission of any kind (no `AWS::Lambda::Permission`), and the integration role policy (CIT-782) must grant `lambda:InvokeFunctionUrl` on `citadel-cap-*` and not `lambda:InvokeFunction`. The index is eventually consistent, so an integration deleted a moment ago can still resolve until its role is gone (CIT-782). A call that passes the minute counter and then fails the day counter keeps its minute slot. A failed capability keeps its day slot and its `permit` row, which records that the call was admitted, not how it ended.
+
+`CapabilityBroker` and `CapabilityCountersTable` (`backend/lib/capability-broker.ts`) provision a broker named `citadel-cap-{capability}-{env}` and the counters table. The broker role holds `dynamodb:Query` on `IntegrationIdIndex` only, `dynamodb:UpdateItem` on the counters table and `dynamodb:PutItem` on the governance ledger table, each on one resource, plus the standard Lambda log policy, and nothing else until a capability adds its own grant. `backend/test/capability-broker.test.ts` reads these grants and the `AWS_IAM` auth type from the synthesised template. The arbiter stack builds the counters table and the brokers `cap-http`, `cap-mail`, `cap-docparse` and `cap-mcp` (the backend template is removals-only under the split gates, and the arbiter stack owns the ledger table the brokers write).
+
+What a compromised broker (code running as its function's role) reaches through these three grants is recorded as RR-18 in [RISK_REGISTER.md](RISK_REGISTER.md). RR-19 (`cap-http`), RR-20 (`cap-mail`) and RR-21 (`cap-docparse`) record what the own grants of those three brokers add. The own grant of `cap-mcp` (`secretsmanager:GetSecretValue` on `/citadel/integrations/*/cap-mcp/*`) has no row in the register yet; CIT-789 follow-up. The checks above bind code that runs unmodified; the grants do not name an organisation.
+
+### The HTTP broker (`cap-http`, CIT-785)
+
+`citadel-cap-http-{env}` (`backend/src/lambda/cap-http-broker.ts`; logic in `backend/src/capabilities/http/`) lets an agent call an HTTPS API that the operator registered on the agent's integration. The agent sends `{ endpoint, method?, path, query?, headers?, body? }`: a registered name and a path. There is no field for a URL, a host, a port or a scheme, and any other key is refused with 400.
+
+The operator registers endpoints in the integration's configuration and keeps the credential in a secret:
+
+```json
+{
+  "endpoints": {
+    "billing": {
+      "baseUrl": "https://api.example.com/v1",
+      "methods": ["GET", "POST"],
+      "secretArn": "arn:aws:secretsmanager:<region>:<account>:secret:/citadel/integrations/<orgId>/cap-http/billing-XXXXXX",
+      "authHeader": "Authorization"
+    }
+  }
+}
+```
+
+`secretArn` and `authHeader` are optional (the header defaults to `Authorization`). The secret's `SecretString` is a JSON object `{"value": "<the whole header value>"}`; a secret without a string `value` is refused, so a connector's credentials (`apiToken` and the like) cannot be sent by naming them.
+
+Each call runs these checks in order. A refusal in steps 1 to 3 happens before any DNS lookup, any AWS call and any connection; step 4 refuses after the lookup and before the secret is read and before any connection:
+
+1. **Request**: only the keys above, `method` one of `GET HEAD POST PUT PATCH DELETE` (default `GET`), headers limited to `accept`, `accept-language` and `content-type`, a body only on `POST`, `PUT` and `PATCH`.
+2. **Registration**: the endpoint is registered on this integration (own properties only), and the registration is safe on every call: `https://` with a DNS name (an IP literal, `localhost`, a trailing dot, a port, credentials, a query or a fragment is refused), a base path with no `.` or `..` segment even percent-encoded, a method list, an auth header that is not one of the request's own framing headers, and a secret that is in this region and account and named `/citadel/integrations/<this organisation>/cap-http/<name>`. The text is checked as written, not as a URL parser would normalise it.
+3. **Method and path**: the method is one the endpoint lists (405 otherwise); the path starts with `/`, has no `//`, no `?`, `#`, backslash, space or control character, and no dot segment or encoded separator; the query is a flat object of strings, numbers and booleans.
+4. **Target**: the registered host is resolved by the broker and every address of the answer must be public unicast. A private, loopback, link-local (instance metadata `169.254.169.254`, container credentials `169.254.170.2`), carrier-grade NAT, multicast, reserved or documentation IPv4 address refuses the call, and so does any IPv6 address outside `2000::/3` or inside a special-purpose block, and any IPv4-mapped, NAT64, 6to4 or Teredo form. One bad address in the answer refuses the whole answer. The answer is 403 `target_blocked`.
+5. **Credential**: the secret is read and its value is put in the registered header. The value is printable ASCII, up to 4096 characters, and is never returned or logged.
+6. **Request**: the connection goes to the address that was checked (the socket's lookup returns only that address), with the certificate verified against the registered host name, TLS 1.2 or later and port 443. A 3xx answer is refused with 502 `redirect_refused` and its `Location` is not followed or shown. The request is cut off after 10 seconds (504 `upstream_timeout`) and the response after 1 MiB (502 `response_too_large`).
+
+The answer is `{ status, headers: { contentType, etag, lastModified, retryAfter }, bodyEncoding: "utf8" | "base64", body }`. An upstream 4xx or 5xx is returned as data, not as an error. No cookie or other response header reaches the agent. The caps are per integration: 60 calls a minute and 5000 a day (framework step 3).
+
+Limits to know. The IAM grant of the broker role is `secretsmanager:GetSecretValue` on `/citadel/integrations/*/cap-http/*` in this account and region: IAM cannot name the organisation, because one role serves every organisation, so the organisation is pinned in the handler before the secret is requested, and a secret named under another organisation's `cap-http/` path is refused (`backend/src/capabilities/http/endpoints.ts`). The pin is the organisation, not the endpoint: the check does not tie a secret to the endpoint that names it, so an endpoint of an integration may name any `cap-http/` secret of the same organisation. The grant is a wildcard where the organisation id goes, and a compromised broker reads every organisation's `cap-http/` secrets; this is RR-19 in [RISK_REGISTER.md](RISK_REGISTER.md). Whoever can update an integration can change its endpoints, as with any configuration; the broker only holds each call to what is registered at that moment. The credential goes to the registered host and to no other. The broker does not stop agent code from opening its own connections: `requests` is still on the code validator's allowlist, and whether the worker has direct internet egress is the open question of CIT-781. Until that is closed, the broker limits what goes through it and nothing else. Registered hosts must be public: an endpoint behind a private address is refused by design.
+
+### The MCP broker (`cap-mcp`, CIT-788)
+
+`citadel-cap-mcp-{env}` (`backend/src/lambda/cap-mcp-broker.ts`; logic in `backend/src/capabilities/mcp/`) lets an agent call a tool of an MCP server that the customer runs, for example an IMAP mail server. It exists because an `MCP_SERVER` integration is not callable from an agent run: that integration feeds the shared AgentCore Gateway (which nothing under `arbiter/` calls) and the console's Run tool, and its credential is readable only by the integration resolver and the gateway-registration handler, not by the worker. Through this broker the agent sends `{ endpoint, tool, arguments? }`: a registered name, one of the tools listed for it, and the tool's arguments. There is no field for a URL, a host, a port, a path, a header or a session, and any other key is refused with 400. Citadel holds no mailbox credential: the server the customer runs logs in to the mailbox, and Citadel holds only the secret that lets the broker reach that server.
+
+The operator registers the server on an `AWS_LAMBDA` integration that names the broker, and keeps the credential in a secret. This is a different integration from the `MCP_SERVER` one, and the endpoint config has its own shape (`tools`, not `methods`):
+
+```json
+{
+  "endpoints": {
+    "mailbox": {
+      "baseUrl": "https://mcp.example.com/mcp",
+      "tools": ["list_messages", "read_message"],
+      "secretArn": "arn:aws:secretsmanager:<region>:<account>:secret:/citadel/integrations/<orgId>/cap-mcp/mailbox-XXXXXX",
+      "authHeader": "Authorization"
+    }
+  }
+}
+```
+
+`baseUrl` is the server's MCP endpoint. `secretArn` and `authHeader` are optional (the header defaults to `Authorization`, and may not be one of the request's own framing headers or `Mcp-Session-Id` or `Mcp-Protocol-Version`). The secret's `SecretString` is `{"value": "<the whole header value>"}`. `tools` lists 1 to 64 names of 1 to 64 characters each from `A-Z a-z 0-9 _ . -`. The base URL, the auth header and the secret are validated by the same code as the cap-http endpoints, with the secret under `/citadel/integrations/<this organisation>/cap-mcp/` instead of `cap-http/`: a cap-mcp endpoint cannot name a cap-http secret, and the reverse.
+
+Each call runs these checks in order. A refusal in steps 1 and 2 happens before any DNS lookup, any AWS call and any connection; step 3 refuses after the lookup and before the secret is read and before any connection:
+
+1. **Request**: only the keys `endpoint`, `tool` and `arguments`; the tool is a plain name; the arguments are a JSON object (default `{}`); the whole request is at most 64 KiB.
+2. **Registration and tool**: the endpoint is registered on this integration and the registration is safe (as for cap-http), and the tool is one the endpoint lists (403 `tool_not_allowed`).
+3. **Target**: the registered host is resolved once and every address must be public unicast, as for cap-http (403 `target_blocked`).
+4. **Credential**: the secret is read and its value goes in the registered header of each request of the session.
+5. **Session** (MCP streamable HTTP, protocol 2025-06-18, 2025-03-26 accepted in the answer): `initialize`, the `notifications/initialized` notification, one `tools/call`, and a `DELETE` that ends the session when the server gave a session id. Every request goes to the address that was checked, on port 443, with the certificate verified against the registered host name, and no redirect is followed (502 `redirect_refused`). A request is cut off after 10 seconds and its response after 1 MiB; the whole session runs under an 18 second budget (504 `upstream_timeout`), and a call never sends more than four requests to the server. The server's answer may be JSON or an event stream; the message with the call's id is the answer.
+
+The answer is `{ "result": <the tool's result> }`, or `{ "error": { "code", "message" } }` when the server answers the call with a JSON-RPC error (the message is cut at 512 characters). A tool that fails inside the server reports it in its own result (`isError`), which is returned as data. Other failures are short codes: `invalid_request`, `endpoint_not_registered`, `endpoint_invalid`, `tool_not_allowed`, `target_blocked`, `dns_failed`, `auth_secret_unavailable`, `auth_secret_invalid`, `upstream_unreachable`, `upstream_unauthorized` (the server answered 401 or 403), `initialize_failed`, `protocol_unsupported`, `session_expired`, `upstream_error`, `bad_upstream_response`, `response_too_large`, `redirect_refused` and `upstream_timeout`. The caps are per integration: 30 calls a minute and 2000 a day (framework step 3). A call can take up to 30 seconds (the broker's own limit): the helper's default timeout of 30 seconds is enough, and a smaller one cuts the call short.
+
+What a compromised agent can reach: only the endpoints registered on its own integration, and on each only the listed tools, with any arguments, under the per-integration caps. It cannot read the secret, name a URL, or reach another organisation's endpoint or secret. The tool allowlist is the only control on what the tool does: list the tools that read mail and leave out the ones that move or delete it. The text of a mail the tool returns is data from a third party and can contain instructions aimed at the agent.
+
+Limits to know. The IAM grant of the broker role is `secretsmanager:GetSecretValue` on `/citadel/integrations/*/cap-mcp/*` in this account and region (and the cap-http broker role holds the same on `cap-http/*` only): IAM cannot name the organisation, because one role serves every organisation, so the organisation is pinned in the handler before the secret is requested. Whoever can update an integration can change its endpoints and tools, as with any configuration. Servers that need OAuth 2.0 are not supported, because the credential is one static header value. A server that keeps its response stream open after the answer ends in 504, because the response is read to its end under the time cap; server-initiated requests and notifications on that stream are ignored (the broker declares no client capabilities). The broker does not stop agent code from opening its own connections: `requests` is still on the code validator's allowlist, and whether the worker has direct internet egress is the open question of CIT-781 (RR-17). Until that is closed, the broker limits what goes through it and nothing else. Registered hosts must be public. The operator steps for one environment are in [INTEGRATION_SETUP.md](INTEGRATION_SETUP.md#aws-lambda): create the integration, then the secret.
+
+### Calling a broker from agent code (CIT-784)
+
+Agent code calls a broker through `common.capabilities` (`arbiter/common/capabilities.py`), the only module under `common` that the code validator allows besides `common.ddb_marshalling`. `call_capability(role_arn, function_url, request, timeout=30)` assumes the integration role, signs one POST with SigV4 (service `lambda`), and returns the broker's JSON answer. The caller passes the role and the URL; the module reads no environment variable.
+
+It is not a general signed HTTP client. Each of these is refused with a `CapabilityCallError` (a short `code`, plus the broker's `status` when there was an answer) before the first STS or HTTP call: a role that is not `citadel-int-<lowercase uuid>`; a URL that is not exactly `https://<32 lowercase letters or digits>.lambda-url.<region>.on.aws/` (no other scheme, host, port, user, path, query or fragment); a request that is not a JSON object with string keys, or is over 256 KiB (the broker's own limit); a timeout outside 0 to 300 seconds. Redirects are not followed and an answer over 6 MiB is refused. An error carries no credential and no response body: a failed role assumption and a transport failure get fixed codes, and a broker error keeps its own code only when it is a short lower-case token.
+
+The helper imports only modules the validator allows in agent code, because agent code can reach every name the module binds. The validator itself is unchanged apart from the one entry `common.capabilities`: `urllib.request`, `smtplib`, `imaplib`, `open` and the rest of `common` are still refused. Tests: `arbiter/common/__tests__/test_capabilities.py` and `arbiter/fabricator/__tests__/test_code_validation_capabilities.py`.
+
 ## File Locations
 
 | File | Purpose |
@@ -287,9 +421,10 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 | `backend/src/lambda/agent-credential-vender.ts` | Credential vender Lambda handler |
 | `backend/src/utils/policy-manager.ts` | PolicyManager (IAM role lifecycle) |
 | `backend/src/utils/policy-helpers.ts` | `computeAgentPolicies()` |
-| `arbiter/workerWrapper/index.py` | Python worker wrapper (spawns subprocess) |
-| `arbiter/workerWrapper/agent_runner.py` | Subprocess runner (executes agent code) |
-| `backend/lib/arbiter-stack.ts` | CDK infrastructure for both Lambdas |
+| `arbiter/workerWrapper/index.py` | Python worker wrapper (invokes the agent runner function) |
+| `arbiter/workerWrapper/agent_runner_host.py` | Handler of the agent runner function (builds the child environment, spawns the child) |
+| `arbiter/workerWrapper/agent_runner.py` | Child script (executes agent code) |
+| `backend/lib/arbiter-stack.ts` | CDK infrastructure for both Lambdas and the agent runner function |
 | `backend/src/lambda/__tests__/agent-credential-vender.test.ts` | Unit tests |
 | `arbiter/stepRunner/executor.py` | Step Runner orchestration (dispatch, completion, cancellation) |
 | `arbiter/stepRunner/timeout_watchdog.py` | Scheduled execution-timeout sweep |
@@ -297,3 +432,13 @@ Workflow node dispatch reuses the subprocess isolation described above. The work
 | `backend/src/lambda/workflow-progress-fanout.ts` | Progress fan-out to AppSync |
 | `backend/src/lambda/seed-blueprints/index.ts` | Seed blueprint loader |
 | `backend/lib/backend-stack.ts` | CDK infrastructure for the resolvers, fan-out, and blueprint seeding |
+| `backend/src/capabilities/` | Capability broker framework: identity, integration lookup, counters, `createCapabilityBroker` |
+| `backend/lib/capability-broker.ts` | CDK constructs for a broker and the shared counters table |
+| `backend/src/capabilities/docparse/`, `backend/lib/docparse-capability.ts`, `arbiter/docparse/` | `cap-docparse` (see [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md)) |
+| `backend/src/utils/ds-read-twin.ts`, `backend/scripts/backfill-datastore-read-twins.ts` | The read-only twin role `citadel-ds-ro-<id>` of an S3 data store, which `cap-docparse` reads through (see [DOCUMENT_BROKER.md](DOCUMENT_BROKER.md#how-the-object-is-read)) |
+| `backend/src/capabilities/__tests__/` and `backend/test/capability-broker.test.ts` | Framework and template tests |
+| `backend/src/capabilities/mail/` | `cap-mail` ([CAP_MAIL.md](CAP_MAIL.md)): addresses and allowlist, the capability, SES and the sender |
+| `backend/src/capabilities/http/` | `cap-http`: registered endpoints and paths (`endpoints.ts`), address check (`ip-guard.ts`), pinned HTTPS transport (`transport.ts`), the capability (`handler.ts`), DNS and Secrets Manager (`deps.ts`) |
+| `backend/src/lambda/cap-http-broker.ts` | Entry of the `cap-http` broker |
+| `backend/src/capabilities/http/__tests__/`, `backend/src/lambda/__tests__/cap-http-broker.test.ts` and `backend/test/cap-http-broker-stack.test.ts` | `cap-http` unit, end-to-end (faked) and template tests |
+| `arbiter/common/capabilities.py` | Agent-side helper: assume the integration role, sign and POST to a broker |

@@ -32,8 +32,8 @@ def test_dimension_keys_are_pinned():
     assert mc.DIMENSION_AGENT_ID == 'AgentId'
 
 
-def test_legacy_agent_key_fallback_metric_is_pinned():
-    assert mc.METRIC_LEGACY_AGENT_KEY_FALLBACK == 'LegacyAgentKeyFallback'
+def test_unbound_agent_code_refused_metric_is_pinned():
+    assert mc.METRIC_UNBOUND_AGENT_CODE_REFUSED == 'UnboundAgentCodeRefused'
 
 
 def test_constitution_table_mismatch_metric_is_pinned():

@@ -48,6 +48,9 @@ import {
   hasRoleFromEvent,
 } from "../utils/auth-event";
 import { auditCrossOrg } from "../utils/platform-admin-audit";
+import { adminWriteRefused } from "../utils/platform-admin-confinement";
+import { resolveKind } from "../utils/citadel-kind";
+import { callerMayReadRecordById } from "../utils/record-visibility";
 import { probeReachability } from "../utils/reachability-probe";
 import { v4 as uuidv4 } from "uuid";
 import { publishEvent, EventTypes } from "../utils/events";
@@ -77,6 +80,15 @@ import {
   stampPlatformTargetApproval,
 } from "../utils/import-invoke-identity";
 import { isCrossAccountRoleArn } from "../utils/trust-path";
+import { PolicyManager } from "../utils/policy-manager";
+import {
+  importRoleContextFromEnv,
+  mintImportInvokeRole,
+  syncImportInvokeRole,
+  usesPlatformInvokeRole,
+  withEphemeralImportInvokeCredentials,
+  type ImportRoleContext,
+} from "../utils/import-invoke-role";
 import { assumeInspectedCredentials } from "../utils/cross-account-trust-guard";
 import type { CrossAccountHop } from "../utils/cross-account-hops";
 import {
@@ -160,7 +172,6 @@ export interface TestImportedAgentInput {
   invocationTarget: string;
   invocationAuthMode?: string;
   invocationAuthHeader?: string;
-  invocationSecretRef?: string;
   /** RAW secret used for THIS test only — resolved transiently, never persisted. */
   invocationSecret?: string;
   invocationMode?: string;
@@ -173,8 +184,6 @@ export interface TestImportedAgentInput {
    * credentials. Not a secret — the role must trust Citadel.
    */
   invocationRoleArn?: string;
-  /** STS ExternalId forwarded when assuming {@link invocationRoleArn}. */
-  invocationExternalId?: string;
   prompt?: string;
 }
 
@@ -334,7 +343,6 @@ interface ImportAgentEvent {
     agentId?: unknown;
     importId?: unknown;
     discoveryRoleArn?: unknown;
-    discoveryExternalId?: unknown;
   };
   identity?: ImportEventIdentity;
 }
@@ -527,6 +535,24 @@ function parseManifestInput(value: unknown): Record<string, unknown> {
 }
 
 /**
+ * CIT-776: a stored invocation secret is never resolved from a reference the
+ * client names. A reference is an ARN inside the organisation's secret
+ * namespace, and the only check on it was that namespace, so any architect
+ * could point a test, probe or import at another record's secret and a target
+ * of their own. A caller attaches a secret by submitting `invocationSecret`
+ * (raw, transient on test and probe, stored by the server on import). A blank
+ * value counts as absent.
+ */
+const CLIENT_SECRET_REF_MESSAGE =
+  "invocationSecretRef is not accepted: submit invocationSecret instead";
+
+function rejectClientSecretRef(value: unknown): void {
+  if (asNonEmptyString(value)) {
+    throw new Error(CLIENT_SECRET_REF_MESSAGE);
+  }
+}
+
+/**
  * Maps the flat AppSync `ImportAgentInput` into the nested import descriptor
  * consumed by {@link importAgent}: `{ name, manifest, invocation:{ protocol,
  * target, auth:{ mode, secretRef }, mode, region, account }, origin:{ sourceArn,
@@ -602,17 +628,15 @@ export function buildImportDescriptor(input: unknown): Record<string, unknown> {
   );
   if (invocationAnalysisRoleArn)
     descriptor.invocationAnalysisRoleArn = invocationAnalysisRoleArn;
-  // Optional operator-supplied CROSS-ACCOUNT INVOKE role + STS external id
-  // (US-IMP Phase-2 keystone). Carried as top-level descriptor fields — mirroring
-  // invocationAnalysisRoleArn — so importAgent can stamp them onto
-  // invocation.roleArn / invocation.externalId. Kept OFF the nested invocation
-  // here so the flat→nested stamp stays single-sourced in importAgent. Neither is
-  // sensitive (the role must trust Citadel and is externalId-gated).
+  // Optional operator-supplied CROSS-ACCOUNT INVOKE role (US-IMP Phase-2
+  // keystone). Carried as a top-level descriptor field — mirroring
+  // invocationAnalysisRoleArn — so importAgent can stamp it onto
+  // invocation.roleArn. Kept OFF the nested invocation here so the flat→nested
+  // stamp stays single-sourced in importAgent. Not sensitive (the role must
+  // trust Citadel and is externalId-gated). There is no external id input: the
+  // platform presents the organisation's own id (CIT-504).
   const invocationRoleArn = asTrimmedString(flat.invocationRoleArn);
   if (invocationRoleArn) descriptor.invocationRoleArn = invocationRoleArn;
-  const invocationExternalId = asNonEmptyString(flat.invocationExternalId);
-  if (invocationExternalId)
-    descriptor.invocationExternalId = invocationExternalId;
   return descriptor;
 }
 
@@ -756,7 +780,6 @@ export const handler = async (
           ref,
           event,
           asTrimmedString(event.arguments?.discoveryRoleArn),
-          asNonEmptyString(event.arguments?.discoveryExternalId),
           correlationId,
         );
       }
@@ -817,7 +840,6 @@ export const handler = async (
         const discoveryExternalId = await resolveDiscoveryExternalId(
           event,
           discoveryRoleArn,
-          event.arguments?.discoveryExternalId,
           "import-describe",
         );
         return await describeAgentCandidate(
@@ -1093,9 +1115,8 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
 /**
  * The external id a discovery hop presents when it assumes `discoveryRoleArn`
  * (CIT-478, CIT-406 slice 2): the caller organisation's id, minted by the
- * platform. The tenant does not choose it, so a client-supplied
- * `discoveryExternalId` is rejected the way {@link rejectClientExternalId}
- * rejects it on the invoke, attest and test hops, with or without a role.
+ * platform. The tenant does not choose it: no discovery operation takes an
+ * external id argument (CIT-504).
  *
  * Returns `undefined` when no role is supplied (a same-account hop assumes
  * nothing). A discovery hop has no stored record, so there is no legacy id to
@@ -1107,10 +1128,8 @@ function asManifestInput(value: unknown): string | Record<string, unknown> {
 async function resolveDiscoveryExternalId(
   event: ImportAgentEvent,
   discoveryRoleArn: string | undefined,
-  clientExternalId: unknown,
   hop: ExternalIdHop,
 ): Promise<string | undefined> {
-  rejectClientExternalId(asNonEmptyString(clientExternalId));
   if (!discoveryRoleArn) return undefined;
   const callerOrg = await extractOrgFromEvent(event);
   return resolveHopExternalId({ org: callerOrg ?? "", hop });
@@ -1150,7 +1169,6 @@ async function discoverAgents(
       const discoveryExternalId = await resolveDiscoveryExternalId(
         event,
         discoveryRoleArn,
-        flat.discoveryExternalId,
         "import-discover",
       );
       const candidates = await tagScanDiscover({
@@ -1348,6 +1366,31 @@ async function describeAgentCandidate(
   return JSON.stringify(descriptor);
 }
 
+// ─── Per-import invoke roles (CIT-218) ───────────────────────────────────────
+
+let importRolePolicyManager: PolicyManager | undefined;
+
+/** One PolicyManager per Lambda container, built on first use. */
+function getImportRolePolicyManager(): PolicyManager {
+  importRolePolicyManager ??= new PolicyManager();
+  return importRolePolicyManager;
+}
+
+/**
+ * The account and region the invoke roles are minted for. Throws when the
+ * deployment does not know its own account: a platform-approved target cannot
+ * have been approved without it, so this never fires for a valid record.
+ */
+function requireImportRoleContext(): ImportRoleContext {
+  const ctx = importRoleContextFromEnv();
+  if (!ctx) {
+    throw new Error(
+      "ACCOUNT_ID is not set: cannot create the invoke role of an imported agent",
+    );
+  }
+  return ctx;
+}
+
 /**
  * Registers an externally-owned agent into the Registry, resolving collisions
  * against existing records in the caller's organization.
@@ -1435,13 +1478,13 @@ export async function importAgent(
   if (analysisRoleArn) {
     invocation.analysisRoleArn = analysisRoleArn;
   }
-  // Optional operator-supplied CROSS-ACCOUNT INVOKE role + STS external id
-  // (US-IMP Phase-2 keystone). When the caller provides them at import time,
-  // stamp them onto the invocation block so the persisted record carries the
-  // cross-account target: the later activation trust-path + invoke paths read
-  // invocation.roleArn (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and
-  // assume it (externalId-gated). Omitted ⇒ left unset (back-compat: existing
-  // same-account imports unchanged). Not secrets — the role must trust Citadel
+  // Optional operator-supplied CROSS-ACCOUNT INVOKE role (US-IMP Phase-2
+  // keystone). When the caller provides it at import time, stamp it onto the
+  // invocation block so the persisted record carries the cross-account target:
+  // the later activation trust-path + invoke paths read invocation.roleArn
+  // (isCrossAccountRoleArn vs ACCOUNT_ID) to detect and assume it
+  // (externalId-gated). Omitted ⇒ left unset (back-compat: existing
+  // same-account imports unchanged). Not a secret — the role must trust Citadel
   // and is externalId-gated — so the role ARN is persisted verbatim alongside
   // the other invocation fields; the external id is NOT (see below).
   // (testImportedAgent/probe map these via buildTestInvocationDescriptor; this
@@ -1453,14 +1496,18 @@ export async function importAgent(
   // The external id is a confused-deputy control and is minted by the
   // platform, one per organisation: Citadel presents the organisation's id at
   // every hop (invoke, attestation, test), so a tenant-supplied value is
-  // rejected (flat field or smuggled into the nested invocation block) and the
-  // record stores no id at all. A stale reference from a client is dropped.
-  rejectClientExternalId(
-    asNonEmptyString(root.invocationExternalId) ??
-      asNonEmptyString(invocation.externalId),
-  );
+  // rejected and the record stores no id at all. The GraphQL input has no
+  // external id field (CIT-504); the nested `invocation` block arrives as
+  // AWSJSON, which the schema does not validate, so a value smuggled into it is
+  // refused here. A stale reference from a client is dropped.
+  rejectClientExternalId(asNonEmptyString(invocation.externalId));
   delete invocation.externalId;
   delete invocation.externalIdRef;
+  // CIT-776: the secret reference on the record is minted below from the raw
+  // secret; one the caller names is refused, before anything is stored.
+  rejectClientSecretRef(
+    isRecord(invocation.auth) ? invocation.auth.secretRef : undefined,
+  );
   // Fail closed up front for a cross-account role: its hops can only succeed if
   // the organisation's id resolves, so refuse the record rather than persist
   // an import that can never be invoked. (The IAM policy condition
@@ -1552,18 +1599,50 @@ export async function importAgent(
       orgId,
     });
 
+  // CIT-775: a conflict match must be a record the caller may touch through the
+  // agent mutators, the same rules `updateAgent` applies: kind agent only (an app
+  // or tool record shares the registry with agents), and another user's DRAFT
+  // only for an admin. A record that fails the rule is skipped, so it is never
+  // returned as `existingId`, linked or replaced, and the import runs as if it
+  // were absent.
+  const callerMayMatch = async (rec: RegistryRecord): Promise<boolean> => {
+    if (resolveKind(rec) !== "agent") return false;
+    if (rec.status !== "DRAFT") return true;
+    const stored = registryService.deserializeCustomMetadata<
+      Record<string, unknown>
+    >(rec.customDescriptorContent ?? null, {});
+    return callerMayReadRecordById(event, {
+      status: rec.status,
+      orgId,
+      createdBy:
+        typeof stored.createdBy === "string" ? stored.createdBy : undefined,
+    });
+  };
+  const firstMatchable = async (
+    candidates: RegistryRecord[],
+  ): Promise<RegistryRecord | undefined> => {
+    for (const rec of candidates) {
+      if (await callerMayMatch(rec)) return rec;
+    }
+    return undefined;
+  };
+
   let match: RegistryRecord | undefined;
   let reason: ImportConflictReason | undefined;
 
   if (inputSourceArn) {
-    match = orgRecords.find(
-      (rec) =>
-        readMeta(registryService, rec).origin?.sourceArn === inputSourceArn,
+    match = await firstMatchable(
+      orgRecords.filter(
+        (rec) =>
+          readMeta(registryService, rec).origin?.sourceArn === inputSourceArn,
+      ),
     );
     if (match) reason = "sourceArn";
   }
   if (!match) {
-    const nameMatch = orgRecords.find((rec) => rec.name === name);
+    const nameMatch = await firstMatchable(
+      orgRecords.filter((rec) => rec.name === name),
+    );
     if (nameMatch) {
       match = nameMatch;
       reason = "name";
@@ -1718,6 +1797,40 @@ export async function importAgent(
     // TODO(agent-import): invoke-side secretRef resolution is a follow-up
   };
 
+  // CIT-218: a record that may invoke a platform-account target with the
+  // platform identity gets its own invoke role, scoped to that one target.
+  // Written after the record (the record id names the role); a failure removes
+  // the record again so no import exists that cannot be invoked.
+  const mintInvokeRoleForNewRecord = async (
+    recordId: string,
+  ): Promise<void> => {
+    const ctx = importRoleContextFromEnv();
+    if (!ctx || !usesPlatformInvokeRole(invocation, ctx)) return;
+    try {
+      await mintImportInvokeRole(
+        getImportRolePolicyManager(),
+        { roleId: recordId, orgId, invocation },
+        ctx,
+      );
+    } catch (err) {
+      console.error(
+        "agent-import-resolver: invoke role mint failed; removing the new record",
+        err,
+      );
+      try {
+        await registryService.deleteResource("agent", recordId);
+      } catch (cleanupErr) {
+        console.error(
+          "agent-import-resolver: could not remove the record after a failed role mint",
+          cleanupErr,
+        );
+      }
+      throw new Error(
+        "Failed to create the invoke role of the imported agent; the import was not saved",
+      );
+    }
+  };
+
   if (match && reason) {
     // Conflict detected but no resolution chosen → ask the caller to pick.
     if (!onConflict) {
@@ -1757,23 +1870,58 @@ export async function importAgent(
       }
       await ensureInvocationSecretStored();
       const adrId = await createImportAdrBestEffort();
-      const replaced = await registryService.updateResource(
-        "agent",
-        match.recordId,
-        {
-          name,
-          description: buildConfigDescription(
+      // CIT-218: the role follows the record's new target (or goes, when the
+      // replacement is not a platform-account target). Done before the write so
+      // a refusal changes nothing; undone if the write itself fails.
+      const priorInvocation = readMeta(registryService, match).invocation;
+      const roleCtx = importRoleContextFromEnv();
+      const roleNeeded =
+        roleCtx !== undefined &&
+        (usesPlatformInvokeRole(invocation, roleCtx) ||
+          usesPlatformInvokeRole(priorInvocation, roleCtx));
+      if (roleNeeded) {
+        await syncImportInvokeRole(
+          getImportRolePolicyManager(),
+          { roleId: match.recordId, orgId, invocation },
+          requireImportRoleContext(),
+        );
+      }
+      let replaced: RegistryRecord;
+      try {
+        replaced = await registryService.updateResource(
+          "agent",
+          match.recordId,
+          {
             name,
-            manifest,
-            invocation,
-            origin,
-          ),
-          customMetadata: await buildStampedCustomMetadata(
-            adrId,
-            carriedPublication,
-          ),
-        },
-      );
+            description: buildConfigDescription(
+              name,
+              manifest,
+              invocation,
+              origin,
+            ),
+            customMetadata: await buildStampedCustomMetadata(
+              adrId,
+              carriedPublication,
+            ),
+          },
+        );
+      } catch (err) {
+        if (roleNeeded && priorInvocation) {
+          try {
+            await syncImportInvokeRole(
+              getImportRolePolicyManager(),
+              { roleId: match.recordId, orgId, invocation: priorInvocation },
+              requireImportRoleContext(),
+            );
+          } catch (restoreErr) {
+            console.error(
+              "agent-import-resolver: could not restore the invoke role after a failed replace",
+              restoreErr,
+            );
+          }
+        }
+        throw err;
+      }
       const config = registryService.mapToAgentConfig(replaced);
       await grantAuthorityBestEffort(replaced.recordId);
       await emitRegistered(config);
@@ -1795,6 +1943,7 @@ export async function importAgent(
         ),
         customMetadata: await buildStampedCustomMetadata(adrId),
       });
+      await mintInvokeRoleForNewRecord(copied.recordId);
       const config = registryService.mapToAgentConfig(copied);
       await grantAuthorityBestEffort(copied.recordId);
       await emitRegistered(config);
@@ -1811,6 +1960,7 @@ export async function importAgent(
     description: buildConfigDescription(name, manifest, invocation, origin),
     customMetadata: await buildStampedCustomMetadata(adrId),
   });
+  await mintInvokeRoleForNewRecord(created.recordId);
   const config = registryService.mapToAgentConfig(created);
   await grantAuthorityBestEffort(created.recordId);
   await emitRegistered(config);
@@ -1878,6 +2028,16 @@ export async function attestAgentImport(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${agentId}`);
     }
+  } else if (
+    // A platform admin gets an organisation check only (CIT-657 PR 6,
+    // decision 67cfcecc P4 B), staged by the role-gate mode.
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#attestAgentImport",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${agentId}`);
   }
   auditCrossOrg(
     event,
@@ -2009,6 +2169,14 @@ export async function probeImportReachability(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#probeImportReachability",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,
@@ -2169,6 +2337,14 @@ async function loadImportForGatewayOp(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#loadImportForGatewayOp",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,
@@ -2480,13 +2656,10 @@ function buildTestInvocationDescriptor(
   };
   const authHeader = asNonEmptyString(flat.invocationAuthHeader);
   if (authHeader) auth.header = authHeader;
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
   if (hasRawSecret) {
     // Transient ref so the adapter calls resolveSecret (which returns the raw
-    // value). Prefer a supplied ref name; else a clearly-labelled sentinel.
-    auth.secretRef = secretRef ?? TRANSIENT_TEST_SECRET_REF;
-  } else if (secretRef) {
-    auth.secretRef = secretRef;
+    // value): a clearly-labelled sentinel, never a client-named reference.
+    auth.secretRef = TRANSIENT_TEST_SECRET_REF;
   }
 
   const invocation: AgentInvocationBlock = {
@@ -2515,9 +2688,8 @@ function buildTestInvocationDescriptor(
   const analysisRoleArn = asTrimmedString(flat.invocationAnalysisRoleArn);
   if (analysisRoleArn) invocation.analysisRoleArn = analysisRoleArn;
   // The external id is the organisation's, minted by the platform and applied
-  // when the role is assumed (see buildInvokeRegistryFor); a tenant-supplied
-  // value is rejected.
-  rejectClientExternalId(asNonEmptyString(flat.invocationExternalId));
+  // when the role is assumed (see buildInvokeRegistryFor). The input carries no
+  // external id field (CIT-504).
 
   const origin: AgentOrigin = {
     substrate: "test-invoke",
@@ -2625,9 +2797,8 @@ async function buildInvokeRegistryFor(
  *
  * Secret handling is TRANSIENT (RD1, least-privilege invariant 2): a RAW
  * `invocationSecret` is resolved by an in-memory closure that returns it
- * verbatim and is discarded when the call returns; a pre-existing
- * `invocationSecretRef` is resolved on demand via {@link getAgentInvocationSecret}.
- * Nothing is written to Secrets Manager or the Registry. The raw value is NEVER
+ * verbatim and is discarded when the call returns; a client-named
+ * `invocationSecretRef` is refused (CIT-776). Nothing is written to Secrets Manager or the Registry. The raw value is NEVER
  * logged, and the candidate's UNTRUSTED output is ALWAYS passed through
  * {@link sanitizeUntrustedAgentOutput} before it is returned.
  */
@@ -2655,8 +2826,9 @@ export async function testImportedAgent(
   ) {
     requireAdminForPlatformIdentity(event, "testImportedAgent");
   }
+  // CIT-776: refused like the gates above, before any secret is read.
+  rejectClientSecretRef(flat.invocationSecretRef);
   const rawSecret = asNonEmptyString(flat.invocationSecret);
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
   const start = Date.now();
   try {
@@ -2668,16 +2840,12 @@ export async function testImportedAgent(
       throw new Error("testImportedAgent: invocationTarget is required");
 
     // Transient secret resolver — NEVER persisted. A RAW secret is returned
-    // verbatim (ref ignored); else a provided ref is fetched on demand; else no
-    // resolver is wired (the adapter invokes without an auth header).
+    // verbatim; else no resolver is wired (the adapter invokes without an auth
+    // header).
     let resolveSecret: ((ref: string) => Promise<string>) | undefined;
     const callerOrgId = await extractOrgFromEvent(event);
     if (rawSecret) {
       resolveSecret = async () => rawSecret;
-    } else if (secretRef) {
-      if (!callerOrgId) throw new Error("Access denied");
-      resolveSecret = (ref: string) =>
-        getAgentInvocationSecret(ref, callerOrgId);
     }
 
     // Build the candidate's invocation descriptor first so its (possibly
@@ -2693,19 +2861,44 @@ export async function testImportedAgent(
     // with the assumed credentials; otherwise it is the current same-account
     // registry. A cross-account assume failure THROWS and is caught below as a
     // normal { ok:false, error } result (never a thrown 500).
-    const registry = await buildInvokeRegistryFor(
-      descriptor.invocation,
-      resolveSecret,
-      callerOrgId,
-    );
-    const adapter = registry.resolve(descriptor.invocation.protocol);
-    const resp = await adapter.invoke(
-      {
-        prompt: asNonEmptyString(flat.prompt) ?? "ping",
-        sessionId: `import-test-${uuidv4()}`,
-      },
-      descriptor,
-    );
+    const invokeCandidate = async (
+      registry: ReturnType<typeof buildDefaultAgentSourceRegistry>,
+    ) =>
+      registry.resolve(descriptor.invocation.protocol).invoke(
+        {
+          prompt: asNonEmptyString(flat.prompt) ?? "ping",
+          sessionId: `import-test-${uuidv4()}`,
+        },
+        descriptor,
+      );
+    // CIT-218: an approved platform-account target is invoked under a role
+    // minted for this one test and scoped to this one target, never under the
+    // Lambda's own identity. The role is deleted when the call returns.
+    const platformCtx = importRoleContextFromEnv();
+    const resp =
+      platformCtx && usesPlatformInvokeRole(descriptor.invocation, platformCtx)
+        ? await withEphemeralImportInvokeCredentials(
+            getImportRolePolicyManager(),
+            {
+              orgId: callerOrgId ?? "",
+              invocation: descriptor.invocation,
+            },
+            platformCtx,
+            (credentialProvider) =>
+              invokeCandidate(
+                buildDefaultAgentSourceRegistry({
+                  resolveSecret,
+                  credentialProvider,
+                }),
+              ),
+          )
+        : await invokeCandidate(
+            await buildInvokeRegistryFor(
+              descriptor.invocation,
+              resolveSecret,
+              callerOrgId,
+            ),
+          );
     // The candidate is an UNTRUSTED foreign agent — neutralize injection markers
     // in its output before it re-enters our flow / reaches the caller.
     const sanitized = sanitizeUntrustedAgentOutput(resp.output);
@@ -2845,19 +3038,16 @@ export async function probeAgentCandidate(
     requireAdminForPlatformIdentity(event, "probeAgentCandidate");
   }
 
+  // CIT-776: refused like the gate above, before any secret is read.
+  rejectClientSecretRef(flat.invocationSecretRef);
   const rawSecret = asNonEmptyString(flat.invocationSecret);
-  const secretRef = asNonEmptyString(flat.invocationSecretRef);
 
   // Transient secret resolver — NEVER persisted (identical to testImportedAgent):
-  // a RAW secret is returned verbatim (ref ignored); else a provided ref is
-  // fetched on demand; else no resolver is wired.
+  // a RAW secret is returned verbatim; else no resolver is wired.
   let resolveSecret: ((ref: string) => Promise<string>) | undefined;
   const callerOrgId = await extractOrgFromEvent(event);
   if (rawSecret) {
     resolveSecret = async () => rawSecret;
-  } else if (secretRef) {
-    if (!callerOrgId) throw new Error("Access denied");
-    resolveSecret = (ref: string) => getAgentInvocationSecret(ref, callerOrgId);
   }
 
   // The operator-supplied invocation block (carries the optional invoke role).
@@ -2912,14 +3102,33 @@ export async function probeAgentCandidate(
   try {
     // The dry-run reuses the registry built above (assumed credentials when a
     // cross-account role was supplied), so it signs as the same identity.
-    const invokeAdapter = probeRegistry.resolve(probeInvocation.protocol);
-    const resp = await invokeAdapter.invoke(
-      {
-        prompt: asNonEmptyString(flat.prompt) ?? PROBE_PROMPT,
-        sessionId: `import-probe-${uuidv4()}`,
-      },
-      invokeDescriptor,
-    );
+    const dryRun = (registry: typeof probeRegistry) =>
+      registry.resolve(probeInvocation.protocol).invoke(
+        {
+          prompt: asNonEmptyString(flat.prompt) ?? PROBE_PROMPT,
+          sessionId: `import-probe-${uuidv4()}`,
+        },
+        invokeDescriptor,
+      );
+    // CIT-218: the describe above reads the target's configuration under this
+    // Lambda's identity; the invoke of an approved platform-account target runs
+    // under a role minted for this one probe and scoped to this one target.
+    const platformCtx = importRoleContextFromEnv();
+    const resp =
+      platformCtx && usesPlatformInvokeRole(probeInvocation, platformCtx)
+        ? await withEphemeralImportInvokeCredentials(
+            getImportRolePolicyManager(),
+            { orgId: callerOrgId ?? "", invocation: probeInvocation },
+            platformCtx,
+            (credentialProvider) =>
+              dryRun(
+                buildDefaultAgentSourceRegistry({
+                  resolveSecret,
+                  credentialProvider,
+                }),
+              ),
+          )
+        : await dryRun(probeRegistry);
     // The candidate is an UNTRUSTED foreign agent — neutralize injection markers
     // in its output BEFORE it is merged into / returned from the descriptor.
     const sanitized = sanitizeUntrustedAgentOutput(resp.output);
@@ -3077,8 +3286,8 @@ async function sendManifestProposalToFabricator(
  * the platform identity and is admin only (CIT-479). For a
  * CROSS-ACCOUNT candidate, supply `discoveryRoleArn`: a READ-ONLY role in the
  * TARGET account assumed for the signal-gathering describe, presenting the
- * caller organisation's minted external id (CIT-478). A client-supplied
- * `discoveryExternalId` (the 4th argument) is rejected.
+ * caller organisation's minted external id (CIT-478). The operation takes no
+ * external id argument (CIT-504).
  *
  * @returns `{ requestId, status: 'PENDING' }` on a successful enqueue.
  */
@@ -3086,7 +3295,6 @@ export async function proposeAgentManifestTier3(
   rawRef: string,
   event: ImportAgentEvent,
   rawDiscoveryRoleArn?: string,
-  clientDiscoveryExternalId?: string,
   correlationId: string = uuidv4(),
 ): Promise<Tier3ProposalResult> {
   // Normalise once, before the gates and the describe below compare them.
@@ -3119,12 +3327,10 @@ export async function proposeAgentManifestTier3(
   //    candidate describeAgentCandidate assumes the supplied READ-ONLY discovery
   //    role (externalId-gated) so the describe runs in the target account. We
   //    additionally allow-list ONLY safe fields into the enqueued signals.
-  //    CIT-478: the id presented is the organisation's. The 4th argument is the
-  //    client's `discoveryExternalId`; it is rejected, never forwarded.
+  //    CIT-478: the id presented is the organisation's, never the client's.
   const orgExternalId = await resolveDiscoveryExternalId(
     event,
     discoveryRoleArn,
-    clientDiscoveryExternalId,
     "import-propose",
   );
   const descriptor = JSON.parse(
@@ -3207,6 +3413,14 @@ export async function acceptProposedManifestTier3(
     if (!callerOrg || meta.orgId !== callerOrg) {
       throw new Error(`Agent not found: ${importId}`);
     }
+  } else if (
+    await adminWriteRefused(
+      event,
+      "agent-import-resolver#acceptProposedManifestTier3",
+      meta.orgId,
+    )
+  ) {
+    throw new Error(`Agent not found: ${importId}`);
   }
   auditCrossOrg(
     event,

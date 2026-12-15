@@ -92,6 +92,11 @@ const AGENT_ID = "agentrecid01";
 const ORGS_TABLE = "citadel-orgs-test";
 const NOT_FOUND = "Agent not found in registry or legacy catalog";
 
+// The organisation of the seeded app: an admin writes its own organisation, so
+// the admin caller below belongs to it (CIT-657 PR 6). The comparison under
+// test is the agent's organisation against the app's.
+let seededAppOrg = "Default";
+
 function makeEvent(
   fieldName: string,
   args: Record<string, unknown>,
@@ -104,6 +109,7 @@ function makeEvent(
   if (admin) {
     claims["custom:role"] = "admin";
     claims["cognito:groups"] = ["admin"];
+    claims["custom:organization"] = seededAppOrg;
   }
   return {
     info: { fieldName },
@@ -113,6 +119,7 @@ function makeEvent(
 }
 
 function seedApp(orgId: string, bound: boolean): void {
+  seededAppOrg = orgId;
   seedMockRegistry("agent", APP_ID, {
     name: "Test App",
     description: "Test",

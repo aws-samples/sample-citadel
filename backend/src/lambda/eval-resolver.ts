@@ -3,8 +3,8 @@ import {
   extractOrgFromEvent,
   resolveScopedOrgFromEvent,
   canCallerSeeRow,
-  assertRowOrg,
 } from "../utils/auth-event";
+import { assertRowOrg } from "../utils/row-org-access";
 /**
  * EvalSuite / EvalCase resolver (CIT-101).
  *
@@ -223,7 +223,7 @@ async function assertSuiteMutable(
     throw new Error(`EvalSuite not found: ${suiteId}`);
   }
   if (event) {
-    await assertRowOrg(suite, event);
+    await assertRowOrg(suite, event, "write");
   }
   if (
     suite.status === "FROZEN" ||
@@ -499,7 +499,7 @@ export async function freezeEvalSuite(
     throw new Error(`EvalSuite not found: ${suiteId}`);
   }
   if (event) {
-    await assertRowOrg(suite, event);
+    await assertRowOrg(suite, event, "write");
   }
   evalSuiteLifecycle.validateTransition(suite.status, "FROZEN");
 
@@ -529,7 +529,7 @@ export async function archiveEvalSuite(
     throw new Error(`EvalSuite not found: ${suiteId}`);
   }
   if (event) {
-    await assertRowOrg(suite, event);
+    await assertRowOrg(suite, event, "write");
   }
   evalSuiteLifecycle.validateTransition(suite.status, "ARCHIVED");
   return updateSuiteStatus(suiteId, suite.version, "ARCHIVED");
@@ -547,7 +547,7 @@ export async function cloneEvalSuite(
     throw new Error(`EvalSuite not found: ${suiteId}`);
   }
   if (event) {
-    await assertRowOrg(source, event);
+    await assertRowOrg(source, event, "write");
   }
   const cases = await listEvalCases(suiteId);
 
@@ -611,7 +611,7 @@ export async function markEvalSuiteReferenced(
     throw new Error(`EvalSuite not found: ${suiteId}`);
   }
   if (event) {
-    await assertRowOrg(suite, event);
+    await assertRowOrg(suite, event, "write");
   }
   const nextReferences = Array.from(
     new Set([...(suite.references ?? []), referenceId]),

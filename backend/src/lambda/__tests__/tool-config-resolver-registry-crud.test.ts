@@ -146,6 +146,7 @@ import {
   DynamoDBDocumentClient,
   ScanCommand,
   GetCommand,
+  DeleteCommand,
 } from "@aws-sdk/lib-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 const dynamoMock = mockClient(DynamoDBDocumentClient);
@@ -488,7 +489,6 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
           integrationBindings: [
             { integrationId: "int1", integrationType: "SLACK" },
           ],
-          dataStoreBindings: [{ dataStoreId: "ds1", dataStoreType: "S3" }],
         },
         "unknown",
         eventWithOrg,
@@ -499,7 +499,6 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
           integrationBindings: [
             { integrationId: "int1", integrationType: "SLACK" },
           ],
-          dataStoreBindings: [{ dataStoreId: "ds1", dataStoreType: "S3" }],
         }),
       );
     });
@@ -975,15 +974,32 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
 
     // ─── finding adde5b79: submit-not-approve activation (tool parity) ─────
 
+    // CIT-767: only the creator or an admin may change a DRAFT, so these two
+    // tests act as the creator of the stored DRAFT.
+    const creatorEvent = {
+      identity: {
+        sub: "draft-creator",
+        claims: { "custom:organization": "test-org-a" },
+      },
+    };
+    const ownDraft = () => ({
+      ...existingRecord,
+      status: "DRAFT",
+      customDescriptorContent: JSON.stringify({
+        ...JSON.parse(existingRecord.customDescriptorContent as string),
+        createdBy: "draft-creator",
+      }),
+    });
+
     test("DRAFT + active → rejects with 'submit it for review first' (CIT-238: no silent submit)", async () => {
-      const draftRecord = { ...existingRecord, status: "DRAFT" };
+      const draftRecord = ownDraft();
       mockGetResource.mockResolvedValueOnce(draftRecord);
 
       await expect(
         updateToolConfigRegistry(
           { toolId: "tool-1", state: "active" },
           "unknown",
-          eventWithOrg,
+          creatorEvent,
         ),
       ).rejects.toThrow(/Tool is in DRAFT.*submit it for review first/);
 
@@ -1014,14 +1030,14 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
     });
 
     test("metadata is left untouched when DRAFT + active is rejected (no partial drift)", async () => {
-      const draftRecord = { ...existingRecord, status: "DRAFT" };
+      const draftRecord = ownDraft();
       mockGetResource.mockResolvedValue(draftRecord);
 
       await expect(
         updateToolConfigRegistry(
           { toolId: "tool-1", state: "active" },
           "unknown",
-          eventWithOrg,
+          creatorEvent,
         ),
       ).rejects.toThrow(/Tool is in DRAFT/);
 
@@ -1261,6 +1277,158 @@ describe("Registry-backed CRUD functions (tasks 7.2–7.6)", () => {
         deleteToolConfigRegistry("tool-1", eventWithOrg),
       ).rejects.toThrow("Access denied");
       expect(mockDeleteResource).not.toHaveBeenCalled();
+    });
+
+    // CIT-799: the registry delete must remove the tools-table projection row
+    // and the decision side row, or the deleted tool stays listed, runnable
+    // through the legacy fallback and merged into agent credentials.
+    describe("tools-table rows (CIT-799)", () => {
+      const record = {
+        recordId: "tool-1",
+        name: "Tool1",
+        description: "{}",
+        status: "APPROVED",
+        customDescriptorContent: JSON.stringify({ orgId: "test-org-a" }),
+      };
+      const deletedKeys = () =>
+        // The table name is a module-level constant read at import time, before
+        // beforeEach sets TOOLS_CONFIG_TABLE, so only the keys are asserted.
+        dynamoMock.commandCalls(DeleteCommand).map((c) => c.args[0].input.Key);
+
+      test("deletes the projection row and the decision row from the tools table", async () => {
+        mockGetResource.mockResolvedValue(record);
+        mockDeleteResource.mockResolvedValue(undefined);
+        dynamoMock.on(DeleteCommand).resolves({});
+
+        const result = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(result.success).toBe(true);
+        expect(deletedKeys()).toEqual(
+          expect.arrayContaining([
+            { toolId: "tool-1" },
+            { toolId: "decision#tool-1" },
+          ]),
+        );
+        expect(deletedKeys()).toHaveLength(2);
+      });
+
+      test("removes both rows before the registry record", async () => {
+        mockGetResource.mockResolvedValue(record);
+        const order: string[] = [];
+        dynamoMock.on(DeleteCommand).callsFake(() => {
+          order.push("row");
+          return {};
+        });
+        mockDeleteResource.mockImplementation(async () => {
+          order.push("record");
+        });
+
+        await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(order).toEqual(["row", "row", "record"]);
+      });
+
+      test("returns failure and keeps the registry record when the projection row delete fails", async () => {
+        mockGetResource.mockResolvedValue(record);
+        dynamoMock.on(DeleteCommand).rejects(new Error("ddb down"));
+
+        const result = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain("Failed");
+        expect(mockDeleteResource).not.toHaveBeenCalled();
+      });
+
+      test("returns failure and keeps the registry record when only the decision row delete fails", async () => {
+        mockGetResource.mockResolvedValue(record);
+        dynamoMock
+          .on(DeleteCommand, { Key: { toolId: "tool-1" } })
+          .resolves({})
+          .on(DeleteCommand, { Key: { toolId: "decision#tool-1" } })
+          .rejects(new Error("ddb down"));
+
+        const result = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(result.success).toBe(false);
+        expect(mockDeleteResource).not.toHaveBeenCalled();
+      });
+
+      test("a retry after a failed row delete still deletes the record", async () => {
+        mockGetResource.mockResolvedValue(record);
+        mockDeleteResource.mockResolvedValue(undefined);
+        dynamoMock
+          .on(DeleteCommand)
+          .rejectsOnce(new Error("ddb down"))
+          .resolves({});
+
+        const first = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+        const second = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(first.success).toBe(false);
+        expect(second.success).toBe(true);
+        expect(mockDeleteResource).toHaveBeenCalledTimes(1);
+      });
+
+      test("returns failure when the record delete fails after the rows are gone", async () => {
+        mockGetResource.mockResolvedValue(record);
+        dynamoMock.on(DeleteCommand).resolves({});
+        mockDeleteResource.mockRejectedValue(new Error("Registry error"));
+
+        const result = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(result.success).toBe(false);
+        expect(deletedKeys()).toHaveLength(2);
+      });
+
+      test("a cross-org caller deletes nothing", async () => {
+        mockGetResource.mockResolvedValue({
+          ...record,
+          customDescriptorContent: JSON.stringify({ orgId: "other-org" }),
+        });
+        dynamoMock.on(DeleteCommand).resolves({});
+
+        await expect(
+          deleteToolConfigRegistry("tool-1", eventWithOrg),
+        ).rejects.toThrow("Access denied");
+
+        expect(dynamoMock.commandCalls(DeleteCommand)).toHaveLength(0);
+        expect(mockDeleteResource).not.toHaveBeenCalled();
+      });
+
+      test("a tool id with no table row is still deleted (row delete is idempotent)", async () => {
+        mockGetResource.mockResolvedValue(record);
+        mockDeleteResource.mockResolvedValue(undefined);
+        dynamoMock.on(DeleteCommand).resolves({});
+
+        const result = await deleteToolConfigRegistry("tool-1", eventWithOrg);
+
+        expect(result.success).toBe(true);
+        expect(mockDeleteResource).toHaveBeenCalledWith("tool", "tool-1");
+      });
+
+      test("the deleteToolConfig handler route removes the rows too", async () => {
+        mockGetResource.mockResolvedValue(record);
+        mockDeleteResource.mockResolvedValue(undefined);
+        dynamoMock.on(DeleteCommand).resolves({});
+
+        const result = await handler(
+          makeEvent(
+            "deleteToolConfig",
+            { toolId: "tool-1" },
+            {
+              sub: "admin",
+              claims: {
+                "custom:organization": "test-org-a",
+                "custom:role": "admin",
+                "cognito:groups": ["admin"],
+              },
+            },
+          ),
+        );
+
+        expect(result.success).toBe(true);
+        expect(deletedKeys()).toHaveLength(2);
+      });
     });
   });
 

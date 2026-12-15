@@ -16,11 +16,13 @@
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { extractOrgFromEvent, isAdminFromEvent } from "./auth-event";
+import { assertLiveAuthorityOnce } from "./live-authz-event";
 import { projectAccessAllowed } from "./project-access-policy";
 import {
-  auditCrossOrg,
-  type PlatformAdminAccess,
-} from "./platform-admin-audit";
+  adminContentReadRefused,
+  adminWriteRefused,
+} from "./platform-admin-confinement";
+import { auditCrossOrg, type ProjectAccess } from "./platform-admin-audit";
 
 const dynamoClient = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(dynamoClient);
@@ -45,8 +47,12 @@ export class ProjectAccessDeniedError extends Error {
 
 /**
  * Reconciles a client-supplied `projectId` against the caller, mirroring
- * project-resolver.ts's `getProject` gate exactly:
- *   1. Admins bypass (isAdminFromEvent) — same as getProject.
+ * project-resolver.ts's `getProject` gate for a member:
+ *   1. A platform admin (isAdminFromEvent) passes the organisation comparison
+ *      only for its own organisation's project (CIT-657 PR 5 and PR 8, see
+ *      `access` below). `getProject` still returns the project's metadata to
+ *      an admin across organisations, audited; the content behind these
+ *      helpers is not metadata.
  *   2. Otherwise the caller must share the project's organization
  *      (extractOrgFromEvent); the owner is trusted only for a legacy project
  *      that carries no organization (see projectAccessAllowed).
@@ -57,15 +63,28 @@ export class ProjectAccessDeniedError extends Error {
  * BEFORE constructing any S3 key, presigning any URL, reading conversation
  * history, or dispatching any agent message.
  *
- * `access` says what the caller does with the project, for the platform-admin
- * audit (CIT-657): an admin on another organisation's project is reported, as
- * a write unless the caller says it only reads. PR 5 makes it required.
+ * `access` says what the caller does with the project and is required, so the
+ * compiler lists every caller (CIT-657 PR 5, PR 8). It decides what a PLATFORM
+ * ADMIN may do. Either way the admin is confined to its own organisation,
+ * staged by the role-gate mode (platform-admin-confinement.ts): strict refuses
+ * with {@link ProjectAccessDeniedError} before the caller's first write or
+ * read of content, shadow and permissive allow it and record a would-block
+ * metric. An admin with no organisation claim belongs to no organisation. A
+ * legacy project without an organisation is not another organisation's.
+ *   - "write": a write on a project (PlatformAdminWriteWouldBlock).
+ *   - "content-read": a read of the project's tenant content (conversations,
+ *     documents, report links, transcripts, ADRs, specifications, event
+ *     streams; PlatformAdminContentReadWouldBlock). An allowed use is audited
+ *     as Access=content-read (platform-admin-audit.ts). There is no plain
+ *     "read" for a project: any other value is judged as "content-read", so a
+ *     caller that bypasses the type is confined, not waved through.
+ * A non-admin caller is judged the same whatever `access` says.
  */
 export async function assertProjectAccess(
   projectId: string,
   userId: string,
   event: unknown,
-  access: PlatformAdminAccess = "write",
+  access: ProjectAccess,
 ): Promise<void> {
   if (!projectId) {
     throw new ProjectAccessDeniedError("Access denied");
@@ -99,12 +118,36 @@ export async function assertProjectAccess(
     throw new ProjectAccessDeniedError("Access denied");
   }
 
-  // Admin bypass: cross-org access to EXISTING projects is permitted.
+  // Admin: a use of ANOTHER organisation's project is confined to the admin's
+  // own organisation, a write (CIT-657 PR 5) and a read of tenant content
+  // (CIT-657 PR 8) alike. The project must exist (above).
   if (isAdminFromEvent(event)) {
+    // CIT-801: the admin group is the token's; the live row must still agree.
+    try {
+      await assertLiveAuthorityOnce(event);
+    } catch (err) {
+      console.error("assertProjectAccess: live authority refused", {
+        projectId,
+        err,
+      });
+      throw new ProjectAccessDeniedError("Access denied");
+    }
+    const kind = access === "write" ? "write" : "content-read";
+    const refused =
+      kind === "write" ? adminWriteRefused : adminContentReadRefused;
+    if (
+      await refused(
+        event,
+        "project-access#assertProjectAccess",
+        project.organization,
+      )
+    ) {
+      throw new ProjectAccessDeniedError("Access denied");
+    }
     auditCrossOrg(
       event,
       "project-access#assertProjectAccess",
-      access,
+      kind,
       project.organization,
     );
     return;

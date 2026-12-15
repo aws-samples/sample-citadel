@@ -4,6 +4,7 @@
  * otherwise resolve to an agent code key. Mirrors the write-side kind check
  * (CIT-483) in updateAgentCode.
  */
+import { createHash } from "crypto";
 import { DynamoDBDocumentClient, GetCommand } from "@aws-sdk/lib-dynamodb";
 import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
 import {
@@ -25,6 +26,13 @@ const READER_IDENTITY = {
   sub: "reader-1",
   "custom:organization": ORG_ID,
   "cognito:groups": ["developer"],
+};
+
+const AGENT_CODE = "print('agent')";
+// The record names its code: its own scoped key and the digest of the object.
+const BINDING = {
+  codeKey: "agents/a1/my_agent.py",
+  codeSha256: createHash("sha256").update(AGENT_CODE, "utf8").digest("hex"),
 };
 
 const META = {
@@ -63,7 +71,9 @@ describe("agent-code-resolver getAgentCode - kind guard", () => {
       Item: { agentId: "a1", config: { filename: "my_agent.py" } },
     });
     s3Mock.on(GetObjectCommand).resolves({
-      Body: { transformToString: async () => "print('agent')" } as never,
+      Body: {
+        transformToByteArray: async () => Buffer.from(AGENT_CODE, "utf-8"),
+      } as never,
       VersionId: "v1",
     });
     jest.spyOn(console, "error").mockImplementation(() => {});
@@ -95,7 +105,7 @@ describe("agent-code-resolver getAgentCode - kind guard", () => {
   });
 
   test("explicit citadelKind=agent record still returns its code", async () => {
-    mockRecordWithMeta({ ...META, citadelKind: "agent" });
+    mockRecordWithMeta({ ...META, ...BINDING, citadelKind: "agent" });
 
     const res = (await handler(makeEvent())) as { code: string };
 

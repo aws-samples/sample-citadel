@@ -77,6 +77,7 @@ describe("governance ledger attribute-naming convention (decision 2dd461f6, slic
       releaseId: "release-1",
       decidedBy: "user-architect",
       decision: "deny",
+      expectedPointerVersion: 1,
       reasons: ["MATERIAL_REGRESSION"],
       scoreVector: [
         { dimension: "task_success", passRate: 0.5, scoredCount: 10 },
@@ -96,6 +97,7 @@ describe("governance ledger attribute-naming convention (decision 2dd461f6, slic
       releaseId: "release-1",
       decidedBy: "user-architect",
       decision: "permit",
+      expectedPointerVersion: 1,
     });
     const item = ddbMock.commandCalls(PutCommand)[0].args[0].input
       .Item as Record<string, unknown>;
